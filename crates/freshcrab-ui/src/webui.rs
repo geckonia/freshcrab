@@ -9,6 +9,7 @@
 //! mutations proxy to the daemon, which is the only writer.
 
 pub mod item_log;
+mod update_check;
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
@@ -61,6 +62,8 @@ pub fn config_from_view(view: &ConfigViewDto) -> Config {
 pub fn dashboard_from_state(state: &StateDto) -> DashboardSnapshot {
     DashboardSnapshot {
         snapshot: Arc::new(QueueSnapshot {
+            check_instance: state.snapshot.check_instance.clone(),
+            update_checks: state.snapshot.update_checks.clone(),
             entries: state.snapshot.entries.clone(),
             reviews: state.snapshot.reviews.clone(),
             last_cycle_dispatch: state.snapshot.last_cycle_dispatch.clone(),
@@ -415,6 +418,7 @@ fn render_cycle(cycle: &CycleStatus, poll: Option<&PollSummary>, panel: &BudgetP
 fn render_queue(out: &mut String, snapshot: &QueueSnapshot, config: &Config, query: &ListQuery) {
     let mut rows = dashboard_rows(snapshot, config, query, now_unix());
     out.push_str("<h2>Update Queue</h2>");
+    update_check::render(out, snapshot);
     out.push_str(&status_summary(&rows, query));
     apply_status_and_sort(&mut rows, query);
     let total = rows.len();

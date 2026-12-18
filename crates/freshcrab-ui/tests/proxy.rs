@@ -15,6 +15,13 @@ use std::sync::{Arc, Mutex};
 fn state_json(api_version: u32) -> String {
     let dashboard = DashboardSnapshot {
         snapshot: Arc::new(QueueSnapshot {
+            check_instance: Some("obs/https/api.opensuse.org".into()),
+            update_checks: vec![freshcrab_api::UpdateCheckDto {
+                id: 42,
+                package: "curl".into(),
+                instance: "obs/https/api.opensuse.org".into(),
+                label: "Pending · waiting for the planner".into(),
+            }],
             entries: Vec::new(),
             reviews: Vec::new(),
             last_cycle_dispatch: None,
@@ -126,6 +133,7 @@ fn canned_daemon(
 
 fn get(path: &str) -> HttpRequest {
     HttpRequest {
+        update_check_v1: false,
         method: "GET".to_string(),
         path: path.to_string(),
         query: Vec::new(),
@@ -214,6 +222,9 @@ fn html_renders_from_state_and_stale_cache_after_daemon_dies() {
     assert_eq!(response.status, 200);
     let body = String::from_utf8_lossy(&response.body).into_owned();
     assert!(body.contains("freshcrab"), "got: {body}");
+    assert!(body.contains("action=\"/api/update-check\""));
+    assert!(body.contains("value=\"obs/https/api.opensuse.org\""));
+    assert!(body.contains("#42 <strong>curl</strong> · Pending"));
     handle.join().unwrap();
     let response = server.handle(&get("/"), loopback());
     assert_eq!(response.status, 200);
@@ -277,6 +288,61 @@ fn proxy_returns_daemon_status_body_and_content_type_verbatim() {
         "got: {}",
         seen[0]
     );
+}
+
+#[test]
+fn update_check_checks_the_browser_peer_before_proxying() {
+    let (daemon, seen, handle) = canned_daemon(
+        vec![(
+            "/api/update-check",
+            202,
+            "application/json",
+            r#"{"id":42}"#.into(),
+        )],
+        1,
+    );
+    let mut server = UiServer::new(daemon);
+    let parse = |wire: &str| {
+        freshcrab::api::read_request(
+            &mut wire.as_bytes(),
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+        )
+    };
+    let body = r#"{"instance":"obs/https/api.opensuse.org","package":"curl","target":"factory"}"#;
+    let wire = format!("POST /api/update-check HTTP/1.1\r\nHost: localhost:8080\r\nOrigin: http://localhost:8080\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+    assert!(matches!(
+        parse(&wire.replace(
+            "Origin: http://localhost:8080",
+            "Origin: https://other.example"
+        )),
+        Err(freshcrab::api::ParseError::Forbidden)
+    ));
+    let mut request = parse(&wire).unwrap();
+    assert!(!request.update_check_v1);
+    request.content_type = None;
+    assert_eq!(server.handle(&request, loopback()).status, 415);
+    request.content_type = Some("application/json".into());
+    assert_eq!(server.handle(&request, None).status, 403);
+    let remote = Some("192.0.2.1:1234".parse().unwrap());
+    assert_eq!(server.handle(&request, remote).status, 403);
+    let marked = parse(&wire.replace("Origin:", "Freshcrab-Update-Check: v1\r\nOrigin:")).unwrap();
+    assert_eq!(server.handle(&marked, remote).status, 403);
+    assert!(seen.lock().unwrap().is_empty());
+    let response = server.handle(&request, loopback());
+    assert_eq!(response.status, 202);
+    assert_eq!(response.body, br#"{"id":42}"#);
+    handle.join().unwrap();
+    let seen = seen.lock().unwrap();
+    assert!(seen[0].starts_with("POST /api/update-check "));
+    assert!(parse(&seen[0]).unwrap().update_check_v1);
+    assert_eq!(
+        seen[0]
+            .lines()
+            .filter(|line| *line == "Freshcrab-Update-Check: v1")
+            .count(),
+        1
+    );
+    assert!(seen[0].as_bytes().ends_with(&request.body));
 }
 
 #[test]

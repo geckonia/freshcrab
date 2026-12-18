@@ -1173,6 +1173,21 @@ impl Notifier {
         *lock_or_recover(&self.ui_base_url) = base;
     }
 
+    // Other notifier handles may flush while discovery is still uncommitted.
+    pub(crate) fn staging(&self) -> Self {
+        Self {
+            pending: Arc::new(Mutex::new(Vec::new())),
+            ..self.clone()
+        }
+    }
+
+    pub(crate) fn publish_to(self, notifier: &Self) {
+        let staged = std::mem::take(&mut *lock_or_recover(&self.pending));
+        for event in staged {
+            notifier.notify(&event);
+        }
+    }
+
     /// Record an event for sending. The event is sent by `flush`,
     /// which the caller runs after the state change the event
     /// reports is saved — recording without flushing sends nothing,
@@ -1410,7 +1425,7 @@ impl Notifier {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::dry_run::DryRun;
     use crate::http::FakeHttpClient;
@@ -2771,20 +2786,20 @@ mod tests {
     /// An [`HttpClient`] that fails the first `n` `post_json`
     /// calls, then succeeds: a transient webhook outage, for the
     /// retry tests.
-    struct FlakyHttpClient {
+    pub(crate) struct FlakyHttpClient {
         failures_left: Mutex<usize>,
         posted: Mutex<Vec<(String, String)>>,
     }
 
     impl FlakyHttpClient {
-        fn new(failures: usize) -> Self {
+        pub(crate) fn new(failures: usize) -> Self {
             FlakyHttpClient {
                 failures_left: Mutex::new(failures),
                 posted: Mutex::new(Vec::new()),
             }
         }
 
-        fn posted(&self) -> Vec<(String, String)> {
+        pub(crate) fn posted(&self) -> Vec<(String, String)> {
             lock_or_recover(&self.posted).clone()
         }
     }

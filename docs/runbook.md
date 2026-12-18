@@ -368,6 +368,43 @@ An invalid config fails fast with an error naming the problem (unknown
 key, wrong type, out-of-range value, tab indentation, inline flow
 syntax).
 
+## Request a Factory update check
+
+On the loopback dashboard, enter a bare package name under **Factory update
+check** and choose **Request check**. Or, on the daemon host:
+
+```sh
+curl -i -H 'Freshcrab-Update-Check: v1' \
+  --json '{"instance":"obs/https/api.opensuse.org","target":"factory","package":"curl"}' \
+  http://127.0.0.1:8081/api/update-check
+```
+
+Direct requests require a loopback connection, `application/json`, and exactly
+one `Freshcrab-Update-Check: v1` header. The dashboard supplies this header
+after validating the caller. Upgrade both components before using the form.
+
+`202` means the daemon saved the check, not that it found an update. A pending
+duplicate returns `200` with the same ID. Refresh **Recent checks** for the
+outcome. Retry a busy `503` after the current cycle, a stale `409` after
+checking configuration, or `429` after five minutes. The queue retains up to
+32 checks and never evicts pending checks. For five minutes after completion,
+the result stays available and the same package cannot be requested again.
+Only the daemon’s default OBS updater and a single Factory target
+are supported. Copy the instance key shown beside **Package** for a custom
+OBS host. Browser writes require the local dashboard origin.
+
+The daemon must be live, unpaused and outside report-only mode. A check wakes
+discovery only; a restart or missed wake leaves it for the scheduled sweep.
+Failed config reloads leave checks pending. The daemon rebuilds its OBS
+client each cycle. A check for the old instance cannot follow a URL change;
+request a new check for the new instance.
+The planner checks budget, exclusions and the normal maintained scope again.
+Missing OBS identity or lookup failure blocks maintained-only discovery.
+An exhausted budget can stop the daemon with the request still pending.
+No version can be forced. Previously filed versions may need manual review,
+including declined requests. Testing, cooldown, concurrency and filing gates
+still apply during scheduled processing.
+
 ## Configure the daemon sources and cleanup
 
 The daemon polls the forges and runs cleanups on the schedule and

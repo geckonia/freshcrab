@@ -1,6 +1,7 @@
 //! The standalone dashboard process: HTML rendering from the
-//! daemon's `GET /api/state`, `/api/*` proxied to the daemon
-//! verbatim.
+//! daemon's `GET /api/state`, `/api/*` proxied to the daemon.
+//! The proxy adds `Freshcrab-Update-Check: v1` only after
+//! validating the update-check caller.
 //!
 //! This process holds no credentials, no queue file, and no
 //! config file. The daemon is the only writer: mutations are
@@ -205,6 +206,7 @@ fn daemon_request(
     target: &str,
     content_type: Option<&str>,
     body: &[u8],
+    checked_update: bool,
 ) -> std::io::Result<RawResponse> {
     if let Some(content_type) = content_type {
         if content_type.chars().any(|c| c.is_control()) {
@@ -224,6 +226,9 @@ fn daemon_request(
     );
     if let Some(content_type) = content_type {
         head.push_str(&format!("Content-Type: {content_type}\r\n"));
+    }
+    if checked_update {
+        head.push_str("Freshcrab-Update-Check: v1\r\n");
     }
     head.push_str("\r\n");
     stream.write_all(head.as_bytes())?;
@@ -387,7 +392,7 @@ impl std::fmt::Display for StateError {
 /// a compatible second value render as live state. Only a
 /// body with no readable `api_version` at all is unreachable.
 pub fn fetch_state(daemon: &DaemonUrl) -> Result<StateDto, StateError> {
-    let response = daemon_request(daemon, "GET", "/api/state", None, &[])
+    let response = daemon_request(daemon, "GET", "/api/state", None, &[], false)
         .map_err(|e| StateError::Unreachable(e.to_string()))?;
     if response.status != 200 {
         return Err(StateError::Unreachable(format!(
@@ -514,7 +519,7 @@ pub fn fetch_worker_log(
         encode_query_value(instance),
         encode_query_value(created_at)
     );
-    let response = daemon_request(daemon, "GET", &target, None, &[]).ok()?;
+    let response = daemon_request(daemon, "GET", &target, None, &[], false).ok()?;
     if response.status != 200 {
         return None;
     }
@@ -539,7 +544,7 @@ pub fn fetch_entry_view(
         encode_query_value(instance),
         encode_query_value(created_at)
     );
-    let response = daemon_request(daemon, "GET", &target, None, &[]).ok()?;
+    let response = daemon_request(daemon, "GET", &target, None, &[], false).ok()?;
     if response.status != 200 {
         return None;
     }
@@ -563,8 +568,8 @@ impl UiServer {
 
     /// Handle one parsed request: HTML routes render from a
     /// fresh state fetch (stale cache or unreachable page on
-    /// failure); `/api/*` proxies to the daemon verbatim, with
-    /// the mutation auth rule enforced at this edge first.
+    /// failure); `/api/*` proxies to the daemon after enforcing
+    /// mutation authorization at this edge.
     pub fn handle(&mut self, request: &HttpRequest, remote: Option<SocketAddr>) -> RawResponse {
         if is_api_target(Some(&request.path)) {
             return self.proxy(request, remote);
@@ -685,7 +690,7 @@ impl UiServer {
     fn proxy(&self, request: &HttpRequest, remote: Option<SocketAddr>) -> RawResponse {
         let mutation = matches!(
             request.path.as_str(),
-            "/api/priority" | "/api/decide" | "/api/review-decide"
+            "/api/priority" | "/api/decide" | "/api/review-decide" | "/api/update-check"
         ) && request.method == "POST";
         if mutation {
             let remote_str = remote
@@ -713,6 +718,7 @@ impl UiServer {
             &target,
             request.content_type.as_deref(),
             &request.body,
+            mutation && request.path == "/api/update-check",
         ) {
             Ok(response) => response,
             Err(e) => RawResponse::from_response(&Response::service_unavailable(
@@ -824,6 +830,7 @@ fn handle_connection(stream: &mut TcpStream, server: &mut UiServer) {
             RawResponse::from_response(&Response::bad_request(is_api_target(target.as_deref())))
         }
         Err(ParseError::Incomplete) => RawResponse::from_response(&Response::bad_request(false)),
+        Err(ParseError::Forbidden) => RawResponse::from_response(&Response::forbidden(true)),
     };
     let _ = stream.write_all(&response.render());
     let _ = stream.flush();

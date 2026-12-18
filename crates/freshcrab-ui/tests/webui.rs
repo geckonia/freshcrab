@@ -187,6 +187,8 @@ fn canned_snapshot() -> QueueSnapshot {
     nine.updated_at = "900".to_string();
 
     QueueSnapshot {
+        check_instance: None,
+        update_checks: vec![],
         entries: vec![alpha, beta, gamma, delta, epsilon, zeta, nine],
         reviews: vec![one, two, three, four, five, six, seven, eight],
         last_cycle_dispatch: Some(LastCycleDispatch {
@@ -222,6 +224,7 @@ fn get(path: &str) -> HttpRequest {
         None => (path, ""),
     };
     HttpRequest {
+        update_check_v1: false,
         method: "GET".to_string(),
         path: path.to_string(),
         query: parse_query(query),
@@ -326,6 +329,8 @@ fn canned_activity_snapshot(now: u64) -> QueueSnapshot {
     e2.updated_at = (day1 + 100).to_string();
 
     QueueSnapshot {
+        check_instance: None,
+        update_checks: vec![],
         entries: vec![e1, e2],
         reviews: vec![a, b, c, old],
         last_cycle_dispatch: None,
@@ -367,6 +372,7 @@ fn test_observer(queue_path: &str) -> Arc<Mutex<Observer>> {
 
 fn post_decide(path: &str, body: &str) -> HttpRequest {
     HttpRequest {
+        update_check_v1: false,
         method: "POST".to_string(),
         path: path.to_string(),
         query: Vec::new(),
@@ -628,6 +634,8 @@ fn dashboard_rows_with_the_same_updated_at_render_the_same_age() {
     let mut two = test_entry("two", UpdateKind::Routine);
     two.updated_at = "1699999941".to_string();
     let snapshot = QueueSnapshot {
+        check_instance: None,
+        update_checks: vec![],
         entries: vec![one, two],
         reviews: vec![],
         last_cycle_dispatch: None,
@@ -1059,7 +1067,10 @@ fn worker_log_browser() {
     std::fs::write(dir.path().join("log.json"), log.body).unwrap();
     freshcrab::worker_log::abandon("browser-run");
     assert!(std::process::Command::new("python3")
-        .arg("tests/worker_log_browser.py")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/worker_log_browser.py"
+        ))
         .arg(dir.path())
         .status()
         .unwrap()
@@ -1098,18 +1109,20 @@ fn item_page_shows_every_field_and_the_forge_link() {
 }
 
 #[test]
-#[ignore = "uv run --with playwright cargo test --lib dashboard_browser -- --ignored"]
+#[ignore = "uv run --with playwright cargo test -p freshcrab-ui --test webui _browser -- --ignored"]
 fn dashboard_browser() {
     let (state, dir, _) = decide_test_state();
     let config = live_config();
     let request = HttpRequest {
+        update_check_v1: false,
         method: "GET".into(),
         path: "/api/queue".into(),
         query: parse_query("q=pkg&page=1"),
         body: Vec::new(),
         content_type: None,
     };
-    let snapshot = state.read_published().unwrap().snapshot;
+    let mut snapshot = state.read_published().unwrap().snapshot;
+    Arc::make_mut(&mut snapshot).check_instance = Some("obs/https/api.opensuse.org".into());
     let html = freshcrab_ui::webui::render_dashboard(
         &snapshot,
         &canned_panel(&snapshot, &config),
@@ -1206,7 +1219,10 @@ fn dashboard_browser() {
     assert_eq!(response.status, 200);
     capture("decision");
     assert!(std::process::Command::new("python3")
-        .arg("tests/dashboard_browser.py")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/dashboard_browser.py"
+        ))
         .arg(dir.path())
         .status()
         .unwrap()

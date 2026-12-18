@@ -39,8 +39,10 @@ use crate::review_queue::{
 use crate::sources::ForgeKind;
 use crate::target::{MaintenanceRoute, Target};
 use crate::version::{compare_evr, is_newer};
+pub(crate) mod checks;
 use crate::waits::WaitState;
 use crate::worker::{OcrSummary, OcrVerdict, OcrVerdictKind};
+use checks::{Check, Outcome};
 use fs2::FileExt;
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::obs_name::valid_obs_name;
@@ -2074,6 +2076,20 @@ impl QueueEntry {
             && (self.instance.is_empty() || instance.is_empty() || self.instance == instance)
     }
 
+    pub(crate) fn parks_decline(
+        &self,
+        package: &str,
+        instance: &str,
+        version: &str,
+        kind: UpdateKind,
+    ) -> bool {
+        self.matches_work_item(package, instance)
+            && !(self.kind == UpdateKind::Hotfix && kind == UpdateKind::Hotfix)
+            && self.declined_filing.as_ref().is_some_and(|declined| {
+                compare_evr(&declined.upstream_version, version) == Ordering::Equal
+            })
+    }
+
     /// Whether this entry is exactly the (package, instance) pair:
     /// the same package and the same instance, no wildcard. The
     /// dispatcher and submitter act on the entry they hold, so
@@ -2863,6 +2879,8 @@ struct QueueStoreFile<Entries = Vec<QueueEntry>, Reviews = Vec<ReviewRecord>> {
     /// without the field load with none.
     #[serde(default)]
     pending_target_cleanups: Vec<PendingTargetCleanup>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    update_checks: Vec<Check>,
 }
 
 /// The last pipeline pass's per-forge dispatch counts: what the cycle
@@ -2932,6 +2950,10 @@ pub struct Queue {
     /// freshcrab-ui integration tests can clear it.
     #[doc(hidden)]
     pub on_progress: Option<ProgressHook>,
+    // Runtime only: the current config must still identify the daemon's bound OBS client.
+    pub(crate) check_instance: Option<String>,
+    pub(crate) check_wake: Option<std::sync::mpsc::SyncSender<()>>,
+    pub(crate) update_checks: Vec<Check>,
     path: String,
     pub(crate) staged_comparison: Option<crate::filing_diff::Record>,
     // Queue snapshots advance even when their display sidecar could not be written.
@@ -3278,6 +3300,9 @@ impl Queue {
             llm_outage_packages: std::collections::HashSet::new(),
             last_cycle_dispatch: None,
             pending_target_cleanups: Vec::new(),
+            update_checks: Vec::new(),
+            check_instance: None,
+            check_wake: None,
             reserved_sr_slots: 0,
             lock_file,
             notifier: Notifier::disabled(),
@@ -3358,6 +3383,7 @@ impl Queue {
                 llm_outage_packages: std::collections::HashSet::new(),
                 last_cycle_dispatch: None,
                 pending_target_cleanups: Vec::new(),
+                update_checks: Vec::new(),
             }
         } else {
             serde_json::from_str(text)
@@ -3427,6 +3453,7 @@ impl Queue {
         self.llm_outage_packages = store.llm_outage_packages;
         self.last_cycle_dispatch = store.last_cycle_dispatch;
         self.pending_target_cleanups = store.pending_target_cleanups;
+        self.update_checks = store.update_checks;
         // A (re)load means nothing in memory was taken by this
         // process: every lock in the store came from the file, so
         // a CLI takeover of one is adopted like any other disk
@@ -3506,17 +3533,16 @@ impl Queue {
     /// events survive), and a lock the daemon holds keeps its
     /// heartbeat fields merged from the disk lock of the same
     /// identity (see `ItemLock::merge_heartbeat`). Queue-level
-    /// fields stay in-memory, with one exception: the pending
-    /// target cleanups — a CLI takeover defers a cleanup into
-    /// them (see `clear_spawn_for`), so a disk cleanup whose
+    /// fields stay in-memory with two exceptions. Update checks
+    /// are adopted wholesale from disk: guarded writers append
+    /// requests and the cycle applies outcomes by ID after merging.
+    /// A CLI takeover defers a pending target cleanup
+    /// (see `clear_spawn_for`), so a disk cleanup whose
     /// run id is in neither memory nor the load-time snapshot
     /// is adopted by run id, and a shared run keeps the
     /// in-memory path. A run in the snapshot but not in memory
     /// was swept by this daemon since the load, so its stale
-    /// disk copy must not resurrect it. Every other
-    /// queue-level field stays in-memory: no
-    /// CLI act mutates them (the CLI acts are entry, record, and
-    /// pending-cleanup mutations), so there is nothing to adopt.
+    /// disk copy must not resurrect it.
     /// The entry's `updated_at` keeps the newer of the in-memory and
     /// disk stamps when anything was adopted — adopting the disk
     /// stamp unconditionally would rewind an entry the daemon moved
@@ -3564,6 +3590,11 @@ impl Queue {
         }
         self.comparisons_dirty |= disk.comparisons_dirty;
         let mut merged = false;
+        // Only guarded writers append; cycle outcomes apply by ID after this merge.
+        if self.update_checks != disk.update_checks {
+            self.update_checks = disk.update_checks;
+            merged = true;
+        }
         // One clock reading for the whole merge: staleness is
         // judged at the same instant for every entry and record.
         let now = now_unix();
@@ -4039,12 +4070,57 @@ impl Queue {
     /// like the skill's prune keeps a FIXABLE stamp while it may
     /// hold the forward.
     pub fn save(&mut self, dry_run: &DryRun) -> Result<(), QueueError> {
-        self.save_with_writer(dry_run, crate::atomic::atomic_write)
+        self.save_checks(dry_run, &[])
+    }
+
+    pub(crate) fn begin_discovery(&mut self) -> (Vec<QueueEntry>, Notifier) {
+        let staged = self.notifier.staging();
+        (
+            self.entries.clone(),
+            std::mem::replace(&mut self.notifier, staged),
+        )
+    }
+
+    pub(crate) fn save_discovery(
+        &mut self,
+        dry_run: &DryRun,
+        results: &[(u64, Outcome)],
+        before: Option<(Vec<QueueEntry>, Notifier)>,
+    ) -> Result<(), QueueError> {
+        let Some((entries, notifier)) = before else {
+            return self.save_checks(dry_run, results);
+        };
+        let staged = std::mem::replace(&mut self.notifier, notifier);
+        self.save_checks(dry_run, results).inspect_err(|_| {
+            // A rescue save must not publish work without its check outcome.
+            self.entries = entries;
+        })?;
+        staged.publish_to(&self.notifier);
+        Ok(())
+    }
+
+    pub(crate) fn save_checks(
+        &mut self,
+        dry_run: &DryRun,
+        results: &[(u64, Outcome)],
+    ) -> Result<(), QueueError> {
+        self.save_checks_at(dry_run, results, now_unix())
+    }
+
+    fn save_checks_at(
+        &mut self,
+        dry_run: &DryRun,
+        results: &[(u64, Outcome)],
+        now: u64,
+    ) -> Result<(), QueueError> {
+        self.save_with_writer(dry_run, results, now, crate::atomic::atomic_write)
     }
 
     fn save_with_writer(
         &mut self,
         dry_run: &DryRun,
+        results: &[(u64, Outcome)],
+        now: u64,
         write: impl FnOnce(&Path, &str) -> Result<(), String>,
     ) -> Result<(), QueueError> {
         // A read-only queue (`open_read`) holds no lock: refusing
@@ -4078,32 +4154,47 @@ impl Queue {
         // overwritten by the blind rename below (see
         // `merge_disk_changes`).
         let (_, disk) = self.merge_disk_state()?;
-        let comparisons = crate::filing_diff::cache_update(
-            &mut self.entries,
-            self.loaded_entries.values(),
-            self.comparisons_dirty,
-        );
-        let text = self.serialize_for_save()?;
-
-        // Compare the final bytes under the guard, including pruning and migrations.
-        // Replace symlinks as before: guarded writers require a regular file.
-        if disk.as_deref() != Some(text.as_str())
-            || !fs::symlink_metadata(&self.path).is_ok_and(|m| m.is_file())
-        {
-            if comparisons {
-                crate::filing_diff::stage(
-                    &self.path,
-                    disk.as_deref().map(str::as_bytes),
-                    &text,
-                    &mut self.entries,
-                );
+        let previous = self.update_checks.clone();
+        for (id, outcome) in results {
+            if let Some(check) = self
+                .update_checks
+                .iter_mut()
+                .find(|c| c.id == *id && c.outcome == Outcome::Pending)
+            {
+                check.outcome = *outcome;
+                check.completed_at = Some(now);
             }
-            write(Path::new(&self.path), &text).map_err(QueueError)?;
         }
-        if comparisons {
-            self.comparisons_dirty =
-                !crate::filing_diff::store(&self.path, &text, &mut self.entries);
-        }
+        let text = (|| {
+            let comparisons = crate::filing_diff::cache_update(
+                &mut self.entries,
+                self.loaded_entries.values(),
+                self.comparisons_dirty,
+            );
+            let text = self.serialize_for_save()?;
+
+            // Compare the final bytes under the guard, including pruning and migrations.
+            // Replace symlinks as before: guarded writers require a regular file.
+            if disk.as_deref() != Some(text.as_str())
+                || !fs::symlink_metadata(&self.path).is_ok_and(|m| m.is_file())
+            {
+                if comparisons {
+                    crate::filing_diff::stage(
+                        &self.path,
+                        disk.as_deref().map(str::as_bytes),
+                        &text,
+                        &mut self.entries,
+                    );
+                }
+                write(Path::new(&self.path), &text).map_err(QueueError)?;
+            }
+            if comparisons {
+                self.comparisons_dirty =
+                    !crate::filing_diff::store(&self.path, &text, &mut self.entries);
+            }
+            Ok(text)
+        })()
+        .inspect_err(|_: &QueueError| self.update_checks = previous)?;
 
         // Even an identical file may contain a CLI edit just adopted above.
         self.loaded_mtime = std::fs::metadata(&self.path)
@@ -4153,6 +4244,7 @@ impl Queue {
             llm_outage_packages: self.llm_outage_packages.clone(),
             last_cycle_dispatch: self.last_cycle_dispatch.clone(),
             pending_target_cleanups: self.pending_target_cleanups.clone(),
+            update_checks: self.update_checks.clone(),
         };
         let mut text = serde_json::to_string_pretty(&store)
             .map_err(|e| QueueError(format!("cannot serialize queue: {e}")))?;
@@ -4859,16 +4951,19 @@ impl Queue {
         // returns — but the check must not shadow it. The filter
         // mirrors the gate's: same version, not the Hotfix
         // carve-out, not already escalated.
+        let declined = |e: &QueueEntry| {
+            e.parks_decline(
+                &entry.package,
+                &entry.instance,
+                &entry.upstream_version,
+                entry.kind,
+            )
+        };
         let declined_pending = parked.is_some()
-            && self.entries.iter().any(|e| {
-                e.matches_work_item(&entry.package, &entry.instance)
-                    && e.status != "escalated"
-                    && e.declined_filing.as_ref().is_some_and(|declined| {
-                        !(e.kind == UpdateKind::Hotfix && entry.kind == UpdateKind::Hotfix)
-                            && compare_evr(&declined.upstream_version, &entry.upstream_version)
-                                == Ordering::Equal
-                    })
-            });
+            && self
+                .entries
+                .iter()
+                .any(|e| e.status != "escalated" && declined(e));
         if let Some(existing) = parked {
             if !declined_pending {
                 let reason = existing
@@ -4995,14 +5090,7 @@ impl Queue {
             .entries
             .iter()
             .enumerate()
-            .filter(|(_, e)| {
-                e.matches_work_item(&entry.package, &entry.instance)
-                    && e.declined_filing.as_ref().is_some_and(|declined| {
-                        !(e.kind == UpdateKind::Hotfix && entry.kind == UpdateKind::Hotfix)
-                            && compare_evr(&declined.upstream_version, &entry.upstream_version)
-                                == Ordering::Equal
-                    })
-            })
+            .filter(|(_, e)| declined(e))
             .map(|(at, _)| at)
             .collect();
         for at in &declined_positions {
@@ -12584,7 +12672,7 @@ mod tests {
             )
             .unwrap();
         let error = queue
-            .save_with_writer(&live(), |_, text| {
+            .save_with_writer(&live(), &[], now_unix(), |_, text| {
                 let mut merged = Queue::empty(path, None);
                 merged.load_from_text(text).unwrap();
                 let foo = merged.find("foo").unwrap();

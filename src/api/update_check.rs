@@ -1,0 +1,315 @@
+use super::*;
+use crate::queue::checks::{self, Admission};
+
+pub(super) const PATH: &str = "/api/update-check";
+
+pub(super) fn same_origin<'a>(headers: impl Iterator<Item = &'a str>) -> bool {
+    let mut origin = None;
+    let mut host = None;
+    for line in headers {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("origin") {
+            if origin.replace(value).is_some() {
+                return false;
+            }
+        } else if name.eq_ignore_ascii_case("host") {
+            if host.replace(value).is_some() {
+                return false;
+            }
+        } else if name.eq_ignore_ascii_case("sec-fetch-site") && value != "same-origin" {
+            return false;
+        }
+    }
+    origin.is_none_or(|o| {
+        host.is_some_and(|h| {
+            let local = h
+                .parse::<SocketAddr>()
+                .is_ok_and(|addr| addr.ip().is_loopback())
+                || matches!(h, "localhost" | "127.0.0.1" | "[::1]")
+                || h.strip_prefix("localhost:")
+                    .is_some_and(|port| port.parse::<u16>().is_ok());
+            local && o.strip_prefix("http://") == Some(h)
+        })
+    })
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    instance: String,
+    target: String,
+    package: String,
+}
+
+fn reply(status: u16, reason: &'static str, id: Option<u64>, message: &str) -> Response {
+    Response {
+        status,
+        reason,
+        ..Response::json(&serde_json::json!({"id": id, "status": message}))
+    }
+}
+
+pub(super) fn handle(
+    request: &HttpRequest,
+    queue: &Mutex<Queue>,
+    published: &ArcSwap<PublishedState>,
+    config_path: &str,
+    dry_run_override: Option<bool>,
+    remote: Option<SocketAddr>,
+) -> Response {
+    let response = post(
+        request,
+        queue,
+        published,
+        config_path,
+        dry_run_override,
+        remote,
+        checks::current_instance,
+    );
+    eprintln!(
+        "freshcrab-api: update check from {remote:?}: {}",
+        response.status
+    );
+    response
+}
+
+fn post(
+    request: &HttpRequest,
+    queue: &Mutex<Queue>,
+    published: &ArcSwap<PublishedState>,
+    config_path: &str,
+    dry_run_override: Option<bool>,
+    remote: Option<SocketAddr>,
+    resolve: impl FnOnce() -> Option<String>,
+) -> Response {
+    if request.method != "POST" {
+        return Response::method_not_allowed_post(true);
+    }
+    // A loopback connection alone does not establish that the UI checked its caller.
+    if !mutation_authorized(remote) || !request.update_check_v1 {
+        return Response::forbidden(true);
+    }
+    if !is_json_content_type(request.content_type.as_deref()) {
+        return Response::unsupported_media_type(true);
+    }
+    // Serde also accepts positional arrays; parsing through Value would hide duplicate keys.
+    if !request.body.trim_ascii_start().starts_with(b"{") {
+        return Response::bad_request(true);
+    }
+    let Ok(body) = serde_json::from_slice::<Request>(&request.body) else {
+        return Response::bad_request(true);
+    };
+    if !request.query.is_empty() || !checks::valid(&body.package) {
+        return Response::bad_request(true);
+    }
+    let mut locked = match lock_queue_or_503(queue, "update check") {
+        Ok(q) => q,
+        Err(response) => return response,
+    };
+    let Ok(config) = load_config(config_path) else {
+        return Response::service_unavailable(true, "Cannot verify the current configuration");
+    };
+    if locked.check_instance.as_ref() != Some(&body.instance)
+        || resolve().as_ref() != Some(&body.instance)
+        || body.target != "factory"
+        || !checks::supported(&config)
+    {
+        return reply(409, "Conflict", None, "Blocked: refresh the Factory target");
+    }
+    if config.kill_switch
+        || config.report_only
+        || effective_dry_run(dry_run_override, config.dry_run)
+    {
+        return reply(
+            409,
+            "Conflict",
+            None,
+            "Blocked: paused, report-only or dry-run mode",
+        );
+    }
+    if !config.watched(&body.package) {
+        return reply(
+            409,
+            "Conflict",
+            None,
+            "Blocked: package outside the configured scope",
+        );
+    }
+    let package = sanitize_for_log(&body.package);
+    let response = match locked.request_check(&body.instance, body.package, now_unix()) {
+        Ok(Admission::Queued(id)) => {
+            refresh_published_snapshot(published, &locked);
+            if let Some(wake) = &locked.check_wake {
+                let _ = wake.try_send(());
+            }
+            reply(202, "Accepted", Some(id), "queued")
+        }
+        Ok(Admission::Pending(id)) => reply(200, "OK", Some(id), "already pending"),
+        Ok(Admission::Limited(id)) => reply(
+            429,
+            "Too Many Requests",
+            id,
+            "Blocked: retry in five minutes",
+        ),
+        Ok(Admission::Changed) => reply(409, "Conflict", None, "Queue changed: retry the check"),
+        Err(e) => {
+            eprintln!("freshcrab-api: update check save failed: {e}");
+            Response::service_unavailable(true, "Could not save the check")
+        }
+    };
+    eprintln!(
+        "freshcrab-api: {} factory {package}: {}",
+        sanitize_for_log(&body.instance),
+        response.body
+    );
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const INSTANCE: &str = "obs/https/api.opensuse.org";
+    const BODY: &str =
+        r#"{"instance":"obs/https/api.opensuse.org","target":"factory","package":"foo"}"#;
+
+    #[test]
+    fn update_check_rejects_foreign_or_ambiguous_origins() {
+        for (header, allowed) in [
+            ("Origin: http://localhost:8080", true),
+            ("Origin: http://localhost:8081", false),
+            ("Origin: null", false),
+            (
+                "Origin: http://localhost:8080\r\nOrigin: https://other.example",
+                false,
+            ),
+            ("Sec-Fetch-Site: cross-site", false),
+        ] {
+            let wire = format!("POST {PATH} HTTP/1.1\r\nHost: localhost:8080\r\nFreshcrab-Update-Check: v1\r\n{header}\r\n\r\n");
+            assert_eq!(parse_request(wire.as_bytes()).is_ok(), allowed);
+        }
+    }
+
+    #[test]
+    fn update_check_authorizes_reloads_and_only_acknowledges_durable_intent() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let path = path.to_str().unwrap();
+        let queue = Mutex::new(Queue::open(path).unwrap());
+        queue.lock().unwrap().check_instance = Some(INSTANCE.into());
+        let (wake, requests) = std::sync::mpsc::sync_channel(2);
+        queue.lock().unwrap().check_wake = Some(wake);
+        let published = ArcSwap::from_pointee(PublishedState::default());
+        let config = dir.path().join("config.yaml");
+        let live = "dry_run: false\nreport_only: false\n";
+        std::fs::write(&config, live).unwrap();
+        let resolved = std::cell::Cell::new(INSTANCE);
+        let send_with = |body: &str, peer: &str, headers: &str| {
+            let wire = format!("POST {PATH} HTTP/1.1\r\nHost: localhost:8081\r\nConnection: close\r\nContent-Length: {}\r\nContent-Type: application/json\r\n{headers}\r\n{body}",body.len());
+            let request = match read_request(
+                &mut wire.as_bytes(),
+                Instant::now() + Duration::from_secs(5),
+            ) {
+                Ok(request) => request,
+                Err(ParseError::Forbidden) => return Response::forbidden(true),
+                Err(e) => panic!("unexpected parse error: {e:?}"),
+            };
+            post(
+                &request,
+                &queue,
+                &published,
+                config.to_str().unwrap(),
+                None,
+                Some(peer.parse().unwrap()),
+                || Some(resolved.get().into()),
+            )
+        };
+        let local = "127.0.0.1:1234";
+        for headers in [
+            "",
+            "Freshcrab-Update-Check: v2\r\n",
+            "Freshcrab-Update-Check: v1\r\nfreshcrab-update-check: v1\r\n",
+            "Freshcrab-Update-Check: v1\r\nOrigin: https://other.example\r\n",
+        ] {
+            assert_eq!(send_with(BODY, local, headers).status, 403, "{headers:?}");
+        }
+        let send = |body: &str, peer: &str| send_with(body, peer, "Freshcrab-Update-Check: v1\r\n");
+        resolved.set("obs/https/other.example");
+        assert_eq!(send(BODY, local).status, 409);
+        assert!(!std::path::Path::new(path).exists());
+        resolved.set(INSTANCE);
+        assert_eq!(send(BODY, "192.0.2.1:1234").status, 403);
+        assert!(queue.lock().unwrap().update_checks.is_empty());
+        assert!(published.load().snapshot.is_none());
+        assert!(requests.try_recv().is_err());
+        assert!(!std::path::Path::new(path).exists());
+        for bad in [
+            r#"{"instance":"obs/https/api.opensuse.org","target":"factory","package":"foo","package":"foo"}"#,
+            r#"["obs/https/api.opensuse.org","factory","foo"]"#,
+        ] {
+            assert_eq!(send(bad, local).status, 400, "{bad}");
+        }
+        for bad in [
+            "..",
+            "prj/foo",
+            "https://example.org",
+            "foo;ls",
+            "foo\",\"force\":\"yes",
+        ] {
+            assert_eq!(send(&BODY.replace("foo", bad), local).status, 400);
+        }
+        for bad in [
+            BODY.replace("factory", "leap"),
+            BODY.replace(INSTANCE, "unknown"),
+            BODY.replace(INSTANCE, "obs/default"),
+        ] {
+            assert_eq!(send(&bad, local).status, 409);
+        }
+        for mode in [
+            "dry_run: true",
+            "report_only: true",
+            "kill_switch: true",
+            "targets:\n  - factory\n  - factory",
+            "exclusions:\n  - foo",
+        ] {
+            let text = if mode.starts_with("dry") || mode.starts_with("report") {
+                mode.to_owned()
+            } else {
+                format!("{live}{mode}\n")
+            };
+            std::fs::write(&config, text).unwrap();
+            assert_eq!(send(BODY, local).status, 409, "{mode}");
+        }
+        std::fs::write(&config, live).unwrap();
+        let guard = queue.lock().unwrap();
+        assert_eq!(send(BODY, local).status, 503);
+        drop(guard);
+        std::fs::create_dir(path).unwrap();
+        assert_eq!(send(BODY, local).status, 503);
+        assert!(queue.lock().unwrap().update_checks.is_empty());
+        std::fs::remove_dir(path).unwrap();
+        assert_eq!(send(BODY, local).status, 202);
+        let duplicate = send(BODY, local);
+        assert_eq!(duplicate.status, 200);
+        assert_eq!(requests.try_iter().count(), 1);
+        assert_eq!(
+            published
+                .load()
+                .snapshot
+                .as_ref()
+                .unwrap()
+                .update_checks
+                .len(),
+            1
+        );
+        let disk = Queue::open_read(path).unwrap();
+        assert_eq!(disk.update_checks.len(), 1);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&duplicate.body).unwrap()["id"],
+            disk.update_checks[0].id
+        );
+        assert!(disk.entries().is_empty());
+    }
+}

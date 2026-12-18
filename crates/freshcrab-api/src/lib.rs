@@ -108,6 +108,8 @@ mod tests {
             api_version: API_VERSION,
             daemon_version: env!("CARGO_PKG_VERSION").to_string(),
             snapshot: SnapshotDto {
+                check_instance: None,
+                update_checks: Vec::new(),
                 entries: vec![entry()],
                 reviews: vec![review()],
                 last_cycle_dispatch: Some(LastCycleDispatch {

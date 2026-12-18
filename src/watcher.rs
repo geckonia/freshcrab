@@ -892,6 +892,16 @@ impl<'a> Watcher<'a> {
         packages: &[&str],
         overrides: &[PackageOverride],
     ) -> (Vec<QueueEntry>, WatchCoverage) {
+        let (entries, coverage, _) = self.check_packages_with_auth(packages, overrides);
+        (entries, coverage)
+    }
+
+    pub(crate) fn check_packages_with_auth<'p>(
+        &self,
+        packages: &[&'p str],
+        overrides: &[PackageOverride],
+    ) -> (Vec<QueueEntry>, WatchCoverage, Option<&'p str>) {
+        let mut rejected = None;
         let mut entries = Vec::new();
         let mut notes: Vec<WatcherNote> = Vec::new();
         let mut checked = 0usize;
@@ -1035,6 +1045,10 @@ impl<'a> Watcher<'a> {
                     failed.push(package.to_string());
                 }
             }
+            if crate::error::auth_rejection_noted() {
+                rejected = Some(*package);
+                break;
+            }
         }
         // A sweep that checked nothing and failed nothing has
         // nothing to report: an empty package list, or specs with
@@ -1140,6 +1154,7 @@ impl<'a> Watcher<'a> {
                 verdict,
                 notes,
             },
+            rejected,
         )
     }
 }
