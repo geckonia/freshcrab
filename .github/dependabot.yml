@@ -16,8 +16,10 @@
 # pin check only (Dependabot's docker ecosystem scans files named
 # `Dockerfile`, not `Containerfile`).
 # The Dockerfile tool-version ARGs are invisible to Dependabot;
-# scripts/check-tool-pins.py in the weekly freshness workflow fails
-# when a registry carries a newer release than a pin.
+# the weekly tool-pin-bump workflow bumps pins that are behind
+# their registry (scripts/check-tool-pins.py --fix), and the same
+# script in the weekly freshness workflow fails when a pin differs
+# from its registry's latest release.
 
 version: 2
 updates:

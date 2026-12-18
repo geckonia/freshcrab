@@ -45,6 +45,12 @@ jobs:
       # parser regression fails fast instead of after the Rust suite.
       - name: Run the Pico CSS freshness check tests
         run: python3 scripts/check-pico-version-test.py
+      # The tool-pin check/bump script is Python, not Rust: its
+      # tests run here too - before the toolchain install - so a
+      # pin-bump regression fails fast instead of after the Rust
+      # suite.
+      - name: Run the tool-pin check tests
+        run: python3 scripts/check-tool-pins-test.py
       - uses: geckonia/shared-ci-actions/rust-checks@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
         with:
           toolchain: stable

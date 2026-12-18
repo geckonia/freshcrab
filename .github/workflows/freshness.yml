@@ -13,7 +13,10 @@
 #     fixed-release base-image digest behind the upstream image, or
 #     a digest reappearing on the rolling Tumbleweed base
 #     (`scripts/check-tool-pins.py`, run last so its known-red
-#     declared pins never mask the audit checks above).
+#     declared pins never mask the audit checks above). Behind
+#     pins are bumped by the weekly tool-pin-bump workflow; this
+#     check stays red until that PR merges, and for ahead
+#     declared pins until publication lands.
 #
 # Separate from test.yml: a freshness failure does not block
 # feature PRs. It is visible (README badge) and fails while a
