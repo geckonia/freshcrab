@@ -464,9 +464,14 @@ jobs:
 
   # Opens the post-release development bump (X.Y.Z -> X.Y.(Z+1)) as a PR
   # with auto-merge on, so main stops carrying the shipped version as
-  # soon as the release is out. The PR still needs its human approval,
-  # and CI on a bot-opened PR waits for a maintainer's "Approve and run
-  # workflows". Lives here rather than in a workflow triggered by the
+  # soon as the release is out. The PR still needs its human approval.
+  # The bump branch is pushed and the PR opened with
+  # secrets.SKILL_TAG_BUMP_PAT (the same fine-grained PAT as skill-tag-bump and lockfile-refresh:
+  # contents:write and pull-requests:write on this repo): a PR opened
+  # with GITHUB_TOKEN starts no workflows without maintainer approval,
+  # so CI would not run by default and auto-merge would stall. Events
+  # the PAT creates trigger workflows. Lives here rather than in a
+  # workflow triggered by the
   # release event, because events the GITHUB_TOKEN creates start no other
   # workflow. A failure leaves the published release as it is: re-running
   # the job updates the same branch and PR.
@@ -475,10 +480,19 @@ jobs:
     needs: [check-version, release, publish-crates-io]
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    # Least privilege: every write authenticates with the PAT, so
+    # GITHUB_TOKEN needs read only.
     permissions:
-      contents: write
-      pull-requests: write
+      contents: read
     steps:
+      - name: Check bump token is configured
+        env:
+          BUMP_TOKEN: ${{ secrets.SKILL_TAG_BUMP_PAT }}
+        run: |
+          if [ -z "${BUMP_TOKEN}" ]; then
+            echo "::error::secrets.SKILL_TAG_BUMP_PAT is not set. Create a fine-grained PAT with contents:write and pull-requests:write on ${{ github.repository }} and store it as SKILL_TAG_BUMP_PAT."
+            exit 1
+          fi
       - name: Compute the next development version
         id: next
         env:
@@ -493,8 +507,11 @@ jobs:
             echo "::error::released version $RELEASED is not a bare X.Y.Z" >&2
             exit 1
           fi
-      # No stored token: the build scripts below run third-party code. The
-      # push authenticates through gh's credential helper from GH_TOKEN.
+      # No token input: checkout fetches with GITHUB_TOKEN
+      # (contents:read is enough), so the write-scoped PAT never
+      # reaches this third-party action or the build scripts below.
+      # The push authenticates later through gh's credential helper
+      # from GH_TOKEN.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: steps.next.outputs.next
         with:
@@ -539,7 +556,9 @@ jobs:
       - name: Open the bump PR with auto-merge
         if: steps.current.outputs.bump
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # PAT, not GITHUB_TOKEN: the PR this opens must trigger CI
+          # by default (see the job comment above).
+          GH_TOKEN: ${{ secrets.SKILL_TAG_BUMP_PAT }}
           NEXT: ${{ steps.next.outputs.next }}
           RELEASED: ${{ needs.check-version.outputs.version }}
         run: |
