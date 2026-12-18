@@ -66,6 +66,9 @@ fn test_instance() -> Instance {
             token: "test".to_string(),
         }),
         obs_error: None,
+        devel_gitea_credentials: Some(Credentials::Bearer {
+            token: "test".to_string(),
+        }),
         gitea_error: None,
     }
 }

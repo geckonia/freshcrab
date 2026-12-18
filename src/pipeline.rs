@@ -11536,6 +11536,7 @@ mod discovery_tests {
                 obs_credentials: None,
                 gitea_credentials: None,
                 obs_error: None,
+                devel_gitea_credentials: None,
                 gitea_error: None,
             }],
             unscannable: vec![(
@@ -11851,6 +11852,7 @@ mod discovery_tests {
                 token: "test-token".to_string(),
             }),
             obs_error: None,
+            devel_gitea_credentials: None,
             gitea_error: None,
         }
     }
@@ -11866,6 +11868,7 @@ mod discovery_tests {
             }),
             gitea_credentials: None,
             obs_error: None,
+            devel_gitea_credentials: None,
             gitea_error: None,
         }
     }
@@ -12311,6 +12314,7 @@ mod discovery_tests {
                     }),
                     gitea_credentials: None,
                     obs_error: None,
+                    devel_gitea_credentials: None,
                     gitea_error: None,
                 },
                 Instance {
@@ -12322,6 +12326,7 @@ mod discovery_tests {
                         token: "test-token".to_string(),
                     }),
                     obs_error: None,
+                    devel_gitea_credentials: None,
                     gitea_error: None,
                 },
             ],
@@ -12422,6 +12427,7 @@ mod discovery_tests {
                     }),
                     gitea_credentials: None,
                     obs_error: None,
+                    devel_gitea_credentials: None,
                     gitea_error: None,
                 },
                 Instance {
@@ -12433,6 +12439,7 @@ mod discovery_tests {
                         token: "token".to_string(),
                     }),
                     obs_error: None,
+                    devel_gitea_credentials: None,
                     gitea_error: None,
                 },
             ],
@@ -12511,6 +12518,7 @@ mod discovery_tests {
                     }),
                     gitea_credentials: None,
                     obs_error: None,
+                    devel_gitea_credentials: None,
                     gitea_error: None,
                 },
                 Instance {
@@ -12522,6 +12530,7 @@ mod discovery_tests {
                         token: "token".to_string(),
                     }),
                     obs_error: None,
+                    devel_gitea_credentials: None,
                     gitea_error: None,
                 },
             ],
@@ -13807,6 +13816,7 @@ mod discovery_tests {
                     }),
                     gitea_credentials: None,
                     obs_error: None,
+                    devel_gitea_credentials: None,
                     gitea_error: None,
                 },
                 Instance {
@@ -13818,6 +13828,7 @@ mod discovery_tests {
                         token: "token".to_string(),
                     }),
                     obs_error: None,
+                    devel_gitea_credentials: None,
                     gitea_error: None,
                 },
                 Instance {
@@ -13829,6 +13840,7 @@ mod discovery_tests {
                         token: "token".to_string(),
                     }),
                     obs_error: None,
+                    devel_gitea_credentials: None,
                     gitea_error: None,
                 },
             ],
@@ -14052,6 +14064,7 @@ mod discovery_tests {
                 }),
                 gitea_credentials: None,
                 obs_error: None,
+                devel_gitea_credentials: None,
                 gitea_error: None,
             }],
             unscannable: Vec::new(),
@@ -14116,6 +14129,7 @@ mod discovery_tests {
                 }),
                 gitea_credentials: None,
                 obs_error: None,
+                devel_gitea_credentials: None,
                 gitea_error: None,
             }],
             unscannable: Vec::new(),
@@ -14177,6 +14191,7 @@ mod discovery_tests {
                 }),
                 gitea_credentials: None,
                 obs_error: None,
+                devel_gitea_credentials: None,
                 gitea_error: None,
             }],
             unscannable: Vec::new(),
@@ -14230,6 +14245,7 @@ mod discovery_tests {
                     obs_credentials: None,
                     gitea_credentials: None,
                     obs_error: None,
+                    devel_gitea_credentials: None,
                     gitea_error: None,
                 },
                 Instance {
@@ -14242,6 +14258,7 @@ mod discovery_tests {
                     }),
                     gitea_credentials: None,
                     obs_error: None,
+                    devel_gitea_credentials: None,
                     gitea_error: None,
                 },
             ],
@@ -16632,6 +16649,7 @@ mod gate_tests {
                 obs_credentials: None,
                 gitea_credentials: None,
                 obs_error: None,
+                devel_gitea_credentials: None,
                 gitea_error: None,
             },
             Instance {
@@ -16641,6 +16659,7 @@ mod gate_tests {
                 obs_credentials: None,
                 gitea_credentials: None,
                 obs_error: None,
+                devel_gitea_credentials: None,
                 gitea_error: None,
             },
         ];

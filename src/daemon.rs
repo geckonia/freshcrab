@@ -1302,7 +1302,7 @@ fn poll_and_ingest_with_tokens(
                 .and_then(|obs| {
                     crate::obs_gateway::with_devel_gitea_credentials(
                         obs,
-                        instance.gitea_credentials.as_ref(),
+                        instance.devel_gitea_credentials.as_ref(),
                     )
                 }) {
                 Ok(obs) => {
@@ -3173,6 +3173,7 @@ mod tests {
             obs_credentials: None,
             gitea_credentials: None,
             obs_error: None,
+            devel_gitea_credentials: None,
             gitea_error: None,
         };
         assert_eq!(
@@ -3188,6 +3189,7 @@ mod tests {
             obs_credentials: None,
             gitea_credentials: None,
             obs_error: None,
+            devel_gitea_credentials: None,
             gitea_error: None,
         };
         assert_eq!(
@@ -3212,6 +3214,7 @@ mod tests {
             obs_credentials: None,
             gitea_credentials: None,
             obs_error: None,
+            devel_gitea_credentials: None,
             gitea_error: None,
         };
         assert_eq!(
@@ -3228,6 +3231,7 @@ mod tests {
             obs_credentials: None,
             gitea_credentials: None,
             obs_error: None,
+            devel_gitea_credentials: None,
             gitea_error: None,
         };
         assert_eq!(
@@ -3265,6 +3269,7 @@ mod tests {
             obs_credentials: None,
             gitea_credentials: None,
             obs_error: None,
+            devel_gitea_credentials: None,
             gitea_error: None,
         };
         assert_eq!(

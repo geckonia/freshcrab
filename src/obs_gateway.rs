@@ -94,24 +94,26 @@ pub(crate) fn no_obs_client_error(instance: &str) -> GeectlError {
     )
 }
 
-/// Inject an instance's already-resolved Gitea credentials into
-/// its OBS client for the Factory devel-packages index read:
-/// geectl 0.4.2 reads that index as an authenticated Gitea raw
-/// read on src.opensuse.org and refuses `MissingCredentials`
-/// when no token is injected and none resolves from the
-/// environment and config file at consult time. The instance
-/// model is dual-host — one alias carries both the OBS and the
-/// Gitea credential — so the instance's Gitea Bearer token is
-/// the index token; injecting it here means the read presents
-/// the credential the caller resolved for this instance, never
-/// a second resolution that could pick another instance's.
+/// Inject an instance's recorded devel-packages credentials
+/// into its OBS client for the Factory devel-packages index
+/// read: geectl 0.4.2 reads that index as an authenticated
+/// Gitea raw read on src.opensuse.org. The caller passes only
+/// `Instance::devel_gitea_credentials` — the token enumeration
+/// proved belongs to src.opensuse.org (the dual-host account:
+/// production OBS host, src.opensuse.org as the configured
+/// Gitea default) — never the instance's raw Gitea
+/// credentials, whose host may be another Gitea server; a
+/// token for another host is never forwarded to the index.
 /// Only a Bearer token can authenticate the Gitea API: any
-/// other shape (or none) leaves the client uninjected, so the
-/// OBS arm still builds and the index read fails closed at
-/// consult time instead of the whole client failing to build.
-/// A foreign OBS base never fetches the index, so the injected
-/// token is never presented there.
-pub(crate) fn with_devel_gitea_credentials<'a>(
+/// other shape (or none) leaves the client uninjected. The
+/// index read then resolves strictly at consult time in
+/// geectl, scoped to src.opensuse.org with the same dual-host
+/// pairing: a token configured for that host succeeds;
+/// without one, a plain token configured for another Gitea
+/// default refuses `CredentialsNotForwarded`, and with no
+/// plain token either the read refuses `MissingCredentials`.
+/// A foreign OBS base never fetches the index.
+pub fn with_devel_gitea_credentials<'a>(
     obs: ObsClient<'a>,
     gitea: Option<&geectl::auth::Credentials>,
 ) -> Result<ObsClient<'a>, GeectlError> {
@@ -1818,9 +1820,10 @@ mod tests {
         use crate::http::FakeHttpClient;
         use geectl::auth::Credentials;
         // Only a Bearer token authenticates the Gitea index read:
-        // a Basic pair (or no Gitea credential at all) must not
-        // fail the OBS client build — the index read fails
-        // closed at consult time, the OBS arm still serves.
+        // a Basic pair (or no recorded devel credential at all)
+        // must not fail the OBS client build — the OBS arm still
+        // serves, and the index read resolves strictly at
+        // consult time in geectl.
         let http = FakeHttpClient::new();
         for gitea in [
             None,
