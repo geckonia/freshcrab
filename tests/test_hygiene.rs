@@ -11,7 +11,7 @@
 //! geectl's parsing. The one exception is the `job_history` order
 //! contract test: the sustained check trusts geectl's newest-first
 //! order, so that contract is pinned here through the real client
-//! (fail-first: red until geectl 0.3.0, see the test).
+//! (see the test).
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -366,15 +366,13 @@ fn obsolete_sweep_fails_loudly_on_target_server_error() {
 
 #[test]
 fn job_history_returns_newest_first() {
-    // Fail-first (geectl #489, fixed in #490): `job_history` must return entries
-    // newest-first — endtime descending, entries without an endtime
-    // last. The sustained check trusts that order, so the contract
-    // is pinned here through the real client, over a canned wire
-    // document whose endtimes interleave (jobs from concurrent
-    // workers): a plain reversal of the wire order does not put the
-    // newest job first. This test fails against geectl 0.2.3 (which
-    // reverses) and goes green when freshcrab bumps to geectl 0.3.0;
-    // the PR stays red until then.
+    // `job_history` must return entries newest-first — endtime
+    // descending, entries without an endtime last. The sustained
+    // check trusts that order, so the contract is pinned here
+    // through the real client, over a canned wire document whose
+    // endtimes interleave (jobs from concurrent workers): a plain
+    // reversal of the wire order does not put the newest job
+    // first.
     let http = FakeHttpClient::new().with(
         &jobhist_url(PROJECT, "openSUSE_Leap_15.6", "x86_64", "foo"),
         "<jobhistlist>\

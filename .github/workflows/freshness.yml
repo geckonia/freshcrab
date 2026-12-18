@@ -9,12 +9,10 @@
 #   - a Pico CSS pin that is no longer the npm latest
 #     (scripts/check-pico-version.py).
 #
-# This workflow is separate from test.yml on purpose: a freshness
-# failure does not block feature PRs. But it is visible (README badge)
-# and it stays red until the Dependabot PR is merged (for the Pico
-# CSS pin, which Dependabot cannot see, until the pin is bumped by
-# hand). The repo is kept
-# green by merging Dependabot PRs promptly, not by relaxing the checks.
+# Separate from test.yml: a freshness failure does not block
+# feature PRs. It is visible (README badge) and fails while a
+# dependency is outdated or the Pico CSS pin is stale; the pin
+# is bumped by hand, Dependabot cannot see it.
 # If a check turns out too noisy in practice, it is relaxed deliberately
 # in a PR with a reason — never silently.
 
