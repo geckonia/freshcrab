@@ -1105,13 +1105,16 @@ live in the daemon alone, so the dashboard unit is secret-less.
   so a seeded state never 503s mid-publish. `freshcrab-ui`
   (`--daemon-url`, default `http://127.0.0.1:8081`; `--bind` /
   `--port`, defaults `127.0.0.1` / `8080`) fetches `/api/state`
-  per page (plus `/api/worker-log` on the item page) and proxies
+  per page (plus `/api/entry-view` and `/api/worker-log` on the
+  item page) and proxies
   `/api/*` to the daemon. Daemon down, it serves the last fetched
   snapshot under a stale banner, or a 503 unreachable page naming
   the daemon URL when nothing was ever fetched; proxied `/api/*`
-  answers 503 JSON. An `api_version` mismatch is an unreachable
-  page naming the mismatch — the wire contract is
-  `crates/freshcrab-api`, versioned, with no compatibility shim.
+  answers 503 JSON. An `api_version` mismatch is treated like
+  an unreachable daemon — stale snapshot under a banner naming
+  the mismatch, or the 503 page when nothing was ever fetched
+  — the wire contract is `crates/freshcrab-api`, versioned,
+  with no compatibility shim.
   One request per connection, no keep-alive, at both hops. The
   image exposes no port and chooses no network: the shipped
   Quadlet units run on the host network, so the dashboard binds
@@ -1119,14 +1122,17 @@ live in the daemon alone, so the dashboard unit is secret-less.
   address. A published port cannot reach a loopback-bound server;
   on a bridge network instead, bind the daemon API and the UI to
   the container interface (`api_bind: 0.0.0.0`, `--bind 0.0.0.0`)
-  and publish the dashboard port. `ui_bind`/`ui_port` in the
+  and publish the dashboard port — that topology is read-only:
+  neither mutation hop sees a loopback peer there, so mutations
+  answer 403 (see Auth below). `ui_bind`/`ui_port` in the
   daemon config are deprecated and ignored for one release (one
   startup warning naming them); the dashboard bind is the
   UI process's own flags now.
 - Routes: the UI serves `GET /` (the dashboard page), `GET
   /item?...`, `GET /budget`, and `GET /activity` as HTML, and
   proxies `/api/*` verbatim. The daemon serves `GET /api/state`,
-  `GET /api/worker-log`, `GET /api/queue` (the list as JSON),
+  `GET /api/entry-view`, `GET /api/worker-log`, `GET /api/queue`
+  (the list as JSON),
   `GET /api/item?...`, `GET /api/budget` (the budget panel as
   JSON), `GET /api/activity`, `POST /api/priority` (the priority
   mutation), and `POST /api/decide` / `POST /api/review-decide`
@@ -1196,7 +1202,11 @@ live in the daemon alone, so the dashboard unit is secret-less.
   the daemon API — the same trust boundary as the container's
   shell. Mutations are loopback-only at both hops (the UI edge
   and the daemon re-checks its own peer; no forwarded-for header
-  is trusted anywhere); there is no token. Anything else is
+  is trusted anywhere); there is no token. That makes the
+  bridge/container-network deployment read-only — mutations
+  403 at the first non-loopback hop — until an auth model for
+  that topology is decided; shared loopback (host networking,
+  one namespace) is the supported mutation topology. Anything else is
   refused with 403 and logged. A non-loopback bind logs a warning
   at startup: neither surface has authentication, so anyone who
   can reach it can read the queue.

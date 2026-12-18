@@ -497,6 +497,7 @@ dependencies = [
  "freshcrab-api",
  "serde",
  "serde_json",
+ "url",
 ]
 
 [[package]]

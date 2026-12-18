@@ -30,9 +30,9 @@ required-features = ["gen"]
 
 [features]
 gen = ["dep:clap_complete", "dep:clap_mangen"]
-# Test seam: the pinned test clock, for the freshcrab-ui
-# crate's rendering tests (they link this lib without
-# cfg(test)). Never enabled by a shipped binary.
+# Test seam: the pinned test clock (src/observer.rs), enabled
+# only by freshcrab-ui dev-dependencies; no shipped binary
+# enables it.
 test-clock = []
 
 [dependencies]

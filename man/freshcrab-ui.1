@@ -1,0 +1,27 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH freshcrab-ui 1  "freshcrab-ui 0.1.5" 
+.SH NAME
+freshcrab\-ui \- Web dashboard for the freshcrab daemon, served from its JSON API
+.SH SYNOPSIS
+\fBfreshcrab\-ui\fR [\fB\-\-daemon\-url\fR] [\fB\-\-bind\fR] [\fB\-\-port\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fB\-V\fR|\fB\-\-version\fR] 
+.SH DESCRIPTION
+Web dashboard for the freshcrab daemon, served from its JSON API
+.SH OPTIONS
+.TP
+\fB\-\-daemon\-url\fR \fI<DAEMON_URL>\fR [default: http://127.0.0.1:8081]
+Daemon API base URL (http://host:port)
+.TP
+\fB\-\-bind\fR \fI<BIND>\fR [default: 127.0.0.1]
+Bind address for the dashboard (IP literal)
+.TP
+\fB\-\-port\fR \fI<PORT>\fR [default: 8080]
+Port for the dashboard
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+\fB\-V\fR, \fB\-\-version\fR
+Print version
+.SH VERSION
+v0.1.5

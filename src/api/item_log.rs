@@ -182,17 +182,14 @@ pub fn handle_initial(snapshot: &QueueSnapshot, request: &super::HttpRequest) ->
     }) else {
         return Response::json(&Option::<WorkerLogPageDto>::None);
     };
-    Response::json(&initial_page(snapshot, entry))
+    Response::json(&initial_page(entry))
 }
 
 /// The initial worker-activity page for one entry as a DTO:
 /// the page the item page renders first, or `None` for every
 /// no-page case (invalid run id, a lock with no spawn, or no
 /// finished sample for the entry).
-pub fn initial_page(
-    _snapshot: &QueueSnapshot,
-    entry: &crate::queue::QueueEntry,
-) -> Option<WorkerLogPageDto> {
+pub fn initial_page(entry: &crate::queue::QueueEntry) -> Option<WorkerLogPageDto> {
     page(
         &worker_log::samples(),
         None,

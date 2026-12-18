@@ -656,24 +656,28 @@ pub fn days_in_month(year: u32, month: u32) -> u32 {
 // `crate::queue::now_iso`), and `crate::review_queue::now_iso`
 // — returns the pinned instant instead of reading the system
 // clock, so the test's reads and the code under test's reads
-// cannot straddle a midnight boundary. Test-only: production
-// always reads the clock.
+// cannot straddle a midnight boundary. No shipped binary
+// enables the `test-clock` feature; it exists so the
+// freshcrab-ui integration tests can pin the clock through
+// the public lib (workspace test builds feature-unify it
+// into the root lib, which is why the seam is cfg-gated
+// rather than test-only).
 #[cfg(any(test, feature = "test-clock"))]
 thread_local! {
     static PINNED_NOW: std::cell::Cell<Option<u64>> =
         const { std::cell::Cell::new(None) };
 }
 
-// Test-only: seconds the pinned clock advances on every
+// Seconds the pinned clock advances on every
 // `today_utc()` read while armed. Zero (the default) pins the
 // clock still, as before.
-#[cfg(any(test, feature = "test-clock"))]
+#[cfg(test)]
 thread_local! {
     static PINNED_TICK_SECS: std::cell::Cell<u64> =
         const { std::cell::Cell::new(0) };
 }
 
-// Test-only: seconds the pinned clock advances on every
+// Seconds the pinned clock advances on every
 // `now_unix()` read while armed. Zero (the default) pins the
 // clock still, as before. Separate from `PINNED_TICK_SECS`
 // (which ticks `today_utc()` reads): the observer's check and
@@ -716,17 +720,18 @@ pub(crate) fn advance_pinned_epoch_tick() {
 /// midnight boundary can fall between them. The pin lifts when the
 /// guard drops at the end of the test.
 #[cfg(any(test, feature = "test-clock"))]
-#[allow(dead_code)]
+#[doc(hidden)]
 pub struct PinnedToday {
     prev: Option<u64>,
+    #[cfg(test)]
     today: (u32, u32, u32),
 }
 
 #[cfg(any(test, feature = "test-clock"))]
-#[allow(dead_code)]
 impl PinnedToday {
     /// Pin the current instant for this test.
-    pub fn pin() -> Self {
+    #[cfg(test)]
+    pub(crate) fn pin() -> Self {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -734,6 +739,7 @@ impl PinnedToday {
         let prev = PINNED_NOW.with(|pinned| pinned.replace(Some(now)));
         Self {
             prev,
+            #[cfg(test)]
             today: civil_from_days((now / 86_400) as i64),
         }
     }
@@ -742,7 +748,8 @@ impl PinnedToday {
     /// clock: the regression test for the injection itself. The
     /// pinned instant is that date at noon UTC, so the epoch
     /// readers agree with the date.
-    pub fn pin_at(today: (u32, u32, u32)) -> Self {
+    #[cfg(test)]
+    pub(crate) fn pin_at(today: (u32, u32, u32)) -> Self {
         let date = time::Date::from_calendar_date(
             today.0 as i32,
             time::Month::try_from(today.1 as u8).expect("valid pinned month"),
@@ -752,7 +759,11 @@ impl PinnedToday {
         let days = date.to_julian_day() - UNIX_EPOCH_JULIAN_DAY;
         let now = (days as i64 * 86_400 + 43_200) as u64;
         let prev = PINNED_NOW.with(|pinned| pinned.replace(Some(now)));
-        Self { prev, today }
+        Self {
+            prev,
+            #[cfg(test)]
+            today,
+        }
     }
 
     /// Pin one fixed instant for this test, as epoch seconds: a
@@ -761,6 +772,7 @@ impl PinnedToday {
         let prev = PINNED_NOW.with(|pinned| pinned.replace(Some(now)));
         Self {
             prev,
+            #[cfg(test)]
             today: civil_from_days((now / 86_400) as i64),
         }
     }
@@ -772,6 +784,7 @@ impl PinnedToday {
     /// about today. Test helpers that stamp the day use this
     /// so the pin is their own contract, not the caller's.
     /// Returns `None` when a pin was already active.
+    #[cfg(test)]
     pub(crate) fn pin_unless_pinned() -> Option<Self> {
         if PINNED_NOW.with(|pinned| pinned.get()).is_some() {
             return None;
@@ -779,6 +792,7 @@ impl PinnedToday {
         Some(Self::pin())
     }
 
+    #[cfg(test)]
     pub(crate) fn today(&self) -> (u32, u32, u32) {
         self.today
     }
@@ -796,22 +810,20 @@ impl Drop for PinnedToday {
 /// between the capture and a later read inside one call, so the
 /// test discriminates a fix that captures today once from code
 /// that re-reads it. The step lifts when the guard drops.
-#[cfg(any(test, feature = "test-clock"))]
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) struct PinnedTick {
     prev: u64,
 }
 
-#[cfg(any(test, feature = "test-clock"))]
-#[allow(dead_code)]
+#[cfg(test)]
 impl PinnedTick {
-    pub fn arm(step: u64) -> Self {
+    pub(crate) fn arm(step: u64) -> Self {
         let prev = PINNED_TICK_SECS.with(|tick| tick.replace(step));
         Self { prev }
     }
 }
 
-#[cfg(any(test, feature = "test-clock"))]
+#[cfg(test)]
 impl Drop for PinnedTick {
     fn drop(&mut self) {
         PINNED_TICK_SECS.with(|tick| tick.set(self.prev));
@@ -826,13 +838,12 @@ impl Drop for PinnedTick {
 /// drops. The today-tick (`PinnedTick`) is untouched — see the
 /// `PINNED_EPOCH_TICK_SECS` note above.
 #[cfg(any(test, feature = "test-clock"))]
-#[allow(dead_code)]
+#[doc(hidden)]
 pub struct PinnedEpochTick {
     prev: u64,
 }
 
 #[cfg(any(test, feature = "test-clock"))]
-#[allow(dead_code)]
 impl PinnedEpochTick {
     pub fn arm(step: u64) -> Self {
         let prev = PINNED_EPOCH_TICK_SECS.with(|tick| tick.replace(step));
@@ -854,9 +865,12 @@ pub fn today_utc() -> (u32, u32, u32) {
         // A ticking pin advances after each read, so a test can
         // put a midnight boundary between two reads inside one
         // call — the inter-read race a captured today closes.
-        let tick = PINNED_TICK_SECS.with(|tick| tick.get());
-        if tick > 0 {
-            PINNED_NOW.with(|pinned| pinned.set(Some(now + tick)));
+        #[cfg(test)]
+        {
+            let tick = PINNED_TICK_SECS.with(|tick| tick.get());
+            if tick > 0 {
+                PINNED_NOW.with(|pinned| pinned.set(Some(now + tick)));
+            }
         }
         return civil_from_days((now / 86_400) as i64);
     }

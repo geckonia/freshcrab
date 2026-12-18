@@ -2928,6 +2928,9 @@ pub struct LastCycleDispatch {
 /// different generations; the review queue (`ReviewQueue`) is a view
 /// over the records in this store, not a second file.
 pub struct Queue {
+    /// Progress hook the daemon installs; public only so the
+    /// freshcrab-ui integration tests can clear it.
+    #[doc(hidden)]
     pub on_progress: Option<ProgressHook>,
     path: String,
     pub(crate) staged_comparison: Option<crate::filing_diff::Record>,

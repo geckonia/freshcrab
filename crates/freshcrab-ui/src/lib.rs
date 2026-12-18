@@ -10,9 +10,19 @@
 //! unreachable, HTML routes render the last successful state
 //! under a stale banner, or a 503 unreachable page naming the
 //! daemon URL when no state was ever fetched; proxied `/api/*`
-//! answers 503 JSON. An `api_version` mismatch renders the
-//! unreachable page with the mismatch named rather than a
-//! shape this build does not understand.
+//! answers 503 JSON. An `api_version` mismatch is treated like
+//! an unreachable daemon: the stale cache renders under a
+//! banner naming the mismatch, or the 503 unreachable page
+//! when no state was ever fetched — never a shape this build
+//! does not understand.
+//!
+//! Mutations require a loopback peer at this edge and again
+//! at the daemon, so they work only when browser, UI, and
+//! daemon share loopback (same host or network namespace,
+//! e.g. host networking). On a bridge/container network the
+//! deployment is read-only: mutations answer 403 at the
+//! first non-loopback hop. There is no token; an auth model
+//! for that topology is undecided.
 
 pub mod webui;
 
@@ -26,7 +36,7 @@ use freshcrab::api::{
     parse_query, read_request, sanitize_for_log, HttpRequest, ParseError, Response,
     CONNECTION_TIMEOUT_SECS,
 };
-use freshcrab_api::{ApiVersionDto, StateDto, WorkerLogPageDto, API_VERSION};
+use freshcrab_api::{ApiVersionDto, EntryViewDto, StateDto, WorkerLogPageDto, API_VERSION};
 
 /// The daemon API endpoint the UI talks to: an `http://` base
 /// URL with a host (IP literal or name, resolved per request)
@@ -40,53 +50,102 @@ pub struct DaemonUrl {
 
 impl DaemonUrl {
     pub fn parse(raw: &str) -> Result<Self, String> {
-        let rest = raw
-            .strip_prefix("http://")
-            .ok_or_else(|| format!("daemon URL must start with http://, got {raw:?}"))?;
-        let authority = rest.strip_suffix('/').unwrap_or(rest);
-        if authority.is_empty() || authority.contains(['/', '?', '#', '@', ' ', '\\']) {
+        // Refuse non-canonical forms loudly: `url` normalizes
+        // whitespace/control/backslash and scheme-slash
+        // variants, and the explicit-port scan below reads the
+        // raw authority, so accepting them could silently
+        // remap an explicit `:80` to the default port.
+        if raw
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+            || !raw
+                .get(..7)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+            || raw[7..].starts_with('/')
+        {
             return Err(format!(
-                "daemon URL must be http://host:port with no path, got {raw:?}"
+                "daemon URL must be canonical http://host:port, got {raw:?}"
             ));
         }
-        // [v6]:port or host:port or host (default API port).
-        let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
-            let (host, tail) = rest
-                .split_once(']')
-                .ok_or_else(|| format!("daemon URL has an unclosed [host], got {raw:?}"))?;
-            let port = match tail.strip_prefix(':') {
-                Some(port) => port
-                    .parse::<u16>()
-                    .map_err(|_| format!("daemon URL port is not a port, got {raw:?}"))?,
-                None if tail.is_empty() => 8081,
-                None => return Err(format!("daemon URL is malformed, got {raw:?}")),
-            };
-            (host.to_string(), port)
-        } else if let Some((host, port)) = authority.rsplit_once(':') {
-            if host.contains(':') {
-                return Err(format!(
-                    "daemon URL IPv6 hosts need [brackets], got {raw:?}"
-                ));
-            }
-            (
-                host.to_string(),
-                port.parse::<u16>()
-                    .map_err(|_| format!("daemon URL port is not a port, got {raw:?}"))?,
-            )
-        } else {
-            (authority.to_string(), 8081)
+        let url = url::Url::parse(raw)
+            .map_err(|e| format!("daemon URL is not a valid URL ({e}), got {raw:?}"))?;
+        if url.scheme() != "http" {
+            return Err(format!("daemon URL must start with http://, got {raw:?}"));
+        }
+        if !url.username().is_empty()
+            || url.password().is_some()
+            || !matches!(url.path(), "" | "/")
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(format!(
+                "daemon URL must be http://host:port with no path, query, or userinfo, got {raw:?}"
+            ));
+        }
+        let host = url
+            .host_str()
+            .filter(|host| !host.is_empty())
+            .ok_or_else(|| format!("daemon URL needs a host, got {raw:?}"))?;
+        // `url` normalizes IPv4 shorthand (127.1) and
+        // percent-encoded hosts; an IPv6 host comes back
+        // bracketed, store it bare.
+        let host = host
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(host)
+            .to_string();
+        // WHATWG URL accepts underscore hosts; a daemon host
+        // is an IP literal or LDH labels, nothing else.
+        if host.parse::<IpAddr>().is_err()
+            && !host
+                .strip_suffix('.')
+                .unwrap_or(&host)
+                .split('.')
+                .all(|label| {
+                    !label.is_empty()
+                        && !label.starts_with('-')
+                        && !label.ends_with('-')
+                        && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                })
+        {
+            return Err(format!("daemon URL host is not a valid host, got {raw:?}"));
+        }
+        // `url.port()` is None for the scheme-default port, so
+        // an explicit `:80` would silently remap to 8081 under
+        // unwrap_or: detect an explicit port in the authority
+        // and honour it.
+        let authority = raw
+            .split_once("://")
+            .map(|(_, rest)| rest)
+            .unwrap_or(raw)
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or("");
+        let authority = authority.rsplit('@').next().unwrap_or(authority);
+        let explicit_port = authority
+            .rsplit_once(':')
+            .filter(|(host_part, _)| !host_part.contains('[') || host_part.contains(']'))
+            .and_then(|(_, port)| port.parse::<u16>().ok());
+        let port = match (url.port(), explicit_port) {
+            (Some(port), _) => port,
+            (None, Some(port)) => port,
+            (None, None) => 8081,
         };
-        if host.is_empty() || port == 0 {
-            return Err(format!("daemon URL needs a host and a port, got {raw:?}"));
+        if port == 0 {
+            return Err(format!("daemon URL needs a port, got {raw:?}"));
         }
         Ok(Self { host, port })
     }
 
     pub fn display(&self) -> String {
+        format!("http://{}:{}", self.host_header(), self.port)
+    }
+
+    fn host_header(&self) -> String {
         if self.host.contains(':') {
-            format!("http://[{}]:{}", self.host, self.port)
+            format!("[{}]", self.host)
         } else {
-            format!("http://{}:{}", self.host, self.port)
+            self.host.clone()
         }
     }
 
@@ -148,12 +207,20 @@ fn daemon_request(
     content_type: Option<&str>,
     body: &[u8],
 ) -> std::io::Result<RawResponse> {
+    if let Some(content_type) = content_type {
+        if content_type.chars().any(|c| c.is_control()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "content type contains control characters",
+            ));
+        }
+    }
     let mut stream = daemon.connect()?;
     stream.set_read_timeout(Some(Duration::from_secs(CONNECTION_TIMEOUT_SECS)))?;
     stream.set_write_timeout(Some(Duration::from_secs(CONNECTION_TIMEOUT_SECS)))?;
     let mut head = format!(
         "{method} {target} HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\nContent-Length: {}\r\n",
-        daemon.host,
+        daemon.host_header(),
         daemon.port,
         body.len()
     );
@@ -167,9 +234,18 @@ fn daemon_request(
     let mut raw = Vec::new();
     // The state DTO carries the whole queue; bound the read so a
     // broken daemon cannot make the UI buffer without limit.
+    // One byte past the cap proves overflow instead of silently
+    // truncating into a parse failure.
+    const MAX_RESPONSE: u64 = 64 * 1024 * 1024;
     Read::by_ref(&mut stream)
-        .take(64 * 1024 * 1024)
+        .take(MAX_RESPONSE + 1)
         .read_to_end(&mut raw)?;
+    if raw.len() as u64 > MAX_RESPONSE {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "daemon response exceeds the 64 MiB cap",
+        ));
+    }
     parse_raw_response(&raw)
 }
 
@@ -199,12 +275,23 @@ fn parse_raw_response(raw: &[u8]) -> std::io::Result<RawResponse> {
             if name.eq_ignore_ascii_case("content-type") {
                 content_type = value.trim().to_string();
             } else if name.eq_ignore_ascii_case("content-length") {
-                content_length = value.trim().parse().ok();
+                content_length = Some(
+                    value
+                        .trim()
+                        .parse()
+                        .map_err(|_| bad("daemon response content-length is malformed"))?,
+                );
             }
         }
     }
+    if reason.chars().any(|c| c.is_control()) || content_type.chars().any(|c| c.is_control()) {
+        return Err(bad("daemon response head contains control characters"));
+    }
     let mut body = raw[head_end + 4..].to_vec();
     if let Some(len) = content_length {
+        if body.len() < len {
+            return Err(bad("daemon response body is truncated"));
+        }
         body.truncate(len);
     }
     Ok(RawResponse {
@@ -290,6 +377,31 @@ pub fn fetch_worker_log(
     serde_json::from_slice(&response.body).ok().flatten()
 }
 
+/// Fetch one entry's daemon-computed view (OCR classification
+/// and filing comparison) for the item page. Any failure is
+/// the no-view fallback: the item page renders without those
+/// sections, as it does for a reviewer item. The view is
+/// fetched per item instead of riding in `/api/state`, so a
+/// page fetch never ships every entry's patch and findings.
+pub fn fetch_entry_view(
+    daemon: &DaemonUrl,
+    package: &str,
+    instance: &str,
+    created_at: &str,
+) -> Option<EntryViewDto> {
+    let target = format!(
+        "/api/entry-view?package={}&instance={}&created_at={}",
+        encode_query_value(package),
+        encode_query_value(instance),
+        encode_query_value(created_at)
+    );
+    let response = daemon_request(daemon, "GET", &target, None, &[]).ok()?;
+    if response.status != 200 {
+        return None;
+    }
+    serde_json::from_slice(&response.body).ok().flatten()
+}
+
 /// The UI server's shared state: the daemon endpoint and the
 /// last successfully fetched state, for the stale banner.
 pub struct UiServer {
@@ -348,23 +460,49 @@ impl UiServer {
         state: &StateDto,
         stale_banner: Option<&str>,
     ) -> Response {
-        let worker_log = if request.path == "/item" {
-            self.item_worker_log(request, state)
+        let (worker_log, entry_view) = if request.path == "/item" {
+            (
+                self.item_worker_log(request, state),
+                self.item_entry_view(request, state),
+            )
         } else {
-            None
+            (None, None)
         };
-        let mut response = webui::route_html(request, state, worker_log.as_ref());
+        let mut response =
+            webui::route_html(request, state, worker_log.as_ref(), entry_view.as_ref());
         if let Some(banner) = stale_banner {
-            if let Some(pos) = response.body.find("<main") {
-                if let Some(end) = response.body[pos..].find('>') {
-                    response.body.insert_str(pos + end + 1, banner);
-                }
-            }
+            // Every render carries the banner, including the
+            // 404/400 item pages that have no <main>: a stale
+            // page must never read as live.
+            let at = ["<main", "<body"]
+                .iter()
+                .find_map(|tag| {
+                    response
+                        .body
+                        .find(tag)
+                        .and_then(|pos| response.body[pos..].find('>').map(|end| pos + end + 1))
+                })
+                .unwrap_or(0);
+            response.body.insert_str(at, banner);
         }
         response
     }
 
-    fn item_worker_log(&self, request: &HttpRequest, state: &StateDto) -> Option<WorkerLogPageDto> {
+    fn item_entry_view(&self, request: &HttpRequest, state: &StateDto) -> Option<EntryViewDto> {
+        let entry = self.item_entry(request, state)?;
+        fetch_entry_view(
+            &self.daemon,
+            &entry.package,
+            &entry.instance,
+            &entry.created_at,
+        )
+    }
+
+    fn item_entry<'a>(
+        &self,
+        request: &HttpRequest,
+        state: &'a StateDto,
+    ) -> Option<&'a freshcrab::queue::QueueEntry> {
         let get = |key: &str| {
             request
                 .query
@@ -377,9 +515,13 @@ impl UiServer {
         }
         let package = get("package")?;
         let instance = get("instance").unwrap_or("");
-        let entry = state.snapshot.entries.iter().find(|entry| {
+        state.snapshot.entries.iter().find(|entry| {
             entry.package == package && (instance.is_empty() || entry.instance == instance)
-        })?;
+        })
+    }
+
+    fn item_worker_log(&self, request: &HttpRequest, state: &StateDto) -> Option<WorkerLogPageDto> {
+        let entry = self.item_entry(request, state)?;
         fetch_worker_log(
             &self.daemon,
             &entry.package,

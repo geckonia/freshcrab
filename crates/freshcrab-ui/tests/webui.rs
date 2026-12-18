@@ -70,8 +70,8 @@ fn route_test_with_budget(
                 .iter()
                 .any(|(key, value)| key == "package" && value == &entry.package)
         })
-        .and_then(|entry| item_log::initial_page(snapshot, entry));
-    freshcrab_ui::webui::route_html(request, &state, worker_log.as_ref())
+        .and_then(item_log::initial_page);
+    freshcrab_ui::webui::route_html(request, &state, worker_log.as_ref(), None)
 }
 
 fn route_decide_published_test(

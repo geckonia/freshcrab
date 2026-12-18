@@ -4,8 +4,10 @@
 //! The daemon serves JSON only on `api_bind:api_port` (defaults
 //! `127.0.0.1:8081`; `api_port: 0` disables the listener for a
 //! headless daemon): `GET /api/state` (the published state as one
-//! DTO, see `crate::api_dto`), `GET /api/worker-log` (the item
-//! page's initial worker-activity page), the existing
+//! DTO, see `crate::api_dto`), `GET /api/entry-view` (one
+//! entry's OCR/comparison view for the item page),
+//! `GET /api/worker-log` (the item page's initial
+//! worker-activity page), the existing
 //! `/api/queue`, `/api/item`, `/api/item/log`, `/api/budget` and
 //! `/api/activity` JSON handlers, and the three mutations
 //! (`POST /api/priority`, `/api/decide`, `/api/review-decide`)
@@ -3309,6 +3311,10 @@ fn handle_connection(
                 respond(stream, &response);
                 return;
             }
+            if request.path == "/api/state" && request.method != "GET" {
+                respond(stream, &Response::method_not_allowed(true));
+                return;
+            }
             if request.path == "/api/state" && state.read_published().is_none() {
                 // No per-request take for the state DTO: before
                 // the first publish there is no state to serve.
@@ -3381,41 +3387,64 @@ pub(crate) fn served_entry(entry: &QueueEntry, config: &Config) -> QueueEntry {
     served
 }
 
-/// The daemon-computed per-entry views for the state DTO: OCR
-/// classification from the original entry and the filing
-/// comparison, one per snapshot entry in the same order.
-fn entry_views(snapshot: &QueueSnapshot) -> Vec<EntryViewDto> {
-    snapshot
+/// The daemon-computed view for one entry: OCR classification
+/// from the original entry and the filing comparison.
+fn entry_view(entry: &QueueEntry) -> EntryViewDto {
+    let view = ocr::View::new(entry);
+    let comparison = match crate::filing_diff::view(entry) {
+        crate::filing_diff::View::Current(record) => {
+            ComparisonViewDto::Current(Box::new(record.clone()))
+        }
+        crate::filing_diff::View::Missing { status, reason } => ComparisonViewDto::Missing {
+            status: status.to_string(),
+            reason: reason.to_string(),
+        },
+    };
+    EntryViewDto {
+        package: entry.package.clone(),
+        instance: entry.instance.clone(),
+        ocr: OcrViewDto {
+            verdict: view.verdict.to_string(),
+            binding: view.binding.to_string(),
+            grader: view.grader,
+            tree: view.tree,
+            findings: view.findings,
+            truncated: view.truncated,
+        },
+        comparison,
+    }
+}
+
+/// `GET /api/entry-view?package=&instance=&created_at=`: one
+/// entry's view as `Option<EntryViewDto>` JSON. A generation
+/// that no longer matches answers `null`, never 404, so a
+/// snapshot that advanced between the state fetch and this
+/// fetch yields the no-view fallback instead of another
+/// generation's patch under the older rendered entry.
+fn handle_entry_view(snapshot: &QueueSnapshot, request: &HttpRequest) -> Response {
+    let get = |key: &str| {
+        request
+            .query
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    };
+    let mut seen = std::collections::HashSet::new();
+    if request.query.iter().any(|(key, _)| !seen.insert(key)) {
+        return Response::bad_request(true);
+    }
+    let (Some(package), Some(created_at)) = (get("package"), get("created_at")) else {
+        return Response::bad_request(true);
+    };
+    let instance = get("instance").unwrap_or("");
+    let view = snapshot
         .entries
         .iter()
-        .map(|entry| {
-            let view = ocr::View::new(entry);
-            let comparison = match crate::filing_diff::view(entry) {
-                crate::filing_diff::View::Current(record) => {
-                    ComparisonViewDto::Current(Box::new(record.clone()))
-                }
-                crate::filing_diff::View::Missing { status, reason } => {
-                    ComparisonViewDto::Missing {
-                        status: status.to_string(),
-                        reason: reason.to_string(),
-                    }
-                }
-            };
-            EntryViewDto {
-                package: entry.package.clone(),
-                instance: entry.instance.clone(),
-                ocr: OcrViewDto {
-                    verdict: view.verdict.to_string(),
-                    binding: view.binding.to_string(),
-                    grader: view.grader,
-                    tree: view.tree,
-                    findings: view.findings,
-                    truncated: view.truncated,
-                },
-                comparison,
-            }
+        .find(|entry| {
+            entry.package == package && entry.instance == instance && entry.created_at == created_at
         })
-        .collect()
+        .map(entry_view);
+    Response::json(&view)
 }
 
 /// Build the `/api/state` DTO from one dashboard take, the
@@ -3460,7 +3489,6 @@ pub fn state_dto(
             reserved_sr_slots: snapshot.reserved_sr_slots,
             hygiene_watched: snapshot.hygiene_watched.iter().cloned().collect(),
             snapshot_at: snapshot.snapshot_at,
-            entry_views: entry_views(snapshot),
         },
         budget: BudgetDto {
             snapshot: dashboard.budget.snapshot.clone(),
@@ -3508,6 +3536,7 @@ pub fn route_api(
     if !matches!(
         request.path.as_str(),
         "/api/state"
+            | "/api/entry-view"
             | "/api/worker-log"
             | "/api/queue"
             | "/api/budget"
@@ -3549,6 +3578,7 @@ pub fn route_api(
             scan_cache,
             dry_run_override,
         )),
+        "/api/entry-view" => handle_entry_view(snapshot, request),
         "/api/worker-log" => item_log::handle_initial(snapshot, request),
         "/api/queue" => {
             let query = ListQuery::from_query(&request.query);
@@ -4498,7 +4528,7 @@ mod tests {
             .iter()
             .find(|e| e.package == "alpha")
             .unwrap();
-        assert!(item_log::initial_page(&snapshot, entry).is_none());
+        assert!(item_log::initial_page(entry).is_none());
         let mut spawn = crate::queue::SpawnRecord::new("muse-run", "id", "name", "/missing");
         spawn.backend = crate::config::AgentBackend::Muse;
         snapshot
@@ -4588,7 +4618,7 @@ mod tests {
             .iter()
             .find(|e| e.package == "alpha")
             .unwrap();
-        let initial = item_log::initial_page(&snapshot, entry).unwrap();
+        let initial = item_log::initial_page(entry).unwrap();
         assert_eq!(initial.next, 204);
         assert_eq!(initial.events.len(), 200);
         let entry = snapshot
@@ -9271,7 +9301,11 @@ mod tests {
         assert_eq!(state.api_version, crate::api_dto::API_VERSION);
         assert_eq!(state.daemon_version, env!("CARGO_PKG_VERSION"));
         assert_eq!(state.snapshot.entries.len(), snapshot.entries.len());
-        assert_eq!(state.snapshot.entry_views.len(), snapshot.entries.len());
+        assert!(
+            !response.body.contains("entry_views"),
+            "state must not ship per-entry views: {}",
+            response.body
+        );
         assert_eq!(state.snapshot.snapshot_at, snapshot.snapshot_at);
         assert!(state.config_view.dry_run);
         let spawn = state.snapshot.entries[0].spawn_record.as_ref().unwrap();
@@ -9304,6 +9338,33 @@ mod tests {
         assert_eq!(response.body.trim(), "null");
         let response = route_test(
             &get("/api/worker-log?package=alpha"),
+            &snapshot,
+            &canned_config(),
+        );
+        assert_eq!(response.status, 400);
+    }
+
+    #[test]
+    fn api_entry_view_serves_one_entry_and_null_for_stale_generation() {
+        let snapshot = canned_snapshot();
+        let entry = &snapshot.entries[0];
+        let path = format!(
+            "/api/entry-view?package={}&instance={}&created_at={}",
+            entry.package, entry.instance, entry.created_at
+        );
+        let response = route_test(&get(&path), &snapshot, &canned_config());
+        assert_eq!(response.status, 200);
+        let view: crate::api_dto::EntryViewDto = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(view.package, entry.package);
+        let stale = format!(
+            "/api/entry-view?package={}&instance={}&created_at=1",
+            entry.package, entry.instance
+        );
+        let response = route_test(&get(&stale), &snapshot, &canned_config());
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body.trim(), "null");
+        let response = route_test(
+            &get("/api/entry-view?package=alpha"),
             &snapshot,
             &canned_config(),
         );
