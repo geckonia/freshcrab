@@ -428,6 +428,49 @@ fn api_version_mismatch_without_daemon_version_is_503_not_stale_cache() {
 }
 
 #[test]
+fn duplicate_api_version_is_503_not_stale_cache() {
+    // A repeated api_version is ambiguous, whichever value
+    // comes first: parsing into a map collapses the duplicate
+    // last-wins, so a mismatch-first body carrying an otherwise
+    // valid compatible state used to render live (200). Every
+    // duplicate — mismatch first, mismatch second, both
+    // compatible, or spelled with a JSON escape — is the named
+    // mismatch 503 after a successful load, never stale HTML
+    // and never the live page. A compatible daemon afterwards
+    // renders live again.
+    let compatible = state_json(freshcrab_api::API_VERSION);
+    let mismatched = state_json(99);
+    let duplicate = |first: &str, rest: &str| format!("{{\"api_version\":{first},{}", &rest[1..]);
+    let (daemon, handle) = raw_daemon(vec![
+        raw_ok(&compatible),
+        raw_ok(&duplicate("99", &compatible)),
+        raw_ok(&duplicate(
+            &freshcrab_api::API_VERSION.to_string(),
+            &mismatched,
+        )),
+        raw_ok(&duplicate(
+            &freshcrab_api::API_VERSION.to_string(),
+            &compatible,
+        )),
+        raw_ok(&format!("{{\"api\\u005fversion\":99,{}", &compatible[1..])),
+        raw_ok(&compatible),
+    ]);
+    let mut server = UiServer::new(daemon);
+    let response = server.handle(&get("/"), loopback());
+    assert_eq!(response.status, 200);
+    for _ in 0..4 {
+        let response = server.handle(&get("/"), loopback());
+        assert_eq!(response.status, 503);
+        let body = String::from_utf8_lossy(&response.body);
+        assert!(body.contains("1700000000"), "got: {body}");
+        assert!(!body.contains("last known state"), "got: {body}");
+    }
+    let response = server.handle(&get("/"), loopback());
+    assert_eq!(response.status, 200);
+    handle.join().unwrap();
+}
+
+#[test]
 fn proxy_rejects_incomplete_or_malformed_daemon_responses() {
     // A missing Content-Type, extra bytes past the declared
     // length, a missing, malformed, or duplicate

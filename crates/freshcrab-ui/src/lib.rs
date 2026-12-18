@@ -380,9 +380,12 @@ impl std::fmt::Display for StateError {
 /// exactly when the mismatch matters, and `daemon_version`
 /// renamed, dropped, or retyped must not mask it either, so
 /// that field is read only optionally, for the message. Any
-/// `api_version` present but not this build's is a mismatch;
-/// only a body with no readable `api_version` at all is
-/// unreachable.
+/// `api_version` present but not this build's is a mismatch,
+/// and so is a repeated `api_version`: the probe rejects the
+/// duplicate instead of letting a map parse collapse it
+/// last-wins, which would let a mismatch-first body carrying
+/// a compatible second value render as live state. Only a
+/// body with no readable `api_version` at all is unreachable.
 pub fn fetch_state(daemon: &DaemonUrl) -> Result<StateDto, StateError> {
     let response = daemon_request(daemon, "GET", "/api/state", None, &[])
         .map_err(|e| StateError::Unreachable(e.to_string()))?;
@@ -392,27 +395,98 @@ pub fn fetch_state(daemon: &DaemonUrl) -> Result<StateDto, StateError> {
             response.status
         )));
     }
-    let value: serde_json::Value = serde_json::from_slice(&response.body)
+    let probe: ApiVersionProbe = serde_json::from_slice(&response.body)
         .map_err(|e| StateError::Unreachable(format!("daemon state is not readable: {e}")))?;
-    let Some(api_version) = value.get("api_version") else {
+    let Some(api_version) = &probe.api_version else {
         return Err(StateError::Unreachable(
             "daemon state is not readable: no api_version".to_string(),
         ));
     };
-    if api_version.as_u64() != Some(u64::from(API_VERSION)) {
+    if probe.duplicate_api_version || api_version.as_u64() != Some(u64::from(API_VERSION)) {
         return Err(StateError::VersionMismatch {
             daemon_api: render_api_version(api_version),
-            daemon_version: value
-                .get("daemon_version")
-                .and_then(serde_json::Value::as_str)
+            daemon_version: probe
+                .daemon_version
+                .as_deref()
                 .unwrap_or("unknown")
                 .chars()
                 .take(64)
                 .collect(),
         });
     }
-    serde_json::from_value(value)
+    serde_json::from_slice(&response.body)
         .map_err(|e| StateError::Unreachable(format!("daemon state is not readable: {e}")))
+}
+
+/// The version probe: `api_version` (first occurrence, plus
+/// whether it was repeated) and `daemon_version` when it is a
+/// string, read off the state body without trusting the rest
+/// of the shape. Deserialized by hand because a derived or
+/// map parse cannot express the rule: a map collapses a
+/// repeated `api_version` last-wins (a mismatch-first body
+/// would render), and a derived struct errors on the
+/// duplicate, which would read as unreachable and serve the
+/// stale cache. Keys are compared after JSON string decoding,
+/// so an escaped spelling of `api_version` still counts.
+/// Every other field — `daemon_version` renamed, dropped,
+/// retyped, or repeated included — is skipped or read only
+/// for the mismatch message, never masking the verdict.
+struct ApiVersionProbe {
+    api_version: Option<serde_json::Value>,
+    duplicate_api_version: bool,
+    daemon_version: Option<String>,
+}
+
+impl<'de> serde::Deserialize<'de> for ApiVersionProbe {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ProbeVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for ProbeVisitor {
+            type Value = ApiVersionProbe;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a daemon state object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut probe = ApiVersionProbe {
+                    api_version: None,
+                    duplicate_api_version: false,
+                    daemon_version: None,
+                };
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "api_version" => {
+                            let value = map.next_value::<serde_json::Value>()?;
+                            if probe.api_version.is_some() {
+                                probe.duplicate_api_version = true;
+                            } else {
+                                probe.api_version = Some(value);
+                            }
+                        }
+                        "daemon_version" => {
+                            let value = map.next_value::<serde_json::Value>()?;
+                            if probe.daemon_version.is_none() {
+                                probe.daemon_version = value.as_str().map(str::to_string);
+                            }
+                        }
+                        _ => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(probe)
+            }
+        }
+
+        deserializer.deserialize_map(ProbeVisitor)
+    }
 }
 
 /// Render a mismatched `api_version` for the 503 page, bounded:
