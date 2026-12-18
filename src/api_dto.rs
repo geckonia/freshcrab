@@ -88,7 +88,9 @@ use std::collections::BTreeSet;
 /// state, and `daemon_version` only optionally for the
 /// mismatch message, so a future change to any other field —
 /// `daemon_version` renamed, dropped, or retyped included —
-/// cannot mask a mismatch as an unreachable daemon.
+/// cannot mask a mismatch as an unreachable daemon. A
+/// repeated `api_version` is a mismatch too: the probe
+/// rejects the duplicate rather than collapsing it last-wins.
 pub const API_VERSION: u32 = 2;
 
 /// The published state as one DTO: what `GET /api/state`
