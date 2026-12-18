@@ -29,9 +29,14 @@ semver='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
 # multiline string — reads the same way cargo reads it, and a
 # duplicated key is a parse error. A parse failure, a missing table
 # or a non-string version yields nothing and fails closed below
-# (same rule as scripts/bump-version.sh).
+# (same rule as scripts/bump-version.sh). The decoded version
+# is validated with a fullmatch before it is printed: the caller
+# reads it through shell command substitution, which strips
+# trailing newlines, so a version carrying one would otherwise
+# read as a clean X.Y.Z.
 workspace_version() {
   python3 - <<'PYEOF'
+import re
 import tomllib
 
 try:
@@ -39,7 +44,9 @@ try:
         version = tomllib.load(fh)["workspace"]["package"]["version"]
 except Exception:
     raise SystemExit(0)
-if isinstance(version, str):
+if isinstance(version, str) and re.fullmatch(
+    r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", version
+):
     print(version)
 PYEOF
 }

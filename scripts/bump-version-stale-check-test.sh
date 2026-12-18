@@ -35,7 +35,9 @@
 # accepts counts (single-quoted, quoted key, dotted, a literal
 # behind a multiline string), the inheritance check accepts the
 # dotted, inline-table and quoted-key forms, a duplicated lock
-# entry refuses in any spelling of its name line, stale markdown
+# entry refuses in any spelling of its name line, a decoded
+# workspace or lock version carrying a trailing newline refuses
+# instead of reading as a clean X.Y.Z, stale markdown
 # fails under any extension or case spelling, and a concrete image
 # tag fails in its ui, bare and partial-precision forms on any
 # surface outside source and test trees.
@@ -672,6 +674,22 @@ if (cd "$dir" && bash "$WORKSPACE_VERSION" --released banana >/dev/null 2>&1); t
   failures=1
 fi
 
+# A workspace version carrying a trailing escaped newline is not
+# X.Y.Z: command substitution strips trailing newlines, so the
+# decoded string must be refused before it is printed, in the
+# plain check, the --released decision and the bump alike.
+dir="${TMP}/newline-workspace-version"
+make_fixture "$dir"
+sed -i.bak 's/version = "9.9.9" # workspace version/version = "9.9.9\\n" # workspace version/' "$dir/Cargo.toml"
+rm -f "$dir/Cargo.toml.bak"
+plant "$dir" "workspace version carries a trailing newline"
+assert_workspace_version "$dir" diverge "no single X.Y.Z [workspace.package] version found"
+if (cd "$dir" && bash "$WORKSPACE_VERSION" --released 9.9.9 >/dev/null 2>&1); then
+  echo "FAIL: --released printed a decision for a newline-carrying workspace version" >&2
+  failures=1
+fi
+run_case "newline workspace version fails" fail "$dir" "no single X.Y.Z [workspace.package] version found in Cargo.toml"
+
 # A lock entry already past the target refuses the downgrade before
 # any edit.
 dir="${TMP}/lock-downgrade"
@@ -701,6 +719,26 @@ make_fixture "$dir"
 printf '\n[[package]]\nname = "freshcrab"\nversion = "1.2.3"\n' >> "$dir/Cargo.lock"
 plant "$dir" "duplicate lock entry"
 run_case "duplicate lock entry fails" fail "$dir" "expected exactly one Cargo.lock entry for freshcrab (got 2)"
+
+# A lock version carrying a trailing escaped newline is not X.Y.Z
+# either: line-splitting the printed entries would drop the
+# newline and read a clean version, so the decoded string is
+# refused before printing.
+dir="${TMP}/lock-newline-version"
+make_fixture "$dir"
+sed -i.bak '/^name = "freshcrab"$/{n;s/^version = "9.9.9"/version = "9.9.9\\n"/;}' "$dir/Cargo.lock"
+rm -f "$dir/Cargo.lock.bak"
+plant "$dir" "lock version carries a trailing newline"
+run_case "newline lock version fails" fail "$dir" "no X.Y.Z lock entries found in Cargo.lock"
+
+# The refused lock version still counts as an entry: a duplicate
+# whose version carries a trailing newline refuses as a duplicate,
+# not as a single clean entry.
+dir="${TMP}/lock-duplicate-newline-version"
+make_fixture "$dir"
+printf '\n[[package]]\nname = "freshcrab"\nversion = "9.9.9\\n"\n' >> "$dir/Cargo.lock"
+plant "$dir" "duplicate lock entry with newline version"
+run_case "duplicate lock entry with newline version fails" fail "$dir" "expected exactly one Cargo.lock entry for freshcrab (got 2)"
 
 # A huge target version compares numerically, not by overflowing
 # bash arithmetic.
