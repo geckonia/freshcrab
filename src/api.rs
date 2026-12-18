@@ -2086,10 +2086,10 @@ impl ListQuery {
                     list.activity = Some(value.clone())
                 }
                 "page" => {
-                    if let Ok(page) = value.parse::<usize>() {
-                        if page >= 1 {
-                            list.page = page;
-                        }
+                    if let Ok(page) = value.parse::<usize>()
+                        && page >= 1
+                    {
+                        list.page = page;
                     }
                 }
                 _ => {}
@@ -2464,20 +2464,20 @@ pub fn dashboard_rows(
     // Lowercase the search needle once, not once per row.
     let needle = query.text.as_ref().map(|text| text.to_lowercase());
     rows.retain(|row| {
-        if let Some(queue) = &query.queue {
-            if row.queue != queue.as_str() {
-                return false;
-            }
+        if let Some(queue) = &query.queue
+            && row.queue != queue.as_str()
+        {
+            return false;
         }
-        if let Some(instance) = &query.instance {
-            if row.instance != *instance {
-                return false;
-            }
+        if let Some(instance) = &query.instance
+            && row.instance != *instance
+        {
+            return false;
         }
-        if let Some(kind) = &query.kind {
-            if row.kind != *kind {
-                return false;
-            }
+        if let Some(kind) = &query.kind
+            && row.kind != *kind
+        {
+            return false;
         }
         if let Some(needle) = &needle {
             let haystack = format!("{} {} {}", row.handle, row.title, row.author).to_lowercase();
@@ -2770,10 +2770,10 @@ impl ActivityQuery {
         for (key, value) in query {
             match key.as_str() {
                 "range" => {
-                    if let Ok(days) = value.parse::<u64>() {
-                        if matches!(days, 7 | 30 | 90) {
-                            parsed.range = Some(days);
-                        }
+                    if let Ok(days) = value.parse::<u64>()
+                        && matches!(days, 7 | 30 | 90)
+                    {
+                        parsed.range = Some(days);
                     }
                 }
                 "from" if !value.is_empty() => {
@@ -2888,23 +2888,22 @@ fn record_activity_events(record: &ReviewRecord) -> Vec<ActivityEvent<'_>> {
             });
         }
     }
-    if let Some(decision) = &record.human_decision {
-        if let Some(ts) = ts_secs(record.human_decision_at.as_deref()) {
-            events.push(ActivityEvent::HumanDecision {
-                ts,
-                decision: decision.as_str(),
-            });
-        }
+    if let Some(decision) = &record.human_decision
+        && let Some(ts) = ts_secs(record.human_decision_at.as_deref())
+    {
+        events.push(ActivityEvent::HumanDecision {
+            ts,
+            decision: decision.as_str(),
+        });
     }
-    if record.self_filed {
-        if let Some(verdict) = &record.forward_verdict {
-            if let Some(ts) = ts_secs(record.forward_decided_at.as_deref()) {
-                events.push(ActivityEvent::ForwardDecision {
-                    ts,
-                    verdict: verdict.as_str(),
-                });
-            }
-        }
+    if record.self_filed
+        && let Some(verdict) = &record.forward_verdict
+        && let Some(ts) = ts_secs(record.forward_decided_at.as_deref())
+    {
+        events.push(ActivityEvent::ForwardDecision {
+            ts,
+            verdict: verdict.as_str(),
+        });
     }
     events
 }
@@ -3182,22 +3181,23 @@ pub fn activity_stats(snapshot: &QueueSnapshot, from: u64, to: u64, now: u64) ->
             }
         }
         // An escalation in range.
-        if let Some(ts) = ts_secs(record.escalated_at.as_deref()) {
-            if in_range(ts) {
-                escalations += 1;
-                let reason = record
-                    .escalation_reason
-                    .clone()
-                    .unwrap_or_else(|| "no reason".to_string());
-                *escalations_by_reason.entry(reason).or_insert(0) += 1;
-            }
+        if let Some(ts) = ts_secs(record.escalated_at.as_deref())
+            && in_range(ts)
+        {
+            escalations += 1;
+            let reason = record
+                .escalation_reason
+                .clone()
+                .unwrap_or_else(|| "no reason".to_string());
+            *escalations_by_reason.entry(reason).or_insert(0) += 1;
         }
         // A cooldown expiry in range, once its time has passed —
         // the same expiry `ReviewRecord::cooldown_expired` reads.
-        if let Some(until) = record.cooldown_expiry_ts() {
-            if in_range(until) && until <= now {
-                cooldowns_expired += 1;
-            }
+        if let Some(until) = record.cooldown_expiry_ts()
+            && in_range(until)
+            && until <= now
+        {
+            cooldowns_expired += 1;
         }
         if had_outcome {
             reviewed_records += 1;
@@ -3216,24 +3216,24 @@ pub fn activity_stats(snapshot: &QueueSnapshot, from: u64, to: u64, now: u64) ->
     // escalated section (which counts entries and records).
     let mut filed_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for entry in &snapshot.entries {
-        if let Some(id) = &entry.sr_id {
-            if sr_filed_in_range(id, entry.filed_at.as_deref(), from, to) {
-                filed_ids.insert(id.clone());
-            }
+        if let Some(id) = &entry.sr_id
+            && sr_filed_in_range(id, entry.filed_at.as_deref(), from, to)
+        {
+            filed_ids.insert(id.clone());
         }
-        if let Some(ts) = ts_secs(entry.escalated_at.as_deref()) {
-            if in_range(ts) {
-                escalations += 1;
-                let reason = ocr::reason(entry).unwrap_or("no reason").to_string();
-                *escalations_by_reason.entry(reason).or_insert(0) += 1;
-            }
+        if let Some(ts) = ts_secs(entry.escalated_at.as_deref())
+            && in_range(ts)
+        {
+            escalations += 1;
+            let reason = ocr::reason(entry).unwrap_or("no reason").to_string();
+            *escalations_by_reason.entry(reason).or_insert(0) += 1;
         }
     }
     for record in &snapshot.reviews {
-        if let (Some(id), Some(at)) = (&record.self_filed_id, &record.self_filed_at) {
-            if sr_filed_in_range(id, Some(at.as_str()), from, to) {
-                filed_ids.insert(id.clone());
-            }
+        if let (Some(id), Some(at)) = (&record.self_filed_id, &record.self_filed_at)
+            && sr_filed_in_range(id, Some(at.as_str()), from, to)
+        {
+            filed_ids.insert(id.clone());
         }
     }
     let srs_filed: u64 = filed_ids.len() as u64;

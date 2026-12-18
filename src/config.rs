@@ -1207,12 +1207,12 @@ fn check_subset_syntax(text: &str) -> Result<(), ConfigError> {
             // in YAML either — it loads as the plain scalar, so for
             // lists whose entries cannot contain a colon it fails
             // fast here like a top-level `key:value` line does.
-            if let Some(key) = list_key {
-                if list_item_colon_is_typo(key, item) {
-                    return Err(ConfigError(format!(
-                        "line {lineno}: ':' in a {key} list item is not a mapping, got {item:?}"
-                    )));
-                }
+            if let Some(key) = list_key
+                && list_item_colon_is_typo(key, item)
+            {
+                return Err(ConfigError(format!(
+                    "line {lineno}: ':' in a {key} list item is not a mapping, got {item:?}"
+                )));
             }
             continue;
         }
@@ -1513,12 +1513,13 @@ fn check_subset_scalar(raw: &str, lineno: usize) -> Result<(), ConfigError> {
     // A `+` sign is only an integer spelling when every character
     // after it is a digit (`+3`); `+3abc` is a string in YAML 1.2
     // and the old parser read it as one too.
-    if let Some(rest) = raw.strip_prefix('+') {
-        if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
-            return Err(ConfigError(format!(
-                "line {lineno}: unsupported value syntax: {raw}"
-            )));
-        }
+    if let Some(rest) = raw.strip_prefix('+')
+        && !rest.is_empty()
+        && rest.chars().all(|c| c.is_ascii_digit())
+    {
+        return Err(ConfigError(format!(
+            "line {lineno}: unsupported value syntax: {raw}"
+        )));
     }
     // Non-decimal integers (`0x`, `0o`, `0b`, with an optional `-`):
     // the parser would read them as numbers; the subset reads them
@@ -2202,12 +2203,12 @@ fn validate_package_overrides(
                 )));
             }
         };
-        if let Some(partner) = &lockstep_with {
-            if partner == &package {
-                return Err(ConfigError(format!(
-                    "package_overrides {package} lockstep_with: a package cannot lockstep with itself"
-                )));
-            }
+        if let Some(partner) = &lockstep_with
+            && partner == &package
+        {
+            return Err(ConfigError(format!(
+                "package_overrides {package} lockstep_with: a package cannot lockstep with itself"
+            )));
         }
         let skip = match override_map.get("skip") {
             None => None,
@@ -2365,28 +2366,28 @@ fn parse_track(
         }
     };
     let registry = string_field("registry")?;
-    if let Some(registry) = &registry {
-        if !TRACK_REGISTRIES.contains(&registry.as_str()) {
-            return Err(ConfigError(format!(
-                "package_overrides {package} track registry: unknown collector {registry:?} (expected repology, anitya, pypi, or distrowatch)"
-            )));
-        }
+    if let Some(registry) = &registry
+        && !TRACK_REGISTRIES.contains(&registry.as_str())
+    {
+        return Err(ConfigError(format!(
+            "package_overrides {package} track registry: unknown collector {registry:?} (expected repology, anitya, pypi, or distrowatch)"
+        )));
     }
     let forge = string_field("forge")?;
-    if let Some(forge) = &forge {
-        if forge != "github" {
-            return Err(ConfigError(format!(
-                "package_overrides {package} track forge: unknown forge {forge:?} (track forge supports github only; a GitLab checker comes from the spec URL)"
-            )));
-        }
+    if let Some(forge) = &forge
+        && forge != "github"
+    {
+        return Err(ConfigError(format!(
+            "package_overrides {package} track forge: unknown forge {forge:?} (track forge supports github only; a GitLab checker comes from the spec URL)"
+        )));
     }
     let repo = string_field("repo")?;
-    if let Some(repo) = &repo {
-        if !is_owner_repo(repo) {
-            return Err(ConfigError(format!(
-                "package_overrides {package} track repo: expected owner/repo, got {repo:?}"
-            )));
-        }
+    if let Some(repo) = &repo
+        && !is_owner_repo(repo)
+    {
+        return Err(ConfigError(format!(
+            "package_overrides {package} track repo: expected owner/repo, got {repo:?}"
+        )));
     }
     match (&forge, &repo) {
         (Some(_), None) => {
@@ -2403,12 +2404,12 @@ fn parse_track(
     }
     let tag_prefix = string_field("tag_prefix")?;
     let tag_regex = string_field("tag_regex")?;
-    if let Some(pattern) = &tag_regex {
-        if let Err(e) = regex::Regex::new(pattern) {
-            return Err(ConfigError(format!(
-                "package_overrides {package} track tag_regex: invalid regex {pattern:?}: {e}"
-            )));
-        }
+    if let Some(pattern) = &tag_regex
+        && let Err(e) = regex::Regex::new(pattern)
+    {
+        return Err(ConfigError(format!(
+            "package_overrides {package} track tag_regex: invalid regex {pattern:?}: {e}"
+        )));
     }
     if tag_prefix.is_some() && tag_regex.is_some() {
         return Err(ConfigError(format!(

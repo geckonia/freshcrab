@@ -3431,12 +3431,11 @@ impl Queue {
         // already recorded stands); the lock field is never
         // written again, so the next save drops it from the file.
         for entry in self.entries.iter_mut() {
-            if let Some(lock) = &mut entry.lock {
-                if let Some(intent) = lock.action_intent.take() {
-                    if entry.action_intent.is_none() {
-                        entry.action_intent = Some(intent);
-                    }
-                }
+            if let Some(lock) = &mut entry.lock
+                && let Some(intent) = lock.action_intent.take()
+                && entry.action_intent.is_none()
+            {
+                entry.action_intent = Some(intent);
             }
         }
         // The same for review records: one record per (instance, ref).
@@ -3773,12 +3772,13 @@ impl Queue {
     ) -> (Option<ItemLock>, bool) {
         // Same identity on both sides: merge the newer heartbeat
         // fields, whichever side wins the identity below.
-        if let (Some(memory), Some(disk_lock)) = (memory, disk) {
-            if memory.locked_by == disk_lock.locked_by && memory.locked_at == disk_lock.locked_at {
-                let mut lock = memory.clone();
-                let adopted = lock.merge_heartbeat(disk_lock);
-                return (Some(lock), adopted);
-            }
+        if let (Some(memory), Some(disk_lock)) = (memory, disk)
+            && memory.locked_by == disk_lock.locked_by
+            && memory.locked_at == disk_lock.locked_at
+        {
+            let mut lock = memory.clone();
+            let adopted = lock.merge_heartbeat(disk_lock);
+            return (Some(lock), adopted);
         }
         // A stale in-memory lock is dead work, however the daemon
         // got it — but only against a disk change: a takeover (a
@@ -3869,19 +3869,19 @@ impl Queue {
                 // still carrying the promoted marker) follows the
                 // plain rule below.
                 let memory_cleared = mem_v.get(key).is_none_or(|v| v.is_null());
-                if memory_cleared {
-                    if let Some(disk_marker) = disk_v.get(key) {
-                        if !disk_marker.is_null() && Some(disk_marker) != snap_v.get(key) {
-                            let Some(merged) = merged_v.as_object_mut() else {
-                                return Err(QueueError(
-                                    "queue entry did not serialize as an object".to_string(),
-                                ));
-                            };
-                            merged.insert(key.to_string(), disk_marker.clone());
-                            adopted = true;
-                            continue;
-                        }
-                    }
+                if memory_cleared
+                    && let Some(disk_marker) = disk_v.get(key)
+                    && !disk_marker.is_null()
+                    && Some(disk_marker) != snap_v.get(key)
+                {
+                    let Some(merged) = merged_v.as_object_mut() else {
+                        return Err(QueueError(
+                            "queue entry did not serialize as an object".to_string(),
+                        ));
+                    };
+                    merged.insert(key.to_string(), disk_marker.clone());
+                    adopted = true;
+                    continue;
                 }
             }
             if mem_v.get(key) == snap_v.get(key) {
@@ -4396,14 +4396,13 @@ impl Queue {
             }
         }
         for record in self.reviews.iter_mut() {
-            if record.cooldown_expired_pending {
-                if let Some(event) = NotifyEvent::cooldown_expired(record) {
-                    if self.notifier.was_told(&event, false) {
-                        record.cooldown_expired_notified = true;
-                        record.cooldown_expired_pending = false;
-                        promoted = true;
-                    }
-                }
+            if record.cooldown_expired_pending
+                && let Some(event) = NotifyEvent::cooldown_expired(record)
+                && self.notifier.was_told(&event, false)
+            {
+                record.cooldown_expired_notified = true;
+                record.cooldown_expired_pending = false;
+                promoted = true;
             }
             if let Some(fingerprint) = record.hotfix_arrival_pending.clone() {
                 let event = NotifyEvent::hotfix_arrived_with_fingerprint(record, &fingerprint);
@@ -4435,10 +4434,10 @@ impl Queue {
             self.notifier.notify(&event);
         }
         for record in &self.reviews {
-            if record.cooldown_expired_pending {
-                if let Some(event) = NotifyEvent::cooldown_expired(record) {
-                    self.notifier.notify(&event);
-                }
+            if record.cooldown_expired_pending
+                && let Some(event) = NotifyEvent::cooldown_expired(record)
+            {
+                self.notifier.notify(&event);
             }
             if let Some(fingerprint) = &record.hotfix_arrival_pending {
                 let event = NotifyEvent::hotfix_arrived_with_fingerprint(record, fingerprint);
@@ -4455,12 +4454,12 @@ impl Queue {
     /// delivery already landed, so the worst case is one duplicate
     /// send on the next run.
     fn save_promoted_markers(&mut self, dry_run: &DryRun) {
-        if self.promote_delivered_notifications() {
-            if let Err(e) = self.save(dry_run) {
-                eprintln!(
-                    "could not persist delivered-notification markers ({e}): the next run may re-send once"
-                );
-            }
+        if self.promote_delivered_notifications()
+            && let Err(e) = self.save(dry_run)
+        {
+            eprintln!(
+                "could not persist delivered-notification markers ({e}): the next run may re-send once"
+            );
         }
     }
 
@@ -4766,13 +4765,14 @@ impl Queue {
             )));
         }
         self.stale_takeover_eligible(package, instance, executor, now)?;
-        if let Some(lock) = &entry.lock {
-            if lock.locked_by != executor && !lock.reclaimable(now) {
-                return Err(QueueError(format!(
-                    "{package} is already locked by {}",
-                    lock.locked_by
-                )));
-            }
+        if let Some(lock) = &entry.lock
+            && lock.locked_by != executor
+            && !lock.reclaimable(now)
+        {
+            return Err(QueueError(format!(
+                "{package} is already locked by {}",
+                lock.locked_by
+            )));
         }
         Ok(())
     }
@@ -4968,18 +4968,18 @@ impl Queue {
                 .entries
                 .iter()
                 .any(|e| e.status != "escalated" && declined(e));
-        if let Some(existing) = parked {
-            if !declined_pending {
-                let reason = existing
-                    .escalation_reason
-                    .clone()
-                    .unwrap_or_else(|| "escalated".to_string());
-                dry_run.note(&format!(
-                    "would-skip {}: still escalated ({reason})",
-                    entry.package
-                ));
-                return Ok(None);
-            }
+        if let Some(existing) = parked
+            && !declined_pending
+        {
+            let reason = existing
+                .escalation_reason
+                .clone()
+                .unwrap_or_else(|| "escalated".to_string());
+            dry_run.note(&format!(
+                "would-skip {}: still escalated ({reason})",
+                entry.package
+            ));
+            return Ok(None);
         }
         // A noted auth rejection stops the dedup sequence: each
         // checker presents the same credential, so a rejection
@@ -4991,16 +4991,15 @@ impl Queue {
         if let Some(error) = auth_guard() {
             return Err(error);
         }
-        if let Some(check) = dedup.devel_version {
-            if let Some(current) = check(&entry.package) {
-                if !is_newer(&entry.upstream_version, &current) {
-                    dry_run.note(&format!(
-                        "would-skip {}: devel already has {current}",
-                        entry.package
-                    ));
-                    return Ok(None);
-                }
-            }
+        if let Some(check) = dedup.devel_version
+            && let Some(current) = check(&entry.package)
+            && !is_newer(&entry.upstream_version, &current)
+        {
+            dry_run.note(&format!(
+                "would-skip {}: devel already has {current}",
+                entry.package
+            ));
+            return Ok(None);
         }
         if let Some(error) = auth_guard() {
             return Err(error);
@@ -5945,26 +5944,24 @@ impl Queue {
         // Capture before the backoff block below, which may fill in
         // a live backoff for a fresh filing.
         let fresh_filing = filing.retry_after.is_none();
-        if filing.retry_after.is_none() {
-            if let Some(existing) = &entry.pending_filing {
-                if let Some(until) = &existing.retry_after {
-                    if still_waiting(Some(until), now_unix()) {
-                        // A corrupt backoff is preserved like a live
-                        // one (fail-closed) — but say so loudly: the
-                        // entry waits forever on this value until an
-                        // operator clears it.
-                        if unreadable_wait(Some(until)) {
-                            crate::review_queue::warn_unreadable_wait_for(
-                                package,
-                                "retry backoff",
-                                Some(until.as_str()),
-                                Some(package),
-                            );
-                        }
-                        filing.retry_after = Some(until.clone());
-                    }
-                }
+        if filing.retry_after.is_none()
+            && let Some(existing) = &entry.pending_filing
+            && let Some(until) = &existing.retry_after
+            && still_waiting(Some(until), now_unix())
+        {
+            // A corrupt backoff is preserved like a live
+            // one (fail-closed) — but say so loudly: the
+            // entry waits forever on this value until an
+            // operator clears it.
+            if unreadable_wait(Some(until)) {
+                crate::review_queue::warn_unreadable_wait_for(
+                    package,
+                    "retry backoff",
+                    Some(until.as_str()),
+                    Some(package),
+                );
             }
+            filing.retry_after = Some(until.clone());
         }
         // A live validator-refusal streak survives a fresh handoff
         // the same way: the worker rebuilt the filing, so the
@@ -5977,15 +5974,14 @@ impl Queue {
         // alone: a submitter-recorded retry carries the new
         // backoff, so a reset (rule cleared, fresh backoff) must
         // stick instead of being undone by preservation.
-        if filing.validator_refusal_rule.is_none() && fresh_filing {
-            if let Some(existing) = &entry.pending_filing {
-                if existing.tree == filing.tree {
-                    if let Some(rule) = &existing.validator_refusal_rule {
-                        filing.validator_refusal_rule = Some(rule.clone());
-                        filing.validator_refusal_count = existing.validator_refusal_count;
-                    }
-                }
-            }
+        if filing.validator_refusal_rule.is_none()
+            && fresh_filing
+            && let Some(existing) = &entry.pending_filing
+            && existing.tree == filing.tree
+            && let Some(rule) = &existing.validator_refusal_rule
+        {
+            filing.validator_refusal_rule = Some(rule.clone());
+            filing.validator_refusal_count = existing.validator_refusal_count;
         }
         entry.pending_filing = Some(filing);
         // The filing is ready for the submitter, which files only
@@ -6104,10 +6100,10 @@ impl Queue {
         dry_run: &DryRun,
     ) -> Result<Option<String>, QueueError> {
         let spawn = self.take_spawn_for(package, instance, dry_run)?;
-        if self.lock_file.is_some() {
-            if let (Some(spawn), Some(entry)) = (&spawn, self.find_for(package, instance)) {
-                crate::worker_log::finish(entry, &spawn.run_id);
-            }
+        if self.lock_file.is_some()
+            && let (Some(spawn), Some(entry)) = (&spawn, self.find_for(package, instance))
+        {
+            crate::worker_log::finish(entry, &spawn.run_id);
         }
         Ok(spawn.and_then(|s| s.handover_path))
     }
@@ -6647,13 +6643,13 @@ impl Queue {
         };
         if let Some(entry) = self.entries.iter().find(|e| e.package == package) {
             outcome.known = true;
-            if let Some(filing) = &entry.pending_filing {
-                if unreadable_wait(filing.retry_after.as_deref()) {
-                    outcome.cleared.push(ClearedWait {
-                        location: "queue entry".to_string(),
-                        field: "retry_after",
-                    });
-                }
+            if let Some(filing) = &entry.pending_filing
+                && unreadable_wait(filing.retry_after.as_deref())
+            {
+                outcome.cleared.push(ClearedWait {
+                    location: "queue entry".to_string(),
+                    field: "retry_after",
+                });
             }
         }
         for record in &self.reviews {
@@ -6696,13 +6692,12 @@ impl Queue {
         )) {
             return outcome;
         }
-        if let Some(entry) = self.entries.iter_mut().find(|e| e.package == package) {
-            if let Some(filing) = &mut entry.pending_filing {
-                if unreadable_wait(filing.retry_after.as_deref()) {
-                    filing.retry_after = None;
-                    entry.updated_at = now_iso();
-                }
-            }
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.package == package)
+            && let Some(filing) = &mut entry.pending_filing
+            && unreadable_wait(filing.retry_after.as_deref())
+        {
+            filing.retry_after = None;
+            entry.updated_at = now_iso();
         }
         for record in self.reviews.iter_mut() {
             let Some(target) = record.binding.as_ref().and_then(|binding| {
@@ -6807,12 +6802,12 @@ impl Queue {
         // a waiting-user event on it would resurrect it as an
         // open ask. The guard sits before the dry-run branch, so
         // a dry run errors like the live path.
-        if let Some(at) = at {
-            if self.entries[at].status == "done" {
-                return Err(QueueError(format!(
-                    "cannot escalate {package}: entry is done"
-                )));
-            }
+        if let Some(at) = at
+            && self.entries[at].status == "done"
+        {
+            return Err(QueueError(format!(
+                "cannot escalate {package}: entry is done"
+            )));
         }
         if !dry_run.allow(&format!("escalate {package}: {reason}")) {
             // Dry-run: the entry is unchanged, but the notification
@@ -7087,12 +7082,11 @@ impl Queue {
         // review record — a forward has no queue entry to
         // decide on — so the forward lookup runs before the entry
         // prelude errors.
-        if !self.entries.iter().any(|e| e.package == package) {
-            if let Some(changed) =
+        if !self.entries.iter().any(|e| e.package == package)
+            && let Some(changed) =
                 self.try_record_forward_testing_decision(package, &decision, dry_run)?
-            {
-                return Ok(changed);
-            }
+        {
+            return Ok(changed);
         }
         let at = self.decidable_entry(package, "handoff")?;
         // Testing-review path: a pending testing-held entry answers
@@ -7259,32 +7253,31 @@ impl Queue {
         // no status change — the entry is already pending; the
         // next cycle re-drives it with the decision, and the
         // submitter files on a waived proof.
-        if let Some(handoff) = &self.entries[at].handoff {
-            if self.entries[at].status == "pending"
-                && handoff.step == OCR_REVIEW_STEP
-                && truncate_handoff_text(&handoff.fingerprint) == decision.fingerprint
-            {
-                let from = Self::board_phase(&self.entries[at]);
-                let instance = self.entries[at].instance.clone();
-                let decided_by = decision.decided_by.clone();
-                let decision_text = decision.decision.clone();
-                let recorded = Self::record_decision_tail(
-                    &mut self.entries[at],
-                    "record handoff decision",
-                    package,
-                    decision,
-                    dry_run,
-                    |entry, decision| entry.handoff_decision = Some(decision),
-                );
-                if recorded {
-                    let to = Self::board_phase(&self.entries[at]);
-                    let mut journal =
-                        QueueEvent::now(package, &instance, from, to, "resolved", &decided_by);
-                    journal.next = Some(decision_text);
-                    self.push_event(at, journal);
-                }
-                return Ok(false);
+        if let Some(handoff) = &self.entries[at].handoff
+            && self.entries[at].status == "pending"
+            && handoff.step == OCR_REVIEW_STEP
+            && truncate_handoff_text(&handoff.fingerprint) == decision.fingerprint
+        {
+            let from = Self::board_phase(&self.entries[at]);
+            let instance = self.entries[at].instance.clone();
+            let decided_by = decision.decided_by.clone();
+            let decision_text = decision.decision.clone();
+            let recorded = Self::record_decision_tail(
+                &mut self.entries[at],
+                "record handoff decision",
+                package,
+                decision,
+                dry_run,
+                |entry, decision| entry.handoff_decision = Some(decision),
+            );
+            if recorded {
+                let to = Self::board_phase(&self.entries[at]);
+                let mut journal =
+                    QueueEvent::now(package, &instance, from, to, "resolved", &decided_by);
+                journal.next = Some(decision_text);
+                self.push_event(at, journal);
             }
+            return Ok(false);
         }
         // The entry is in no decidable state: the decision may
         // answer a held forward on a review record.
@@ -7839,15 +7832,14 @@ impl Queue {
             if matches!(
                 event.to.as_str(),
                 "blocked" | "ready-to-file" | "waiting-user"
-            ) {
-                if let Some(lock) = &entry.lock {
-                    if lock.locked_by != agent && !lock.reclaimable(now_unix()) {
-                        return Err(QueueError(format!(
-                            "cannot record {} for {package}: entry is locked by a live holder ({})",
-                            event.to, lock.locked_by
-                        )));
-                    }
-                }
+            ) && let Some(lock) = &entry.lock
+                && lock.locked_by != agent
+                && !lock.reclaimable(now_unix())
+            {
+                return Err(QueueError(format!(
+                    "cannot record {} for {package}: entry is locked by a live holder ({})",
+                    event.to, lock.locked_by
+                )));
             }
         }
         // The arms below run their eligibility through the shared
@@ -8362,24 +8354,24 @@ impl Queue {
             // Only the live, unclaimed request is preserved; a
             // claimed, completed, or failed handover, or a stale
             // or absent marker, reclaims as before.
-            if let Some(backend) = backend {
-                if self.handover_is_live_unclaimed_request(
+            if let Some(backend) = backend
+                && self.handover_is_live_unclaimed_request(
                     &package,
                     &instance,
                     backend,
                     now,
                     claim_window(backend),
-                ) {
-                    // Live only: in dry-run nothing would have
-                    // been reclaimed anyway, so there is no
-                    // preservation to report.
-                    if dry_run.live() {
-                        eprintln!(
-                            "reclaim: {package}: handover still requested with a fresh watcher liveness signal; preserving the live request"
-                        );
-                    }
-                    continue;
+                )
+            {
+                // Live only: in dry-run nothing would have
+                // been reclaimed anyway, so there is no
+                // preservation to report.
+                if dry_run.live() {
+                    eprintln!(
+                        "reclaim: {package}: handover still requested with a fresh watcher liveness signal; preserving the live request"
+                    );
                 }
+                continue;
             }
             let reason = match &intent {
                 Some(intent) => format!("reclaimed with unreconciled action intent: {intent}"),
@@ -8406,181 +8398,173 @@ impl Queue {
             // (issue #496). Best-effort — a missing file is
             // already gone. In dry-run nothing is revoked and the
             // report carries none.
-            if dry_run.live() {
-                if let Some(path) = self.spawn_handover_path_for(&package, &instance) {
-                    let run_id = self
-                        .spawn_run_id_for(&package, &instance)
-                        .unwrap_or_default();
-                    match crate::handover::revoke_handover_file(
-                        std::path::Path::new(&path),
-                        &run_id,
-                        &reason,
-                    ) {
-                        Ok(crate::handover::RevokeOutcome::Completed) => {
-                            eprintln!(
-                                "reclaim: handover file {path} already completed, left parked"
-                            );
-                            continue;
-                        }
-                        Ok(crate::handover::RevokeOutcome::Failed) => {
-                            eprintln!(
-                                "reclaim: handover file {path} already failed, left parked for collect"
-                            );
-                            continue;
-                        }
-                        Ok(crate::handover::RevokeOutcome::RevokedWithCompletion) => {
-                            // A revoked run with a completion sidecar:
-                            // the worker finished but the watcher has
-                            // not attested the pair yet, so the revoke
-                            // stands but the collect path must survive
-                            // — the entry stays parked with its spawn
-                            // record, and the next cycle either
-                            // collects it once the watcher marks it
-                            // `completed` or reclaims it if the
-                            // sidecar proves stale. Clearing the spawn
-                            // here would leave only the cache deletion:
-                            // the finished work would never reach
-                            // triage. The park is bounded, not
-                            // forever: past the attestation window
-                            // the completion will never attest — a
-                            // completion with no verdict, a sidecar
-                            // the watcher never saw — so the run
-                            // escalates for triage instead, with
-                            // its handover file and workdir kept
-                            // for the human. A sidecar that vanished
-                            // between the revoke and the age check
-                            // is no sidecar at all: the run falls
-                            // through to the revoked handling below,
-                            // which keeps the collect path open for
-                            // the window instead of clearing it.
-                            match crate::handover::unattested_completion_age_secs(
-                                std::path::Path::new(&path),
-                                &run_id,
-                                now,
-                            ) {
-                                Some(age) => {
-                                    // The wait is capped by the
-                                    // persisted first revocation
-                                    // time, not the sidecar's mtime
-                                    // alone: a sidecar whose mtime
-                                    // is refreshed (or dated in the
-                                    // future) must not extend the
-                                    // window past the deadline — see
-                                    // `revoked_sidecar_wait_elapsed_secs`.
-                                    let elapsed = self.revoked_sidecar_wait_elapsed_secs(
-                                        &package, &instance, age, now, dry_run,
-                                    )?;
-                                    if elapsed > crate::handover::ATTESTATION_WINDOW_SECS {
-                                        let escalate_reason = format!(
-                                            "handover file {path} revoked with an unattested completion sidecar {age}s old; the attestation wait has run {elapsed}s and the watcher never attested the pair, escalating for triage"
-                                        );
-                                        eprintln!("reclaim: {escalate_reason}");
-                                        self.escalate_for(
-                                            &package,
-                                            &instance,
-                                            &escalate_reason,
-                                            dry_run,
-                                        )?;
-                                        if let Some(cleared) =
-                                            self.clear_spawn_for(&package, &instance, dry_run)?
-                                        {
-                                            report
-                                                .cleared_handover_paths
-                                                .push((cleared, escalate_reason));
-                                        }
-                                        report.parked += 1;
-                                        continue;
-                                    }
-                                    eprintln!(
-                                        "reclaim: handover file {path} revoked with an unattested completion, left parked for collect"
+            if dry_run.live()
+                && let Some(path) = self.spawn_handover_path_for(&package, &instance)
+            {
+                let run_id = self
+                    .spawn_run_id_for(&package, &instance)
+                    .unwrap_or_default();
+                match crate::handover::revoke_handover_file(
+                    std::path::Path::new(&path),
+                    &run_id,
+                    &reason,
+                ) {
+                    Ok(crate::handover::RevokeOutcome::Completed) => {
+                        eprintln!("reclaim: handover file {path} already completed, left parked");
+                        continue;
+                    }
+                    Ok(crate::handover::RevokeOutcome::Failed) => {
+                        eprintln!(
+                            "reclaim: handover file {path} already failed, left parked for collect"
+                        );
+                        continue;
+                    }
+                    Ok(crate::handover::RevokeOutcome::RevokedWithCompletion) => {
+                        // A revoked run with a completion sidecar:
+                        // the worker finished but the watcher has
+                        // not attested the pair yet, so the revoke
+                        // stands but the collect path must survive
+                        // — the entry stays parked with its spawn
+                        // record, and the next cycle either
+                        // collects it once the watcher marks it
+                        // `completed` or reclaims it if the
+                        // sidecar proves stale. Clearing the spawn
+                        // here would leave only the cache deletion:
+                        // the finished work would never reach
+                        // triage. The park is bounded, not
+                        // forever: past the attestation window
+                        // the completion will never attest — a
+                        // completion with no verdict, a sidecar
+                        // the watcher never saw — so the run
+                        // escalates for triage instead, with
+                        // its handover file and workdir kept
+                        // for the human. A sidecar that vanished
+                        // between the revoke and the age check
+                        // is no sidecar at all: the run falls
+                        // through to the revoked handling below,
+                        // which keeps the collect path open for
+                        // the window instead of clearing it.
+                        match crate::handover::unattested_completion_age_secs(
+                            std::path::Path::new(&path),
+                            &run_id,
+                            now,
+                        ) {
+                            Some(age) => {
+                                // The wait is capped by the
+                                // persisted first revocation
+                                // time, not the sidecar's mtime
+                                // alone: a sidecar whose mtime
+                                // is refreshed (or dated in the
+                                // future) must not extend the
+                                // window past the deadline — see
+                                // `revoked_sidecar_wait_elapsed_secs`.
+                                let elapsed = self.revoked_sidecar_wait_elapsed_secs(
+                                    &package, &instance, age, now, dry_run,
+                                )?;
+                                if elapsed > crate::handover::ATTESTATION_WINDOW_SECS {
+                                    let escalate_reason = format!(
+                                        "handover file {path} revoked with an unattested completion sidecar {age}s old; the attestation wait has run {elapsed}s and the watcher never attested the pair, escalating for triage"
                                     );
+                                    eprintln!("reclaim: {escalate_reason}");
+                                    self.escalate_for(
+                                        &package,
+                                        &instance,
+                                        &escalate_reason,
+                                        dry_run,
+                                    )?;
+                                    if let Some(cleared) =
+                                        self.clear_spawn_for(&package, &instance, dry_run)?
+                                    {
+                                        report
+                                            .cleared_handover_paths
+                                            .push((cleared, escalate_reason));
+                                    }
+                                    report.parked += 1;
                                     continue;
                                 }
-                                None => {
-                                    if self.park_revoked_for_attestation(
-                                        &package, &instance, now, dry_run,
-                                    )? {
-                                        eprintln!(
-                                            "reclaim: handover file {path} revoked and its completion sidecar vanished, left parked for the attestation window"
-                                        );
-                                        continue;
-                                    }
-                                }
-                            }
-                        }
-                        Ok(crate::handover::RevokeOutcome::RevokedWithUnusableCompletion) => {
-                            // Something unusable sits at the
-                            // completion path — a directory, a
-                            // symlink, a FIFO — so no completion
-                            // can ever attest from it: waiting the
-                            // window out would only strand the
-                            // entry. Escalate at once for triage,
-                            // with the handover file and workdir
-                            // kept for the human.
-                            let escalate_reason = format!(
-                                "handover file {path} revoked with an unusable completion sidecar (not a regular file); escalating for triage"
-                            );
-                            eprintln!("reclaim: {escalate_reason}");
-                            self.escalate_for(&package, &instance, &escalate_reason, dry_run)?;
-                            if let Some(cleared) =
-                                self.clear_spawn_for(&package, &instance, dry_run)?
-                            {
-                                report
-                                    .cleared_handover_paths
-                                    .push((cleared, escalate_reason));
-                            }
-                            report.parked += 1;
-                            continue;
-                        }
-                        Ok(crate::handover::RevokeOutcome::Revoked) => {
-                            // No sidecar at the revoke probe — but
-                            // a completion landing just after the
-                            // probe must still reach collect, so
-                            // the spawn survives for the bounded
-                            // attestation window instead of being
-                            // cleared in the same cycle as the
-                            // revoke. Past the window the run never
-                            // finished, and the entry falls through
-                            // to the intent arms below, which clear
-                            // the spawn and requeue or escalate it.
-                            if self
-                                .park_revoked_for_attestation(&package, &instance, now, dry_run)?
-                            {
                                 eprintln!(
-                                    "reclaim: handover file {path} revoked with no completion sidecar, left parked for the attestation window"
+                                    "reclaim: handover file {path} revoked with an unattested completion, left parked for collect"
                                 );
                                 continue;
                             }
-                        }
-                        Ok(_) => {}
-                        Err(e) if e.is_permanent() => {
-                            // Permanent corruption: the file will fail
-                            // the same way every cycle, so parking it
-                            // for triage instead of pinning the entry
-                            // in_progress with its stale lock forever.
-                            // The unreadable file stays for the human;
-                            // the escalated entry keeps no live spawn.
-                            let escalate_reason = format!(
-                                "handover file {path} permanently unreadable: {}",
-                                e.message()
-                            );
-                            eprintln!("reclaim: {escalate_reason}; escalating for triage");
-                            self.escalate_for(&package, &instance, &escalate_reason, dry_run)?;
-                            if let Some(path) =
-                                self.clear_spawn_for(&package, &instance, dry_run)?
-                            {
-                                report.cleared_handover_paths.push((path, escalate_reason));
+                            None => {
+                                if self.park_revoked_for_attestation(
+                                    &package, &instance, now, dry_run,
+                                )? {
+                                    eprintln!(
+                                        "reclaim: handover file {path} revoked and its completion sidecar vanished, left parked for the attestation window"
+                                    );
+                                    continue;
+                                }
                             }
-                            report.parked += 1;
-                            continue;
                         }
-                        Err(e) => {
+                    }
+                    Ok(crate::handover::RevokeOutcome::RevokedWithUnusableCompletion) => {
+                        // Something unusable sits at the
+                        // completion path — a directory, a
+                        // symlink, a FIFO — so no completion
+                        // can ever attest from it: waiting the
+                        // window out would only strand the
+                        // entry. Escalate at once for triage,
+                        // with the handover file and workdir
+                        // kept for the human.
+                        let escalate_reason = format!(
+                            "handover file {path} revoked with an unusable completion sidecar (not a regular file); escalating for triage"
+                        );
+                        eprintln!("reclaim: {escalate_reason}");
+                        self.escalate_for(&package, &instance, &escalate_reason, dry_run)?;
+                        if let Some(cleared) = self.clear_spawn_for(&package, &instance, dry_run)? {
+                            report
+                                .cleared_handover_paths
+                                .push((cleared, escalate_reason));
+                        }
+                        report.parked += 1;
+                        continue;
+                    }
+                    Ok(crate::handover::RevokeOutcome::Revoked) => {
+                        // No sidecar at the revoke probe — but
+                        // a completion landing just after the
+                        // probe must still reach collect, so
+                        // the spawn survives for the bounded
+                        // attestation window instead of being
+                        // cleared in the same cycle as the
+                        // revoke. Past the window the run never
+                        // finished, and the entry falls through
+                        // to the intent arms below, which clear
+                        // the spawn and requeue or escalate it.
+                        if self.park_revoked_for_attestation(&package, &instance, now, dry_run)? {
                             eprintln!(
-                                "reclaim: cannot revoke handover file {path}: {}",
-                                e.message()
+                                "reclaim: handover file {path} revoked with no completion sidecar, left parked for the attestation window"
                             );
                             continue;
                         }
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.is_permanent() => {
+                        // Permanent corruption: the file will fail
+                        // the same way every cycle, so parking it
+                        // for triage instead of pinning the entry
+                        // in_progress with its stale lock forever.
+                        // The unreadable file stays for the human;
+                        // the escalated entry keeps no live spawn.
+                        let escalate_reason = format!(
+                            "handover file {path} permanently unreadable: {}",
+                            e.message()
+                        );
+                        eprintln!("reclaim: {escalate_reason}; escalating for triage");
+                        self.escalate_for(&package, &instance, &escalate_reason, dry_run)?;
+                        if let Some(path) = self.clear_spawn_for(&package, &instance, dry_run)? {
+                            report.cleared_handover_paths.push((path, escalate_reason));
+                        }
+                        report.parked += 1;
+                        continue;
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "reclaim: cannot revoke handover file {path}: {}",
+                            e.message()
+                        );
+                        continue;
                     }
                 }
             }
@@ -9037,10 +9021,10 @@ impl Queue {
             .find(|e| e.matches_identity(package, instance))
             .ok_or_else(|| Self::no_entry_error(package, instance))?;
         let mut state = state;
-        if let Some(existing) = &entry.wait {
-            if existing.verdict == state.verdict {
-                state.recorded_at = existing.recorded_at;
-            }
+        if let Some(existing) = &entry.wait
+            && existing.verdict == state.verdict
+        {
+            state.recorded_at = existing.recorded_at;
         }
         entry.wait = Some(state);
         entry.updated_at = now_iso();
@@ -9349,28 +9333,29 @@ impl Queue {
     pub fn srs_filed_on_day(&self, day: u64) -> usize {
         let mut ids = std::collections::BTreeSet::new();
         for entry in &self.entries {
-            if let Some(id) = &entry.sr_id {
-                if let Some(filed_at) = &entry.filed_at {
-                    if is_obs_sr_id(id) && filed_on_day(filed_at, day) {
-                        ids.insert(id.clone());
-                    }
-                }
+            if let Some(id) = &entry.sr_id
+                && let Some(filed_at) = &entry.filed_at
+                && is_obs_sr_id(id)
+                && filed_on_day(filed_at, day)
+            {
+                ids.insert(id.clone());
             }
         }
         for record in &self.reviews {
-            if let (Some(id), Some(at)) = (&record.self_filed_id, &record.self_filed_at) {
-                if is_obs_sr_id(id) && filed_on_day(at, day) {
-                    ids.insert(id.clone());
-                }
+            if let (Some(id), Some(at)) = (&record.self_filed_id, &record.self_filed_at)
+                && is_obs_sr_id(id)
+                && filed_on_day(at, day)
+            {
+                ids.insert(id.clone());
             }
         }
         for decision in &self.decisions {
-            if decision.decision == "filed" {
-                if let Some(id) = &decision.landed_id {
-                    if is_obs_sr_id(id) && filed_on_day(&decision.at, day) {
-                        ids.insert(id.clone());
-                    }
-                }
+            if decision.decision == "filed"
+                && let Some(id) = &decision.landed_id
+                && is_obs_sr_id(id)
+                && filed_on_day(&decision.at, day)
+            {
+                ids.insert(id.clone());
             }
         }
         ids.len()

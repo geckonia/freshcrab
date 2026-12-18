@@ -156,13 +156,12 @@ impl LimiterState {
         // An unreadable file is left unloaded — the first
         // reservation re-reads it under the lock and rejects the
         // request instead of counting against a silently reset day.
-        if let Some(dir) = &state.state_dir {
-            if let Ok(Some(counter)) = read_counter(dir) {
-                if counter.day == today {
-                    state.count = counter.count;
-                    state.blocked_day = counter.blocked_day;
-                }
-            }
+        if let Some(dir) = &state.state_dir
+            && let Ok(Some(counter)) = read_counter(dir)
+            && counter.day == today
+        {
+            state.count = counter.count;
+            state.blocked_day = counter.blocked_day;
         }
         state
     }

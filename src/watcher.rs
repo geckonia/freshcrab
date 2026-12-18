@@ -691,15 +691,15 @@ impl<'a> Watcher<'a> {
                         // there was no checker to ask): the candidate is
                         // newer than Factory, so the track suppressed an
                         // entry worth naming.
-                        if let Some(primary) = candidates.first() {
-                            if self.policy.needs_update(&factory_version, &primary.version) {
-                                notes.push(tag_rejection_note(
-                                    package,
-                                    &primary.version,
-                                    filter,
-                                    upstream_ref.is_some(),
-                                ));
-                            }
+                        if let Some(primary) = candidates.first()
+                            && self.policy.needs_update(&factory_version, &primary.version)
+                        {
+                            notes.push(tag_rejection_note(
+                                package,
+                                &primary.version,
+                                filter,
+                                upstream_ref.is_some(),
+                            ));
                         }
                     }
                     if let Some(note) = registry_note {
@@ -754,81 +754,79 @@ impl<'a> Watcher<'a> {
             // positive evidence. A registry-decided candidate skips
             // the veto: the registry's latest stable is the consumable
             // release by definition.
-            if !registry_decided {
-                if let Some(checker) = upstream_ref {
-                    // A tag-tracked package dates its versions on the
-                    // tracked stream: the untagged lookup strips only
-                    // a leading `v`, so it never finds a prefixed tag
-                    // like `rust-v2.0` and the veto silently never
-                    // fired for those packages.
-                    let dated = match &tag_filter {
-                        Some(filter) => checker.newer_by_date_tagged(
-                            package,
-                            &upstream_version,
-                            &factory_version,
-                            filter,
-                        ),
-                        None => checker.newer_by_date(package, &upstream_version, &factory_version),
-                    };
-                    match dated {
-                        Ok(Some(false)) => {
-                            self.dry_run.note(&format!(
+            if !registry_decided && let Some(checker) = upstream_ref {
+                // A tag-tracked package dates its versions on the
+                // tracked stream: the untagged lookup strips only
+                // a leading `v`, so it never finds a prefixed tag
+                // like `rust-v2.0` and the veto silently never
+                // fired for those packages.
+                let dated = match &tag_filter {
+                    Some(filter) => checker.newer_by_date_tagged(
+                        package,
+                        &upstream_version,
+                        &factory_version,
+                        filter,
+                    ),
+                    None => checker.newer_by_date(package, &upstream_version, &factory_version),
+                };
+                match dated {
+                    Ok(Some(false)) => {
+                        self.dry_run.note(&format!(
                                 "would-skip {package}: {upstream_version} is older by release date than {factory_version}"
                             ));
-                            let notes: Vec<WatcherNote> = registry_note.into_iter().collect();
-                            for note in &notes {
-                                dry_note(note);
-                            }
-                            return Ok(PackageCheck {
-                                entry: None,
-                                outcomes,
-                                probed: true,
-                                confirm_error: None,
-                                notes,
-                                authoritative_lost: false,
-                                authoritative_no_stable: false,
-                            });
+                        let notes: Vec<WatcherNote> = registry_note.into_iter().collect();
+                        for note in &notes {
+                            dry_note(note);
                         }
-                        Ok(Some(true)) | Ok(None) => {}
-                        Err(e) => {
-                            eprintln!(
-                                "warning: date check failed for {package}: {e}; keeping the string verdict"
-                            );
-                        }
+                        return Ok(PackageCheck {
+                            entry: None,
+                            outcomes,
+                            probed: true,
+                            confirm_error: None,
+                            notes,
+                            authoritative_lost: false,
+                            authoritative_no_stable: false,
+                        });
+                    }
+                    Ok(Some(true)) | Ok(None) => {}
+                    Err(e) => {
+                        eprintln!(
+                            "warning: date check failed for {package}: {e}; keeping the string verdict"
+                        );
                     }
                 }
             }
             // A pin caps the version that may queue: a candidate
             // newer than the pin yields a note, not an entry. A
             // candidate at or below the pin queues normally.
-            if let Some(pin) = package_override.and_then(|entry| entry.pin.as_ref()) {
-                if rpmvercmp(&upstream_version, pin) == Ordering::Greater {
-                    let note = WatcherNote {
-                        package: package.to_string(),
-                        override_applied: OverrideKind::Pin,
-                        reason: format!("pinned at {pin}; candidate {upstream_version} not queued"),
-                    };
-                    dry_note(&note);
-                    // The registry note rides the feed in `notes`
-                    // below; it prints here too, so the dry-run plan
-                    // names both suppressions — a pin that ate the
-                    // tracked candidate must not hide that the track
-                    // also passed over a newer candidate.
-                    let mut notes: Vec<WatcherNote> = registry_note.into_iter().collect();
-                    for note in &notes {
-                        dry_note(note);
-                    }
-                    notes.push(note);
-                    return Ok(PackageCheck {
-                        entry: None,
-                        outcomes,
-                        probed: true,
-                        confirm_error: None,
-                        notes,
-                        authoritative_lost: false,
-                        authoritative_no_stable: false,
-                    });
+            if let Some(pin) = package_override.and_then(|entry| entry.pin.as_ref())
+                && rpmvercmp(&upstream_version, pin) == Ordering::Greater
+            {
+                let note = WatcherNote {
+                    package: package.to_string(),
+                    override_applied: OverrideKind::Pin,
+                    reason: format!("pinned at {pin}; candidate {upstream_version} not queued"),
+                };
+                dry_note(&note);
+                // The registry note rides the feed in `notes`
+                // below; it prints here too, so the dry-run plan
+                // names both suppressions — a pin that ate the
+                // tracked candidate must not hide that the track
+                // also passed over a newer candidate.
+                let mut notes: Vec<WatcherNote> = registry_note.into_iter().collect();
+                for note in &notes {
+                    dry_note(note);
                 }
+                notes.push(note);
+                return Ok(PackageCheck {
+                    entry: None,
+                    outcomes,
+                    probed: true,
+                    confirm_error: None,
+                    notes,
+                    authoritative_lost: false,
+                    authoritative_no_stable: false,
+                });
             }
             let mut entry = QueueEntry::new(
                 package,

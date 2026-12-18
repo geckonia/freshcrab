@@ -1254,10 +1254,10 @@ fn hosts_for(config: &Config, forge: &str) -> Vec<String> {
         if entry.forge != forge {
             continue;
         }
-        if let Some((_, host)) = crate::sources::registry::forge_instance_label(entry) {
-            if !hosts.contains(&host) {
-                hosts.push(host);
-            }
+        if let Some((_, host)) = crate::sources::registry::forge_instance_label(entry)
+            && !hosts.contains(&host)
+        {
+            hosts.push(host);
         }
     }
     hosts

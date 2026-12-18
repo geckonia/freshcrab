@@ -1579,13 +1579,13 @@ impl UpdateExecutor for DryRunExecutor {
                             let landed = gateway
                                 .maintenance_branch(&plan.package, &options, dry_run)
                                 .map_err(|e| e.to_string())?;
-                            if let Some(result) = landed {
-                                if result.target_project != *branch_project {
-                                    return Err(format!(
-                                        "maintenance branch for {} landed in {}, not the plan's branch project {}",
-                                        plan.package, result.target_project, branch_project
-                                    ));
-                                }
+                            if let Some(result) = landed
+                                && result.target_project != *branch_project
+                            {
+                                return Err(format!(
+                                    "maintenance branch for {} landed in {}, not the plan's branch project {}",
+                                    plan.package, result.target_project, branch_project
+                                ));
                             }
                         }
                         None => {
@@ -2061,18 +2061,17 @@ impl<'a> Worker<'a> {
                 .verdict
                 .as_ref()
                 .filter(|v| v.kind() == OcrVerdictKind::NoGo)
-            {
-                if let Err(error) = queue.remember_blocked_ocr(
+                && let Err(error) = queue.remember_blocked_ocr(
                     entry,
                     verdict,
                     &completion.gate_stamp_tree,
                     self.dry_run,
-                ) {
-                    eprintln!(
-                        "collect: {}: cannot retain blocked OCR summary: {error}",
-                        entry.package
-                    );
-                }
+                )
+            {
+                eprintln!(
+                    "collect: {}: cannot retain blocked OCR summary: {error}",
+                    entry.package
+                );
             }
             return self.escalate(
                 entry,
@@ -2517,18 +2516,18 @@ impl<'a> Worker<'a> {
         // current tree — the completion's gate stamp must name
         // exactly it, or something changed the branch after the
         // agent finished and the filing would file the wrong tree.
-        if let Some(completion) = completion {
-            if tree != completion.gate_stamp_tree {
-                return self.escalate(
-                    entry,
-                    "gate",
-                    format!(
-                        "gate tree {tree} does not match the completion's gate_stamp_tree {}",
-                        completion.gate_stamp_tree
-                    ),
-                    plan.branch_project.as_deref(),
-                );
-            }
+        if let Some(completion) = completion
+            && tree != completion.gate_stamp_tree
+        {
+            return self.escalate(
+                entry,
+                "gate",
+                format!(
+                    "gate tree {tree} does not match the completion's gate_stamp_tree {}",
+                    completion.gate_stamp_tree
+                ),
+                plan.branch_project.as_deref(),
+            );
         }
         // Live: the payload build above validated the SR (step 6
         // escalates in live mode when the branch project is
@@ -2541,19 +2540,16 @@ impl<'a> Worker<'a> {
         // the agent files what the daemon would file, field for
         // field, or the run escalates instead of filing a filing
         // nobody verified.
-        if let Some(completion) = completion {
-            if let Some(pending) = &completion.pending_filing {
-                if let Some(field) = pending_filing_mismatch(&filing, pending) {
-                    return self.escalate(
-                        entry,
-                        "file",
-                        format!(
-                            "completion pending_filing disagrees with the rebuilt filing on {field}"
-                        ),
-                        plan.branch_project.as_deref(),
-                    );
-                }
-            }
+        if let Some(completion) = completion
+            && let Some(pending) = &completion.pending_filing
+            && let Some(field) = pending_filing_mismatch(&filing, pending)
+        {
+            return self.escalate(
+                entry,
+                "file",
+                format!("completion pending_filing disagrees with the rebuilt filing on {field}"),
+                plan.branch_project.as_deref(),
+            );
         }
         WorkerOutcome::ReadyToFile {
             plan,
@@ -2674,18 +2670,18 @@ impl<'a> Worker<'a> {
         // Collect only: the recorded tree is the branch's real
         // current tree — the completion's gate stamp must name
         // exactly it.
-        if let Some(completion) = completion {
-            if tree != completion.gate_stamp_tree {
-                return self.escalate(
-                    entry,
-                    "gate",
-                    format!(
-                        "gate tree {tree} does not match the completion's gate_stamp_tree {}",
-                        completion.gate_stamp_tree
-                    ),
-                    plan.branch_project.as_deref(),
-                );
-            }
+        if let Some(completion) = completion
+            && tree != completion.gate_stamp_tree
+        {
+            return self.escalate(
+                entry,
+                "gate",
+                format!(
+                    "gate tree {tree} does not match the completion's gate_stamp_tree {}",
+                    completion.gate_stamp_tree
+                ),
+                plan.branch_project.as_deref(),
+            );
         }
         // Exact-tree pool gate: a Leap pool PR opens only
         // with a GREEN build + PASS review for HEAD's exact tree
@@ -2819,19 +2815,16 @@ impl<'a> Worker<'a> {
         };
         // Collect only: the completion's pending filing must be
         // exactly the filing the daemon rebuilds from the plan.
-        if let Some(completion) = completion {
-            if let Some(pending) = &completion.pending_filing {
-                if let Some(field) = pending_filing_mismatch(&filing, pending) {
-                    return self.escalate(
-                        entry,
-                        "file",
-                        format!(
-                            "completion pending_filing disagrees with the rebuilt filing on {field}"
-                        ),
-                        plan.branch_project.as_deref(),
-                    );
-                }
-            }
+        if let Some(completion) = completion
+            && let Some(pending) = &completion.pending_filing
+            && let Some(field) = pending_filing_mismatch(&filing, pending)
+        {
+            return self.escalate(
+                entry,
+                "file",
+                format!("completion pending_filing disagrees with the rebuilt filing on {field}"),
+                plan.branch_project.as_deref(),
+            );
         }
         WorkerOutcome::ReadyToFile {
             plan,
@@ -2915,10 +2908,10 @@ impl<'a> Worker<'a> {
         // execution never spawns, and a Completed execution in
         // dry-run is downgraded to Planned below without a spawn
         // either — only a live Completed run spins a machine.
-        if matches!(execution, Execution::Planned) || !self.dry_run.live() {
-            if let Some(timer) = spawn_timer.as_mut() {
-                timer.cancel();
-            }
+        if (matches!(execution, Execution::Planned) || !self.dry_run.live())
+            && let Some(timer) = spawn_timer.as_mut()
+        {
+            timer.cancel();
         }
         drop(spawn_timer);
         match execution {
@@ -3069,10 +3062,10 @@ impl<'a> Worker<'a> {
         // execution never spawns, and a Completed execution in
         // dry-run is downgraded to Planned below without a spawn
         // either — only a live Completed run spins a machine.
-        if matches!(execution, Execution::Planned) || !self.dry_run.live() {
-            if let Some(timer) = spawn_timer.as_mut() {
-                timer.cancel();
-            }
+        if (matches!(execution, Execution::Planned) || !self.dry_run.live())
+            && let Some(timer) = spawn_timer.as_mut()
+        {
+            timer.cancel();
         }
         drop(spawn_timer);
         match execution {

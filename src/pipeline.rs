@@ -2181,28 +2181,28 @@ fn route_collected_outcome(
     // or no tokens: nothing to commit. The overshoot is priced
     // at the model the estimate was committed at, never the
     // agent-reported model from the completion.
-    if completion.has_tokens() {
-        if let Some(observer) = observer.as_deref_mut() {
-            let model = observer.action_unit_model().to_string();
-            let step = entry
-                .lock
-                .as_ref()
-                .and_then(|lock| lock.step.clone())
-                .unwrap_or_else(|| "worker".to_string());
-            let backend = entry
-                .spawn_record
-                .as_ref()
-                .map(|spawn| spawn.backend.as_str())
-                .unwrap_or("opencode");
-            let split = completion.to_token_split();
-            if let Err(e) =
-                observer.record_attributed(&entry.package, &step, backend, &model, split, dry_run)
-            {
-                eprintln!(
-                    "collect: {}: metered spend not recorded: {e}; the estimate stands",
-                    entry.package
-                );
-            }
+    if completion.has_tokens()
+        && let Some(observer) = observer.as_deref_mut()
+    {
+        let model = observer.action_unit_model().to_string();
+        let step = entry
+            .lock
+            .as_ref()
+            .and_then(|lock| lock.step.clone())
+            .unwrap_or_else(|| "worker".to_string());
+        let backend = entry
+            .spawn_record
+            .as_ref()
+            .map(|spawn| spawn.backend.as_str())
+            .unwrap_or("opencode");
+        let split = completion.to_token_split();
+        if let Err(e) =
+            observer.record_attributed(&entry.package, &step, backend, &model, split, dry_run)
+        {
+            eprintln!(
+                "collect: {}: metered spend not recorded: {e}; the estimate stands",
+                entry.package
+            );
         }
     }
     Ok(true)
@@ -5605,10 +5605,10 @@ fn record_declined_devel_filing(
     if request.state.name != geectl::obs::RequestState::Declined {
         return true;
     }
-    if let Some(acting) = acting_login {
-        if request.creator != acting {
-            return true;
-        }
+    if let Some(acting) = acting_login
+        && request.creator != acting
+    {
+        return true;
     }
     // A decline with no recordable entry still resolves the handle
     // away — unless it is a tracked filing's on an entry in
@@ -5721,15 +5721,14 @@ fn run_delta_watch(
         // counted line instead of printing per-item, and the
         // record is still in the store when it resolves
         // (terminal records prune only after 90 days).
-        if let Some(binding) = &record.binding {
-            if record.backend.as_str() == "obs"
-                && target_project(ForgeKind::Obs, &binding.target_repository) != FACTORY_PROJECT
-            {
-                maintenance.insert(
-                    key.clone(),
-                    is_maintenance_target(&binding.target_repository),
-                );
-            }
+        if let Some(binding) = &record.binding
+            && record.backend.as_str() == "obs"
+            && target_project(ForgeKind::Obs, &binding.target_repository) != FACTORY_PROJECT
+        {
+            maintenance.insert(
+                key.clone(),
+                is_maintenance_target(&binding.target_repository),
+            );
         }
         if record.status == "terminal" {
             continue;
@@ -6003,13 +6002,12 @@ fn run_delta_watch(
                     // no final-state read (its plain RESOLVE line
                     // above still prints; a maintenance resolve
                     // prints only the aggregated line).
-                    if let Some((instance, rest)) = handle.split_once("::") {
-                        if let Some(id) = rest
+                    if let Some((instance, rest)) = handle.split_once("::")
+                        && let Some(id) = rest
                             .strip_prefix("obs:")
                             .and_then(|rest| rest.parse::<u64>().ok())
-                        {
-                            resolve_final.push((instance.to_string(), id, leg, handle.clone()));
-                        }
+                    {
+                        resolve_final.push((instance.to_string(), id, leg, handle.clone()));
                     }
                 }
             }
@@ -6564,13 +6562,13 @@ pub(crate) fn discover_updates(
     let stop_discovery = |queue: &mut Queue, message: String, results: Vec<(u64, Outcome)>| {
         let noted = crate::error::take_auth_rejection();
         let rejected = noted.is_some() || crate::error::auth_rejection_reason(&message).is_some();
-        if !results.is_empty() {
-            if let Err(e) = queue.save_checks(dry_run, &results) {
-                if !rejected {
-                    return Err(e.to_string());
-                }
-                eprintln!("cannot save discovery before stopping: {e}");
+        if !results.is_empty()
+            && let Err(e) = queue.save_checks(dry_run, &results)
+        {
+            if !rejected {
+                return Err(e.to_string());
             }
+            eprintln!("cannot save discovery before stopping: {e}");
         }
         Err(if rejected {
             crate::error::auth_rejected_error("update discovery")
@@ -7011,10 +7009,10 @@ impl<'h, 'o> PipelineGateSource<'h, 'o> {
         } else {
             entry.instance.clone()
         };
-        if Some(alias.as_str()) == self.filing_alias.as_deref() {
-            if let Some(resolved) = self.devel_resolutions.get(package) {
-                return Ok(resolved.clone());
-            }
+        if Some(alias.as_str()) == self.filing_alias.as_deref()
+            && let Some(resolved) = self.devel_resolutions.get(package)
+        {
+            return Ok(resolved.clone());
         }
         if let Some(cached) = self
             .devel_cache
@@ -7041,10 +7039,10 @@ impl<'h, 'o> PipelineGateSource<'h, 'o> {
     /// reading on the default client.
     fn obs_for_entry(&self, entry: &QueueEntry) -> Result<&'o geectl::obs::ObsClient<'h>, String> {
         if entry.instance.is_empty() {
-            if let Some(alias) = &self.filing_alias {
-                if let Some(client) = self.instance_obs.get(alias) {
-                    return Ok(client);
-                }
+            if let Some(alias) = &self.filing_alias
+                && let Some(client) = self.instance_obs.get(alias)
+            {
+                return Ok(client);
             }
             return Ok(self.obs);
         }
@@ -7263,10 +7261,10 @@ impl GateSource for PipelineGateSource<'_, '_> {
         } else {
             Some(entry.instance.as_str())
         };
-        if let Some(alias) = self_alias {
-            if let Some(user) = obs_user_for(alias) {
-                filing_users.push(user);
-            }
+        if let Some(alias) = self_alias
+            && let Some(user) = obs_user_for(alias)
+        {
+            filing_users.push(user);
         }
         let reviewer_role = match obs.reviewers(&devel_project, &devel_package) {
             Ok(holders) => {

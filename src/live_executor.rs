@@ -891,10 +891,10 @@ fn credential_env_names_in(
             names.push(per_instance);
         }
     }
-    if let Some(provider_key) = provider_api_key_env(model) {
-        if !names.contains(&provider_key) {
-            names.push(provider_key);
-        }
+    if let Some(provider_key) = provider_api_key_env(model)
+        && !names.contains(&provider_key)
+    {
+        names.push(provider_key);
     }
     names
 }

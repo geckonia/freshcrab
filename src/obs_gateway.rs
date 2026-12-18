@@ -903,19 +903,19 @@ pub fn scmsync_endpoint(url: &str) -> ScmsyncEndpoint {
             None => format!("{scheme}://{}", host.to_ascii_lowercase()),
         });
     }
-    if let Some((prefix, _)) = scp_split(url) {
-        if prefix.contains('@') || prefix.contains('.') {
-            let hostport = prefix.rsplit('@').next().unwrap_or(prefix);
-            if hostport.is_empty() || bracket_host_malformed(hostport) {
-                return ScmsyncEndpoint::Malformed;
-            }
-            let host = host_without_port(hostport);
-            return if host.is_empty() {
-                ScmsyncEndpoint::Malformed
-            } else {
-                ScmsyncEndpoint::Named(host.to_ascii_lowercase())
-            };
+    if let Some((prefix, _)) = scp_split(url)
+        && (prefix.contains('@') || prefix.contains('.'))
+    {
+        let hostport = prefix.rsplit('@').next().unwrap_or(prefix);
+        if hostport.is_empty() || bracket_host_malformed(hostport) {
+            return ScmsyncEndpoint::Malformed;
         }
+        let host = host_without_port(hostport);
+        return if host.is_empty() {
+            ScmsyncEndpoint::Malformed
+        } else {
+            ScmsyncEndpoint::Named(host.to_ascii_lowercase())
+        };
     }
     // No separator colon: a string that still names a user (`@`)
     // or a bracketed host (`[`) before its first `/` attempted an
@@ -996,15 +996,14 @@ fn host_without_port(hostport: &str) -> &str {
 /// other `[` is path data and the first colon separates.
 fn scp_split(url: &str) -> Option<(&str, &str)> {
     let first_colon = url.find(':')?;
-    if let Some(open) = url.find('[') {
-        if open < first_colon {
-            if let Some(close) = url[open..].find(']') {
-                let after = open + close + 1;
-                return url[after..]
-                    .find(':')
-                    .map(|i| (&url[..after + i], &url[after + i + 1..]));
-            }
-        }
+    if let Some(open) = url.find('[')
+        && open < first_colon
+        && let Some(close) = url[open..].find(']')
+    {
+        let after = open + close + 1;
+        return url[after..]
+            .find(':')
+            .map(|i| (&url[..after + i], &url[after + i + 1..]));
     }
     url.split_once(':')
 }
@@ -1213,10 +1212,10 @@ impl ObsGateway for GeectlObsGateway<'_> {
             // exists, else the gateway's own (default) client —
             // a default with only legacy credentials has no view
             // of its own, and its routine work must not strand.
-            if let Some(alias) = &self.default_alias {
-                if let Some(view) = self.by_instance.get(alias) {
-                    return Ok(view);
-                }
+            if let Some(alias) = &self.default_alias
+                && let Some(view) = self.by_instance.get(alias)
+            {
+                return Ok(view);
             }
             return Ok(self);
         }
@@ -1263,14 +1262,14 @@ impl ObsGateway for GeectlObsGateway<'_> {
             // Explicitly default work: the filing alias's view
             // when one exists, else the gateway's own (default)
             // client.
-            if let Some(alias) = &self.default_alias {
-                if self.by_instance.contains_key(alias) {
-                    return Ok(ResolvedInstance {
-                        alias: alias.clone(),
-                        is_default: true,
-                        url: self.view_url(alias).unwrap_or_default(),
-                    });
-                }
+            if let Some(alias) = &self.default_alias
+                && self.by_instance.contains_key(alias)
+            {
+                return Ok(ResolvedInstance {
+                    alias: alias.clone(),
+                    is_default: true,
+                    url: self.view_url(alias).unwrap_or_default(),
+                });
             }
             return Ok(ResolvedInstance {
                 alias: default_alias,

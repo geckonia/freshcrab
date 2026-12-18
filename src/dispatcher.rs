@@ -1888,17 +1888,17 @@ impl<'a> Dispatcher<'a> {
             let reason = strip_newlines(&reason);
             match verdict {
                 BuildWaitVerdict::Green => {
-                    if wait_state.is_some() {
-                        if let Err(e) = queue.clear_wait_state_for(
+                    if wait_state.is_some()
+                        && let Err(e) = queue.clear_wait_state_for(
                             &entry.package,
                             &entry.instance,
                             self.dry_run,
-                        ) {
-                            eprintln!(
-                                "bounded wait: cannot clear wait state for {}: {e}",
-                                entry.package
-                            );
-                        }
+                        )
+                    {
+                        eprintln!(
+                            "bounded wait: cannot clear wait state for {}: {e}",
+                            entry.package
+                        );
                     }
                 }
                 BuildWaitVerdict::NoAnswer => {
@@ -1906,17 +1906,17 @@ impl<'a> Dispatcher<'a> {
                     // wait on, so a stale wait state clears instead
                     // of lingering for a later scheduled-only read
                     // to escalate off its stale window.
-                    if wait_state.is_some() {
-                        if let Err(e) = queue.clear_wait_state_for(
+                    if wait_state.is_some()
+                        && let Err(e) = queue.clear_wait_state_for(
                             &entry.package,
                             &entry.instance,
                             self.dry_run,
-                        ) {
-                            eprintln!(
-                                "bounded wait: cannot clear wait state for {}: {e}",
-                                entry.package
-                            );
-                        }
+                        )
+                    {
+                        eprintln!(
+                            "bounded wait: cannot clear wait state for {}: {e}",
+                            entry.package
+                        );
                     }
                     eprintln!("bounded wait: {}: {reason}; proceeding", entry.package);
                 }
@@ -2491,32 +2491,27 @@ impl<'a> Dispatcher<'a> {
             // prove the spend: stop the batch, and the next
             // cycle's headroom probe fails closed until the
             // process restarts with a readable ledger.
-            if let Some(res) = reservation {
-                if let Some(obs) = observer.as_deref_mut() {
-                    if let Err(e) = obs.commit_estimate(res.id, self.dry_run) {
-                        eprintln!("budget commit failed ({e}): stopping dispatch");
-                        // The commit failed with the reservation still
-                        // held: commit records the spend before dropping
-                        // it, so a failed record leaves the hold in
-                        // place — keep it. Releasing it would report
-                        // zero spent and zero reserved for work that
-                        // ran; the estimate stays counted until the
-                        // reservation TTL expires instead.
-                        // A parked Started run keeps its lock too: the
-                        // spawn already landed, so unlocking here
-                        // would orphan it — the commit
-                        // failure stops the batch, it does not
-                        // release the parked run.
-                        if !keep_lock {
-                            queue.unlock_entry_for(
-                                &entry.package,
-                                &entry.instance,
-                                self.dry_run,
-                            )?;
-                        }
-                        break;
-                    }
+            if let Some(res) = reservation
+                && let Some(obs) = observer.as_deref_mut()
+                && let Err(e) = obs.commit_estimate(res.id, self.dry_run)
+            {
+                eprintln!("budget commit failed ({e}): stopping dispatch");
+                // The commit failed with the reservation still
+                // held: commit records the spend before dropping
+                // it, so a failed record leaves the hold in
+                // place — keep it. Releasing it would report
+                // zero spent and zero reserved for work that
+                // ran; the estimate stays counted until the
+                // reservation TTL expires instead.
+                // A parked Started run keeps its lock too: the
+                // spawn already landed, so unlocking here
+                // would orphan it — the commit
+                // failure stops the batch, it does not
+                // release the parked run.
+                if !keep_lock {
+                    queue.unlock_entry_for(&entry.package, &entry.instance, self.dry_run)?;
                 }
+                break;
             }
             // Release the lock once the outcome is recorded: the
             // lock is the assignment marker while the worker runs,

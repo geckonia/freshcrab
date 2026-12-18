@@ -3866,12 +3866,12 @@ impl<'a> ReviewQueue<'a> {
                 // promotion save is best-effort: the delivery
                 // already landed, so a failed save only risks
                 // one duplicate, never a loss.
-                if self.promote_delivered_notifications() {
-                    if let Err(e) = self.save(dry_run) {
-                        eprintln!(
-                            "could not persist delivered-notification markers ({e}): the next run may re-send once"
-                        );
-                    }
+                if self.promote_delivered_notifications()
+                    && let Err(e) = self.save(dry_run)
+                {
+                    eprintln!(
+                        "could not persist delivered-notification markers ({e}): the next run may re-send once"
+                    );
                 }
                 Ok(())
             }
@@ -3900,14 +3900,13 @@ impl<'a> ReviewQueue<'a> {
         let notifier = self.notifier().clone();
         let mut promoted = false;
         for record in self.records.iter_mut() {
-            if record.cooldown_expired_pending {
-                if let Some(event) = NotifyEvent::cooldown_expired(record) {
-                    if notifier.was_told(&event, false) {
-                        record.cooldown_expired_notified = true;
-                        record.cooldown_expired_pending = false;
-                        promoted = true;
-                    }
-                }
+            if record.cooldown_expired_pending
+                && let Some(event) = NotifyEvent::cooldown_expired(record)
+                && notifier.was_told(&event, false)
+            {
+                record.cooldown_expired_notified = true;
+                record.cooldown_expired_pending = false;
+                promoted = true;
             }
             if let Some(fingerprint) = record.hotfix_arrival_pending.clone() {
                 let event = NotifyEvent::hotfix_arrived_with_fingerprint(record, &fingerprint);
@@ -4332,12 +4331,11 @@ impl<'a> ReviewQueue<'a> {
                 // A record without a backend gets it inferred
                 // from its reference (a legacy record refreshed
                 // in place), like `repair_records` on load.
-                if existing.backend.is_empty() {
-                    if let Some((prefix, _)) = record.reference.split_once(':') {
-                        if prefix == "obs" || prefix == "gitea" {
-                            existing.backend = prefix.to_string();
-                        }
-                    }
+                if existing.backend.is_empty()
+                    && let Some((prefix, _)) = record.reference.split_once(':')
+                    && (prefix == "obs" || prefix == "gitea")
+                {
+                    existing.backend = prefix.to_string();
                 }
                 // The head, review state, and check state
                 // refresh together from the re-polled record (see
@@ -7733,13 +7731,13 @@ pub(crate) fn discover_bugwarden(
                     // record rides through unchanged, so the title,
                     // author, binding, and classification never move.
                     report.in_scope += 1;
-                    if let Some(stored) = queue.record(&instance, &reference) {
-                        if stored.bugzilla_status != bug.status {
-                            let mut refreshed = stored.clone();
-                            refreshed.bugzilla_status = bug.status.clone();
-                            queue.upsert(refreshed);
-                            report.updated_records += 1;
-                        }
+                    if let Some(stored) = queue.record(&instance, &reference)
+                        && stored.bugzilla_status != bug.status
+                    {
+                        let mut refreshed = stored.clone();
+                        refreshed.bugzilla_status = bug.status.clone();
+                        queue.upsert(refreshed);
+                        report.updated_records += 1;
                     }
                 }
             }
@@ -9150,13 +9148,13 @@ fn parse_diff(text: &str) -> DiffSignal {
             continue;
         }
         if line.starts_with("new file mode") {
-            if let Some(path) = &current {
-                if seen_new_files.insert(path.clone()) {
-                    if new_files.len() < MAX_DIFF_FILES {
-                        new_files.push(path.clone());
-                    } else {
-                        truncated = true;
-                    }
+            if let Some(path) = &current
+                && seen_new_files.insert(path.clone())
+            {
+                if new_files.len() < MAX_DIFF_FILES {
+                    new_files.push(path.clone());
+                } else {
+                    truncated = true;
                 }
             }
             continue;
@@ -9655,43 +9653,40 @@ fn refresh_on(
             &mut directory,
             &memberships,
         );
-        if !snapshot.target_repository.is_empty() {
-            if let Ok(reference) = record.reference.parse::<PullRequestRef>() {
-                if !in_scope(
-                    &snapshot.target_repository,
-                    &snapshot.target_branch,
-                    &reference,
-                    config,
-                    own_filings,
-                    &instance.url,
-                    queued_repositories,
-                ) {
-                    report.skipped_out_of_scope += 1;
-                    // The record retargeted out of scope: its last
-                    // in-scope held stamp inputs no longer describe
-                    // watched content, so blank them — otherwise the
-                    // router would re-derive the recorded key from
-                    // stale inputs and route fix work for a
-                    // submission the queue no longer watches. The
-                    // other stored signals stay: the fresh snapshot
-                    // is never stored for an out-of-scope target.
-                    if let Some(stored) = record
-                        .signal_snapshot
-                        .as_ref()
-                        .and_then(|value| {
-                            serde_json::from_value::<SignalSnapshot>(value.clone()).ok()
-                        })
-                        .filter(|snapshot| snapshot.stamp_inputs.is_some())
-                    {
-                        let mut blanked = stored;
-                        blanked.stamp_inputs = None;
-                        if let Ok(json) = serde_json::to_value(&blanked) {
-                            queue.set_signal_snapshot(instance_alias, &record.reference, json);
-                        }
-                    }
-                    continue;
+        if !snapshot.target_repository.is_empty()
+            && let Ok(reference) = record.reference.parse::<PullRequestRef>()
+            && !in_scope(
+                &snapshot.target_repository,
+                &snapshot.target_branch,
+                &reference,
+                config,
+                own_filings,
+                &instance.url,
+                queued_repositories,
+            )
+        {
+            report.skipped_out_of_scope += 1;
+            // The record retargeted out of scope: its last
+            // in-scope held stamp inputs no longer describe
+            // watched content, so blank them — otherwise the
+            // router would re-derive the recorded key from
+            // stale inputs and route fix work for a
+            // submission the queue no longer watches. The
+            // other stored signals stay: the fresh snapshot
+            // is never stored for an out-of-scope target.
+            if let Some(stored) = record
+                .signal_snapshot
+                .as_ref()
+                .and_then(|value| serde_json::from_value::<SignalSnapshot>(value.clone()).ok())
+                .filter(|snapshot| snapshot.stamp_inputs.is_some())
+            {
+                let mut blanked = stored;
+                blanked.stamp_inputs = None;
+                if let Ok(json) = serde_json::to_value(&blanked) {
+                    queue.set_signal_snapshot(instance_alias, &record.reference, json);
                 }
             }
+            continue;
         }
         for read_error in &snapshot.read_errors {
             crate::error::note_possible_auth_rejection(read_error);
@@ -10801,11 +10796,12 @@ pub fn classify_records(
         // A snapshot this run did not refresh is stale: skip it
         // rather than classifying an old clean state after a
         // failed refresh.
-        if let Some(token) = freshness {
-            if !unparsable && snapshot.freshness != token {
-                report.skipped_not_refreshed += 1;
-                continue;
-            }
+        if let Some(token) = freshness
+            && !unparsable
+            && snapshot.freshness != token
+        {
+            report.skipped_not_refreshed += 1;
+            continue;
         }
         if snapshot.server.status != "open" && snapshot.server.status != "unknown" {
             report.skipped_not_open += 1;
@@ -10887,12 +10883,12 @@ pub fn notify_expired_cooldowns(
         // notification (requeued after a restart) must persist
         // the delivery marker, or the next run re-sends it.
         queue.notifier().flush(dry_run);
-        if queue.promote_delivered_notifications() {
-            if let Err(e) = queue.save(dry_run) {
-                eprintln!(
-                    "could not persist delivered-notification markers ({e}): the next run may re-send once"
-                );
-            }
+        if queue.promote_delivered_notifications()
+            && let Err(e) = queue.save(dry_run)
+        {
+            eprintln!(
+                "could not persist delivered-notification markers ({e}): the next run may re-send once"
+            );
         }
         return Ok(0);
     }
@@ -10946,12 +10942,12 @@ pub fn notify_hotfix_arrivals(
         // notification (requeued after a restart) must persist
         // the delivery marker, or the next run re-sends it.
         queue.notifier().flush(dry_run);
-        if queue.promote_delivered_notifications() {
-            if let Err(e) = queue.save(dry_run) {
-                eprintln!(
-                    "could not persist delivered-notification markers ({e}): the next run may re-send once"
-                );
-            }
+        if queue.promote_delivered_notifications()
+            && let Err(e) = queue.save(dry_run)
+        {
+            eprintln!(
+                "could not persist delivered-notification markers ({e}): the next run may re-send once"
+            );
         }
         return Ok(0);
     }
@@ -11544,11 +11540,11 @@ pub fn route_hotfix_fix_work(
             // A record whose fix work already ran for the reviewed
             // content — its stamp key matches the routed marker —
             // routes nothing again: the fix runs once per grade.
-            if let (Some(marker), Some(key)) = (&record.fix_work_routed_key, &record.stamp_key) {
-                if marker == key {
-                    report.already_routed += 1;
-                    return None;
-                }
+            if let (Some(marker), Some(key)) = (&record.fix_work_routed_key, &record.stamp_key)
+                && marker == key
+            {
+                report.already_routed += 1;
+                return None;
             }
             // A record with no stamp key never matches the routed
             // marker: the guard above needs Some on both sides, and
@@ -12067,26 +12063,25 @@ fn retire_decided_review_requests(
         // grade onto a record parked for a human decision. Retire
         // the unclaimed request: on park release dispatch
         // re-publishes fresh.
-        if record.status == "escalated" {
-            if let Some(version) = ruleset_version {
-                if fresh_snapshot(record, freshness).is_some() && record_is_parked(record, version)
-                {
-                    report.retired += retire_unclaimed_review_handovers(
-                        handover_dir,
-                        &record.instance,
-                        &record.reference,
-                        dry_run.enabled(),
-                    );
-                    eprintln!(
-                        "review queue: review handover skipped for {} ({}): the record is still parked after classification (escalation fingerprint matches the current snapshot)",
-                        strip_newlines(&record.reference),
-                        strip_newlines(&record.instance),
-                    );
-                    report.skipped += 1;
-                    handled.insert(index);
-                    continue;
-                }
-            }
+        if record.status == "escalated"
+            && let Some(version) = ruleset_version
+            && fresh_snapshot(record, freshness).is_some()
+            && record_is_parked(record, version)
+        {
+            report.retired += retire_unclaimed_review_handovers(
+                handover_dir,
+                &record.instance,
+                &record.reference,
+                dry_run.enabled(),
+            );
+            eprintln!(
+                "review queue: review handover skipped for {} ({}): the record is still parked after classification (escalation fingerprint matches the current snapshot)",
+                strip_newlines(&record.reference),
+                strip_newlines(&record.instance),
+            );
+            report.skipped += 1;
+            handled.insert(index);
+            continue;
         }
         // A verdict recorded for the current key: the review is
         // done for this key, so a `requested` file published
@@ -12094,17 +12089,18 @@ fn retire_decided_review_requests(
         // live review — and a re-review would overwrite the
         // recorded verdict — so retire it instead of leaving it
         // claimable.
-        if let Some(key) = fresh_stamp_key(record, freshness) {
-            if record.verdict.is_some() && record.stamp_key.as_deref() == Some(key.as_str()) {
-                report.retired += retire_unclaimed_review_handovers(
-                    handover_dir,
-                    &record.instance,
-                    &record.reference,
-                    dry_run.enabled(),
-                );
-                report.skipped += 1;
-                handled.insert(index);
-            }
+        if let Some(key) = fresh_stamp_key(record, freshness)
+            && record.verdict.is_some()
+            && record.stamp_key.as_deref() == Some(key.as_str())
+        {
+            report.retired += retire_unclaimed_review_handovers(
+                handover_dir,
+                &record.instance,
+                &record.reference,
+                dry_run.enabled(),
+            );
+            report.skipped += 1;
+            handled.insert(index);
         }
     }
     handled
@@ -12583,17 +12579,17 @@ fn dispatch_review_handovers_with_guard_hook(
         // the fresh write below: removing it before the
         // guard would leave the window the check above just
         // closed.
-        if let Some(existing_path) = &replace_path {
-            if let Err(e) = std::fs::remove_file(existing_path) {
-                eprintln!(
-                    "review queue: review handover deferred for {} ({}): cannot remove stale handover {}: {e}",
-                    strip_newlines(&record.reference),
-                    strip_newlines(&record.instance),
-                    existing_path.display(),
-                );
-                report.deferred += 1;
-                continue;
-            }
+        if let Some(existing_path) = &replace_path
+            && let Err(e) = std::fs::remove_file(existing_path)
+        {
+            eprintln!(
+                "review queue: review handover deferred for {} ({}): cannot remove stale handover {}: {e}",
+                strip_newlines(&record.reference),
+                strip_newlines(&record.instance),
+                existing_path.display(),
+            );
+            report.deferred += 1;
+            continue;
         }
         match write_review_handover(
             handover_dir,
@@ -14010,12 +14006,11 @@ fn verify_canary_action(
             // so a post-landing push moving the source commit
             // cannot un-land the review. Only an Open request
             // must still sit on the pinned head.
-            if fresh.status == PullRequestStatus::Open {
-                if let Some(head) = head {
-                    if fresh.source.commit.as_deref() != Some(head) {
-                        return Some("head mismatch".to_string());
-                    }
-                }
+            if fresh.status == PullRequestStatus::Open
+                && let Some(head) = head
+                && fresh.source.commit.as_deref() != Some(head)
+            {
+                return Some("head mismatch".to_string());
             }
             if fresh.reviews.iter().any(|r| {
                 review_is_ours(
@@ -14063,10 +14058,10 @@ fn verify_canary_action(
             let Ok(snapshot) = serde_json::from_value::<SignalSnapshot>(stored.clone()) else {
                 return Some("snapshot unparsable".to_string());
             };
-            if let Some(token) = freshness {
-                if snapshot.freshness != token {
-                    return Some("stale freshness".to_string());
-                }
+            if let Some(token) = freshness
+                && snapshot.freshness != token
+            {
+                return Some("stale freshness".to_string());
             }
             if action.fingerprint.is_empty() {
                 return Some("no fingerprint recorded".to_string());
@@ -14520,14 +14515,14 @@ pub fn pre_act_check(
     // A snapshot this run did not refresh is stale: skip it
     // rather than acting on last run's signals after a
     // failed refresh.
-    if let Some(token) = freshness {
-        if snapshot.freshness != token {
-            eprintln!(
-                "warning: snapshot for {} on {instance_alias} was not refreshed this run; skipping",
-                record.reference
-            );
-            return Err(PreActSkip::NotRefreshed);
-        }
+    if let Some(token) = freshness
+        && snapshot.freshness != token
+    {
+        eprintln!(
+            "warning: snapshot for {} on {instance_alias} was not refreshed this run; skipping",
+            record.reference
+        );
+        return Err(PreActSkip::NotRefreshed);
     }
     let reference: PullRequestRef = match record.reference.parse() {
         Ok(reference) => reference,
@@ -14975,10 +14970,10 @@ fn holds_asked_review(
                 .iter()
                 .filter(|r| r.state == OpinionState::Asked)
             {
-                if let Some(team_id) = review.team_id {
-                    if teams.is_team_member(source, team_id, login)? {
-                        return Ok(true);
-                    }
+                if let Some(team_id) = review.team_id
+                    && teams.is_team_member(source, team_id, login)?
+                {
+                    return Ok(true);
                 }
             }
             Ok(false)
@@ -14989,10 +14984,10 @@ fn holds_asked_review(
                 .iter()
                 .filter(|r| r.state == OpinionState::Asked)
             {
-                if let Some(group) = &review.group {
-                    if groups.is_group_member(source, group, login)? {
-                        return Ok(true);
-                    }
+                if let Some(group) = &review.group
+                    && groups.is_group_member(source, group, login)?
+                {
+                    return Ok(true);
                 }
             }
             Ok(false)
@@ -15679,21 +15674,20 @@ pub fn comment_on(
         // open the gate without any verification. The adoption
         // is deferred to the next run; the record below is
         // skipped by the budget check instead.
-        if !budget.canary_pending(ReviewActionKind::Comment, queue) {
-            if let Some(existing) = server_comments
+        if !budget.canary_pending(ReviewActionKind::Comment, queue)
+            && let Some(existing) = server_comments
                 .iter()
                 .find(|c| comment_is_ours(forge, c, acting.as_deref(), None, Some(&body)))
-            {
-                queue.record_action(
-                    instance_alias,
-                    &record.reference,
-                    "comment",
-                    &existing.id.to_string(),
-                    &fingerprint,
-                );
-                report.skipped_adopted += 1;
-                continue;
-            }
+        {
+            queue.record_action(
+                instance_alias,
+                &record.reference,
+                "comment",
+                &existing.id.to_string(),
+                &fingerprint,
+            );
+            report.skipped_adopted += 1;
+            continue;
         }
         // Take the assignment lock before the server act: the
         // reviewer owns the record while it posts, and a record
@@ -17308,21 +17302,20 @@ pub fn accept_trivial_on(
             // verification. The adoption is deferred to the next
             // run; the record below is skipped by the budget
             // check instead.
-            if !budget.canary_pending(ReviewActionKind::Accept, queue) {
-                if let Some(existing) = server_comments
+            if !budget.canary_pending(ReviewActionKind::Accept, queue)
+                && let Some(existing) = server_comments
                     .iter()
                     .find(|c| comment_is_ours(forge, c, acting.as_deref(), None, Some(&body)))
-                {
-                    queue.record_action(
-                        instance_alias,
-                        &record.reference,
-                        "accept",
-                        &format!("{}@{}", existing.id, grace_fingerprint),
-                        &fingerprint,
-                    );
-                    adopted = true;
-                    report.skipped_adopted += 1;
-                }
+            {
+                queue.record_action(
+                    instance_alias,
+                    &record.reference,
+                    "accept",
+                    &format!("{}@{}", existing.id, grace_fingerprint),
+                    &fingerprint,
+                );
+                adopted = true;
+                report.skipped_adopted += 1;
             }
         }
         // Take the assignment lock before the server act: the
@@ -18390,14 +18383,13 @@ fn check_follow_up_file_sizes(
             ))
         })?;
     for file in files {
-        if let Some(entry) = listing.entries.iter().find(|e| e.name == *file) {
-            if let Some(size) = entry.size {
-                if size > MAX_FOLLOW_UP_FILE_BYTES as u64 {
-                    return Err(FollowUpWriteError::Validation(format!(
-                        "refusing {file:?} over the 1 MiB follow-up cap ({size} bytes in the source listing)"
-                    )));
-                }
-            }
+        if let Some(entry) = listing.entries.iter().find(|e| e.name == *file)
+            && let Some(size) = entry.size
+            && size > MAX_FOLLOW_UP_FILE_BYTES as u64
+        {
+            return Err(FollowUpWriteError::Validation(format!(
+                "refusing {file:?} over the 1 MiB follow-up cap ({size} bytes in the source listing)"
+            )));
         }
     }
     Ok(())

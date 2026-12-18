@@ -1525,13 +1525,13 @@ fn render_template(
         let name = &after_open[..end];
         rendered.push_str(&rest[..start]);
         literal.push_str(&rest[..start]);
-        if let Some((deferred_name, _)) = deferred {
-            if name == deferred_name {
-                deferred_slots.push(rendered.len());
-                rendered.push_str(&format!("{{{{{deferred_name}}}}}"));
-                rest = &after_open[end + 2..];
-                continue;
-            }
+        if let Some((deferred_name, _)) = deferred
+            && name == deferred_name
+        {
+            deferred_slots.push(rendered.len());
+            rendered.push_str(&format!("{{{{{deferred_name}}}}}"));
+            rest = &after_open[end + 2..];
+            continue;
         }
         if let Some((_, value)) = values.iter().find(|(n, _)| *n == name) {
             rendered.push_str(value);
@@ -1735,10 +1735,10 @@ pub(crate) fn remove_orphan_handover_file(path: &str, dry_run: &DryRun, context:
     if !dry_run.live() {
         return;
     }
-    if let Err(remove_err) = std::fs::remove_file(path) {
-        if remove_err.kind() != std::io::ErrorKind::NotFound {
-            eprintln!("failed to remove orphan handover file {path} {context}: {remove_err}");
-        }
+    if let Err(remove_err) = std::fs::remove_file(path)
+        && remove_err.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!("failed to remove orphan handover file {path} {context}: {remove_err}");
     }
 }
 

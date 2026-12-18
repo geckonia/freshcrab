@@ -208,13 +208,13 @@ fn daemon_request(
     body: &[u8],
     checked_update: bool,
 ) -> std::io::Result<RawResponse> {
-    if let Some(content_type) = content_type {
-        if content_type.chars().any(|c| c.is_control()) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "content type contains control characters",
-            ));
-        }
+    if let Some(content_type) = content_type
+        && content_type.chars().any(|c| c.is_control())
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "content type contains control characters",
+        ));
     }
     let mut stream = daemon.connect()?;
     stream.set_write_timeout(Some(Duration::from_secs(CONNECTION_TIMEOUT_SECS)))?;

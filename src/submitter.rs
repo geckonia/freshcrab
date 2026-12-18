@@ -1020,12 +1020,12 @@ fn file_pending_filing(
     // instead of re-filing, and a human checks whether the write
     // landed. Live runs only: in dry-run nothing files, so the
     // check is moot and the filing plans as usual.
-    if dry_run.live() {
-        if let Some(intent) = entry.action_intent.clone() {
-            return FileOutcome::Duplicate {
-                reason: format!("unreconciled action intent: {intent}"),
-            };
-        }
+    if dry_run.live()
+        && let Some(intent) = entry.action_intent.clone()
+    {
+        return FileOutcome::Duplicate {
+            reason: format!("unreconciled action intent: {intent}"),
+        };
     }
     // The exact-tree check: the entry's gate stamp exists, names
     // the filing's tree, and carries a GREEN build + PASS review —
@@ -2023,10 +2023,10 @@ fn stranded_or_landed(
         // Undecidable this cycle: the forward evaluation defers
         // it and re-evaluates next cycle; the direct filing is not
         // held on a state nobody can judge.
-        if let Some((decision, _, _)) = decide_forward_live(gateway, candidate, &acting_login)? {
-            if decision.verdict == ForwardVerdict::Due {
-                return Ok(Some(format!("a forward for {} is due", entry.package)));
-            }
+        if let Some((decision, _, _)) = decide_forward_live(gateway, candidate, &acting_login)?
+            && decision.verdict == ForwardVerdict::Due
+        {
+            return Ok(Some(format!("a forward for {} is due", entry.package)));
         }
     }
     Ok(None)
@@ -3917,12 +3917,10 @@ pub fn cves_in_changes_entry(entry: &str) -> Vec<CveId> {
             && year.bytes().all(|b| b.is_ascii_digit())
             && number.len() >= 4
             && number.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(cve) = CveId::parse(token)
+            && !cves.contains(&cve)
         {
-            if let Ok(cve) = CveId::parse(token) {
-                if !cves.contains(&cve) {
-                    cves.push(cve);
-                }
-            }
+            cves.push(cve);
         }
     }
     cves
@@ -7087,10 +7085,10 @@ mod tests {
         gateway.source_files = Ok(gate_files());
         gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
         *gateway.file_submit_hook.borrow_mut() = Some(Rc::new(move || {
-            if let Ok(contents) = std::fs::read_to_string(&path_hook) {
-                if contents.contains("file SR for foo") {
-                    observed_hook.set(true);
-                }
+            if let Ok(contents) = std::fs::read_to_string(&path_hook)
+                && contents.contains("file SR for foo")
+            {
+                observed_hook.set(true);
             }
         }) as Rc<dyn Fn()>);
         let report = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
