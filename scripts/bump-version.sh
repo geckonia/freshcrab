@@ -12,11 +12,18 @@
 # README.md and docs/ carry no version copy: the published image is
 # named with the placeholder tag `ghcr.io/geckonia/freshcrab:vX.Y.Z`
 # and the reader substitutes the latest release, so there is no doc
-# sentence to rewrite and no doc tag that can lag a release. A
-# repo-wide grep for the current version confirms nothing else
-# carries it (the check excludes the bumped surfaces, `:!Cargo.lock`
-# and `:!Cargo.toml`, whose other version strings are dependency
-# versions, not this repo's). The script rewrites the workspace line
+# sentence to rewrite and no doc tag that can lag a release. The
+# stale check below is scoped to the release surfaces — the places
+# this repo publishes its own version (README.md, docs/, contrib/,
+# completions/, man/ and scripts/) — and confirms no old version
+# copy survives there; code, tests and CI configuration carry
+# unrelated versions that can equal this repo's by coincidence, so
+# they are not grepped for the old version. A second check refuses
+# any concrete `freshcrab:v<semver>` image tag on those surfaces plus
+# .github/ and the Dockerfile, at any age: the placeholder is the
+# only tag form the docs may carry, so a concrete tag is a pinned
+# copy whether it lags the old version, equals it, or runs ahead.
+# The script rewrites the workspace line
 # and regenerates the pages, then verifies the result, so a
 # half-applied bump fails here rather than riding along in a
 # version-bump PR. A manifest that stops inheriting the workspace
@@ -53,17 +60,13 @@ fi
 # to restore.
 subst_tmp=""
 stale_tmp=""
-docs_tmp=""
-other_tmp=""
-stale_filtered_tmp=""
+tag_tmp=""
 gen_tmp=""
 cleanup() {
   local rc=$?
   if [ -n "$subst_tmp" ]; then rm -f "$subst_tmp"; fi
   if [ -n "$stale_tmp" ]; then rm -f "$stale_tmp"; fi
-  if [ -n "$docs_tmp" ]; then rm -f "$docs_tmp"; fi
-  if [ -n "$other_tmp" ]; then rm -f "$other_tmp"; fi
-  if [ -n "$stale_filtered_tmp" ]; then rm -f "$stale_filtered_tmp"; fi
+  if [ -n "$tag_tmp" ]; then rm -f "$tag_tmp"; fi
   if [ -n "$gen_tmp" ]; then rm -rf "$gen_tmp"; fi
   if [ "$rc" -ne 0 ]; then
     # One file at a time: a single checkout naming a surface that is
@@ -242,9 +245,21 @@ for manifest_file in Cargo.toml crates/freshcrab-api/Cargo.toml crates/freshcrab
 done
 # Lock entries can start diverged from the workspace version, so
 # there is no single old version: run the stale check for each
-# distinct surface old (skipping a surface already at the target,
-# whose version is the new one), with the docs image-tag exception
-# applied per old.
+# distinct surface old, skipping a surface already at the target
+# (its version is the new one, which the surfaces legitimately
+# carry after the bump).
+#
+# The grep is scoped to the release surfaces (root markdown, docs/,
+# contrib/, completions/, man/, scripts/): the places this repo
+# publishes its own version. It is deliberately not repo-wide.
+# Source, tests and .github/ carry unrelated version strings — a
+# dependency pin, a fixture, an action version — that can equal
+# this repo's version by coincidence, and grepping them would fail
+# a bump on a string that is not a copy of this version at all.
+# Cargo.toml and Cargo.lock are verified directly above, and their
+# other version strings are dependency versions, so they are not
+# grepped either. The man pages are in scope: regenerated above,
+# they must not retain the old stamp.
 check_stale_version() {
   local check_old="$1"
   local check_old_re=${check_old//./\\.}
@@ -258,7 +273,11 @@ check_stale_version() {
   # it (a 10.x release contains the 0.x string). The ERE requires a
   # non-digit, non-dot (or a line edge) on both sides, so a v-prefixed
   # or quoted occurrence still matches while the longer one does not.
-  git grep -E -n "(^|[^0-9.])$check_old_re([^0-9.]|$)" -- ':!Cargo.lock' ':!Cargo.toml' >"$stale_tmp" || stale_rc=$?
+  # There is no image-tag exception: the docs carry the placeholder
+  # tag, so an exact `freshcrab:v<old>` reference on a release
+  # surface is a stale copy like any other. That exception is what
+  # let the docs pin lag two releases unnoticed.
+  git grep -E -n "(^|[^0-9.])$check_old_re([^0-9.]|$)" -- ':(glob)*.md' docs contrib completions man scripts >"$stale_tmp" || stale_rc=$?
   if [ "$stale_rc" -gt 1 ]; then
     echo "stale-version check failed (git grep exit $stale_rc)" >&2
     exit 1
@@ -277,74 +296,12 @@ check_stale_version() {
       grep '^Binary file .* matches$' "$stale_tmp" >&2
       exit 1
     fi
-    # The image-tag exception applies only to the two docs that point
-    # at the current release through its published tag (README.md and
-    # docs/runbook.md). A hit in any other file is stale with no
-    # exception: the unfiltered check stands for it, so an exact tag
-    # reference in a script still fails.
-    docs_tmp=$(mktemp)
-    other_tmp=$(mktemp)
-    docs_rc=0
-    grep -e '^README\.md:' -e '^docs/runbook\.md:' "$stale_tmp" >"$docs_tmp" || docs_rc=$?
-    if [ "$docs_rc" -gt 1 ]; then
-      echo "stale-version check failed (grep exit $docs_rc)" >&2
-      exit 1
-    fi
-    other_rc=0
-    grep -v -e '^README\.md:' -e '^docs/runbook\.md:' "$stale_tmp" >"$other_tmp" || other_rc=$?
-    if [ "$other_rc" -gt 1 ]; then
-      echo "stale-version check failed (grep exit $other_rc)" >&2
-      exit 1
-    fi
-    if [ -s "$other_tmp" ]; then
-      echo "old version $check_old still appears in:" >&2
-      cut -d: -f1 "$other_tmp" | uniq >&2
-      exit 1
-    fi
-    # The docs point at the current release through its published image
-    # tag (`ghcr.io/geckonia/freshcrab:v<old>` in README.md and
-    # docs/runbook.md); that tag is correct until the next release, so
-    # it is not a stale version surface. Strip only exact tag
-    # references — the registry must start at a left boundary (a
-    # character that cannot continue a hostname), so a different
-    # registry that merely ends in `ghcr.io` (`otherghcr.io/...`) is
-    # not stripped, and the version must end at the line or at a
-    # character that cannot continue a tag — and re-test the remainder
-    # of each matching line: any other occurrence of the old version on
-    # the same line is still stale. A suffixed tag (`:v<old>-rc1`,
-    # `:v<old>_extra`) is not an exact reference and still fails.
-    # The mid-line expression runs twice, and the duplication is the
-    # fix, not an accident: the expression consumes the character
-    # after the tag, so two exact tags separated by a single character
-    # share it — the first match eats the separator and the second tag
-    # loses its left boundary, so one pass leaves it behind (and with
-    # three tags, the middle one). The first pass strips the tags at
-    # odd positions in such a run and re-emits both boundary characters
-    # of each, so every tag left behind is flanked by boundary
-    # characters again and the second pass strips those — two passes
-    # cover a run of any length.
-    stale_filtered_tmp=$(mktemp)
-    sed -e "s|\\([^A-Za-z0-9_.-]\\)ghcr\\.io/geckonia/freshcrab:v$check_old_re\$|\\1|g" \
-        -e "s|\\([^A-Za-z0-9_.-]\\)ghcr\\.io/geckonia/freshcrab:v$check_old_re\\([^A-Za-z0-9_.-]\\)|\\1\\2|g" \
-        -e "s|\\([^A-Za-z0-9_.-]\\)ghcr\\.io/geckonia/freshcrab:v$check_old_re\\([^A-Za-z0-9_.-]\\)|\\1\\2|g" \
-        "$docs_tmp" >"$stale_filtered_tmp"
-    # The re-test grep is fail-closed like the git grep above: only
-    # exit 1 (no match) is clean; a match fails, and any other error
-    # fails loudly instead of passing as clean.
-    filtered_rc=0
-    grep -E -q "(^|[^0-9.])$check_old_re([^0-9.]|$)" "$stale_filtered_tmp" || filtered_rc=$?
-    if [ "$filtered_rc" -gt 1 ]; then
-      echo "stale-version check failed (grep exit $filtered_rc)" >&2
-      exit 1
-    fi
-    if [ "$filtered_rc" -eq 0 ]; then
-      echo "old version $check_old still appears in:" >&2
-      grep -E "(^|[^0-9.])$check_old_re([^0-9.]|$)" "$stale_filtered_tmp" | cut -d: -f1 | uniq >&2
-      exit 1
-    fi
+    echo "old version $check_old still appears in:" >&2
+    cut -d: -f1 "$stale_tmp" | uniq >&2
+    exit 1
   fi
-  rm -f "$stale_tmp" "$docs_tmp" "$other_tmp" "$stale_filtered_tmp"
-  stale_tmp="" docs_tmp="" other_tmp="" stale_filtered_tmp=""
+  rm -f "$stale_tmp"
+  stale_tmp=""
 }
 seen_olds=" "
 for check_old in "$old" "$locked_old" "$api_locked_old" "$ui_locked_old"; do
@@ -355,3 +312,40 @@ for check_old in "$old" "$locked_old" "$api_locked_old" "$ui_locked_old"; do
   seen_olds="$seen_olds$check_old "
   check_stale_version "$check_old"
 done
+
+# The old-version grep above cannot see a concrete image tag that
+# lags further than the old version (the docs once pinned a tag two
+# releases behind the tree, and no bump ever grepped for it), nor
+# one that runs ahead of it. So refuse any concrete
+# `freshcrab:v<semver>` tag on the release surfaces, plus .github/
+# and the Dockerfile, where a pinned image reference would likewise
+# be a copy of this repo's version: the placeholder `vX.Y.Z` is the
+# only tag form allowed, at any age. The pattern names this repo's
+# image, so unrelated versions in those files — action pins, tool
+# pins — do not match it. Source and tests stay out of scope: an
+# image-tag string there is a fixture, not a published surface.
+tag_tmp=$(mktemp)
+tag_rc=0
+git grep -E -n 'freshcrab:v[0-9]+\.[0-9]+\.[0-9]+' -- ':(glob)*.md' docs contrib completions man scripts .github Dockerfile >"$tag_tmp" || tag_rc=$?
+if [ "$tag_rc" -gt 1 ]; then
+  echo "concrete image-tag check failed (git grep exit $tag_rc)" >&2
+  exit 1
+fi
+if [ -s "$tag_tmp" ]; then
+  binary_rc=0
+  grep -q '^Binary file .* matches$' "$tag_tmp" || binary_rc=$?
+  if [ "$binary_rc" -gt 1 ]; then
+    echo "concrete image-tag check failed (grep exit $binary_rc)" >&2
+    exit 1
+  fi
+  if [ "$binary_rc" -eq 0 ]; then
+    echo "concrete freshcrab image tag still appears in a binary file:" >&2
+    grep '^Binary file .* matches$' "$tag_tmp" >&2
+    exit 1
+  fi
+  echo "concrete freshcrab image tag still appears in:" >&2
+  cut -d: -f1 "$tag_tmp" | uniq >&2
+  exit 1
+fi
+rm -f "$tag_tmp"
+tag_tmp=""
