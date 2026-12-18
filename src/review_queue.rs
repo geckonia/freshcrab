@@ -797,6 +797,9 @@ pub struct ReviewRecord {
     /// `forward::evaluate_forward`).
     #[serde(default)]
     pub forward_verdict: Option<String>,
+    /// Factory destination on this review's instance, absent on legacy verdicts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forward_factory_package: Option<String>,
     /// When the forward verdict was decided (epoch seconds, like
     /// `updated_at`). None until a verdict is recorded.
     #[serde(default)]
@@ -890,6 +893,11 @@ pub struct ReviewRecord {
     /// clears it: the verdict was not spent, only observed.
     #[serde(default)]
     pub testing_held: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub testing_factory_package: Option<String>,
+    // A failed testing lookup requires an exact review, even after graduation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) testing_mapping_hold: bool,
     /// True when a testing run escalated this record's forward for
     /// a missing forward fingerprint: the hold could not be
     /// recorded, so the refusal is the durable mark — a later live
@@ -908,6 +916,8 @@ pub struct ReviewRecord {
     /// trail of what released the hold.
     #[serde(default)]
     pub testing_review_decision: Option<HandoffDecision>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) testing_refusals_by_destination: BTreeMap<String, HandoffDecision>,
     /// Whether the cooldown-expiry notification has been sent
     /// for the current cooldown period. The expiry is a
     /// persistent state, not a transition, so the marker is
@@ -1371,6 +1381,7 @@ impl ReviewRecord {
             pending_grade: None,
             hold: false,
             forward_verdict: None,
+            forward_factory_package: None,
             forward_decided_at: None,
             submitter_retry_after: None,
             validator_refusal_rule: None,
@@ -1386,8 +1397,11 @@ impl ReviewRecord {
             self_filed_id: None,
             self_filed_at: None,
             testing_held: false,
+            testing_factory_package: None,
+            testing_mapping_hold: false,
             testing_hold_refused: false,
             testing_review_decision: None,
+            testing_refusals_by_destination: BTreeMap::new(),
             cooldown_expired_notified: false,
             cooldown_expired_pending: false,
             grace_until: None,
@@ -1548,6 +1562,49 @@ impl ReviewRecord {
         self.instance == instance && self.reference == reference
     }
 
+    fn fix_origin(&self, package: &str) -> Option<String> {
+        let binding = self.binding.as_ref()?;
+        let key = self.stamp_key.as_deref().filter(|key| !key.is_empty())?;
+        if binding.target_repository.is_empty()
+            || self.reference.is_empty()
+            || self.instance.is_empty()
+        {
+            return None;
+        }
+        Some(stamp_key(
+            "fix-work",
+            serde_json::json!({
+                "instance": self.instance, "url": self.instance_url, "backend": self.backend,
+                "reference": self.reference, "binding": binding, "package": package, "stamp": key,
+            }),
+        ))
+    }
+
+    pub(crate) fn routed_fix_target(&self, entry: &QueueEntry) -> Option<&str> {
+        let origin = entry.fix_work_origin.as_ref()?;
+        if self.fix_origin(&entry.package)? != *origin {
+            return None;
+        }
+        self.routed_grade_target(&entry.package)
+    }
+
+    pub(crate) fn routed_grade_target(&self, package: &str) -> Option<&str> {
+        if !self.hotfix
+            || self.status == "terminal"
+            || self.verdict.as_deref() != Some("FIXABLE")
+            || self.fix_work_routed_key != self.stamp_key
+            || !stamp_key_revalidates(self)
+        {
+            return None;
+        }
+        let snapshot: SignalSnapshot =
+            serde_json::from_value(self.signal_snapshot.clone()?).ok()?;
+        let target = &self.binding.as_ref()?.target_repository;
+        (snapshot.package.package == package
+            && (snapshot.target_repository.is_empty() || snapshot.target_repository == *target))
+            .then_some(target.as_str())
+    }
+
     /// The forward fingerprint for this record: the
     /// classification fingerprint of the signal snapshot the
     /// forward decision reads (ruleset version + snapshot +
@@ -1589,25 +1646,18 @@ impl ReviewRecord {
         !self.forward_fingerprint().is_empty()
     }
 
-    /// The devel package this record's forward files under, from
-    /// the binding target repository, on the record's forge rule
-    /// (`split_repository`/`package_of_target`): one `/` for OBS,
-    /// Gitea, and GitHub; the last segment for GitLab's nested
-    /// project paths. None when the record carries no binding or
-    /// the repository names no package (a second slash, an empty
-    /// half, or a trailing slash on a strict forge). The single
-    /// derivation of the forward package: the forward-decision
-    /// lookup and the status view both read it through here, so a
-    /// decision for a package never lands on a forward for
-    /// another.
+    /// Factory work identity. Older holds only recorded the devel name.
     pub fn forward_package(&self) -> Option<&str> {
+        if self.testing_mapping_hold && !self.testing_held && !self.testing_hold_refused {
+            return None;
+        }
         let binding = self.binding.as_ref()?;
         let package =
             package_of_target(forge_of_backend(&self.backend), &binding.target_repository);
         if package.is_empty() {
             None
         } else {
-            Some(package)
+            Some(self.testing_factory_package.as_deref().unwrap_or(package))
         }
     }
 
@@ -1619,7 +1669,7 @@ impl ReviewRecord {
     /// withheld reason lands in one place instead of one
     /// spelling per reader.
     pub fn forward_withheld(&self) -> bool {
-        self.testing_held || self.testing_hold_refused
+        self.testing_held || self.testing_hold_refused || self.testing_mapping_hold
     }
 
     /// The fingerprint a testing-review decision must carry to
@@ -1633,7 +1683,9 @@ impl ReviewRecord {
     /// the same step, the same shape, the forward fingerprint
     /// in place of the tree.
     pub fn testing_review_fingerprint(&self) -> Option<String> {
-        if !self.forward_withheld() {
+        if !self.forward_withheld()
+            || (self.testing_mapping_hold && self.forward_package().is_none())
+        {
             return None;
         }
         // Parse the snapshot once: `has_forward_fingerprint` is
@@ -1643,10 +1695,19 @@ impl ReviewRecord {
         if fingerprint.is_empty() {
             return None;
         }
-        Some(HandoffRecord::fingerprint_for(
-            TESTING_REVIEW_STEP,
-            &fingerprint,
-        ))
+        Some(self.testing_forward_key(&fingerprint))
+    }
+
+    fn testing_forward_key(&self, classification: &str) -> String {
+        // Classification binds the devel source, but not its Factory destination.
+        let key = serde_json::json!([
+            classification,
+            self.instance,
+            self.reference,
+            "openSUSE:Factory",
+            self.forward_package()
+        ]);
+        HandoffRecord::fingerprint_for(TESTING_REVIEW_STEP, &key.to_string())
     }
 
     /// True when `fingerprint` is a testing-review fingerprint for
@@ -1670,8 +1731,7 @@ impl ReviewRecord {
         if current == fingerprint {
             return true;
         }
-        let blanked = HandoffRecord::fingerprint_for(
-            TESTING_REVIEW_STEP,
+        let blanked = self.testing_forward_key(
             &self.forward_fingerprint_for(&binding_without_target_pin(&self.binding)),
         );
         blanked == fingerprint
@@ -1732,6 +1792,59 @@ impl ReviewRecord {
             return false;
         }
         self.testing_review_fingerprint_matches(&decision.fingerprint)
+            || self.legacy_forward_declined()
+    }
+
+    pub(crate) fn has_saved_refusal(&self, destination: &str) -> bool {
+        self.testing_refusals_by_destination
+            .contains_key(destination)
+    }
+
+    pub(crate) fn bind_testing_destination(&mut self, destination: &str) -> bool {
+        if self.testing_factory_package.as_deref() == Some(destination)
+            && self.forward_package() == Some(destination)
+        {
+            return false;
+        }
+        // Making the implicit basename explicit does not change the reviewed work.
+        if self.forward_package() != Some(destination) && !self.legacy_forward_declined() {
+            // Refusals survive round trips; approvals never follow a remap.
+            let refusal = self
+                .testing_review_decision
+                .take()
+                .filter(|d| !d.decision.eq_ignore_ascii_case("approve"));
+            if let (Some(decision), Some(previous)) = (refusal, self.forward_package()) {
+                self.testing_refusals_by_destination
+                    .insert(previous.to_owned(), decision);
+            }
+            self.testing_review_decision = self.testing_refusals_by_destination.remove(destination);
+            // Filing another destination released its hold, not this refusal.
+            if self.testing_review_decision.is_some() {
+                self.testing_held = true;
+            }
+        }
+        self.testing_factory_package = Some(destination.to_owned());
+        if self.testing_mapping_hold {
+            self.testing_held = true;
+        }
+        true
+    }
+
+    // A pre-destination refusal vetoes graduation, but cannot authorize a filing.
+    fn legacy_forward_declined(&self) -> bool {
+        let Some(decision) = &self.testing_review_decision else {
+            return false;
+        };
+        if !self.forward_withheld() || decision.decision.eq_ignore_ascii_case("approve") {
+            return false;
+        }
+        let matches = |binding| {
+            let classification = self.forward_fingerprint_for(binding);
+            !classification.is_empty()
+                && decision.fingerprint
+                    == HandoffRecord::fingerprint_for(TESTING_REVIEW_STEP, &classification)
+        };
+        matches(&self.binding) || matches(&binding_without_target_pin(&self.binding))
     }
 
     /// The cooldown expiry timestamp, when this record has one:
@@ -3754,6 +3867,8 @@ pub struct ApprovalEvidence<'a> {
 pub struct ReviewQueue<'a> {
     store: &'a mut Queue,
     records: Vec<ReviewRecord>,
+    // Apply the first learned pin with the review save, never on a discarded view.
+    learned_fix_pins: std::collections::HashMap<String, String>,
     /// The position of each record by (instance, reference), so
     /// lookups are indexed instead of a linear scan. Rebuilt on
     /// construction and maintained on every insert/drop; `save`
@@ -3774,6 +3889,7 @@ impl<'a> ReviewQueue<'a> {
         let notifier = store.notifier().clone();
         let mut queue = ReviewQueue {
             records: store.reviews().to_vec(),
+            learned_fix_pins: Default::default(),
             store,
             index: std::collections::HashMap::new(),
             notifier,
@@ -3824,13 +3940,18 @@ impl<'a> ReviewQueue<'a> {
         self.position(instance, reference).map(|i| &self.records[i])
     }
 
+    fn write_back(&mut self) {
+        self.store.learn_fix_pins(&self.learned_fix_pins);
+        *self.store.reviews_mut() = self.records.clone();
+    }
+
     /// Write the records back into the store and save the whole
     /// store file atomically. In dry-run, prints what it WOULD
     /// write and writes nothing. Terminal pruning (records older
     /// than `TERMINAL_RETENTION_DAYS`, except holds) happens in
     /// the store's save, on the written copy only.
     pub fn save(&mut self, dry_run: &DryRun) -> Result<(), ReviewQueueError> {
-        *self.store.reviews_mut() = self.records.clone();
+        self.write_back();
         self.store.save(dry_run).map_err(ReviewQueueError::from)
     }
 
@@ -3843,7 +3964,7 @@ impl<'a> ReviewQueue<'a> {
         &mut self,
         dry_run: &DryRun,
     ) -> Result<GuardedSave, ReviewQueueError> {
-        *self.store.reviews_mut() = self.records.clone();
+        self.write_back();
         self.store
             .save_if_unmodified(dry_run)
             .map_err(ReviewQueueError::from)
@@ -4058,6 +4179,7 @@ impl<'a> ReviewQueue<'a> {
                 let self_filed_at = self.records[i].self_filed_at.clone();
                 let testing_held = self.records[i].testing_held;
                 let testing_hold_refused = self.records[i].testing_hold_refused;
+                let testing_mapping_hold = self.records[i].testing_mapping_hold;
                 // The testing-review decision does NOT carry
                 // across: it was recorded for the old instance's
                 // forward, and a rebind is another instance — the
@@ -4090,7 +4212,9 @@ impl<'a> ReviewQueue<'a> {
                 record.self_filed_at = self_filed_at;
                 record.testing_held = testing_held;
                 record.testing_hold_refused = testing_hold_refused;
+                record.testing_mapping_hold = testing_mapping_hold;
                 record.testing_review_decision = None;
+                record.testing_refusals_by_destination.clear();
                 record.cooldown_expired_notified = notified;
                 record.cooldown_expired_pending = pending;
                 record.audit_log.push(format!(
@@ -4178,6 +4302,28 @@ impl<'a> ReviewQueue<'a> {
                     ),
                     _ => (record.binding.clone(), existing.binding.clone()),
                 };
+                if existing.backend == "obs"
+                    && existing.fix_work_routed_key.is_some()
+                    && stored_binding == incoming_binding
+                    && existing.binding != incoming_binding
+                {
+                    // The merge filled None → Some without moving either endpoint.
+                    // Upgrade only a handoff that still proves the unpinned origin.
+                    if let Some((package, old)) = self.store.entries().iter().find_map(|entry| {
+                        if entry.kind != UpdateKind::Hotfix
+                            || !existing.matches_review(&entry.instance, &entry.source)
+                        {
+                            return None;
+                        }
+                        existing.routed_fix_target(entry)?;
+                        Some((&entry.package, entry.fix_work_origin.as_ref()?))
+                    }) {
+                        existing.binding = incoming_binding.clone();
+                        if let Some(pinned) = existing.fix_origin(package) {
+                            self.learned_fix_pins.entry(old.clone()).or_insert(pinned);
+                        }
+                    }
+                }
                 if stored_binding != incoming_binding {
                     // A changed binding is a moved key: the stamp
                     // was bound to the old content, so it goes with
@@ -4210,6 +4356,7 @@ impl<'a> ReviewQueue<'a> {
                     // time goes with it.
                     let had_forward_verdict = existing.forward_verdict.is_some();
                     existing.forward_verdict = None;
+                    existing.forward_factory_package = None;
                     existing.forward_decided_at = None;
                     // The testing-review decision was recorded for
                     // the old binding's forward, so it goes with
@@ -4233,6 +4380,8 @@ impl<'a> ReviewQueue<'a> {
                     // supersedes it.
                     let had_testing_decision = existing.testing_review_decision.is_some();
                     existing.testing_review_decision = None;
+                    existing.testing_refusals_by_destination.clear();
+                    existing.testing_factory_package = None;
                     // The grace was started for the old content's
                     // classification, so it goes with it: a
                     // deadline for content nobody reviewed must
@@ -4820,14 +4969,12 @@ impl<'a> ReviewQueue<'a> {
         }
         if clear_verdict {
             record.forward_verdict = None;
+            record.forward_factory_package = None;
             record.forward_decided_at = None;
-            // Filing releases the testing hold and any
-            // recorded refusal: the forward is filed, so there is
-            // nothing held anymore. The decision stays as the audit
-            // trail of what released it. A detection never clears
-            // it — see `record_self_filed_detected`.
+            // Only the active destination filed. Other refusals survive cooldown.
             record.testing_held = false;
             record.testing_hold_refused = false;
+            record.testing_mapping_hold = false;
             // A filed forward ends any validator-refusal streak:
             // the refusal was about content that has now filed, so
             // a later forward for new content starts its count at
@@ -6118,6 +6265,7 @@ impl<'a> ReviewQueue<'a> {
         &mut self,
         instance: &str,
         reference: &str,
+        factory_package: &str,
         decision: &ForwardDecision,
     ) -> bool {
         let now = now_iso();
@@ -6131,10 +6279,16 @@ impl<'a> ReviewQueue<'a> {
                 // on every re-evaluation. A changed verdict moves
                 // it. `last_checked`/`updated_at` still move on
                 // every evaluation.
-                if existing.forward_verdict.as_deref() != Some(decision.verdict.as_str()) {
+                if existing.forward_verdict.as_deref() != Some(decision.verdict.as_str())
+                    || existing
+                        .forward_factory_package
+                        .as_deref()
+                        .is_some_and(|old| old != factory_package)
+                {
                     existing.forward_decided_at = Some(now.clone());
                 }
                 existing.forward_verdict = Some(decision.verdict.as_str().to_string());
+                existing.forward_factory_package = Some(factory_package.to_owned());
                 existing.last_checked = now.clone();
                 existing.updated_at = now;
                 true
@@ -11514,6 +11668,7 @@ pub fn route_hotfix_fix_work(
     dry_run: &DryRun,
 ) -> Result<FixWorkRouteReport, ReviewQueueError> {
     struct Candidate {
+        origin: String,
         reference: String,
         instance: String,
         package: String,
@@ -11583,7 +11738,12 @@ pub fn route_hotfix_fix_work(
                 report.deferred += 1;
                 return None;
             }
+            let Some(origin) = record.fix_origin(&package) else {
+                report.deferred += 1;
+                return None;
+            };
             Some(Candidate {
+                origin,
                 reference: record.reference.clone(),
                 instance: record.instance.clone(),
                 package,
@@ -11645,6 +11805,7 @@ pub fn route_hotfix_fix_work(
             UpdateKind::Hotfix,
         );
         entry.instance = candidate.instance.clone();
+        entry.fix_work_origin = Some(candidate.origin.clone());
         // The record starts un-attempted: no routing has faced
         // this unknown yet, so the first dispatch rebuilds it to
         // attempt 1 through `from_entry` (see the Hotfix arm in
@@ -11705,12 +11866,17 @@ pub fn route_hotfix_fix_work(
             report.routed, report.already_routed, report.deferred, report.skipped
         );
     }
+    // Keep stale evidence for triage. A fresh grade can replace the
+    // escalation next cycle without ever dispatching the old handoff.
+    let escalated = queue.escalate_stale_fixes(dry_run)?;
     // The router saves its own mutations, like the watcher and
     // the verdict stage: without it the entries would live only
     // in memory until the dispatcher's end-of-batch save — and
     // in report-only mode there is no dispatcher, so they would
     // be lost and re-routed next run.
-    if report.routed > 0 {
+    if escalated > 0 {
+        queue.save_and_flush(dry_run)?;
+    } else if report.routed > 0 {
         queue.save(dry_run).map_err(ReviewQueueError::from)?;
     }
     Ok(report)
@@ -20053,6 +20219,10 @@ mod tests {
 
     fn fixable_record(reference: &str, package: &str) -> ReviewRecord {
         let mut record = review_record(reference);
+        record.binding = Some(ReviewBinding {
+            target_repository: format!("devel:tools/{package}"),
+            ..Default::default()
+        });
         record.verdict = Some("FIXABLE".to_string());
         record.verdict_role = "contributor".to_string();
         record.verdict_grader = "ocr".to_string();
@@ -20082,6 +20252,220 @@ mod tests {
         snapshot.stamp_inputs = Some(inputs);
         record.signal_snapshot = Some(serde_json::to_value(snapshot).unwrap());
         record
+    }
+
+    #[test]
+    fn routed_hotfix_learns_obs_pin_once_and_rejects_later_moves() {
+        let path = tmp_path("fix-work-learn-pin");
+        let mut store = Queue::open(&path).unwrap();
+        let summary = fixable_record("obs:42", "foo");
+        store.reviews_mut().push(summary.clone());
+        route_hotfix_fix_work(&mut store, &live()).unwrap();
+        let config = Config {
+            packages: vec!["devel:tools/foo".into()],
+            ..Default::default()
+        };
+        let mut show = summary.clone();
+        show.binding.as_mut().unwrap().target_commit = Some("first".into());
+        {
+            let mut view = ReviewQueue::new(&mut store);
+            view.upsert(show.clone());
+            view.save(&live()).unwrap();
+        }
+        drop(store);
+        let mut store = Queue::open(&path).unwrap();
+        assert_eq!(store.pending_in_scope(&config, 0, 1, None).len(), 1);
+        {
+            let mut view = ReviewQueue::new(&mut store);
+            view.upsert(summary);
+            view.save(&live()).unwrap();
+        }
+        assert_eq!(store.pending_in_scope(&config, 0, 1, None).len(), 1);
+        show.binding.as_mut().unwrap().target_commit = Some("second".into());
+        {
+            let mut view = ReviewQueue::new(&mut store);
+            view.upsert(show.clone());
+            view.save(&live()).unwrap();
+        }
+        assert!(store.pending_in_scope(&config, 0, 1, None).is_empty());
+        // A re-grade can restore the same verdict and stamp, but not the learned pin.
+        show.fix_work_routed_key = show.stamp_key.clone();
+        store.reviews_mut()[0] = show;
+        assert!(store.pending_in_scope(&config, 0, 1, None).is_empty());
+    }
+
+    #[test]
+    fn learning_an_obs_pin_cannot_carry_a_fix_across_a_head_move() {
+        let path = tmp_path("fix-head-and-pin");
+        let mut store = Queue::open(&path).unwrap();
+        let mut review = fixable_record("obs:42", "foo");
+        review.binding.as_mut().unwrap().source_commit = Some("old".into());
+        store.reviews_mut().push(review.clone());
+        route_hotfix_fix_work(&mut store, &live()).unwrap();
+        assert_eq!(
+            store.pending_in_scope(&Config::default(), 0, 1, None).len(),
+            1
+        );
+        let binding = review.binding.as_mut().unwrap();
+        binding.source_commit = Some("new".into());
+        binding.target_commit = Some("first".into());
+        {
+            let mut view = ReviewQueue::new(&mut store);
+            view.upsert(review);
+            view.save(&live()).unwrap();
+        }
+        drop(store);
+        let mut store = Queue::open(&path).unwrap();
+        assert!(store.reviews()[0].stamp_key.is_none());
+        assert!(
+            store
+                .pending_in_scope(&Config::default(), 0, 1, None)
+                .is_empty()
+        );
+        assert_eq!(
+            route_hotfix_fix_work(&mut store, &live()).unwrap().routed,
+            0
+        );
+        assert_eq!(
+            store.find_for("foo", "default").unwrap().status,
+            "escalated"
+        );
+    }
+
+    #[test]
+    fn routed_hotfix_never_replaces_a_known_target_pin() {
+        let mut store = Queue::open(&tmp_path("fix-work-known-pin")).unwrap();
+        let mut record = fixable_record("obs:42", "foo");
+        record.binding.as_mut().unwrap().target_commit = Some("first".into());
+        store.reviews_mut().push(record.clone());
+        route_hotfix_fix_work(&mut store, &live()).unwrap();
+        let config = Config::default();
+        assert_eq!(store.pending_in_scope(&config, 0, 1, None).len(), 1);
+        record.binding.as_mut().unwrap().target_commit = Some("second".into());
+        let mut view = ReviewQueue::new(&mut store);
+        view.upsert(record.clone());
+        view.save(&live()).unwrap();
+        record.fix_work_routed_key = record.stamp_key.clone();
+        store.reviews_mut()[0] = record;
+        assert!(store.pending_in_scope(&config, 0, 1, None).is_empty());
+    }
+
+    #[test]
+    fn routed_hotfix_cannot_follow_a_rebound_review() {
+        let path = tmp_path("fix-work-rebound");
+        let mut store = Queue::open(&path).unwrap();
+        store.reviews_mut().push(fixable_record("obs:42", "foo"));
+        route_hotfix_fix_work(&mut store, &live()).unwrap();
+        drop(store);
+        let mut store = Queue::open(&path).unwrap();
+        let mut config = Config {
+            packages: vec!["devel:tools/foo".into()],
+            ..Default::default()
+        };
+        assert_eq!(store.pending_in_scope(&config, 0, 1, None).len(), 1);
+        let mut moved = fixable_record("obs:42", "foo");
+        moved.binding.as_mut().unwrap().target_repository = "other/foo".into();
+        let mut view = ReviewQueue::new(&mut store);
+        view.upsert(moved.clone());
+        view.save(&live()).unwrap();
+        config.packages = vec!["other/foo".into()];
+        assert!(store.pending_in_scope(&config, 0, 1, None).is_empty());
+        // Even a new FIXABLE grade with the same stamp cannot adopt the old handoff.
+        moved.fix_work_routed_key = moved.stamp_key.clone();
+        store.reviews_mut()[0] = moved;
+        assert!(store.pending_in_scope(&config, 0, 1, None).is_empty());
+    }
+
+    #[test]
+    fn routed_hotfix_requires_live_provenance_even_when_bare_package_is_watched() {
+        let mut store = Queue::open(&tmp_path("fix-work-provenance")).unwrap();
+        store.reviews_mut().push(fixable_record("obs:42", "foo"));
+        route_hotfix_fix_work(&mut store, &live()).unwrap();
+        let config = Config {
+            packages: vec!["foo".into(), "devel:tools/foo".into()],
+            ..Default::default()
+        };
+        let valid = store.reviews()[0].clone();
+        let mut legacy = store.find_for("foo", "default").unwrap().clone();
+        legacy.fix_work_origin = None;
+        assert!(!store.watches_entry(&config, &legacy, None));
+        for invalidate in [
+            |r: &mut ReviewRecord| r.binding = None,
+            |r: &mut ReviewRecord| r.signal_snapshot = None,
+            |r: &mut ReviewRecord| r.fix_work_routed_key = None,
+            |r: &mut ReviewRecord| r.stamp_key = Some("moved".into()),
+            |r: &mut ReviewRecord| r.instance = "other".into(),
+            |r: &mut ReviewRecord| r.status = "terminal".into(),
+        ] {
+            let mut record = valid.clone();
+            invalidate(&mut record);
+            store.reviews_mut()[0] = record;
+            assert!(store.pending_in_scope(&config, 0, 1, None).is_empty());
+        }
+        store.reviews_mut().clear();
+        assert!(store.pending_in_scope(&config, 0, 1, None).is_empty());
+        assert!(!store.watches_entry(&config, &legacy, None));
+        let manual = QueueEntry::new(
+            "foo",
+            "1",
+            "2",
+            "manual",
+            &Target::Factory,
+            UpdateKind::Hotfix,
+        );
+        assert!(store.watches_entry(&config, &manual, None));
+    }
+
+    #[test]
+    fn stale_fix_escalates_without_replaying_the_routed_grade() {
+        let path = tmp_path("fix-stale-origin");
+        let mut store = Queue::open(&path).unwrap();
+        store.reviews_mut().push(fixable_record("obs:42", "foo"));
+        route_hotfix_fix_work(&mut store, &live()).unwrap();
+        let old = store.find_for("foo", "default").unwrap().handoff.clone();
+        store.reviews_mut()[0]
+            .binding
+            .as_mut()
+            .unwrap()
+            .target_commit = Some("different".into());
+        store.save(&live()).unwrap();
+        route_hotfix_fix_work(&mut store, &DryRun::new(true)).unwrap();
+        assert_eq!(store.find_for("foo", "default").unwrap().status, "pending");
+        assert_eq!(
+            route_hotfix_fix_work(&mut store, &live()).unwrap().routed,
+            0
+        );
+        drop(store);
+        let mut store = Queue::open(&path).unwrap();
+        let entry = store.find_for("foo", "default").unwrap();
+        assert_eq!(entry.status, "escalated");
+        assert_eq!(entry.handoff, old);
+        assert_eq!(
+            route_hotfix_fix_work(&mut store, &live()).unwrap().routed,
+            0
+        );
+    }
+
+    #[test]
+    fn routed_hotfix_follows_its_review_repository_and_exclusions() {
+        let mut store = Queue::open(&tmp_path("fix-work-scope")).unwrap();
+        store.reviews_mut().push(fixable_record("obs:42", "foo"));
+        assert_eq!(
+            route_hotfix_fix_work(&mut store, &live()).unwrap().routed,
+            1
+        );
+        let mut config = Config {
+            packages: vec!["devel:tools/foo".into()],
+            ..Default::default()
+        };
+        assert_eq!(store.pending_in_scope(&config, 0, 1, None).len(), 1);
+        config.packages = vec!["foo".into()];
+        assert_eq!(store.pending_in_scope(&config, 0, 1, None).len(), 1);
+        config.exclusions.push("foo".into());
+        assert!(store.pending_in_scope(&config, 0, 1, None).is_empty());
+        config.exclusions.clear();
+        config.packages = vec!["other/foo".into()];
+        assert!(store.pending_in_scope(&config, 0, 1, None).is_empty());
     }
 
     #[test]
@@ -20580,6 +20964,9 @@ mod tests {
             &Target::default(),
             UpdateKind::Hotfix,
         );
+        entry.spawn_record = Some(crate::queue::SpawnRecord::new(
+            "run", "id", "worker", "workdir",
+        ));
         entry.handoff = Some(HandoffRecord::new(
             HandoffKind::Llm,
             "fix",
@@ -20650,11 +21037,68 @@ mod tests {
     }
 
     #[test]
-    fn route_hotfix_fix_work_skips_pending_same_instance_entry() {
-        // A re-grade for an instance whose Hotfix entry is still
-        // pending routes nothing: the pre-check blocks on the
-        // entry for that work item, not on any entry for the
-        // package.
+    fn legacy_fix_with_residual_intent_never_replays_same_grade() {
+        let path = tmp_path("legacy-fix-residual-intent");
+        let live = live();
+        let mut store = Queue::open(&path).unwrap();
+        let mut record = fixable_record("obs:42", "foo");
+        record.fix_work_routed_key = record.stamp_key.clone();
+        let grade = record.stamp_key.clone().unwrap();
+        store.reviews_mut().push(record);
+        let mut entry = QueueEntry::new(
+            "foo",
+            "",
+            "",
+            "obs:42",
+            &Target::default(),
+            UpdateKind::Hotfix,
+        );
+        entry.instance = "default".into();
+        store.add(entry, DedupChecks::none(), &live).unwrap();
+        store
+            .lock_entry_for("foo", "default", "submitter", 1000, &live)
+            .unwrap();
+        store
+            .record_action_intent_for("foo", "default", "file SR for foo", &live)
+            .unwrap();
+        store.unlock_entry_for("foo", "default", &live).unwrap();
+        store.save(&live).unwrap();
+        drop(store);
+
+        for _ in 0..3 {
+            let mut store = Queue::open(&path).unwrap();
+            for _ in 0..2 {
+                assert_eq!(route_hotfix_fix_work(&mut store, &live).unwrap().routed, 0);
+                let entry = store.find_for("foo", "default").unwrap();
+                assert_eq!(entry.status, "escalated");
+                assert!(entry.fix_work_origin.is_none());
+            }
+            assert_eq!(
+                store.reviews()[0].fix_work_routed_key.as_ref(),
+                Some(&grade)
+            );
+            let entry = store.find_for("foo", "default").unwrap();
+            assert!(
+                entry
+                    .escalation_reason
+                    .as_deref()
+                    .unwrap()
+                    .contains("unreconciled action intent: file SR for foo")
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_pending_fix_escalates_then_same_grade_can_route() {
+        check_legacy_pending_fix(true);
+    }
+
+    #[test]
+    fn legacy_pending_fix_escalates_then_a_new_grade_can_route() {
+        check_legacy_pending_fix(false);
+    }
+
+    fn check_legacy_pending_fix(same_grade: bool) {
         let path = tmp_path("fix-work-skips-pending-same-instance");
         let mut store = Queue::open(&path).unwrap();
         let live = live();
@@ -20684,12 +21128,19 @@ mod tests {
         store.add(entry, DedupChecks::none(), &live).unwrap();
         let mut record = fixable_record("obs:42", "foo");
         record.instance = "github:example".to_string();
-        record.fix_work_routed_key = Some("b".repeat(64));
+        record.fix_work_routed_key = if same_grade {
+            record.stamp_key.clone()
+        } else {
+            Some("b".repeat(64))
+        };
         store.reviews_mut().push(record);
         store.save(&live).unwrap();
         drop(store);
 
         let mut store = Queue::open(&path).unwrap();
+        let before = store.reviews()[0].clone();
+        route_hotfix_fix_work(&mut store, &DryRun::new(true)).unwrap();
+        assert_eq!(store.reviews()[0], before);
         let report = route_hotfix_fix_work(&mut store, &live).unwrap();
         assert_eq!(report.routed, 0);
         assert_eq!(report.already_routed, 1);
@@ -20699,7 +21150,14 @@ mod tests {
             .filter(|e| e.package == "foo")
             .collect();
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].status, "pending");
+        assert_eq!(entries[0].status, "escalated");
+        assert!(entries[0].fix_work_origin.is_none());
+        drop(store);
+        let mut store = Queue::open(&path).unwrap();
+        assert_eq!(route_hotfix_fix_work(&mut store, &live).unwrap().routed, 1);
+        let refreshed = store.find_for("foo", "github:example").unwrap();
+        assert_eq!(refreshed.status, "pending");
+        assert!(store.watches_entry(&Config::default(), refreshed, None));
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -20738,6 +21196,9 @@ mod tests {
             UpdateKind::Hotfix,
         );
         pending.instance = "github:example".to_string();
+        pending.spawn_record = Some(crate::queue::SpawnRecord::new(
+            "run", "id", "worker", "workdir",
+        ));
         pending.handoff = Some(HandoffRecord::new(
             HandoffKind::Llm,
             "fix",
@@ -20838,7 +21299,15 @@ mod tests {
             .filter(|e| e.package == "foo")
             .collect();
         assert_eq!(entries.len(), 2);
-        assert!(entries.iter().all(|e| e.status == "pending"));
+        assert_eq!(
+            store.find_for("foo", "github:example").unwrap().status,
+            "pending"
+        );
+        // The orphan on the other instance cannot borrow this review's identity.
+        assert_eq!(
+            store.find_for("foo", "gitlab:example").unwrap().status,
+            "escalated"
+        );
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -24022,6 +24491,7 @@ mod tests {
         assert!(!queue.record_forward_verdict(
             "default",
             "obs:999",
+            "foo",
             &ForwardDecision {
                 verdict: ForwardVerdict::Due,
                 filing: ForwardFiling::WaitForProof,
@@ -24032,6 +24502,7 @@ mod tests {
         assert!(queue.record_forward_verdict(
             "default",
             "obs:42",
+            "foo",
             &ForwardDecision {
                 verdict: ForwardVerdict::Due,
                 filing: ForwardFiling::WaitForProof,
@@ -24043,6 +24514,7 @@ mod tests {
         assert!(queue.record_forward_verdict(
             "default",
             "obs:42",
+            "foo",
             &ForwardDecision {
                 verdict: ForwardVerdict::Hold,
                 filing: ForwardFiling::Hold,
@@ -24073,6 +24545,7 @@ mod tests {
         assert!(queue.record_forward_verdict(
             "default",
             "obs:42",
+            "foo",
             &ForwardDecision {
                 verdict: ForwardVerdict::Due,
                 filing: ForwardFiling::WaitForProof,
@@ -24084,6 +24557,7 @@ mod tests {
         assert!(queue.record_forward_verdict(
             "default",
             "obs:42",
+            "foo",
             &ForwardDecision {
                 verdict: ForwardVerdict::Hold,
                 filing: ForwardFiling::Hold,
@@ -26678,6 +27152,7 @@ mod tests {
         assert!(q.record_forward_verdict(
             "default",
             "obs:123",
+            "foo",
             &ForwardDecision {
                 verdict: ForwardVerdict::Due,
                 filing: ForwardFiling::WaitForProof,
@@ -26696,6 +27171,7 @@ mod tests {
         assert!(record.signal_snapshot.is_none());
         assert_eq!(record.escalation_reason, None);
         assert_eq!(record.forward_verdict, None);
+        assert_eq!(record.forward_factory_package, None);
         assert_eq!(record.forward_decided_at, None);
         assert_eq!(record.audit_log.len(), 2);
         assert!(record.audit_log[0].contains("binding changed"));

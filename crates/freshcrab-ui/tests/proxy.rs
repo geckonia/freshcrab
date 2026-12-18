@@ -347,27 +347,60 @@ fn update_check_checks_the_browser_peer_before_proxying() {
         1
     );
     assert!(seen[0].as_bytes().ends_with(&request.body));
+    assert!(!seen[0].contains("X-Freshcrab-Scope"));
+}
+
+#[test]
+fn scope_protocol_is_set_only_for_authorized_posts() {
+    let (daemon, seen, handle) = canned_daemon(
+        vec![("/api/scope", 200, "application/json", "{}".into())],
+        3,
+    );
+    let mut server = UiServer::new(daemon);
+    assert_eq!(server.handle(&get("/api/scope"), loopback()).status, 200);
+    for action in ["preview", "apply"] {
+        let wire = format!(
+            "POST /api/scope/{action} HTTP/1.1\r\nContent-Type: application/json\r\nX-Freshcrab-Scope: 1\r\nContent-Length: 2\r\n\r\n{{}}"
+        );
+        let request = freshcrab::api::read_request(
+            &mut wire.as_bytes(),
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+        let remote = Some("192.0.2.1:1234".parse().unwrap());
+        assert_eq!(server.handle(&request, remote).status, 403);
+        assert_eq!(server.handle(&request, loopback()).status, 200);
+    }
+    handle.join().unwrap();
+    let seen = seen.lock().unwrap();
+    assert!(!seen[0].contains("X-Freshcrab-Scope"));
+    for post in &seen[1..] {
+        assert_eq!(post.matches("X-Freshcrab-Scope: 1\r\n").count(), 1);
+        assert!(!post.contains("Freshcrab-Update-Check"));
+    }
 }
 
 #[test]
 fn mutation_edge_refuses_non_loopback_and_wrong_content_type() {
     let daemon = DaemonUrl::parse("http://127.0.0.1:1").unwrap();
     let mut server = UiServer::new(daemon);
-    let mut request = get("/api/decide");
-    request.method = "POST".to_string();
-    request.content_type = Some("application/json".to_string());
-    request.body = b"{}".to_vec();
-    let remote: Option<SocketAddr> = Some("192.168.1.50:12345".parse().unwrap());
-    let response = server.handle(&request, remote);
-    assert_eq!(response.status, 403);
-    let response = server.handle(&request, None);
-    assert_eq!(response.status, 403);
-    request.content_type = Some("text/plain".to_string());
-    let response = server.handle(&request, loopback());
-    assert_eq!(response.status, 415);
-    request.content_type = Some("application/json".to_string());
-    let response = server.handle(&request, loopback());
-    assert_eq!(response.status, 503);
+    for path in ["/api/decide", "/api/scope/preview", "/api/scope/apply"] {
+        let mut request = get(path);
+        request.method = "POST".to_string();
+        request.content_type = Some("application/json".to_string());
+        request.body = b"{}".to_vec();
+        let remote: Option<SocketAddr> = Some("192.168.1.50:12345".parse().unwrap());
+        let response = server.handle(&request, remote);
+        assert_eq!(response.status, 403);
+        let response = server.handle(&request, None);
+        assert_eq!(response.status, 403);
+        request.content_type = Some("text/plain".to_string());
+        let response = server.handle(&request, loopback());
+        assert_eq!(response.status, 415);
+        request.content_type = Some("application/json".to_string());
+        let response = server.handle(&request, loopback());
+        assert_eq!(response.status, 503);
+    }
 }
 
 #[test]

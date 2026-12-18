@@ -111,9 +111,9 @@ bind is the UI's `--bind`/`--port` now. A bind failure on
 
 The dashboard is a read-first view of the queue
 (docs/architecture.md); the writes it offers are the priority
-override and the human decisions (`POST /api/decide` and `POST
+override, [updater scope](#change-updater-scope) and human decisions (`POST /api/decide` and `POST
 /api/review-decide`, the same decisions as the `freshcrab decide`
-CLI), both loopback-only at the UI edge and again daemon-side. In
+CLI), all loopback-only at the UI edge and again daemon-side. In
 dry-run the decisions validate and report would-do instead of
 writing.
 
@@ -1070,6 +1070,68 @@ The check needs OBS credentials
 cannot be built and the run exits 1. An API key authenticates
 but carries no login, so the check reads UNREADABLE — the gate
 cannot judge maintainership for an unknown caller.
+
+## Change updater scope
+
+Open **Updater Scope** (`/scope`) in `freshcrab-ui`. Preview and apply
+require loopback connections at both the UI and daemon. For example, choose
+**Add Exclusion**, enter `vim`, and select **Preview Change**. Check the
+mode and affected entries before choosing **Apply Change**. Exclusions
+win. A nonempty `packages` list is explicit, including read-only repository
+selectors shared with review discovery. Removing its last entry switches
+to maintained-only, or **all Factory** if `watch_all_packages` is on.
+Possible expansions require a separate confirmation.
+
+`GET /api/scope` returns the validated scope, revision and read-only
+`override_reasons`. A skip shows its configured reason instead of other
+rules. Otherwise the view summarizes tracking, version limits and
+lockstep partners. Edit overrides in the config file; a scope change
+that would invalidate one is rejected.
+
+For direct requests to the daemon, connect over loopback and send
+`Content-Type: application/json` and `X-Freshcrab-Scope: 1` on both POSTs.
+The header identifies the protocol, not a credential. The current UI adds
+it after checking the caller; older UIs cannot forward it and receive 403
+until upgraded. Browser requests must still be same-origin.
+
+POST JSON to
+`/api/scope/preview`, for example
+`{"revision":"<revision>","edit":{"add_exclusion":"vim"}}`. POST to
+`/api/scope/apply` with that exact object as `proposal`, the returned
+`confirmation` string and `confirm_expansion` (true for an expansion).
+Reload and preview again after a 409. A busy cycle or writer, invalid
+config or failed save can return 503; check disk state before retrying.
+Browser writes require the same HTTP origin; use the local listener.
+
+Preview checks queued entries and Factory forward sources, including
+deferred reviews. A forward's possible destinations combine its
+`before_candidates` or `after_candidates` with `shared_candidates` when
+`before_shared` or `after_shared` is true for that side. The next cycle resolves maintainer and renamed-package
+mappings against OBS; preview makes no live lookups.
+The daemon reloads at the next cycle and checks queued work against the
+new scope and that pass's maintained set before dispatch. Out-of-scope
+entries stay queued. In every mode a CLI package list limits dispatch
+and submission to those names, intersected with config scope. An empty
+list on the CLI admits nothing for that pass.
+Review-generated Hotfix work uses its originating repository selector.
+The router escalates idle fixes with missing or stale review provenance,
+keeping the handoff for triage. A new grade can route next cycle.
+Running work continues. Out-of-scope direct filings and Factory forwards
+wait until eligible again. Bound fixes and forwards accept a bare package
+or the full repository. Review discovery still requires a qualified selector
+for an explicit repository match. Apply does not cancel workers or retract filings.
+
+The daemon reads symlinked configs, but Scope and `prioritize` require
+the real file path so both writers lock the same file. Mount a writable
+config directory for editing. A read-only file, a single
+bind-mounted file that cannot be replaced, links or incompatible ownership
+prevent replacement. Writers refuse extended ACLs on the original or
+inherited by the replacement. They check POSIX access ACLs on Linux and
+native ACLs on macOS. An unsupported or unreadable ACL probe blocks
+replacement because mode bits alone cannot establish equivalent access.
+Scope and priority writers share `<config>.guard.lock`
+and check the original bytes before rename. External editors that ignore
+the lock can still race the final check and rename; avoid concurrent edits.
 
 ## Read the queue
 

@@ -380,6 +380,7 @@ fn gate_kind_name(kind: GateKind) -> &'static str {
 }
 
 pub struct Dispatcher<'a> {
+    membership: Option<&'a std::collections::BTreeSet<String>>,
     worker: &'a dyn WorkerRunner,
     config: &'a Config,
     dry_run: &'a DryRun,
@@ -949,6 +950,7 @@ impl<'a> Dispatcher<'a> {
         gate_source: &'a dyn GateSource,
     ) -> Self {
         Dispatcher {
+            membership: None,
             worker,
             config,
             dry_run,
@@ -958,6 +960,14 @@ impl<'a> Dispatcher<'a> {
             maintenance_gitea_alias: None,
             filing_alias: None,
         }
+    }
+
+    pub(crate) fn with_membership(
+        mut self,
+        packages: Option<&'a std::collections::BTreeSet<String>>,
+    ) -> Self {
+        self.membership = packages;
+        self
     }
 
     /// Set the down-forges for this run: the
@@ -1262,7 +1272,7 @@ impl<'a> Dispatcher<'a> {
         // gated/waiting/lock-skipped prefix cannot starve the tail
         // forever: each run resumes where the last scan stopped.
         let batch: Vec<_> = queue
-            .pending_prioritized_rotated(self.config, now, batch_size)
+            .pending_in_scope(self.config, now, batch_size, self.membership)
             .into_iter()
             .take(max_scanned)
             .cloned()
@@ -3278,6 +3288,41 @@ mod tests {
     }
 
     #[test]
+    fn dispatch_rechecks_scope_without_dropping_queued_work() {
+        let mut queue = Queue::open(&tmp_path()).unwrap();
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &DryRun::new(false),
+            )
+            .unwrap();
+        let dry = DryRun::new(true);
+        let gateway = gateway_for_foo("1.9", false);
+        let worker = Worker::new(&gateway, &DryRunExecutor, "home:alice", &dry);
+        let gate = allow_gate();
+        let mut cfg = config(4, Some(20));
+        cfg.exclusions.push("foo".into());
+        assert_eq!(
+            Dispatcher::new(&worker, &cfg, &dry, false, &gate)
+                .dispatch(&mut queue, None)
+                .unwrap()
+                .dispatched,
+            0
+        );
+        cfg.exclusions.clear();
+        assert_eq!(
+            Dispatcher::new(&worker, &cfg, &dry, false, &gate)
+                .with_membership(Some(&Default::default()))
+                .dispatch(&mut queue, None)
+                .unwrap()
+                .dispatched,
+            0
+        );
+        assert_eq!(queue.find("foo").unwrap().status, "pending");
+    }
+
+    #[test]
     fn dispatch_dry_run_plans_and_changes_nothing() {
         let path = tmp_path();
         let mut queue = Queue::open(&path).unwrap();
@@ -4125,6 +4170,31 @@ mod tests {
         assert_eq!(queue.scan_cursor(), Some("a-pkg"));
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn excluded_security_work_does_not_consume_the_urgent_prefix() {
+        let mut queue = Queue::open(&tmp_path()).unwrap();
+        for (name, kind) in [
+            ("excluded", UpdateKind::Security),
+            ("eligible", UpdateKind::Security),
+            ("routine-a", UpdateKind::Routine),
+            ("routine-b", UpdateKind::Routine),
+        ] {
+            queue
+                .add(entry(name, kind), DedupChecks::none(), &DryRun::new(false))
+                .unwrap();
+        }
+        let dry = DryRun::new(true);
+        let gateway = gateway_for_foo("1.9", false);
+        let worker = Worker::new(&gateway, &DryRunExecutor, "home:alice", &dry);
+        let mut cfg = config(1, Some(20));
+        cfg.exclusions.push("excluded".into());
+        let report = Dispatcher::new(&worker, &cfg, &dry, false, &allow_gate())
+            .dispatch(&mut queue, None)
+            .unwrap();
+        assert_eq!(report.dispatched, 1);
+        assert_eq!(report.outcomes[0].package, "eligible");
     }
 
     #[test]

@@ -949,26 +949,35 @@ impl Config {
     /// watches everything except the exclusions, which are still
     /// matched on the bare package name.
     pub fn watched_repository(&self, repository: &str) -> bool {
+        self.repository_in_scope(repository, None)
+    }
+
+    // Only already-bound work can also match its package. Discovery needs the full path.
+    pub(crate) fn repository_in_scope(&self, repository: &str, work_package: Option<&str>) -> bool {
         // A repository names a package when it carries at least
         // one slash and no empty segment: `project/package`
         // (OBS), `owner/repo` (Gitea, GitHub), or a GitLab
         // project path (`group[/subgroup]/project`). A leading
         // or trailing slash names no project or package, and an
         // empty segment names none either.
-        if repository.starts_with('/') || repository.ends_with('/') || repository.contains("//") {
-            return false;
-        }
         let package = last_segment_package(repository);
-        if package.is_empty() {
+        if package.is_empty()
+            || work_package.is_some_and(|name| name.is_empty() || name.contains('/'))
+        {
             return false;
         }
-        if self.exclusions.iter().any(|e| e == package) {
+        if self
+            .exclusions
+            .iter()
+            .any(|e| e == package || Some(e.as_str()) == work_package)
+        {
             return false;
         }
-        if self.packages.is_empty() {
-            return true;
-        }
-        self.packages.iter().any(|p| p == repository)
+        self.packages.is_empty()
+            || self
+                .packages
+                .iter()
+                .any(|p| p == repository || Some(p.as_str()) == work_package)
     }
 
     /// True when a bug target is in scope: bugs carry a
@@ -1075,7 +1084,7 @@ pub(crate) enum ForgeScope<'a> {
 
 /// Strip a trailing comment (`# ...`) that is preceded by whitespace and
 /// not inside quotes. Returns the line without the comment.
-fn strip_comment(line: &str) -> &str {
+pub(crate) fn strip_comment(line: &str) -> &str {
     let mut in_single = false;
     let mut in_double = false;
     let bytes = line.as_bytes();
@@ -2585,8 +2594,10 @@ pub fn set_priority_override(
             "invalid handle {handle:?}: must be non-empty with no whitespace"
         )));
     }
-    let text = std::fs::read_to_string(path)
+    let _guard = crate::atomic::guard_lock(path).map_err(ConfigError)?;
+    let text = read_editable_config(path)
         .map_err(|e| ConfigError(format!("cannot read config file {path:?}: {e}")))?;
+    load_config_text(&text)?;
     let updated = upsert_priority_override(&text, handle, priority);
     let config = load_config_text(&updated)
         .map_err(|e| ConfigError(format!("prioritize would leave the config invalid: {e}")))?;
@@ -2595,9 +2606,117 @@ pub fn set_priority_override(
             "prioritize would leave {handle} at another priority: refusing to write"
         )));
     }
-    crate::atomic::atomic_write(path, &updated)
+    replace_config(path, &text, &updated)
         .map_err(|e| ConfigError(format!("cannot write config file {path:?}: {e}")))?;
     Ok(priority)
+}
+
+fn open_config_file(
+    path: &std::path::Path,
+    write: bool,
+    follow: bool,
+) -> std::io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(write)
+        .custom_flags(libc::O_NONBLOCK | if follow { 0 } else { libc::O_NOFOLLOW })
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    Ok(file)
+}
+
+pub(crate) fn read_editable_config(path: &std::path::Path) -> std::io::Result<String> {
+    std::io::read_to_string(open_config_file(path, false, false)?)
+}
+
+// Mode bits encode the mask, not the owning group's access, on extended ACLs.
+fn require_plain_permissions(file: &fs::File) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    let plain = calcifer_macos_acl::read_acl(std::os::fd::AsFd::as_fd(file))?.is_empty();
+    #[cfg(not(target_os = "macos"))]
+    let plain = match rustix::fs::fgetxattr_query(file, "system.posix_acl_access") {
+        Err(rustix::io::Errno::NODATA) => true,
+        Err(e) => return Err(e.into()),
+        Ok(_) => false,
+    };
+    if !plain {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "config replacement cannot preserve extended ACLs",
+        ));
+    }
+    Ok(())
+}
+
+/// Caller holds guard_lock from before reading `original` through replacement.
+pub(crate) fn replace_config(
+    path: &std::path::Path,
+    original: &str,
+    updated: &str,
+) -> std::io::Result<()> {
+    replace_config_with(path, original, updated, crate::atomic::rename_tmp_file)
+}
+
+fn replace_config_with(
+    path: &std::path::Path,
+    original: &str,
+    updated: &str,
+    persist: impl FnOnce(&std::path::Path, &std::path::Path) -> Result<(), String>,
+) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    use std::os::unix::fs::MetadataExt;
+    // Rename alone would allow replacing a read-only file in a writable directory.
+    let source = open_config_file(path, true, false)?;
+    let meta = source.metadata()?;
+    if meta.permissions().readonly() || meta.nlink() != 1 {
+        return Err(ErrorKind::PermissionDenied.into());
+    }
+    require_plain_permissions(&source)?;
+    let (tmp, file) =
+        crate::atomic::write_tmp_file_mode(path, updated, 0o600).map_err(Error::other)?;
+    let check = || {
+        let fresh = file.metadata()?;
+        if (fresh.uid(), fresh.gid()) != (meta.uid(), meta.gid()) {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        // A directory default ACL can also grant unintended access on chmod.
+        require_plain_permissions(&file)?;
+        file.set_permissions(meta.permissions())?;
+        file.sync_all()?;
+        let current = open_config_file(path, false, false)?;
+        require_plain_permissions(&current)?;
+        let identity = |m: &fs::Metadata| (m.dev(), m.ino(), m.mode(), m.nlink(), m.uid(), m.gid());
+        if identity(&current.metadata()?) != identity(&meta)
+            || std::io::read_to_string(current)? != original
+        {
+            return Err(Error::new(ErrorKind::InvalidData, "config changed"));
+        }
+        Ok(())
+    };
+    if let Err(e) = check() {
+        let _ = fs::remove_file(tmp);
+        return Err(e);
+    }
+    persist_checked_config(&file, &tmp, path, persist)
+}
+
+fn persist_checked_config(
+    file: &fs::File,
+    tmp: &std::path::Path,
+    path: &std::path::Path,
+    persist: impl FnOnce(&std::path::Path, &std::path::Path) -> Result<(), String>,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    // The guard serializes our writers, but rename still resolves a pathname.
+    let checked = file.metadata()?;
+    let named = fs::symlink_metadata(tmp)?;
+    if (named.dev(), named.ino(), named.nlink()) != (checked.dev(), checked.ino(), 1) {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    persist(tmp, path).map_err(std::io::Error::other)
 }
 
 /// Join config lines back into file text. The output always
@@ -3569,7 +3688,8 @@ fn validate_forges(forges: Vec<String>) -> Result<Vec<ForgeEntry>, ConfigError> 
 
 /// Load and validate the config file at `path`.
 pub fn load_config(path: &str) -> Result<Config, ConfigError> {
-    let text = fs::read_to_string(path)
+    let text = open_config_file(std::path::Path::new(path), false, true)
+        .and_then(std::io::read_to_string)
         .map_err(|e| ConfigError(format!("cannot read config file {path}: {e}")))?;
     let mut config = load_config_text(&text)?;
     config.path = path.to_string();
@@ -5889,6 +6009,169 @@ mod tests {
             std::fs::read_to_string(&path)
                 .unwrap()
                 .contains("vim:urgent")
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn config_writer_refuses_native_and_inherited_acls() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        fs::write(&path, "# original").unwrap();
+        replace_config(&path, "# original", "# plain").unwrap();
+        let add_acl = |path: &std::path::Path, rule: &str| {
+            assert!(
+                std::process::Command::new("/bin/chmod")
+                    .args(["+a", rule])
+                    .arg(path)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        add_acl(&path, "everyone allow read");
+        assert!(set_priority_override(&path, "vim", Priority::Security).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "# plain");
+
+        let plain = dir.path().join("plain.yaml");
+        fs::write(&plain, "# plain").unwrap();
+        add_acl(dir.path(), "everyone allow read,file_inherit");
+        assert!(replace_config(&plain, "# plain", "# changed").is_err());
+        assert_eq!(fs::read_to_string(plain).unwrap(), "# plain");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn config_writer_refuses_extended_access_acl() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        fs::write(&path, "# original").unwrap();
+        let file = fs::File::open(&path).unwrap();
+        // Linux POSIX ACL v2: owner rw, named user r, owning group none, mask r, other none.
+        let mut acl = 2u32.to_le_bytes().to_vec();
+        for (tag, perm, id) in [
+            (1u16, 6u16, u32::MAX),
+            (2, 4, 65534),
+            (4, 0, u32::MAX),
+            (16, 4, u32::MAX),
+            (32, 0, u32::MAX),
+        ] {
+            acl.extend(tag.to_le_bytes());
+            acl.extend(perm.to_le_bytes());
+            acl.extend(id.to_le_bytes());
+        }
+        rustix::fs::fsetxattr(
+            &file,
+            "system.posix_acl_access",
+            &acl,
+            rustix::fs::XattrFlags::empty(),
+        )
+        .unwrap();
+        assert!(set_priority_override(&path, "vim", Priority::Security).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "# original");
+        assert_eq!(
+            rustix::fs::fgetxattr_query(fs::File::open(&path).unwrap(), "system.posix_acl_access")
+                .unwrap(),
+            acl.len()
+        );
+        // Only the replacement inherits this ACL; the existing file is plain.
+        let plain = dir.path().join("plain.yaml");
+        fs::write(&plain, "# plain").unwrap();
+        rustix::fs::fsetxattr(
+            fs::File::open(dir.path()).unwrap(),
+            "system.posix_acl_default",
+            &acl,
+            rustix::fs::XattrFlags::empty(),
+        )
+        .unwrap();
+        assert!(replace_config(&plain, "# plain", "# changed").is_err());
+        assert_eq!(fs::read_to_string(plain).unwrap(), "# plain");
+    }
+
+    #[test]
+    fn config_fifo_is_rejected_without_waiting_for_a_peer() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            &path,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        )
+        .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            tx.send(
+                load_config(path.to_str().unwrap()).is_err()
+                    && set_priority_override(&path, "vim", Priority::Security).is_err()
+                    && replace_config(&path, "", "# new").is_err(),
+            )
+            .unwrap();
+        });
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap());
+    }
+
+    #[test]
+    fn symlinked_config_loads_but_editors_refuse_it() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        let link = dir.path().join("link.yaml");
+        fs::write(&path, "packages:\n  - foo\n").unwrap();
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert_eq!(
+            load_config(link.to_str().unwrap()).unwrap().packages,
+            ["foo"]
+        );
+        assert!(read_editable_config(&link).is_err());
+        assert!(set_priority_override(&link, "foo", Priority::Security).is_err());
+        assert!(link.is_symlink());
+        assert_eq!(fs::read_to_string(path).unwrap(), "packages:\n  - foo\n");
+    }
+
+    #[test]
+    fn config_replacement_preserves_setgid() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        fs::write(&path, "# original").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o2640)).unwrap();
+        replace_config(&path, "# original", "# new").unwrap();
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & 0o7777,
+            0o2640
+        );
+    }
+
+    #[test]
+    fn config_replacement_rejects_swapped_scratch_path() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        fs::write(&path, "# original").unwrap();
+        let (tmp, file) = crate::atomic::write_tmp_file_mode(&path, "# checked", 0o600).unwrap();
+        fs::remove_file(&tmp).unwrap();
+        fs::write(&tmp, "# other").unwrap();
+        assert!(
+            persist_checked_config(&file, &tmp, &path, crate::atomic::rename_tmp_file).is_err()
+        );
+        assert_eq!(fs::read_to_string(path).unwrap(), "# original");
+        assert_eq!(fs::read_to_string(tmp).unwrap(), "# other");
+    }
+
+    #[test]
+    fn failed_config_rename_preserves_original_and_cleans_scratch() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        fs::write(&path, "# original").unwrap();
+        assert!(
+            replace_config_with(&path, "# original", "# new", |tmp, path| {
+                assert_eq!(fs::read_to_string(tmp).unwrap(), "# new");
+                crate::atomic::rename_tmp_file(tmp, &path.join("not-a-directory"))
+            })
+            .is_err()
+        );
+        assert_eq!(fs::read_to_string(path).unwrap(), "# original");
+        assert_eq!(
+            crate::test_support::test_tempdir_unowned_entry_names(dir.path()).unwrap(),
+            ["config.yaml"]
         );
     }
 

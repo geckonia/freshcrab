@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0e191d">
+<title>Updater Scope · freshcrab</title>
+<style>
+:root{color-scheme:dark;--bg:#0e191d;--panel:#15252a;--line:#304349;--muted:#b1c6c9;--green:#99d956;--mint:#73e0d0;--amber:#ffce73;--text:#f1f6f5}
+*{box-sizing:border-box;-webkit-tap-highlight-color:#73e0d033}
+body{margin:0 auto;padding:24px 16px;max-width:60rem;background:var(--bg);color:var(--text);font:1rem/1.5 system-ui,sans-serif;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+a,strong{color:var(--mint);text-underline-offset:4px}
+a{touch-action:manipulation}
+.skip:not(:focus){position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
+#impact p,#reasons dd{content-visibility:auto}
+h1,h2,main{scroll-margin-top:16px}
+a:hover{color:var(--text)}
+h1,h2{line-height:1.2;text-wrap:balance;margin:16px 0 8px}
+h2{font-size:1.125rem}
+summary{cursor:pointer;touch-action:manipulation;color:var(--mint);padding:10px 0}
+summary:hover{color:var(--text)}
+p{color:var(--muted);margin:8px 0}
+section,fieldset{min-width:0;margin:16px 0;padding:16px;border:1px solid var(--line);border-radius:12px;background:var(--panel)}
+.pair{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,18rem),1fr));gap:8px 16px}
+code{display:block;color:var(--muted)}
+dt{font-weight:650;margin-top:8px}
+dd{margin:0;color:var(--muted);white-space:pre-wrap}
+input,select,button{font:inherit;color:inherit;background:var(--bg);min-height:44px;border:1px solid #63797e;border-radius:8px;padding:8px 12px;touch-action:manipulation}
+input[type=text],select{display:block;width:100%;margin-top:4px}
+button{margin-top:12px;background:var(--green);color:var(--bg);font-weight:650;cursor:pointer}
+button:hover{background:var(--mint)}
+button:active{background:var(--text)}
+button:disabled,fieldset:disabled{opacity:.65;cursor:wait}
+:focus-visible{outline:3px solid var(--mint);outline-offset:3px}
+#warning,#message{color:var(--amber)}
+#controls:disabled button::before,#apply:disabled::before{content:"";display:inline-block;width:.8em;height:.8em;margin-right:.5em;border:2px solid currentColor;border-right-color:transparent;border-radius:50%}
+@media(prefers-reduced-motion:no-preference){
+  #controls:disabled button::before,#apply:disabled::before{animation:spin .8s linear infinite}
+  @keyframes spin{to{transform:rotate(1turn)}}
+}
+input[type=checkbox]{vertical-align:middle;accent-color:var(--green);width:20px}
+</style>
+<a class="skip" href="#main">Skip to Main Content</a>
+<a href="/">← Update Queue</a>
+<main id="main">
+<h1>Updater Scope</h1>
+<p>With no entries, freshcrab watches only packages you maintain unless Watch All Packages is on. Exclusions always win. Repository selectors also count as entries and are read-only here.</p>
+<section id="current" hidden>
+  <strong id="mode"></strong> · Watch All Packages: <span id="all"></span>
+  <div class="pair">
+    <div><h2>Packages &amp; Repositories</h2><code id="packages" translate="no"></code></div>
+    <div><h2>Exclusions</h2><code id="exclusions" translate="no"></code></div>
+  </div>
+  <p>Config revision <code id="revision" translate="no"></code></p>
+</section>
+<section id="overrides" aria-labelledby="overrideTitle" hidden>
+  <h2 id="overrideTitle">Package override reasons (read-only)</h2>
+  <p id="noOverrides">No package overrides.</p>
+  <dl id="reasons"></dl>
+</section>
+<form id="editor" autocomplete="off">
+  <fieldset id="controls" disabled>
+    <legend>Change Scope</legend>
+    <div class="pair">
+      <label>Action
+        <select name="action" id="operation">
+          <option value="add_package">Add Package</option>
+          <option value="remove_package">Remove Package</option>
+          <option value="add_exclusion">Add Exclusion</option>
+          <option value="remove_exclusion">Remove Exclusion</option>
+          <option value="enable">Enable Watch All Packages</option>
+          <option value="disable">Disable Watch All Packages</option>
+        </select>
+      </label>
+      <label id="packageLabel">Package Name
+        <input type="text" name="package" id="package" required autocomplete="off" spellcheck="false" autocapitalize="none" placeholder="e.g. vim…">
+      </label>
+    </div>
+    <button>Preview Change</button>
+  </fieldset>
+</form>
+<p role="status" aria-live="polite" id="message" tabindex="-1">Loading scope…</p>
+<section id="preview" hidden>
+  <h2 tabindex="-1" id="change"></h2>
+  <strong id="transition"></strong>
+<h2>Queue Impact</h2>
+<details id="shared" hidden>
+<summary id="sharedTitle"></summary>
+<code id="sharedNames" translate="no"></code>
+</details>
+<div id="impact"></div>
+  <p>The next cycle checks scope before dispatch and submission. Running work continues. Out-of-scope packages, pending filings and Factory forwards wait until eligible again. Bound fixes and forwards can match a package name or a full repository.</p>
+  <label id="warning"><input type="checkbox" name="expand" id="expand" autocomplete="off"> I confirm this possible scope expansion.</label>
+  <div><button id="apply" type="button">Apply Change</button></div>
+</section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+let proposal, confirmation, dirty = false;
+function resetPreview() {
+  $('preview').hidden = true;
+  $('expand').checked = false;
+  confirmation = null;
+  const flag = ['enable','disable'].includes($('operation').value);
+  $('packageLabel').hidden = $('package').disabled = flag;
+}
+function show(scope) {
+  resetPreview();
+  dirty = false;
+  $('current').hidden = false;
+  $('mode').textContent = scope.mode;
+  $('all').textContent = scope.watch_all_packages ? 'On' : 'Off';
+  $('revision').textContent = scope.revision;
+  for (const key of ['packages','exclusions']) $(key).textContent = scope[key].join(', ') || 'None';
+  const list = $('reasons');
+  list.replaceChildren();
+  for (const rule of scope.override_reasons) {
+    const name = document.createElement('dt');
+    name.translate = false;
+    name.textContent = rule.package;
+    list.append(name);
+    for (const reason of rule.reasons) {
+      const description = document.createElement('dd');
+      description.textContent = reason;
+      list.append(description);
+    }
+  }
+  list.hidden = !scope.override_reasons.length;
+  $('noOverrides').hidden = !list.hidden;
+  $('overrides').hidden = false;
+}
+async function request(path, body, progress, done) {
+  $('controls').disabled = $('apply').disabled = $('expand').disabled = true;
+  $('message').textContent = progress;
+  try {
+    const response = await fetch('/api/scope' + path, body ?
+      {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)} : {cache:'no-store'});
+    const result = await response.json();
+    if (!response.ok) throw Error(response.status === 400 ? 'Check the package name and whether the change is already in effect.' : result.error);
+    $('message').textContent = '';
+    done(result);
+  } catch (error) {
+    resetPreview();
+    $('message').textContent = error.message + ' Reload to check the current scope.';
+    $('message').focus();
+  } finally {
+    $('controls').disabled = $('current').hidden;
+    $('apply').disabled = $('expand').disabled = false;
+  }
+}
+$('editor').oninput = () => { dirty = true; resetPreview(); $('message').textContent = ''; };
+window.addEventListener('beforeunload', event => { if (dirty) { event.preventDefault(); event.returnValue = true; } });
+$('editor').onsubmit = event => {
+  event.preventDefault();
+  resetPreview();
+  const op = $('operation').value;
+  const name = $('package').value.trim();
+  const edit = $('package').disabled ? {watch_all_packages:op === 'enable'} : {[op]:name};
+  proposal = {revision:$('revision').textContent, edit};
+  request('/preview', proposal, 'Checking scope…', result => {
+    confirmation = result.confirmation;
+    $('change').textContent = $('operation').selectedOptions[0].textContent + ($('package').disabled ? '' : ': ' + name);
+    $('transition').textContent = result.before.mode + ' → ' + result.after.mode;
+    const shared = new Set(result.shared_candidates);
+    $('shared').hidden = !result.impact.some(row => row.before_shared || row.after_shared);
+    $('shared').open = false;
+    $('sharedTitle').textContent = `Shared Factory Destinations (${new Intl.NumberFormat().format(shared.size)})`;
+    $('sharedNames').textContent = result.shared_candidates.join(', ');
+    $('impact').textContent = result.impact.length ? '' : 'No known changes to queued entries or forward sources.';
+    for (const row of result.impact) {
+      const line = document.createElement('p');
+      line.textContent = [row.instance,row.package].filter(Boolean).join('/') + ' · ' + row.status +
+          (row.pending_filing ? ' · pending filing' : '') + ': ' + row.before + ' → ' + row.after;
+        if (row.before_candidates) {
+            for (const [label, name] of [['Verdict', row.verdict_destination], ['Testing', row.testing_destination]]) {
+              if (!name) continue;
+          const affected = shared.has(name) ? row.before_shared !== row.after_shared :
+            row.before_candidates.includes(name) !== row.after_candidates.includes(name);
+              line.textContent += ` · ${label} destination${affected ? ' affected' : ''}: ${name}`;
+            }
+            if (row.before_mode !== row.after_mode) {
+              line.textContent += ` · Destination scope: ${row.before_mode} → ${row.after_mode}`;
+            }
+        const describe = (names, includeShared, unrestricted) =>
+          (includeShared ? ['shared list', ...names] : names).join(', ') || (unrestricted ? 'unresolved' : 'none');
+        line.textContent += ' · Possible Factory destinations: ' +
+          describe(row.before_candidates, row.before_shared, row.before_unrestricted) + ' → ' +
+          describe(row.after_candidates, row.after_shared, row.after_unrestricted);
+        if (row.after_unrestricted) {
+          line.textContent += row.after_mode === 'Maintained only' ?
+            ' · Other maintained destinations may qualify.' : ' · Other non-excluded destinations may qualify.';
+        } else if (row.before_unrestricted) {
+          line.textContent += ' · Destination eligibility is now restricted.';
+        }
+        }
+      $('impact').append(line);
+    }
+    $('warning').hidden = !result.expands;
+    $('preview').hidden = false;
+    $('change').focus();
+  });
+};
+$('apply').onclick = () => {
+  if (!$('warning').hidden && !$('expand').checked) {
+    $('message').textContent = 'Confirm the scope expansion before applying.';
+    $('expand').focus();
+    return;
+  }
+  request('/apply', {proposal, confirmation, confirm_expansion:$('expand').checked}, 'Saving scope…', result => {
+    $('editor').reset();
+    show(result);
+    $('message').textContent = 'Saved and verified. The next cycle will use this scope.';
+    $('message').focus();
+  });
+};
+request('', null, 'Loading scope…', show);
+</script>
+</html>
