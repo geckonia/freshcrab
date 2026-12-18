@@ -79,6 +79,9 @@ RUN zypper --non-interactive refresh && \
 
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
+# The workspace member manifest must be present for cargo to load
+# the workspace, even though only the root package builds here.
+COPY crates/freshcrab-api/Cargo.toml ./crates/freshcrab-api/Cargo.toml
 COPY src ./src
 # The brief and the spawn/delegate templates are baked into the binary by include_str! in
 # src/handover.rs, so the builder stage needs the files too.

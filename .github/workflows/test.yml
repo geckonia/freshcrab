@@ -68,14 +68,14 @@ jobs:
         with:
           workspaces: . -> target
       - name: Run the test suite
-        run: cargo test --locked
+        run: cargo test --locked --workspace
       - name: Run offline performance checks
         timeout-minutes: 5
         run: cargo test --locked perf_ -- --ignored --nocapture --test-threads=1
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Lint
-        run: cargo clippy --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   # Devel (beta) compiler, non-failing: an early-warning leg for upcoming
   # toolchain breaks. rust-toolchain.toml outranks the dtolnay default, so
@@ -109,9 +109,9 @@ jobs:
           rustc --version
           rustc --version | grep -q beta
       - name: Lint
-        run: cargo clippy --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Run the test suite
-        run: cargo test --locked
+        run: cargo test --locked --workspace
 
   # Minimum supported Rust version, read from Cargo.toml `rust-version`
   # and enforced here. Matches rpmcrab's rust-msrv job (minus its RPM
@@ -148,7 +148,7 @@ jobs:
       - name: cargo check at MSRV
         run: |
           export RUSTUP_TOOLCHAIN="${{ steps.msrv.outputs.value }}"
-          cargo check --all-targets --locked
+          cargo check --workspace --all-targets --locked
 
   # Platform spread: the CLI must build and pass its tests on macOS too.
   # The macOS leg lints as well: Linux clippy cannot see cfg-gated code
@@ -169,9 +169,9 @@ jobs:
         with:
           workspaces: . -> target
       - name: Lint
-        run: cargo clippy --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Run the test suite
-        run: cargo test --locked
+        run: cargo test --locked --workspace
 
   # Dependency policy as a CI gate (not only the weekly freshness
   # workflow): licenses, advisories, sources. Matches rpmcrab's

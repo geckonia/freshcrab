@@ -99,7 +99,7 @@ use std::time::{Duration, Instant, SystemTime};
 use arc_swap::ArcSwap;
 use geectl::config as geectl_config;
 use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 mod ocr;
 
@@ -259,11 +259,11 @@ impl QueueSnapshot {
 /// renders as-is. `finished_at` is the last cycle that completed;
 /// a cycle that was skipped (kill switch, throttled budget) still
 /// counts as finished — it ran and did nothing.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct CycleStatus {
-    pub(crate) in_progress: bool,
-    pub(crate) started_at: Option<u64>,
-    pub(crate) finished_at: Option<u64>,
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CycleStatus {
+    pub in_progress: bool,
+    pub started_at: Option<u64>,
+    pub finished_at: Option<u64>,
 }
 
 /// The dashboard state the daemon publishes: the last snapshot

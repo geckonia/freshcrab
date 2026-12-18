@@ -46,6 +46,7 @@ on:
     paths:
       - Dockerfile
       - Cargo.toml
+      - crates/freshcrab-api/Cargo.toml
       - Cargo.lock
       - 'src/**'
       - 'config.yaml'
@@ -93,13 +94,10 @@ jobs:
           fi
           # Strip the leading `v`: vX.Y.Z -> X.Y.Z.
           version="${GITHUB_REF_NAME#v}"
-          # Scope to the [package] table and tolerate spacing and a
-          # trailing comment around the value, so a `version =` in any
-          # earlier table cannot win and valid formatting is accepted.
-          # A workspace-inherited version yields nothing and fails
-          # closed below, as it must: there is no literal to compare.
-          manifest=$(sed -n '/^\[package\]/,/^\[/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.toml | head -1)
-          test -n "$manifest" || { echo "no [package] version found" >&2; exit 1; }
+          # The shared check reads both [package] versions and
+          # refuses a lockstep divergence, so a member left behind
+          # by integration order cannot ship beside the root.
+          manifest=$(bash scripts/check-workspace-version.sh)
           if [ "$version" != "$manifest" ]; then
             echo "version $version != manifest version $manifest" >&2
             exit 1

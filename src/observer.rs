@@ -954,7 +954,7 @@ pub(crate) fn day_key_from_civil(year: u32, month: u32, day: u32) -> String {
 /// use, so the view and the gate can never disagree about "spent".
 /// All money in micro-dollars; caps and allowances are `None`
 /// when unlimited.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BudgetSnapshot {
     /// The current month (`YYYY-MM`).
     pub month: String,

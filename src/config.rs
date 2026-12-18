@@ -128,7 +128,7 @@ pub struct ModelPrice {
 /// `PriorityOverride`) promotes or demotes one item's class; the
 /// class is scheduling only — it never changes authorization,
 /// accept, or direct-commit rules.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Priority {
     Security,
@@ -175,7 +175,7 @@ impl Priority {
 /// `gitea:<owner>/<repo>#<number>`). Overrides are read on every
 /// dispatch, so a human changes the order by editing the config
 /// (or with `freshcrab prioritize`) with no restart.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PriorityOverride {
     pub handle: String,
     pub priority: Priority,
