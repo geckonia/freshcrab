@@ -45,23 +45,23 @@ pub(crate) fn pin(
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub(crate) struct Record {
-    version: u8,
-    instance: String,
-    package: String,
-    upstream: String,
-    factory: String,
-    devel: String,
-    branch: String,
-    source_package: String,
-    tree: String,
+pub struct Record {
+    pub version: u8,
+    pub instance: String,
+    pub package: String,
+    pub upstream: String,
+    pub factory: String,
+    pub devel: String,
+    pub branch: String,
+    pub source_package: String,
+    pub tree: String,
     #[serde(flatten)]
-    evidence: Evidence,
+    pub evidence: Evidence,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
-enum Evidence {
+pub enum Evidence {
     Available {
         baseline: String,
         revision: String,

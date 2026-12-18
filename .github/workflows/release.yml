@@ -2,7 +2,8 @@
 # Release: build binaries, sign them, create the GitHub release, publish the crate to crates.io.
 #
 # Triggered by a bare `v`-prefixed tag (vX.Y.Z only). The version is the tag minus the `v` and must
-# equal the [package] version in Cargo.toml, or the run fails before
+# equal the lockstep [package] versions in Cargo.toml and
+# crates/freshcrab-api/Cargo.toml, or the run fails before
 # building anything. A manual workflow_dispatch run only builds
 # (dry-run): artifacts land on the run, no release is created. After a
 # release is published, the post-release-bump job opens the X.Y.(Z+1)
@@ -91,13 +92,10 @@ jobs:
             # Strip the leading `v`: vX.Y.Z -> X.Y.Z.
             version="${GITHUB_REF_NAME#v}"
           fi
-          # Scope to the [package] table and tolerate spacing and a
-          # trailing comment around the value, so a `version =` in any
-          # earlier table cannot win and valid formatting is accepted.
-          # A workspace-inherited version yields nothing and fails
-          # closed below, as it must: there is no literal to compare.
-          manifest=$(sed -n '/^\[package\]/,/^\[/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.toml | head -1)
-          test -n "$manifest" || { echo "no [package] version found" >&2; exit 1; }
+          # The shared check reads both [package] versions and
+          # refuses a lockstep divergence, so a member left behind
+          # by integration order cannot ship beside the root.
+          manifest=$(bash scripts/check-workspace-version.sh)
           if [ "$version" != "$manifest" ]; then
             echo "version $version != manifest version $manifest" >&2
             exit 1
@@ -510,12 +508,11 @@ jobs:
           RELEASED: ${{ needs.check-version.outputs.version }}
         run: |
           set -euo pipefail
-          current=$(sed -n '/^\[package\]/,/^\[/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.toml | head -1)
-          test -n "$current" || { echo "no [package] version found on main" >&2; exit 1; }
-          if [ "$current" = "$RELEASED" ]; then
+          decision=$(bash scripts/check-workspace-version.sh --released "$RELEASED")
+          if [ "$decision" = "bump" ]; then
             echo "bump=true" >> "$GITHUB_OUTPUT"
           else
-            echo "main already carries $current; nothing to bump"
+            echo "main already moved past $RELEASED; nothing to bump"
           fi
       # Same derivation as the build job, for the same reason: the
       # lockfile the bump writes must come from the release toolchain.
@@ -550,13 +547,13 @@ jobs:
           # Stage only the version surfaces: the bump script ran
           # third-party build code (cargo), and anything else it touched
           # must fail the job rather than ride along in a version-bump PR.
-          git add Cargo.toml Cargo.lock man/*.1
+          git add Cargo.toml crates/freshcrab-api/Cargo.toml Cargo.lock man/*.1
           # Exactly the version surfaces (the two manifests plus every man page), staged as modifications,
           # may be present — nothing else. The old `^[AMD] ` filter let
           # staged adds/deletes through; renames (`R` lines) fell
           # outside its vocabulary too (failing closed, noisily). An
           # exact allowlist fails closed on any of those.
-          stray=$(git status --porcelain=v1 | grep -v '^M  Cargo\.toml$' | grep -v '^M  Cargo\.lock$' | grep -v '^M  man/[^/]*\.1$' || true)
+          stray=$(git status --porcelain=v1 | grep -v '^M  Cargo\.toml$' | grep -v '^M  crates/freshcrab-api/Cargo\.toml$' | grep -v '^M  Cargo\.lock$' | grep -v '^M  man/[^/]*\.1$' || true)
           if [ -n "$stray" ]; then
             echo "::error::the bump changed files outside the version surfaces:" >&2
             echo "$stray" >&2

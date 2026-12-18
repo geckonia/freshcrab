@@ -3,15 +3,18 @@
 #
 # Usage: scripts/bump-version.sh X.Y.Z
 #
-# Freshcrab is a single crate, so the version surfaces are exactly three:
-# the [package] version in Cargo.toml, the freshcrab entry in
-# Cargo.lock, and the man pages under man/, which stamp the version in
+# The version surfaces are exactly four: the [package] version in
+# Cargo.toml, the freshcrab-api [package] version in
+# crates/freshcrab-api/Cargo.toml (lockstep workspace version), the
+# freshcrab and freshcrab-api entries in Cargo.lock, and the man
+# pages under man/, which stamp the version in
 # their `.TH` header. A repo-wide grep for the current version confirms
 # nothing else carries it (README.md and docs/ hold no version string
 # except the published image tag `ghcr.io/geckonia/freshcrab:vX.Y.Z`,
 # which points at the current release and is excluded from the check
-# below; the check also excludes the two bumped manifests, `:!Cargo.lock`
-# and `:!Cargo.toml`, whose other version strings are dependency
+# below; the check also excludes the bumped manifests, `:!Cargo.lock`,
+# `:!Cargo.toml`, and `:!crates/freshcrab-api/Cargo.toml`, whose other
+# version strings are dependency
 # versions, not this repo's), so there are no doc sentences to rewrite
 # — the script rewrites the two manifest surfaces and regenerates the
 # pages, then verifies the result, so a half-applied bump fails here
@@ -38,7 +41,7 @@ if [ -n "$(git status --porcelain)" ]; then
 fi
 
 # One EXIT cleanup for the whole script: it removes every tempfile
-# the script creates and, on any nonzero exit, restores the three
+# the script creates and, on any nonzero exit, restores the four
 # version surfaces. EXIT (not ERR) is what makes explicit `exit 1`
 # validation failures restore too — ERR never fires for an explicit
 # exit, so a post-edit drift/mismatch/stale failure would leave a
@@ -63,6 +66,7 @@ cleanup() {
     # One file at a time: a single checkout naming a surface that is
     # not in the index (no Cargo.lock yet, say) restores neither.
     git checkout -- Cargo.toml 2>/dev/null || true
+    git checkout -- crates/freshcrab-api/Cargo.toml 2>/dev/null || true
     git checkout -- Cargo.lock 2>/dev/null || true
     # The regenerated pages are restored the same way. The tree was
     # clean at entry (see the precondition above), so any untracked
@@ -85,22 +89,54 @@ if ! [[ "$old" =~ $semver ]]; then
   echo "no X.Y.Z [package] version found in Cargo.toml (got '$old')" >&2
   exit 1
 fi
+api_old=$(manifest_version crates/freshcrab-api/Cargo.toml)
+if ! [[ "$api_old" =~ $semver ]]; then
+  echo "no X.Y.Z [package] version found in crates/freshcrab-api/Cargo.toml (got '$api_old')" >&2
+  exit 1
+fi
+
+# Lock-entry version read, scoped to the exact package name so the
+# freshcrab entry can never satisfy the freshcrab-api read or the
+# reverse.
+lock_version() {
+  sed -n "/^[[:space:]]*name[[:space:]]*=[[:space:]]*\"$1\"$/,/^[[:space:]]*version[[:space:]]*=/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*\"\([^\"]*\)\".*/\1/p" Cargo.lock | head -1
+}
+locked_old=$(lock_version freshcrab)
+api_locked_old=$(lock_version freshcrab-api)
+if ! [[ "$locked_old" =~ $semver ]] || ! [[ "$api_locked_old" =~ $semver ]]; then
+  echo "no X.Y.Z lock entries found in Cargo.lock (got freshcrab=$locked_old freshcrab-api=$api_locked_old)" >&2
+  exit 1
+fi
 
 # Numeric X.Y.Z comparison (10# keeps leading zeros decimal); portable,
-# unlike sort -V.
-IFS=. read -r o1 o2 o3 <<<"$old"
-IFS=. read -r n1 n2 n3 <<<"$new"
-if ((10#$n1 != 10#$o1)); then
-  forward=$((10#$n1 > 10#$o1))
-elif ((10#$n2 != 10#$o2)); then
-  forward=$((10#$n2 > 10#$o2))
-else
-  forward=$((10#$n3 > 10#$o3))
-fi
-if [ "$forward" -ne 1 ]; then
+# unlike sort -V. version_gt A B succeeds exactly when A > B.
+version_gt() {
+  local a1 a2 a3 b1 b2 b3
+  IFS=. read -r a1 a2 a3 <<<"$1"
+  IFS=. read -r b1 b2 b3 <<<"$2"
+  if ((10#$a1 != 10#$b1)); then
+    ((10#$a1 > 10#$b1))
+  elif ((10#$a2 != 10#$b2)); then
+    ((10#$a2 > 10#$b2))
+  else
+    ((10#$a3 > 10#$b3))
+  fi
+}
+if ! version_gt "$new" "$old"; then
   echo "refusing to move $old to $new: the version only moves forward" >&2
   exit 1
 fi
+# The member and the lock entries move in lockstep with the root, but
+# they can lag it when a root bump and the member land in either
+# order. Synchronize each surface from its own current version; a
+# surface already past the target would be a downgrade, so refuse
+# before editing anything.
+for surface in "crates/freshcrab-api/Cargo.toml:$api_old" "Cargo.lock freshcrab:$locked_old" "Cargo.lock freshcrab-api:$api_locked_old"; do
+  if version_gt "${surface##*:}" "$new"; then
+    echo "refusing to downgrade ${surface%:*} from ${surface##*:} to $new" >&2
+    exit 1
+  fi
+done
 
 # In-place edit without GNU sed -i; `cat >` keeps the file's mode.
 subst() { # sed-script file
@@ -117,22 +153,35 @@ subst() { # sed-script file
 }
 
 old_re=${old//./\\.}
+api_old_re=${api_old//./\\.}
 
-subst "/^\[package\]/,/^\[/s/^\([[:space:]]*version[[:space:]]*=[[:space:]]*\)\"$old_re\".*/\1\"$new\"/" Cargo.toml
+subst "/^\[package\]/,/^\[/s/^\([[:space:]]*version[[:space:]]*=[[:space:]]*\)\"$old_re\"\(.*\)/\1\"$new\"\2/" Cargo.toml
+subst "/^\[package\]/,/^\[/s/^\([[:space:]]*version[[:space:]]*=[[:space:]]*\)\"$api_old_re\"\(.*\)/\1\"$new\"\2/" crates/freshcrab-api/Cargo.toml
 
-# -p freshcrab updates only this crate's lock entry; dependencies stay
-# put. Anything more (a newer cargo rewriting the lock format, say)
-# is out of scope for a version bump.
-cargo update -p freshcrab --quiet
+# -p freshcrab -p freshcrab-api updates only the workspace crates'
+# lock entries; dependencies stay put. Anything more (a newer cargo
+# rewriting the lock format, say) is out of scope for a version bump.
+cargo update -p freshcrab -p freshcrab-api --quiet
 # Compare against HEAD, not the worktree: a staged pre-existing edit
-# would otherwise evade the check. Both surfaces must move exactly
-# one line each (the version line); anything more is out of scope for
-# a version bump.
-toml_diff=$(git diff HEAD --numstat -- Cargo.toml | cut -f1-2)
-lock_diff=$(git diff HEAD --numstat -- Cargo.lock | cut -f1-2)
-if [ "$toml_diff" != "$(printf '1\t1')" ] || [ "$lock_diff" != "$(printf '1\t1')" ]; then
-  echo "version surfaces changed beyond one line each (Cargo.toml=$toml_diff Cargo.lock=$lock_diff):" >&2
-  git diff HEAD -- Cargo.toml Cargo.lock >&2
+# would otherwise evade the check. Each surface must move exactly its
+# version line when it was not already at the target, and not at all
+# when it was; anything more is out of scope for a bump.
+diff_lines() {
+  local lines
+  lines=$(git diff HEAD --numstat -- "$1" | cut -f1-2)
+  printf '%s' "${lines:-$(printf '0\t0')}"
+}
+expected_api=1
+[ "$api_old" = "$new" ] && expected_api=0
+expected_lock=0
+[ "$locked_old" != "$new" ] && expected_lock=$((expected_lock + 1))
+[ "$api_locked_old" != "$new" ] && expected_lock=$((expected_lock + 1))
+toml_diff=$(diff_lines Cargo.toml)
+api_toml_diff=$(diff_lines crates/freshcrab-api/Cargo.toml)
+lock_diff=$(diff_lines Cargo.lock)
+if [ "$toml_diff" != "$(printf '1\t1')" ] || [ "$api_toml_diff" != "$(printf '%s\t%s' "$expected_api" "$expected_api")" ] || [ "$lock_diff" != "$(printf '%s\t%s' "$expected_lock" "$expected_lock")" ]; then
+  echo "version surfaces changed beyond the version lines (Cargo.toml=$toml_diff crates/freshcrab-api/Cargo.toml=$api_toml_diff Cargo.lock=$lock_diff):" >&2
+  git diff HEAD -- Cargo.toml crates/freshcrab-api/Cargo.toml Cargo.lock >&2
   exit 1
 fi
 
@@ -155,106 +204,128 @@ for page in man/*.1; do
 done
 
 # Verify the two manifest surfaces carry the new version, and that no
-# other tracked file still carries the old one. The man pages are
+# other tracked file still carries any surface's old version. The
+# man pages are
 # covered by the stale-version grep below, not by this check.
 manifest=$(manifest_version Cargo.toml)
-locked=$(sed -n '/^[[:space:]]*name[[:space:]]*=[[:space:]]*"freshcrab"/,/^[[:space:]]*version[[:space:]]*=/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.lock | head -1)
-if [ "$manifest" != "$new" ] || [ "$locked" != "$new" ]; then
-  echo "version mismatch after bump: Cargo.toml=$manifest Cargo.lock=$locked (expected $new)" >&2
+api_manifest=$(manifest_version crates/freshcrab-api/Cargo.toml)
+locked=$(lock_version freshcrab)
+api_locked=$(lock_version freshcrab-api)
+if [ "$manifest" != "$new" ] || [ "$api_manifest" != "$new" ] || [ "$locked" != "$new" ] || [ "$api_locked" != "$new" ]; then
+  echo "version mismatch after bump: Cargo.toml=$manifest crates/freshcrab-api/Cargo.toml=$api_manifest Cargo.lock=$locked/$api_locked (expected $new)" >&2
   exit 1
 fi
-# git grep exits 1 on no match (clean) and 0 on a match (stale), but
-# 2-plus on a real error (bad pathspec, corrupt index): only exit 1
-# is tolerated, anything else fails loudly.
-stale_tmp=$(mktemp)
-stale_rc=0
-# The old version must match as a whole token, not a substring: a
-# plain -F search also matches longer versions that merely contain
-# it (a 10.x release contains the 0.x string). The ERE requires a
-# non-digit, non-dot (or a line edge) on both sides, so a v-prefixed
-# or quoted occurrence still matches while the longer one does not.
-git grep -E -n "(^|[^0-9.])$old_re([^0-9.]|$)" -- ':!Cargo.lock' ':!Cargo.toml' >"$stale_tmp" || stale_rc=$?
-if [ "$stale_rc" -gt 1 ]; then
-  echo "stale-version check failed (git grep exit $stale_rc)" >&2
-  exit 1
-fi
-if [ -s "$stale_tmp" ]; then
-  # A binary hit reports only `Binary file <path> matches`, with no
-  # line to filter: it cannot be exonerated, so it fails closed.
-  binary_rc=0
-  grep -q '^Binary file .* matches$' "$stale_tmp" || binary_rc=$?
-  if [ "$binary_rc" -gt 1 ]; then
-    echo "stale-version check failed (grep exit $binary_rc)" >&2
+# Surfaces can start diverged, so there is no single old version:
+# run the stale check for each distinct surface old (skipping a
+# surface already at the target, whose version is the new one), with
+# the docs image-tag exception applied per old.
+check_stale_version() {
+  local check_old="$1"
+  local check_old_re=${check_old//./\\.}
+  # git grep exits 1 on no match (clean) and 0 on a match (stale), but
+  # 2-plus on a real error (bad pathspec, corrupt index): only exit 1
+  # is tolerated, anything else fails loudly.
+  stale_tmp=$(mktemp)
+  stale_rc=0
+  # The old version must match as a whole token, not a substring: a
+  # plain -F search also matches longer versions that merely contain
+  # it (a 10.x release contains the 0.x string). The ERE requires a
+  # non-digit, non-dot (or a line edge) on both sides, so a v-prefixed
+  # or quoted occurrence still matches while the longer one does not.
+  git grep -E -n "(^|[^0-9.])$check_old_re([^0-9.]|$)" -- ':!Cargo.lock' ':!Cargo.toml' ':!crates/freshcrab-api/Cargo.toml' >"$stale_tmp" || stale_rc=$?
+  if [ "$stale_rc" -gt 1 ]; then
+    echo "stale-version check failed (git grep exit $stale_rc)" >&2
     exit 1
   fi
-  if [ "$binary_rc" -eq 0 ]; then
-    echo "old version $old still appears in a binary file:" >&2
-    grep '^Binary file .* matches$' "$stale_tmp" >&2
-    exit 1
+  if [ -s "$stale_tmp" ]; then
+    # A binary hit reports only `Binary file <path> matches`, with no
+    # line to filter: it cannot be exonerated, so it fails closed.
+    binary_rc=0
+    grep -q '^Binary file .* matches$' "$stale_tmp" || binary_rc=$?
+    if [ "$binary_rc" -gt 1 ]; then
+      echo "stale-version check failed (grep exit $binary_rc)" >&2
+      exit 1
+    fi
+    if [ "$binary_rc" -eq 0 ]; then
+      echo "old version $check_old still appears in a binary file:" >&2
+      grep '^Binary file .* matches$' "$stale_tmp" >&2
+      exit 1
+    fi
+    # The image-tag exception applies only to the two docs that point
+    # at the current release through its published tag (README.md and
+    # docs/runbook.md). A hit in any other file is stale with no
+    # exception: the unfiltered check stands for it, so an exact tag
+    # reference in a script still fails.
+    docs_tmp=$(mktemp)
+    other_tmp=$(mktemp)
+    docs_rc=0
+    grep -e '^README\.md:' -e '^docs/runbook\.md:' "$stale_tmp" >"$docs_tmp" || docs_rc=$?
+    if [ "$docs_rc" -gt 1 ]; then
+      echo "stale-version check failed (grep exit $docs_rc)" >&2
+      exit 1
+    fi
+    other_rc=0
+    grep -v -e '^README\.md:' -e '^docs/runbook\.md:' "$stale_tmp" >"$other_tmp" || other_rc=$?
+    if [ "$other_rc" -gt 1 ]; then
+      echo "stale-version check failed (grep exit $other_rc)" >&2
+      exit 1
+    fi
+    if [ -s "$other_tmp" ]; then
+      echo "old version $check_old still appears in:" >&2
+      cut -d: -f1 "$other_tmp" | uniq >&2
+      exit 1
+    fi
+    # The docs point at the current release through its published image
+    # tag (`ghcr.io/geckonia/freshcrab:v<old>` in README.md and
+    # docs/runbook.md); that tag is correct until the next release, so
+    # it is not a stale version surface. Strip only exact tag
+    # references — the registry must start at a left boundary (a
+    # character that cannot continue a hostname), so a different
+    # registry that merely ends in `ghcr.io` (`otherghcr.io/...`) is
+    # not stripped, and the version must end at the line or at a
+    # character that cannot continue a tag — and re-test the remainder
+    # of each matching line: any other occurrence of the old version on
+    # the same line is still stale. A suffixed tag (`:v<old>-rc1`,
+    # `:v<old>_extra`) is not an exact reference and still fails.
+    # The mid-line expression runs twice, and the duplication is the
+    # fix, not an accident: the expression consumes the character
+    # after the tag, so two exact tags separated by a single character
+    # share it — the first match eats the separator and the second tag
+    # loses its left boundary, so one pass leaves it behind (and with
+    # three tags, the middle one). The first pass strips the tags at
+    # odd positions in such a run and re-emits both boundary characters
+    # of each, so every tag left behind is flanked by boundary
+    # characters again and the second pass strips those — two passes
+    # cover a run of any length.
+    stale_filtered_tmp=$(mktemp)
+    sed -e "s|\\([^A-Za-z0-9_.-]\\)ghcr\\.io/geckonia/freshcrab:v$check_old_re\$|\\1|g" \
+        -e "s|\\([^A-Za-z0-9_.-]\\)ghcr\\.io/geckonia/freshcrab:v$check_old_re\\([^A-Za-z0-9_.-]\\)|\\1\\2|g" \
+        -e "s|\\([^A-Za-z0-9_.-]\\)ghcr\\.io/geckonia/freshcrab:v$check_old_re\\([^A-Za-z0-9_.-]\\)|\\1\\2|g" \
+        "$docs_tmp" >"$stale_filtered_tmp"
+    # The re-test grep is fail-closed like the git grep above: only
+    # exit 1 (no match) is clean; a match fails, and any other error
+    # fails loudly instead of passing as clean.
+    filtered_rc=0
+    grep -E -q "(^|[^0-9.])$check_old_re([^0-9.]|$)" "$stale_filtered_tmp" || filtered_rc=$?
+    if [ "$filtered_rc" -gt 1 ]; then
+      echo "stale-version check failed (grep exit $filtered_rc)" >&2
+      exit 1
+    fi
+    if [ "$filtered_rc" -eq 0 ]; then
+      echo "old version $check_old still appears in:" >&2
+      grep -E "(^|[^0-9.])$check_old_re([^0-9.]|$)" "$stale_filtered_tmp" | cut -d: -f1 | uniq >&2
+      exit 1
+    fi
   fi
-  # The image-tag exception applies only to the two docs that point
-  # at the current release through its published tag (README.md and
-  # docs/runbook.md). A hit in any other file is stale with no
-  # exception: the unfiltered check stands for it, so an exact tag
-  # reference in a script still fails.
-  docs_tmp=$(mktemp)
-  other_tmp=$(mktemp)
-  docs_rc=0
-  grep -e '^README\.md:' -e '^docs/runbook\.md:' "$stale_tmp" >"$docs_tmp" || docs_rc=$?
-  if [ "$docs_rc" -gt 1 ]; then
-    echo "stale-version check failed (grep exit $docs_rc)" >&2
-    exit 1
-  fi
-  other_rc=0
-  grep -v -e '^README\.md:' -e '^docs/runbook\.md:' "$stale_tmp" >"$other_tmp" || other_rc=$?
-  if [ "$other_rc" -gt 1 ]; then
-    echo "stale-version check failed (grep exit $other_rc)" >&2
-    exit 1
-  fi
-  if [ -s "$other_tmp" ]; then
-    echo "old version $old still appears in:" >&2
-    cut -d: -f1 "$other_tmp" | uniq >&2
-    exit 1
-  fi
-  # The docs point at the current release through its published image
-  # tag (`ghcr.io/geckonia/freshcrab:v<old>` in README.md and
-  # docs/runbook.md); that tag is correct until the next release, so
-  # it is not a stale version surface. Strip only exact tag
-  # references — the registry must start at a left boundary (a
-  # character that cannot continue a hostname), so a different
-  # registry that merely ends in `ghcr.io` (`otherghcr.io/...`) is
-  # not stripped, and the version must end at the line or at a
-  # character that cannot continue a tag — and re-test the remainder
-  # of each matching line: any other occurrence of the old version on
-  # the same line is still stale. A suffixed tag (`:v<old>-rc1`,
-  # `:v<old>_extra`) is not an exact reference and still fails.
-  # The mid-line expression runs twice, and the duplication is the
-  # fix, not an accident: the expression consumes the character
-  # after the tag, so two exact tags separated by a single character
-  # share it — the first match eats the separator and the second tag
-  # loses its left boundary, so one pass leaves it behind (and with
-  # three tags, the middle one). The first pass strips the tags at
-  # odd positions in such a run and re-emits both boundary characters
-  # of each, so every tag left behind is flanked by boundary
-  # characters again and the second pass strips those — two passes
-  # cover a run of any length.
-  stale_filtered_tmp=$(mktemp)
-  sed -e "s|\\([^A-Za-z0-9_.-]\\)ghcr\\.io/geckonia/freshcrab:v$old_re\$|\\1|g" \
-      -e "s|\\([^A-Za-z0-9_.-]\\)ghcr\\.io/geckonia/freshcrab:v$old_re\\([^A-Za-z0-9_.-]\\)|\\1\\2|g" \
-      -e "s|\\([^A-Za-z0-9_.-]\\)ghcr\\.io/geckonia/freshcrab:v$old_re\\([^A-Za-z0-9_.-]\\)|\\1\\2|g" \
-      "$docs_tmp" >"$stale_filtered_tmp"
-  # The re-test grep is fail-closed like the git grep above: only
-  # exit 1 (no match) is clean; a match fails, and any other error
-  # fails loudly instead of passing as clean.
-  filtered_rc=0
-  grep -E -q "(^|[^0-9.])$old_re([^0-9.]|$)" "$stale_filtered_tmp" || filtered_rc=$?
-  if [ "$filtered_rc" -gt 1 ]; then
-    echo "stale-version check failed (grep exit $filtered_rc)" >&2
-    exit 1
-  fi
-  if [ "$filtered_rc" -eq 0 ]; then
-    echo "old version $old still appears in:" >&2
-    grep -E "(^|[^0-9.])$old_re([^0-9.]|$)" "$stale_filtered_tmp" | cut -d: -f1 | uniq >&2
-    exit 1
-  fi
-fi
+  rm -f "$stale_tmp" "$docs_tmp" "$other_tmp" "$stale_filtered_tmp"
+  stale_tmp="" docs_tmp="" other_tmp="" stale_filtered_tmp=""
+}
+seen_olds=" "
+for check_old in "$old" "$api_old" "$locked_old" "$api_locked_old"; do
+  [ "$check_old" = "$new" ] && continue
+  case "$seen_olds" in
+    *" $check_old "*) continue ;;
+  esac
+  seen_olds="$seen_olds$check_old "
+  check_stale_version "$check_old"
+done

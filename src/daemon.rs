@@ -68,6 +68,7 @@ use geectl::gitea::GiteaClient;
 use geectl::http::UreqClient;
 use geectl::obs::ObsClient;
 use geectl::pull_request::PullRequestClient;
+use serde::{Deserialize, Serialize};
 
 /// What one cycle did: continue with the next cycle, pause (the
 /// kill switch is on — the loop sleeps and re-checks), or stop
@@ -615,7 +616,7 @@ fn built_label_keys(
 }
 
 /// What one registry poll produced, before the pipeline runs.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PollSummary {
     /// Items the poll returned.
     pub items: usize,
@@ -630,7 +631,9 @@ pub struct PollSummary {
     pub skipped_wrong_response: usize,
     /// The (forge, instance) pairs down or malformed this cycle:
     /// dispatch skips their entries without a gate read. Empty
-    /// when every forge answered.
+    /// when every forge answered. Dispatch-internal: no
+    /// rendering reads it, so it never crosses the wire.
+    #[serde(skip)]
     pub down: DownSet,
     /// Items ingested as new review records.
     pub upserted: usize,
