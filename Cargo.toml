@@ -143,6 +143,7 @@ clap = { version = "4", features = ["derive"] }
 clap_complete = { version = "4", optional = true }
 clap_mangen = { version = "0.3", optional = true }
 html5ever = "0.40"
+roxmltree = { version = "0.21", default-features = false, features = ["std"] }
 
 [lints.rust]
 unsafe_code = "forbid"

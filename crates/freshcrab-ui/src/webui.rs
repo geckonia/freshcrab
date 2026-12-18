@@ -8,6 +8,7 @@
 //! process holds no credentials, queue file, or config file:
 //! mutations proxy to the daemon, which is the only writer.
 
+mod builds;
 pub mod item_log;
 mod update_check;
 
@@ -337,7 +338,7 @@ pub fn render_dashboard(
         "cycle" => out.push_str(&render_cycle(cycle, poll, panel, tool_metrics)),
         "held" => out.push_str(&render_held_section(snapshot)),
         "escalated" => out.push_str(&render_escalated_section(snapshot)),
-        "in-progress" => out.push_str(&render_in_progress_section(snapshot)),
+        "in-progress" => out.push_str(&render_in_progress_at(snapshot, now_unix())),
         "parked" => out.push_str(&render_parked_section(snapshot)),
         "orphaned" => {
             // An unreadable config makes the present set incomplete.
@@ -769,7 +770,7 @@ fn render_escalated_section(snapshot: &QueueSnapshot) -> String {
 /// The in-progress section: the items holding a live assignment
 /// lock, with the lock holder and step. The predicates are the
 /// status view's, so the two surfaces cannot drift.
-fn render_in_progress_section(snapshot: &QueueSnapshot) -> String {
+fn render_in_progress_at(snapshot: &QueueSnapshot, now: u64) -> String {
     let entries = in_progress_entries(&snapshot.entries);
     let records = in_progress_records(&snapshot.reviews);
     let mut out = format!(
@@ -784,11 +785,12 @@ fn render_in_progress_section(snapshot: &QueueSnapshot) -> String {
     for (entry, lock) in entries {
         let step = lock.step.as_deref().unwrap_or("no step yet");
         out.push_str(&format!(
-            "<li><a href=\"{}\">{}</a> in progress &mdash; {} &mdash; {}</li>\n",
+            "<li><a href=\"{}\">{}</a> in progress &mdash; {} &mdash; {}{}</li>\n",
             escape_html(&item_href_updater(entry)),
             escape_html(&entry.package),
             escape_html(&lock.locked_by),
             escape_html(step),
+            builds::running(entry, now),
         ));
     }
     for (record, lock) in records {
@@ -1172,6 +1174,7 @@ pub fn render_item(
             if let Some(view) = entry_view {
                 out.push_str(&comparison_html(view));
             }
+            out.push_str(&builds::details(entry, now_unix()));
             let json = Response::pretty_json(entry);
             out.push_str("<details><summary>Full record (store-read)</summary>\n<pre tabindex=\"0\" role=\"region\" aria-label=\"Full record\" translate=\"no\">");
             out.push_str(&escape_html(&json));

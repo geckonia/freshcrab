@@ -40,6 +40,7 @@ pub mod ident;
 pub mod live_executor;
 pub mod metrics;
 pub mod notify;
+mod obs_build;
 pub mod obs_gateway;
 pub mod observer;
 pub mod pipeline;

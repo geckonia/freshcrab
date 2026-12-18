@@ -1355,7 +1355,8 @@ impl UpdateExecutor for LiveExecutor {
                 &container_id,
                 &spec.container_name,
                 &workdir.to_string_lossy(),
-            ),
+            )
+            .with_build_target(plan, &resolved),
         })
     }
 
@@ -2415,7 +2416,34 @@ mod tests {
         let context_text = std::fs::read_to_string(workdir.join(CONTEXT_FILE)).unwrap();
         let context: WorkerContext = serde_json::from_str(&context_text).unwrap();
         assert_eq!(context.instance, "suse");
+        assert!(spawn.build_target.is_none());
         assert_eq!(spawned.borrow().len(), 1);
+    }
+
+    #[test]
+    fn leap_spawn_pins_maintained_package() {
+        let dir = crate::test_support::ShortWorkdir::new("exec");
+        let (spawner, _) = FakeSpawner::new("deadbeef-container-id");
+        let executor = LiveExecutor::new(Some(opencode_agent(dir.path())), Box::new(spawner));
+        let mut plan = factory_plan();
+        plan.target = Target::Leap {
+            version: "15.6".into(),
+        };
+        plan.devel_project = None;
+        plan.devel_package = None;
+        let execution = executor
+            .execute(
+                &plan,
+                &FakeObsGateway::new(),
+                &DryRun::new(false),
+                &mut |_, _| Ok(()),
+                None,
+                None,
+            )
+            .unwrap();
+        let target = serde_json::to_value(take_started(execution).build_target).unwrap();
+        assert_eq!(target["package"], "foo");
+        assert_eq!(target["project"], "home:scarabeus_iv");
     }
 
     #[test]
@@ -2432,6 +2460,7 @@ mod tests {
         let executor = LiveExecutor::new(Some(agent), Box::new(spawner));
         let mut plan = factory_plan();
         plan.instance = "suse".to_string();
+        plan.devel_package = Some("renamed".into());
         let mut gateway = FakeObsGateway::new();
         let mut suse = FakeObsGateway::new();
         suse.resolved = Some(ResolvedInstance {
@@ -2452,6 +2481,10 @@ mod tests {
         let context: WorkerContext = serde_json::from_str(&context_text).unwrap();
         assert_eq!(context.instance, "suse");
         assert_eq!(context.obs_url, "https://api.suse.example");
+        let target = serde_json::to_value(&spawn.build_target).unwrap();
+        assert_eq!(target["instance"], "suse");
+        assert_eq!(target["project"], "home:scarabeus_iv");
+        assert_eq!(target["package"], "renamed");
         let specs = spawned.borrow();
         assert_eq!(specs.len(), 1);
         assert!(

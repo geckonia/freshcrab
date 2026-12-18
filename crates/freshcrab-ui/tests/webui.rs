@@ -111,6 +111,56 @@ fn test_entry(package: &str, kind: UpdateKind) -> QueueEntry {
     QueueEntry::new(package, "1.0", "1.1", "test", &Target::Factory, kind)
 }
 
+#[test]
+fn obs_build_renders_from_served_state_with_safe_links_and_wrapping() {
+    let mut snapshot = canned_snapshot();
+    let config = canned_config();
+    let mut entry = test_entry("branch", UpdateKind::Routine);
+    entry.status = "in_progress".into();
+    entry.lock = Some(ItemLock::new("worker", now_unix()));
+    let mut record = serde_json::to_value(entry).unwrap();
+    record["obs_build"] = serde_json::json!({
+        "run_id":"run", "instance":"default", "project":"home:me:branch",
+        "package":"renamed", "revision":"abcd".repeat(8), "observed_at":now_unix()-601,
+        "rows":[{"repository":"<script>","arch":"x86_64","state":"failed","revision_bound":true}],
+        "omitted":2, "incomplete":true, "url":"javascript:alert(1)",
+        "counts":{"failed":1,"running":2,"succeeded":0,"unknown":0,"pending":0},
+        "checked_at":now_unix(),"submitted_at":1
+    });
+    snapshot.entries = vec![serde_json::from_value(record).unwrap()];
+    let running = route_test(&get("/?tab=in-progress"), &snapshot, &config).body;
+    assert!(running.contains("1 failed · stale") && running.contains(&"abcd".repeat(8)));
+    assert!(running.contains("branch activity, revision unverified"));
+    let html = route_test(
+        &get("/item?kind=updater&package=branch"),
+        &snapshot,
+        &config,
+    )
+    .body;
+    assert!(html.contains("<h2>OBS Branch Build</h2>"));
+    assert!(html.contains("overflow-wrap:anywhere"));
+    assert!(html.contains("translate=\"no\">default · home:me:branch/renamed"));
+    assert!(html.contains("translate=\"no\">&lt;script&gt; / x86_64"));
+    assert!(html.contains("worker-reported, revision unverified"));
+    assert!(!html.contains("revision verified"));
+    assert!(!html.contains("href=\"javascript:"));
+    assert!(html.contains("2 targets omitted"));
+    let mut record = serde_json::to_value(&snapshot.entries[0]).unwrap();
+    let row = &mut record["obs_build"]["rows"][0];
+    row["daemon_verified"] = true.into();
+    row["flavor"] = "<debug>".into();
+    row["state"] = "broken".into();
+    snapshot.entries = vec![serde_json::from_value(record).unwrap()];
+    let html = route_test(
+        &get("/item?kind=updater&package=branch"),
+        &snapshot,
+        &config,
+    )
+    .body;
+    assert!(html.contains("broken") && html.contains("revision verified"));
+    assert!(html.contains(":&lt;debug&gt;"));
+}
+
 fn test_record(reference: &str, instance: &str) -> ReviewRecord {
     ReviewRecord::new(reference, instance, "gitea", "Some title", "alice", None)
 }
