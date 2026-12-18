@@ -1,14 +1,16 @@
-# freshcrab daemon — Quadlet deployment
+# freshcrab — Quadlet deployment
 
-Rootless podman user units for the daemon, ported from the
+Rootless podman user units for the daemon and the dashboard,
+ported from the
 packaging skill's `contrib/container/` skeleton (issue #44).
 
 | File | What it is |
 |---|---|
-| `freshcrab.container` | the daemon unit: `freshcrab daemon --config /etc/freshcrab/config.yaml` |
-| `freshcrab-update.service` | rebuilds the image, restarts the daemon |
+| `freshcrab.container` | the daemon unit: `freshcrab daemon --config /etc/freshcrab/config.yaml`, secrets + state |
+| `freshcrab-ui.container` | the dashboard unit: `freshcrab-ui` against the daemon API, no secrets, no volumes |
+| `freshcrab-update.service` | rebuilds the image once, restarts both units |
 | `freshcrab-update.timer` | nightly update, enabled deliberately |
-| `Containerfile` | minimal daemon image (builds the release binary) |
+| `Containerfile` | minimal image (builds both release binaries) |
 
 ## Install
 
@@ -62,18 +64,23 @@ The daemon entry point exists: the unit runs the daemon as
 `config.yaml` from the read-only config volume:
 
 ```sh
-systemctl --user enable --now freshcrab.service
+systemctl --user enable --now freshcrab.service freshcrab-ui.service
 systemctl --user enable --now freshcrab-update.timer
 ```
 
-The dashboard is at `http://127.0.0.1:8080` on the host: the unit
-runs on the host network, which is what makes the loopback-bound
-dashboard reachable. That address assumes the default loopback
-`ui_bind` — a configured `ui_bind` moves the dashboard: a specific
-address is reachable at that address, while a wildcard (`0.0.0.0` or
-`::`) listens on all interfaces and is reached at a host address
-with the configured `ui_port` — and the network is the unit's choice, not the
-image's: the image alone runs on its own loopback.
+The dashboard is at `http://127.0.0.1:8080` on the host: both
+units run on the host network, so the UI binds the host loopback
+and reaches the daemon API at `127.0.0.1:8081`. The UI unit
+holds no secrets and no volumes — forge credentials and state
+stay in the daemon unit. To move the dashboard, edit the UI
+unit's `Exec=` (`--bind`/`--port`/`--daemon-url`); to move the
+API, set `api_bind`/`api_port` in the daemon config and point
+`--daemon-url` at it. `ui_bind`/`ui_port` in an existing daemon
+config are accepted and ignored for one release, with one
+startup warning when non-default — remove them. The network is
+the units' choice, not the image's: the image alone runs on its
+own loopback. Daemon down, the dashboard serves its last
+snapshot under a stale banner; proxied `/api/*` answers 503.
 
 The timer is enabled deliberately: unlike the skill's timer, which
 exists but is not enabled by install ("enable it after one watched
