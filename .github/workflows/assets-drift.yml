@@ -28,21 +28,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # The toolchain is derived from Cargo.toml `rust-version` (the single
-      # source of truth). Same extraction as the rust-msrv job in test.yml
-      # and the build job in release.yml; rust-toolchain.toml says `stable`,
-      # which outranks the rustup default the dtolnay action sets, so the
-      # derived version is exported as RUSTUP_TOOLCHAIN to make it stick.
-      - name: Derive the toolchain from Cargo.toml
+      # The toolchain is derived from Cargo.toml `rust-version` (the
+      # single source of truth) by the shared read-rust-version step,
+      # which also exports RUSTUP_TOOLCHAIN so the derived version
+      # outranks the `stable` channel in rust-toolchain.toml.
+      - uses: geckonia/shared-ci-actions/read-rust-version@1ae48720b9d28783d49285ae4ee4ec5fc5233a55 # v1.2.0
         id: toolchain
-        run: |
-          toolchain=$(sed -n 's/^rust-version = "\([0-9][0-9.]*\)"/\1/p' Cargo.toml | head -1)
-          test -n "$toolchain" || { echo "rust-version not found in Cargo.toml" >&2; exit 1; }
-          echo "toolchain=$toolchain" >> "$GITHUB_OUTPUT"
-          echo "RUSTUP_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
-          toolchain: ${{ steps.toolchain.outputs.toolchain }}
+          toolchain: ${{ steps.toolchain.outputs.value }}
           # The Test and lint step below runs clippy: install it here,
           # like the test jobs do. Without it the toolchain has no
           # cargo-clippy and the lint step fails.
@@ -68,11 +62,8 @@ jobs:
       # assets differ: a clap change must regenerate man/ and
       # completions/ in the same PR. Regenerate locally with
       # `cargo run --features gen --bin freshcrab-gen` and commit the result.
-      - name: Regenerate man pages and completions
+      - uses: geckonia/shared-ci-actions/assets-drift@1ae48720b9d28783d49285ae4ee4ec5fc5233a55 # v1.2.0
         env:
           RUSTFLAGS: -D warnings
-        run: cargo run --locked --features gen --bin freshcrab-gen -- /tmp/freshcrab-gen-assets
-      - name: Fail on drift
-        run: |
-          diff -r man /tmp/freshcrab-gen-assets/man
-          diff -r completions /tmp/freshcrab-gen-assets/completions
+        with:
+          gen-bin: freshcrab-gen

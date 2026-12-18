@@ -158,33 +158,27 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # Derive the release toolchain from Cargo.toml `rust-version`.
-      # rust-toolchain.toml says `stable`, which outranks the rustup
-      # default the dtolnay action sets, so export the derived version
-      # as RUSTUP_TOOLCHAIN to make it stick, and assert it below.
-      # $GITHUB_ENV, not job-level env: job-level env cannot see step
-      # outputs. Same extraction as the rust-msrv job in test.yml.
-      - name: Derive the release toolchain from Cargo.toml
+      # Derive the release toolchain from Cargo.toml `rust-version`
+      # (the single source of truth) with the shared
+      # read-rust-version step, which also exports RUSTUP_TOOLCHAIN
+      # so the derived version outranks the `stable` channel in
+      # rust-toolchain.toml. The assert below proves it is in use.
+      - uses: geckonia/shared-ci-actions/read-rust-version@1ae48720b9d28783d49285ae4ee4ec5fc5233a55 # v1.2.0
         id: toolchain
-        run: |
-          toolchain=$(sed -n 's/^rust-version = "\([0-9][0-9.]*\)"/\1/p' Cargo.toml | head -1)
-          test -n "$toolchain" || { echo "rust-version not found in Cargo.toml" >&2; exit 1; }
-          echo "toolchain=$toolchain" >> "$GITHUB_OUTPUT"
-          echo "RUSTUP_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
           # Derived from Cargo.toml rust-version, not floating stable:
           # release artifacts must be reproducible.
-          toolchain: ${{ steps.toolchain.outputs.toolchain }}
+          toolchain: ${{ steps.toolchain.outputs.value }}
       - name: Assert derived toolchain
         run: |
           rustc --version
-          rustc --version | grep -F -q "${{ steps.toolchain.outputs.toolchain }}"
+          grep -F -q "${{ steps.toolchain.outputs.value }}" <<< "$(rustc --version)"
           # Stronger than the rustc grep alone: proves the derived
           # toolchain itself is active, not merely that stable happens
           # to match it.
           rustup show active-toolchain
-          rustup show active-toolchain | grep -F -q "${{ steps.toolchain.outputs.toolchain }}"
+          grep -F -q "${{ steps.toolchain.outputs.value }}" <<< "$(rustup show active-toolchain)"
       # Releases are built hermetically — no cargo cache, so restored build
       # state can never influence published artifacts.
       - name: Build
@@ -407,16 +401,11 @@ jobs:
       # Same derivation as the build job: publish verifies the package
       # by building it, so the verification build uses the release
       # toolchain.
-      - name: Derive the release toolchain from Cargo.toml
+      - uses: geckonia/shared-ci-actions/read-rust-version@1ae48720b9d28783d49285ae4ee4ec5fc5233a55 # v1.2.0
         id: toolchain
-        run: |
-          toolchain=$(sed -n 's/^rust-version = "\([0-9][0-9.]*\)"/\1/p' Cargo.toml | head -1)
-          test -n "$toolchain" || { echo "rust-version not found in Cargo.toml" >&2; exit 1; }
-          echo "toolchain=$toolchain" >> "$GITHUB_OUTPUT"
-          echo "RUSTUP_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
-          toolchain: ${{ steps.toolchain.outputs.toolchain }}
+          toolchain: ${{ steps.toolchain.outputs.value }}
       # The registry token reaches only the final publish step. `cargo
       # publish` verifies the package by rebuilding it, and build scripts
       # and proc macros from the locked tree would inherit any token in
@@ -450,7 +439,7 @@ jobs:
               # without ever testing the token's authority. Require the
               # expected owner on the crate, authenticated with the same
               # token, and fail closed otherwise.
-              if ! cargo owner --list freshcrab | awk '{print $1}' | grep -qx scarabeusiv; then
+              if ! grep -qx scarabeusiv <<< "$(cargo owner --list freshcrab | awk '{print $1}')"; then
                 echo "::error::freshcrab $version is on crates.io but scarabeusiv is not an owner; refusing to skip — the crate name may be squatted" >&2
                 exit 1
               fi
@@ -519,18 +508,13 @@ jobs:
           fi
       # Same derivation as the build job, for the same reason: the
       # lockfile the bump writes must come from the release toolchain.
-      - name: Derive the release toolchain from Cargo.toml
+      - uses: geckonia/shared-ci-actions/read-rust-version@1ae48720b9d28783d49285ae4ee4ec5fc5233a55 # v1.2.0
         id: toolchain
         if: steps.current.outputs.bump
-        run: |
-          toolchain=$(sed -n 's/^rust-version = "\([0-9][0-9.]*\)"/\1/p' Cargo.toml | head -1)
-          test -n "$toolchain" || { echo "rust-version not found in Cargo.toml" >&2; exit 1; }
-          echo "toolchain=$toolchain" >> "$GITHUB_OUTPUT"
-          echo "RUSTUP_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         if: steps.current.outputs.bump
         with:
-          toolchain: ${{ steps.toolchain.outputs.toolchain }}
+          toolchain: ${{ steps.toolchain.outputs.value }}
       - name: Bump every version surface
         if: steps.current.outputs.bump
         env:

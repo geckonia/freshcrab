@@ -106,7 +106,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
           toolchain: stable
-      - name: Refresh Cargo.lock and open PR if changed
+      - name: Refresh Cargo.lock
+        id: refresh
         env:
           # gh authenticates with the PAT in this step, so the PR it
           # opens triggers workflows like any other change.
@@ -222,10 +223,27 @@ jobs:
             # would overwrite it.
             git push origin "${branch}"
           fi
-          # Updated crates for the PR body, parsed from the lockfile
-          # diff by .github/workflows/lockfile-crates.awk — not from
-          # `cargo update` human output, whose format is unstable.
-          git diff "origin/${DEFAULT_BRANCH}...HEAD" -- Cargo.lock | awk -f .github/workflows/lockfile-crates.awk > /tmp/updated.txt
+          echo "changed=true" >> "${GITHUB_OUTPUT}"
+      # Updated crates for the PR body, parsed from the lockfile
+      # diff by the shared lockfile-crates action — not from
+      # `cargo update` human output, whose format is unstable.
+      - uses: geckonia/shared-ci-actions/lockfile-crates@1ae48720b9d28783d49285ae4ee4ec5fc5233a55 # v1.2.0
+        if: steps.refresh.outputs.changed == 'true'
+        with:
+          base: origin/${{ github.event.repository.default_branch }}
+          output: /tmp/updated.txt
+      - name: Open or update the refresh PR
+        if: steps.refresh.outputs.changed == 'true'
+        env:
+          # gh authenticates with the PAT in this step, so the PR it
+          # opens triggers workflows like any other change. Scoped to
+          # this step only (not the job): it runs after the shared
+          # action above, and checkout persisted no credentials, so
+          # the PAT is never visible to third-party actions.
+          GH_TOKEN: ${{ secrets.SKILL_TAG_BUMP_PAT }}
+        run: |
+          set -euo pipefail
+          branch="lockfile-refresh"
           {
             echo "Refresh Cargo.lock to the latest compatible versions, including transitive-only updates Dependabot never proposes (it only bumps direct Cargo.toml dependencies)."
             echo ""
