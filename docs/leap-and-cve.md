@@ -14,8 +14,8 @@ maintenance to file to), refused before any listing lookup —
 through geectl's unified maintenance submission; the watcher that
 produces Leap entries is the remaining step. The extension points are:
 `src/target.rs` (distribution targets + the per-target update-policy
-hook), `src/cve.rs` (the CVE validation rule + the validator
-interface), the target/kind on queue entries with security-first
+hook), `src/cve.rs` (the CVE validation rule), the target/kind
+on queue entries with security-first
 ordering, and the config `targets:` list with Leap gated off.
 
 ## Security first
@@ -124,11 +124,12 @@ in `%check` instead of the vulnerability coming back unnoticed.
 
 The test lives in the package (in `%check`, or in the package's
 test suite run from `%check`), and it travels with the backport —
-it is part of the submission, not an afterthought. The validator
-exposes the hook for checking its presence
-(`CveValidator::has_regression_test` in `src/cve.rs`); the trait requires
-the implementation to report whether the package carries a `%check`
-regression test exercising the CVE. A submission is complete only when
+it is part of the submission, not an afterthought. Checking its
+presence is part of the Leap validation work; there is no
+validator trait seam in the code (the stub seam was removed —
+the real checks are the worker's `changelog_names_cve` rule and
+geectl's expected-refs changelog validation in the gates).
+A submission is complete only when
 both halves hold: the changelog names the CVE **and** a regression test
 is present (or a documented reason why none is feasible — below).
 
@@ -199,14 +200,12 @@ dispatcher (security first, then routine; SR cap consumed security-first)
 worker (backport patch + .changes naming the CVE, or version bump)
 ```
 
-For Factory, the version comparison alone decides and the CVE
-validator stays out of the path (tested: a validator that panics if
-called stays silent on the Factory path). For Leap, the CVE
-validator decides: a CVE whose changelog already names it is fixed
+For Factory, the version comparison alone decides. For Leap, the
+CVE check decides: a CVE whose changelog already names it is fixed
 and produces no entry; a CVE absent from the changelog produces
-a security-kind queue entry. The validator interface is
-`CveValidator` in `src/cve.rs`; the data-source-backed
-implementation is the remaining work.
+a security-kind queue entry. The check is `changelog_names_cve`
+in `src/cve.rs`; the data-source-backed Leap integration is the
+remaining work and builds on that rule directly.
 
 ### Queue ordering: security first
 
@@ -290,17 +289,12 @@ change, not in the gates:
 - `src/target.rs` — `Target` (Factory / Leap), `obs_project()`,
   `is_implemented()` gate, and the `UpdatePolicy` trait with
   `FactoryPolicy` (plain version comparison). The Leap policy will
-  be backport-aware and will consult the CVE validator.
-- `src/cve.rs` — `CveId` (validated `CVE-YYYY-NNNN`), the
-  `changelog_names_cve` check (implemented + tested), the
-  `CveValidation` outcome, the `CveValidator` trait (including the
-  `has_regression_test` hook for the `%check` CVE regression test),
-  and `NotImplementedValidator` (fails loudly; the Factory path
-  skips it).
-- `src/watcher.rs` — the watcher carries its `target`, a
-  replaceable `policy` (`with_policy`), and an optional
-  `cve_validator` (`with_cve_validator`, consulted only for
-  non-Factory targets). A Leap target fails loudly.
+  be backport-aware and will apply the CVE changelog rule.
+- `src/cve.rs` — `CveId` (re-exported from geectl) and the
+  `changelog_names_cve` check (implemented + tested). No validator
+  trait seam: the Leap integration builds on the rule directly.
+- `src/watcher.rs` — the watcher carries its `target` and a
+  replaceable `policy` (`with_policy`). A Leap target fails loudly.
 - `src/queue.rs` — entries carry `target` and `kind`
   (`UpdateKind::Routine` / `UpdateKind::Security`); `pending()`
   orders security first. Queue files without target/kind fields
@@ -313,15 +307,14 @@ change, not in the gates:
 - The Leap watcher logic (a Leap client reading the Leap project,
   the backport-aware policy implementation).
 - The CVE data-source integration (fetching the CVE list from the
-  SUSE CVE database and the changelog from OBS, and wiring them
-  into the validator).
+  SUSE CVE database and the changelog from OBS, and applying
+  `changelog_names_cve` to them).
 - The dispatcher (not part of this scaffold for Factory either).
 - Live verification of the maintenance path end to end, and the
   maintenance-discovery question above (listing vs explicit
   `:Update` branch).
 
-Those are the remaining work. The scaffold provides the named,
-tested seams they plug into. Leap maintenance filing itself
+Those are the remaining work. Leap maintenance filing itself
 is already implemented in the worker (see above) — what is still
 missing is the producer of Leap entries, the Leap watcher, so
 `leap-*` targets remain refused at startup.

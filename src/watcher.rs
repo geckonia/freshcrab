@@ -39,7 +39,6 @@ use crate::collectors::{
     CollectorRead, VersionOutcome,
 };
 use crate::config::{PackageOverride, Track};
-use crate::cve::CveValidator;
 use crate::discovery::{CoverageVerdict, PackageCoverage};
 use crate::dry_run::DryRun;
 use crate::factory::{parse_spec_version, FactoryClient};
@@ -122,12 +121,10 @@ impl QueueEntry {
 /// an optional upstream checker for direct confirmation, and the dry-run
 /// mode (in dry-run it prints what it WOULD queue and writes nothing).
 ///
-/// The target, the update policy, and the CVE validator are extension
-/// points for Leap targets (see `docs/leap-and-cve.md`): the target
-/// defaults to Factory, the policy defaults to the Factory version
-/// comparison, and there is no CVE validator. The target, policy, and
-/// validator are settable via `with_target` / `with_policy` /
-/// `with_cve_validator`.
+/// The target and the update policy are extension points for Leap
+/// targets (see `docs/leap-and-cve.md`): the target defaults to
+/// Factory and the policy defaults to the Factory version
+/// comparison. Both are settable via `with_target` / `with_policy`.
 /// Which override applied to a package: the value the feed
 /// reports for a note (see `WatcherNote`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -295,12 +292,6 @@ pub struct Watcher<'a> {
     dry_run: &'a DryRun,
     target: Target,
     policy: Box<dyn UpdatePolicy + 'a>,
-    /// The CVE validator, consulted only for non-Factory targets
-    /// (Leap). The Factory path skips it, so it is unread until a
-    /// Leap target lands — the dead-code lint is silenced
-    /// (it is the Leap extension point, not dead code).
-    #[allow(dead_code)]
-    cve_validator: Option<Box<dyn CveValidator + 'a>>,
 }
 
 impl<'a> Watcher<'a> {
@@ -318,7 +309,6 @@ impl<'a> Watcher<'a> {
             dry_run,
             target: Target::Factory,
             policy: Box::new(FactoryPolicy),
-            cve_validator: None,
         }
     }
 
@@ -333,14 +323,6 @@ impl<'a> Watcher<'a> {
     /// default). A backport-aware policy plugs in here for Leap targets.
     pub fn with_policy(mut self, policy: Box<dyn UpdatePolicy + 'a>) -> Self {
         self.policy = policy;
-        self
-    }
-
-    /// Attach a CVE validator. It is consulted only for non-Factory
-    /// targets (Leap): for Factory the version comparison alone
-    /// decides, so the Factory path skips the validator.
-    pub fn with_cve_validator(mut self, validator: Box<dyn CveValidator + 'a>) -> Self {
-        self.cve_validator = Some(validator);
         self
     }
 
@@ -384,8 +366,6 @@ impl<'a> Watcher<'a> {
         // Leap targets are planned: fail loudly before any
         // network I/O, so no rate-limited collector requests are burned
         // (and no package names disclosed) for a refused target.
-        // The check is refused first, before any validator runs. The
-        // Factory path skips this branch and its validator.
         if self.target.is_leap() {
             return Err(WatchError::LeapNotImplemented);
         }
@@ -2363,58 +2343,6 @@ mod tests {
         assert!(watcher.check_package("foo").unwrap().entry.is_some());
         let watcher = watcher_with_policy(http, live(), Box::new(NeverUpdate));
         assert!(watcher.check_package("foo").unwrap().entry.is_none());
-    }
-
-    /// A validator that panics if called: the Factory path must never
-    /// call a CVE validator, so attaching one must not change the
-    /// Factory outcome.
-    struct PanickingValidator;
-
-    impl CveValidator for PanickingValidator {
-        fn validate(
-            &self,
-            _package: &str,
-            _version: &str,
-            _cve: &geectl::obs::CveId,
-        ) -> Result<crate::cve::CveValidation, GeectlError> {
-            panic!("CVE validator must not be called on the Factory path")
-        }
-
-        fn has_regression_test(
-            &self,
-            _package: &str,
-            _version: &str,
-            _cve: &geectl::obs::CveId,
-        ) -> Result<bool, GeectlError> {
-            panic!("CVE validator must not be called on the Factory path")
-        }
-    }
-
-    #[test]
-    fn factory_path_does_not_call_cve_validator() {
-        let http = FakeHttpClient::new()
-            .with(
-                "https://repology.org/api/v1/project/foo",
-                r#"[{"repo": "fedora_41", "version": "2.0", "status": "newest"}, {"repo": "debian_12", "version": "2.0", "status": "newest"}]"#,
-            )
-            .with(
-                "https://release-monitoring.org/api/v2/projects/?name=foo",
-                r#"{"items": []}"#,
-            )
-            .with(
-                "https://distrowatch.com/table.php?distribution=opensuse",
-                "<table><tr><td>bar</td><td>1.0</td></tr></table>",
-            )
-            .with(
-                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
-                "Name: foo\nVersion: 1.9\n",
-            );
-        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
-        let watcher =
-            watcher_with_http(http, live()).with_cve_validator(Box::new(PanickingValidator));
-        // Would panic if the Factory path consulted the validator.
-        let entry = watcher.check_package("foo").unwrap().entry.unwrap();
-        assert_eq!(entry.package, "foo");
     }
 
     #[test]
