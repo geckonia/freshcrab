@@ -35,7 +35,7 @@ use freshcrab::api::{
     parse_query, read_request, sanitize_for_log, DeadlineReader, HttpRequest, ParseError, Response,
     CONNECTION_TIMEOUT_SECS,
 };
-use freshcrab_api::{ApiVersionDto, EntryViewDto, StateDto, WorkerLogPageDto, API_VERSION};
+use freshcrab_api::{EntryViewDto, StateDto, WorkerLogPageDto, API_VERSION};
 
 /// The daemon API endpoint the UI talks to: an `http://` base
 /// URL with a host (IP literal or name, resolved per request)
@@ -255,10 +255,10 @@ fn daemon_request(
 /// answers HTTP/1.1 with one `Content-Type` and one
 /// `Content-Length` and exactly that many body bytes, so
 /// anything else — a short body (early EOF), extra bytes past
-/// the declared length, a missing, malformed, or duplicate
-/// length, chunked framing, a malformed header line — is
-/// refused whole. A truncated body must never be proxied
-/// under the daemon's success status with a rewritten shorter
+/// the declared length, a missing Content-Type, a missing,
+/// malformed, or duplicate length, chunked framing, a
+/// malformed header line — is refused whole. A truncated
+/// body must never be proxied under the daemon's success status with a rewritten shorter
 /// `Content-Length`, passing incomplete JSON off as complete.
 fn parse_raw_response(raw: &[u8]) -> std::io::Result<RawResponse> {
     let bad = |message: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, message);
@@ -326,6 +326,7 @@ fn parse_raw_response(raw: &[u8]) -> std::io::Result<RawResponse> {
             return Err(bad("daemon response uses transfer encoding"));
         }
     }
+    let content_type = content_type.ok_or_else(|| bad("daemon response has no Content-Type"))?;
     let content_length =
         content_length.ok_or_else(|| bad("daemon response has no Content-Length"))?;
     let body = &raw[head_end + 4..];
@@ -340,7 +341,7 @@ fn parse_raw_response(raw: &[u8]) -> std::io::Result<RawResponse> {
     Ok(RawResponse {
         status,
         reason,
-        content_type: content_type.unwrap_or_else(|| "application/octet-stream".to_string()),
+        content_type,
         body: body.to_vec(),
     })
 }
@@ -353,7 +354,7 @@ pub enum StateError {
     /// The daemon answered a state shape this build does not
     /// understand.
     VersionMismatch {
-        daemon_api: u32,
+        daemon_api: String,
         daemon_version: String,
     },
 }
@@ -374,9 +375,14 @@ impl std::fmt::Display for StateError {
 }
 
 /// Fetch and validate `GET /api/state` from the daemon. The
-/// version probe reads the stable prefix first: a breaking DTO
-/// change can make the full state undeserializable exactly
-/// when the mismatch matters.
+/// version probe reads `api_version` alone first: a breaking
+/// DTO change can make the full state undeserializable
+/// exactly when the mismatch matters, and `daemon_version`
+/// renamed, dropped, or retyped must not mask it either, so
+/// that field is read only optionally, for the message. Any
+/// `api_version` present but not this build's is a mismatch;
+/// only a body with no readable `api_version` at all is
+/// unreachable.
 pub fn fetch_state(daemon: &DaemonUrl) -> Result<StateDto, StateError> {
     let response = daemon_request(daemon, "GET", "/api/state", None, &[])
         .map_err(|e| StateError::Unreachable(e.to_string()))?;
@@ -386,16 +392,37 @@ pub fn fetch_state(daemon: &DaemonUrl) -> Result<StateDto, StateError> {
             response.status
         )));
     }
-    let probe: ApiVersionDto = serde_json::from_slice(&response.body)
+    let value: serde_json::Value = serde_json::from_slice(&response.body)
         .map_err(|e| StateError::Unreachable(format!("daemon state is not readable: {e}")))?;
-    if probe.api_version != API_VERSION {
+    let Some(api_version) = value.get("api_version") else {
+        return Err(StateError::Unreachable(
+            "daemon state is not readable: no api_version".to_string(),
+        ));
+    };
+    if api_version.as_u64() != Some(u64::from(API_VERSION)) {
         return Err(StateError::VersionMismatch {
-            daemon_api: probe.api_version,
-            daemon_version: probe.daemon_version,
+            daemon_api: render_api_version(api_version),
+            daemon_version: value
+                .get("daemon_version")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown")
+                .chars()
+                .take(64)
+                .collect(),
         });
     }
-    serde_json::from_slice(&response.body)
+    serde_json::from_value(value)
         .map_err(|e| StateError::Unreachable(format!("daemon state is not readable: {e}")))
+}
+
+/// Render a mismatched `api_version` for the 503 page, bounded:
+/// the value is daemon-controlled, so a huge string or a
+/// nested shape must not bloat the page.
+fn render_api_version(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::Array(_) | serde_json::Value::Object(_) => "non-numeric".to_string(),
+        _ => value.to_string().chars().take(64).collect(),
+    }
 }
 
 /// Fetch the item page's initial worker-activity page. Any

@@ -80,22 +80,16 @@ use std::collections::BTreeSet;
 
 /// The wire-contract version. Same-repo lockstep releases make
 /// skew a deployment error, not a compatibility surface: on a
-/// mismatch the UI treats the daemon as unreachable (stale
-/// cache under a banner naming the mismatch, else the 503
-/// page), rather than rendering a shape it does not
-/// understand. Bump on any breaking DTO change.
+/// mismatch the UI always renders the 503 page naming the
+/// mismatch (with the last snapshot time when one was ever
+/// fetched), never the stale cache and never a shape it does
+/// not understand. Bump on any breaking DTO change. The UI
+/// reads `api_version` on its own before trusting the full
+/// state, and `daemon_version` only optionally for the
+/// mismatch message, so a future change to any other field —
+/// `daemon_version` renamed, dropped, or retyped included —
+/// cannot mask a mismatch as an unreachable daemon.
 pub const API_VERSION: u32 = 2;
-
-/// The version-only probe shape: what a version check reads
-/// before trusting a full [`StateDto`]. A breaking DTO change
-/// can make the full state undeserializable exactly when the
-/// mismatch matters; these two fields are the stable prefix
-/// every state response carries, readable on their own.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ApiVersionDto {
-    pub api_version: u32,
-    pub daemon_version: String,
-}
 
 /// The published state as one DTO: what `GET /api/state`
 /// serves and what the UI renders every page from. Per-entry

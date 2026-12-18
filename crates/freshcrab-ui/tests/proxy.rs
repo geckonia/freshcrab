@@ -397,13 +397,46 @@ fn api_version_mismatch_after_successful_load_is_503_not_stale_cache() {
 }
 
 #[test]
+fn api_version_mismatch_without_daemon_version_is_503_not_stale_cache() {
+    // The probe reads api_version alone: a future daemon that
+    // renames, drops, or retypes daemon_version (or repeats
+    // api_version) must still read as a version mismatch after
+    // a successful load, never as unreachable stale HTML. A
+    // compatible daemon afterwards renders live again.
+    let (daemon, handle) = raw_daemon(vec![
+        raw_ok(&state_json(freshcrab_api::API_VERSION)),
+        raw_ok(r#"{"api_version":99}"#),
+        raw_ok(r#"{"api_version":99,"daemon_version":123}"#),
+        raw_ok(r#"{"api_version":99,"api_version":99,"daemon_version":"9.9.9"}"#),
+        raw_ok(r#"{"api_version":"99"}"#),
+        raw_ok(&state_json(freshcrab_api::API_VERSION)),
+    ]);
+    let mut server = UiServer::new(daemon);
+    let response = server.handle(&get("/"), loopback());
+    assert_eq!(response.status, 200);
+    for _ in 0..4 {
+        let response = server.handle(&get("/"), loopback());
+        assert_eq!(response.status, 503);
+        let body = String::from_utf8_lossy(&response.body);
+        assert!(body.contains("99"), "got: {body}");
+        assert!(body.contains("1700000000"), "got: {body}");
+        assert!(!body.contains("last known state"), "got: {body}");
+    }
+    let response = server.handle(&get("/"), loopback());
+    assert_eq!(response.status, 200);
+    handle.join().unwrap();
+}
+
+#[test]
 fn proxy_rejects_incomplete_or_malformed_daemon_responses() {
-    // Extra bytes past the declared length, a missing,
-    // malformed, or duplicate Content-Length, chunked framing,
+    // A missing Content-Type, extra bytes past the declared
+    // length, a missing, malformed, or duplicate
+    // Content-Length, chunked framing,
     // and a malformed header line are all incomplete or
     // ambiguous: the proxy answers its own 503 JSON, never the
     // daemon's success status with a rewritten length.
     for raw in [
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}extra",
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}",
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: nope\r\nConnection: close\r\n\r\n{}",

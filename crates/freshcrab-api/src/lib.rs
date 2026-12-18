@@ -202,9 +202,6 @@ mod tests {
         let view_json = serde_json::to_value(&view).unwrap();
         assert_eq!(view_json["ocr"]["truncated"], true);
         assert_eq!(view_json["comparison"]["status"], "unavailable");
-        // The version probe reads the stable prefix on its own.
-        let probe: ApiVersionDto = serde_json::from_value(json.clone()).expect("version probe");
-        assert_eq!(probe.api_version, API_VERSION);
         let back: StateDto = serde_json::from_value(json).expect("deserialize");
         assert_eq!(back, state);
     }
