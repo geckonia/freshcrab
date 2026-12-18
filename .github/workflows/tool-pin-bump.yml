@@ -1,16 +1,10 @@
 # Bump the Dockerfile worker-tool pins to their registry latest.
 #
-# Dependabot cannot see the tool-version ARGs in the Dockerfile
-# (geectl/rpmcrab/bugwarden from crates.io, spec-cleaner from PyPI,
-# open-code-review from npm) nor the digest-pinned fixed-release
-# bases in the quadlet Containerfile, so without this workflow the
-# pins only rot until the freshness check fails. Weekly, this runs
-# `scripts/check-tool-pins.py --fix`, which rewrites every pin that
-# is behind its registry, and opens a PR with the result. A pin
-# ahead of its registry is a declared version awaiting publication
-# (red on purpose): --fix skips it untouched, never downgrading it
-# to the published release. A run with nothing behind exits cleanly
-# with no PR.
+# Dependabot cannot see the Dockerfile tool-version ARGs or the
+# quadlet digest pins. Weekly, `scripts/check-tool-pins.py --fix`
+# rewrites pins behind their registry and this opens a PR. Pins
+# ahead of their registry are skipped, never downgraded. Nothing
+# behind: exits cleanly, no PR.
 #
 # The branch is pushed and the PR opened with
 # secrets.SKILL_TAG_BUMP_PAT (the same fine-grained PAT as
@@ -162,7 +156,7 @@ jobs:
             git push origin "${branch}"
           fi
           {
-            echo "Bump the Dockerfile worker-tool pins that are behind their registry (Dependabot cannot see the version ARGs). Pins ahead of their registry are declared versions awaiting publication and are left untouched."
+            echo "Bump the Dockerfile worker-tool pins that are behind their registry (Dependabot cannot see the version ARGs). Pins ahead of their registry are left untouched."
             echo ""
             echo "Bumped:"
             grep '^bumped:' /tmp/pin-fix.log | sed 's/^bumped: /- /' || echo "- (see the diff)"

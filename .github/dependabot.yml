@@ -9,17 +9,10 @@
 # relaxing the checks — see the "Keeping dependencies fresh" section in
 # the README.
 #
-# There is no `docker` entry: the Dockerfile base is Tumbleweed
-# `latest`, a rolling distro that floats by design, so there is no
-# base pin for Dependabot to bump. The quadlet Containerfile bases
-# are fixed bookworm releases, digest-pinned, and covered by the
-# pin check only (Dependabot's docker ecosystem scans files named
-# `Dockerfile`, not `Containerfile`).
-# The Dockerfile tool-version ARGs are invisible to Dependabot;
-# the weekly tool-pin-bump workflow bumps pins that are behind
-# their registry (scripts/check-tool-pins.py --fix), and the same
-# script in the weekly freshness workflow fails when a pin differs
-# from its registry's latest release.
+# No `docker` entry: the Tumbleweed base floats on `latest`
+# (rolling), and Dependabot's docker ecosystem does not scan
+# `Containerfile`. Tool-version ARGs and quadlet digests are
+# covered by tool-pin-bump/freshness (scripts/check-tool-pins.py).
 
 version: 2
 updates:
@@ -45,4 +38,3 @@ updates:
     # nudges a re-pin before the SHA is GC'd.
     ignore:
       - dependency-name: "dtolnay/rust-toolchain"
-

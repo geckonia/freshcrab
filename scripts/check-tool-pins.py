@@ -1,34 +1,16 @@
 #!/usr/bin/env python3
-"""Fail when a Dockerfile worker-tool pin is behind its registry.
+"""Check Dockerfile worker-tool pins against their registries.
 
-The Dockerfile pins geectl, rpmcrab and bugwarden (crates.io),
-spec-cleaner (PyPI) and open-code-review (npm) by exact
-version ARG. Fixed-release base images (the quadlet Containerfile
-bookworm bases) are pinned by digest in every FROM line; the
-Tumbleweed base in the Dockerfile floats on `latest` because
-Tumbleweed is a rolling distro, and this check fails if a digest
-ever reappears on it.
-Dependabot cannot see the ARGs, so this check is the freshness
-signal for them: it compares each pin with the registry's latest
-release and each fixed base digest with the upstream digest, and
-exits non-zero naming every stale pin. A pin ahead of its registry
-(a declared version not yet published) also fails: that state is
-red on purpose until publication lands, and it must stay visible.
+Exact version ARGs (crates.io/PyPI/npm) and fixed-release base
+digests (quadlet bookworm) must match registry/upstream latest;
+the rolling Tumbleweed base must carry no digest. Dependabot
+cannot see the ARGs, so this is their freshness signal. A pin
+ahead of its registry also fails check mode.
 
-With `--fix` the script instead rewrites every pin that is behind
-its registry (version ARGs in the Dockerfile and, when present,
-the quadlet Containerfile; fixed-base digests in every FROM line
-naming them) to the registry's latest, printing one `bumped:` line
-per change. A pin ahead of its registry is a declared version
-awaiting publication: `--fix` skips it untouched and does not fail
-on it — downgrading it to the published version would substitute
-an older release for the declared one. The weekly tool-pin-bump
-workflow runs `--fix` and opens a PR with the result, so pins move
-by reviewed PR instead of rotting until the freshness check fails.
-Hard failures (registry lookup, unparsable ARG/FROM, a pin shape
-the version comparison cannot order) still exit non-zero in
-`--fix` mode, and no file is written when one occurs: a partial
-bump must never reach a PR.
+`--fix` rewrites pins behind their registry to latest, printing
+one `bumped:` line per change; ahead pins are skipped, never
+downgraded. Hard failures (registry lookup, unparsable ARG/FROM,
+unorderable version) exit non-zero and write nothing.
 
 Run from the repository root: python3 scripts/check-tool-pins.py [--fix]
 """
@@ -208,9 +190,7 @@ def main(argv=None):
         if action == "ok":
             print(f"ok: {label} pinned {pinned}, registry latest {current}")
         elif action == "ahead":
-            # Declared version awaiting publication. Check mode
-            # fails so the red stays visible; --fix skips it —
-            # never downgrade a declared pin to what is published.
+            # Ahead pin: check fails, --fix skips (never downgrade).
             print(
                 f"ahead: {label} pinned {pinned}, registry latest {current}"
                 " (declared, awaiting publication)"
