@@ -30,7 +30,12 @@
 # must synchronize instead of failing the bump's diff guard. A
 # manifest carrying a literal version instead of inheriting fails
 # closed in both the bump and the workspace-version check, and a
-# missing workspace version fails closed too.
+# missing or duplicated workspace version fails closed too. The
+# literal check counts every `version` key form TOML accepts
+# (single-quoted, quoted key), the inheritance check accepts the
+# dotted and inline-table forms, and a concrete image tag fails in
+# its ui, bare-semver and partial-precision forms on any surface
+# outside source and test trees.
 #
 # The fixtures use the synthetic version 9.9.9, not the repo's own:
 # this file lives in the tree the real bump greps, so fixture literals
@@ -62,7 +67,7 @@ cat > "${TMP}/bin/cargo" <<'STUB_EOF'
 # all lock entries (`update`), or emits a regenerated man page
 # (`run`). Anything else is a harness bug, not a bump.
 set -euo pipefail
-new="$(sed -n '/^\[workspace\.package\]/,/^\[/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.toml | head -1)"
+new="$(sed -n -e '/^\[workspace\.package\]/,/^\[/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' -e "/^\[workspace\.package\]/,/^\[/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*'\([^']*\)'.*/\1/p" Cargo.toml | head -1)"
 case "$1" in
   update)
     tmp="$(mktemp)"
@@ -265,11 +270,11 @@ assert_bumped() {
 # prints EXPECTED in the fixture, or fails showing the
 # does-not-inherit diagnostic when EXPECTED is "diverge".
 assert_workspace_version() {
-  local dir="$1" expect="$2" rc=0 out
+  local dir="$1" expect="$2" diag="${3:-does not inherit the workspace version}" rc=0 out
   out=$(cd "$dir" && bash "$WORKSPACE_VERSION" 2>&1) || rc=$?
   if [ "$expect" = diverge ]; then
     case "$out" in
-      *"does not inherit the workspace version"*) ;;
+      *"$diag"*) ;;
       *) rc=0 ;;
     esac
     if [ "$rc" -ne 0 ]; then
@@ -345,6 +350,20 @@ assert_release_workflow_surfaces() {
   stray=$(cd "$dir" && eval "$stray_line" && printf '%s' "$stray")
   if [ "$stray" != ' M README.md' ]; then
     echo "FAIL: release workflow allowlist missed a stray change ([${stray}])" >&2
+    failures=1
+    return
+  fi
+  (cd "$dir" && git checkout -q -- README.md)
+  # A command added or removed since the last release adds or prunes
+  # its man page in the bump: both stage and pass the allowlist.
+  printf '.TH FRESHCRAB-NEW 1 "" "freshcrab-new 9.9.10"\n' > "$dir/man/freshcrab-new.1"
+  rm "$dir/man/freshcrab.1"
+  (cd "$dir" && eval "$add_line")
+  stray=$(cd "$dir" && eval "$stray_line" && printf '%s' "$stray")
+  staged=$(cd "$dir" && git diff --cached --name-only | sort)
+  expected=$(printf 'Cargo.lock\nCargo.toml\nman/freshcrab-new.1\nman/freshcrab.1')
+  if [ -n "$stray" ] || [ "$staged" != "$expected" ]; then
+    echo "FAIL: release workflow man add/prune (stray=[${stray}] staged=[${staged}])" >&2
     failures=1
     return
   fi
@@ -571,6 +590,173 @@ printf 'ARG TOOL_VERSION=9.9.9\n' > "$dir/Dockerfile"
 plant "$dir" "unrelated equal versions"
 run_case "unrelated equal versions pass" pass "$dir"
 assert_bumped "$dir"
+
+# A single-quoted literal beside the inheritance line fails: the
+# literal check counts every version key form, not only a
+# double-quoted one cargo would also reject.
+dir="${TMP}/member-single-quote-literal"
+make_fixture "$dir"
+printf "version = '9.9.10'\n" >> "$dir/crates/freshcrab-api/Cargo.toml"
+plant "$dir" "member carries a single-quoted literal"
+assert_workspace_version "$dir" diverge
+run_case "single-quoted literal member version fails" fail "$dir" "crates/freshcrab-api/Cargo.toml does not inherit the workspace version"
+
+# Same for a quoted version key beside the inheritance line.
+dir="${TMP}/member-quoted-key-literal"
+make_fixture "$dir"
+printf '"version" = "9.9.10"\n' >> "$dir/crates/freshcrab-api/Cargo.toml"
+plant "$dir" "member carries a quoted-key literal"
+assert_workspace_version "$dir" diverge
+run_case "quoted-key literal member version fails" fail "$dir" "crates/freshcrab-api/Cargo.toml does not inherit the workspace version"
+
+# The inline-table inheritance form is valid TOML and inherits.
+dir="${TMP}/member-inline-inherit"
+make_fixture "$dir"
+sed -i.bak 's/version\.workspace = true/version = { workspace = true }/' "$dir/crates/freshcrab-api/Cargo.toml"
+rm -f "$dir/crates/freshcrab-api/Cargo.toml.bak"
+plant "$dir" "member inherits inline"
+assert_workspace_version "$dir" 9.9.9
+run_case "inline-table inheritance passes" pass "$dir"
+assert_workspace_version "$dir" 9.9.10
+
+# A single-quoted workspace version is valid TOML: it reads, and
+# the bump rewrites it in its own quote style.
+dir="${TMP}/single-quote-workspace"
+make_fixture "$dir"
+sed -i.bak "s/version = \"9.9.9\" # workspace version/version = '9.9.9' # workspace version/" "$dir/Cargo.toml"
+rm -f "$dir/Cargo.toml.bak"
+plant "$dir" "single-quoted workspace version"
+assert_workspace_version "$dir" 9.9.9
+run_case "single-quoted workspace version bumps" pass "$dir"
+assert_workspace_version "$dir" 9.9.10
+if ! grep -F -q "version = '9.9.10' # workspace version" "$dir/Cargo.toml"; then
+  echo "FAIL: bump did not keep the single-quoted workspace line" >&2
+  failures=1
+fi
+
+# A duplicated workspace version fails closed, including an empty
+# duplicate beside the real line.
+dir="${TMP}/duplicate-workspace-version"
+make_fixture "$dir"
+sed -i.bak 's/version = "9.9.9" # workspace version/version = "9.9.9"\nversion = "9.9.8" # workspace version/' "$dir/Cargo.toml"
+rm -f "$dir/Cargo.toml.bak"
+plant "$dir" "workspace version duplicated"
+assert_workspace_version "$dir" diverge "no single X.Y.Z [workspace.package] version found"
+run_case "duplicated workspace version fails" fail "$dir" "no single X.Y.Z [workspace.package] version found in Cargo.toml"
+
+dir="${TMP}/duplicate-empty-workspace-version"
+make_fixture "$dir"
+sed -i.bak 's/version = "9.9.9" # workspace version/version = ""\nversion = "9.9.9" # workspace version/' "$dir/Cargo.toml"
+rm -f "$dir/Cargo.toml.bak"
+plant "$dir" "empty workspace version duplicated"
+assert_workspace_version "$dir" diverge "no single X.Y.Z [workspace.package] version found"
+run_case "duplicated empty workspace version fails" fail "$dir" "no single X.Y.Z [workspace.package] version found in Cargo.toml"
+
+# A non-X.Y.Z workspace version fails the shared check too, and a
+# malformed --released invocation is a usage error, not a decision.
+dir="${TMP}/banana-workspace-version"
+make_fixture "$dir"
+sed -i.bak 's/version = "9.9.9" # workspace version/version = "banana" # workspace version/' "$dir/Cargo.toml"
+rm -f "$dir/Cargo.toml.bak"
+plant "$dir" "workspace version not semver"
+assert_workspace_version "$dir" diverge "no single X.Y.Z [workspace.package] version found"
+if (cd "$dir" && bash "$WORKSPACE_VERSION" --released 9.9.9 extra >/dev/null 2>&1); then
+  echo "FAIL: --released with an extra argument printed a decision" >&2
+  failures=1
+fi
+if (cd "$dir" && bash "$WORKSPACE_VERSION" --released banana >/dev/null 2>&1); then
+  echo "FAIL: --released banana printed a decision" >&2
+  failures=1
+fi
+
+# A lock entry already past the target refuses the downgrade before
+# any edit.
+dir="${TMP}/lock-downgrade"
+make_fixture "$dir"
+sed -i.bak '/^name = "freshcrab-api"$/{n;s/^version = "9.9.9"/version = "9.9.11"/;}' "$dir/Cargo.lock"
+rm -f "$dir/Cargo.lock.bak"
+plant "$dir" "lock entry past target"
+run_case "lock downgrade fails" fail "$dir" "refusing to downgrade Cargo.lock freshcrab-api from 9.9.11 to 9.9.10"
+if [ -n "$(cd "$dir" && git status --porcelain)" ]; then
+  echo "FAIL: lock-downgrade refusal left edits behind" >&2
+  failures=1
+fi
+
+# A lock entry already at the target synchronizes with the rest.
+dir="${TMP}/lock-at-target"
+make_fixture "$dir"
+sed -i.bak '/^name = "freshcrab-api"$/{n;s/^version = "9.9.9"/version = "9.9.10"/;}' "$dir/Cargo.lock"
+rm -f "$dir/Cargo.lock.bak"
+plant "$dir" "lock entry at target"
+run_case "lock entry at target synchronizes" pass "$dir"
+assert_bumped "$dir"
+
+# A second lock entry under a workspace crate's name is ambiguous
+# and refuses.
+dir="${TMP}/lock-duplicate-entry"
+make_fixture "$dir"
+printf '\n[[package]]\nname = "freshcrab"\nversion = "1.2.3"\n' >> "$dir/Cargo.lock"
+plant "$dir" "duplicate lock entry"
+run_case "duplicate lock entry fails" fail "$dir" "expected exactly one Cargo.lock entry for freshcrab (got 2)"
+
+# A huge target version compares numerically, not by overflowing
+# bash arithmetic.
+dir="${TMP}/huge-target"
+make_fixture "$dir"
+run_case "huge target version bumps" pass "$dir" "" "99999999999999999999.0.0"
+
+# Concrete tag forms beyond freshcrab:vX.Y.Z fail at any age: the
+# ui image, the bare semver without `v`, and a partial-precision
+# pin. Assembled, never written out (see image_tag).
+dir="${TMP}/ui-tag"
+make_fixture "$dir"
+printf 'podman pull ghcr.io/geckonia/freshcrab-ui:v%s\n' "9.9.7" >> "$dir/README.md"
+plant "$dir" "ui image tag"
+run_case "concrete ui image tag fails" fail "$dir" "concrete freshcrab image tag still appears in"
+
+dir="${TMP}/bare-tag"
+make_fixture "$dir"
+printf 'podman pull ghcr.io/geckonia/freshcrab:%s\n' "9.9.7" >> "$dir/README.md"
+plant "$dir" "bare semver tag"
+run_case "bare semver image tag fails" fail "$dir" "concrete freshcrab image tag still appears in"
+
+dir="${TMP}/partial-tag"
+make_fixture "$dir"
+printf 'podman pull %s\n' "$(image_tag 9.9)" >> "$dir/README.md"
+plant "$dir" "partial tag"
+run_case "partial-precision image tag fails" fail "$dir" "concrete freshcrab image tag still appears in"
+
+# A concrete tag in the Dockerfile fails like one in a workflow.
+dir="${TMP}/dockerfile-tag"
+make_fixture "$dir"
+printf 'FROM %s\n' "$(image_tag 9.9.7)" > "$dir/Dockerfile"
+plant "$dir" "dockerfile tag"
+run_case "concrete tag in the Dockerfile fails" fail "$dir" "concrete freshcrab image tag still appears in"
+
+# Markdown outside the root and docs/ is a release surface too: a
+# stale version and a concrete tag in worker/ both fail.
+dir="${TMP}/worker-stale"
+make_fixture "$dir"
+mkdir -p "$dir/worker"
+printf 'pinned at 9.9.9\n' > "$dir/worker/brief.md"
+plant "$dir" "stale version in worker markdown"
+run_case "stale version in worker markdown fails" fail "$dir"
+
+dir="${TMP}/worker-tag"
+make_fixture "$dir"
+mkdir -p "$dir/worker"
+printf 'podman pull %s\n' "$(image_tag 9.9.7)" > "$dir/worker/brief.md"
+plant "$dir" "tag in worker markdown"
+run_case "concrete tag in worker markdown fails" fail "$dir" "concrete freshcrab image tag still appears in"
+
+# A binary file carrying only an older concrete tag fails closed
+# through the tag check's binary branch.
+dir="${TMP}/binary-tag"
+make_fixture "$dir"
+mkdir -p "$dir/docs/assets"
+printf '%s\x00binary\n' "$(image_tag 9.9.7)" > "$dir/docs/assets/blob.bin"
+plant "$dir" "binary tag hit"
+run_case "binary tag hit fails" fail "$dir" "concrete freshcrab image tag still appears in a binary file:"
 
 # The real tree bumps clean: the workspace line, lock entries and
 # man stamps move to the next patch version, every manifest still

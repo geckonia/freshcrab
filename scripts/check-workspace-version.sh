@@ -19,31 +19,48 @@
 # bump cannot synchronize a literal it does not own.
 set -euo pipefail
 
-# Tolerant [workspace.package] version read: spaces around `=` and a
-# trailing comment are allowed. Anything else (no workspace table, a
-# version only in [package]) yields nothing and fails closed below.
-# Every match is printed, not just the first: a duplicated version
-# line is a second copy, and the caller refuses anything but exactly
-# one.
+# No leading zeros: the same X.Y.Z shape scripts/bump-version.sh
+# moves, so a version the bump would refuse cannot print here either.
+semver='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+
+# Tolerant [workspace.package] version read: spaces around the table
+# name, the dotted key and `=`, either quote style for the key and
+# the value, and a trailing comment are allowed — every form TOML
+# itself accepts. Anything else (no workspace table, a version only
+# in [package]) yields nothing and fails closed below. Every match
+# is printed, not just the first: a duplicated version line is a
+# second copy, and the caller refuses anything but exactly one.
 workspace_version() {
-  sed -n '/^\[workspace\.package\]/,/^\[/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.toml
+  sed -n \
+    -e '/^[[:space:]]*\[[[:space:]]*workspace[[:space:]]*\.[[:space:]]*package[[:space:]]*\]/,/^[[:space:]]*\[/s/^[[:space:]]*["'\'']\{0,1\}version["'\'']\{0,1\}[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' \
+    -e "/^[[:space:]]*\[[[:space:]]*workspace[[:space:]]*\.[[:space:]]*package[[:space:]]*\]/,/^[[:space:]]*\[/s/^[[:space:]]*[\"']\{0,1\}version[\"']\{0,1\}[[:space:]]*=[[:space:]]*'\([^']*\)'.*/\1/p" \
+    Cargo.toml
 }
 
 # A manifest inherits exactly when its [package] table carries one
-# `version.workspace = true` and no literal `version = "..."` beside
-# it. Both halves are checked: the literal alone would diverge, and
-# the inheritance line beside a literal is a manifest cargo itself
-# rejects, which must not read as inherited here.
+# inheritance line — dotted (`version.workspace = true`, spaces
+# around the dot allowed) or inline-table
+# (`version = { workspace = true }`) — and no other `version` key
+# beside it in any form TOML accepts (quoted key, single-quoted
+# literal, `version.workspace = false`).
 inherits_workspace_version() {
-  local file="$1" inherit literal
-  inherit=$(sed -n '/^\[package\]/,/^\[/s/^[[:space:]]*version\.workspace[[:space:]]*=[[:space:]]*true[[:space:]]*\(#.*\)\{0,1\}$/yes/p' "$file" | grep -c . || true)
-  literal=$(sed -n '/^\[package\]/,/^\[/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$file" | grep -c . || true)
-  [ "$inherit" -eq 1 ] && [ "$literal" -eq 0 ]
+  local file="$1" inherit versionish
+  inherit=$(sed -n \
+    -e '/^[[:space:]]*\[[[:space:]]*package[[:space:]]*\]/,/^[[:space:]]*\[/s/^[[:space:]]*version[[:space:]]*\.[[:space:]]*workspace[[:space:]]*=[[:space:]]*true[[:space:]]*\(#.*\)\{0,1\}$/yes/p' \
+    -e '/^[[:space:]]*\[[[:space:]]*package[[:space:]]*\]/,/^[[:space:]]*\[/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*{[[:space:]]*workspace[[:space:]]*=[[:space:]]*true[[:space:]]*}[[:space:]]*\(#.*\)\{0,1\}$/yes/p' \
+    "$file" | grep -c . || true)
+  versionish=$(sed -n \
+    -e '/^[[:space:]]*\[[[:space:]]*package[[:space:]]*\]/,/^[[:space:]]*\[/s/^[[:space:]]*["'\'']\{0,1\}version["'\'']\{0,1\}[[:space:]]*\./yes/p' \
+    -e '/^[[:space:]]*\[[[:space:]]*package[[:space:]]*\]/,/^[[:space:]]*\[/s/^[[:space:]]*["'\'']\{0,1\}version["'\'']\{0,1\}[[:space:]]*=/yes/p' \
+    "$file" | grep -c . || true)
+  [ "$inherit" -eq 1 ] && [ "$versionish" -eq 1 ]
 }
 
 version=$(workspace_version)
-if [ "$(printf '%s' "$version" | grep -c . || true)" -ne 1 ] || [ -z "$version" ]; then
-  echo "no single [workspace.package] version found in Cargo.toml (got '$version')" >&2
+# Count lines, empty ones included: a duplicated empty version
+# line beside the real one is still a second copy.
+if [ "$(printf '%s\n' "$version" | grep -c '' || true)" -ne 1 ] || ! [[ "$version" =~ $semver ]]; then
+  echo "no single X.Y.Z [workspace.package] version found in Cargo.toml (got '$version')" >&2
   exit 1
 fi
 for manifest in Cargo.toml crates/freshcrab-api/Cargo.toml crates/freshcrab-ui/Cargo.toml; do
@@ -54,7 +71,10 @@ for manifest in Cargo.toml crates/freshcrab-api/Cargo.toml crates/freshcrab-ui/C
 done
 if [ "${1:-}" = "--released" ]; then
   released="${2:-}"
-  test -n "$released" || { echo "usage: $0 --released X.Y.Z" >&2; exit 2; }
+  if [ $# -ne 2 ] || ! [[ "$released" =~ $semver ]]; then
+    echo "usage: $0 --released X.Y.Z" >&2
+    exit 2
+  fi
   if [ "$version" = "$released" ]; then
     printf 'bump\n'
     exit 0

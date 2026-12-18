@@ -550,14 +550,19 @@ jobs:
           # Stage only the version surfaces: the bump script ran
           # third-party build code (cargo), and anything else it touched
           # must fail the job rather than ride along in a version-bump PR.
-          git add Cargo.toml Cargo.lock man/*.1
-          # Exactly the version surfaces (Cargo.toml, Cargo.lock and every man page; the member
-          # manifests inherit the workspace version and do not move), staged as modifications,
-          # may be present — nothing else. The old `^[AMD] ` filter let
-          # staged adds/deletes through; renames (`R` lines) fell
-          # outside its vocabulary too (failing closed, noisily). An
-          # exact allowlist fails closed on any of those.
-          stray=$(git status --porcelain=v1 | grep -v '^M  Cargo\.toml$' | grep -v '^M  Cargo\.lock$' | grep -v '^M  man/[^/]*\.1$' || true)
+          git add Cargo.toml Cargo.lock man
+          # Exactly the version surfaces may be present — nothing else:
+          # Cargo.toml and Cargo.lock as modifications (the member
+          # manifests inherit the workspace version and do not move),
+          # and man pages as modifications, additions or deletions,
+          # because the bump regenerates the page set and a command
+          # added or removed since the last release adds or prunes its
+          # page. Staging `man` (not `man/*.1`) is what stages a
+          # pruned page's deletion at all. --no-renames keeps a page
+          # rename in the add/delete vocabulary instead of an `R` line
+          # outside it. An exact allowlist fails closed on anything
+          # else the bump touched.
+          stray=$(git status --porcelain=v1 --no-renames | grep -v '^M  Cargo\.toml$' | grep -v '^M  Cargo\.lock$' | grep -v '^[MAD]  man/[^/]*\.1$' || true)
           if [ -n "$stray" ]; then
             echo "::error::the bump changed files outside the version surfaces:" >&2
             echo "$stray" >&2
