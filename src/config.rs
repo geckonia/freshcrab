@@ -12,7 +12,15 @@
 //! anchors, tags, block
 //! scalars, document markers, quoted keys, indented lines outside a
 //! section), so a bad config still fails fast instead of being
-//! silently misread. The parsed tree is then validated by `validate` —
+//! silently misread. Evaluated against noyalib 0.0.65
+//! `ParserConfig::strict()` plus the `DenyAnchors`/`DenyTags`
+//! policies (2026-12-18): strict mode rejects only anchors, custom
+//! tags and duplicate keys of the subset shapes — flow syntax,
+//! `0x`/leading-zero integers, YAML 1.1 booleans, core tags, block
+//! scalars, document markers, quoted keys and `key:value` lines are
+//! all still accepted —
+//! so the pre-pass stays until upstream can reject the subset shapes.
+//! The parsed tree is then validated by `validate` —
 //! the domain rules (OBS names, forges, prices, priority overrides,
 //! package overrides)
 //! are unchanged. Quoted escapes now follow YAML (double-quoted
