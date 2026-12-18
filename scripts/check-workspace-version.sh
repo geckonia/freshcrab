@@ -15,8 +15,11 @@
 # With `--released X.Y.Z` (the post-release bump's current-version
 # step) it prints `bump` when the workspace still carries the
 # released version and `nothing` when it already moved past it. A
-# manifest that does not inherit still fails closed either way: the
-# bump cannot synchronize a literal it does not own.
+# workspace behind the released version refuses: it has not moved
+# past anything, and reading it as `nothing` would skip the bump
+# the release still needs. A manifest that does not inherit still
+# fails closed either way: the bump cannot synchronize a literal
+# it does not own.
 set -euo pipefail
 
 # No leading zeros: the same X.Y.Z shape scripts/bump-version.sh
@@ -90,6 +93,31 @@ for manifest in Cargo.toml crates/freshcrab-api/Cargo.toml crates/freshcrab-ui/C
     exit 1
   fi
 done
+# Numeric X.Y.Z comparison, portable unlike sort -V. Components
+# compare by length, then lexically: both sides passed the semver
+# check (no leading zeros), so that is numeric order at any
+# magnitude, where bash arithmetic would overflow and wrap a huge
+# component negative. version_gt A B succeeds exactly when A > B.
+component_gt() {
+  if [ "${#1}" -ne "${#2}" ]; then
+    [ "${#1}" -gt "${#2}" ]
+  else
+    [[ "$1" > "$2" ]]
+  fi
+}
+version_gt() {
+  local a1 a2 a3 b1 b2 b3
+  IFS=. read -r a1 a2 a3 <<<"$1"
+  IFS=. read -r b1 b2 b3 <<<"$2"
+  if [ "$a1" != "$b1" ]; then
+    component_gt "$a1" "$b1"
+  elif [ "$a2" != "$b2" ]; then
+    component_gt "$a2" "$b2"
+  else
+    component_gt "$a3" "$b3"
+  fi
+}
+
 if [ "${1:-}" = "--released" ]; then
   released="${2:-}"
   if [ $# -ne 2 ] || ! [[ "$released" =~ $semver ]]; then
@@ -99,6 +127,10 @@ if [ "${1:-}" = "--released" ]; then
   if [ "$version" = "$released" ]; then
     printf 'bump\n'
     exit 0
+  fi
+  if version_gt "$released" "$version"; then
+    echo "workspace version $version is behind the released version $released" >&2
+    exit 1
   fi
   printf 'nothing\n'
   exit 0
