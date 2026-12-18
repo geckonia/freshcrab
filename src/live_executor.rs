@@ -464,10 +464,14 @@ impl CompletionFile {
 
     /// Validate the structural invariants that need the spawn
     /// record and the queue entry: the completion belongs to
-    /// this run and this package; the token/model accounting is
-    /// priceable (tokens without a model cannot be accounted, so
-    /// the estimate could never be replaced); the timestamps
-    /// order; the log tail is bounded. Semantic checks (the
+    /// this run and this package; the gate stamp tree and the
+    /// branch project are non-empty; the token/model accounting
+    /// is priceable (tokens without a model cannot be accounted,
+    /// so the estimate could never be replaced); reported
+    /// rpmcrab counters are attested (counters without the
+    /// rpmcrab step are refused, so unattested counters never
+    /// enter the retained sum); the timestamps are nonzero and
+    /// ordered; the log tail is bounded. Semantic checks (the
     /// filing and verdict against the plan, the gate tree
     /// against the completion tree) belong to `Worker::collect`,
     /// not here.
