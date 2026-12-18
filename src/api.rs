@@ -126,6 +126,7 @@ pub struct QueueSnapshot {
     pub last_cycle_dispatch: Option<LastCycleDispatch>,
     pub check_instance: Option<String>,
     pub update_checks: Vec<crate::api_dto::UpdateCheckDto>,
+    pub outcomes: crate::outcomes::Outcomes,
     /// SRs filed on the budget day, which may precede a decision refresh.
     pub srs_filed_today: usize,
     /// Daily-SR-cap slots reserved at snapshot time: the display
@@ -154,8 +155,19 @@ impl QueueSnapshot {
     }
 
     fn for_budget(queue: &Queue, now: u64, budget_at: u64) -> Self {
+        let mut outcomes = queue.outcomes.clone();
+        for entry in queue.entries() {
+            if entry
+                .lock
+                .as_ref()
+                .is_some_and(|lock| lock.unnamed_run.is_some())
+            {
+                outcomes.finish_claim(entry, cohorts::Run::Pending);
+            }
+        }
         Self {
             entries: queue.entries().to_vec(),
+            outcomes,
             reviews: queue.reviews().to_vec(),
             check_instance: queue.check_instance.clone(),
             update_checks: queue
@@ -2773,7 +2785,14 @@ pub fn budget_json(panel: &BudgetPanel, query: &[(String, String)]) -> serde_jso
     })
 }
 
-// with a decided outcome in range.
+pub mod cohorts;
+
+fn requested_activity(snapshot: &QueueSnapshot, request: &HttpRequest) -> ActivityStats {
+    let query = ActivityQuery::from_query(&request.query);
+    let now = snapshot.snapshot_at;
+    let (from, to) = resolve_activity_range(&query, now);
+    activity_stats(snapshot, from, to, now, query.page)
+}
 
 /// The longest activity range, in days: terminal records older
 /// than this are pruned, so a longer range would silently
@@ -2794,6 +2813,7 @@ pub struct ActivityQuery {
     pub range: Option<u64>,
     pub from: Option<u64>,
     pub to: Option<u64>,
+    pub page: cohorts::Page,
 }
 
 impl ActivityQuery {
@@ -2801,6 +2821,12 @@ impl ActivityQuery {
         let mut parsed = Self::default();
         for (key, value) in query {
             match key.as_str() {
+                "page" => parsed.page.number = value.parse().unwrap_or_default(),
+                "sample" => {
+                    parsed.page.sample = value
+                        .split_once('-')
+                        .and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)))
+                }
                 "range" => {
                     if let Ok(days) = value.parse::<u64>()
                         && matches!(days, 7 | 30 | 90)
@@ -2991,12 +3017,17 @@ fn record_has_activity_in(record: &ReviewRecord, activity: &str, from: u64, to: 
 /// One day of the per-day table: the counts for that
 /// UTC day, zero-filled — a day with no activity still renders,
 /// so the table (and the graph) never hides a quiet day.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DayActivity {
     pub date: String,
     pub reviewed: u64,
     pub req_changes: u64,
     pub human: u64,
+    pub cohort_coverage: cohorts::Coverage,
+    #[serde(default)]
+    pub unknown_run_start: bool,
+    #[serde(flatten)]
+    pub cohorts: cohorts::Counts,
     /// Human declines that day: the subset of `human` that
     /// counts toward % rejected by us. Carried for the graph;
     /// the table shows the `human` column only.
@@ -3015,10 +3046,12 @@ pub struct DayActivity {
 /// The activity stats for one range: the two headline
 /// percentages, the supporting counts, the reason breakdowns,
 /// and the per-day table the graph plots from.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ActivityStats {
     pub from: String,
     pub to: String,
+    #[serde(flatten)]
+    pub cohorts: cohorts::Report,
     /// Calendar days the range covers, inclusive of both ends:
     /// a 30-day preset covers 30 days (29 back plus today), so
     /// this equals `per_day.len()`.
@@ -3098,10 +3131,30 @@ fn bump_day(per_day: &mut [DayActivity], from: u64, ts: u64, f: impl FnOnce(&mut
 /// once its time has passed). `from` and `to` are day-start
 /// epochs with `to` exclusive, as `resolve_activity_range`
 /// returns them.
-pub fn activity_stats(snapshot: &QueueSnapshot, from: u64, to: u64, now: u64) -> ActivityStats {
+pub fn activity_stats(
+    snapshot: &QueueSnapshot,
+    from: u64,
+    to: u64,
+    now: u64,
+    page: cohorts::Page,
+) -> ActivityStats {
     let days = to.saturating_sub(from) / DAY_SECS;
+    let coverage_start = snapshot
+        .outcomes
+        .coverage_start
+        .map(|start| start.max(cohorts::Outcomes::oldest_start(snapshot.snapshot_at)));
     let mut per_day: Vec<DayActivity> = (0..days)
         .map(|i| DayActivity {
+            unknown_run_start: snapshot
+                .outcomes
+                .unknown_start_days
+                .contains(&(from + i * DAY_SECS)),
+            cohort_coverage: cohorts::Coverage::for_day(
+                from + i * DAY_SECS,
+                coverage_start,
+                snapshot.snapshot_at,
+            ),
+            cohorts: Default::default(),
             date: day_key(from + i * DAY_SECS),
             reviewed: 0,
             req_changes: 0,
@@ -3270,12 +3323,23 @@ pub fn activity_stats(snapshot: &QueueSnapshot, from: u64, to: u64, now: u64) ->
     }
     let srs_filed: u64 = filed_ids.len() as u64;
     for day in &mut per_day {
+        if day.unknown_run_start && day.cohort_coverage == cohorts::Coverage::Full {
+            day.cohort_coverage = cohorts::Coverage::Partial;
+        }
         let rejected = day.req_changes + day.human_declined;
         day.accepted_pct = pct_or_none(day.reviewed - rejected, day.reviewed);
         day.rejected_by_us_pct = pct_or_none(rejected, day.reviewed);
         day.rejected_to_us_pct = pct_or_none(day.declined_to_us, day.forwards);
     }
     ActivityStats {
+        cohorts: cohorts::reduce(
+            &snapshot.outcomes,
+            from,
+            to.min(snapshot.snapshot_at.saturating_add(1)),
+            &mut per_day,
+            page,
+            coverage_start,
+        ),
         from: day_key(from),
         // An empty range covers no day: its end is its start,
         // not the day before (there is no last covered day).
@@ -3591,6 +3655,7 @@ pub fn state_dto(
         },
     };
     StateDto {
+        activity: None,
         api_version: API_VERSION,
         daemon_version: env!("CARGO_PKG_VERSION").to_string(),
         snapshot: SnapshotDto {
@@ -3703,13 +3768,23 @@ pub fn route_api(
         return Response::method_not_allowed(true);
     }
     match request.path.as_str() {
-        "/api/state" => Response::json(&state_dto(
-            dashboard,
-            config,
-            config_error,
-            scan_cache,
-            dry_run_override,
-        )),
+        "/api/state" => {
+            let mut state = state_dto(
+                dashboard,
+                config,
+                config_error,
+                scan_cache,
+                dry_run_override,
+            );
+            if request
+                .query
+                .iter()
+                .any(|(key, value)| key == "include" && value == "activity")
+            {
+                state.activity = Some(requested_activity(snapshot, request));
+            }
+            Response::json(&state)
+        }
         "/api/entry-view" => handle_entry_view(snapshot, request),
         "/api/worker-log" => item_log::handle_initial(snapshot, request),
         "/api/queue" => {
@@ -3753,12 +3828,7 @@ pub fn route_api(
             Response::json(&body)
         }
         "/api/budget" => Response::json(&budget_json(panel, &request.query)),
-        "/api/activity" => {
-            let now = now_unix();
-            let query = ActivityQuery::from_query(&request.query);
-            let (from, to) = resolve_activity_range(&query, now);
-            Response::json(&activity_stats(snapshot, from, to, now))
-        }
+        "/api/activity" => Response::json(&requested_activity(snapshot, request)),
         "/api/item/log" => item_log::handle(snapshot, request),
         "/api/item" => {
             let served_at = now_unix();
@@ -4110,6 +4180,7 @@ mod tests {
             reviews: vec![one, two, three, four, five, six, seven, eight],
             check_instance: None,
             update_checks: vec![],
+            outcomes: Default::default(),
             last_cycle_dispatch: Some(LastCycleDispatch {
                 at: "1700000000".to_string(),
                 by_forge: BTreeMap::from([(
@@ -4765,6 +4836,7 @@ mod tests {
             reviews: vec![],
             check_instance: None,
             update_checks: vec![],
+            outcomes: Default::default(),
             last_cycle_dispatch: None,
             srs_filed_today: 0,
             reserved_sr_slots: 0,
@@ -9123,6 +9195,7 @@ mod tests {
             reviews: vec![a, b, c, old],
             check_instance: None,
             update_checks: vec![],
+            outcomes: Default::default(),
             last_cycle_dispatch: None,
             srs_filed_today: 0,
             reserved_sr_slots: 0,
@@ -9165,13 +9238,14 @@ mod tests {
             reviews: vec![record],
             check_instance: None,
             update_checks: vec![],
+            outcomes: Default::default(),
             last_cycle_dispatch: None,
             srs_filed_today: 0,
             reserved_sr_slots: 0,
             hygiene_watched: HashSet::new(),
             snapshot_at: now,
         };
-        let stats = activity_stats(&snapshot, 0, now + DAY_SECS, now);
+        let stats = activity_stats(&snapshot, 0, now + DAY_SECS, now, Default::default());
         assert_eq!(stats.reviewed, 0);
         assert_eq!(stats.reviewed_records, 0);
     }
@@ -9271,7 +9345,13 @@ mod tests {
         let now = 1_800_000_000;
         let snapshot = canned_activity_snapshot(now);
         let day0 = day_start(now);
-        let stats = activity_stats(&snapshot, day0 - 2 * DAY_SECS, day0 + DAY_SECS, now);
+        let stats = activity_stats(
+            &snapshot,
+            day0 - 2 * DAY_SECS,
+            day0 + DAY_SECS,
+            now,
+            Default::default(),
+        );
         // Headline: 4 decided-outcome events, 2 rejected by us,
         // 2 forwards decided, 1 rejected to us.
         assert_eq!(stats.reviewed, 4);
@@ -9381,13 +9461,14 @@ mod tests {
             reviews: vec![never_filed, hotfix, filed],
             check_instance: None,
             update_checks: vec![],
+            outcomes: Default::default(),
             last_cycle_dispatch: None,
             srs_filed_today: 0,
             reserved_sr_slots: 0,
             hygiene_watched: HashSet::new(),
             snapshot_at: now,
         };
-        let stats = activity_stats(&snapshot, day0, day0 + DAY_SECS, now);
+        let stats = activity_stats(&snapshot, day0, day0 + DAY_SECS, now, Default::default());
         assert_eq!(stats.cooldowns_expired, 1);
     }
 
@@ -9428,13 +9509,14 @@ mod tests {
             reviews: vec![bare, decided],
             check_instance: None,
             update_checks: vec![],
+            outcomes: Default::default(),
             last_cycle_dispatch: None,
             srs_filed_today: 0,
             reserved_sr_slots: 0,
             hygiene_watched: HashSet::new(),
             snapshot_at: now,
         };
-        let stats = activity_stats(&snapshot, day0, day0 + DAY_SECS, now);
+        let stats = activity_stats(&snapshot, day0, day0 + DAY_SECS, now, Default::default());
         assert_eq!(stats.reviewed, 1);
         assert_eq!(stats.reviewed_records, 1);
         assert_eq!(
@@ -9462,7 +9544,7 @@ mod tests {
         let snapshot = canned_activity_snapshot(now);
         let day0 = day_start(now);
         let from = day0 - 2 * DAY_SECS;
-        let stats = activity_stats(&snapshot, from, day0 + DAY_SECS, now);
+        let stats = activity_stats(&snapshot, from, day0 + DAY_SECS, now, Default::default());
         assert_eq!(
             snapshot
                 .reviews
@@ -9524,13 +9606,14 @@ mod tests {
             reviews: vec![forward, forward_only],
             check_instance: None,
             update_checks: vec![],
+            outcomes: Default::default(),
             last_cycle_dispatch: None,
             srs_filed_today: 0,
             reserved_sr_slots: 0,
             hygiene_watched: HashSet::new(),
             snapshot_at: now,
         };
-        let stats = activity_stats(&snapshot, day0, day0 + DAY_SECS, now);
+        let stats = activity_stats(&snapshot, day0, day0 + DAY_SECS, now, Default::default());
         assert_eq!(stats.srs_filed, 2);
     }
 
@@ -9550,13 +9633,14 @@ mod tests {
             reviews: vec![record],
             check_instance: None,
             update_checks: vec![],
+            outcomes: Default::default(),
             last_cycle_dispatch: None,
             srs_filed_today: 0,
             reserved_sr_slots: 0,
             hygiene_watched: HashSet::new(),
             snapshot_at: now,
         };
-        let stats = activity_stats(&snapshot, day0, day0 + DAY_SECS, now);
+        let stats = activity_stats(&snapshot, day0, day0 + DAY_SECS, now, Default::default());
         assert_eq!(stats.escalations, 2);
         assert_eq!(
             stats.escalations_by_reason,
@@ -9589,7 +9673,7 @@ mod tests {
         assert_eq!(from, parse_day("2028-01-01").unwrap());
         // And the stats on an empty range are zero with no per-day rows.
         let snapshot = canned_activity_snapshot(now);
-        let stats = activity_stats(&snapshot, from, to, now);
+        let stats = activity_stats(&snapshot, from, to, now, Default::default());
         assert_eq!(stats.days, 0);
         assert!(stats.per_day.is_empty());
         assert_eq!(stats.reviewed, 0);
@@ -9600,6 +9684,9 @@ mod tests {
     fn bump_day_drops_timestamps_outside_the_table() {
         let from = 1_800_000_000;
         let mut per_day = vec![DayActivity {
+            cohort_coverage: cohorts::Coverage::Full,
+            unknown_run_start: false,
+            cohorts: Default::default(),
             date: "2027-01-15".to_string(),
             reviewed: 0,
             req_changes: 0,
@@ -9629,19 +9716,276 @@ mod tests {
             reviews: vec![],
             check_instance: None,
             update_checks: vec![],
+            outcomes: Default::default(),
             last_cycle_dispatch: None,
             srs_filed_today: 0,
             reserved_sr_slots: 0,
             hygiene_watched: HashSet::new(),
             snapshot_at: 0,
         };
-        let stats = activity_stats(&snapshot, 0, 7 * DAY_SECS, 0);
+        let stats = activity_stats(&snapshot, 0, 7 * DAY_SECS, 0, Default::default());
         assert_eq!(stats.reviewed, 0);
         assert_eq!(stats.rejected_by_us_pct, 0.0);
         assert_eq!(stats.rejected_to_us_pct, 0.0);
         assert_eq!(stats.per_day.len(), 7);
         assert!(stats.per_day.iter().all(|d| d.accepted_pct.is_none()));
         assert!(stats.per_day.iter().all(|d| d.reviewed == 0));
+    }
+
+    #[test]
+    fn unnamed_claim_is_visible_until_named_or_finished() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let now = day_start(now_unix()) + 600;
+        let _clock = crate::observer::PinnedToday::pin_at_instant(now);
+        let live = DryRun::new(false);
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        queue
+            .add(
+                test_entry("foo", UpdateKind::Routine),
+                crate::queue::DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        let snapshot = |q: &Queue| QueueSnapshot::from_queue_at(q, now).outcomes.runs;
+        queue
+            .claim_entry_for("foo", "", "alice", None, &live)
+            .unwrap();
+        let pending = snapshot(&queue);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].state, cohorts::Run::Pending);
+        queue.save(&live).unwrap();
+        queue.load().unwrap();
+        assert_eq!(snapshot(&queue), pending);
+        queue
+            .claim_entry_for("foo", "", "alice", Some("named"), &live)
+            .unwrap();
+        queue.set_status("foo", "blocked", &live).unwrap();
+        queue.save(&live).unwrap();
+        queue.load().unwrap();
+        let runs = snapshot(&queue);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].id, "named");
+        assert_eq!(runs[0].at, pending[0].at);
+        assert_eq!(runs[0].state, cohorts::Run::Failed);
+    }
+
+    #[test]
+    fn legacy_work_named_after_midnight_stays_on_its_acquisition_day() {
+        assert_legacy_activity_after_completion(2);
+    }
+
+    #[test]
+    fn legacy_work_completed_without_renewal_stays_on_its_acquisition_day() {
+        assert_legacy_activity_after_completion(0);
+    }
+
+    fn assert_legacy_activity_after_completion(renewals: usize) {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let today = day_start(now_unix());
+        let started = today - 60;
+        let now = today + 600;
+        let _clock = crate::observer::PinnedToday::pin_at_instant(now);
+        let mut entry = serde_json::to_value(test_entry("foo", UpdateKind::Routine)).unwrap();
+        entry["status"] = "in_progress".into();
+        entry["lock"] = serde_json::json!({
+            "locked_by": "alice", "locked_at": started.to_string(),
+            "last_progress_at": (today + 120).to_string(), "step": "updating"
+        });
+        entry["events"] = serde_json::json!([
+            {"package":"foo", "agent":"alice", "time":started.to_string(),
+             "event":"transition", "from":"queued", "to":"updating"},
+            {"package":"foo", "agent":"alice", "time":(today + 60).to_string(),
+             "event":"claimed", "from":"updating", "to":"updating", "next":"night"},
+            {"package":"foo", "agent":"alice", "time":(today + 120).to_string(),
+             "event":"claimed", "from":"updating", "to":"updating", "next":"night"}
+        ]);
+        std::fs::write(&path, serde_json::json!({"entries":[entry]}).to_string()).unwrap();
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let live = DryRun::new(false);
+        for _ in 0..renewals {
+            queue
+                .claim_entry_for("foo", "", "alice", Some("night"), &live)
+                .unwrap();
+            queue.save(&live).unwrap();
+            queue.load().unwrap();
+        }
+        queue.set_status("foo", "blocked", &live).unwrap();
+        queue.save(&live).unwrap();
+        queue.load().unwrap();
+        let snapshot = QueueSnapshot::from_queue_at(&queue, now);
+        let response = route_test(&get("/api/activity?range=7"), &snapshot, &canned_config());
+        let stats: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(stats["cohort_total"], 1);
+        assert_eq!(stats["per_day"][5]["updater"]["failed"], 1);
+        assert_eq!(stats["per_day"][6]["updater"]["failed"], 0);
+        assert_eq!(stats["cohort_rows"][0]["id"], "night");
+        assert_eq!(stats["cohort_rows"][0]["at"], started);
+    }
+
+    #[test]
+    fn activity_only_shows_retained_future_evidence_when_the_clock_catches_up() {
+        let now = day_start(now_unix()) + 600;
+        let mut snapshot = canned_activity_snapshot(now);
+        snapshot.outcomes.coverage_start = Some(1);
+        snapshot
+            .outcomes
+            .record_run("foo", "", "later", now + 1, cohorts::Run::Failed);
+        for offset in [0, 1] {
+            snapshot.snapshot_at = now + offset;
+            let stats = activity_stats(
+                &snapshot,
+                day_start(now),
+                day_start(now) + DAY_SECS,
+                now + offset,
+                Default::default(),
+            );
+            assert_eq!(stats.cohorts.cohort_total, offset as usize);
+            assert_eq!(
+                stats.cohorts.coverage_start,
+                Some(cohorts::Outcomes::oldest_start(now))
+            );
+        }
+    }
+
+    #[test]
+    fn unprovable_legacy_start_marks_the_lock_day_without_inventing_a_run() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let today = day_start(now_unix());
+        let now = today + 600;
+        let _clock = crate::observer::PinnedToday::pin_at_instant(now);
+        let mut entry = serde_json::to_value(test_entry("foo", UpdateKind::Routine)).unwrap();
+        entry["status"] = "in_progress".into();
+        entry["lock"] = serde_json::json!({
+            "locked_by":"alice", "locked_at":(today - 60).to_string(),
+            "last_progress_at":today.to_string()
+        });
+        std::fs::write(
+            &path,
+            serde_json::json!({"entries":[entry],
+                "outcomes":{"coverage_start":today - 3 * DAY_SECS}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .claim_entry_for("foo", "", "alice", Some("legacy"), &live)
+            .unwrap();
+        queue.set_status("foo", "blocked", &live).unwrap();
+        queue.save(&live).unwrap();
+        queue.load().unwrap();
+        let snapshot = QueueSnapshot::from_queue_at(&queue, now);
+        let response = route_test(&get("/api/activity?range=7"), &snapshot, &canned_config());
+        let stats: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(stats["cohort_total"], 0);
+        assert_eq!(stats["per_day"][4]["cohort_coverage"], "full");
+        assert_eq!(stats["per_day"][5]["cohort_coverage"], "partial");
+        assert_eq!(stats["per_day"][5]["unknown_run_start"], true);
+    }
+
+    #[test]
+    fn loaded_legacy_filings_are_unknown_before_any_poll() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let file = path.to_str().unwrap();
+        let now = now_unix();
+        let legacy = serde_json::json!({
+            "entries": [],
+            "outcomes": {
+                "coverage_start": now, "cursor": 0, "runs": [],
+                "obs_submits": [
+                    {"package":"foo","instance":"default","id":"1","at":now,"state":"open"},
+                    {"package":"foo","instance":"default","id":"2","at":now,"state":"accepted"},
+                    {"package":"foo","instance":"default","id":"3","at":now,"state":"declined"}
+                ]
+            }
+        })
+        .to_string();
+        std::fs::write(&path, &legacy).unwrap();
+        let read = Queue::open_read(file).unwrap();
+        let snapshot = QueueSnapshot::from_queue_at(&read, now);
+        let cfg = canned_config();
+        let api = route_test(&get("/api/activity?range=7"), &snapshot, &cfg);
+        let data: serde_json::Value = serde_json::from_str(&api.body).unwrap();
+        assert_eq!(data["outgoing_devel"]["open"], 0);
+        assert_eq!(data["outgoing_devel"]["unknown"], 1);
+        assert_eq!(data["outgoing_devel"]["accepted_pct"], 50.0);
+        assert_eq!(data["cohort_rows"][0]["state"], "unknown");
+        assert_eq!(
+            data["cohort_rows"][0].get("server_id"),
+            Some(&serde_json::Value::Null)
+        );
+        let mut queue = Queue::open(file).unwrap();
+        queue.save(&DryRun::new(true)).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), legacy);
+        queue.save(&DryRun::new(false)).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let rows = &saved["outcomes"]["obs_submits"];
+        assert_eq!(rows[0]["state"], "unknown");
+        assert_eq!(rows[1]["state"], "accepted");
+        assert_eq!(rows[2]["state"], "declined");
+        queue.load().unwrap();
+        assert_eq!(queue.outcomes.obs_submits, snapshot.outcomes.obs_submits);
+    }
+
+    #[test]
+    #[ignore = "requires Playwright and Chromium"]
+    fn activity_browser() {
+        use crate::outcomes::{Filing, Run};
+        let (state, _dir, _) = decide_test_state();
+        let mut queue = state.queue.lock().unwrap();
+        let day = day_start(now_unix()) - DAY_SECS;
+        queue.outcomes.coverage_start = Some(day + 100);
+        for i in 0..50 {
+            queue.outcomes.record_run(
+                "<foo>",
+                if i == 1 { "default" } else { "" },
+                &match i {
+                    2 | 3 => format!("{}{i}", "x".repeat(299)),
+                    4 | 5 => format!("{}{i}", "🦀<&\"".repeat(1024)),
+                    _ => format!("run-{}", if i == 1 { 0 } else { i }),
+                },
+                day + 100 + i,
+                if i < 25 { Run::Ready } else { Run::Failed },
+            );
+        }
+        for (i, result) in [Filing::Accepted, Filing::Declined, Filing::Open]
+            .into_iter()
+            .enumerate()
+        {
+            queue.outcomes.submitted(
+                "foo",
+                "default",
+                if i < 2 { "1" } else { "3" },
+                day + 200,
+                if i == 1 {
+                    "https://second.example.org"
+                } else {
+                    geectl::obs::OBS_API_BASE
+                },
+            );
+            queue.outcomes.obs_submits[i].state = result;
+        }
+        state.publish(
+            &queue,
+            &state.observer.lock().unwrap(),
+            None,
+            CycleStatus::default(),
+        );
+        drop(queue);
+        let (_server, port) = spawn_api_on_free_port(Arc::clone(&state), "127.0.0.1");
+        let status = std::process::Command::new("python3")
+            .arg("tests/activity_browser.py")
+            .arg(format!("http://127.0.0.1:{port}"))
+            .arg(day_key(day))
+            .status()
+            .unwrap();
+        assert!(status.success());
     }
 
     #[test]

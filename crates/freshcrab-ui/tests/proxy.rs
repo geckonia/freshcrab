@@ -13,6 +13,10 @@ use std::net::{SocketAddr, TcpListener};
 use std::sync::{Arc, Mutex};
 
 fn state_json(api_version: u32) -> String {
+    state_response(api_version, false)
+}
+
+fn state_response(api_version: u32, activity: bool) -> String {
     let dashboard = DashboardSnapshot {
         snapshot: Arc::new(QueueSnapshot {
             check_instance: Some("obs/https/api.opensuse.org".into()),
@@ -22,6 +26,7 @@ fn state_json(api_version: u32) -> String {
                 instance: "obs/https/api.opensuse.org".into(),
                 label: "Pending · waiting for the planner".into(),
             }],
+            outcomes: Default::default(),
             entries: Vec::new(),
             reviews: Vec::new(),
             last_cycle_dispatch: None,
@@ -57,6 +62,17 @@ fn state_json(api_version: u32) -> String {
         None,
     );
     dto.api_version = api_version;
+    if activity {
+        let now = dashboard.snapshot.snapshot_at;
+        let day = now - now % 86_400;
+        dto.activity = Some(freshcrab::api::activity_stats(
+            &dashboard.snapshot,
+            day,
+            day + 86_400,
+            now,
+            Default::default(),
+        ));
+    }
     serde_json::to_string(&dto).unwrap()
 }
 
@@ -205,6 +221,65 @@ fn daemon_down_proxy_returns_503_json() {
     assert_eq!(response.content_type, "application/json");
     let body = String::from_utf8_lossy(&response.body);
     assert!(body.contains("daemon unreachable"), "got: {body}");
+}
+
+#[test]
+fn stale_activity_is_only_served_for_the_cached_projection() {
+    let (daemon, _, handle) = canned_daemon(
+        vec![(
+            "/api/state?include=activity&page=2&sample=49%2D2",
+            200,
+            "application/json",
+            state_response(freshcrab_api::API_VERSION, true),
+        )],
+        1,
+    );
+    let mut server = UiServer::new(daemon);
+    let mut request = get("/activity");
+    request.query = vec![
+        ("page".into(), "2".into()),
+        ("sample".into(), "49-2".into()),
+    ];
+    assert_eq!(server.handle(&request, loopback()).status, 200);
+    handle.join().unwrap();
+    let stale = server.handle(&request, loopback());
+    assert!(String::from_utf8_lossy(&stale.body).contains("Daemon unreachable at"));
+    assert!(String::from_utf8_lossy(&stale.body).contains("id=\"history\""));
+    for (key, value) in [("range", "7"), ("from", "2026-01-01"), ("to", "2026-01-02")] {
+        request.query.push((key.into(), value.into()));
+        assert_eq!(server.handle(&request, loopback()).status, 503);
+        request.query.pop();
+    }
+    request.query[0].1 = "3".into();
+    assert_eq!(server.handle(&request, loopback()).status, 503);
+    request.query[0].1 = "2".into();
+    request.query.pop();
+    assert_eq!(server.handle(&request, loopback()).status, 503);
+}
+
+#[test]
+fn stale_dashboard_can_render_activity_without_history() {
+    let (daemon, _, handle) = canned_daemon(
+        vec![(
+            "/api/state",
+            200,
+            "application/json",
+            state_json(freshcrab_api::API_VERSION),
+        )],
+        1,
+    );
+    let mut server = UiServer::new(daemon);
+    assert_eq!(server.handle(&get("/"), loopback()).status, 200);
+    handle.join().unwrap();
+    let mut request = get("/activity");
+    request.query = vec![("range".into(), "7".into())];
+    let response = server.handle(&request, loopback());
+    assert_eq!(response.status, 200);
+    let body = String::from_utf8_lossy(&response.body);
+    assert!(body.contains("Daemon unreachable at"));
+    assert!(body.contains("Run and filing history is unavailable"));
+    assert!(!body.contains("id=\"history\""));
+    assert!(!body.contains("sample="));
 }
 
 #[test]

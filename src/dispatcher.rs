@@ -9424,6 +9424,29 @@ mod tests {
         let found = queue.find("foo").unwrap();
         assert!(found.pending_filing.is_some());
         assert!(!found.testing);
+        assert!(found.spawn_record.is_none());
+        queue.load().unwrap();
+        let now = now_unix();
+        let snapshot = crate::api::QueueSnapshot::from_queue_at(&queue, now);
+        let day = now - now % 86_400;
+        let stats = crate::api::activity_stats(
+            &snapshot,
+            day - 86_400,
+            day + 86_400,
+            now,
+            Default::default(),
+        );
+        let json = serde_json::to_value(stats).unwrap();
+        assert_eq!(json["cohort_total"], 1);
+        assert_eq!(json["updater"]["ready"], 1);
+        assert_eq!(json["updater"]["pending"], 0);
+        assert_eq!(json["cohort_rows"][0]["state"], "ready");
+        assert!(
+            json["cohort_rows"][0]["id"]
+                .as_str()
+                .unwrap()
+                .starts_with("inline:")
+        );
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }

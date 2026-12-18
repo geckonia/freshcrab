@@ -9,6 +9,7 @@
 //! mutations proxy to the daemon, which is the only writer.
 
 mod builds;
+pub mod cohorts;
 pub mod item_log;
 mod update_check;
 
@@ -66,6 +67,7 @@ pub fn dashboard_from_state(state: &StateDto) -> DashboardSnapshot {
         snapshot: Arc::new(QueueSnapshot {
             check_instance: state.snapshot.check_instance.clone(),
             update_checks: state.snapshot.update_checks.clone(),
+            outcomes: Default::default(),
             entries: state.snapshot.entries.clone(),
             reviews: state.snapshot.reviews.clone(),
             last_cycle_dispatch: state.snapshot.last_cycle_dispatch.clone(),
@@ -140,10 +142,18 @@ pub fn route_html(
             spend::render(&panel, &request.query),
         ),
         "/activity" => {
-            let now = now_unix();
+            let query = ActivityQuery::from_query(&request.query);
             Response::ok(
                 "text/html; charset=utf-8",
-                render_activity(snapshot, &ActivityQuery::from_query(&request.query), now),
+                match &state.activity {
+                    Some(stats) => activity_page(snapshot, &query, stats, true),
+                    None => {
+                        let now = snapshot.snapshot_at;
+                        let (from, to) = resolve_activity_range(&query, now);
+                        let stats = activity_stats(snapshot, from, to, now, query.page);
+                        activity_page(snapshot, &query, &stats, false)
+                    }
+                },
             )
         }
         "/item" => match item_from_query(snapshot, &request.query) {
@@ -1493,7 +1503,16 @@ fn activity_link_range(
 /// comes from the queue store as of the last poll.
 pub fn render_activity(snapshot: &QueueSnapshot, query: &ActivityQuery, now: u64) -> String {
     let (from, to) = resolve_activity_range(query, now);
-    let stats = activity_stats(snapshot, from, to, now);
+    let stats = activity_stats(snapshot, from, to, now, query.page);
+    activity_page(snapshot, query, &stats, true)
+}
+
+fn activity_page(
+    snapshot: &QueueSnapshot,
+    query: &ActivityQuery,
+    stats: &ActivityStats,
+    has_history: bool,
+) -> String {
     let preset = query.from.is_none() && query.to.is_none();
     let range_label = if preset {
         // The preset names the lookback; label the days the range
@@ -1514,7 +1533,7 @@ pub fn render_activity(snapshot: &QueueSnapshot, query: &ActivityQuery, now: u64
         STORE_READ_NOTE
     ));
     out.push_str("<p>[<a href=\"/activity?range=7\">7d</a>] [<a href=\"/activity?range=30\">30d</a>] [<a href=\"/activity?range=90\">90d</a>]</p>\n");
-    let (link_from, link_to) = activity_link_range(query, &stats);
+    let (link_from, link_to) = activity_link_range(query, stats);
     out.push_str(
         "<form method=\"get\" action=\"/activity\" autocomplete=\"off\"><div class=\"grid\">\n",
     );
@@ -1589,17 +1608,22 @@ pub fn render_activity(snapshot: &QueueSnapshot, query: &ActivityQuery, now: u64
         out.push_str(&format!(
             "<tr><th scope=\"row\">{}</th><td><a href=\"/?day={}&activity=reviewed\">{}</a></td><td><a href=\"/?day={}&activity=req-changes\">{}</a></td><td><a href=\"/?day={}&activity=human\">{}</a></td><td><a href=\"/?day={}&activity=forwards\">{}</a></td><td><a href=\"/?day={}&activity=declined-to-us\">{}</a></td><td>{}</td><td>{}</td><td>{}</td></tr>\n",
             escape_html(&day.date),
-            day.date, day.reviewed,
-            day.date, day.req_changes,
-            day.date, day.human,
-            day.date, day.forwards,
-            day.date, day.declined_to_us,
+            escape_html(&day.date), day.reviewed,
+            escape_html(&day.date), day.req_changes,
+            escape_html(&day.date), day.human,
+            escape_html(&day.date), day.forwards,
+            escape_html(&day.date), day.declined_to_us,
             pct(day.accepted_pct), pct(day.rejected_by_us_pct), pct(day.rejected_to_us_pct)
         ));
     }
     out.push_str("</tbody></table></div>\n");
     out.push_str("<p>Terminal reviews older than 90 days are pruned; counts cover recorded forward declines only.</p>\n");
-    let json_query = match (&link_from, &link_to) {
+    if has_history {
+        out.push_str(&cohorts::render(stats));
+    } else {
+        out.push_str("<p>Run and filing history is unavailable from this daemon.</p>");
+    }
+    let mut json_query = match (&link_from, &link_to) {
         (Some(from), Some(to)) => format!("from={from}&to={to}"),
         (Some(from), None) => format!("from={from}"),
         (None, Some(to)) => format!("to={to}"),
@@ -1607,6 +1631,13 @@ pub fn render_activity(snapshot: &QueueSnapshot, query: &ActivityQuery, now: u64
         // side (the resolved range when the query named none).
         (None, None) => format!("from={}&to={}", stats.from, stats.to),
     };
+    if has_history && stats.days > 0 {
+        if stats.cohorts.cohort_page > 1 {
+            json_query.push_str(&format!("&page={}", stats.cohorts.cohort_page));
+        }
+        json_query.push_str(&format!("&sample={}", stats.cohorts.cohort_sample));
+    }
+    let json_query = escape_html(&json_query);
     out.push_str(&format!(
         "<p><a href=\"/\">back to the queue</a> &middot; <a href=\"/api/activity?{json_query}\">JSON</a></p>\n",
     ));

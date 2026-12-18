@@ -4,6 +4,7 @@
 //! same seam the two processes use in production.
 
 use arc_swap::ArcSwap;
+use freshcrab::api::escape_html;
 use freshcrab::api::{
     ActivityQuery, CycleStatus, Item, ItemLookupError, activity_stats, age_text, budget_json,
     filtered_sorted_rows, grouped_tokens, item_from_query, record_row, resolve_activity_range,
@@ -18,6 +19,7 @@ use freshcrab::daemon::PollSummary;
 use freshcrab::dispatcher::ForgeDispatchCounts;
 use freshcrab::dry_run::DryRun;
 use freshcrab::observer::{BudgetSnapshot, Observer, TokenAttribution};
+use freshcrab::queue::day_key;
 use freshcrab::queue::{
     DAY_SECS, DedupChecks, HandoffKind, HandoffProgress, HandoffRecord, ItemLock,
     LastCycleDispatch, PendingFiling, Queue, QueueEntry, UpdateKind, day_start, now_unix,
@@ -25,6 +27,7 @@ use freshcrab::queue::{
 };
 use freshcrab::review_queue::{ReviewAction, ReviewRecord, format_cap};
 use freshcrab::target::Target;
+use freshcrab_ui::webui::{cohorts, render_activity};
 use std::collections::{BTreeMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -60,7 +63,14 @@ fn route_test_with_budget(
             None,
         );
     }
-    let state = state_dto(&dashboard, config, None, &mut ScanCache::default(), None);
+    let state = if request.path == "/activity" {
+        let mut projection = get("/api/state?include=activity");
+        projection.query.extend_from_slice(&request.query);
+        let response = route_test_with_budget(&projection, snapshot, budget, config);
+        serde_json::from_str(&response.body).unwrap()
+    } else {
+        state_dto(&dashboard, config, None, &mut ScanCache::default(), None)
+    };
     let worker_log = snapshot
         .entries
         .iter()
@@ -240,6 +250,7 @@ fn canned_snapshot() -> QueueSnapshot {
     QueueSnapshot {
         check_instance: None,
         update_checks: vec![],
+        outcomes: Default::default(),
         entries: vec![alpha, beta, gamma, delta, epsilon, zeta, nine],
         reviews: vec![one, two, three, four, five, six, seven, eight],
         last_cycle_dispatch: Some(LastCycleDispatch {
@@ -383,6 +394,7 @@ fn canned_activity_snapshot(now: u64) -> QueueSnapshot {
     QueueSnapshot {
         check_instance: None,
         update_checks: vec![],
+        outcomes: Default::default(),
         entries: vec![e1, e2],
         reviews: vec![a, b, c, old],
         last_cycle_dispatch: None,
@@ -765,6 +777,7 @@ fn dashboard_rows_with_the_same_updated_at_render_the_same_age() {
     let snapshot = QueueSnapshot {
         check_instance: None,
         update_checks: vec![],
+        outcomes: Default::default(),
         entries: vec![one, two],
         reviews: vec![],
         last_cycle_dispatch: None,
@@ -1650,7 +1663,7 @@ fn activity_empty_range_link_and_form_round_trip() {
     assert!(html.contains("0 days"));
     assert!(html.contains("name=\"from\" value=\"2020-01-01\""));
     assert!(html.contains("name=\"to\" value=\"2020-01-31\""));
-    assert!(html.contains("/api/activity?from=2020-01-01&to=2020-01-31"));
+    assert!(html.contains("/api/activity?from=2020-01-01&amp;to=2020-01-31"));
     // Following the JSON link re-resolves to the same empty range.
     let href = html
         .split("/api/activity?")
@@ -1660,6 +1673,7 @@ fn activity_empty_range_link_and_form_round_trip() {
         .next()
         .expect("link end");
     let params: Vec<(String, String)> = href
+        .replace("&amp;", "&")
         .split('&')
         .filter_map(|pair| {
             let (k, v) = pair.split_once('=')?;
@@ -1669,7 +1683,10 @@ fn activity_empty_range_link_and_form_round_trip() {
     let relinked = ActivityQuery::from_query(&params);
     let (from, to) = resolve_activity_range(&relinked, now);
     assert_eq!(from, to);
-    assert_eq!(activity_stats(&snapshot, from, to, now).days, 0);
+    assert_eq!(
+        activity_stats(&snapshot, from, to, now, Default::default()).days,
+        0
+    );
     // A lone `from` in the future round-trips the same way:
     // the form leaves To blank and the link carries `from` only.
     let query = ActivityQuery {
@@ -1706,7 +1723,13 @@ fn activity_graph_breaks_on_undefined_days() {
     let now = 1_800_000_000;
     let snapshot = canned_activity_snapshot(now);
     let day0 = day_start(now);
-    let stats = activity_stats(&snapshot, day0 - 2 * DAY_SECS, day0 + DAY_SECS, now);
+    let stats = activity_stats(
+        &snapshot,
+        day0 - 2 * DAY_SECS,
+        day0 + DAY_SECS,
+        now,
+        Default::default(),
+    );
     let svg = freshcrab_ui::webui::render_activity_graph(&stats.per_day);
     assert!(svg.contains("<svg"));
     assert_eq!(svg.matches("role=\"img\"").count(), 3);
@@ -2128,4 +2151,532 @@ fn oversized_budget_pages_do_not_repeat_page_one() {
     assert_eq!(json["package_coverage"]["month"]["page"], usize::MAX);
     assert_eq!(json["package_totals"]["month"], serde_json::json!([]));
     assert_eq!(json["attribution_month"], serde_json::json!([]));
+}
+
+#[test]
+fn activity_distinguishes_identical_submissions_on_different_servers() {
+    let now = now_unix();
+    let mut snapshot = canned_activity_snapshot(now);
+    for url in ["https://first.example.org", "https://second.example.org"] {
+        snapshot.outcomes.submitted("foo", "alias", "7", now, url);
+    }
+    let cfg = canned_config();
+    let api = route_test(&get("/api/activity?range=7"), &snapshot, &cfg);
+    let data: serde_json::Value = serde_json::from_str(&api.body).unwrap();
+    let rows = data["cohort_rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    let html = route_test(&get("/activity?range=7"), &snapshot, &cfg);
+    let text = html.body.replace("<wbr>", "");
+    assert!(!api.body.contains("example.org"));
+    assert!(!text.contains("example.org"));
+    let mut ids: Vec<_> = snapshot
+        .outcomes
+        .obs_submits
+        .iter()
+        .map(|r| r.server.as_deref().unwrap())
+        .collect();
+    ids.sort_unstable();
+    assert_ne!(ids[0], ids[1]);
+    for (row, id) in rows.iter().zip(ids) {
+        assert_eq!(row["server_id"], id);
+        assert!(text.contains(&format!("Server {id}")));
+    }
+}
+
+#[test]
+fn named_takeover_of_unnamed_claim_appears_on_its_own_day() {
+    use freshcrab::observer::PinnedToday;
+
+    let dir = freshcrab::test_support::test_tempdir().unwrap();
+    let path = dir.path().join("queue.json");
+    let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+    let live = DryRun::new(false);
+    let today = day_start(1_800_000_000);
+    let started = today + 3600;
+    {
+        let _clock = PinnedToday::pin_at_instant(today - 3600);
+        queue
+            .add(
+                test_entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue
+            .claim_entry_for("foo", "", "worker-a", None, &live)
+            .unwrap();
+        queue.save(&live).unwrap();
+    }
+    let _clock = PinnedToday::pin_at_instant(started);
+    queue.load().unwrap();
+    let entry = queue.find("foo").unwrap();
+    assert!(entry.events.last().unwrap().next.is_none());
+    assert!(entry.lock.as_ref().unwrap().reclaimable(started));
+    queue
+        .claim_entry_for("foo", "", "worker-b", Some("run-b"), &live)
+        .unwrap();
+    queue.save(&live).unwrap();
+    queue.load().unwrap();
+    let pending = QueueSnapshot::from_queue_at(&queue, started);
+    let config = canned_config();
+    let get_stats = |snapshot| {
+        let response = route_test(&get("/api/activity?range=7"), snapshot, &config);
+        serde_json::from_str::<serde_json::Value>(&response.body).unwrap()
+    };
+    let _later = PinnedToday::pin_at_instant(started + 60);
+    queue.set_status("foo", "blocked", &live).unwrap();
+    queue.save(&live).unwrap();
+    queue.load().unwrap();
+    let snapshot = QueueSnapshot::from_queue_at(&queue, now_unix());
+    let stats = get_stats(&snapshot);
+    assert_eq!(stats["cohort_total"], 2);
+    assert_eq!(stats["updater"]["cancelled"], 1);
+    assert_eq!(stats["per_day"][5]["updater"]["cancelled"], 1);
+    assert_eq!(stats["cohort_rows"][0]["at"], today - 3600);
+    assert_eq!(stats["cohort_rows"][0]["state"], "cancelled");
+    assert_eq!(stats["updater"]["failed"], 1);
+    assert_eq!(stats["per_day"][6]["updater"]["failed"], 1);
+    assert_eq!(stats["cohort_rows"][1]["id"], "run-b");
+    assert_eq!(stats["cohort_rows"][1]["at"], started);
+    assert_eq!(get_stats(&pending)["updater"]["pending"], 1);
+    let day = day_key(today);
+    let html = route_test(
+        &get(&format!("/activity?from={day}&to={day}&sample=1-0")),
+        &snapshot,
+        &config,
+    );
+    assert!(html.body.contains("Run · Failed"));
+    assert!(html.body.contains("Unlabeled instance / foo / run-b"));
+    assert!(!html.body.contains("Run · Cancelled"));
+}
+
+#[test]
+fn activity_routes_use_published_day_across_midnight() {
+    let day = day_start(1_700_000_000);
+    let now = day + DAY_SECS - 1;
+    let mut snapshot = canned_activity_snapshot(now);
+    snapshot
+        .outcomes
+        .record_run("foo", "", "last", now, freshcrab::api::cohorts::Run::Ready);
+    let cfg = canned_config();
+    let api = route_test(&get("/api/activity?range=7"), &snapshot, &cfg);
+    let data: serde_json::Value = serde_json::from_str(&api.body).unwrap();
+    assert_eq!(data["to"], day_key(day));
+    assert_eq!(data["per_day"][6]["updater"]["ready"], 1);
+    let html = route_test(&get("/activity?range=7"), &snapshot, &cfg);
+    assert!(html.body.contains(&format!("to {})", day_key(day))));
+    assert!(html.body.contains("Unlabeled instance / foo / last"));
+}
+
+#[test]
+fn oversized_legacy_run_ids_keep_activity_responses_bounded_and_distinct() {
+    let now = 1_800_000_000;
+    let mut snapshot = canned_activity_snapshot(now);
+    let prefix = format!("{}{}", "🦀<&\"".repeat(16), "\"".repeat(16_384));
+    for i in 0..50 {
+        snapshot.outcomes.record_run(
+            "foo",
+            "",
+            &format!("{prefix}{i}"),
+            now - 50 + i,
+            freshcrab::api::cohorts::Run::Ready,
+        );
+    }
+    let stats = activity_stats(
+        &snapshot,
+        day_start(now - 50),
+        day_start(now) + DAY_SECS,
+        now,
+        Default::default(),
+    );
+    let json = serde_json::to_string(&stats).unwrap();
+    let html = render_activity(&snapshot, &ActivityQuery::default(), now);
+    assert!(
+        json.len() < 128 * 1024 && html.len() < 128 * 1024,
+        "JSON: {} bytes, HTML: {} bytes",
+        json.len(),
+        html.len()
+    );
+    let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let rows = json["cohort_rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 50);
+    let html = html.replace("<wbr>", "");
+    let mut seen = std::collections::HashSet::new();
+    for (i, row) in rows.iter().enumerate() {
+        let label = row["id"].as_str().unwrap();
+        assert!(label.starts_with("🦀<&\""));
+        assert!(label.chars().count() <= 128);
+        assert!(seen.insert(label));
+        assert!(html.contains(&escape_html(label)));
+        assert_eq!(snapshot.outcomes.runs[i].id, format!("{prefix}{i}"));
+    }
+}
+
+#[test]
+fn cohort_rows_keep_distinct_full_length_run_ids() {
+    let now = 1_800_000_000;
+    let mut snapshot = canned_activity_snapshot(now);
+    let ids = ["a", "b"].map(|suffix| format!("{}{suffix}", "x".repeat(299)));
+    for (i, id) in ids.iter().enumerate() {
+        snapshot.outcomes.record_run(
+            "<foo>",
+            "",
+            id,
+            now - 2 + i as u64,
+            freshcrab::api::cohorts::Run::Ready,
+        );
+    }
+    let stats = activity_stats(
+        &snapshot,
+        day_start(now - 2),
+        day_start(now) + DAY_SECS,
+        now,
+        Default::default(),
+    );
+    let json = serde_json::to_value(&stats).unwrap();
+    let html = cohorts::render(&stats).replace("<wbr>", "");
+    for (i, id) in ids.iter().enumerate() {
+        assert_eq!(json["cohort_rows"][i]["id"], *id);
+        assert!(html.contains(id));
+    }
+}
+
+#[test]
+fn historical_cohorts_share_range_graph_and_paginated_evidence() {
+    use freshcrab::api::cohorts::{Filing, Outcome, Run};
+    let now = 1_800_000_000;
+    let today = day_start(now);
+    let mut snapshot = canned_activity_snapshot(now);
+    let h = &mut snapshot.outcomes;
+    for (i, state) in [Filing::Accepted, Filing::Declined, Filing::Open]
+        .into_iter()
+        .enumerate()
+    {
+        h.obs_submits.push(Outcome {
+            server: None,
+            id: i.to_string(),
+            package: "<foo>".into(),
+            instance: "obs".into(),
+            state,
+            at: today - 1,
+        });
+    }
+    for i in 0..50 {
+        h.runs.push(Outcome {
+            server: None,
+            id: format!("run-{i}"),
+            instance: "".into(),
+            package: "foo".into(),
+            at: if i == 0 { today - 1 } else { today },
+            state: match i {
+                0 => Run::Ready,
+                1 | 2 => Run::Failed,
+                3 => Run::Unknown,
+                4 => Run::Cancelled,
+                _ => Run::Pending,
+            },
+        });
+    }
+    let from = today - DAY_SECS;
+    let stats = activity_stats(
+        &snapshot,
+        from,
+        today + DAY_SECS,
+        now,
+        freshcrab::api::cohorts::Page {
+            number: 2,
+            sample: None,
+        },
+    );
+    let json = serde_json::to_value(&stats).unwrap();
+    assert_eq!(json["outgoing_devel"]["accepted_pct"], 50.0);
+    assert_eq!(json["outgoing_devel"]["open"], 1);
+    assert_eq!(json["per_day"][0]["outgoing_devel"], json["outgoing_devel"]);
+    assert!(json["per_day"][1]["outgoing_devel"]["accepted_pct"].is_null());
+    assert_eq!(
+        json["updater"]["ready_pct"],
+        freshcrab::api::pct_or_none(1, 3).unwrap()
+    );
+    assert_eq!(json["updater"]["pending"], 45);
+    assert_eq!(json["cohort_total"], 53);
+    assert_eq!(json["cohort_rows"].as_array().unwrap().len(), 3);
+    let first = activity_stats(&snapshot, from, today + DAY_SECS, now, Default::default());
+    let first_html = cohorts::render(&first);
+    assert!(first_html.contains("&lt;foo&gt;"));
+    assert!(!first_html.contains("<foo>"));
+    let html = cohorts::render(&stats);
+    assert!(html.contains("50.0%"));
+    assert!(html.contains("Page 2 of 2"));
+    assert!(html.contains("<circle"));
+    let empty = activity_stats(&snapshot, from, from, now, Default::default());
+    let json = serde_json::to_value(&empty).unwrap();
+    assert_eq!(json["cohort_total"], 0);
+    assert!(json["updater"]["ready_pct"].is_null());
+    assert!(json["outgoing_devel"]["accepted_pct"].is_null());
+    assert!(cohorts::render(&empty).contains("Unavailable"));
+}
+
+#[test]
+fn activity_marks_undated_legacy_work_outside_the_rate() {
+    let today = day_start(1_800_000_000);
+    let mut snapshot = canned_activity_snapshot(today + 60);
+    snapshot.outcomes.coverage_start = Some(today - 2 * DAY_SECS);
+    snapshot
+        .outcomes
+        .unknown_start_days
+        .insert(today - DAY_SECS);
+    let stats = activity_stats(
+        &snapshot,
+        today - DAY_SECS,
+        today,
+        today + 60,
+        Default::default(),
+    );
+    assert!(cohorts::render(&stats).contains("Partial coverage · unknown run start"));
+}
+
+#[test]
+fn cohort_coverage_and_equal_rates_keep_both_markers_and_partial_evidence() {
+    use freshcrab::api::cohorts::{Filing, Run};
+    let today = day_start(1_800_000_000);
+    let mut snapshot = canned_activity_snapshot(today + 60);
+    let start = today - 2 * DAY_SECS + 3600;
+    let h = &mut snapshot.outcomes;
+    h.coverage_start = Some(start);
+    h.record_run("foo", "", "1", start, Run::Ready);
+    h.record_run("bar", "", "2", start, Run::Cancelled);
+    h.submitted("foo", "default", "7", start, "https://api.opensuse.org");
+    h.obs_submits[0].state = Filing::Accepted;
+    let stats = activity_stats(
+        &snapshot,
+        today - 3 * DAY_SECS,
+        today + DAY_SECS,
+        today + 60,
+        Default::default(),
+    );
+    let json = serde_json::to_value(&stats).unwrap();
+    let days = &json["per_day"];
+    assert_eq!(days[0]["cohort_coverage"], "uncovered");
+    assert_eq!(days[1]["cohort_coverage"], "partial");
+    assert_eq!(days[1]["updater"]["ready"], 1);
+    assert_eq!(days[2]["cohort_coverage"], "full");
+    assert_eq!(days[2]["updater"]["ready"], 0);
+    assert_eq!(days[3]["cohort_coverage"], "partial");
+    let html = cohorts::render(&stats);
+    assert!(html.contains("No coverage"));
+    assert!(html.contains("Partial coverage · Ready 100.0%"));
+    assert!(html.contains("Full coverage · Ready Unavailable (0 ready"));
+    assert!(html.contains("1 ready of 1 ready or failed attempts"));
+    assert!(html.contains("1 cancelled"));
+    let one = activity_stats(
+        &snapshot,
+        day_start(start),
+        day_start(start) + DAY_SECS,
+        today + 60,
+        Default::default(),
+    );
+    let svg = cohorts::render(&one);
+    assert_eq!(svg.matches("<svg ").count(), 2);
+    assert_eq!(svg.matches("<circle ").count(), 2);
+    assert!(svg.contains("Daily updater readiness"));
+    assert!(svg.contains("Daily devel acceptance"));
+}
+
+#[test]
+fn history_distinguishes_unlabeled_and_literal_default_runs() {
+    use freshcrab::api::cohorts::Run;
+    let now = day_start(1_800_000_000) + 3600;
+    let mut snapshot = canned_activity_snapshot(now);
+    for instance in ["default", ""] {
+        snapshot
+            .outcomes
+            .record_run("foo", instance, "same", now, Run::Ready);
+    }
+    let query = ActivityQuery::default();
+    let (from, to) = resolve_activity_range(&query, now);
+    let json = serde_json::to_value(activity_stats(&snapshot, from, to, now, query.page)).unwrap();
+    assert_eq!(json["updater"]["ready"], 2);
+    assert_eq!(json["cohort_rows"][0]["instance"], "");
+    assert_eq!(json["cohort_rows"][1]["instance"], "default");
+    let html = render_activity(&snapshot, &query, now);
+    assert!(html.contains("Unlabeled instance / foo / same"));
+    assert!(html.contains("default / foo / same"));
+}
+
+#[test]
+fn activity_json_link_tracks_the_effective_page() {
+    let now = 1_800_000_000;
+    let mut snapshot = canned_activity_snapshot(now);
+    let query = ActivityQuery::from_query(&[("page".into(), "999".into())]);
+    for i in 0..51 {
+        snapshot.outcomes.record_run(
+            "foo",
+            "",
+            &i.to_string(),
+            now,
+            freshcrab::api::cohorts::Run::Ready,
+        );
+        if i == 0 || i == 50 {
+            let html = render_activity(&snapshot, &query, now);
+            let href = html
+                .split_once("/api/activity?")
+                .unwrap()
+                .1
+                .split('"')
+                .next()
+                .unwrap();
+            assert!(!href.contains("page=999"));
+            assert_eq!(href.contains("page=2&amp;"), i == 50);
+            assert!(href.ends_with(&format!("sample={}-0", i + 1)));
+        }
+    }
+}
+
+#[test]
+fn cohort_middle_page_orders_only_its_slice_and_keeps_range_totals() {
+    use freshcrab::api::cohorts::Run;
+    let now = day_start(1_800_000_000) + 3600;
+    let mut snapshot = canned_activity_snapshot(now);
+    for i in (0..125).rev() {
+        let id = (i + 1).to_string();
+        if i % 2 == 0 {
+            snapshot
+                .outcomes
+                .record_run("foo", "", &id, now - 125 + i, Run::Ready);
+        } else {
+            snapshot.outcomes.submitted(
+                "foo",
+                "default",
+                &id,
+                now - 125 + i,
+                "https://api.opensuse.org",
+            );
+        }
+    }
+    let stats = activity_stats(
+        &snapshot,
+        day_start(now),
+        day_start(now) + DAY_SECS,
+        now,
+        freshcrab::api::cohorts::Page {
+            number: 2,
+            sample: None,
+        },
+    );
+    let json = serde_json::to_value(stats).unwrap();
+    assert_eq!(json["updater"]["ready"], 63);
+    assert_eq!(json["outgoing_devel"]["open"], 62);
+    let rows = json["cohort_rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 50);
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(row["id"], (i + 51).to_string());
+        assert_eq!(row["instance"], if i % 2 == 0 { "" } else { "default" });
+    }
+}
+
+#[test]
+fn cohort_day_links_pin_each_days_membership_including_empty_days() {
+    use freshcrab::api::cohorts::Run;
+    let now = 1_800_000_000;
+    let today = day_start(now);
+    let yesterday = today - DAY_SECS;
+    let mut snapshot = canned_activity_snapshot(now);
+    let h = &mut snapshot.outcomes;
+    h.coverage_start = Some(yesterday - DAY_SECS);
+    for (id, at) in [("1", yesterday - 1), ("2", yesterday + 30)] {
+        h.record_run("foo", "", id, at, Run::Ready);
+        h.submitted("foo", "", id, at, "https://api.opensuse.org");
+    }
+    let pinned = ActivityQuery::from_query(&[("sample".into(), "2-2".into())]);
+    let html = render_activity(&snapshot, &pinned, now);
+    for (day, expected) in [(yesterday, 1), (today, 0)] {
+        let date = day_key(day);
+        let href = html
+            .split_once(&format!("#history\">{date}</a>"))
+            .unwrap()
+            .0
+            .rsplit_once("href=\"/activity?")
+            .unwrap()
+            .1
+            .replace("&amp;", "&");
+        let query = ActivityQuery::from_query(&parse_query(&href));
+        let (from, to) = resolve_activity_range(&query, now);
+        assert_eq!((from, to), (day, day + DAY_SECS));
+        let later = day.to_string();
+        snapshot
+            .outcomes
+            .record_run("foo", "", &later, day, Run::Failed);
+        snapshot
+            .outcomes
+            .submitted("foo", "", &later, day, "https://api.opensuse.org");
+        let stats = activity_stats(&snapshot, from, to, now, query.page);
+        let json = serde_json::to_value(stats).unwrap();
+        assert_eq!(json["cohort_total"], 2 * expected);
+        assert_eq!(json["updater"]["ready"], expected);
+        assert_eq!(json["outgoing_devel"]["open"], expected);
+        assert_eq!(json["cohort_sample"], format!("{expected}-{expected}"));
+    }
+}
+
+#[test]
+fn cohort_page_links_pin_membership_across_appends() {
+    use freshcrab::api::cohorts::Run;
+    let now = 1_800_000_000;
+    let mut snapshot = canned_activity_snapshot(now);
+    for i in 0..49 {
+        snapshot
+            .outcomes
+            .record_run("foo", "", &i.to_string(), now - 10, Run::Pending);
+    }
+    snapshot
+        .outcomes
+        .submitted("one", "default", "101", now - 3, "https://api.opensuse.org");
+    snapshot
+        .outcomes
+        .submitted("two", "default", "102", now - 2, "https://api.opensuse.org");
+    let first = render_activity(&snapshot, &ActivityQuery::default(), now);
+    assert!(first.contains("default / one / 101"));
+    assert!(!first.contains("default / two / 102"));
+    assert!(first.contains("page=2&amp;sample=49-2#history"));
+    let href = first
+        .split_once("/api/activity?")
+        .unwrap()
+        .1
+        .split('"')
+        .next()
+        .unwrap();
+    let pinned = ActivityQuery::from_query(&parse_query(&href.replace("&amp;", "&")));
+    snapshot
+        .outcomes
+        .record_run("foo", "", "later", now - 5, Run::Pending);
+    snapshot.outcomes.submitted(
+        "three",
+        "default",
+        "103",
+        now - 7,
+        "https://api.opensuse.org",
+    );
+    let (from, to) = resolve_activity_range(&pinned, now);
+    let json = serde_json::to_value(activity_stats(&snapshot, from, to, now, pinned.page)).unwrap();
+    assert_eq!(json["cohort_total"], 51);
+    assert_eq!(json["cohort_rows"][49]["id"], "101");
+    let query = ActivityQuery::from_query(&[
+        ("page".into(), "2".into()),
+        ("sample".into(), "49-2".into()),
+    ]);
+    let second = render_activity(&snapshot, &query, now);
+    assert!(second.contains("default / two / 102"));
+    assert!(!second.contains("default / one / 101"));
+    assert!(second.contains("page=1&amp;sample=49-2#history"));
+    assert!(second.contains("&amp;page=2&amp;sample=49-2"));
+    let (from, to) = resolve_activity_range(&query, now);
+    let json = serde_json::to_value(activity_stats(&snapshot, from, to, now, query.page)).unwrap();
+    assert_eq!(json["cohort_total"], 51);
+    assert_eq!(json["cohort_sample"], "49-2");
+    assert_eq!(json["cohort_rows"][0]["id"], "102");
+    // The sample caps the prefix, not its identities.
+    snapshot.outcomes.obs_submits.swap(1, 2);
+    let rows = serde_json::to_value(activity_stats(&snapshot, from, to, now, query.page)).unwrap();
+    assert_eq!(rows["cohort_sample"], "49-2");
+    assert_eq!(rows["cohort_rows"][0]["id"], "101");
 }

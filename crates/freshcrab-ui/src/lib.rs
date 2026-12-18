@@ -392,7 +392,11 @@ impl std::fmt::Display for StateError {
 /// a compatible second value render as live state. Only a
 /// body with no readable `api_version` at all is unreachable.
 pub fn fetch_state(daemon: &DaemonUrl) -> Result<StateDto, StateError> {
-    let response = daemon_request(daemon, "GET", "/api/state", None, &[], false)
+    fetch_state_at(daemon, "/api/state")
+}
+
+fn fetch_state_at(daemon: &DaemonUrl, target: &str) -> Result<StateDto, StateError> {
+    let response = daemon_request(daemon, "GET", target, None, &[], false)
         .map_err(|e| StateError::Unreachable(e.to_string()))?;
     if response.status != 200 {
         return Err(StateError::Unreachable(format!(
@@ -591,6 +595,7 @@ pub fn fetch_entry_view(
 pub struct UiServer {
     pub daemon: DaemonUrl,
     cached: Option<StateDto>,
+    cached_target: String,
 }
 
 impl UiServer {
@@ -598,6 +603,7 @@ impl UiServer {
         Self {
             daemon,
             cached: None,
+            cached_target: String::new(),
         }
     }
 
@@ -618,8 +624,18 @@ impl UiServer {
         if request.method != "GET" {
             return RawResponse::from_response(&Response::method_not_allowed(false));
         }
-        match fetch_state(&self.daemon) {
+        let mut target = "/api/state".to_owned();
+        if request.path == "/activity" {
+            target.push_str("?include=activity");
+            for (key, value) in &request.query {
+                if matches!(key.as_str(), "range" | "from" | "to" | "sample" | "page") {
+                    target.push_str(&format!("&{key}={}", encode_query_value(value)));
+                }
+            }
+        }
+        match fetch_state_at(&self.daemon, &target) {
             Ok(state) => {
+                self.cached_target = target;
                 self.cached = Some(state.clone());
                 RawResponse::from_response(&self.render(request, &state, None))
             }
@@ -631,7 +647,11 @@ impl UiServer {
                 let last = self.cached.as_ref().map(|state| state.snapshot.snapshot_at);
                 RawResponse::from_response(&unreachable_page(&self.daemon, &error, last))
             }
-            Err(error) => match &self.cached {
+            Err(error) => match self.cached.as_ref().filter(|state| {
+                request.path != "/activity"
+                    || target == self.cached_target
+                    || (self.cached_target == "/api/state" && state.activity.is_none())
+            }) {
                 Some(state) => {
                     let banner = format!(
                         "<p><mark>Warning</mark> Daemon unreachable at {} ({}) — showing the stale last known state, snapshot at {}.</p>\n",
@@ -639,7 +659,7 @@ impl UiServer {
                         escape_html(&error.to_string()),
                         state.snapshot.snapshot_at
                     );
-                    RawResponse::from_response(&self.render(request, &state.clone(), Some(&banner)))
+                    RawResponse::from_response(&self.render(request, state, Some(&banner)))
                 }
                 None => RawResponse::from_response(&unreachable_page(&self.daemon, &error, None)),
             },

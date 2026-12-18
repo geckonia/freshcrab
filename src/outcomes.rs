@@ -23,7 +23,7 @@ fn server_id(url: &str) -> Option<String> {
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum Run {
+pub enum Run {
     Pending,
     Ready,
     Failed,
@@ -35,7 +35,7 @@ pub(crate) enum Run {
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum Filing {
+pub enum Filing {
     Open,
     Accepted,
     Declined,
@@ -47,7 +47,7 @@ pub(crate) enum Filing {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-pub(crate) struct Outcome<T> {
+pub struct Outcome<T> {
     pub instance: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server: Option<String>,
@@ -60,7 +60,7 @@ pub(crate) struct Outcome<T> {
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
-pub(crate) struct Outcomes {
+pub struct Outcomes {
     pub coverage_start: Option<u64>,
     pub runs: Vec<Outcome<Run>>,
     // The forge is part of the namespace: only OBS creates direct devel SRs.

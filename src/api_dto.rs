@@ -109,6 +109,9 @@ pub const API_VERSION: u32 = 3;
 /// the state DTO, so unseeded is 503.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StateDto {
+    /// Only requested by the activity page; never ship the raw outcome ledger.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity: Option<crate::api::ActivityStats>,
     /// Always [`API_VERSION`] as served; the UI refuses a shape
     /// it does not understand.
     pub api_version: u32,
