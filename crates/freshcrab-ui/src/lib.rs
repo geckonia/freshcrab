@@ -402,9 +402,9 @@ pub fn fetch_state(daemon: &DaemonUrl) -> Result<StateDto, StateError> {
             "daemon state is not readable: no api_version".to_string(),
         ));
     };
-    if probe.duplicate_api_version || api_version.as_u64() != Some(u64::from(API_VERSION)) {
+    if probe.duplicate_api_version || *api_version != ApiVersion::U64(u64::from(API_VERSION)) {
         return Err(StateError::VersionMismatch {
-            daemon_api: render_api_version(api_version),
+            daemon_api: api_version.render(),
             daemon_version: probe
                 .daemon_version
                 .as_deref()
@@ -432,9 +432,42 @@ pub fn fetch_state(daemon: &DaemonUrl) -> Result<StateDto, StateError> {
 /// retyped, or repeated included — is skipped or read only
 /// for the mismatch message, never masking the verdict.
 struct ApiVersionProbe {
-    api_version: Option<serde_json::Value>,
+    api_version: Option<ApiVersion>,
     duplicate_api_version: bool,
     daemon_version: Option<String>,
+}
+
+/// A captured `api_version` value, read from its raw JSON text:
+/// the exact `u64` when it is one, otherwise a bounded render
+/// for the mismatch message. Capturing raw text (never a
+/// materialized `Value`) means a compound or deeply nested
+/// value cannot fail the probe and mask the verdict as
+/// unreachable — the same reason other fields are skipped
+/// with `IgnoredAny`.
+#[derive(PartialEq)]
+enum ApiVersion {
+    U64(u64),
+    Other(String),
+}
+
+impl ApiVersion {
+    fn from_raw(raw: &str) -> Self {
+        let raw = raw.trim();
+        if let Ok(value) = raw.parse::<u64>() {
+            return ApiVersion::U64(value);
+        }
+        if raw.starts_with('[') || raw.starts_with('{') {
+            return ApiVersion::Other("non-numeric".to_string());
+        }
+        ApiVersion::Other(raw.chars().take(64).collect())
+    }
+
+    fn render(&self) -> String {
+        match self {
+            ApiVersion::U64(value) => value.to_string(),
+            ApiVersion::Other(rendered) => rendered.clone(),
+        }
+    }
 }
 
 impl<'de> serde::Deserialize<'de> for ApiVersionProbe {
@@ -460,20 +493,32 @@ impl<'de> serde::Deserialize<'de> for ApiVersionProbe {
                     duplicate_api_version: false,
                     daemon_version: None,
                 };
-                while let Some(key) = map.next_key::<String>()? {
+                while let Some(raw_key) = map.next_key::<&serde_json::value::RawValue>()? {
+                    // Keys are captured raw like the values: an
+                    // undecodable key (a lone-surrogate escape is
+                    // valid JSON grammar) cannot be either probe
+                    // field, both pure ASCII, so it is skipped as
+                    // an other field instead of failing the probe
+                    // and masking the verdict as unreachable.
+                    let key = serde_json::from_str::<String>(raw_key.get()).unwrap_or_default();
                     match key.as_str() {
                         "api_version" => {
-                            let value = map.next_value::<serde_json::Value>()?;
+                            let raw = map.next_value::<&serde_json::value::RawValue>()?;
                             if probe.api_version.is_some() {
                                 probe.duplicate_api_version = true;
                             } else {
-                                probe.api_version = Some(value);
+                                probe.api_version = Some(ApiVersion::from_raw(raw.get()));
                             }
                         }
                         "daemon_version" => {
-                            let value = map.next_value::<serde_json::Value>()?;
+                            let raw = map.next_value::<&serde_json::value::RawValue>()?;
                             if probe.daemon_version.is_none() {
-                                probe.daemon_version = value.as_str().map(str::to_string);
+                                // Only a readable string names the
+                                // daemon in the message; a retyped,
+                                // nested, or undecodable value is
+                                // skipped, never masking the verdict.
+                                probe.daemon_version =
+                                    serde_json::from_str::<String>(raw.get()).ok();
                             }
                         }
                         _ => {
@@ -486,16 +531,6 @@ impl<'de> serde::Deserialize<'de> for ApiVersionProbe {
         }
 
         deserializer.deserialize_map(ProbeVisitor)
-    }
-}
-
-/// Render a mismatched `api_version` for the 503 page, bounded:
-/// the value is daemon-controlled, so a huge string or a
-/// nested shape must not bloat the page.
-fn render_api_version(value: &serde_json::Value) -> String {
-    match value {
-        serde_json::Value::Array(_) | serde_json::Value::Object(_) => "non-numeric".to_string(),
-        _ => value.to_string().chars().take(64).collect(),
     }
 }
 
