@@ -136,14 +136,7 @@ fn with_validator_views_versions(
 }
 
 fn obs_with_creds(http: &FakeHttpClient) -> ObsClient<'_> {
-    ObsClient::with_credentials(
-        http,
-        Credentials::Basic {
-            username: "scarabeus_iv".to_string(),
-            password: "secret".to_string(),
-        },
-    )
-    .unwrap()
+    freshcrab::test_support::test_obs_client_as(http, "scarabeus_iv")
 }
 
 #[test]

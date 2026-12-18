@@ -454,8 +454,6 @@ mod tests {
 
     #[test]
     fn resolve_maintainer_scope_intersects_with_factory() {
-        use geectl::auth::Credentials;
-        use geectl::obs::ObsClient;
         let http = crate::http::FakeHttpClient::new()
             .with(
                 "https://api.opensuse.org/group",
@@ -477,14 +475,7 @@ mod tests {
                 "https://api.opensuse.org/source/openSUSE:Factory",
                 "<directory><entry name=\"foo\"/></directory>",
             );
-        let obs = ObsClient::with_credentials(
-            &http,
-            Credentials::Basic {
-                username: "bob".to_string(),
-                password: "secret".to_string(),
-            },
-        )
-        .unwrap();
+        let obs = crate::test_support::test_obs_client_as(&http, "bob");
         let factory = crate::factory::FactoryClient::new(&obs);
         // `outside` is maintained but not in Factory: the scope
         // keeps only what the sweep can check. No Gitea client
@@ -520,8 +511,6 @@ mod tests {
     /// caller threaded in, not the no-token wording.
     #[test]
     fn maintainer_scope_build_error_beats_no_token_wording() {
-        use geectl::auth::Credentials;
-        use geectl::obs::ObsClient;
         let http = crate::http::FakeHttpClient::new()
             .with(
                 "https://api.opensuse.org/group",
@@ -543,14 +532,7 @@ mod tests {
                 "https://api.opensuse.org/source/openSUSE:Factory",
                 "<directory><entry name=\"foo\"/></directory>",
             );
-        let obs = ObsClient::with_credentials(
-            &http,
-            Credentials::Basic {
-                username: "bob".to_string(),
-                password: "secret".to_string(),
-            },
-        )
-        .unwrap();
+        let obs = crate::test_support::test_obs_client_as(&http, "bob");
         let factory = crate::factory::FactoryClient::new(&obs);
         let (scope, _) = resolve_maintainer_scope(
             &factory,
@@ -586,7 +568,6 @@ mod tests {
         use crate::http::FakeHttpClient;
         use geectl::auth::Credentials;
         use geectl::gitea::GiteaClient;
-        use geectl::obs::ObsClient;
         let http = FakeHttpClient::new()
             .with(
                 "https://api.opensuse.org/group",
@@ -616,14 +597,7 @@ mod tests {
                 "https://src.opensuse.org/api/v1/repos/devel:bar/bar/raw/_maintainership.json",
                 r#"{"header": {"document": "obs-maintainers", "version": "1.0"}, "project": {"users": [], "groups": []}, "packages": {"bar": {"users": ["bob"], "groups": []}}}"#,
             );
-        let obs = ObsClient::with_credentials(
-            &http,
-            Credentials::Basic {
-                username: "bob".to_string(),
-                password: "secret".to_string(),
-            },
-        )
-        .unwrap();
+        let obs = crate::test_support::test_obs_client_as(&http, "bob");
         let gitea = GiteaClient::with_base(
             &http,
             "https://src.opensuse.org",
@@ -647,7 +621,6 @@ mod tests {
         use crate::http::FakeHttpClient;
         use geectl::auth::Credentials;
         use geectl::gitea::GiteaClient;
-        use geectl::obs::ObsClient;
         let http = FakeHttpClient::new()
             .with(
                 "https://api.opensuse.org/group",
@@ -674,14 +647,7 @@ mod tests {
                 500,
                 "boom",
             );
-        let obs = ObsClient::with_credentials(
-            &http,
-            Credentials::Basic {
-                username: "bob".to_string(),
-                password: "secret".to_string(),
-            },
-        )
-        .unwrap();
+        let obs = crate::test_support::test_obs_client_as(&http, "bob");
         let gitea = GiteaClient::with_base(
             &http,
             "https://src.opensuse.org",
@@ -707,7 +673,6 @@ mod tests {
         use crate::http::FakeHttpClient;
         use geectl::auth::Credentials;
         use geectl::gitea::GiteaClient;
-        use geectl::obs::ObsClient;
         let http = FakeHttpClient::new()
             .with(
                 "https://api.opensuse.org/group",
@@ -741,14 +706,7 @@ mod tests {
                 "https://api.opensuse.org/group/team",
                 "<group name=\"team\"><person userid=\"bob\"/></group>",
             );
-        let obs = ObsClient::with_credentials(
-            &http,
-            Credentials::Basic {
-                username: "bob".to_string(),
-                password: "secret".to_string(),
-            },
-        )
-        .unwrap();
+        let obs = crate::test_support::test_obs_client_as(&http, "bob");
         let gitea = GiteaClient::with_base(
             &http,
             "https://src.opensuse.org",
@@ -773,7 +731,6 @@ mod tests {
         use crate::http::FakeHttpClient;
         use geectl::auth::Credentials;
         use geectl::gitea::GiteaClient;
-        use geectl::obs::ObsClient;
         let http = FakeHttpClient::new()
             .with(
                 "https://api.opensuse.org/group",
@@ -795,14 +752,7 @@ mod tests {
                 "https://api.opensuse.org/source/devel:bar/_meta",
                 "<project name=\"devel:bar\"><title>devel:bar</title><scmsync>https://src.opensuse.org/onlyone</scmsync></project>",
             );
-        let obs = ObsClient::with_credentials(
-            &http,
-            Credentials::Basic {
-                username: "bob".to_string(),
-                password: "secret".to_string(),
-            },
-        )
-        .unwrap();
+        let obs = crate::test_support::test_obs_client_as(&http, "bob");
         let gitea = GiteaClient::with_base(
             &http,
             "https://src.opensuse.org",
@@ -832,7 +782,6 @@ mod tests {
         use crate::http::FakeHttpClient;
         use geectl::auth::Credentials;
         use geectl::gitea::GiteaClient;
-        use geectl::obs::ObsClient;
         let http = FakeHttpClient::new()
             .with(
                 "https://api.opensuse.org/group",
@@ -855,14 +804,7 @@ mod tests {
                 500,
                 "boom",
             );
-        let obs = ObsClient::with_credentials(
-            &http,
-            Credentials::Basic {
-                username: "bob".to_string(),
-                password: "secret".to_string(),
-            },
-        )
-        .unwrap();
+        let obs = crate::test_support::test_obs_client_as(&http, "bob");
         let gitea = GiteaClient::with_base(
             &http,
             "https://src.opensuse.org",
@@ -887,7 +829,6 @@ mod tests {
         use crate::http::FakeHttpClient;
         use geectl::auth::Credentials;
         use geectl::gitea::GiteaClient;
-        use geectl::obs::ObsClient;
         let http = FakeHttpClient::new()
             .with(
                 "https://api.opensuse.org/group",
@@ -909,14 +850,7 @@ mod tests {
                 "https://api.opensuse.org/source/devel:bar/_meta",
                 "<project name=\"devel:bar\"><title>devel:bar</title><scmsync>https://src.opensuse.org/devel:bar/bar</scmsync></project>",
             );
-        let obs = ObsClient::with_credentials(
-            &http,
-            Credentials::Basic {
-                username: "bob".to_string(),
-                password: "secret".to_string(),
-            },
-        )
-        .unwrap();
+        let obs = crate::test_support::test_obs_client_as(&http, "bob");
         let gitea = GiteaClient::with_base(
             &http,
             "https://other.example.com",
@@ -947,7 +881,6 @@ mod tests {
         use crate::http::FakeHttpClient;
         use geectl::auth::Credentials;
         use geectl::gitea::GiteaClient;
-        use geectl::obs::ObsClient;
         let http = FakeHttpClient::new()
             .with(
                 "https://api.opensuse.org/group",
@@ -977,14 +910,7 @@ mod tests {
                 "https://src.opensuse.org/api/v1/repos/devel:bar/bar/raw/_maintainership.json",
                 r#"{"header": {"document": "obs-maintainers", "version": "1.0"}, "project": {"users": [], "groups": []}, "packages": {"bar": {"users": ["bob"], "groups": []}}}"#,
             );
-        let obs = ObsClient::with_credentials(
-            &http,
-            Credentials::Basic {
-                username: "bob".to_string(),
-                password: "secret".to_string(),
-            },
-        )
-        .unwrap();
+        let obs = crate::test_support::test_obs_client_as(&http, "bob");
         let gitea = GiteaClient::with_base(
             &http,
             "https://src.opensuse.org",
@@ -1012,7 +938,6 @@ mod tests {
         use crate::http::FakeHttpClient;
         use geectl::auth::Credentials;
         use geectl::gitea::GiteaClient;
-        use geectl::obs::ObsClient;
         let http = FakeHttpClient::new()
             .with(
                 "https://api.opensuse.org/group",
@@ -1034,14 +959,7 @@ mod tests {
                 "https://api.opensuse.org/source/devel:bar/_meta",
                 "<project name=\"devel:bar\"><title>devel:bar</title><scmsync>http://src.opensuse.org:80/devel:bar/bar</scmsync></project>",
             );
-        let obs = ObsClient::with_credentials(
-            &http,
-            Credentials::Basic {
-                username: "bob".to_string(),
-                password: "secret".to_string(),
-            },
-        )
-        .unwrap();
+        let obs = crate::test_support::test_obs_client_as(&http, "bob");
         let gitea = GiteaClient::with_base(
             &http,
             "https://src.opensuse.org",
@@ -1087,7 +1005,6 @@ mod tests {
         use crate::http::FakeHttpClient;
         use geectl::auth::Credentials;
         use geectl::gitea::GiteaClient;
-        use geectl::obs::ObsClient;
         let http = FakeHttpClient::new()
             .with(
                 "https://api.opensuse.org/group",
@@ -1117,14 +1034,7 @@ mod tests {
                 "https://src.opensuse.org/api/v1/repos/devel:bar/bar/raw/_maintainership.json",
                 r#"{"header": {"document": "obs-maintainers", "version": "1.0"}, "project": {"users": [], "groups": []}, "packages": {"bar": {"users": ["bob"], "groups": []}}}"#,
             );
-        let obs = ObsClient::with_credentials(
-            &http,
-            Credentials::Basic {
-                username: "bob".to_string(),
-                password: "secret".to_string(),
-            },
-        )
-        .unwrap();
+        let obs = crate::test_support::test_obs_client_as(&http, "bob");
         let gitea = GiteaClient::with_base(
             &http,
             "https://src.opensuse.org",
@@ -1148,7 +1058,6 @@ mod tests {
         use crate::http::FakeHttpClient;
         use geectl::auth::Credentials;
         use geectl::gitea::GiteaClient;
-        use geectl::obs::ObsClient;
         let http = FakeHttpClient::new()
             .with(
                 "https://api.opensuse.org/group",
@@ -1178,14 +1087,7 @@ mod tests {
                 "https://src.opensuse.org/api/v1/repos/devel:bar/bar/raw/_maintainership.json",
                 r#"{"header": {"document": "obs-maintainers", "version": "1.0"}, "project": {"users": [], "groups": []}, "packages": {"bar": {"users": ["bob"], "groups": []}, "other": {"users": [], "groups": ["missing"]}}}"#,
             );
-        let obs = ObsClient::with_credentials(
-            &http,
-            Credentials::Basic {
-                username: "bob".to_string(),
-                password: "secret".to_string(),
-            },
-        )
-        .unwrap();
+        let obs = crate::test_support::test_obs_client_as(&http, "bob");
         let gitea = GiteaClient::with_base(
             &http,
             "https://src.opensuse.org",
@@ -1210,7 +1112,6 @@ mod tests {
         use crate::http::FakeHttpClient;
         use geectl::auth::Credentials;
         use geectl::gitea::GiteaClient;
-        use geectl::obs::ObsClient;
         let http = FakeHttpClient::new()
             .with(
                 "https://api.opensuse.org/group",
@@ -1240,14 +1141,7 @@ mod tests {
                 "https://src.opensuse.org/api/v1/repos/devel:bar/bar/raw/_maintainership.json",
                 r#"{"header": {"document": "obs-maintainers", "version": "1.0"}, "project": {"users": [], "groups": []}, "packages": {"bar": {"users": ["bob"], "groups": []}, "other": {"users": ["bob"], "groups": []}}}"#,
             );
-        let obs = ObsClient::with_credentials(
-            &http,
-            Credentials::Basic {
-                username: "bob".to_string(),
-                password: "secret".to_string(),
-            },
-        )
-        .unwrap();
+        let obs = crate::test_support::test_obs_client_as(&http, "bob");
         let gitea = GiteaClient::with_base(
             &http,
             "https://src.opensuse.org",
@@ -1271,7 +1165,6 @@ mod tests {
         use crate::http::FakeHttpClient;
         use geectl::auth::Credentials;
         use geectl::gitea::GiteaClient;
-        use geectl::obs::ObsClient;
         let http = FakeHttpClient::new()
             .with(
                 "https://api.opensuse.org/group",
@@ -1301,14 +1194,7 @@ mod tests {
                 "https://src.opensuse.org/api/v1/repos/devel:bar/bar/raw/_maintainership.json",
                 r#"{"header": {"document": "obs-maintainers", "version": "1.0"}, "project": {"users": [], "groups": []}, "packages": {"new": {"users": ["bob"], "groups": []}}}"#,
             );
-        let obs = ObsClient::with_credentials(
-            &http,
-            Credentials::Basic {
-                username: "bob".to_string(),
-                password: "x".to_string(),
-            },
-        )
-        .unwrap();
+        let obs = crate::test_support::test_obs_client_as(&http, "bob");
         let gitea = GiteaClient::with_base(
             &http,
             "https://src.opensuse.org",
@@ -1334,7 +1220,6 @@ mod tests {
         use crate::http::FakeHttpClient;
         use geectl::auth::Credentials;
         use geectl::gitea::GiteaClient;
-        use geectl::obs::ObsClient;
         let http = FakeHttpClient::new()
             .with(
                 "https://api.opensuse.org/group",
@@ -1380,14 +1265,7 @@ mod tests {
                 "https://src.opensuse.org/api/v1/repos/devel:bar/two/raw/_maintainership.json",
                 r#"{"header": {"document": "obs-maintainers", "version": "1.0"}, "project": {"users": [], "groups": []}, "packages": {"bar2": {"users": ["bob"], "groups": []}}}"#,
             );
-        let obs = ObsClient::with_credentials(
-            &http,
-            Credentials::Basic {
-                username: "bob".to_string(),
-                password: "x".to_string(),
-            },
-        )
-        .unwrap();
+        let obs = crate::test_support::test_obs_client_as(&http, "bob");
         let gitea = GiteaClient::with_base(
             &http,
             "https://src.opensuse.org",
@@ -1412,7 +1290,6 @@ mod tests {
         use crate::http::FakeHttpClient;
         use geectl::auth::Credentials;
         use geectl::gitea::GiteaClient;
-        use geectl::obs::ObsClient;
         let http = FakeHttpClient::new()
             .with(
                 "https://api.opensuse.org/group",
@@ -1451,14 +1328,7 @@ mod tests {
                 500,
                 "boom",
             );
-        let obs = ObsClient::with_credentials(
-            &http,
-            Credentials::Basic {
-                username: "bob".to_string(),
-                password: "x".to_string(),
-            },
-        )
-        .unwrap();
+        let obs = crate::test_support::test_obs_client_as(&http, "bob");
         let gitea = GiteaClient::with_base(
             &http,
             "https://src.opensuse.org",
@@ -1484,7 +1354,6 @@ mod tests {
         use crate::http::FakeHttpClient;
         use geectl::auth::Credentials;
         use geectl::gitea::GiteaClient;
-        use geectl::obs::ObsClient;
         let http = FakeHttpClient::new()
             .with(
                 "https://api.opensuse.org/group",
@@ -1506,14 +1375,7 @@ mod tests {
                 "https://api.opensuse.org/source/devel:bar/_meta",
                 "<project name=\"devel:bar\"><title>devel:bar</title><scmsync>https://user:secret@src.opensuse.org/onlyone?token=abc123</scmsync></project>",
             );
-        let obs = ObsClient::with_credentials(
-            &http,
-            Credentials::Basic {
-                username: "bob".to_string(),
-                password: "x".to_string(),
-            },
-        )
-        .unwrap();
+        let obs = crate::test_support::test_obs_client_as(&http, "bob");
         let gitea = GiteaClient::with_base(
             &http,
             "https://src.opensuse.org",
@@ -1549,7 +1411,6 @@ mod tests {
         use crate::http::FakeHttpClient;
         use geectl::auth::Credentials;
         use geectl::gitea::GiteaClient;
-        use geectl::obs::ObsClient;
         let http = FakeHttpClient::new()
             .with(
                 "https://api.opensuse.org/group",
@@ -1579,14 +1440,7 @@ mod tests {
                 "https://api.opensuse.org/source/devel:bar/bar1/_scmsync.obsinfo",
                 "mtime: 1774534342\ncommit: abcdef1234567890abcdef1234567890abcdef12\nurl: https://user:secret@src.opensuse.org/onlyone?token=abc123\nrevision: 345ba614c05cdf125665cd2733c7ba3873b9a9a9d9f46efdad002e3844e3bbf2\n",
             );
-        let obs = ObsClient::with_credentials(
-            &http,
-            Credentials::Basic {
-                username: "bob".to_string(),
-                password: "x".to_string(),
-            },
-        )
-        .unwrap();
+        let obs = crate::test_support::test_obs_client_as(&http, "bob");
         let gitea = GiteaClient::with_base(
             &http,
             "https://src.opensuse.org",
