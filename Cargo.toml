@@ -12,7 +12,7 @@ version = "0.1.5"
 [package]
 name = "freshcrab"
 version.workspace = true
-edition = "2021"
+edition = "2024"
 # Inherited from the geectl dependency: cargo enforces a dependency's
 # rust-version, so the MSRV job would fail on anything below geectl's
 # 1.99.1.
