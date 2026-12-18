@@ -96,7 +96,7 @@ use std::collections::BTreeSet;
 /// cannot mask a mismatch as an unreachable daemon. A
 /// repeated `api_version` is a mismatch too: the probe
 /// rejects the duplicate rather than collapsing it last-wins.
-pub const API_VERSION: u32 = 2;
+pub const API_VERSION: u32 = 3;
 
 /// The published state as one DTO: what `GET /api/state`
 /// serves and what the UI renders every page from. Per-entry
@@ -122,6 +122,7 @@ pub struct StateDto {
     pub poll: Option<PollSummary>,
     pub config_view: ConfigViewDto,
     pub instances: InstancesDto,
+    pub tool_metrics: ToolMetricsDto,
 }
 
 /// The queue-store snapshot half of the published state: the
@@ -297,6 +298,49 @@ pub struct InstancesDto {
     /// scan has succeeded, including last-good after a failed
     /// rescan.
     pub warning: Option<String>,
+}
+
+/// Tool counters for the dashboard: geectl's process-wide
+/// counters at publish time, and the rpmcrab counters summed
+/// over the completions the daemon has collected. `rpmcrab`
+/// is `None` until a collected completion reports them:
+/// rpmcrab runs in the worker, so the daemon only sees the
+/// counts a completion carries.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolMetricsDto {
+    pub geectl: GeectlMetricsDto,
+    pub rpmcrab: Option<RpmcrabMetricsDto>,
+}
+
+/// The geectl counters, mirroring `geectl::metrics::snapshot()`
+/// field for field so no geectl type crosses the wire.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GeectlMetricsDto {
+    pub http_requests: u64,
+    pub http_retries: u64,
+    pub http_errors: u64,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+}
+
+/// The rpmcrab counters, in the `summary.metrics` shape
+/// `rpmcrab --format json` reports: a completion carries the
+/// object verbatim, and the daemon serves the sum over the
+/// completions it collected. Unknown or missing fields fail
+/// the completion read, like the other nested completion
+/// shapes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RpmcrabMetricsDto {
+    pub checks_run: u64,
+    pub checks_skipped: u64,
+    pub packages_parsed: u64,
+    pub specfiles_parsed: u64,
+    pub parse_failures: u64,
+    pub findings_error: u64,
+    pub findings_warning: u64,
+    pub findings_info: u64,
+    pub findings_filtered: u64,
 }
 
 /// One worker-activity report, owned: the in-process event

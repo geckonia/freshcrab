@@ -47,6 +47,7 @@ fn state_json(api_version: u32) -> String {
         }),
         cycle: CycleStatus::default(),
         poll: None,
+        tool_metrics: freshcrab::api_dto::ToolMetricsDto::default(),
     };
     let mut dto = state_dto(
         &dashboard,

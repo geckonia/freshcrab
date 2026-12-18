@@ -185,6 +185,26 @@ mod tests {
                 ])),
                 warning: None,
             },
+            tool_metrics: ToolMetricsDto {
+                geectl: GeectlMetricsDto {
+                    http_requests: 100,
+                    http_retries: 3,
+                    http_errors: 2,
+                    cache_hits: 40,
+                    cache_misses: 9,
+                },
+                rpmcrab: Some(RpmcrabMetricsDto {
+                    checks_run: 10,
+                    checks_skipped: 1,
+                    packages_parsed: 2,
+                    specfiles_parsed: 3,
+                    parse_failures: 0,
+                    findings_error: 4,
+                    findings_warning: 5,
+                    findings_info: 6,
+                    findings_filtered: 7,
+                }),
+            },
         }
     }
 
@@ -200,6 +220,8 @@ mod tests {
             "security"
         );
         assert!(json["snapshot"].get("entry_views").is_none());
+        assert_eq!(json["tool_metrics"]["geectl"]["http_requests"], 100);
+        assert_eq!(json["tool_metrics"]["rpmcrab"]["checks_run"], 10);
         let view = entry_view();
         let view_json = serde_json::to_value(&view).unwrap();
         assert_eq!(view_json["ocr"]["truncated"], true);
@@ -222,6 +244,7 @@ mod tests {
         view.ocr.grader = None;
         view.ocr.tree = None;
         view.ocr.findings[0].grade = freshcrab::worker::OcrGrade::Low;
+        state.tool_metrics.rpmcrab = None;
         state.config_view.daily_sr_cap = None;
         state.config_view.max_review_actions_per_day = None;
         state.budget.degraded = Some("ledger save failed".to_string());

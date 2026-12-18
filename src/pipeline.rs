@@ -1988,7 +1988,8 @@ fn collected_run_timing(started_at: u64, finished_at: u64) -> CollectedRunTiming
     }
 }
 
-/// Record one collected run's worker-run timing (spawn to
+/// Record one collected run's worker-run timing and its
+/// reported rpmcrab counters (spawn to
 /// completion, from the completion file's timestamps). Called only
 /// once the spawn cleared, so a cap-stopped collect that
 /// re-collects the same run next cycle never records it twice:
@@ -2011,6 +2012,9 @@ fn record_collected_run(
     let Some(metrics) = metrics else {
         return;
     };
+    if let Some(reported) = &completion.rpmcrab_metrics {
+        metrics.record_rpmcrab(reported);
+    }
     match collected_run_timing(completion.started_at, completion.finished_at) {
         CollectedRunTiming::Record(duration_ms) => {
             metrics.record_observation(STAGE_WORKER_RUN, duration_ms, now);
@@ -21226,6 +21230,7 @@ pub(crate) mod tests {
             started_at: 1000,
             finished_at: 2000,
             model: None,
+            rpmcrab_metrics: None,
             log_tail: vec![],
         }
     }
@@ -21608,6 +21613,7 @@ pub(crate) mod tests {
             started_at: 1000,
             finished_at: 2000,
             model,
+            rpmcrab_metrics: None,
             log_tail: vec![],
         };
         (dir, queue, dry, workdir, completion, verdict)
@@ -22908,6 +22914,7 @@ pub(crate) mod tests {
             started_at: 1000,
             finished_at: 2000,
             model: None,
+            rpmcrab_metrics: None,
             log_tail: vec![],
             verdict: Some(
                 OcrVerdict::no_go(
@@ -23310,6 +23317,7 @@ pub(crate) mod tests {
             started_at: 1000,
             finished_at: 2000,
             model: None,
+            rpmcrab_metrics: None,
             log_tail: vec![],
         };
         let err = route_and_clear_spawn(
@@ -23405,6 +23413,7 @@ pub(crate) mod tests {
             started_at: 2000,
             finished_at: 1000,
             model: None,
+            rpmcrab_metrics: None,
             log_tail: vec![],
         };
         record_collected_run(Some(&metrics), &completion, &leap_entry(), 3000);
@@ -25001,6 +25010,7 @@ pub(crate) mod tests {
             started_at: 1000,
             finished_at: 2000,
             model: None,
+            rpmcrab_metrics: None,
             log_tail: vec![],
         };
         write_completion(&workdir2, &completion2);

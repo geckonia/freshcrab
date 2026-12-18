@@ -35,7 +35,7 @@ use freshcrab::status::{
     credential_sources, escalated_entries, escalated_records, format_micros, held_filings,
     in_progress_entries, in_progress_records, orphaned_records, parked_records,
 };
-use freshcrab_api::{ConfigViewDto, EntryViewDto, StateDto, WorkerLogPageDto};
+use freshcrab_api::{ConfigViewDto, EntryViewDto, StateDto, ToolMetricsDto, WorkerLogPageDto};
 
 /// The config rendering reads, rebuilt from the daemon's
 /// config view: defaults everywhere the view does not name a
@@ -80,6 +80,7 @@ pub fn dashboard_from_state(state: &StateDto) -> DashboardSnapshot {
         }),
         cycle: state.cycle.clone(),
         poll: state.poll.clone(),
+        tool_metrics: state.tool_metrics.clone(),
     }
 }
 
@@ -129,6 +130,7 @@ pub fn route_html(
                     present.as_ref(),
                     &dashboard.cycle,
                     dashboard.poll.as_ref(),
+                    &dashboard.tool_metrics,
                 ),
             )
         }
@@ -267,6 +269,7 @@ fn status_summary(rows: &[QueueRow], query: &ListQuery) -> String {
 /// the warning): the present set is partial then — hosts known
 /// only via config are missing — and a wrong section is worse
 /// than none, the same suppression the status view applies.
+#[allow(clippy::too_many_arguments)]
 pub fn render_dashboard(
     snapshot: &QueueSnapshot,
     panel: &BudgetPanel,
@@ -275,6 +278,7 @@ pub fn render_dashboard(
     present: Option<&HashSet<String>>,
     cycle: &CycleStatus,
     poll: Option<&PollSummary>,
+    tool_metrics: &ToolMetricsDto,
 ) -> String {
     let tab = query.tab.unwrap_or("queue");
     let mut out = page_start(tab);
@@ -330,7 +334,7 @@ pub fn render_dashboard(
     }
     match tab {
         "budget" => out.push_str(&render_budget_panel(panel)),
-        "cycle" => out.push_str(&render_cycle(cycle, poll, panel)),
+        "cycle" => out.push_str(&render_cycle(cycle, poll, panel, tool_metrics)),
         "held" => out.push_str(&render_held_section(snapshot)),
         "escalated" => out.push_str(&render_escalated_section(snapshot)),
         "in-progress" => out.push_str(&render_in_progress_section(snapshot)),
@@ -352,7 +356,12 @@ pub fn render_dashboard(
     out
 }
 
-fn render_cycle(cycle: &CycleStatus, poll: Option<&PollSummary>, panel: &BudgetPanel) -> String {
+fn render_cycle(
+    cycle: &CycleStatus,
+    poll: Option<&PollSummary>,
+    panel: &BudgetPanel,
+    tool_metrics: &ToolMetricsDto,
+) -> String {
     let mut out = String::from("<h2>Cycle</h2><div id=\"cycle-state\">");
     // The daemon status, as-is: whether a cycle is running, when
     // the last one finished, and what its poll produced — an
@@ -419,6 +428,53 @@ fn render_cycle(cycle: &CycleStatus, poll: Option<&PollSummary>, panel: &BudgetP
     }
     out.push_str("</div>");
     out.push_str(&render_dispatch(panel));
+    out.push_str(&render_tool_metrics(tool_metrics));
+    out
+}
+
+/// The tool counters as published: geectl's process-wide
+/// counts, and the rpmcrab sum over collected completions.
+fn render_tool_metrics(tool_metrics: &ToolMetricsDto) -> String {
+    let geectl = &tool_metrics.geectl;
+    let mut out = String::from("<div id=\"tool-metrics\"><h2>Tool metrics</h2>\n<table>\n");
+    for (label, value) in [
+        ("geectl HTTP requests", geectl.http_requests),
+        ("geectl HTTP retries", geectl.http_retries),
+        ("geectl HTTP errors", geectl.http_errors),
+        ("geectl cache hits", geectl.cache_hits),
+        ("geectl cache misses", geectl.cache_misses),
+    ] {
+        out.push_str(&format!(
+            "<tr><th scope=\"row\">{label}</th><td>{}</td></tr>\n",
+            grouped_tokens(value)
+        ));
+    }
+    match &tool_metrics.rpmcrab {
+        Some(rpmcrab) => {
+            for (label, value) in [
+                ("rpmcrab checks run", rpmcrab.checks_run),
+                ("rpmcrab checks skipped", rpmcrab.checks_skipped),
+                ("rpmcrab packages parsed", rpmcrab.packages_parsed),
+                ("rpmcrab specfiles parsed", rpmcrab.specfiles_parsed),
+                ("rpmcrab parse failures", rpmcrab.parse_failures),
+                ("rpmcrab findings (error)", rpmcrab.findings_error),
+                ("rpmcrab findings (warning)", rpmcrab.findings_warning),
+                ("rpmcrab findings (info)", rpmcrab.findings_info),
+                ("rpmcrab findings filtered", rpmcrab.findings_filtered),
+            ] {
+                out.push_str(&format!(
+                    "<tr><th scope=\"row\">{label}</th><td>{}</td></tr>\n",
+                    grouped_tokens(value)
+                ));
+            }
+        }
+        None => {
+            out.push_str(
+                "<tr><th scope=\"row\">rpmcrab</th><td>no metrics reported yet</td></tr>\n",
+            );
+        }
+    }
+    out.push_str("</table></div>\n");
     out
 }
 

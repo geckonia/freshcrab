@@ -9,7 +9,7 @@
 # and no sandbox tooling ships here.
 #
 # The Quadlet units build this file locally.
-FROM docker.io/library/rust:1.99-slim-bookworm AS build
+FROM docker.io/library/rust:1.100-slim-bookworm AS build
 WORKDIR /src
 COPY . .
 RUN cargo build --release --locked -p freshcrab -p freshcrab-ui

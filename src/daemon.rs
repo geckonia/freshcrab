@@ -2737,6 +2737,7 @@ pub fn run_daemon(
         published: ArcSwap::from_pointee(PublishedState::default()),
         config_path: config_path.to_string(),
         dry_run_override,
+        metrics: Arc::clone(&metrics),
     });
     // Seed the published API state from the freshly loaded
     // queue and observer, so the first request already renders the
@@ -2977,6 +2978,7 @@ mod tests {
             published: ArcSwap::from_pointee(PublishedState::default()),
             config_path: dir.join("config.yaml").to_str().unwrap().to_string(),
             dry_run_override: None,
+            metrics: Arc::new(crate::metrics::Metrics::new()),
         })
     }
 
@@ -8317,6 +8319,7 @@ mod tests {
             published: ArcSwap::from_pointee(PublishedState::default()),
             config_path: "config.yaml".to_string(),
             dry_run_override: None,
+            metrics: Arc::new(crate::metrics::Metrics::new()),
         });
         state.publish(
             &lock_queue(&state.queue),

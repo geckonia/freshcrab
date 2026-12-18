@@ -40,8 +40,9 @@
 # pip uses the distro python-rpm-spec/rpm bindings matching the
 # image rpm. rpmcrab builds against distro rpm-devel, runs on
 # distro librpm.
-ARG GEECTL_VERSION=0.4.2
+ARG GEECTL_VERSION=0.4.3
 ARG RPMCRAB_VERSION=0.4.7
+>>>>>>> 39f9919 (feat(metrics): surface geectl and rpmcrab tool counters)
 ARG SPEC_CLEANER_VERSION=1.3.3
 
 # --- Stage 1: build the static binary -------------------------------------

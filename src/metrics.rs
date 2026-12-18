@@ -23,6 +23,7 @@
 //! completion file's timestamps) is the daemon-side proxy, and the
 //! gate dominates it.
 
+use crate::api_dto::RpmcrabMetricsDto;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Mutex;
@@ -216,6 +217,8 @@ impl MetricsSnapshot {
 #[derive(Debug, Default)]
 struct MetricsInner {
     stages: BTreeMap<String, StageStats>,
+    /// Sum over collected completions; `None` until one reports.
+    rpmcrab: Option<RpmcrabMetricsDto>,
     cycle: u64,
     started_unix: u64,
     cycle_started_unix: u64,
@@ -238,6 +241,7 @@ impl Metrics {
         Metrics {
             inner: Mutex::new(MetricsInner {
                 stages: BTreeMap::new(),
+                rpmcrab: None,
                 cycle: 0,
                 started_unix: now,
                 cycle_started_unix: now,
@@ -379,6 +383,41 @@ impl Metrics {
             .retain(|stage, _| !stage.starts_with("poll:") || live.contains(stage));
     }
 
+    /// Add one collected completion's rpmcrab counters to the
+    /// retained sum. Saturating: a wrapped counter would
+    /// understate every run recorded so far.
+    pub fn record_rpmcrab(&self, reported: &RpmcrabMetricsDto) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let total = inner.rpmcrab.get_or_insert_with(RpmcrabMetricsDto::default);
+        total.checks_run = total.checks_run.saturating_add(reported.checks_run);
+        total.checks_skipped = total.checks_skipped.saturating_add(reported.checks_skipped);
+        total.packages_parsed = total
+            .packages_parsed
+            .saturating_add(reported.packages_parsed);
+        total.specfiles_parsed = total
+            .specfiles_parsed
+            .saturating_add(reported.specfiles_parsed);
+        total.parse_failures = total.parse_failures.saturating_add(reported.parse_failures);
+        total.findings_error = total.findings_error.saturating_add(reported.findings_error);
+        total.findings_warning = total
+            .findings_warning
+            .saturating_add(reported.findings_warning);
+        total.findings_info = total.findings_info.saturating_add(reported.findings_info);
+        total.findings_filtered = total
+            .findings_filtered
+            .saturating_add(reported.findings_filtered);
+    }
+
+    /// The retained rpmcrab sum; `None` until a collected
+    /// completion reports counters.
+    pub fn rpmcrab_metrics(&self) -> Option<RpmcrabMetricsDto> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .rpmcrab
+            .clone()
+    }
+
     /// The rolling record for one stage, if any observation exists.
     pub fn stage(&self, stage: &str) -> Option<StageStats> {
         self.inner
@@ -432,6 +471,39 @@ impl Drop for Timer<'_> {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn rpmcrab_metrics_sum_saturating_and_start_absent() {
+        let metrics = Metrics::new();
+        assert_eq!(metrics.rpmcrab_metrics(), None);
+        let reported = RpmcrabMetricsDto {
+            checks_run: u64::MAX,
+            checks_skipped: 1,
+            packages_parsed: 2,
+            specfiles_parsed: 3,
+            parse_failures: 4,
+            findings_error: 5,
+            findings_warning: 6,
+            findings_info: 7,
+            findings_filtered: 8,
+        };
+        metrics.record_rpmcrab(&reported);
+        metrics.record_rpmcrab(&reported);
+        assert_eq!(
+            metrics.rpmcrab_metrics(),
+            Some(RpmcrabMetricsDto {
+                checks_run: u64::MAX,
+                checks_skipped: 2,
+                packages_parsed: 4,
+                specfiles_parsed: 6,
+                parse_failures: 8,
+                findings_error: 10,
+                findings_warning: 12,
+                findings_info: 14,
+                findings_filtered: 16,
+            })
+        );
+    }
 
     #[test]
     fn record_aggregates_count_total_min_max_last() {
