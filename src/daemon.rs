@@ -1298,7 +1298,13 @@ fn poll_and_ingest_with_tokens(
         let mut obs_built = false;
         let mut gitea_built = false;
         if let Some(creds) = &instance.obs_credentials {
-            match ObsClient::with_base_and_credentials(geectl_http, &instance.url, creds.clone()) {
+            match ObsClient::with_base_and_credentials(geectl_http, &instance.url, creds.clone())
+                .and_then(|obs| {
+                    crate::obs_gateway::with_devel_gitea_credentials(
+                        obs,
+                        instance.gitea_credentials.as_ref(),
+                    )
+                }) {
                 Ok(obs) => {
                     obs_backends.push(obs);
                     let index = obs_backends.len() - 1;
@@ -2848,7 +2854,6 @@ mod tests {
     use crate::http::FakeHttpClient;
     use crate::hygiene::BROKEN_DURATION_SECS;
     use crate::test_support::{live, tmp_queue, token_map};
-    use geectl::auth::Credentials;
     use std::sync::Arc;
 
     fn test_notifier() -> (Notifier, Arc<FakeHttpClient>) {
@@ -8055,14 +8060,7 @@ mod tests {
     /// An OBS client over a fake, with credentials (the sweeps fail
     /// closed without them).
     fn obs_with_creds(http: &FakeHttpClient) -> ObsClient<'_> {
-        ObsClient::with_credentials(
-            http,
-            Credentials::Basic {
-                username: "bob".to_string(),
-                password: "secret".to_string(),
-            },
-        )
-        .unwrap()
+        crate::test_support::test_obs_client_as(http, "bob")
     }
 
     /// `home:alice` meta: one obsolete repository

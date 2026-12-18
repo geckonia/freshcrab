@@ -38,14 +38,7 @@ fn factory_set(packages: &[&str]) -> HashSet<String> {
 }
 
 fn obs_with_creds(http: &FakeHttpClient) -> ObsClient<'_> {
-    ObsClient::with_credentials(
-        http,
-        Credentials::Basic {
-            username: "bob".to_string(),
-            password: "secret".to_string(),
-        },
-    )
-    .unwrap()
+    freshcrab::test_support::test_obs_client_as(http, "bob")
 }
 
 fn meta_url(project: &str) -> String {

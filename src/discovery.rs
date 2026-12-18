@@ -3333,7 +3333,6 @@ mod tests {
     use crate::http::FakeHttpClient;
     use crate::queue::Queue;
     use crate::test_support::{live, tmp_path, FakeSource};
-    use geectl::auth::Credentials;
     use geectl::error::ErrorKind;
     use geectl::pull_request::{PullRequest, PullRequestEndpoint, ReviewOpinion};
 
@@ -3626,14 +3625,7 @@ mod tests {
                 "<group><title>Factory Maintainers</title>\
                 <person userid=\"carol\"/><person userid=\"dave\"/></group>",
             );
-        let obs = ObsClient::with_credentials(
-            &http,
-            Credentials::Basic {
-                username: "bob".to_string(),
-                password: "secret".to_string(),
-            },
-        )
-        .unwrap();
+        let obs = crate::test_support::test_obs_client_as(&http, "bob");
         assert_eq!(
             ProjectMetaRead::project_maintainers(&obs, "devel:foo", &GroupMembershipCache::new())
                 .unwrap(),
@@ -3677,14 +3669,7 @@ mod tests {
                 "<group><title>Factory Maintainers</title>\
                 <person userid=\"carol\"/><person userid=\"dave\"/></group>",
             );
-        let obs = ObsClient::with_credentials(
-            &http,
-            Credentials::Basic {
-                username: "bob".to_string(),
-                password: "secret".to_string(),
-            },
-        )
-        .unwrap();
+        let obs = crate::test_support::test_obs_client_as(&http, "bob");
         let memberships = GroupMembershipCache::new();
         let expected = ["alice".to_string(), "carol".to_string(), "dave".to_string()]
             .into_iter()
@@ -3733,14 +3718,7 @@ mod tests {
                 "<group><title>Team</title>\
                 <person userid=\"carol\"/></group>",
             );
-        let obs = ObsClient::with_credentials(
-            &http,
-            Credentials::Basic {
-                username: "bob".to_string(),
-                password: "secret".to_string(),
-            },
-        )
-        .unwrap();
+        let obs = crate::test_support::test_obs_client_as(&http, "bob");
         assert_eq!(
             ProjectMetaRead::project_maintainers(&obs, "devel:foo", &GroupMembershipCache::new())
                 .unwrap(),
@@ -3768,14 +3746,7 @@ mod tests {
                 500,
                 "boom",
             );
-        let obs = ObsClient::with_credentials(
-            &http,
-            Credentials::Basic {
-                username: "bob".to_string(),
-                password: "secret".to_string(),
-            },
-        )
-        .unwrap();
+        let obs = crate::test_support::test_obs_client_as(&http, "bob");
         assert!(ProjectMetaRead::project_maintainers(
             &obs,
             "devel:foo",

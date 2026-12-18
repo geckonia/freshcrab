@@ -16114,16 +16114,10 @@ mod gate_tests {
             );
         }
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
-        Box::leak(Box::new(
-            geectl::obs::ObsClient::with_credentials(
-                http,
-                Credentials::Basic {
-                    username: "freshcrab".to_string(),
-                    password: "test".to_string(),
-                },
-            )
-            .unwrap(),
-        ))
+        Box::leak(Box::new(crate::test_support::test_obs_client_as(
+            http,
+            "freshcrab",
+        )))
     }
 
     /// A credentialed OBS client over the renamed-devel canned
@@ -16161,16 +16155,10 @@ mod gate_tests {
             );
         }
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
-        Box::leak(Box::new(
-            geectl::obs::ObsClient::with_credentials(
-                http,
-                Credentials::Basic {
-                    username: "freshcrab".to_string(),
-                    password: "test".to_string(),
-                },
-            )
-            .unwrap(),
-        ))
+        Box::leak(Box::new(crate::test_support::test_obs_client_as(
+            http,
+            "freshcrab",
+        )))
     }
 
     /// A raw single-submit OBS request, as `obs_request` returns
@@ -16288,14 +16276,7 @@ mod gate_tests {
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
         let obs: &'static geectl::obs::ObsClient<'static> = Box::leak(Box::new(
-            geectl::obs::ObsClient::with_credentials(
-                http,
-                Credentials::Basic {
-                    username: "freshcrab".to_string(),
-                    password: "test".to_string(),
-                },
-            )
-            .unwrap(),
+            crate::test_support::test_obs_client_as(http, "freshcrab"),
         ));
         let mut identities = InstanceIdentities::new();
         identities.insert("api".to_string(), (Some("scarabeusiv".to_string()), None));
@@ -17284,16 +17265,10 @@ mod gate_tests {
                 "<resultlist state=\"abc\"><result project=\"devel:foo\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\" dirty=\"false\"><status package=\"foo-renamed\" code=\"failed\"/></result></resultlist>",
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
-        Box::leak(Box::new(
-            geectl::obs::ObsClient::with_credentials(
-                http,
-                Credentials::Basic {
-                    username: "freshcrab".to_string(),
-                    password: "test".to_string(),
-                },
-            )
-            .unwrap(),
-        ))
+        Box::leak(Box::new(crate::test_support::test_obs_client_as(
+            http,
+            "freshcrab",
+        )))
     }
 
     #[test]

@@ -47,9 +47,27 @@ pub fn dry() -> DryRun {
 /// builds no client without credentials, so the suites that used
 /// to construct the credential-less `ObsClient::new` build one
 /// with a Basic pair here. The fake HTTP layer matches on URL
-/// only and ignores the pair, so the values are arbitrary.
+/// only and ignores the pair, so the values are arbitrary. The
+/// client also carries an injected Gitea Bearer token: geectl
+/// 0.4.2 reads the Factory devel-packages index as an
+/// authenticated Gitea raw read and refuses `MissingCredentials`
+/// without one, resolving the developer environment and config
+/// file at consult time when nothing is injected — a test must
+/// never read either, so the token is injected here, once, for
+/// every suite.
 pub fn test_obs_client(http: &dyn geectl::http::HttpClient) -> geectl::obs::ObsClient<'_> {
-    test_obs_client_with_base(http, geectl::obs::OBS_API_BASE)
+    test_obs_client_as(http, "test")
+}
+
+/// A credentialed OBS client over `http` for tests, as
+/// `username`: the same construction as `test_obs_client` for
+/// the suites whose canned maintainership names the
+/// authenticated user.
+pub fn test_obs_client_as<'a>(
+    http: &'a dyn geectl::http::HttpClient,
+    username: &str,
+) -> geectl::obs::ObsClient<'a> {
+    test_obs_client_with_base_as(http, geectl::obs::OBS_API_BASE, username)
 }
 
 /// A credentialed OBS client over `http` for a custom API base,
@@ -59,15 +77,27 @@ pub fn test_obs_client_with_base<'a>(
     http: &'a dyn geectl::http::HttpClient,
     base: &str,
 ) -> geectl::obs::ObsClient<'a> {
+    test_obs_client_with_base_as(http, base, "test")
+}
+
+fn test_obs_client_with_base_as<'a>(
+    http: &'a dyn geectl::http::HttpClient,
+    base: &str,
+    username: &str,
+) -> geectl::obs::ObsClient<'a> {
     geectl::obs::ObsClient::with_base_and_credentials(
         http,
         base,
         geectl::auth::Credentials::Basic {
-            username: "test".to_string(),
+            username: username.to_string(),
             password: "test".to_string(),
         },
     )
     .expect("test credentials are a Basic pair")
+    .with_gitea_credentials(geectl::auth::Credentials::Bearer {
+        token: "test".to_string(),
+    })
+    .expect("test Gitea credentials are a Bearer token")
 }
 
 /// The URL the credentialed `ObsClient` requests for a package file:

@@ -137,6 +137,35 @@ pub(crate) fn no_obs_client_error(instance: &str) -> GeectlError {
     )
 }
 
+/// Inject an instance's already-resolved Gitea credentials into
+/// its OBS client for the Factory devel-packages index read:
+/// geectl 0.4.2 reads that index as an authenticated Gitea raw
+/// read on src.opensuse.org and refuses `MissingCredentials`
+/// when no token is injected and none resolves from the
+/// environment and config file at consult time. The instance
+/// model is dual-host — one alias carries both the OBS and the
+/// Gitea credential — so the instance's Gitea Bearer token is
+/// the index token; injecting it here means the read presents
+/// the credential the caller resolved for this instance, never
+/// a second resolution that could pick another instance's.
+/// Only a Bearer token can authenticate the Gitea API: any
+/// other shape (or none) leaves the client uninjected, so the
+/// OBS arm still builds and the index read fails closed at
+/// consult time instead of the whole client failing to build.
+/// A foreign OBS base never fetches the index, so the injected
+/// token is never presented there.
+pub(crate) fn with_devel_gitea_credentials<'a>(
+    obs: ObsClient<'a>,
+    gitea: Option<&geectl::auth::Credentials>,
+) -> Result<ObsClient<'a>, GeectlError> {
+    match gitea {
+        Some(credentials @ geectl::auth::Credentials::Bearer { .. }) => {
+            obs.with_gitea_credentials(credentials.clone())
+        }
+        _ => Ok(obs),
+    }
+}
+
 /// A filing error: the geectl error that refused the filing, plus
 /// the validator refusal it carries, if any. When geectl refuses a
 /// filing on an error-severity validator finding, the rule id of the
@@ -1792,6 +1821,69 @@ pub use crate::test_support::FakeObsGateway;
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn devel_gitea_bearer_injection_lets_the_index_read_resolve() {
+        use crate::http::FakeHttpClient;
+        use geectl::auth::Credentials;
+        // A plain OBS client with no injected token would refuse
+        // the index read with MissingCredentials (or resolve the
+        // developer environment); the injected instance Bearer
+        // token is what the read presents, so the lookup resolves
+        // against the canned index with no ambient credential.
+        let http = FakeHttpClient::new().with(
+            "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/raw/pkgs/_meta/devel_packages",
+            "foo devel:bar\n",
+        );
+        let obs = geectl::obs::ObsClient::with_credentials(
+            &http,
+            Credentials::Basic {
+                username: "bob".to_string(),
+                password: "secret".to_string(),
+            },
+        )
+        .unwrap();
+        let obs = super::with_devel_gitea_credentials(
+            obs,
+            Some(&Credentials::Bearer {
+                token: "t".to_string(),
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            obs.devel_packages_lookup("foo").unwrap(),
+            Some(("devel:bar".to_string(), "foo".to_string()))
+        );
+    }
+
+    #[test]
+    fn devel_gitea_non_bearer_leaves_the_obs_client_building() {
+        use crate::http::FakeHttpClient;
+        use geectl::auth::Credentials;
+        // Only a Bearer token authenticates the Gitea index read:
+        // a Basic pair (or no Gitea credential at all) must not
+        // fail the OBS client build — the index read fails
+        // closed at consult time, the OBS arm still serves.
+        let http = FakeHttpClient::new();
+        for gitea in [
+            None,
+            Some(Credentials::Basic {
+                username: "bob".to_string(),
+                password: "secret".to_string(),
+            }),
+            Some(Credentials::None),
+        ] {
+            let obs = geectl::obs::ObsClient::with_credentials(
+                &http,
+                Credentials::Basic {
+                    username: "bob".to_string(),
+                    password: "secret".to_string(),
+                },
+            )
+            .unwrap();
+            assert!(super::with_devel_gitea_credentials(obs, gitea.as_ref()).is_ok());
+        }
+    }
 
     #[test]
     fn scmsync_owner_repo_parses_https_and_ssh() {

@@ -7992,6 +7992,12 @@ fn build_arm_client<'a>(
     };
     match backend {
         PullRequestBackend::Obs => ObsClient::with_base_and_credentials(http, &instance.url, creds)
+            .and_then(|obs| {
+                crate::obs_gateway::with_devel_gitea_credentials(
+                    obs,
+                    instance.gitea_credentials.as_ref(),
+                )
+            })
             .map(|obs| Some(ArmClient::Obs(obs)))
             .map_err(|e| e.to_string()),
         PullRequestBackend::Gitea => GiteaClient::with_base(http, &instance.url, creds)
@@ -18544,6 +18550,12 @@ fn follow_up_write_obs(
     };
     let inputs = validate_follow_up_inputs(ForgeKind::Obs, binding, files)?;
     let client = ObsClient::with_base_and_credentials(http, &instance.url, creds.clone())
+        .and_then(|obs| {
+            crate::obs_gateway::with_devel_gitea_credentials(
+                obs,
+                instance.gitea_credentials.as_ref(),
+            )
+        })
         .map_err(|e| FollowUpWriteError::Commit(format!("cannot build the OBS client: {e}")))?;
     // The revisions the write pins: the binding's recorded ones
     // when geectl supplied them, else the packages' current
