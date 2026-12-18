@@ -95,6 +95,17 @@ bugzilla_search: product:openSUSE Tumbleweed
 # bugzilla_assignees:
 #   - someone@example.com
 
+# The Redmine user ids the Redmine source polls for (progress
+# tasks, the instance ruprogress-mcp serves): only open issues
+# assigned to one of these enter the queue; unassigned issues
+# never enter. Ids are quoted decimal strings. Empty (the
+# default) leaves the source unconfigured. The API key comes
+# from REDMINE_API_KEY in the environment, never from config;
+# without it the source polls nothing.
+# redmine_assignees:
+#   - '1234'
+# redmine_base_url: https://progress.opensuse.org
+
 # The GitHub repos the GitHub source polls (`owner/repo`
 # spellings). Empty (the default) leaves the source unconfigured:
 # a GitHub entry with no repos polls nothing.

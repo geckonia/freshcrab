@@ -40,6 +40,7 @@ use crate::sources::bugwarden::BugwardenSource;
 use crate::sources::github::GitHubSource;
 use crate::sources::gitlab::GitLabSource;
 use crate::sources::jira::JiraSource;
+use crate::sources::redmine::RedmineSource;
 use crate::sources::{
     ForgeDescription, ForgeKind, ForgeSource, HostTokens, InertSource, ItemKind, PollPage,
     PollScope, SourceError, SourceHealth, SourceItem, gitea_handle, obs_handle,
@@ -55,7 +56,8 @@ use std::collections::HashSet;
 /// The (forge kind, instance label) for one `forges:` entry: the
 /// label is the host the registry polls, and the alias is the label
 /// itself for forges with no geectl instance (GitHub, GitLab,
-/// Bugzilla, Jira). `None` for a forge name this mapping does not
+/// Bugzilla, Jira, Redmine). `None` for a forge name this
+/// mapping does not
 /// know — the caller skips it. One mapping: the daemon's poll and
 /// the status view's orphan check both read through it, so a forge
 /// is added once, not in both.
@@ -74,6 +76,7 @@ pub fn forge_instance_label(entry: &ForgeEntry) -> Option<(ForgeKind, String)> {
             crate::sources::bugwarden::BUGZILLA_HOST.to_string(),
         )),
         "jira" => Some((ForgeKind::Jira, entry.instance.clone())),
+        "redmine" => Some((ForgeKind::Redmine, entry.instance.clone())),
         _ => None,
     }
 }
@@ -657,9 +660,12 @@ impl<'a> SourceRegistry<'a> {
 /// poll the default instance once, while two genuinely distinct
 /// instances still poll separately; the GitHub/GitLab arms dedupe
 /// the same way on (forge kind, resolved host).
-/// The Jira arm builds the live source when the selection and the
-/// credential are configured, else the inert stand-in with the
-/// reason — the same direct-source shape as GitHub and GitLab.
+/// The Jira and Redmine arms build the live source when the
+/// selection and the credential are configured, else the inert
+/// stand-in with the reason — the same direct-source shape as
+/// GitHub and GitLab. `redmine_api_key` is the Redmine API key
+/// when one is configured, read by the caller from the
+/// environment or a mounted secret.
 // The registry takes its inputs flat, one per forge credential;
 // a bundle struct would hide which credential each arm needs.
 #[allow(clippy::too_many_arguments)]
@@ -672,6 +678,7 @@ pub fn build_registry<'a>(
     github_tokens: &HostTokens,
     gitlab_tokens: &HostTokens,
     jira_credentials: Option<(String, String)>,
+    redmine_api_key: Option<String>,
 ) -> SourceRegistry<'a> {
     let mut sources: Vec<Box<dyn ForgeSource + 'a>> = Vec::new();
     // The clients already resolved: (forge kind, client identity).
@@ -767,6 +774,17 @@ pub fn build_registry<'a>(
                     jira_credentials.clone(),
                 )),
             ),
+            ForgeKind::Redmine => register_direct_source(
+                &mut sources,
+                &mut seen_hosts,
+                Box::new(RedmineSource::new(
+                    http,
+                    &entry.instance,
+                    &config.redmine_base_url,
+                    &config.redmine_assignees,
+                    redmine_api_key.clone(),
+                )),
+            ),
         }
     }
     SourceRegistry { sources }
@@ -844,6 +862,10 @@ mod tests {
                     forge: "jira".to_string(),
                     instance: "jira.example.com".to_string(),
                 },
+                ForgeEntry {
+                    forge: "redmine".to_string(),
+                    instance: "redmine.example.com".to_string(),
+                },
             ],
             ..Default::default()
         };
@@ -852,7 +874,8 @@ mod tests {
         assert!(labels.contains("gitlab.example.com"));
         assert!(labels.contains("bugzilla.opensuse.org"));
         assert!(labels.contains("jira.example.com"));
-        assert_eq!(labels.len(), 4);
+        assert!(labels.contains("redmine.example.com"));
+        assert_eq!(labels.len(), 5);
     }
 
     #[test]
@@ -873,6 +896,7 @@ mod tests {
             None,
             &HostTokens::new(),
             &HostTokens::new(),
+            None,
             None,
         );
         assert_eq!(
@@ -983,6 +1007,7 @@ mod tests {
             &HostTokens::new(),
             &HostTokens::new(),
             None,
+            None,
         );
         // The stage names come from the sources' own describe():
         // GitHub and GitLab name the normalized host, Bugwarden
@@ -1036,6 +1061,7 @@ mod tests {
             &HostTokens::new(),
             &HostTokens::new(),
             jira_credentials(),
+            None,
         );
         assert_eq!(registry.forges(), vec![ForgeKind::Jira]);
         let report = registry.poll_all(&PollScope::default());
@@ -1062,6 +1088,7 @@ mod tests {
             None,
             &HostTokens::new(),
             &HostTokens::new(),
+            None,
             None,
         );
         assert_eq!(registry.forges(), vec![ForgeKind::Jira]);
@@ -1090,6 +1117,7 @@ mod tests {
             &HostTokens::new(),
             &HostTokens::new(),
             jira_credentials(),
+            None,
         );
         assert_eq!(registry.forges(), vec![ForgeKind::Jira]);
         let report = registry.poll_all(&PollScope::default());
@@ -1098,6 +1126,70 @@ mod tests {
             report.outcomes[0].outcome,
             PollOutcome::SkippedNotConfigured { ref reason }
             if reason == "no jira_search configured"
+        ));
+    }
+
+    /// The configured Redmine selection, as a config text: the
+    /// assignee user ids and the instance base URL.
+    fn redmine_config_text() -> &'static str {
+        "forges:\n  - redmine\nredmine_assignees:\n  - '7'\nredmine_base_url: https://progress.example.org\n"
+    }
+
+    #[test]
+    fn registry_builds_live_redmine_source_when_configured() {
+        let config = load_config_text(redmine_config_text()).unwrap();
+        let http = FakeHttpClient::new().with_header(
+            "https://progress.example.org/issues.json?status_id=open&assigned_to_id=7&limit=100&offset=0",
+            crate::sources::redmine::API_KEY_HEADER,
+            "redmine-key-9",
+            r#"{"issues": [{"id": 101, "project": {"id": 3, "name": "Factory"}, "author": {"id": 5, "name": "Ann"}, "assigned_to": {"id": 7, "name": "Bob"}, "subject": "a task"}], "total_count": 1, "offset": 0, "limit": 100}"#,
+        );
+        let registry = build_registry(
+            &config,
+            &[],
+            &[],
+            &http,
+            None,
+            &HostTokens::new(),
+            &HostTokens::new(),
+            None,
+            Some("redmine-key-9".to_string()),
+        );
+        assert_eq!(registry.forges(), vec![ForgeKind::Redmine]);
+        let report = registry.poll_all(&PollScope::default());
+        assert_eq!(report.items.len(), 1);
+        assert_eq!(report.items[0].handle, "redmine:redmine:101");
+        assert!(matches!(
+            report.outcomes[0].outcome,
+            PollOutcome::Polled {
+                count: 1,
+                truncated: false
+            }
+        ));
+    }
+
+    #[test]
+    fn registry_registers_redmine_inert_when_key_missing() {
+        let config = load_config_text(redmine_config_text()).unwrap();
+        let http = FakeHttpClient::new();
+        let registry = build_registry(
+            &config,
+            &[],
+            &[],
+            &http,
+            None,
+            &HostTokens::new(),
+            &HostTokens::new(),
+            None,
+            None,
+        );
+        assert_eq!(registry.forges(), vec![ForgeKind::Redmine]);
+        let report = registry.poll_all(&PollScope::default());
+        assert!(report.items.is_empty());
+        assert!(matches!(
+            report.outcomes[0].outcome,
+            PollOutcome::SkippedNotConfigured { ref reason }
+            if reason == "no Redmine API key configured (REDMINE_API_KEY)"
         ));
     }
 
@@ -1113,6 +1205,7 @@ mod tests {
             None,
             &HostTokens::new(),
             &HostTokens::new(),
+            None,
             None,
         );
         let report = registry.poll_all(&PollScope::default());
@@ -1143,6 +1236,7 @@ mod tests {
             None,
             &HostTokens::new(),
             &HostTokens::new(),
+            None,
             None,
         );
         let report = registry.poll_all(&PollScope::default());
@@ -1459,6 +1553,7 @@ mod tests {
             &HostTokens::new(),
             &HostTokens::new(),
             None,
+            None,
         );
         let report = registry.poll_all(&PollScope::default());
         assert!(report.items.is_empty());
@@ -1488,6 +1583,7 @@ mod tests {
             None,
             &HostTokens::new(),
             &HostTokens::new(),
+            None,
             None,
         );
         let report = registry.poll_all(&PollScope::default());
@@ -1585,6 +1681,7 @@ mod tests {
             &HostTokens::new(),
             &HostTokens::new(),
             None,
+            None,
         );
         let report = registry.poll_all(&PollScope::default());
         assert_eq!(report.outcomes.len(), 1);
@@ -1611,6 +1708,7 @@ mod tests {
             None,
             &HostTokens::new(),
             &HostTokens::new(),
+            None,
             None,
         );
         assert_eq!(registry.forges(), vec![ForgeKind::Obs]);
@@ -1641,6 +1739,7 @@ mod tests {
             &HostTokens::new(),
             &HostTokens::new(),
             None,
+            None,
         );
         assert_eq!(registry.forges(), vec![ForgeKind::Obs, ForgeKind::Obs]);
         let report = registry.poll_all(&PollScope::default());
@@ -1668,6 +1767,7 @@ mod tests {
             None,
             &token_map("github.com", "tok-secret"),
             &HostTokens::new(),
+            None,
             None,
         );
         assert_eq!(registry.forges(), vec![ForgeKind::GitHub]);
@@ -1703,6 +1803,7 @@ mod tests {
             &HostTokens::new(),
             &HostTokens::new(),
             None,
+            None,
         );
         assert_eq!(registry.forges(), vec![ForgeKind::GitHub]);
         let report = registry.poll_all(&PollScope::default());
@@ -1733,6 +1834,7 @@ mod tests {
             &token_map("github.com", "   "),
             &HostTokens::new(),
             None,
+            None,
         );
         let report = registry.poll_all(&PollScope::default());
         assert!(report.items.is_empty());
@@ -1755,6 +1857,7 @@ mod tests {
             None,
             &token_map("github.com", "tok-secret"),
             &HostTokens::new(),
+            None,
             None,
         );
         let report = registry.poll_all(&PollScope::default());
@@ -1784,6 +1887,7 @@ mod tests {
             &HostTokens::new(),
             &token_map("gitlab.com", "tok-secret"),
             None,
+            None,
         );
         assert_eq!(registry.forges(), vec![ForgeKind::GitLab]);
         let report = registry.poll_all(&PollScope::default());
@@ -1812,6 +1916,7 @@ mod tests {
             None,
             &HostTokens::new(),
             &HostTokens::new(),
+            None,
             None,
         );
         assert_eq!(registry.forges(), vec![ForgeKind::GitLab]);
@@ -1850,6 +1955,7 @@ mod tests {
             &HostTokens::new(),
             &token_map("gitlab.example.com", "tok-secret"),
             None,
+            None,
         );
         let report = registry.poll_all(&PollScope::default());
         assert_eq!(report.outcomes.len(), 1);
@@ -1885,6 +1991,7 @@ mod tests {
             None,
             &token_map("github.com", "tok-secret"),
             &HostTokens::new(),
+            None,
             None,
         );
         assert_eq!(registry.forges(), vec![ForgeKind::GitHub]);
@@ -1937,6 +2044,7 @@ mod tests {
             None,
             &github_tokens,
             &HostTokens::new(),
+            None,
             None,
         );
         assert_eq!(
@@ -2007,6 +2115,7 @@ mod tests {
             &github_tokens,
             &HostTokens::new(),
             None,
+            None,
         );
         assert_eq!(
             registry.forges(),
@@ -2047,6 +2156,7 @@ mod tests {
             None,
             &github_tokens,
             &HostTokens::new(),
+            None,
             None,
         );
         assert_eq!(
@@ -2116,6 +2226,7 @@ mod tests {
             &HostTokens::new(),
             &gitlab_tokens,
             None,
+            None,
         );
         assert_eq!(
             registry.forges(),
@@ -2163,6 +2274,7 @@ mod tests {
             None,
             &HostTokens::new(),
             &gitlab_tokens,
+            None,
             None,
         );
         assert_eq!(

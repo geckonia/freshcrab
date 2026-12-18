@@ -255,6 +255,16 @@ incomplete instead of reporting nothing pending.
   with no projects polls nothing; a search without assignees
   polls nothing. `freshcrab status` shows the Jira source health
   and the configured projects.
+- Redmine tasks enter as review records through the Redmine
+  poll, not the discovery legs: the poll selects open issues
+  assigned to one of the configured user ids
+  (`redmine_assignees`) on the configured instance
+  (`redmine_base_url`), one leg per id. A task becomes a
+  binding-less triage-only record, like a Bugzilla bug: visible
+  for overview and triage, never acted on. No assignees, no
+  base URL, or no `REDMINE_API_KEY` polls nothing.
+  `freshcrab status` shows the Redmine source health and the
+  configured assignee ids.
 - Discovery runs across ALL configured instances: every OBS instance
   and every Gitea instance in the config, not just the default. If
   more instances are defined, they are all scanned. A submission on

@@ -41,14 +41,17 @@ Network=host
 # Forge credentials for the deterministic executor only, as
 # environment of the daemon process: the OBS login freshcrab reads
 # (GEECTL_OBS_USERNAME / GEECTL_OBS_PASSWORD), the Gitea token geectl reads
-# (GEECTL_GITEA_TOKEN), and the Bugzilla API key the bugwarden
-# source reads (BUGZILLA_API_KEY). No SSH key, no agent password,
+# (GEECTL_GITEA_TOKEN), the Bugzilla API key the bugwarden
+# source reads (BUGZILLA_API_KEY), and the Redmine API key the
+# Redmine source reads (REDMINE_API_KEY). No SSH key, no agent
+# password,
 # no tea config: those were the interactive agent's, not the
 # daemon's.
 Secret=freshcrab-geectl-obs-username,type=env,target=GEECTL_OBS_USERNAME
 Secret=freshcrab-geectl-obs-password,type=env,target=GEECTL_OBS_PASSWORD
 Secret=freshcrab-gitea-token,type=env,target=GEECTL_GITEA_TOKEN
 Secret=freshcrab-bugzilla-api-key,type=env,target=BUGZILLA_API_KEY
+Secret=freshcrab-redmine-api-key,type=env,target=REDMINE_API_KEY
 Volume=freshcrab-state:/var/lib/freshcrab:U
 Volume=freshcrab-memory:/var/lib/freshcrab/memory:U
 Volume=freshcrab-toolstate:/var/lib/freshcrab/toolstate:U

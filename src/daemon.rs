@@ -591,7 +591,8 @@ pub struct IngestReport {
     /// discovery would drop them before acting, so ingesting them
     /// only buys a wasted show/refresh per record.
     pub skipped_out_of_scope: usize,
-    /// GitHub, GitLab, Bugwarden, or Jira records marked terminal because the
+    /// GitHub, GitLab, Bugwarden, Jira, or Redmine records marked
+    /// terminal because the
     /// cycle's complete poll did not list them: the ref left the
     /// server (closed or merged) or the watch.
     pub marked_terminal: usize,
@@ -601,8 +602,8 @@ pub struct IngestReport {
 /// alias and the reference (`obs:<id>`,
 /// `gitea:<owner>/<repo>#<number>`,
 /// `github:<owner>/<repo>#<number>`,
-/// `gitlab:<project-path>!<iid>`, `bugzilla:<id>`, or
-/// `jira:<key>`), plus the
+/// `gitlab:<project-path>!<iid>`, `bugzilla:<id>`,
+/// `jira:<key>`, or `redmine:<id>`), plus the
 /// handle label the item arrived under: the label resolves to the
 /// instance host on the item's forge (`label_to_host`), which is
 /// what the configured-alias check keys on. The handle
@@ -679,11 +680,16 @@ fn ingest_key(
             let (alias, label, key) = ingest_handle_parts(item, label_to_alias)?;
             Some((alias, key, label))
         }
+        ForgeKind::Redmine => {
+            let (alias, label, key) = ingest_handle_parts(item, label_to_alias)?;
+            Some((alias, key, label))
+        }
     }
 }
 
 /// True when a polled item's status names an open submission:
-/// `open` on OBS, Gitea, and GitHub, `opened` on GitLab, and —
+/// `open` on OBS, Gitea, GitHub, and Redmine, `opened` on
+/// GitLab, and —
 /// for a Bugzilla bug — one of the pinned open statuses
 /// (`OPEN_STATUSES`, shared with the bugwarden source, never
 /// re-spelled here) — and, for a Jira issue, a non-done status
@@ -712,7 +718,8 @@ fn item_is_open(item: &SourceItem) -> bool {
 /// anything else (`merged`, …) is terminal — `discover()` re-opens a record
 /// the server still shows open, and the upsert re-opens a
 /// terminal record the same way, so either order converges. A
-/// GitHub, GitLab, Bugwarden, or Jira record the cycle's complete poll
+/// GitHub, GitLab, Bugwarden, Jira, or Redmine record the
+/// cycle's complete poll
 /// did not list is marked terminal: the polls list open items only,
 /// so a record absent from a complete, untruncated poll left the
 /// server (closed or merged) or the poll-level watch (its repo left
@@ -728,7 +735,8 @@ fn item_is_open(item: &SourceItem) -> bool {
 /// names the (forge, instance alias) pairs that polled
 /// completely; a truncated, down, or unconfigured forge is never
 /// in it, so an absent record is never marked terminal on an
-/// incomplete read. The sweep covers GitHub, GitLab, Bugwarden, and Jira:
+/// incomplete read. The sweep covers GitHub, GitLab, Bugwarden, Jira, and
+/// Redmine:
 /// the OBS/Gitea arms re-check their records through
 /// `discover()`. An
 /// existing record keeps its binding (and with it its
@@ -954,7 +962,8 @@ fn ingest_poll_items_with_vars(
             report.updated += 1;
         }
     }
-    // The terminal sweep: a GitHub, GitLab, Bugwarden, or Jira record a
+    // The terminal sweep: a GitHub, GitLab, Bugwarden, Jira, or
+    // Redmine record a
     // complete poll did not list left the server or the poll-level watch.
     // The delivered set keys on (instance, reference), the record
     // key, and holds every polled item the ingest can key,
@@ -1091,7 +1100,8 @@ pub struct PollSummary {
     /// Items skipped because their target repository is outside
     /// the watch scope.
     pub skipped_out_of_scope: usize,
-    /// GitHub, GitLab, Bugwarden, or Jira records marked terminal because the
+    /// GitHub, GitLab, Bugwarden, Jira, or Redmine records marked
+    /// terminal because the
     /// cycle's complete poll did not list them.
     pub marked_terminal: usize,
 }
@@ -1135,7 +1145,7 @@ fn watch_scope(config: &Config) -> PollScope {
 /// other forge polls in the shared watch scope.
 fn scope_for_forge(config: &Config, shared: &PollScope, forge: ForgeKind) -> PollScope {
     match config.forge_scope(forge) {
-        ForgeScope::ExclusionsOnly => PollScope::default(),
+        ForgeScope::ExclusionsOnly | ForgeScope::ExclusionsOnlyWholeName => PollScope::default(),
         ForgeScope::Listed(projects) => PollScope::listed(projects),
         ForgeScope::Shared => shared.clone(),
     }
@@ -1357,7 +1367,8 @@ fn poll_and_ingest_with_tokens(
                 .or_insert_with(|| instance.alias.clone());
         }
     }
-    // GitHub, GitLab, Bugzilla, and Jira carry no geectl instance:
+    // GitHub, GitLab, Bugzilla, Jira, and Redmine carry no geectl
+    // instance:
     // the label is the host the registry polls, and the alias is the
     // label itself. The mapping lives once in the registry
     // (`forge_instance_label`), shared with the status view's
@@ -1397,6 +1408,7 @@ fn poll_and_ingest_with_tokens(
         github_tokens,
         gitlab_tokens,
         jira_credentials,
+        crate::sources::redmine::redmine_api_key(),
     );
     // The registry is rebuilt each cycle from the reloaded
     // config: drop the per-forge poll stages for instances it
@@ -1445,7 +1457,8 @@ fn poll_and_ingest_with_tokens(
             rejected.join("; ")
         )));
     }
-    // The GitHub, GitLab, Bugwarden, and Jira polls that ran completely this cycle: a
+    // The GitHub, GitLab, Bugwarden, Jira, and Redmine polls that
+    // ran completely this cycle: a
     // complete poll lists every open item on the instance, so a
     // record it did not list left the server or the watch. A
     // truncated, down, or unconfigured forge is never in the set.
@@ -3041,7 +3054,7 @@ mod tests {
     use crate::review_queue::ReviewBinding;
     use crate::sources::{
         ItemKind, bugzilla_handle, gitea_handle, github_handle, gitlab_handle, jira_handle,
-        obs_handle,
+        obs_handle, redmine_handle,
     };
     use crate::target::Target;
     use std::collections::BTreeMap;
@@ -3075,6 +3088,10 @@ mod tests {
                 "bugzilla.opensuse.org".to_string(),
             ),
             ((ForgeKind::Jira, "jira".to_string()), "jira".to_string()),
+            (
+                (ForgeKind::Redmine, "redmine".to_string()),
+                "redmine".to_string(),
+            ),
         ])
     }
 
@@ -3124,6 +3141,10 @@ mod tests {
                 "bugzilla.opensuse.org".to_string(),
             ),
             ((ForgeKind::Jira, "jira".to_string()), "jira".to_string()),
+            (
+                (ForgeKind::Redmine, "redmine".to_string()),
+                "redmine".to_string(),
+            ),
         ])
     }
 
@@ -3186,6 +3207,30 @@ mod tests {
             kind: ItemKind::Bug,
             status: "new".to_string(),
             target: "FACTORY".to_string(),
+            assignees: Vec::new(),
+            asked_reviewers: Vec::new(),
+            asked_teams: Vec::new(),
+            head: String::new(),
+            review_state: String::new(),
+            reviews: Vec::new(),
+            review_sha: String::new(),
+            check_state: String::new(),
+            checks: Vec::new(),
+            check_sha: String::new(),
+        }
+    }
+
+    fn redmine_bug(handle: String) -> SourceItem {
+        SourceItem {
+            handle,
+            forge: ForgeKind::Redmine,
+            instance: "redmine".to_string(),
+            instance_url: "https://progress.example.org".to_string(),
+            title: "a redmine task".to_string(),
+            author: "5".to_string(),
+            kind: ItemKind::Bug,
+            status: "open".to_string(),
+            target: "openSUSE Factory".to_string(),
             assignees: Vec::new(),
             asked_reviewers: Vec::new(),
             asked_teams: Vec::new(),
@@ -7045,6 +7090,68 @@ mod tests {
     }
 
     #[test]
+    fn ingest_admits_redmine_task_carries_base_url_and_sweeps_absent() {
+        // With `packages:` non-empty, a Redmine task is in scope
+        // through the exclusions-only rule (a bare project name
+        // never equals a `project/package` entry), an excluded
+        // project stays out, and the record carries the base URL
+        // so the issue link resolves. A later complete poll that
+        // no longer lists the task sweeps it terminal.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let mut queue = tmp_queue(dir.path());
+        let mut review = ReviewQueue::new(&mut queue);
+        let config = load_config_text(
+            "packages:\n  - devel:foo/foo\nexclusions:\n  - gcc\nredmine_assignees:\n  - '7'\nredmine_base_url: https://progress.example.org\n",
+        )
+        .unwrap();
+        let listed = redmine_bug(redmine_handle("redmine", 101));
+        let mut excluded = redmine_bug(redmine_handle("redmine", 102));
+        excluded.target = "gcc".to_string();
+        let report = ingest_poll_items(
+            &mut review,
+            &[listed, excluded],
+            &labels(),
+            &label_hosts(),
+            &config,
+            &[],
+            &live(),
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert_eq!(report.upserted, 1);
+        assert_eq!(report.skipped_out_of_scope, 1);
+        let record = review
+            .record("redmine", "redmine:101")
+            .expect("redmine task ingested");
+        assert_eq!(record.backend, "redmine");
+        assert_eq!(record.status, "open");
+        assert_eq!(record.instance_url, "https://progress.example.org");
+        assert_eq!(
+            crate::notify::NotifyItem::from_record(record)
+                .url
+                .as_deref(),
+            Some("https://progress.example.org/issues/101")
+        );
+        assert!(review.record("redmine", "redmine:102").is_none());
+        let report = ingest_poll_items(
+            &mut review,
+            &[],
+            &labels(),
+            &label_hosts(),
+            &config,
+            &[(ForgeKind::Redmine, "redmine".to_string())],
+            &live(),
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert_eq!(report.marked_terminal, 1);
+        assert_eq!(
+            review.record("redmine", "redmine:101").unwrap().status,
+            "terminal"
+        );
+    }
+
+    #[test]
     fn watch_scope_keeps_only_qualified_entries() {
         // A bare project name in `packages:` no longer loads: the
         // pre-pass fails it fast, so only the bare name pins
@@ -7123,6 +7230,8 @@ mod tests {
         assert!(github.admits("owner/repo"));
         let bugwarden = scope_for_forge(&config, &shared, ForgeKind::Bugwarden);
         assert!(bugwarden.admits("product/component"));
+        let redmine = scope_for_forge(&config, &shared, ForgeKind::Redmine);
+        assert!(redmine.admits("openSUSE Factory"));
     }
 
     #[test]
