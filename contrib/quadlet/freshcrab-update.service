@@ -5,7 +5,7 @@ Description=Update the freshcrab image
 Type=oneshot
 # Rebuild the image from the operator's checkout once, then restart
 # both units on the new image. %h/src/freshcrab is the checkout the
-# operator keeps; the Containerfile lives with these units until
-# the daemon image is published (see README.md).
+# operator keeps; the Containerfile lives with these units
+# (see README.md).
 ExecStart=/usr/bin/podman build -t localhost/freshcrab:latest --file %h/src/freshcrab/contrib/quadlet/Containerfile %h/src/freshcrab
 ExecStart=/usr/bin/systemctl --user try-restart freshcrab.service freshcrab-ui.service

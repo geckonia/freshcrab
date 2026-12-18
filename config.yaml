@@ -11,7 +11,7 @@
 # worker's maintenance-incident filing path is implemented, but the
 # Leap watcher (CVE-driven entries) is still missing, so no Leap
 # entries are produced yet — see docs/leap-and-cve.md. Do not add a
-# Leap target here until the watcher lands.
+# Leap target here.
 targets:
   - factory
 

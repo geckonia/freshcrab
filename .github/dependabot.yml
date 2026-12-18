@@ -5,7 +5,7 @@
 # limit is set high enough that every update gets a PR. One
 # exception: github/codeql-action/init and .../analyze are grouped (see
 # the github-actions entry below) — CodeQL requires both steps at the
-# same version, so separate PRs mix versions and stay red.
+# same version, so separate PRs mix versions and fail.
 # Each PR goes through the same branch protection as any other change
 # (green CI + at least 1 approving review); Dependabot PRs are NOT auto-merged.
 # The repo is kept green by merging Dependabot PRs promptly, not by
@@ -40,7 +40,7 @@ updates:
     groups:
       # CodeQL requires init and analyze at the same version: a
       # workflow mixing versions fails outright, so separate PRs for the
-      # two steps stay red. Group them into a single PR.
+      # two steps fail. Group them into a single PR.
       codeql-action:
         patterns:
           - "github/codeql-action/init"

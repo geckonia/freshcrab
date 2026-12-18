@@ -4,7 +4,7 @@
 #   1. builder: build the static Rust binaries (cargo build --release):
 #      freshcrab (daemon + CLI) and freshcrab-ui (dashboard).
 #   2. tools: build/install the pinned validator tools (see the pins
-#      below) from crates.io, PyPI, and — interim for rpmcrab — its
+#      below) from crates.io, PyPI, and — for rpmcrab — its
 #      pinned release commit.
 #   3. skill: fetch the opensuse-packaging-skill docs at a tagged release.
 #   4. runtime: a minimal openSUSE image with the binary, the pinned
@@ -41,20 +41,16 @@
 # Registry pins are used only where version independence is real;
 # packages that must match a distro library stay distro-sourced (see
 # spec-cleaner's rpm-matching dependencies below). Upgrading a tool
-# is a deliberate pin bump in a PR (rpmcrab version + SHA until it is
-# on crates.io), gated by CI and
-# the exact-version smoke test in the runtime stage. Sources are the
+# is a deliberate pin bump in a PR, gated by CI and the
+# exact-version smoke test in the runtime stage. Sources are the
 # releases we shipped and tested: geectl from crates.io, spec-cleaner
-# from PyPI. rpmcrab is NOT yet pinned from crates.io: crates.io still carries only 0.1.0
-# (2026-09-28, owner plusky), while the current release line is 0.4.x.
-# Until the crate owner publishes a current version (trusted-publishing
-# workflow: geckonia/rpmcrab release.yml), rpmcrab is built --locked
-# from the pinned geckonia/rpmcrab release commit as an explicit
-# interim mechanism — not a crates.io pin. The commit SHA is pinned
-# alongside the version (the tag is unsigned and mutable), so a moved
-# tag cannot change the tool under the same version number. Replace
-# the git source with `cargo install rpmcrab --version ... --locked`
-# in the same change that first pins a crates.io-published version.
+# from PyPI. rpmcrab is built --locked from a pinned
+# geckonia/rpmcrab release commit: crates.io carries only 0.1.0
+# (2026-09-28, owner plusky), while the current release line is
+# 0.4.x, so no crates.io pin names a current version. The commit
+# SHA is pinned alongside the version (the tag is unsigned and
+# mutable), so a moved tag cannot change the tool under the same
+# version number.
 # spec-cleaner itself is the PyPI pin. Its rpm-matching dependencies
 # are deliberately NOT pinned from PyPI: python-rpm-spec and the rpm
 # Python bindings come from the distro, so they match the image's
