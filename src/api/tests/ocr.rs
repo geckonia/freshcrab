@@ -1,4 +1,5 @@
 use super::*;
+use crate::api::ocr;
 use crate::queue::VerdictProof;
 use crate::worker::{ocr_no_go_handoff, OcrFinding, OcrGrade, OcrVerdict};
 
@@ -16,7 +17,16 @@ fn detail_with_config(entry: &QueueEntry, config: &Config) -> (serde_json::Value
     };
     let json: serde_json::Value =
         serde_json::from_str(&response("/api/item?kind=updater&package=foo")).unwrap();
-    let html = response("/item?kind=updater&package=foo");
+    // The item page renders the daemon-computed OCR view plus
+    // the redacted full record; pin both halves here, where
+    // classification and redaction live. The UI crate pins the
+    // page assembly from the DTO.
+    let mut html = String::new();
+    ocr::View::new(entry).render(&mut html);
+    html.push_str("<details><summary>Full record (store-read)</summary>");
+    html.push_str(&escape_html(&Response::pretty_json(&served_entry(
+        entry, config,
+    ))));
     assert_eq!(json["kind"], "updater");
     assert_eq!(json["item"]["package"], "foo");
     assert!(html.contains(json["ocr"]["binding"].as_str().unwrap()));
@@ -249,7 +259,7 @@ fn legacy_escalation_is_scrubbed_in_queue_and_item_views() {
     assert!(!json.to_string().contains("sample excerpt"));
     let mut snapshot = canned_snapshot();
     snapshot.entries = vec![entry.clone()];
-    for path in ["/", "/api/queue"] {
+    for path in ["/api/queue", "/api/state"] {
         let response = route_test(&get(path), &snapshot, &canned_config());
         assert_eq!(response.status, 200);
         assert!(!response.body.contains("sample excerpt"));

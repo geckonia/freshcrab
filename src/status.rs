@@ -914,7 +914,7 @@ fn held_target_package(filing: &PendingFiling) -> Option<&str> {
 /// package. The predicates take slices, not the store: the
 /// dashboard runs them over its snapshot, status over the live
 /// queue.
-pub(crate) fn held_filings(entries: &[QueueEntry]) -> Vec<(&QueueEntry, &PendingFiling)> {
+pub fn held_filings(entries: &[QueueEntry]) -> Vec<(&QueueEntry, &PendingFiling)> {
     entries
         .iter()
         .filter(|entry| entry.testing)
@@ -946,7 +946,7 @@ fn held_forward_package(record: &ReviewRecord) -> Option<&str> {
 }
 
 /// The entries the daemon parked for human triage.
-pub(crate) fn escalated_entries(entries: &[QueueEntry]) -> Vec<&QueueEntry> {
+pub fn escalated_entries(entries: &[QueueEntry]) -> Vec<&QueueEntry> {
     entries
         .iter()
         .filter(|entry| entry.status == "escalated")
@@ -954,7 +954,7 @@ pub(crate) fn escalated_entries(entries: &[QueueEntry]) -> Vec<&QueueEntry> {
 }
 
 /// The review records the daemon parked for human triage.
-pub(crate) fn escalated_records(reviews: &[ReviewRecord]) -> Vec<&ReviewRecord> {
+pub fn escalated_records(reviews: &[ReviewRecord]) -> Vec<&ReviewRecord> {
     reviews
         .iter()
         .filter(|record| record.status == "escalated")
@@ -962,7 +962,7 @@ pub(crate) fn escalated_records(reviews: &[ReviewRecord]) -> Vec<&ReviewRecord> 
 }
 
 /// The entries holding a live assignment lock, with the lock.
-pub(crate) fn in_progress_entries(entries: &[QueueEntry]) -> Vec<(&QueueEntry, &ItemLock)> {
+pub fn in_progress_entries(entries: &[QueueEntry]) -> Vec<(&QueueEntry, &ItemLock)> {
     entries
         .iter()
         .filter_map(|entry| entry.lock.as_ref().map(|lock| (entry, lock)))
@@ -970,7 +970,7 @@ pub(crate) fn in_progress_entries(entries: &[QueueEntry]) -> Vec<(&QueueEntry, &
 }
 
 /// The review records holding a live assignment lock, with the lock.
-pub(crate) fn in_progress_records(reviews: &[ReviewRecord]) -> Vec<(&ReviewRecord, &ItemLock)> {
+pub fn in_progress_records(reviews: &[ReviewRecord]) -> Vec<(&ReviewRecord, &ItemLock)> {
     reviews
         .iter()
         .filter_map(|record| record.lock.as_ref().map(|lock| (record, lock)))
@@ -982,7 +982,7 @@ pub(crate) fn in_progress_records(reviews: &[ReviewRecord]) -> Vec<(&ReviewRecor
 /// `escalated_records` — the two sections render the same records
 /// under different headings — so this delegates rather than
 /// repeating the predicate.
-pub(crate) fn parked_records(reviews: &[ReviewRecord]) -> Vec<&ReviewRecord> {
+pub fn parked_records(reviews: &[ReviewRecord]) -> Vec<&ReviewRecord> {
     escalated_records(reviews)
 }
 
@@ -991,7 +991,7 @@ pub(crate) fn parked_records(reviews: &[ReviewRecord]) -> Vec<&ReviewRecord> {
 /// sections render deterministically). `present` is the set of
 /// instance names still configured (see
 /// `present_instance_names`).
-pub(crate) fn orphaned_records<'a>(
+pub fn orphaned_records<'a>(
     reviews: &'a [ReviewRecord],
     present: &'a std::collections::HashSet<String>,
 ) -> std::collections::BTreeMap<&'a str, Vec<&'a ReviewRecord>> {
@@ -1183,7 +1183,7 @@ fn review_action_caps_section(data: &StatusData) -> String {
 /// figures the budget section prints. Sub-cent fractions
 /// truncate: the ledger holds whole micros, and the display
 /// resolution is cents.
-pub(crate) fn format_micros(micros: u64) -> String {
+pub fn format_micros(micros: u64) -> String {
     format!(
         "${}.{:02}",
         micros / 1_000_000,
@@ -1790,7 +1790,7 @@ fn credential_ref_source(credential_ref: &str) -> Option<(String, String)> {
 /// `backend source` pairs sorted by backend then source, so the
 /// same records always render the same line. A record with no
 /// source (empty or malformed reference) names nothing.
-pub(crate) fn credential_sources(records: &[&ReviewRecord]) -> Vec<String> {
+pub fn credential_sources(records: &[&ReviewRecord]) -> Vec<String> {
     let mut sources: Vec<(String, String)> = records
         .iter()
         .filter_map(|record| credential_ref_source(&record.credential_ref))
@@ -1814,7 +1814,7 @@ pub(crate) fn credential_sources(records: &[&ReviewRecord]) -> Vec<String> {
 /// instance left the configuration. The scan alone would orphan
 /// every GitHub, GitLab, and bug record, whose instances are
 /// hosts, never geectl aliases.
-pub(crate) fn present_instance_names(
+pub fn present_instance_names(
     scan: &InstanceScan,
     config: &Config,
 ) -> std::collections::HashSet<String> {

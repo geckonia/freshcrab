@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/freshcrab-api"]
+members = ["crates/freshcrab-api", "crates/freshcrab-ui"]
 default-members = ["."]
 resolver = "2"
 
@@ -30,6 +30,10 @@ required-features = ["gen"]
 
 [features]
 gen = ["dep:clap_complete", "dep:clap_mangen"]
+# Test seam: the pinned test clock, for the freshcrab-ui
+# crate's rendering tests (they link this lib without
+# cfg(test)). Never enabled by a shipped binary.
+test-clock = []
 
 [dependencies]
 # Scratch checkout dirs for the stage-7b follow-up write

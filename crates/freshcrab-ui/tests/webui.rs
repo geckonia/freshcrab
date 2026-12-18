@@ -1,0 +1,1958 @@
+//! Dashboard rendering tests, moved with the HTML surface
+//! from the daemon crate. The harness routes `/api/*` through
+//! the daemon API route and HTML through the state DTO, the
+//! same seam the two processes use in production.
+
+use arc_swap::ArcSwap;
+use freshcrab::api::{
+    activity_stats, age_text, budget_json, filtered_sorted_rows, grouped_tokens, item_from_query,
+    record_row, resolve_activity_range, spend, utc_time, ActivityQuery, CycleStatus, Item,
+    ItemLookupError,
+};
+use freshcrab::api::{
+    item_log, parse_query, route_api, state_dto, ApiState, BudgetPanel, BudgetTake,
+    DashboardSnapshot, HttpRequest, ListQuery, PublishedState, QueueRow, QueueSnapshot, Response,
+    ScanCache,
+};
+use freshcrab::config::Config;
+use freshcrab::daemon::PollSummary;
+use freshcrab::dispatcher::ForgeDispatchCounts;
+use freshcrab::dry_run::DryRun;
+use freshcrab::observer::{BudgetSnapshot, Observer, TokenAttribution};
+use freshcrab::queue::{
+    day_start, now_unix, parse_day, DedupChecks, HandoffKind, HandoffProgress, HandoffRecord,
+    ItemLock, LastCycleDispatch, PendingFiling, Queue, QueueEntry, UpdateKind, DAY_SECS,
+};
+use freshcrab::review_queue::{format_cap, ReviewAction, ReviewRecord};
+use freshcrab::target::Target;
+use std::collections::{BTreeMap, HashSet};
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+
+fn route_test(request: &HttpRequest, snapshot: &QueueSnapshot, config: &Config) -> Response {
+    route_test_with_budget(request, snapshot, &canned_budget(), config)
+}
+
+fn route_test_with_budget(
+    request: &HttpRequest,
+    snapshot: &QueueSnapshot,
+    budget: &BudgetTake,
+    config: &Config,
+) -> Response {
+    let dashboard = dashboard_for(snapshot, budget);
+    let panel = BudgetPanel::from_snapshots(&dashboard, config, None);
+    if request.path.starts_with("/api/") {
+        let dir = freshcrab::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let queue = Mutex::new(Queue::open(path.to_str().unwrap()).unwrap());
+        let published = ArcSwap::from_pointee(PublishedState::default());
+        return route_api(
+            request,
+            &dashboard,
+            &panel,
+            config,
+            None,
+            &mut ScanCache::default(),
+            "config.yaml",
+            &queue,
+            &published,
+            None,
+            None,
+        );
+    }
+    let state = state_dto(&dashboard, config, None, &mut ScanCache::default(), None);
+    let worker_log = snapshot
+        .entries
+        .iter()
+        .find(|entry| {
+            request
+                .query
+                .iter()
+                .any(|(key, value)| key == "package" && value == &entry.package)
+        })
+        .and_then(|entry| item_log::initial_page(snapshot, entry));
+    freshcrab_ui::webui::route_html(request, &state, worker_log.as_ref())
+}
+
+fn route_decide_published_test(
+    request: &HttpRequest,
+    state: &ApiState,
+    config: &Config,
+    dry_run_override: Option<bool>,
+    remote: Option<SocketAddr>,
+) -> Response {
+    let dashboard = state
+        .read_published()
+        .map(|published| DashboardSnapshot {
+            snapshot: published.snapshot,
+            budget: published.budget,
+            cycle: published.cycle,
+            poll: published.poll,
+        })
+        .unwrap_or_else(|| dashboard_for(&canned_snapshot(), &canned_budget()));
+    let panel = BudgetPanel::from_snapshots(&dashboard, config, None);
+    route_api(
+        request,
+        &dashboard,
+        &panel,
+        config,
+        None,
+        &mut ScanCache::default(),
+        "config.yaml",
+        &state.queue,
+        &state.published,
+        dry_run_override,
+        remote,
+    )
+}
+
+fn test_entry(package: &str, kind: UpdateKind) -> QueueEntry {
+    QueueEntry::new(package, "1.0", "1.1", "test", &Target::Factory, kind)
+}
+
+fn test_record(reference: &str, instance: &str) -> ReviewRecord {
+    ReviewRecord::new(reference, instance, "gitea", "Some title", "alice", None)
+}
+
+fn test_filing() -> PendingFiling {
+    PendingFiling {
+        kind: "submit".to_string(),
+        source_project: "home:alice".to_string(),
+        source_packages: vec!["delta".to_string()],
+        target_project: "openSUSE:Factory".to_string(),
+        target_releaseproject: None,
+        description: "test filing".to_string(),
+        changes_entry: "- test".to_string(),
+        cves: Vec::new(),
+        tree: "abc123".to_string(),
+        gitea_owner: None,
+        gitea_repo: None,
+        gitea_head: None,
+        gitea_base: None,
+        gitea_title: None,
+        retry_after: None,
+        validator_refusal_rule: None,
+        validator_refusal_count: 0,
+    }
+}
+
+fn canned_snapshot() -> QueueSnapshot {
+    let mut alpha = test_entry("alpha", UpdateKind::Routine);
+    alpha.updated_at = "300".to_string();
+    let mut beta = test_entry("beta", UpdateKind::Security);
+    beta.updated_at = "100".to_string();
+    let mut gamma = test_entry("gamma", UpdateKind::Hotfix);
+    gamma.pending_filing = Some(test_filing());
+    gamma.updated_at = "200".to_string();
+    let mut delta = test_entry("delta", UpdateKind::Routine);
+    delta.testing = true;
+    delta.pending_filing = Some(test_filing());
+    delta.updated_at = "400".to_string();
+    let mut epsilon = test_entry("epsilon", UpdateKind::Routine);
+    epsilon.status = "escalated".to_string();
+    epsilon.escalation_reason = Some("content silence".to_string());
+    epsilon.updated_at = "500".to_string();
+    let mut zeta = test_entry("zeta", UpdateKind::Routine);
+    zeta.updated_at = "600".to_string();
+
+    let mut one = test_record("obs:1", "default");
+    one.updated_at = "150".to_string();
+    let mut two = test_record("obs:2", "default");
+    two.hotfix = true;
+    two.status = "escalated".to_string();
+    two.escalation_reason = Some("needs a human".to_string());
+    two.updated_at = "250".to_string();
+    let mut three = test_record("obs:3", "default");
+    three.forward_verdict = Some("DUE".to_string());
+    three.updated_at = "350".to_string();
+    let mut four = test_record("obs:4", "default");
+    // Self-filed, so the lapsed cooldown counts as expired:
+    // the needs-human and expired-render tests pin that state.
+    four.self_filed = true;
+    four.cooldown_until = Some((now_unix() - 60).to_string());
+    four.updated_at = "450".to_string();
+    let mut five = test_record("obs:5", "default");
+    five.lock = Some(ItemLock::new("worker-1", now_unix()));
+    five.updated_at = "550".to_string();
+    let mut six = test_record("obs:6", "gone");
+    six.status = "terminal".to_string();
+    six.updated_at = "650".to_string();
+    let mut seven = test_record("obs:7", "gone");
+    seven.updated_at = "700".to_string();
+    let mut eight = test_record("obs:8", "default");
+    eight.reference = "obs:123".to_string();
+    eight.updated_at = "800".to_string();
+    let mut nine = test_entry("theta", UpdateKind::Routine);
+    nine.sr_id = Some("456".to_string());
+    nine.updated_at = "900".to_string();
+
+    QueueSnapshot {
+        entries: vec![alpha, beta, gamma, delta, epsilon, zeta, nine],
+        reviews: vec![one, two, three, four, five, six, seven, eight],
+        last_cycle_dispatch: Some(LastCycleDispatch {
+            at: "1700000000".to_string(),
+            by_forge: BTreeMap::from([(
+                "obs/default".to_string(),
+                ForgeDispatchCounts {
+                    dispatched: 2,
+                    skipped: 1,
+                    cap_stopped: 0,
+                },
+            )]),
+            cap_stopped: 0,
+        }),
+        hygiene_watched: HashSet::from(["zeta".to_string()]),
+        srs_filed_today: 0,
+        reserved_sr_slots: 0,
+        snapshot_at: 1_700_000_000,
+    }
+}
+
+fn canned_config() -> Config {
+    Config::default()
+}
+
+fn handles(rows: &[QueueRow]) -> Vec<&str> {
+    rows.iter().map(|row| row.handle.as_str()).collect()
+}
+
+fn get(path: &str) -> HttpRequest {
+    let (path, query) = match path.split_once('?') {
+        Some((path, query)) => (path, query),
+        None => (path, ""),
+    };
+    HttpRequest {
+        method: "GET".to_string(),
+        path: path.to_string(),
+        query: parse_query(query),
+        body: Vec::new(),
+        content_type: None,
+    }
+}
+
+fn loopback_addr() -> SocketAddr {
+    "127.0.0.1:54321".parse().unwrap()
+}
+
+fn canned_budget() -> BudgetTake {
+    BudgetTake {
+        snapshot: BudgetSnapshot {
+            month: "2026-12".to_string(),
+            spent_month: (1_000, 2_000_000),
+            month_caps: (Some(100_000), Some(50_000_000)),
+            spent_today: (100, 200_000),
+            daily_allowances: (Some(5_000), Some(2_500_000)),
+            reserved: (0, 0),
+            pacing: (Some(99_000), Some(48_000_000), 20),
+            attribution_today: Vec::new(),
+            attribution_month: Vec::new(),
+        },
+        degraded: None,
+        at: 1_700_000_000,
+    }
+}
+
+fn dashboard_for(snapshot: &QueueSnapshot, budget: &BudgetTake) -> DashboardSnapshot {
+    DashboardSnapshot {
+        snapshot: Arc::new(snapshot.clone()),
+        budget: Arc::new(budget.clone()),
+        cycle: CycleStatus::default(),
+        poll: None,
+    }
+}
+
+fn canned_panel(snapshot: &QueueSnapshot, config: &Config) -> BudgetPanel {
+    BudgetPanel::from_snapshots(&dashboard_for(snapshot, &canned_budget()), config, None)
+}
+
+fn spend_row(package: &str, cost_micros: u64) -> TokenAttribution {
+    TokenAttribution {
+        package: package.into(),
+        step: "build".to_string(),
+        model: "test-model".to_string(),
+        backend: "opencode".to_string(),
+        input: 100,
+        output: 50,
+        cache_read: 20,
+        cache_write: 5,
+        cost_micros,
+        overflow: Some(false),
+        overflow_unknown: false,
+    }
+}
+
+fn canned_activity_snapshot(now: u64) -> QueueSnapshot {
+    let day0 = day_start(now);
+    let day1 = day0 - DAY_SECS;
+    let day2 = day0 - 2 * DAY_SECS;
+    let mut a = test_record("obs:101", "default");
+    a.tier = "auto".to_string();
+    a.backend = "gitea".to_string();
+    a.matched_rule = Some("no-spec-change".to_string());
+    a.action_history = vec![
+        activity_action("comment", day1 + 3600),
+        activity_action("request-changes", day1 + 7200),
+    ];
+    a.updated_at = (day1 + 7200).to_string();
+    let mut b = test_record("obs:102", "default");
+    b.tier = "human".to_string();
+    b.backend = "obs".to_string();
+    b.self_filed = true;
+    b.human_decision = Some("declined".to_string());
+    b.human_decision_at = Some((day0 + 3600).to_string());
+    b.forward_verdict = Some("MINE-DECLINED".to_string());
+    b.forward_decided_at = Some((day0 + 7200).to_string());
+    b.escalation_reason = Some("needs a human".to_string());
+    b.escalated_at = Some((day0 + 100).to_string());
+    b.cooldown_until = Some((day0 + 50).to_string());
+    b.updated_at = (day0 + 7200).to_string();
+    let mut c = test_record("obs:103", "default");
+    c.tier = "mid".to_string();
+    c.backend = "gitea".to_string();
+    c.self_filed = true;
+    c.forward_verdict = Some("FORWARDED".to_string());
+    c.forward_decided_at = Some((day2 + 3600).to_string());
+    c.action_history = vec![activity_action("accept", day2 + 7200)];
+    c.updated_at = (day2 + 7200).to_string();
+    let mut old = test_record("obs:104", "default");
+    old.action_history = vec![activity_action("request-changes", day2 - 4 * DAY_SECS)];
+    old.updated_at = (day2 - 4 * DAY_SECS).to_string();
+
+    let mut e1 = test_entry("filed-pkg", UpdateKind::Routine);
+    e1.sr_id = Some("123".to_string());
+    e1.filed_at = Some((day1 + 3600).to_string());
+    e1.updated_at = (day1 + 3600).to_string();
+    let mut e2 = test_entry("unfiled-pkg", UpdateKind::Routine);
+    e2.updated_at = (day1 + 100).to_string();
+
+    QueueSnapshot {
+        entries: vec![e1, e2],
+        reviews: vec![a, b, c, old],
+        last_cycle_dispatch: None,
+        srs_filed_today: 0,
+        reserved_sr_slots: 0,
+        hygiene_watched: HashSet::new(),
+        snapshot_at: now,
+    }
+}
+
+fn activity_action(action: &str, at: u64) -> ReviewAction {
+    ReviewAction {
+        action: action.to_string(),
+        id: "1".to_string(),
+        at: at.to_string(),
+        fingerprint: String::new(),
+    }
+}
+
+fn test_observer(queue_path: &str) -> Arc<Mutex<Observer>> {
+    let settings = freshcrab::config::ObserverSettings {
+        token_cap: None,
+        money_cap_micros: None,
+        model_prices: std::collections::BTreeMap::new(),
+        budget_file: String::new(),
+        action_unit_model: String::new(),
+        action_unit_estimate_input_tokens: 0,
+        action_unit_estimate_output_tokens: 0,
+    };
+    Arc::new(Mutex::new(
+        Observer::initialize(
+            &settings,
+            queue_path,
+            &freshcrab::dry_run::DryRun::new(true),
+        )
+        .unwrap(),
+    ))
+}
+
+fn post_decide(path: &str, body: &str) -> HttpRequest {
+    HttpRequest {
+        method: "POST".to_string(),
+        path: path.to_string(),
+        query: Vec::new(),
+        body: body.as_bytes().to_vec(),
+        content_type: Some("application/json".to_string()),
+    }
+}
+
+fn decide_test_queue() -> (
+    Mutex<Queue>,
+    freshcrab::test_support::TestTempDir,
+    std::path::PathBuf,
+) {
+    let dir = freshcrab::test_support::test_tempdir().unwrap();
+    let path = dir.path().join("queue.json");
+    let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+    let dry_run = DryRun::new(false);
+    let mut esc = test_entry("esc-pkg", UpdateKind::Routine);
+    esc.status = "escalated".to_string();
+    esc.escalation_reason = Some("content silence".to_string());
+    esc.handoff = Some(HandoffRecord::new(
+        HandoffKind::Human,
+        "build",
+        HandoffProgress::default(),
+        vec![],
+        "why?",
+        "",
+        1,
+        "worker-1",
+        None,
+    ));
+    queue.add(esc, DedupChecks::none(), &dry_run).unwrap();
+    let mut held = test_entry("test-pkg", UpdateKind::Routine);
+    held.testing = true;
+    held.pending_filing = Some(test_filing());
+    queue.add(held, DedupChecks::none(), &dry_run).unwrap();
+    let mut grad = test_entry("grad-pkg", UpdateKind::Routine);
+    grad.testing = true;
+    grad.testing_graduation_streak = 1;
+    queue.add(grad, DedupChecks::none(), &dry_run).unwrap();
+    queue.reviews_mut().push(test_record("obs:9", "default"));
+    queue.save(&dry_run).unwrap();
+    (Mutex::new(queue), dir, path)
+}
+
+fn live_config() -> Config {
+    let mut config = canned_config();
+    config.dry_run = false;
+    config
+}
+
+fn seed_state(queue: Mutex<Queue>, path: &std::path::Path) -> Arc<ApiState> {
+    let observer = test_observer(path.to_str().unwrap());
+    let state = Arc::new(ApiState {
+        queue: Arc::new(queue),
+        observer,
+        published: ArcSwap::from_pointee(PublishedState::default()),
+        config_path: "config.yaml".to_string(),
+        dry_run_override: None,
+    });
+    {
+        let queue_guard = state.queue.lock().unwrap();
+        let observer_guard = state.observer.lock().unwrap();
+        state.publish(&queue_guard, &observer_guard, None, CycleStatus::default());
+    }
+    state
+}
+
+fn decide_test_state() -> (
+    Arc<ApiState>,
+    freshcrab::test_support::TestTempDir,
+    std::path::PathBuf,
+) {
+    let (queue, dir, path) = decide_test_queue();
+    (seed_state(queue, &path), dir, path)
+}
+
+#[test]
+fn cooldown_countdown_requires_self_filed_and_excludes_hotfix() {
+    let config = canned_config();
+    let now = now_unix();
+    // Self-filed, running cooldown: the countdown shows.
+    let mut self_filed = test_record("obs:13", "default");
+    self_filed.self_filed = true;
+    self_filed.cooldown_until = Some((now + 3600).to_string());
+    assert_eq!(
+        record_row(&self_filed, &config, now).cooldown_remaining_secs,
+        Some(3600)
+    );
+    // Self-filed hotfix, future cooldown: the cooldown never
+    // applies, so no countdown — the cell reads like no cooldown.
+    let mut hotfix = test_record("obs:14", "default");
+    hotfix.self_filed = true;
+    hotfix.hotfix = true;
+    hotfix.cooldown_until = Some((now + 3600).to_string());
+    let hotfix_row = record_row(&hotfix, &config, now);
+    assert_eq!(hotfix_row.cooldown_remaining_secs, None);
+    assert_eq!(freshcrab_ui::webui::cooldown_text(&hotfix_row), "—");
+    // Never self-filed, future cooldown: likewise no countdown.
+    let mut never_filed = test_record("obs:15", "default");
+    never_filed.cooldown_until = Some((now + 3600).to_string());
+    let never_row = record_row(&never_filed, &config, now);
+    assert_eq!(never_row.cooldown_remaining_secs, None);
+    assert_eq!(freshcrab_ui::webui::cooldown_text(&never_row), "—");
+}
+
+#[test]
+fn dashboard_pages_keep_escaped_details_and_empty_states() {
+    let mut snapshot = canned_snapshot();
+    snapshot.entries[0].package = "<a&".repeat(150);
+    let config = canned_config();
+    let item = freshcrab_ui::webui::render_item(
+        &snapshot,
+        &config,
+        Item::Updater(&snapshot.entries[0]),
+        None,
+        None,
+    );
+    let queue = route_test(&get("/"), &snapshot, &config).body;
+    for html in [&item, &queue] {
+        assert!(html.contains(&"&lt;a&amp;".repeat(150)));
+        assert!(html.contains("href=\"#main\""));
+        assert!(html.contains("width=device-width"));
+    }
+    assert!(item.contains("<summary>Full record (store-read)</summary>"));
+    assert!(queue.contains("aria-label=\"Filter by status\""));
+    assert!(queue.contains("Updated (UTC)"));
+    snapshot.entries.clear();
+    snapshot.reviews.clear();
+    let empty = route_test(&get("/"), &snapshot, &config).body;
+    assert!(empty.contains("All Updates</span> <strong>0</strong>"));
+    assert!(empty.contains("No items match these filters."));
+    let activity = route_test(&get("/activity?range=90"), &snapshot, &config).body;
+    assert!(activity.contains("aria-label=\"Daily activity and percentages\""));
+    assert!(activity.contains("Rejected by us unavailable"));
+    assert!(activity.contains("Rejected to us unavailable"));
+    assert!(!activity.contains("(0 of 0)"));
+    let api = route_test(&get("/api/activity?range=90"), &snapshot, &config);
+    let data: serde_json::Value = serde_json::from_str(&api.body).unwrap();
+    assert_eq!(data["rejected_by_us_pct"], 0.0);
+    assert_eq!(data["rejected_to_us_pct"], 0.0);
+    assert_eq!(
+        activity.matches("<td>—</td><td>—</td><td>—</td>").count(),
+        90
+    );
+}
+
+#[test]
+fn expired_cooldown_renders_expired_not_a_dash() {
+    // The canned snapshot's obs:4 record has a cooldown that
+    // lapsed a minute ago: its cooldown cell must say so, not
+    // render the same "—" as a row with no cooldown at all.
+    let snapshot = canned_snapshot();
+    let config = canned_config();
+    let html = freshcrab_ui::webui::render_dashboard(
+        &snapshot,
+        &canned_panel(&snapshot, &config),
+        &config,
+        &ListQuery::default(),
+        None,
+        &CycleStatus::default(),
+        None,
+    );
+    assert!(
+        html.contains("<dt>Cooldown</dt><dd>expired</dd>"),
+        "got: {html}"
+    );
+}
+
+#[test]
+fn dashboard_tabs_are_shareable_and_only_render_the_selected_section() {
+    let snapshot = canned_snapshot();
+    let config = canned_config();
+    for (tab, text) in [
+        ("queue", "15 of 15 shown (page 1)"),
+        ("budget", "Budget — 2026-12"),
+        (
+            "cycle",
+            "obs/default: 2 dispatched, 1 skipped, 0 cap-stopped",
+        ),
+        ("held", "Held filings (store-read): 1"),
+        ("escalated", "Escalated (store-read): 2"),
+        ("in-progress", "In progress (store-read): 1"),
+        ("parked", "Parked (store-read): 1"),
+        (
+            "orphaned",
+            "Orphaned (store-read): 1 orphaned on 1 missing instance(s)",
+        ),
+    ] {
+        let query = ListQuery::from_dashboard(&[("tab".into(), tab.into())]);
+        let html = freshcrab_ui::webui::render_dashboard(
+            &snapshot,
+            &canned_panel(&snapshot, &config),
+            &config,
+            &query,
+            Some(&HashSet::from(["default".into()])),
+            &CycleStatus::default(),
+            None,
+        );
+        assert!(html.contains(text), "missing {text}");
+        assert!(html.contains("Store-read snapshot:"));
+        assert!(html.contains("values reflect the last poll"));
+        assert_eq!(html.matches("aria-current=\"page\"").count(), 1);
+        assert!(html.contains(&format!("tab={tab}\" aria-current=\"page\"")));
+        assert!(html.contains(&format!("<section id=\"{tab}\"")));
+        for hook in ["queue-time", "queue-count", "queue-empty", "queue-pages"] {
+            assert_eq!(
+                html.matches(&format!("id=\"{hook}\"")).count(),
+                usize::from(tab == "queue")
+            );
+        }
+        for hook in ["cycle", "cycle-state", "poll-state"] {
+            assert_eq!(
+                html.matches(&format!("id=\"{hook}\"")).count(),
+                usize::from(tab == "cycle")
+            );
+        }
+        if tab == "cycle" {
+            assert!(html.contains("<div id=\"cycle-state\"><p>"));
+            assert!(html.contains("</div><div id=\"poll-state\"><p>"));
+            assert!(html.contains("</div><h2>Last cycle dispatch"));
+        }
+        assert_eq!(html.contains("Filter queue"), tab == "queue");
+        assert_eq!(
+            html.contains("Last cycle dispatch (store-read)"),
+            tab == "cycle"
+        );
+    }
+    let html = route_test(
+        &get("/?tab=budget&q=a%26b&progress=1&page=3"),
+        &snapshot,
+        &config,
+    )
+    .body;
+    assert!(html.contains("/?q=a%26b&amp;progress=1&amp;page=3&amp;tab=queue"));
+    let html = route_test(&get("/?tab=unknown"), &snapshot, &config).body;
+    assert!(html.contains("<section id=\"queue\" aria-label=\"Queue\" data-page-size=\"100\">"));
+    assert!(html.contains("/item?kind=updater&amp;package=alpha&amp;instance="));
+}
+
+#[test]
+fn dashboard_rows_with_the_same_updated_at_render_the_same_age() {
+    // The rows carry their ages from the row builders' one
+    // `now`, and the render loop prints the stored age — it
+    // reads no clock, so two rows with the same updated_at
+    // can never render different ages across a minute
+    // boundary mid-page. The epoch tick arms the pinned
+    // clock to advance 2s on every `now_unix()` read, so a
+    // render loop that re-read the clock per row would see
+    // 61s and 63s ("1m ago") instead of the captured 59s:
+    // the test fails on the pre-fix loop, not just on a
+    // builder that re-reads. The tick is armed only for the
+    // render, after the snapshot is built, so no setup read
+    // moves the pin. The clock is pinned, so the expected
+    // age is exact, not just equal between rows.
+    let _clock = freshcrab::observer::PinnedToday::pin_at_instant(1_700_000_000);
+    let mut one = test_entry("one", UpdateKind::Routine);
+    one.updated_at = "1699999941".to_string();
+    let mut two = test_entry("two", UpdateKind::Routine);
+    two.updated_at = "1699999941".to_string();
+    let snapshot = QueueSnapshot {
+        entries: vec![one, two],
+        reviews: vec![],
+        last_cycle_dispatch: None,
+        srs_filed_today: 0,
+        reserved_sr_slots: 0,
+        hygiene_watched: HashSet::new(),
+        snapshot_at: 1_700_000_000,
+    };
+    let config = canned_config();
+    let present = HashSet::from(["default".to_string()]);
+    let panel = canned_panel(&snapshot, &config);
+    let _tick = freshcrab::observer::PinnedEpochTick::arm(2);
+    let html = freshcrab_ui::webui::render_dashboard(
+        &snapshot,
+        &panel,
+        &config,
+        &ListQuery::default(),
+        Some(&present),
+        &CycleStatus::default(),
+        None,
+    );
+    let age_of = |handle: &str| -> String {
+        let row = html
+            .split("<tr data-row-key=")
+            .find(|row| row.contains(&format!(">{handle}</a>")))
+            .unwrap_or_else(|| panic!("no row for {handle}"));
+        row.split("</summary>")
+            .next()
+            .and_then(|before| before.rsplit('>').next())
+            .map(String::from)
+            .unwrap_or_else(|| panic!("no age in row for {handle}"))
+    };
+    assert_eq!(age_of("one"), "59s ago");
+    assert_eq!(age_of("two"), "59s ago");
+}
+
+#[test]
+fn budget_panel_pins_rendered_values() {
+    let snapshot = canned_snapshot();
+    let config = canned_config();
+    let panel = canned_panel(&snapshot, &config);
+    let html = freshcrab_ui::webui::render_budget_panel(&panel);
+    assert!(html.contains("<h2>Budget — 2026-12</h2>"), "got: {html}");
+    assert!(
+        html.contains("month 1,000/100,000 tokens, $2.00/$50.00"),
+        "got: {html}"
+    );
+    assert!(
+        html.contains("today 100/5,000 tokens, $0.20/$2.50"),
+        "got: {html}"
+    );
+    assert!(
+        html.contains("pacing 99,000 tokens ($48.00) over 20 days remaining"),
+        "got: {html}"
+    );
+    assert!(html.contains("live reservations: none"), "got: {html}");
+    let kinds = format!(
+        "comment 0/{}, request-changes 0/{}, follow-up 0/{}, accept 0/{}",
+        format_cap(config.max_comment_actions_per_day.map(|cap| cap as usize)),
+        format_cap(
+            config
+                .max_request_changes_actions_per_day
+                .map(|cap| cap as usize)
+        ),
+        format_cap(config.max_follow_up_actions_per_day.map(|cap| cap as usize)),
+        format_cap(config.max_accept_actions_per_day.map(|cap| cap as usize)),
+    );
+    assert!(html.contains(&kinds), "got: {html}");
+    assert!(
+        html.contains(&format!(
+            "total 0/{}",
+            format_cap(config.max_review_actions_per_day.map(|cap| cap as usize))
+        )),
+        "got: {html}"
+    );
+    assert!(
+        html.contains("Daily SR cap: 0 filed today / 10"),
+        "got: {html}"
+    );
+    assert!(!html.contains("budget ledger degraded"), "got: {html}");
+    let html = freshcrab_ui::webui::render_dispatch(&panel);
+    assert!(
+        html.contains("Last cycle dispatch (store-read)"),
+        "got: {html}"
+    );
+    assert!(
+        html.contains("obs/default: 2 dispatched, 1 skipped, 0 cap-stopped"),
+        "got: {html}"
+    );
+}
+
+#[test]
+fn budget_panel_marks_cap_reached() {
+    let mut snapshot = canned_snapshot();
+    // Two comment actions today against a day cap of two:
+    // the kind and the total both read cap reached.
+    let mut one = test_record("obs:9", "default");
+    one.action_history = vec![
+        freshcrab::review_queue::ReviewAction {
+            action: "comment".to_string(),
+            id: "1".to_string(),
+            at: now_unix().to_string(),
+            fingerprint: String::new(),
+        },
+        freshcrab::review_queue::ReviewAction {
+            action: "comment".to_string(),
+            id: "2".to_string(),
+            at: now_unix().to_string(),
+            fingerprint: String::new(),
+        },
+    ];
+    snapshot.reviews.push(one);
+    let mut config = canned_config();
+    config.max_comment_actions_per_day = Some(2);
+    config.max_review_actions_per_day = Some(2);
+    let html = freshcrab_ui::webui::render_budget_panel(&canned_panel(&snapshot, &config));
+    assert!(html.contains("comment 2/2 (cap reached)"), "got: {html}");
+    assert!(html.contains("total 2/2 (cap reached)"), "got: {html}");
+}
+
+#[test]
+fn budget_panel_warns_when_degraded() {
+    let snapshot = canned_snapshot();
+    let config = canned_config();
+    let mut budget = canned_budget();
+    budget.degraded = Some("cannot save budget ledger /tmp/budget.json: disk full".to_string());
+    let panel = BudgetPanel::from_snapshots(&dashboard_for(&snapshot, &budget), &config, None);
+    let html = freshcrab_ui::webui::render_budget_panel(&panel);
+    assert!(
+        html.contains(
+            "warning: budget ledger degraded: cannot save budget ledger /tmp/budget.json"
+        ),
+        "got: {html}"
+    );
+}
+
+#[test]
+fn budget_panel_shows_the_config_warning() {
+    let snapshot = canned_snapshot();
+    let config = canned_config();
+    let panel = BudgetPanel::from_snapshots(
+        &dashboard_for(&snapshot, &canned_budget()),
+        &config,
+        Some("no such file"),
+    );
+    let html = freshcrab_ui::webui::render_budget_panel(&panel);
+    assert!(
+        html.contains("warning: config unreadable: no such file (showing defaults)"),
+        "got: {html}"
+    );
+    let json = budget_json(&panel, &[]);
+    assert_eq!(
+        json["config_warning"],
+        "config unreadable: no such file (showing defaults)"
+    );
+}
+
+#[test]
+fn budget_panel_unlimited_reads_unlimited() {
+    let snapshot = canned_snapshot();
+    let config = canned_config();
+    let mut budget = canned_budget();
+    budget.snapshot.month_caps = (None, None);
+    budget.snapshot.daily_allowances = (None, None);
+    budget.snapshot.pacing = (None, None, 20);
+    let panel = BudgetPanel::from_snapshots(&dashboard_for(&snapshot, &budget), &config, None);
+    let html = freshcrab_ui::webui::render_budget_panel(&panel);
+    assert!(
+        html.contains("month 1,000/unlimited tokens, $2.00/unlimited"),
+        "got: {html}"
+    );
+    assert!(
+        html.contains("today 100/unlimited tokens, $0.20/unlimited"),
+        "got: {html}"
+    );
+    assert!(!html.contains("pacing"), "got: {html}");
+}
+
+#[test]
+fn budget_panel_records_both_stamps() {
+    // The torn-read fix, pinned: the panel records the budget
+    // take's stamp and the queue snapshot's stamp separately,
+    // the API carries both, and the dashboard labels each half
+    // with its own — a pair straddling generations is visible,
+    // never silently one instant.
+    let mut snapshot = canned_snapshot();
+    snapshot.snapshot_at = 1_700_000_100;
+    let mut budget = canned_budget();
+    budget.at = 1_700_000_000;
+    let panel =
+        BudgetPanel::from_snapshots(&dashboard_for(&snapshot, &budget), &canned_config(), None);
+    assert_eq!(panel.snapshot_at, 1_700_000_000);
+    assert_eq!(panel.queue_snapshot_at, 1_700_000_100);
+    let json = budget_json(&panel, &[]);
+    assert_eq!(json["snapshot_at"], 1_700_000_000);
+    assert_eq!(json["queue_snapshot_at"], 1_700_000_100);
+    let response = route_test_with_budget(&get("/"), &snapshot, &budget, &canned_config());
+    assert_eq!(response.status, 200);
+    assert!(
+        response
+            .body
+            .contains("Queue: <time datetime=\"2023-11-14T22:15:00Z\">"),
+        "got: {}",
+        response.body
+    );
+    assert!(
+        response
+            .body
+            .contains("Budget: <time datetime=\"2023-11-14T22:13:20Z\">"),
+        "got: {}",
+        response.body
+    );
+}
+
+#[test]
+fn api_budget_returns_the_panel_as_json() {
+    let snapshot = canned_snapshot();
+    let config = canned_config();
+    let response = route_test(&get("/api/budget"), &snapshot, &config);
+    assert_eq!(response.status, 200);
+    let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+    assert_eq!(json["snapshot_at"], 1_700_000_000);
+    assert_eq!(json["month"], "2026-12");
+    assert_eq!(json["spent_month"]["tokens"], 1000);
+    assert_eq!(json["month_caps"]["tokens"], 100_000);
+    assert_eq!(json["pacing"]["remaining_tokens"], 99_000);
+    assert_eq!(json["pacing"]["days_remaining"], 20);
+    assert_eq!(json["review_action_caps"][0]["kind"], "comment");
+    assert_eq!(json["review_action_caps"][0]["used"], 0);
+    assert_eq!(json["review_action_caps"][0]["cap_reached"], false);
+    assert_eq!(json["daily_sr_cap"]["filed_today"], 0);
+    assert_eq!(json["daily_sr_cap"]["cap"], 10);
+    assert_eq!(json["daily_sr_cap"]["cap_reached"], false);
+    assert_eq!(
+        json["last_cycle"]["by_forge"]["obs/default"]["dispatched"],
+        2
+    );
+    assert_eq!(
+        json["last_cycle"]["by_forge"]["obs/default"]["cap_stopped"],
+        0
+    );
+    assert_eq!(json["last_cycle"]["cap_stopped"], 0);
+    assert!(json["warning"].is_null());
+    assert!(json["config_warning"].is_null());
+}
+
+#[test]
+fn dashboard_shows_the_budget_panel() {
+    let snapshot = canned_snapshot();
+    let config = canned_config();
+    let response = route_test(&get("/?tab=budget"), &snapshot, &config);
+    assert_eq!(response.status, 200);
+    assert!(
+        response.body.contains("<h2>Budget — 2026-12</h2>"),
+        "got: {}",
+        response.body
+    );
+    assert!(
+        response
+            .body
+            .contains("pacing 99,000 tokens ($48.00) over 20 days remaining"),
+        "got: {}",
+        response.body
+    );
+}
+
+#[test]
+fn dashboard_suppresses_orphaned_section_on_unreadable_config() {
+    let mut snapshot = canned_snapshot();
+    let mut gone = test_record("obs:301", "gone");
+    gone.updated_at = "100".to_string();
+    snapshot.reviews.push(gone);
+    let config = canned_config();
+    let present: HashSet<String> = HashSet::from(["default".to_string()]);
+    // Config unreadable: the present set is partial, so the
+    // section says unknown instead of listing the record
+    // on the missing instance as orphaned.
+    let panel = BudgetPanel::from_snapshots(
+        &dashboard_for(&snapshot, &canned_budget()),
+        &config,
+        Some("config unreadable: no such file"),
+    );
+    let html = freshcrab_ui::webui::render_dashboard(
+        &snapshot,
+        &panel,
+        &config,
+        &ListQuery {
+            tab: Some("orphaned"),
+            ..Default::default()
+        },
+        Some(&present),
+        &CycleStatus::default(),
+        None,
+    );
+    assert!(
+        html.contains("instance scan unavailable, orphaned state unknown"),
+        "got: {html}"
+    );
+    assert!(!html.contains("orphaned instance gone"), "got: {html}");
+    // Config fine: the same present set lists the orphans
+    // (the canned snapshot already holds one on "gone").
+    let panel = canned_panel(&snapshot, &config);
+    let html = freshcrab_ui::webui::render_dashboard(
+        &snapshot,
+        &panel,
+        &config,
+        &ListQuery {
+            tab: Some("orphaned"),
+            ..Default::default()
+        },
+        Some(&present),
+        &CycleStatus::default(),
+        None,
+    );
+    assert!(
+        html.contains("orphaned instance gone: 2 record(s)"),
+        "got: {html}"
+    );
+}
+
+#[test]
+fn dashboard_shows_kill_switch_unknown_on_unreadable_config() {
+    let snapshot = canned_snapshot();
+    let config = canned_config();
+    assert!(!config.kill_switch);
+    let panel = BudgetPanel::from_snapshots(
+        &dashboard_for(&snapshot, &canned_budget()),
+        &config,
+        Some("config unreadable: no such file"),
+    );
+    let html = freshcrab_ui::webui::render_dashboard(
+        &snapshot,
+        &panel,
+        &config,
+        &ListQuery::default(),
+        None,
+        &CycleStatus::default(),
+        None,
+    );
+    assert!(html.contains("Kill switch state unknown"), "got: {html}");
+    // Config fine and switch off: no note at all.
+    let panel = canned_panel(&snapshot, &config);
+    let html = freshcrab_ui::webui::render_dashboard(
+        &snapshot,
+        &panel,
+        &config,
+        &ListQuery::default(),
+        None,
+        &CycleStatus::default(),
+        None,
+    );
+    assert!(!html.contains("Kill switch"), "got: {html}");
+}
+
+#[test]
+fn dashboard_shows_kill_switch_banner() {
+    let snapshot = canned_snapshot();
+    let mut config = canned_config();
+    config.kill_switch = true;
+    let html = freshcrab_ui::webui::render_dashboard(
+        &snapshot,
+        &canned_panel(&snapshot, &config),
+        &config,
+        &ListQuery {
+            tab: Some("orphaned"),
+            ..Default::default()
+        },
+        None,
+        &CycleStatus::default(),
+        None,
+    );
+    assert!(html.contains("Kill switch is ON"), "got: {html}");
+    assert!(
+        html.contains("instance scan unavailable, orphaned state unknown"),
+        "got: {html}"
+    );
+}
+
+#[test]
+fn dashboard_escapes_store_values() {
+    let mut snapshot = canned_snapshot();
+    let mut evil = test_entry("<b>evil</b>", UpdateKind::Routine);
+    evil.updated_at = "50".to_string();
+    snapshot.entries.push(evil);
+    let html = freshcrab_ui::webui::render_dashboard(
+        &snapshot,
+        &canned_panel(&snapshot, &canned_config()),
+        &canned_config(),
+        &ListQuery::default(),
+        Some(&HashSet::new()),
+        &CycleStatus::default(),
+        None,
+    );
+    assert!(html.contains("&lt;b&gt;evil&lt;/b&gt;"), "got: {html}");
+    assert!(!html.contains("<b>evil</b>"), "got: {html}");
+}
+
+#[test]
+#[ignore = "requires Playwright and Chromium"]
+fn worker_log_browser() {
+    let dir = freshcrab::test_support::test_tempdir().unwrap();
+    let mut snapshot = canned_snapshot();
+    let config = canned_config();
+    let entry = snapshot
+        .entries
+        .iter_mut()
+        .find(|e| e.package == "alpha")
+        .unwrap();
+    entry.instance.clear();
+    entry.spawn_record = Some(freshcrab::queue::SpawnRecord::new(
+        "browser-run",
+        "removed",
+        "worker",
+        "/missing",
+    ));
+    assert!(freshcrab::worker_log::listen(dir.path(), "browser-run"));
+    let html = route_test(&get("/item?kind=updater&package=alpha"), &snapshot, &config);
+    std::fs::write(dir.path().join("item.html"), html.body).unwrap();
+    freshcrab::worker_log::send(dir.path(), Some("branch"));
+    freshcrab::worker_log::send(dir.path(), Some("build"));
+    std::fs::remove_file(dir.path().join(".steps")).unwrap();
+    freshcrab::worker_log::send(dir.path(), Some("validate"));
+    freshcrab::worker_log::stopped("browser-run");
+    let log = route_test(
+        &get("/api/item/log?kind=updater&package=alpha&instance=&run_id=browser-run&after=0"),
+        &snapshot,
+        &config,
+    );
+    std::fs::write(dir.path().join("log.json"), log.body).unwrap();
+    freshcrab::worker_log::abandon("browser-run");
+    assert!(std::process::Command::new("python3")
+        .arg("tests/worker_log_browser.py")
+        .arg(dir.path())
+        .status()
+        .unwrap()
+        .success());
+}
+
+#[test]
+fn item_page_shows_every_field_and_the_forge_link() {
+    let snapshot = canned_snapshot();
+    let config = canned_config();
+    let item = item_from_query(&snapshot, &parse_query("kind=review&ref=obs:123"))
+        .unwrap()
+        .unwrap();
+    let html = freshcrab_ui::webui::render_item(&snapshot, &config, item, None, None);
+    assert!(html.contains("Store-read snapshot as of"), "got: {html}");
+    assert!(
+        html.contains("https://build.opensuse.org/request/show/123"),
+        "got: {html}"
+    );
+    assert!(
+        html.contains("&quot;reference&quot;: &quot;obs:123&quot;"),
+        "got: {html}"
+    );
+    let item = item_from_query(&snapshot, &parse_query("kind=updater&package=theta"))
+        .unwrap()
+        .unwrap();
+    let html = freshcrab_ui::webui::render_item(&snapshot, &config, item, None, None);
+    assert!(
+        html.contains("https://build.opensuse.org/request/show/456"),
+        "got: {html}"
+    );
+    assert!(
+        html.contains("&quot;package&quot;: &quot;theta&quot;"),
+        "got: {html}"
+    );
+}
+
+#[test]
+#[ignore = "uv run --with playwright cargo test --lib dashboard_browser -- --ignored"]
+fn dashboard_browser() {
+    let (state, dir, _) = decide_test_state();
+    let config = live_config();
+    let request = HttpRequest {
+        method: "GET".into(),
+        path: "/api/queue".into(),
+        query: parse_query("q=pkg&page=1"),
+        body: Vec::new(),
+        content_type: None,
+    };
+    let snapshot = state.read_published().unwrap().snapshot;
+    let html = freshcrab_ui::webui::render_dashboard(
+        &snapshot,
+        &canned_panel(&snapshot, &config),
+        &config,
+        &ListQuery::from_query(&request.query),
+        Some(&HashSet::new()),
+        &CycleStatus::default(),
+        None,
+    );
+    std::fs::write(dir.path().join("index.html"), html).unwrap();
+    let mut paged = canned_snapshot();
+    paged.reviews.clear();
+    paged.entries = (0..240)
+        .map(|i| test_entry(&format!("pkg-{i:03}"), UpdateKind::Routine))
+        .collect();
+    for (name, query) in [
+        ("encoded", "state=pending&q=pkg%2D&page=2"),
+        ("reordered", "q=pkg&state=pending&page=2"),
+        ("explicit", "state=pending&q=pkg&page=2&tab=queue"),
+        (
+            "duplicate",
+            "q=zzz&q=pkg&state=pending&page=2&tab=queue&tab=cycle",
+        ),
+    ] {
+        for (endpoint, ext) in [("/", "html"), ("/api/queue", "json")] {
+            let response = route_test(&get(&format!("{endpoint}?{query}")), &paged, &config);
+            assert_eq!(response.status, 200);
+            std::fs::write(dir.path().join(format!("{name}.{ext}")), response.body).unwrap();
+        }
+        std::fs::write(dir.path().join(format!("{name}.query")), query).unwrap();
+    }
+    for (name, query) in [
+        ("queue", "tab=queue"),
+        ("filtered", "tab=queue&progress=1"),
+        ("cycle", "tab=cycle"),
+        ("budget", "tab=budget"),
+        ("held", "tab=held"),
+        ("escalated", "tab=escalated"),
+        ("in-progress", "tab=in-progress"),
+        ("parked", "tab=parked"),
+        ("orphaned", "tab=orphaned"),
+    ] {
+        let html = route_test(&get(&format!("/?{query}")), &snapshot, &config).body;
+        std::fs::write(dir.path().join(format!("{name}.html")), html).unwrap();
+    }
+    let capture = |name| {
+        let response =
+            route_decide_published_test(&request, &state, &config, None, Some(loopback_addr()));
+        assert_eq!(response.status, 200);
+        std::fs::write(dir.path().join(format!("{name}.json")), response.body).unwrap();
+    };
+    state.publish(
+        &state.queue.lock().unwrap(),
+        &state.observer.lock().unwrap(),
+        Some(PollSummary {
+            items: 17,
+            polled_forges: 1,
+            ..Default::default()
+        }),
+        CycleStatus::default(),
+    );
+    let live = DryRun::new(false);
+    state.mark_cycle_started(123);
+    {
+        let mut queue = state.queue.lock().unwrap();
+        state.watch_cycle(&mut queue, false);
+        queue.lock_entry("grad-pkg", "worker", 123, &live).unwrap();
+        queue
+            .set_status_for("grad-pkg", "", "in_progress", &live)
+            .unwrap();
+        queue.save(&live).unwrap();
+        capture("start");
+        queue.set_status_for("grad-pkg", "", "done", &live).unwrap();
+        queue.save(&live).unwrap();
+        capture("done");
+        queue.on_progress = None;
+        state.publish(
+            &queue,
+            &state.observer.lock().unwrap(),
+            None,
+            CycleStatus::default(),
+        );
+    }
+    let response = route_decide_published_test(
+        &post_decide(
+            "/api/decide",
+            r#"{"package":"esc-pkg","fingerprint":"build:why?","decision":"retry","decided_by":"tom"}"#,
+        ),
+        &state,
+        &config,
+        None,
+        Some(loopback_addr()),
+    );
+    assert_eq!(response.status, 200);
+    capture("decision");
+    assert!(std::process::Command::new("python3")
+        .arg("tests/dashboard_browser.py")
+        .arg(dir.path())
+        .status()
+        .unwrap()
+        .success());
+}
+
+#[test]
+fn priority_get_is_405_naming_post() {
+    let response = route_test(&get("/api/priority"), &canned_snapshot(), &canned_config());
+    assert_eq!(response.status, 405);
+    assert!(
+        response.body.contains("use POST"),
+        "body was: {}",
+        response.body
+    );
+}
+
+#[test]
+fn router_serves_pages_json_and_errors() {
+    let snapshot = canned_snapshot();
+    let config = canned_config();
+    let response = route_test(&get("/"), &snapshot, &config);
+    assert_eq!(response.status, 200);
+    assert!(response.body.contains("freshcrab queue"));
+    let response = route_test(&get("/api/queue"), &snapshot, &config);
+    assert_eq!(response.status, 200);
+    let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+    assert_eq!(json["total"], 15);
+    assert_eq!(json["shown"], 15);
+    assert_eq!(json["rows"][0]["handle"], "beta");
+    // Priority serializes as the lowercase word, as before.
+    assert_eq!(json["rows"][0]["priority"], "security");
+    let response = route_test(&get("/api/queue?queue=hotfix"), &snapshot, &config);
+    let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+    assert_eq!(json["total"], 2);
+    let response = route_test(&get("/api/item?kind=review&ref=obs:1"), &snapshot, &config);
+    assert_eq!(response.status, 200);
+    assert!(response.body.contains("\"kind\": \"review\""));
+    let response = route_test(&get("/item?kind=updater&package=nope"), &snapshot, &config);
+    assert_eq!(response.status, 404);
+    assert!(response.body.contains("no such item"));
+    let response = route_test(
+        &get("/api/item?kind=updater&package=nope"),
+        &snapshot,
+        &config,
+    );
+    assert_eq!(response.status, 404);
+    assert!(response.body.contains("\"error\""));
+    let response = route_test(&get("/item"), &snapshot, &config);
+    assert_eq!(response.status, 400);
+    let response = route_test(&get("/nope"), &snapshot, &config);
+    assert_eq!(response.status, 404);
+    assert!(response.body.contains("no such route"));
+    let mut post = get("/");
+    post.method = "POST".to_string();
+    let response = route_test(&post, &snapshot, &config);
+    assert_eq!(response.status, 405);
+    // An unknown path is a 404 whatever the method; a known
+    // path with a wrong method stays a 405.
+    let mut post = get("/nope");
+    post.method = "POST".to_string();
+    let response = route_test(&post, &snapshot, &config);
+    assert_eq!(response.status, 404);
+    assert!(response.body.contains("no such route"));
+    let mut post = get("/api/nope");
+    post.method = "POST".to_string();
+    let response = route_test(&post, &snapshot, &config);
+    assert_eq!(response.status, 404);
+    let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+    assert_eq!(json["error"], "no such route");
+}
+
+#[test]
+fn dashboard_table_renders_the_open_ask() {
+    // The ask is a dashboard column, not JSON-only: a human
+    // reading the queue view sees the open question.
+    let mut snapshot = canned_snapshot();
+    let waiting = snapshot
+        .entries
+        .iter_mut()
+        .find(|entry| entry.package == "epsilon")
+        .unwrap();
+    waiting.handoff = Some(
+        HandoffRecord::new(
+            HandoffKind::Human,
+            "updating",
+            HandoffProgress::default(),
+            Vec::new(),
+            "which path?",
+            "no devel project",
+            1,
+            "worker-1",
+            None,
+        )
+        .with_options(vec!["drop it".to_string(), "ship it".to_string()]),
+    );
+    let config = canned_config();
+    let response = route_test(&get("/"), &snapshot, &config);
+    assert_eq!(response.status, 200);
+    assert!(response.body.contains(">Phase / Ask</th>"));
+    assert!(response.body.contains("which path?"));
+}
+
+#[test]
+fn budget_json_and_panel_carry_attribution() {
+    let row = spend_row("foo", 225);
+    let mut budget = canned_budget();
+    budget.snapshot.attribution_today = vec![row.clone()];
+    budget.snapshot.attribution_month = vec![row];
+    let snapshot = canned_snapshot();
+    let config = canned_config();
+    let panel = BudgetPanel::from_snapshots(&dashboard_for(&snapshot, &budget), &config, None);
+    let json = budget_json(&panel, &[]);
+    assert_eq!(json["attribution_today"][0]["package"], "foo");
+    assert_eq!(json["attribution_today"][0]["cache_read"], 20);
+    assert_eq!(json["attribution_month"][0]["step"], "build");
+    let html = freshcrab_ui::webui::render_budget_panel(&panel);
+    assert!(html.contains("foo build test-model/opencode: 150 fresh + 25 cached tokens"));
+    assert!(html.contains("/budget?period=today"));
+    assert!(html.contains("/budget?period=month"));
+    for period in ["today", "month"] {
+        assert_eq!(json["package_totals"][period][0]["cost_micros"], 225);
+        let html = spend::render(
+            &panel,
+            &parse_query(&format!("period={period}&package=foo")),
+        );
+        for value in ["build", "test-model", "opencode", "$0.000225"] {
+            assert!(html.contains(value));
+        }
+    }
+}
+
+/// The dashboard renders the daemon status as-is: a cycle in
+/// progress with its poll line, and the no-cycle-yet state
+/// when nothing ran.
+#[test]
+fn dashboard_shows_cycle_and_poll_status() {
+    let snapshot = canned_snapshot();
+    let config = canned_config();
+    let poll = PollSummary {
+        items: 7,
+        polled_forges: 1,
+        skipped_wrong_response: 1,
+        skipped_out_of_scope: 7,
+        ..Default::default()
+    };
+    let html = freshcrab_ui::webui::render_dashboard(
+        &snapshot,
+        &canned_panel(&snapshot, &config),
+        &config,
+        &ListQuery {
+            tab: Some("cycle"),
+            ..Default::default()
+        },
+        None,
+        &CycleStatus {
+            in_progress: true,
+            started_at: Some(1_700_000_000),
+            finished_at: Some(1_700_000_300),
+        },
+        Some(&poll),
+    );
+    let html = html.split("<script>").next().unwrap();
+    assert!(html.contains("Cycle in progress since"), "got: {html}");
+    assert!(html.contains("last cycle finished at"), "got: {html}");
+    assert!(
+        html.contains("Last poll: 7 items from 1 forge"),
+        "got: {html}"
+    );
+    // Running after the first cycle, without a start stamp:
+    // the in-progress line still carries the last finish.
+    let html = freshcrab_ui::webui::render_dashboard(
+        &snapshot,
+        &canned_panel(&snapshot, &config),
+        &config,
+        &ListQuery {
+            tab: Some("cycle"),
+            ..Default::default()
+        },
+        None,
+        &CycleStatus {
+            in_progress: true,
+            started_at: None,
+            finished_at: Some(1_700_000_300),
+        },
+        Some(&poll),
+    );
+    let html = html.split("<script>").next().unwrap();
+    assert!(html.contains("Cycle in progress"), "got: {html}");
+    assert!(html.contains("last cycle finished at"), "got: {html}");
+    // Running with no previous cycle: no finish line at all.
+    let html = freshcrab_ui::webui::render_dashboard(
+        &snapshot,
+        &canned_panel(&snapshot, &config),
+        &config,
+        &ListQuery {
+            tab: Some("cycle"),
+            ..Default::default()
+        },
+        None,
+        &CycleStatus {
+            in_progress: true,
+            started_at: Some(1_700_000_600),
+            finished_at: None,
+        },
+        Some(&poll),
+    );
+    let html = html.split("<script>").next().unwrap();
+    assert!(html.contains("Cycle in progress since"), "got: {html}");
+    assert!(!html.contains("cycle finished at"), "got: {html}");
+    assert!(html.contains("1 malformed"), "got: {html}");
+    let html = freshcrab_ui::webui::render_dashboard(
+        &snapshot,
+        &canned_panel(&snapshot, &config),
+        &config,
+        &ListQuery {
+            tab: Some("cycle"),
+            ..Default::default()
+        },
+        None,
+        &CycleStatus::default(),
+        None,
+    );
+    let html = html.split("<script>").next().unwrap();
+    assert!(html.contains("No cycle completed yet."), "got: {html}");
+    assert!(
+        html.contains("No poll recorded for the last cycle."),
+        "got: {html}"
+    );
+}
+
+#[test]
+fn dashboard_pagination_hrefs_escape_ampersands() {
+    let snapshot = canned_snapshot();
+    let config = canned_config();
+    let response = route_test(
+        &get("/?page=2&queue=hotfix&kind=security"),
+        &snapshot,
+        &config,
+    );
+    assert_eq!(response.status, 200);
+    assert!(
+        response
+            .body
+            .contains("href=\"/?queue=hotfix&amp;kind=security&amp;page=1\""),
+        "got: {}",
+        response.body
+    );
+}
+
+#[test]
+fn list_query_ignores_unknown_filter_values() {
+    let query = ListQuery::from_query(&parse_query("kind=bogus&queue=bogus"));
+    assert_eq!(query.kind, None);
+    assert_eq!(query.queue, None);
+    let query = ListQuery::from_query(&parse_query("kind=security&queue=hotfix"));
+    assert_eq!(query.kind.as_deref(), Some("security"));
+    assert_eq!(query.queue.as_deref(), Some("hotfix"));
+    let snapshot = canned_snapshot();
+    let config = canned_config();
+    let response = route_test(&get("/api/queue?kind=bogus"), &snapshot, &config);
+    let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+    assert_eq!(json["total"], 15);
+}
+
+#[test]
+fn activity_empty_range_link_and_form_round_trip() {
+    let now = 1_800_000_000;
+    let snapshot = canned_activity_snapshot(now);
+    // Entirely before retention: the page shows 0 days, and
+    // the JSON link and the From/To form carry the original
+    // custom query — not the resolved (from, from), which
+    // would re-resolve as a 1-day range.
+    let query = ActivityQuery {
+        from: parse_day("2020-01-01"),
+        to: parse_day("2020-01-31"),
+        ..Default::default()
+    };
+    let html = freshcrab_ui::webui::render_activity(&snapshot, &query, now);
+    assert!(html.contains("0 days"));
+    assert!(html.contains("name=\"from\" value=\"2020-01-01\""));
+    assert!(html.contains("name=\"to\" value=\"2020-01-31\""));
+    assert!(html.contains("/api/activity?from=2020-01-01&to=2020-01-31"));
+    // Following the JSON link re-resolves to the same empty range.
+    let href = html
+        .split("/api/activity?")
+        .nth(1)
+        .expect("JSON link")
+        .split('"')
+        .next()
+        .expect("link end");
+    let params: Vec<(String, String)> = href
+        .split('&')
+        .filter_map(|pair| {
+            let (k, v) = pair.split_once('=')?;
+            Some((k.to_string(), v.to_string()))
+        })
+        .collect();
+    let relinked = ActivityQuery::from_query(&params);
+    let (from, to) = resolve_activity_range(&relinked, now);
+    assert_eq!(from, to);
+    assert_eq!(activity_stats(&snapshot, from, to, now).days, 0);
+    // A lone `from` in the future round-trips the same way:
+    // the form leaves To blank and the link carries `from` only.
+    let query = ActivityQuery {
+        from: parse_day("2028-01-01"),
+        ..Default::default()
+    };
+    let html = freshcrab_ui::webui::render_activity(&snapshot, &query, now);
+    assert!(html.contains("name=\"from\" value=\"2028-01-01\""));
+    assert!(html.contains("name=\"to\" value=\"\""));
+    assert!(html.contains("/api/activity?from=2028-01-01\""));
+}
+
+#[test]
+fn activity_page_rejected_to_us_table_shows_declined_verdicts_only() {
+    let now = now_unix();
+    let snapshot = canned_activity_snapshot(now);
+    let config = canned_config();
+    let page = route_test(&get("/activity"), &snapshot, &config);
+    assert_eq!(page.status, 200);
+    assert!(
+        page.body.contains("<td>MINE-DECLINED</td>"),
+        "got: {}",
+        page.body
+    );
+    assert!(
+        !page.body.contains("<td>FORWARDED</td>"),
+        "got: {}",
+        page.body
+    );
+}
+
+#[test]
+fn activity_graph_breaks_on_undefined_days() {
+    let now = 1_800_000_000;
+    let snapshot = canned_activity_snapshot(now);
+    let day0 = day_start(now);
+    let stats = activity_stats(&snapshot, day0 - 2 * DAY_SECS, day0 + DAY_SECS, now);
+    let svg = freshcrab_ui::webui::render_activity_graph(&stats.per_day);
+    assert!(svg.contains("<svg"));
+    assert_eq!(svg.matches("role=\"img\"").count(), 3);
+    assert_eq!(svg.matches("<svg width=\"100%\"").count(), 3);
+    assert!(svg.contains("stroke-dasharray=\"none\""));
+    assert!(svg.contains("stroke-dasharray=\"10 5\""));
+    // % rejected to us is undefined on day 1 (no forward
+    // decided), so its line breaks into two isolated diamonds.
+    assert_eq!(svg.matches("<polyline").count(), 2);
+    assert_eq!(
+        svg.matches("fill=\"var(--pico-contrast)\"><path").count(),
+        2
+    );
+}
+
+#[test]
+fn activity_page_rounds_daily_percentages() {
+    let now = now_unix();
+    let mut snapshot = canned_activity_snapshot(now);
+    let mut record = test_record("obs:105", "default");
+    record.action_history = vec![
+        activity_action("accept", now),
+        activity_action("accept", now),
+        activity_action("request-changes", now),
+    ];
+    snapshot.reviews = vec![record];
+    let html = route_test(&get("/activity"), &snapshot, &canned_config()).body;
+    assert!(html.contains("<td>66.7%</td><td>33.3%</td>"));
+}
+
+#[test]
+fn activity_routes_render_stats_graph_and_dashboard_link() {
+    let now = now_unix();
+    let snapshot = canned_activity_snapshot(now);
+    let config = canned_config();
+    let page = route_test(&get("/activity"), &snapshot, &config);
+    assert_eq!(page.status, 200);
+    assert!(page.body.contains("Activity"));
+    // The heading labels the 30-day lookback, which the
+    // range covers exactly.
+    assert!(page.body.contains("last 30 days ("));
+    assert!(!page.body.contains("last 31 days"));
+    // The default 30-day range also catches the old record's
+    // request-changes (6 days back), so the route totals are
+    // 5 reviewed / 3 rejected, not the 3-day totals.
+    assert!(page.body.contains("Rejected by us 60.0% (3 of 5)"));
+    assert!(page.body.contains("Rejected to us 50.0% (1 of 2)"));
+    assert!(page
+        .body
+        .contains("<td>100.0%</td><td>0.0%</td><td>0.0%</td>"));
+    assert!(page.body.contains("<td>50.0%</td><td>50.0%</td><td>—</td>"));
+    assert!(page.body.contains("<svg"));
+    assert!(page.body.contains("Per-day %"));
+    let api = route_test(&get("/api/activity"), &snapshot, &config);
+    assert_eq!(api.status, 200);
+    let value: serde_json::Value = serde_json::from_str(&api.body).unwrap();
+    assert_eq!(value["reviewed"], 5);
+    assert_eq!(value["rejected_by_us"], 3);
+    // 30 days: 29 days back plus today.
+    assert_eq!(value["per_day"].as_array().unwrap().len(), 30);
+    let dash = route_test(&get("/"), &snapshot, &config);
+    assert!(dash.body.contains("href=\"/activity\""));
+}
+
+#[test]
+fn cooldown_expired_requires_self_filed_and_excludes_hotfix() {
+    let config = canned_config();
+    let now = now_unix();
+    // Self-filed, lapsed cooldown: expired, as before.
+    let mut self_filed = test_record("obs:10", "default");
+    self_filed.self_filed = true;
+    self_filed.cooldown_until = Some((now - 60).to_string());
+    assert!(record_row(&self_filed, &config, now).cooldown_expired);
+    // Self-filed hotfix, lapsed cooldown: the cooldown never
+    // held it back, so the row is not expired and the cell
+    // reads like no cooldown, not "expired".
+    let mut hotfix = test_record("obs:11", "default");
+    hotfix.self_filed = true;
+    hotfix.hotfix = true;
+    hotfix.cooldown_until = Some((now - 60).to_string());
+    let hotfix_row = record_row(&hotfix, &config, now);
+    assert!(!hotfix_row.cooldown_expired);
+    assert_eq!(freshcrab_ui::webui::cooldown_text(&hotfix_row), "—");
+    // Never self-filed, lapsed cooldown: no cooldown to expire.
+    let mut never_filed = test_record("obs:12", "default");
+    never_filed.cooldown_until = Some((now - 60).to_string());
+    assert!(!record_row(&never_filed, &config, now).cooldown_expired);
+    // Neither gated-out row matches the needs-human filter
+    // through its cooldown.
+    let mut snapshot = canned_snapshot();
+    snapshot.reviews.push(hotfix);
+    snapshot.reviews.push(never_filed);
+    let query = ListQuery {
+        needs_human: true,
+        ..ListQuery::default()
+    };
+    let rows = filtered_sorted_rows(&snapshot, &config, &query);
+    let found = handles(&rows);
+    assert!(!found.contains(&"obs:11"));
+    assert!(!found.contains(&"obs:12"));
+}
+
+#[test]
+fn huge_page_number_does_not_panic_and_renders_empty() {
+    let snapshot = canned_snapshot();
+    let config = canned_config();
+    let response = route_test(
+        &get("/api/queue?page=18446744073709551615"),
+        &snapshot,
+        &config,
+    );
+    assert_eq!(response.status, 200);
+    let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+    assert_eq!(json["shown"], 0);
+    assert_eq!(json["total"], 15);
+    let html = freshcrab_ui::webui::render_dashboard(
+        &snapshot,
+        &canned_panel(&snapshot, &config),
+        &config,
+        &ListQuery::from_query(&parse_query("page=99")),
+        Some(&HashSet::new()),
+        &CycleStatus::default(),
+        None,
+    );
+    assert!(
+        html.contains("Page 99 is past the end of the list"),
+        "got: {html}"
+    );
+}
+
+#[test]
+fn dashboard_uses_relative_ages_until_a_month_and_groups_token_counts() {
+    let now = 1_700_000_000;
+    assert_eq!(age_text("1699999940", now), "1m ago");
+    assert_eq!(age_text("300", now), "1970-01-01");
+    assert_eq!(utc_time("<bad>"), "&lt;bad&gt;");
+    assert_eq!(grouped_tokens(1_234_567), "1,234,567");
+}
+
+#[test]
+fn summary_counts_before_pagination_and_keeps_non_status_filters() {
+    let mut snapshot = canned_snapshot();
+    for i in 0..101 {
+        snapshot
+            .entries
+            .push(test_entry(&format!("pkg-{i}"), UpdateKind::Routine));
+    }
+    let config = canned_config();
+    let html = route_test(&get("/?q=pkg-&state=pending"), &snapshot, &config).body;
+    assert!(html.contains("Pending</span> <strong>101</strong>"));
+    assert!(html.contains("100 of 101 shown (page 1)"));
+    assert_eq!(html.matches("<tr data-row-key=").count(), 100);
+    assert!(html.contains("q=pkg%2D&amp;progress=1&amp;page=1"));
+    assert!(html.contains("state=pending&amp;q=pkg%2D&amp;page=2"));
+    let locked = route_test(&get("/?progress=1"), &snapshot, &config).body;
+    assert!(locked.contains("Has Lock</span> <strong>1</strong>"));
+    assert!(locked.contains("<br><small>Has lock</small>"));
+    assert!(locked.contains("1 of 1 shown (page 1)"));
+    assert!(locked.contains("time and queue details for obs:5"));
+    assert!(locked.contains("name=\"progress\" value=\"1\" checked"));
+    let filters = route_test(
+        &get("/?queue=reviewer&kind=hotfix&activity=human&human=1"),
+        &snapshot,
+        &config,
+    )
+    .body;
+    for value in ["reviewer", "hotfix", "human"] {
+        assert!(filters.contains(&format!("<option value=\"{value}\" selected>")));
+    }
+    assert!(filters.contains("name=\"human\" value=\"1\" checked"));
+    assert!(filters.contains("<details open>"));
+    let api = route_test(&get("/api/queue?progress=1"), &snapshot, &config);
+    let data: serde_json::Value = serde_json::from_str(&api.body).unwrap();
+    assert_eq!(data["total"], 116);
+    assert!(data["rows"][0].get("entry_index").is_none());
+}
+
+#[test]
+fn budget_panel_unlimited_sr_cap_never_reached() {
+    // A 0 daily SR cap is unlimited (None): the panel never
+    // marks it reached and renders "unlimited".
+    let mut snapshot = canned_snapshot();
+    snapshot.srs_filed_today = 10;
+    let config = Config {
+        daily_sr_cap: None,
+        ..Config::default()
+    };
+    let panel = canned_panel(&snapshot, &config);
+    assert!(!panel.daily_sr_cap_reached);
+    let html = freshcrab_ui::webui::render_budget_panel(&panel);
+    assert!(
+        html.contains("Daily SR cap: 10 filed today / unlimited"),
+        "got: {html}"
+    );
+    let response = route_test(&get("/api/budget"), &snapshot, &config);
+    assert_eq!(response.status, 200);
+    let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+    assert_eq!(json["daily_sr_cap"]["cap"], serde_json::Value::Null);
+    assert_eq!(json["daily_sr_cap"]["cap_reached"], false);
+}
+
+#[test]
+fn budget_panel_marks_daily_sr_cap_reached() {
+    let mut snapshot = canned_snapshot();
+    snapshot.srs_filed_today = 10;
+    let config = canned_config();
+    assert_eq!(config.daily_sr_cap, Some(10));
+    let panel = canned_panel(&snapshot, &config);
+    assert!(panel.daily_sr_cap_reached);
+    let html = freshcrab_ui::webui::render_budget_panel(&panel);
+    assert!(
+        html.contains("Daily SR cap: 10 filed today / 10 (cap reached)"),
+        "got: {html}"
+    );
+    let response = route_test(&get("/api/budget"), &snapshot, &config);
+    assert_eq!(response.status, 200);
+    let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+    assert_eq!(json["daily_sr_cap"]["filed_today"], 10);
+    assert_eq!(json["daily_sr_cap"]["cap"], 10);
+    assert_eq!(json["daily_sr_cap"]["cap_reached"], true);
+}
+
+#[test]
+fn budget_panel_shows_cap_stopped() {
+    let mut snapshot = canned_snapshot();
+    let config = canned_config();
+    if let Some(dispatch) = &mut snapshot.last_cycle_dispatch {
+        dispatch.cap_stopped = 3;
+        if let Some(counts) = dispatch.by_forge.get_mut("obs/default") {
+            counts.cap_stopped = 3;
+        }
+    }
+    let html = freshcrab_ui::webui::render_dispatch(&canned_panel(&snapshot, &config));
+    assert!(
+        html.contains("obs/default: 2 dispatched, 1 skipped, 3 cap-stopped"),
+        "got: {html}"
+    );
+    let response = route_test(&get("/api/budget"), &snapshot, &config);
+    let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+    assert_eq!(
+        json["last_cycle"]["by_forge"]["obs/default"]["cap_stopped"],
+        3
+    );
+    assert_eq!(json["last_cycle"]["cap_stopped"], 3);
+}
+
+#[test]
+fn item_lookup_needs_kind_and_names_nothing_unknown() {
+    let snapshot = canned_snapshot();
+    assert!(item_from_query(&snapshot, &parse_query("package=alpha")).is_err());
+    assert!(item_from_query(&snapshot, &parse_query("kind=other&package=alpha")).is_err());
+    assert!(item_from_query(&snapshot, &parse_query("kind=updater")).is_err());
+    assert!(
+        item_from_query(&snapshot, &parse_query("kind=updater&package=nope"))
+            .unwrap()
+            .is_none()
+    );
+    assert!(item_from_query(
+        &snapshot,
+        &parse_query("kind=review&ref=obs:1&instance=default")
+    )
+    .unwrap()
+    .is_some());
+    assert!(item_from_query(
+        &snapshot,
+        &parse_query("kind=review&ref=obs:1&instance=other")
+    )
+    .unwrap()
+    .is_none());
+    // A query matching more than one item is ambiguous (400),
+    // not the first match: a package in two instances, or a
+    // reference in two instances, with no instance given.
+    let mut ambiguous = canned_snapshot();
+    let mut second_theta = test_entry("theta", UpdateKind::Routine);
+    second_theta.instance = "other".to_string();
+    ambiguous.entries.push(second_theta);
+    ambiguous.reviews.push(test_record("obs:1", "other"));
+    assert!(matches!(
+        item_from_query(&ambiguous, &parse_query("kind=updater&package=theta")),
+        Err(ItemLookupError::Ambiguous)
+    ));
+    assert!(matches!(
+        item_from_query(&ambiguous, &parse_query("kind=review&ref=obs:1")),
+        Err(ItemLookupError::Ambiguous)
+    ));
+    // Naming the instance disambiguates.
+    assert!(item_from_query(
+        &ambiguous,
+        &parse_query("kind=updater&package=theta&instance=other")
+    )
+    .unwrap()
+    .is_some());
+    assert!(item_from_query(
+        &ambiguous,
+        &parse_query("kind=review&ref=obs:1&instance=other")
+    )
+    .unwrap()
+    .is_some());
+    // And the route answers 400 with the ambiguous wording.
+    let config = canned_config();
+    let response = route_test(
+        &get("/api/item?kind=updater&package=theta"),
+        &ambiguous,
+        &config,
+    );
+    assert_eq!(response.status, 400);
+    let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+    assert_eq!(json["error"], "ambiguous item");
+    let response = route_test(&get("/item?kind=review&ref=obs:1"), &ambiguous, &config);
+    assert_eq!(response.status, 400);
+    assert_eq!(response.body, "ambiguous item\n");
+}
+
+#[test]
+fn queue_identity_survives_filtering_and_distinguishes_instances() {
+    let mut snapshot = canned_snapshot();
+    let mut other = snapshot.entries[0].clone();
+    other.instance = "other&host".into();
+    snapshot.entries.push(other);
+    let config = canned_config();
+    let key = "data-row-key=\"/item?kind=updater&amp;package=alpha&amp;instance=other%26host\"";
+    for path in ["/", "/?instance=other%26host"] {
+        let html = route_test(&get(path), &snapshot, &config).body;
+        assert_eq!(html.matches(key).count(), 1);
+        let row = html
+            .split_once(key)
+            .unwrap()
+            .1
+            .split_once("</tr>")
+            .unwrap()
+            .0;
+        assert_eq!(row.matches("<td").count(), 5);
+        assert!(row.contains("<details data-disclosure=\"queue-details\"><summary"));
+    }
+}
+
+#[test]
+fn spend_links_combine_instances_and_escape_exact_names() {
+    let mut snapshot = canned_snapshot();
+    let name = "a+<&";
+    for (entry, instance) in snapshot.entries.iter_mut().zip(["one", "two"]) {
+        entry.package = name.into();
+        entry.instance = instance.into();
+    }
+    let config = canned_config();
+    let mut budget = canned_budget();
+    let mut second = spend_row(name, 2);
+    budget.snapshot.reserved = (10, 7);
+    second.model = "<model>".into();
+    second.step = "test".into();
+    budget.snapshot.attribution_today = vec![spend_row(name, 1)];
+    budget.snapshot.attribution_month = vec![
+        spend_row("z", 3),
+        spend_row(name, 1),
+        second,
+        spend_row("A+<&", 0),
+    ];
+    let render = |url: &str| route_test_with_budget(&get(url), &snapshot, &budget, &config).body;
+    let link = "/budget?period=month&amp;package=a%2B%3C%26";
+    for instance in ["one", "two"] {
+        assert!(render(&format!(
+            "/item?kind=updater&package=a%2B%3C%26&instance={instance}"
+        ))
+        .contains(link));
+    }
+    let table = render("/budget");
+    assert!(table.contains(link), "{table}");
+    assert!(table.find("a+&lt;&amp;").unwrap() < table.find(">z</a>").unwrap());
+    assert!(table.contains("$0.000000"));
+    assert!(table.contains("10 tokens ($0.000007)"));
+    let detail = render(&link.replace("&amp;", "&"));
+    assert!(detail.contains("$0.000003"));
+    assert!(detail.contains("&lt;model&gt;"));
+    assert!(!detail.contains("<model>"));
+    assert!(!detail.contains("A+&lt;"));
+    let json: serde_json::Value = serde_json::from_str(&render("/api/budget")).unwrap();
+    let totals = &json["package_totals"];
+    assert_eq!(totals["today"][0]["cost_micros"], 1);
+    assert_eq!(totals["month"][0]["package"], name);
+    assert_eq!(totals["month"][0]["cost_micros"], 3);
+    assert_eq!(totals["month"][1]["package"], "z");
+    assert_eq!(totals["month"][2]["cost_micros"], 0);
+}
+
+#[test]
+fn oversized_budget_pages_do_not_repeat_page_one() {
+    let snapshot = canned_snapshot();
+    let config = canned_config();
+    let mut budget = canned_budget();
+    budget.snapshot.attribution_month.push(spend_row("foo", 1));
+    let page = format!("page={}", usize::MAX as u128 + 1);
+    let html = route_test_with_budget(
+        &get(&format!("/budget?{page}")),
+        &snapshot,
+        &budget,
+        &config,
+    );
+    assert!(html.body.contains("Page unavailable"));
+    assert!(!html.body.contains(">foo</a>"));
+    let response = route_test_with_budget(
+        &get(&format!("/api/budget?{page}")),
+        &snapshot,
+        &budget,
+        &config,
+    );
+    let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+    assert_eq!(json["package_coverage"]["month"]["page"], usize::MAX);
+    assert_eq!(json["package_totals"]["month"], serde_json::json!([]));
+    assert_eq!(json["attribution_month"], serde_json::json!([]));
+}

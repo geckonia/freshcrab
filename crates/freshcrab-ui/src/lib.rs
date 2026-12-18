@@ -1,0 +1,540 @@
+//! The standalone dashboard process: HTML rendering from the
+//! daemon's `GET /api/state`, `/api/*` proxied to the daemon
+//! verbatim.
+//!
+//! This process holds no credentials, no queue file, and no
+//! config file. The daemon is the only writer: mutations are
+//! authorized at this edge (loopback peer, JSON content type)
+//! before proxying, and the daemon re-checks its own peer — no
+//! `X-Forwarded-For` trust anywhere. When the daemon is
+//! unreachable, HTML routes render the last successful state
+//! under a stale banner, or a 503 unreachable page naming the
+//! daemon URL when no state was ever fetched; proxied `/api/*`
+//! answers 503 JSON. An `api_version` mismatch renders the
+//! unreachable page with the mismatch named rather than a
+//! shape this build does not understand.
+
+pub mod webui;
+
+use std::io::{Read, Write};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::time::{Duration, Instant};
+
+use freshcrab::api::{
+    encode_query_value, escape_html, is_api_target, is_json_content_type, mutation_authorized,
+    parse_query, read_request, sanitize_for_log, HttpRequest, ParseError, Response,
+    CONNECTION_TIMEOUT_SECS,
+};
+use freshcrab_api::{ApiVersionDto, StateDto, WorkerLogPageDto, API_VERSION};
+
+/// The daemon API endpoint the UI talks to: an `http://` base
+/// URL with a host (IP literal or name, resolved per request)
+/// and a port. No path, query, or userinfo: the API surface is
+/// the daemon's root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DaemonUrl {
+    pub host: String,
+    pub port: u16,
+}
+
+impl DaemonUrl {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let rest = raw
+            .strip_prefix("http://")
+            .ok_or_else(|| format!("daemon URL must start with http://, got {raw:?}"))?;
+        let authority = rest.strip_suffix('/').unwrap_or(rest);
+        if authority.is_empty() || authority.contains(['/', '?', '#', '@', ' ', '\\']) {
+            return Err(format!(
+                "daemon URL must be http://host:port with no path, got {raw:?}"
+            ));
+        }
+        // [v6]:port or host:port or host (default API port).
+        let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+            let (host, tail) = rest
+                .split_once(']')
+                .ok_or_else(|| format!("daemon URL has an unclosed [host], got {raw:?}"))?;
+            let port = match tail.strip_prefix(':') {
+                Some(port) => port
+                    .parse::<u16>()
+                    .map_err(|_| format!("daemon URL port is not a port, got {raw:?}"))?,
+                None if tail.is_empty() => 8081,
+                None => return Err(format!("daemon URL is malformed, got {raw:?}")),
+            };
+            (host.to_string(), port)
+        } else if let Some((host, port)) = authority.rsplit_once(':') {
+            if host.contains(':') {
+                return Err(format!(
+                    "daemon URL IPv6 hosts need [brackets], got {raw:?}"
+                ));
+            }
+            (
+                host.to_string(),
+                port.parse::<u16>()
+                    .map_err(|_| format!("daemon URL port is not a port, got {raw:?}"))?,
+            )
+        } else {
+            (authority.to_string(), 8081)
+        };
+        if host.is_empty() || port == 0 {
+            return Err(format!("daemon URL needs a host and a port, got {raw:?}"));
+        }
+        Ok(Self { host, port })
+    }
+
+    pub fn display(&self) -> String {
+        if self.host.contains(':') {
+            format!("http://[{}]:{}", self.host, self.port)
+        } else {
+            format!("http://{}:{}", self.host, self.port)
+        }
+    }
+
+    fn connect(&self) -> std::io::Result<TcpStream> {
+        let addrs: Vec<SocketAddr> = (self.host.as_str(), self.port).to_socket_addrs()?.collect();
+        let mut last_err = None;
+        for addr in addrs {
+            match TcpStream::connect_timeout(&addr, Duration::from_secs(5)) {
+                Ok(stream) => return Ok(stream),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotFound, "daemon host did not resolve")
+        }))
+    }
+}
+
+/// One raw HTTP response from the daemon, proxied or parsed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawResponse {
+    pub status: u16,
+    pub reason: String,
+    pub content_type: String,
+    pub body: Vec<u8>,
+}
+
+impl RawResponse {
+    fn from_response(response: &Response) -> Self {
+        Self {
+            status: response.status,
+            reason: response.reason.to_string(),
+            content_type: response.content_type.to_string(),
+            body: response.body.clone().into_bytes(),
+        }
+    }
+
+    fn render(&self) -> Vec<u8> {
+        let head = format!(
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            self.status,
+            self.reason,
+            self.content_type,
+            self.body.len()
+        );
+        let mut out = head.into_bytes();
+        out.extend_from_slice(&self.body);
+        out
+    }
+}
+
+/// Send one request to the daemon and read its response: one
+/// request per connection, `Connection: close`, socket
+/// timeouts on both directions.
+fn daemon_request(
+    daemon: &DaemonUrl,
+    method: &str,
+    target: &str,
+    content_type: Option<&str>,
+    body: &[u8],
+) -> std::io::Result<RawResponse> {
+    let mut stream = daemon.connect()?;
+    stream.set_read_timeout(Some(Duration::from_secs(CONNECTION_TIMEOUT_SECS)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(CONNECTION_TIMEOUT_SECS)))?;
+    let mut head = format!(
+        "{method} {target} HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        daemon.host,
+        daemon.port,
+        body.len()
+    );
+    if let Some(content_type) = content_type {
+        head.push_str(&format!("Content-Type: {content_type}\r\n"));
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(body)?;
+    stream.flush()?;
+    let mut raw = Vec::new();
+    // The state DTO carries the whole queue; bound the read so a
+    // broken daemon cannot make the UI buffer without limit.
+    Read::by_ref(&mut stream)
+        .take(64 * 1024 * 1024)
+        .read_to_end(&mut raw)?;
+    parse_raw_response(&raw)
+}
+
+fn parse_raw_response(raw: &[u8]) -> std::io::Result<RawResponse> {
+    let bad = |message: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, message);
+    let head_end = raw
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .ok_or_else(|| bad("daemon response has no header terminator"))?;
+    let head = std::str::from_utf8(&raw[..head_end])
+        .map_err(|_| bad("daemon response head is not UTF-8"))?;
+    let mut lines = head.lines();
+    let status_line = lines
+        .next()
+        .ok_or_else(|| bad("daemon response is empty"))?;
+    let mut parts = status_line.splitn(3, ' ');
+    let _version = parts.next();
+    let status: u16 = parts
+        .next()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| bad("daemon response status is malformed"))?;
+    let reason = parts.next().unwrap_or("").to_string();
+    let mut content_type = "application/octet-stream".to_string();
+    let mut content_length: Option<usize> = None;
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("content-type") {
+                content_type = value.trim().to_string();
+            } else if name.eq_ignore_ascii_case("content-length") {
+                content_length = value.trim().parse().ok();
+            }
+        }
+    }
+    let mut body = raw[head_end + 4..].to_vec();
+    if let Some(len) = content_length {
+        body.truncate(len);
+    }
+    Ok(RawResponse {
+        status,
+        reason,
+        content_type,
+        body,
+    })
+}
+
+/// Why the daemon state could not be used for rendering.
+#[derive(Debug)]
+pub enum StateError {
+    /// The daemon could not be reached or answered an error.
+    Unreachable(String),
+    /// The daemon answered a state shape this build does not
+    /// understand.
+    VersionMismatch {
+        daemon_api: u32,
+        daemon_version: String,
+    },
+}
+
+impl std::fmt::Display for StateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StateError::Unreachable(message) => write!(f, "{message}"),
+            StateError::VersionMismatch {
+                daemon_api,
+                daemon_version,
+            } => write!(
+                f,
+                "daemon API version {daemon_api} (daemon {daemon_version}) does not match this UI's API version {API_VERSION}"
+            ),
+        }
+    }
+}
+
+/// Fetch and validate `GET /api/state` from the daemon. The
+/// version probe reads the stable prefix first: a breaking DTO
+/// change can make the full state undeserializable exactly
+/// when the mismatch matters.
+pub fn fetch_state(daemon: &DaemonUrl) -> Result<StateDto, StateError> {
+    let response = daemon_request(daemon, "GET", "/api/state", None, &[])
+        .map_err(|e| StateError::Unreachable(e.to_string()))?;
+    if response.status != 200 {
+        return Err(StateError::Unreachable(format!(
+            "daemon answered {} for /api/state",
+            response.status
+        )));
+    }
+    let probe: ApiVersionDto = serde_json::from_slice(&response.body)
+        .map_err(|e| StateError::Unreachable(format!("daemon state is not readable: {e}")))?;
+    if probe.api_version != API_VERSION {
+        return Err(StateError::VersionMismatch {
+            daemon_api: probe.api_version,
+            daemon_version: probe.daemon_version,
+        });
+    }
+    serde_json::from_slice(&response.body)
+        .map_err(|e| StateError::Unreachable(format!("daemon state is not readable: {e}")))
+}
+
+/// Fetch the item page's initial worker-activity page. Any
+/// failure is the no-page fallback: the item page still
+/// renders, with the lock heartbeat line when there is one.
+pub fn fetch_worker_log(
+    daemon: &DaemonUrl,
+    package: &str,
+    instance: &str,
+    created_at: &str,
+) -> Option<WorkerLogPageDto> {
+    let target = format!(
+        "/api/worker-log?package={}&instance={}&created_at={}",
+        encode_query_value(package),
+        encode_query_value(instance),
+        encode_query_value(created_at)
+    );
+    let response = daemon_request(daemon, "GET", &target, None, &[]).ok()?;
+    if response.status != 200 {
+        return None;
+    }
+    serde_json::from_slice(&response.body).ok().flatten()
+}
+
+/// The UI server's shared state: the daemon endpoint and the
+/// last successfully fetched state, for the stale banner.
+pub struct UiServer {
+    pub daemon: DaemonUrl,
+    cached: Option<(StateDto, u64)>,
+}
+
+impl UiServer {
+    pub fn new(daemon: DaemonUrl) -> Self {
+        Self {
+            daemon,
+            cached: None,
+        }
+    }
+
+    /// Handle one parsed request: HTML routes render from a
+    /// fresh state fetch (stale cache or unreachable page on
+    /// failure); `/api/*` proxies to the daemon verbatim, with
+    /// the mutation auth rule enforced at this edge first.
+    pub fn handle(&mut self, request: &HttpRequest, remote: Option<SocketAddr>) -> RawResponse {
+        if is_api_target(Some(&request.path)) {
+            return self.proxy(request, remote);
+        }
+        if !matches!(
+            request.path.as_str(),
+            "/" | "/budget" | "/item" | "/activity"
+        ) {
+            return RawResponse::from_response(&Response::not_found_route(false));
+        }
+        if request.method != "GET" {
+            return RawResponse::from_response(&Response::method_not_allowed(false));
+        }
+        match fetch_state(&self.daemon) {
+            Ok(state) => {
+                self.cached = Some((state.clone(), state.snapshot.snapshot_at));
+                RawResponse::from_response(&self.render(request, &state, None))
+            }
+            Err(error) => match &self.cached {
+                Some((state, at)) => {
+                    let banner = format!(
+                        "<p><mark>Warning</mark> Daemon unreachable at {} ({}) — showing the last known state, snapshot at {}.</p>\n",
+                        escape_html(&self.daemon.display()),
+                        escape_html(&error.to_string()),
+                        at
+                    );
+                    RawResponse::from_response(&self.render(request, &state.clone(), Some(&banner)))
+                }
+                None => RawResponse::from_response(&unreachable_page(&self.daemon, &error, None)),
+            },
+        }
+    }
+
+    fn render(
+        &self,
+        request: &HttpRequest,
+        state: &StateDto,
+        stale_banner: Option<&str>,
+    ) -> Response {
+        let worker_log = if request.path == "/item" {
+            self.item_worker_log(request, state)
+        } else {
+            None
+        };
+        let mut response = webui::route_html(request, state, worker_log.as_ref());
+        if let Some(banner) = stale_banner {
+            if let Some(pos) = response.body.find("<main") {
+                if let Some(end) = response.body[pos..].find('>') {
+                    response.body.insert_str(pos + end + 1, banner);
+                }
+            }
+        }
+        response
+    }
+
+    fn item_worker_log(&self, request: &HttpRequest, state: &StateDto) -> Option<WorkerLogPageDto> {
+        let get = |key: &str| {
+            request
+                .query
+                .iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value.as_str())
+        };
+        if get("kind") != Some("updater") {
+            return None;
+        }
+        let package = get("package")?;
+        let instance = get("instance").unwrap_or("");
+        let entry = state.snapshot.entries.iter().find(|entry| {
+            entry.package == package && (instance.is_empty() || entry.instance == instance)
+        })?;
+        fetch_worker_log(
+            &self.daemon,
+            &entry.package,
+            &entry.instance,
+            &entry.created_at,
+        )
+    }
+
+    fn proxy(&self, request: &HttpRequest, remote: Option<SocketAddr>) -> RawResponse {
+        let mutation = matches!(
+            request.path.as_str(),
+            "/api/priority" | "/api/decide" | "/api/review-decide"
+        ) && request.method == "POST";
+        if mutation {
+            let remote_str = remote
+                .map(|addr| addr.to_string())
+                .unwrap_or_else(|| "unknown".to_string());
+            if !mutation_authorized(remote) {
+                eprintln!(
+                    "freshcrab-ui: refused mutation {} from {remote_str} (not loopback)",
+                    sanitize_for_log(&request.path)
+                );
+                return RawResponse::from_response(&Response::forbidden(true));
+            }
+            if !is_json_content_type(request.content_type.as_deref()) {
+                eprintln!(
+                    "freshcrab-ui: refused mutation {} from {remote_str} (content type is not application/json)",
+                    sanitize_for_log(&request.path)
+                );
+                return RawResponse::from_response(&Response::unsupported_media_type(true));
+            }
+        }
+        let target = request_target(request);
+        match daemon_request(
+            &self.daemon,
+            &request.method,
+            &target,
+            request.content_type.as_deref(),
+            &request.body,
+        ) {
+            Ok(response) => response,
+            Err(e) => RawResponse::from_response(&Response::service_unavailable(
+                true,
+                &format!("daemon unreachable: {e}"),
+            )),
+        }
+    }
+}
+
+/// The request target to proxy: the path plus the query pairs
+/// re-encoded, which the daemon parses back to the same pairs.
+fn request_target(request: &HttpRequest) -> String {
+    if request.query.is_empty() {
+        return request.path.clone();
+    }
+    let query = request
+        .query
+        .iter()
+        .map(|(key, value)| format!("{}={}", encode_query_value(key), encode_query_value(value)))
+        .collect::<Vec<_>>()
+        .join("&");
+    format!("{}?{query}", request.path)
+}
+
+/// The daemon-unreachable page: 503, naming the daemon URL,
+/// the failure, and the last successful snapshot time when
+/// one is known.
+pub fn unreachable_page(
+    daemon: &DaemonUrl,
+    error: &StateError,
+    last_snapshot_at: Option<u64>,
+) -> Response {
+    let last = match last_snapshot_at {
+        Some(at) => format!("<p>Last successful snapshot at {at} (Unix time).</p>"),
+        None => "<p>No successful snapshot yet.</p>".to_string(),
+    };
+    let body = format!(
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>freshcrab daemon unreachable</title></head><body><h1>Daemon unreachable</h1><p>The freshcrab daemon API at {} could not be used: {}.</p>{last}</body></html>",
+        escape_html(&daemon.display()),
+        escape_html(&error.to_string())
+    );
+    Response {
+        status: 503,
+        reason: "Service Unavailable",
+        content_type: "text/html; charset=utf-8",
+        body: format!("{body}\n"),
+    }
+}
+
+/// Bind and serve the UI until the process exits: one request
+/// per connection, a panic boundary per connection, socket
+/// timeouts. A bind failure is fatal; a non-loopback bind
+/// warns loudly (the dashboard has no authentication).
+pub fn serve(daemon: DaemonUrl, bind: &str, port: u16) -> std::io::Result<()> {
+    let ip: IpAddr = bind
+        .parse()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let addr = SocketAddr::new(ip, port);
+    let listener = TcpListener::bind(addr)?;
+    if !ip.is_loopback() {
+        eprintln!(
+            "freshcrab-ui: WARNING: listening on {addr}, which is not loopback — the dashboard has no authentication, so anyone who can reach it can read the queue"
+        );
+    }
+    eprintln!(
+        "freshcrab-ui: listening on {addr}, daemon API at {}",
+        daemon.display()
+    );
+    let mut server = UiServer::new(daemon);
+    let mut last_accept_log: Option<Instant> = None;
+    for stream in listener.incoming() {
+        let mut stream = match stream {
+            Ok(stream) => stream,
+            Err(e) => {
+                if last_accept_log.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
+                    eprintln!(
+                        "freshcrab-ui: accept failed ({}), backing off",
+                        sanitize_for_log(&e.to_string())
+                    );
+                    last_accept_log = Some(Instant::now());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(CONNECTION_TIMEOUT_SECS)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(CONNECTION_TIMEOUT_SECS)));
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            handle_connection(&mut stream, &mut server)
+        }));
+        if result.is_err() {
+            eprintln!("freshcrab-ui: handler panic, connection dropped");
+        }
+    }
+    Ok(())
+}
+
+fn handle_connection(stream: &mut TcpStream, server: &mut UiServer) {
+    let deadline = Instant::now() + Duration::from_secs(CONNECTION_TIMEOUT_SECS);
+    let response = match read_request(stream, deadline) {
+        Ok(request) => server.handle(&request, stream.peer_addr().ok()),
+        Err(ParseError::Oversized(target)) => RawResponse::from_response(
+            &Response::payload_too_large(is_api_target(target.as_deref())),
+        ),
+        Err(ParseError::Malformed(target)) => {
+            RawResponse::from_response(&Response::bad_request(is_api_target(target.as_deref())))
+        }
+        Err(ParseError::Incomplete) => RawResponse::from_response(&Response::bad_request(false)),
+    };
+    let _ = stream.write_all(&response.render());
+    let _ = stream.flush();
+}
+
+/// Parse a query string into pairs (re-exported for tests and
+/// callers building requests).
+pub fn query_pairs(query: &str) -> Vec<(String, String)> {
+    parse_query(query)
+}

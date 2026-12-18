@@ -3217,7 +3217,6 @@ mod tests {
                 "{case}"
             );
             for _ in 0..2 {
-                let html = get_for_test("/item?kind=updater&package=foo&instance=obs", &snapshot);
                 let api =
                     get_for_test("/api/item?kind=updater&package=foo&instance=obs", &snapshot);
                 let json: serde_json::Value = serde_json::from_str(&api).unwrap();
@@ -3232,19 +3231,17 @@ mod tests {
                         "+- Update to version 2.0.",
                     ] {
                         assert!(diff["patch"].as_str().unwrap().contains(line), "{diff}");
-                        assert!(html.contains(line));
                     }
                 } else {
                     assert_eq!(diff["status"], "unavailable", "{case}");
                     let reason = diff["reason"].as_str().unwrap();
-                    assert!(html.contains(reason));
                     if case.starts_with("generated") {
                         assert!(reason.contains("Generated"));
                     }
-                    assert!(!html.contains("No spec or changelog edits"));
+                    assert!(!api.contains("No spec or changelog edits"));
                     assert!(diff.get("patch").is_none());
                     let cache = fs::read_to_string(dir.path().join("queue.comparisons")).unwrap();
-                    for value in [&html, &api, &cache] {
+                    for value in [&api, &cache] {
                         assert!(!value.contains("drifted private marker"));
                         assert!(!value.contains("Version:        1.9"));
                     }

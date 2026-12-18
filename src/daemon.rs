@@ -64,7 +64,6 @@ use crate::sources::registry::{build_registry, DownSet, ForgePoll, PollOutcome};
 use crate::sources::{env_token, tokens_for_hosts, ForgeKind, HostTokens, PollScope, SourceItem};
 use crate::testing::Testing;
 use crate::watcher::Watcher;
-use crate::webui::spawn_ui_server;
 use geectl::gitea::GiteaClient;
 use geectl::http::UreqClient;
 use geectl::obs::ObsClient;
@@ -2660,18 +2659,6 @@ pub fn run_daemon(
         None,
         CycleStatus::default(),
     );
-    let _ui_server = match spawn_ui_server(
-        Arc::clone(&ui_state),
-        &current.ui_bind,
-        current.ui_port,
-        current.clone(),
-    ) {
-        Ok(handle) => handle,
-        Err(e) => {
-            eprintln!("cannot start the web UI ({e})");
-            return ExitCode::from(1);
-        }
-    };
     // The daemon API listener (JSON/mutations for the
     // standalone UI): fatal on bind failure when enabled,
     // disabled explicitly by `api_port: 0` (headless).

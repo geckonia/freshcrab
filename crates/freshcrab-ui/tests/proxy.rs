@@ -1,0 +1,254 @@
+//! Standalone-UI behaviour: daemon-down pages, stale cache,
+//! the `/api/*` proxy, and mutation auth at the UI edge.
+
+use freshcrab::api::{
+    state_dto, BudgetTake, CycleStatus, DashboardSnapshot, HttpRequest, QueueSnapshot, ScanCache,
+};
+use freshcrab::config::Config;
+use freshcrab::observer::BudgetSnapshot;
+use freshcrab_ui::{DaemonUrl, UiServer};
+use std::collections::HashSet;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener};
+use std::sync::{Arc, Mutex};
+
+fn state_json(api_version: u32) -> String {
+    let dashboard = DashboardSnapshot {
+        snapshot: Arc::new(QueueSnapshot {
+            entries: Vec::new(),
+            reviews: Vec::new(),
+            last_cycle_dispatch: None,
+            srs_filed_today: 0,
+            reserved_sr_slots: 0,
+            hygiene_watched: HashSet::new(),
+            snapshot_at: 1_700_000_000,
+        }),
+        budget: Arc::new(BudgetTake {
+            snapshot: BudgetSnapshot {
+                month: "2026-12".to_string(),
+                spent_month: (0, 0),
+                month_caps: (None, None),
+                spent_today: (0, 0),
+                daily_allowances: (None, None),
+                reserved: (0, 0),
+                pacing: (None, None, 0),
+                attribution_today: Vec::new(),
+                attribution_month: Vec::new(),
+            },
+            degraded: None,
+            at: 1_700_000_000,
+        }),
+        cycle: CycleStatus::default(),
+        poll: None,
+    };
+    let mut dto = state_dto(
+        &dashboard,
+        &Config::default(),
+        None,
+        &mut ScanCache::default(),
+        None,
+    );
+    dto.api_version = api_version;
+    serde_json::to_string(&dto).unwrap()
+}
+
+/// A canned daemon: answers each connection from `routes`
+/// (path prefix -> status, content type, body), records the
+/// raw requests, and stops after `count` connections.
+fn canned_daemon(
+    routes: Vec<(&'static str, u16, &'static str, String)>,
+    count: usize,
+) -> (
+    DaemonUrl,
+    Arc<Mutex<Vec<String>>>,
+    std::thread::JoinHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_thread = Arc::clone(&seen);
+    let handle = std::thread::spawn(move || {
+        for _ in 0..count {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&raw);
+                if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                    let len: usize = head
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse().unwrap_or(0))
+                        })
+                        .unwrap_or(0);
+                    if body.len() >= len {
+                        break;
+                    }
+                }
+            }
+            let text = String::from_utf8_lossy(&raw).into_owned();
+            seen_thread.lock().unwrap().push(text.clone());
+            let path = text.split_whitespace().nth(1).unwrap_or("/").to_string();
+            let (status, content_type, body) = routes
+                .iter()
+                .find(|(prefix, ..)| path.starts_with(prefix))
+                .map(|(_, status, ct, body)| (*status, *ct, body.clone()))
+                .unwrap_or((
+                    404,
+                    "application/json",
+                    "{\"error\":\"nope\"}\n".to_string(),
+                ));
+            let reason = match status {
+                200 => "OK",
+                404 => "Not Found",
+                _ => "Status",
+            };
+            let response = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+        }
+    });
+    (
+        DaemonUrl::parse(&format!("http://127.0.0.1:{port}")).unwrap(),
+        seen,
+        handle,
+    )
+}
+
+fn get(path: &str) -> HttpRequest {
+    HttpRequest {
+        method: "GET".to_string(),
+        path: path.to_string(),
+        query: Vec::new(),
+        body: Vec::new(),
+        content_type: None,
+    }
+}
+
+fn loopback() -> Option<SocketAddr> {
+    Some("127.0.0.1:12345".parse().unwrap())
+}
+
+#[test]
+fn daemon_url_parse_accepts_host_port_and_rejects_paths() {
+    assert!(DaemonUrl::parse("http://127.0.0.1:8081").is_ok());
+    assert!(DaemonUrl::parse("http://freshcrab:8081/").is_ok());
+    assert!(DaemonUrl::parse("http://[::1]:8081").is_ok());
+    assert!(DaemonUrl::parse("http://127.0.0.1").is_ok());
+    assert!(DaemonUrl::parse("https://127.0.0.1:8081").is_err());
+    assert!(DaemonUrl::parse("http://127.0.0.1:8081/api").is_err());
+    assert!(DaemonUrl::parse("http://user@127.0.0.1:8081").is_err());
+    assert!(DaemonUrl::parse("http://127.0.0.1:99999").is_err());
+    assert!(DaemonUrl::parse("127.0.0.1:8081").is_err());
+}
+
+#[test]
+fn daemon_down_without_cache_serves_unreachable_page() {
+    let daemon = DaemonUrl::parse("http://127.0.0.1:1").unwrap();
+    let mut server = UiServer::new(daemon);
+    let response = server.handle(&get("/"), loopback());
+    assert_eq!(response.status, 503);
+    let body = String::from_utf8_lossy(&response.body);
+    assert!(body.contains("http://127.0.0.1:1"), "got: {body}");
+    assert!(body.contains("unreachable"), "got: {body}");
+}
+
+#[test]
+fn daemon_down_proxy_returns_503_json() {
+    let daemon = DaemonUrl::parse("http://127.0.0.1:1").unwrap();
+    let mut server = UiServer::new(daemon);
+    let response = server.handle(&get("/api/queue"), loopback());
+    assert_eq!(response.status, 503);
+    assert_eq!(response.content_type, "application/json");
+    let body = String::from_utf8_lossy(&response.body);
+    assert!(body.contains("daemon unreachable"), "got: {body}");
+}
+
+#[test]
+fn html_renders_from_state_and_stale_cache_after_daemon_dies() {
+    let (daemon, _seen, handle) = canned_daemon(
+        vec![("/api/state", 200, "application/json", state_json(1))],
+        1,
+    );
+    let mut server = UiServer::new(daemon);
+    let response = server.handle(&get("/"), loopback());
+    assert_eq!(response.status, 200);
+    let body = String::from_utf8_lossy(&response.body).into_owned();
+    assert!(body.contains("freshcrab"), "got: {body}");
+    handle.join().unwrap();
+    let response = server.handle(&get("/"), loopback());
+    assert_eq!(response.status, 200);
+    let body = String::from_utf8_lossy(&response.body);
+    assert!(body.contains("stale"), "got: {body}");
+}
+
+#[test]
+fn api_version_mismatch_serves_unreachable_page_naming_it() {
+    let (daemon, _seen, handle) = canned_daemon(
+        vec![("/api/state", 200, "application/json", state_json(99))],
+        1,
+    );
+    let mut server = UiServer::new(daemon);
+    let response = server.handle(&get("/"), loopback());
+    assert_eq!(response.status, 503);
+    let body = String::from_utf8_lossy(&response.body);
+    assert!(body.contains("99"), "got: {body}");
+    handle.join().unwrap();
+}
+
+#[test]
+fn proxy_returns_daemon_status_body_and_content_type_verbatim() {
+    let (daemon, seen, handle) = canned_daemon(
+        vec![(
+            "/api/queue",
+            404,
+            "application/json",
+            "{\"error\":\"nope\"}\n".to_string(),
+        )],
+        1,
+    );
+    let mut server = UiServer::new(daemon);
+    let mut request = get("/api/queue");
+    request.query = vec![("queue".to_string(), "hotfix".to_string())];
+    let response = server.handle(&request, loopback());
+    assert_eq!(response.status, 404);
+    assert_eq!(response.content_type, "application/json");
+    assert_eq!(response.body, b"{\"error\":\"nope\"}\n");
+    handle.join().unwrap();
+    let seen = seen.lock().unwrap();
+    assert!(
+        seen[0].starts_with("GET /api/queue?queue=hotfix "),
+        "got: {}",
+        seen[0]
+    );
+}
+
+#[test]
+fn mutation_edge_refuses_non_loopback_and_wrong_content_type() {
+    let daemon = DaemonUrl::parse("http://127.0.0.1:1").unwrap();
+    let mut server = UiServer::new(daemon);
+    let mut request = get("/api/decide");
+    request.method = "POST".to_string();
+    request.content_type = Some("application/json".to_string());
+    request.body = b"{}".to_vec();
+    let remote: Option<SocketAddr> = Some("192.168.1.50:12345".parse().unwrap());
+    let response = server.handle(&request, remote);
+    assert_eq!(response.status, 403);
+    let response = server.handle(&request, None);
+    assert_eq!(response.status, 403);
+    request.content_type = Some("text/plain".to_string());
+    let response = server.handle(&request, loopback());
+    assert_eq!(response.status, 415);
+    request.content_type = Some("application/json".to_string());
+    let response = server.handle(&request, loopback());
+    assert_eq!(response.status, 503);
+}

@@ -534,7 +534,7 @@ pub(crate) fn store_if_current(queue: &str, expected: &str, entries: &mut [Queue
 
 #[derive(Serialize)]
 #[serde(untagged)]
-pub(crate) enum View<'a> {
+pub enum View<'a> {
     Current(&'a Record),
     Missing {
         status: &'static str,
@@ -556,7 +556,7 @@ pub(crate) fn view(entry: &QueueEntry) -> View<'_> {
 }
 
 impl View<'_> {
-    pub(crate) fn html(&self, escape: fn(&str) -> String) -> String {
+    pub fn html(&self, escape: fn(&str) -> String) -> String {
         let mut out = String::from("<section aria-labelledby=\"filing-diff\"><h2 id=\"filing-diff\">Spec and changelog</h2>");
         let reason = match self {
             View::Missing { reason, .. } => Some(*reason),
