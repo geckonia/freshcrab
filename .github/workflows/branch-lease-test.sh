@@ -35,6 +35,11 @@ for workflow in tool-pin-bump; do
   if grep -Fq 'git push origin --delete' "${file}"; then
     fail "${file}: unconditional branch delete is back"
   fi
+  # Ordering: the SHA must be saved before the reset discards it.
+  save_line=$(grep -n -F 'verified_sha=$(git rev-parse HEAD)' "${file}" | cut -d: -f1)
+  reset_line=$(grep -n -F 'git reset --hard' "${file}" | cut -d: -f1)
+  [ "${save_line}" -lt "${reset_line}" ] \
+    || fail "${file}: verified SHA saved after reset (line ${save_line} >= ${reset_line})"
   echo "ok: ${file} leases update and delete against the verified SHA"
 done
 
