@@ -226,6 +226,44 @@ After a routine run crashes, its agent-log pointer can still appear beside
 an older verdict if the run ID and configured work directory match it.
 Older records may have no summary.
 
+In **In progress**, `1 failed` means one target has
+already failed. Open the item to check the branch, source MD5, sample
+time and repository/architecture rows before retrying. For example:
+
+```sh
+curl -s 'http://127.0.0.1:8080/api/item?kind=updater&package=foo&instance=default' |
+  jq '{summary: .obs_build, build: .item.obs_build}'
+```
+
+These are display observations, not submission gates. The live daemon
+samples up to four active branch builds per cycle (at most once a minute
+per build, four minutes after an error). A worker must supply the
+revision in `obs-build.json`; older workers, local builds and unlinked
+revisions show unknown. A matrix alone cannot identify the built source:
+the daemon checks up to four target jobs per build. Running and pending
+counts reflect `_jobstatus` and `_status` branch activity, **not** revision proof
+(`unbound_progress` in JSON). A worker's `revision_bound` is an assertion.
+Only `daemon_verified` indicates the daemon matched the job history
+and source MD5, expanded at the pinned revision for linked packages.
+`broken` and `unresolvable` without a revision binding retain their
+labels but count as unknown. Targets missing from a partial response retain
+their last state and time, marked stale. A verified failure still counts
+until a newer bound result for that repository, architecture and flavor
+resolves it or the run or revision changes. Other stale targets count as unknown.
+Dirty, disabled and missing package states do
+not count as successes. Counts cover reported targets; only 32 rows
+are shown. An incomplete read or a sample over five minutes old is
+stale at request time. Without observations, `/api/item` and each
+`/api/queue` row return `obs_build: null`. Both APIs preserve the queue
+publication time in `snapshot_at`; OBS `age_secs` is `served_at` minus
+`observed_at` (minimum zero), even when the same snapshot is served again.
+Use the top-level `/api/item` `obs_build` for freshness and run/target
+identity. `item` is the redacted queue record: its optional `obs_build` holds
+the retained rows and is omitted when absent. Check the
+displayed revision before attributing retained counts to a new commit.
+The last observation survives completion until
+the next run. Only the public openSUSE OBS has a dashboard link.
+
 The default config watches only the packages the acting user maintains
 on OBS (direct or through a group), except the exclusions. To watch all
 of Factory instead, set `watch_all_packages: true` — a full run then

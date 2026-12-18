@@ -2889,7 +2889,8 @@ pub fn run_daemon(
             if let Some(dir) = crate::watcher::repology_state_dir(queue_path) {
                 watcher = watcher.with_repology_state_dir(dir);
             }
-            let (outcome, clean, poll) = cycle(
+            let fingerprint = credential_fingerprint(config_path);
+            let (outcome, mut clean, poll) = cycle(
                 geectl_http,
                 http,
                 &obs,
@@ -2905,7 +2906,7 @@ pub fn run_daemon(
                 queue_clean,
                 &metrics,
                 &mut auth_breaker,
-                credential_fingerprint(config_path),
+                fingerprint,
                 requested,
             );
             queue.on_progress = None;
@@ -2913,6 +2914,29 @@ pub fn run_daemon(
             // locks, so the dashboard always has a snapshot to
             // serve — even when no request ever lands between
             // cycles.
+            if let Some(summary) = poll.as_ref().filter(|_| {
+                !requested
+                    && dry_run.live()
+                    && !current.report_only
+                    && !current.kill_switch
+                    && !auth_breaker.is_tripped()
+                    && queue.entries().iter().any(crate::obs_build::active)
+            }) {
+                // Keep both mutexes free during OBS I/O, then publish one coherent take.
+                drop(observer);
+                drop(queue);
+                let changed = crate::obs_build::poll(&shared_queue, &summary.down);
+                if let Some(reason) = crate::error::take_auth_rejection() {
+                    auth_breaker.trip(now_unix(), fingerprint, reason);
+                    eprintln!("OBS build auth rejection: auth circuit breaker tripped");
+                }
+                queue = lock_queue(&shared_queue);
+                observer = lock_observer(&shared_observer);
+                if changed && let Err(e) = queue.save(dry_run) {
+                    eprintln!("cannot save OBS build observations: {e}");
+                    clean = false;
+                }
+            }
             api_state.publish(
                 &queue,
                 &observer,

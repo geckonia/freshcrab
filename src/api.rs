@@ -35,6 +35,7 @@
 //! matching the dashboard rule it replaces; disabling is the
 //! explicit `api_port: 0` config choice.
 
+pub mod builds;
 pub mod item_log;
 pub mod ocr;
 pub mod spend;
@@ -2233,6 +2234,7 @@ pub struct QueueRow {
     pub cooldown_remaining_secs: Option<u64>,
     /// Seconds of grace remaining, while a grace is running.
     pub grace_remaining_secs: Option<u64>,
+    pub obs_build: Option<Box<builds::Summary>>,
 }
 
 /// The queue an updater entry belongs to (§2.3). Precedence is
@@ -2346,6 +2348,7 @@ fn entry_row(entry: &QueueEntry, snapshot: &QueueSnapshot, config: &Config, now:
     QueueRow {
         handle: entry.package.clone(),
         entry_index: None,
+        obs_build: None,
         title: entry.package.clone(),
         author: String::new(),
         instance: entry.instance.clone(),
@@ -2389,6 +2392,7 @@ pub fn record_row(record: &ReviewRecord, config: &Config, now: u64) -> QueueRow 
     QueueRow {
         handle: record.reference.clone(),
         entry_index: None,
+        obs_build: None,
         title: record.title.clone(),
         author: record.author.clone(),
         instance: record.instance.clone(),
@@ -3710,11 +3714,19 @@ pub fn route_api(
         "/api/worker-log" => item_log::handle_initial(snapshot, request),
         "/api/queue" => {
             let query = ListQuery::from_query(&request.query);
-            let rows = filtered_sorted_rows(snapshot, config, &query);
+            let served_at = now_unix();
+            let rows = filtered_sorted_rows_at(snapshot, config, &query, served_at);
             let total = rows.len();
-            let (page_rows, page) = paginate(rows, query.page);
+            let (mut page_rows, page) = paginate(rows, query.page);
+            for row in &mut page_rows {
+                if let Some(index) = row.entry_index {
+                    row.obs_build =
+                        builds::summary(&snapshot.entries[index], served_at).map(Box::new);
+                }
+            }
             let body = serde_json::json!({
                 "snapshot_at": snapshot.snapshot_at,
+                "served_at": served_at,
                 "total": total,
                 "shown": page_rows.len(),
                 "page": page,
@@ -3748,21 +3760,26 @@ pub fn route_api(
             Response::json(&activity_stats(snapshot, from, to, now))
         }
         "/api/item/log" => item_log::handle(snapshot, request),
-        "/api/item" => match item_from_query(snapshot, &request.query) {
-            Ok(Some(Item::Updater(entry))) => Response::json(&serde_json::json!({
-                "kind": "updater",
-                "item": served_entry(entry, config),
-                "ocr": ocr::View::new(entry),
-                "comparison": crate::filing_diff::view(entry),
-            })),
-            Ok(Some(Item::Reviewer(record))) => Response::json(&serde_json::json!({
-                "kind": "review",
-                "item": record,
-            })),
-            Ok(None) => Response::not_found(true),
-            Err(ItemLookupError::Ambiguous) => Response::ambiguous_item(true),
-            Err(ItemLookupError::BadRequest) => Response::bad_request(true),
-        },
+        "/api/item" => {
+            let served_at = now_unix();
+            match item_from_query(snapshot, &request.query) {
+                Ok(Some(Item::Updater(entry))) => Response::json(&serde_json::json!({
+                    "snapshot_at": snapshot.snapshot_at,"served_at": served_at,"obs_build": builds::summary(entry, served_at),
+                    "kind": "updater",
+                    "item": served_entry(entry, config),
+                    "ocr": ocr::View::new(entry),
+                    "comparison": crate::filing_diff::view(entry),
+                })),
+                Ok(Some(Item::Reviewer(record))) => Response::json(&serde_json::json!({
+                    "snapshot_at": snapshot.snapshot_at,"served_at": served_at,"obs_build": null,
+                    "kind": "review",
+                    "item": record,
+                })),
+                Ok(None) => Response::not_found(true),
+                Err(ItemLookupError::Ambiguous) => Response::ambiguous_item(true),
+                Err(ItemLookupError::BadRequest) => Response::bad_request(true),
+            }
+        }
         _ => Response::not_found_route(true),
     }
 }
@@ -3848,6 +3865,196 @@ mod tests {
     /// A canned snapshot covering every queue, every filter axis,
     /// and every store-read section. Updated-ats are small fixed
     /// epoch strings, so the default sort is deterministic.
+    #[test]
+    fn obs_build_absence_is_explicit_null_on_both_read_apis() {
+        let snapshot = canned_snapshot();
+        let config = canned_config();
+        let api = |path: &str| {
+            let response = route_test(&get(path), &snapshot, &config);
+            assert_eq!(response.status, 200);
+            serde_json::from_str::<serde_json::Value>(&response.body).unwrap()
+        };
+        let list = api("/api/queue");
+        let rows = list["rows"].as_array().unwrap();
+        assert!(!rows.is_empty());
+        for row in rows {
+            assert_eq!(row.get("obs_build"), Some(&serde_json::Value::Null));
+        }
+        for path in [
+            "/api/item?kind=updater&package=alpha",
+            "/api/item?kind=review&ref=obs:1",
+        ] {
+            assert_eq!(api(path).get("obs_build"), Some(&serde_json::Value::Null));
+        }
+    }
+
+    #[test]
+    fn obs_build_current_spawn_controls_attribution_and_public_links() {
+        let mut entry = test_entry("foo", UpdateKind::Routine);
+        entry.obs_build = Some(serde_json::from_value(serde_json::json!({
+            "run_id":"run","instance":"default","project":"branch","package":"renamed",
+            "revision":"a".repeat(32),"observed_at":120,"checked_at":120,"submitted_at":110,
+            "rows":[],"omitted":1,"incomplete":false,"url":"https://build.opensuse.org/package/show/branch/renamed",
+            "counts":{"failed":1,"running":0,"pending":0,"unknown":0,"succeeded":0}
+        })).unwrap());
+        assert!(builds::package_url(&entry).is_some());
+        let mut snapshot = canned_snapshot();
+        snapshot.reviews.clear();
+        snapshot.entries = (0..=PAGE_SIZE)
+            .rev()
+            .map(|n| {
+                let mut item = entry.clone();
+                item.package = format!("pkg-{n:03}");
+                item.obs_build.as_mut().unwrap().run_id = item.package.clone();
+                item
+            })
+            .collect();
+        let config = canned_config();
+        let rows = filtered_sorted_rows_at(&snapshot, &config, &ListQuery::default(), 120);
+        assert!(rows.iter().all(|row| row.obs_build.is_none()));
+        let response = route_test(&get("/api/queue?page=2"), &snapshot, &config);
+        let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(json["shown"], 1);
+        let row = &json["rows"][0];
+        assert_eq!(row["obs_build"]["run_id"], row["handle"]);
+        assert!(row.get("entry_index").is_none());
+        let mut spawn = crate::queue::SpawnRecord::new("run", "cid", "worker", "unused");
+        let target = serde_json::json!({"instance":"default","project":"branch","package":"renamed","server":"a".repeat(64)});
+        spawn.build_target = Some(serde_json::from_value(target.clone()).unwrap());
+        entry.spawn_record = Some(spawn.clone());
+        assert!(builds::summary(&entry, 120).is_some());
+        assert!(builds::package_url(&entry).is_none());
+        let future = serde_json::to_value(builds::summary(&entry, 119)).unwrap();
+        assert_eq!(future["age_secs"], 0);
+        assert_eq!(future["stale"], true);
+        assert_eq!(future["incomplete"], true);
+        for key in ["run_id", "instance", "project", "package", "missing"] {
+            let mut bad = spawn.clone();
+            match key {
+                "run_id" => bad.run_id = "other".into(),
+                "missing" => bad.build_target = None,
+                _ => {
+                    let mut t = target.clone();
+                    t[key] = "other".into();
+                    bad.build_target = Some(serde_json::from_value(t).unwrap());
+                }
+            }
+            entry.spawn_record = Some(bad);
+            assert!(builds::summary(&entry, 120).is_none(), "{key}");
+        }
+    }
+
+    #[test]
+    fn obs_build_readers_share_escaped_snapshot_without_worker_access() {
+        use crate::worker::{OcrFinding, OcrGrade, OcrVerdict};
+
+        let mut snapshot = canned_snapshot();
+        snapshot.snapshot_at = now_unix() - 600;
+        let config = canned_config();
+        let entry = &mut snapshot.entries[0];
+        entry.status = "in_progress".into();
+        entry.lock = Some(crate::queue::ItemLock::new("worker", snapshot.snapshot_at));
+        entry.pending_filing = None;
+        entry.ocr_verdict = Some(
+            OcrVerdict::no_go(
+                "a".repeat(64),
+                "grader".into(),
+                None,
+                "now".into(),
+                vec![OcrFinding {
+                    file: "foo.spec".into(),
+                    line: 42,
+                    grade: OcrGrade::Low,
+                    evidence: "unbound finding text".into(),
+                }],
+            )
+            .unwrap(),
+        );
+        entry.obs_build = Some(
+            serde_json::from_value(serde_json::json!({
+                "run_id":"run", "instance":"default", "project":"home:me:branch",
+                "package":"renamed", "revision":"abcd", "observed_at":snapshot.snapshot_at-90,
+                "rows":[{"repository":"<script>","arch":"x86_64","state":"failed"}],
+                "omitted":2, "incomplete":true, "url":"javascript:alert(1)",
+                "counts":{"failed":1,"running":2,"succeeded":0,"unknown":0,"pending":0},
+                "checked_at":snapshot.snapshot_at,"submitted_at":1
+            }))
+            .unwrap(),
+        );
+        let item = format!("item?kind=updater&package={}", entry.package);
+        for _ in 0..20 {
+            let json: serde_json::Value = serde_json::from_str(
+                &route_test(&get(&format!("/api/{item}")), &snapshot, &config).body,
+            )
+            .unwrap();
+            assert_eq!(json["snapshot_at"], snapshot.snapshot_at);
+            assert!(json["obs_build"]["age_secs"].as_u64().unwrap() >= 690);
+            assert_eq!(json["obs_build"]["revision"], "abcd");
+            assert_eq!(json["ocr"]["findings"][0]["line"], 42);
+            assert!(!json.to_string().contains("unbound finding text"));
+            assert_eq!(json["obs_build"]["unbound_progress"], true);
+            assert_eq!(json["obs_build"]["counts"]["failed"], 1);
+            assert_eq!(
+                json["item"]["obs_build"]["rows"][0]["repository"],
+                "<script>"
+            );
+        }
+        let b = snapshot.entries[0].obs_build.as_mut().unwrap();
+        b.incomplete = false;
+        b.counts.failed = 0;
+        let observed_at = b.observed_at;
+        assert!(
+            !builds::summary(&snapshot.entries[0], observed_at + 300)
+                .unwrap()
+                .stale
+        );
+        assert!(
+            builds::summary(&snapshot.entries[0], observed_at + 301)
+                .unwrap()
+                .stale
+        );
+        let api = |path: &str| -> serde_json::Value {
+            serde_json::from_str(&route_test(&get(path), &snapshot, &config).body).unwrap()
+        };
+        let list = api("/api/queue");
+        let row = list["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["obs_build"].is_object())
+            .unwrap();
+        let detail = api(&format!("/api/{item}"));
+        for view in [row, &detail] {
+            for field in ["run_id", "instance", "project", "package"] {
+                assert_eq!(view["obs_build"][field], detail["item"]["obs_build"][field]);
+            }
+            assert_eq!(view["obs_build"]["revision"], "abcd");
+            assert_eq!(view["obs_build"]["observed_at"], observed_at);
+            assert_eq!(view["obs_build"]["stale"], true);
+            assert!(view["obs_build"]["age_secs"].as_u64().unwrap() >= 690);
+        }
+        for (view, build) in [(&list, &row["obs_build"]), (&detail, &detail["obs_build"])] {
+            assert_eq!(
+                view["served_at"].as_u64().unwrap() - observed_at,
+                build["age_secs"]
+            );
+        }
+        for view in [list, detail, api("/api/item?kind=review&ref=obs:1")] {
+            assert_eq!(view["snapshot_at"], snapshot.snapshot_at);
+            assert!(view["served_at"].is_u64());
+        }
+        let b = snapshot.entries[0].obs_build.as_mut().unwrap();
+        b.counts = Default::default();
+        b.rows.clear();
+        b.revision = "a".repeat(32);
+        b.url = Some("https://build.opensuse.org/package/show/other/renamed".into());
+        assert!(builds::package_url(&snapshot.entries[0]).is_none());
+        let summary =
+            serde_json::to_value(builds::summary(&snapshot.entries[0], observed_at)).unwrap();
+        assert_eq!(summary["incomplete"], true);
+        assert_eq!(summary["stale"], true);
+    }
+
     fn canned_snapshot() -> QueueSnapshot {
         let mut alpha = test_entry("alpha", UpdateKind::Routine);
         alpha.updated_at = "300".to_string();
@@ -9519,6 +9726,7 @@ mod tests {
     fn api_state_serves_the_published_dto_scrubbed_and_redacted() {
         let mut snapshot = canned_snapshot();
         snapshot.entries[0].spawn_record = Some(crate::queue::SpawnRecord {
+            build_target: None,
             run_id: "run-1".to_string(),
             backend: crate::config::AgentBackend::Opencode,
             container_id: Some("cid".to_string()),

@@ -1312,6 +1312,12 @@ impl HandoffDecision {
 /// the reclaim integration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpawnRecord {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::obs_build::stored_target"
+    )]
+    pub(crate) build_target: Option<crate::obs_build::Target>,
     /// The run id: the agent session id, shared by the brief file,
     /// the completion file, and the container name.
     pub run_id: String,
@@ -1346,6 +1352,7 @@ pub struct SpawnRecord {
 impl SpawnRecord {
     pub fn new(run_id: &str, container_id: &str, container_name: &str, workdir: &str) -> Self {
         SpawnRecord {
+            build_target: None,
             run_id: run_id.to_string(),
             backend: AgentBackend::Opencode,
             container_id: Some(container_id.to_string()),
@@ -1360,6 +1367,7 @@ impl SpawnRecord {
     /// the spawn's record.
     pub fn new_muse(run_id: &str, handover_path: &str, workdir: &str) -> Self {
         SpawnRecord {
+            build_target: None,
             run_id: run_id.to_string(),
             backend: AgentBackend::Muse,
             container_id: None,
@@ -1375,6 +1383,7 @@ impl SpawnRecord {
     /// spawn, with the backend naming the watcher that owns it.
     pub fn new_external(run_id: &str, handover_path: &str, workdir: &str) -> Self {
         SpawnRecord {
+            build_target: None,
             run_id: run_id.to_string(),
             backend: AgentBackend::External,
             container_id: None,
@@ -1761,6 +1770,14 @@ pub struct QueueEntry {
     /// Queue files without a `revoked_at` field load with `None`.
     #[serde(default)]
     pub revoked_at: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::obs_build::stored"
+    )]
+    pub(crate) obs_build: Option<crate::obs_build::Observation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) obs_submission: Option<crate::obs_build::Submission>,
     /// The append-only per-entry event journal (#632): board
     /// transitions recorded through `freshcrab event`, escalations,
     /// decisions, and claims, oldest first, capped at
@@ -2049,6 +2066,8 @@ impl QueueEntry {
             testing_graduated: false,
             spawn_record: None,
             revoked_at: None,
+            obs_build: None,
+            obs_submission: None,
             events: Vec::new(),
             escalation_notified: None,
             escalation_pending: None,
@@ -3430,6 +3449,20 @@ impl Queue {
         // already recorded stands); the lock field is never
         // written again, so the next save drops it from the file.
         for entry in self.entries.iter_mut() {
+            if entry
+                .obs_submission
+                .as_ref()
+                .is_some_and(|s| !s.valid_for(entry.spawn_record.as_ref()))
+            {
+                entry.obs_submission = None;
+            }
+            if let (Some(b), Some(spawn)) = (&mut entry.obs_build, &entry.spawn_record) {
+                if !b.matches_spawn(spawn) {
+                    entry.obs_build = None;
+                } else if !crate::obs_build::Observation::public_link_allowed(Some(spawn)) {
+                    b.url = None;
+                }
+            }
             if let Some(lock) = &mut entry.lock
                 && let Some(intent) = lock.action_intent.take()
                 && entry.action_intent.is_none()
@@ -5218,6 +5251,8 @@ impl Queue {
             // its own update cycle on the old schedule (and corrupt
             // the QUEUED-STUCK window with the old recorded_at).
             existing.wait = None;
+            existing.obs_build = None;
+            existing.obs_submission = None;
             // A refresh is a new update, not the old one: the old filed
             // SR id must not survive (it would count toward the daily
             // cap and feed a stale changelog), and the CVEs are the new
@@ -6036,6 +6071,21 @@ impl Queue {
             )));
         }
         entry.blocked_ocr = None;
+        // A failed route reinstates the same run after collecting its final sample.
+        if entry
+            .obs_submission
+            .as_ref()
+            .is_some_and(|s| !s.valid_for(Some(&spawn)))
+        {
+            entry.obs_submission = None;
+        }
+        if entry
+            .obs_build
+            .as_ref()
+            .is_some_and(|b| !b.matches_spawn(&spawn))
+        {
+            entry.obs_build = None;
+        }
         entry.spawn_record = Some(spawn);
         // A fresh spawn supersedes any earlier revoke: its window
         // starts from its own revoke, never from a previous run's.
@@ -6076,6 +6126,27 @@ impl Queue {
             entry.updated_at = now_iso();
         }
         Ok(())
+    }
+
+    pub(crate) fn obs_entry_mut(&mut self, original: &QueueEntry) -> Option<&mut QueueEntry> {
+        self.entries.iter_mut().find(|e| {
+            e.matches_identity(&original.package, &original.instance)
+                && e.upstream_version == original.upstream_version
+                && e.spawn_record.is_some()
+                && e.spawn_record == original.spawn_record
+                && e.obs_submission == original.obs_submission
+                && e.obs_build == original.obs_build
+        })
+    }
+
+    pub(crate) fn publish_obs_build(
+        &mut self,
+        original: &QueueEntry,
+        sample: crate::obs_build::Observation,
+    ) {
+        if let Some(entry) = self.obs_entry_mut(original) {
+            entry.obs_build = Some(sample);
+        }
     }
 
     /// Clear the live-executor spawn record for the (package,
@@ -18542,6 +18613,7 @@ third"
             "foo",
             "",
             SpawnRecord {
+                build_target: None,
                 run_id: "run-1".to_string(),
                 backend: AgentBackend::Muse,
                 container_id: None,

@@ -2315,7 +2315,9 @@ impl UpdateExecutor for HandoverExecutor {
                 ));
             }
         };
-        Ok(Execution::Started { spawn })
+        Ok(Execution::Started {
+            spawn: spawn.with_build_target(plan, &resolved),
+        })
     }
 }
 
@@ -5470,7 +5472,8 @@ always `null`
             "/srv/freshcrab/queue.json".to_string(),
         );
         let plan = factory_plan();
-        let gateway = FakeObsGateway::new();
+        let mut gateway = FakeObsGateway::new();
+        gateway.obs_url.clear();
         let dry = DryRun::new(false);
         let execution = executor
             .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
@@ -5480,6 +5483,7 @@ always `null`
             other => panic!("expected Started, got {other:?}"),
         };
         assert_eq!(spawn.backend, AgentBackend::Muse);
+        assert!(spawn.build_target.is_none());
         assert_eq!(spawn.container_id, None);
         let handover_path = spawn.handover_path.clone().unwrap();
         let text = std::fs::read_to_string(&handover_path).unwrap();
@@ -6860,6 +6864,43 @@ always `null`
     }
 
     #[test]
+    fn leap_spawn_pins_maintained_package() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let executor = HandoverExecutor::new(
+            dir.path().to_path_buf(),
+            Some(muse_agent()),
+            AgentBackend::Muse,
+            dir.path()
+                .join("config.yaml")
+                .to_string_lossy()
+                .into_owned(),
+            dir.path().join("queue.json").to_string_lossy().into_owned(),
+        );
+        let mut plan = factory_plan();
+        plan.target = Target::Leap {
+            version: "15.6".into(),
+        };
+        plan.devel_project = None;
+        plan.devel_package = None;
+        let execution = executor
+            .execute(
+                &plan,
+                &FakeObsGateway::new(),
+                &DryRun::new(false),
+                &mut |_, _| Ok(()),
+                None,
+                None,
+            )
+            .unwrap();
+        let Execution::Started { spawn } = execution else {
+            panic!("expected Started")
+        };
+        let target = serde_json::to_value(spawn.build_target).unwrap();
+        assert_eq!(target["package"], "foo");
+        assert_eq!(target["project"], "home:scarabeus_iv");
+    }
+
+    #[test]
     fn execute_writes_the_resolved_alias_for_an_unlabeled_entry() {
         // The handover file and its brief name the resolved alias
         // for an unlabeled entry, not the empty label: the worker
@@ -6877,6 +6918,7 @@ always `null`
         );
         let mut plan = factory_plan();
         plan.instance = String::new();
+        plan.devel_package = Some("renamed".into());
         let gateway = FakeObsGateway::new();
         let dry = DryRun::new(false);
         let execution = executor
@@ -6886,6 +6928,10 @@ always `null`
             Execution::Started { spawn } => spawn,
             other => panic!("expected Started, got {other:?}"),
         };
+        let target = serde_json::to_value(&spawn.build_target).unwrap();
+        assert_eq!(target["instance"], "default");
+        assert_eq!(target["project"], "home:scarabeus_iv");
+        assert_eq!(target["package"], "renamed");
         let handover_path = spawn.handover_path.clone().unwrap();
         let back = HandoverFile::read_from(Path::new(&handover_path)).unwrap();
         assert_eq!(back.instance, "default");

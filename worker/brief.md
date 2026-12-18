@@ -93,6 +93,37 @@ step in that record, with its decision applied, instead of starting cold.
    — never hand-pick parts of its diff.
 4. **Build in OBS.** Build with `geectl local-build build`, commit with
    `geectl commit`, and wait for the server build.
+
+   For dashboard display, atomically replace `obs-build.json` in the
+   per-run workdir after each successful commit. Use the assigned run
+   and resolved OBS alias, actual branch project and OBS package (the
+   devel name on rename), the committed unexpanded source `srcmd5`
+   and Unix seconds. Never use a local build or the devel matrix.
+   Example (substitute actual values):
+   `{"run_id":"run-1","instance":"default","project":"home:me:branches:foo","package":"foo","revision":"0123456789abcdef0123456789abcdef","observed_at":1700000000}`.
+   Before leaving the wait (including failure), replace it with
+   the same identity, fresh `observed_at` and `rows` from the last
+   geectl results, e.g. `"rows":[{"repository":"standard","arch":"x86_64","state":"failed","revision_bound":true}]`.
+   Use authenticated geectl reads against the assigned OBS instance only.
+   For raw GETs use the pinned `GEECTL_OBS_URL` over HTTPS with the same
+   in-process Basic authentication as the prjconf PUT above. Never fall
+   back to anonymous requests or forward credentials across redirects.
+   If authentication is unavailable, mark the read incomplete.
+   Request `multibuild=1` and report each `package:flavor` separately
+   with `"flavor":"flavor"`; use the full package name for job reads.
+   Keep `revision` unexpanded. For a linked branch, read the directory
+   with `expand=1&rev=<revision>` and verify `linkinfo.lsrcmd5` matches
+   the commit. Compare the expanded directory `srcmd5` (the committed
+   MD5 for an unlinked package) to the latest `_jobhistory` job for
+   that package and target. Report `succeeded`, `failed`, `broken` or
+   `unresolvable` with
+   `revision_bound:true` only when both MD5 and package status match.
+   `_jobhistory` contains completed jobs only. Confirm `scheduled` via
+   `_status` or `building` via `_jobstatus` and set `revision_bound:false`:
+   this is branch activity, not revision proof. Dirty, missing or unlinked cells
+   are `unknown`. Set `"incomplete":true`
+   for a timeout or partial read. This optional display file is never
+   gate evidence.
 5. **Validate.** Run rpmcrab over the built RPMs with
    `--format json`; keep its `summary.metrics` object for the
    completion file. Target: 0 errors / 0 warnings. Fix findings;

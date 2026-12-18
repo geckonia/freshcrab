@@ -2291,6 +2291,9 @@ fn route_and_clear_spawn(
     dry_run: &DryRun,
     metrics: Option<&Metrics>,
 ) -> Result<(), QueueError> {
+    if dry_run.live() {
+        crate::obs_build::finish(queue, entry, crate::queue::now_unix());
+    }
     let spawn = queue.take_spawn_for(&entry.package, &entry.instance, dry_run)?;
     // The baseline is the post-clear state: the clear itself
     // takes the spawn and the revocation timestamp, so a
@@ -23232,6 +23235,11 @@ pub(crate) mod tests {
 
     #[test]
     fn route_and_clear_spawn_rolls_back_on_routing_failure() {
+        check_collect_rollback(false);
+        check_collect_rollback(true);
+    }
+
+    fn check_collect_rollback(with_completion: bool) {
         // The spawn clears before routing so the route's save
         // lands the routed + cleared state in one save — but a
         // routing failure before any mutation must roll it back,
@@ -23262,17 +23270,26 @@ pub(crate) mod tests {
             "route-rollback-run",
             crate::worker_log::ReportSockets::test(receiver)
         ));
-        entry.spawn_record = Some(SpawnRecord::new(
-            "route-rollback-run",
-            "c1",
-            "c1",
-            workdir.to_str().unwrap(),
-        ));
+        let mut spawn =
+            SpawnRecord::new("route-rollback-run", "c1", "c1", workdir.to_str().unwrap());
+        spawn.started_at = "110".into();
+        spawn.build_target = Some(
+            serde_json::from_value(serde_json::json!({
+                "instance":"default","project":"home:me","package":"foo","server":"a".repeat(64)
+            }))
+            .unwrap(),
+        );
+        entry.spawn_record = Some(spawn);
         // A persisted revocation timestamp: the rollback must
         // restore the spawn AND the original deadline - the
         // attestation window runs from this revoke, not from a
         // fresh one (plusky CR 6389914586).
         entry.revoked_at = Some("4600".to_string());
+        std::fs::write(workdir.join("obs-build.json"),serde_json::json!({
+            "run_id":"route-rollback-run","instance":"default","project":"home:me","package":"foo",
+            "revision":"a".repeat(32),"observed_at":120,
+            "rows":[{"repository":"standard","arch":"x86_64","state":"failed","revision_bound":true}]
+        }).to_string()).unwrap();
         queue
             .add(entry.clone(), DedupChecks::none(), &dry)
             .expect("queue add");
@@ -23350,11 +23367,9 @@ pub(crate) mod tests {
             err.to_string().contains("collect returned Started"),
             "unexpected error: {err}"
         );
+        queue.save(&dry).unwrap();
+        queue.load().unwrap();
         let stored = queue.find("foo").unwrap();
-        assert!(
-            stored.spawn_record.is_some(),
-            "a failed route must roll the spawn record back"
-        );
         assert_eq!(
             stored.revoked_at.as_deref(),
             Some("4600"),
@@ -23368,7 +23383,14 @@ pub(crate) mod tests {
             metrics.stage(STAGE_WORKER_RUN).is_none(),
             "a rolled-back collect must not record the worker run — the next cycle re-collects the run and records then"
         );
-        assert_eq!(stored, &entry);
+        let finished = stored.obs_build.as_ref().unwrap();
+        assert_eq!((finished.observed_at, finished.counts.failed), (120, 1));
+        assert!(finished.rows[0].revision_bound);
+        let finished = finished.clone();
+        let mut expected = entry.clone();
+        expected.obs_build = Some(finished.clone());
+        assert_eq!(stored, &expected);
+        let retry = stored.clone();
         assert!(
             crate::worker_log::samples()
                 .iter()
@@ -23378,23 +23400,54 @@ pub(crate) mod tests {
         );
         // The restored receiver must still accept reports until the definitive clear.
         sender.send(b"build").unwrap();
-        route_and_clear_spawn(
-            &mut queue,
-            &router,
-            &None,
-            &entry,
-            WorkerOutcome::Skipped {
-                reason: "already updated".into(),
-            },
-            None,
-            &mut report,
-            &dry,
-            Some(&metrics),
-        )
-        .unwrap();
-        assert_eq!(metrics.stage(STAGE_SPAWN_TO_COLLECT).unwrap().count, 1);
-        assert!(metrics.stage(STAGE_WORKER_RUN).is_none());
-        assert!(queue.find("foo").unwrap().revoked_at.is_none());
+        if with_completion {
+            let handoff = HandoffRecord::from_entry(
+                &retry,
+                HandoffKind::Llm,
+                "build",
+                Vec::new(),
+                "failed build",
+                "obs-build.json",
+                None,
+            );
+            assert!(
+                route_collected_outcome(
+                    &mut queue,
+                    &router,
+                    &mut None,
+                    &retry,
+                    WorkerOutcome::Stuck { handoff },
+                    Some(&completion),
+                    &mut report,
+                    &config,
+                    &dry,
+                    false,
+                    now_unix(),
+                    Some(&metrics),
+                )
+                .unwrap()
+            );
+            assert_eq!(metrics.stage(STAGE_SPAWN_TO_COLLECT).unwrap().count, 1);
+            assert_eq!(metrics.stage(STAGE_WORKER_RUN).unwrap().count, 1);
+        } else {
+            route_and_clear_spawn(
+                &mut queue,
+                &router,
+                &None,
+                &retry,
+                WorkerOutcome::Skipped {
+                    reason: "already updated".into(),
+                },
+                None,
+                &mut report,
+                &dry,
+                Some(&metrics),
+            )
+            .unwrap();
+            assert_eq!(metrics.stage(STAGE_SPAWN_TO_COLLECT).unwrap().count, 1);
+            assert!(metrics.stage(STAGE_WORKER_RUN).is_none());
+            assert!(queue.find("foo").unwrap().revoked_at.is_none());
+        }
         let (_, sample) = crate::worker_log::samples()
             .into_iter()
             .find(|(id, _)| id == "route-rollback-run")
@@ -23403,6 +23456,21 @@ pub(crate) mod tests {
         assert!(sample.finished_for.is_some());
         assert_eq!(sample.events.back().map(|e| e.step), Some("build"));
         crate::worker_log::abandon("route-rollback-run");
+        queue.load().unwrap();
+        let cleared = queue.find("foo").unwrap();
+        assert!(cleared.spawn_record.is_none() && cleared.revoked_at.is_none());
+        assert_eq!(cleared.obs_build.as_ref(), Some(&finished));
+        queue
+            .record_spawn_for(
+                &entry.package,
+                &entry.instance,
+                SpawnRecord::new("run-2", "c2", "c2", workdir.to_str().unwrap()),
+                &dry,
+            )
+            .unwrap();
+        let next = queue.find("foo").unwrap();
+        assert!(next.obs_build.is_none());
+        assert!(next.revoked_at.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
