@@ -3,7 +3,7 @@
 #
 # The root package, crates/freshcrab-api and crates/freshcrab-ui
 # carry one lockstep
-# version (scripts/bump-version.sh moves both). Release and image
+# version (scripts/bump-version.sh moves all three). Release and image
 # validation compare a tag against this script's output, so a member
 # left behind by integration order fails there instead of shipping
 # beside a root it does not match.

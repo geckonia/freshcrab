@@ -560,18 +560,6 @@ pub(crate) fn lock_observer(observer: &Mutex<Observer>) -> MutexGuard<'_, Observ
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Spawn the dashboard server thread, bound once at startup to
-/// `bind:port`. The thread starts from the daemon's already-loaded
-/// config (`initial`) and reloads it per request for the
-/// kill-switch banner and the effective priorities; the bind and
-/// the port are startup-only, since the listener is bound once.
-/// Seeding from the loaded config (rather than the defaults)
-/// means the first request already renders the real priorities
-/// and kill-switch state, even if the config file is unreadable
-/// at that moment. A bind failure is fatal: the daemon exits 1,
-/// since startup requires the port — the dashboard is not
-/// optional.
-
 #[derive(Default)]
 pub(crate) struct FallbackCache {
     queue: Option<Arc<QueueSnapshot>>,
@@ -717,9 +705,11 @@ pub struct HttpRequest {
     pub query: Vec<(String, String)>,
     pub body: Vec<u8>,
     /// The `Content-Type` header value, if one was sent
-    /// (trimmed). Only the priority mutation reads it: a POST
-    /// without `application/json` is refused (415), so a
-    /// cross-origin text/plain body can never land the mutation.
+    /// (trimmed). The mutations read it: a POST without
+    /// `application/json` is refused (415), so a cross-origin
+    /// text/plain body can never land a mutation; the UI proxy
+    /// forwards it verbatim and enforces the same rule at its
+    /// edge.
     pub content_type: Option<String>,
 }
 
@@ -745,15 +735,23 @@ pub fn is_api_target(target: Option<&str>) -> bool {
 }
 
 /// A reader that bounds each read by the time left until the
-/// connection deadline: the socket timeout for a read is the
+/// connection deadline (shared with the freshcrab-ui server,
+/// whose request read and daemon-response read carry the same
+/// deadline rule): the socket timeout for a read is the
 /// smaller of the remaining time and CONNECTION_TIMEOUT_SECS, so
 /// a read that starts just before the deadline cannot block for
 /// a full timeout past it. The loop-top check in `read_request`
 /// is the backstop for readers that ignore the timeout (the
 /// test readers below).
-struct DeadlineReader<'a> {
+pub struct DeadlineReader<'a> {
     inner: &'a mut TcpStream,
     deadline: Instant,
+}
+
+impl<'a> DeadlineReader<'a> {
+    pub fn new(inner: &'a mut TcpStream, deadline: Instant) -> Self {
+        Self { inner, deadline }
+    }
 }
 
 impl Read for DeadlineReader<'_> {
@@ -894,7 +892,13 @@ fn parse_request(bytes: &[u8]) -> Result<HttpRequest, ParseError> {
 /// value (None when absent). A duplicate Content-Length or
 /// `Content-Type`, a non-numeric Content-Length, a bad version,
 /// or a malformed line is a 400, never a guess: an ambiguous
-/// header must not be resolved by picking one.
+/// header must not be resolved by picking one. The method and
+/// header names must be HTTP tokens, the target origin-form
+/// (`/...`) with no control bytes, and header values carry no
+/// control bytes but tab: the UI proxy forwards the method,
+/// target, and Content-Type to the daemon verbatim, so a
+/// control byte accepted here would be a forged request line
+/// or header there.
 fn parse_head(bytes: &[u8]) -> Result<(String, String, usize, Option<String>), ParseError> {
     let text = std::str::from_utf8(bytes).map_err(|_| ParseError::Malformed(None))?;
     let mut lines = text.lines();
@@ -905,7 +909,34 @@ fn parse_head(bytes: &[u8]) -> Result<(String, String, usize, Option<String>), P
     let version = parts
         .next()
         .ok_or_else(|| ParseError::Malformed(Some(target.to_string())))?;
-    if parts.next().is_some() || method.is_empty() || target.is_empty() {
+    let token = |value: &str| {
+        !value.is_empty()
+            && value.bytes().all(|b| {
+                b.is_ascii_alphanumeric()
+                    || matches!(
+                        b,
+                        b'!' | b'#'
+                            | b'$'
+                            | b'%'
+                            | b'&'
+                            | b'\''
+                            | b'*'
+                            | b'+'
+                            | b'-'
+                            | b'.'
+                            | b'^'
+                            | b'_'
+                            | b'`'
+                            | b'|'
+                            | b'~'
+                    )
+            })
+    };
+    if parts.next().is_some()
+        || !token(method)
+        || !target.starts_with('/')
+        || target.chars().any(char::is_control)
+    {
         return Err(ParseError::Malformed(Some(target.to_string())));
     }
     if version != "HTTP/1.0" && version != "HTTP/1.1" {
@@ -921,12 +952,18 @@ fn parse_head(bytes: &[u8]) -> Result<(String, String, usize, Option<String>), P
         let (name, value) = line
             .split_once(':')
             .ok_or_else(|| ParseError::Malformed(Some(target.to_string())))?;
+        if !token(name) || value.chars().any(|c| c.is_control() && c != '\t') {
+            return Err(ParseError::Malformed(Some(target.to_string())));
+        }
         if name.eq_ignore_ascii_case("content-length") {
             if content_length.is_some() {
                 return Err(ParseError::Malformed(Some(target.to_string())));
             }
+            let value = value.trim();
+            if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(ParseError::Malformed(Some(target.to_string())));
+            }
             let len = value
-                .trim()
                 .parse::<usize>()
                 .map_err(|_| ParseError::Malformed(Some(target.to_string())))?;
             content_length = Some(len);
@@ -3285,13 +3322,7 @@ fn handle_connection(
     scan_cache: &mut ScanCache,
 ) {
     let deadline = Instant::now() + Duration::from_secs(CONNECTION_TIMEOUT_SECS);
-    let response = match read_request(
-        &mut DeadlineReader {
-            inner: &mut *stream,
-            deadline,
-        },
-        deadline,
-    ) {
+    let response = match read_request(&mut DeadlineReader::new(stream, deadline), deadline) {
         Ok(request) => {
             if request.path == "/api/item/log" {
                 if stream.set_nonblocking(true).is_err() {
@@ -7834,6 +7865,22 @@ mod tests {
             parse_request(b"GET / HTTP/1.1\r\nContent-Length: notanumber\r\n\r\n"),
             Err(ParseError::Malformed(Some("/".to_string())))
         );
+        // Control bytes and non-token names are malformed, never
+        // forwarded: the UI proxy sends the method, target, and
+        // Content-Type to the daemon verbatim.
+        for raw in [
+            &b"GE\x00T / HTTP/1.1\r\n\r\n"[..],
+            b"GET http://example.test/ HTTP/1.1\r\n\r\n",
+            b"GET /\x0c HTTP/1.1\r\n\r\n",
+            b"GET / HTTP/1.1\r\nBad Header: x\r\n\r\n",
+            b"POST /api/decide HTTP/1.1\r\nContent-Length: 2\r\nContent-Type: application/json\x0cInjected: x\r\n\r\n{}",
+            b"GET / HTTP/1.1\r\nContent-Length: +5\r\n\r\nhello",
+        ] {
+            assert!(
+                matches!(parse_request(raw), Err(ParseError::Malformed(_))),
+                "raw: {raw:?}"
+            );
+        }
     }
 
     #[test]

@@ -8,10 +8,10 @@
 # A fail case must show the diagnostic for the branch it pins — the
 # binary case requires the binary-specific one, so a generic stale
 # rejection cannot count as its success — and a passing bump must move
-# both manifests, both lock entries and the man-page version, so a no-op exit 0
+# the three manifests, the lock entries and the man-page version, so a no-op exit 0
 # cannot count as success. Each case runs the real script end to end in a
 # scratch git repo with a stub `cargo` on PATH: the stub applies the
-# version already written to Cargo.toml to both lock entries and emits a
+# version already written to Cargo.toml to all lock entries and emits a
 # regenerated man page, so the script reaches the stale check without
 # a network fetch or a real build. The bumped fixture also exercises
 # the release workflow's exact staging and stray-file allowlist lines
@@ -329,7 +329,7 @@ printf 'pinned at 9.9.8\n' > "$dir/notes.md"
 plant "$dir" "member lags with stale reference"
 run_case "stale member-old reference fails" fail "$dir" "old version 9.9.8 still appears in"
 
-# Same for a lock entry lagging both manifests.
+# Same for a lock entry lagging the manifests.
 dir="${TMP}/lock-lags-stale"
 make_fixture "$dir"
 sed -i.bak '/^name = "freshcrab-api"$/{n;s/^version = "9.9.9"/version = "9.9.7"/;}' "$dir/Cargo.lock"

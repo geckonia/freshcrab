@@ -17,6 +17,15 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    // A malformed bind is a usage error like a malformed daemon
+    // URL (exit 2), not a serve failure (exit 1).
+    if args.bind.parse::<std::net::IpAddr>().is_err() {
+        eprintln!(
+            "freshcrab-ui: --bind must be an IP literal, got {:?}",
+            args.bind
+        );
+        return ExitCode::from(2);
+    }
     match serve(daemon, &args.bind, args.port) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

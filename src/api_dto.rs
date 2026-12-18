@@ -21,9 +21,9 @@
 //! `freshcrab-api` crate either way.
 //!
 //! Mutation authorization is part of this contract, not an
-//! implementation detail of the proxy leaf: mutations authorize
+//! implementation detail of the proxy: mutations authorize
 //! on the TCP peer (loopback only, unknown peer refused, no
-//! token). The UI must enforce that rule at its own edge before
+//! token). The UI enforces that rule at its own edge before
 //! proxying a mutation, and the daemon re-checks its peer; no
 //! `X-Forwarded-For` trust anywhere. Without the UI-edge check
 //! the daemon would see the UI process as a loopback peer for
@@ -32,13 +32,13 @@
 //! actually saw.
 //!
 //! DTO deserialization is not validation. The daemon handlers
-//! keep today's parse rules (required fields present non-empty
+//! keep their parse rules (required fields present non-empty
 //! strings, the decide approval-evidence pair travels together,
 //! a present-but-null optional is malformed, unknown priority
 //! words refuse, duplicate JSON fields last-wins) and answer
 //! 400 on violation; a DTO that deserializes has only the right
 //! shape. Handlers therefore Value-parse first and apply the
-//! rules, exactly as today — deserializing a request DTO
+//! rules — deserializing a request DTO
 //! directly would accept null optionals and empty strings and
 //! reject duplicates, all behaviour changes. The mutation
 //! content-type rule travels with the proxy: the UI checks

@@ -7,6 +7,7 @@
 # shows. Forge credentials live in the daemon unit alone.
 [Unit]
 Description=freshcrab dashboard — standalone UI over the daemon API
+Wants=freshcrab.service
 After=freshcrab.service
 StartLimitIntervalSec=600
 StartLimitBurst=5
@@ -23,10 +24,14 @@ NoNewPrivileges=true
 Pull=never
 # Host networking, like the daemon unit: the dashboard binds the
 # host loopback at http://127.0.0.1:8080 and reaches the daemon
-# API at its loopback address. Binding off-loopback (--bind
-# 0.0.0.0) exposes the full queue state unauthenticated — do it
-# only on a trusted network; mutations stay loopback-only at both
-# hops regardless.
+# API at its loopback address, which is what lets mutations
+# pass the loopback-only rule at both hops. Binding off-loopback
+# (--bind 0.0.0.0) exposes the full queue state unauthenticated
+# to whoever can reach it — do it only on a trusted network —
+# and mutations from non-loopback browsers are still refused
+# 403. Moving this unit to a bridge network makes the dashboard
+# read-only for the same reason; there is no token or
+# forwarded-for trust that widens it.
 Network=host
 Entrypoint=/usr/local/bin/freshcrab-ui
 Exec=--bind 127.0.0.1 --port 8080 --daemon-url http://127.0.0.1:8081

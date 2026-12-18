@@ -10,11 +10,10 @@
 //! unreachable, HTML routes render the last successful state
 //! under a stale banner, or a 503 unreachable page naming the
 //! daemon URL when no state was ever fetched; proxied `/api/*`
-//! answers 503 JSON. An `api_version` mismatch is treated like
-//! an unreachable daemon: the stale cache renders under a
-//! banner naming the mismatch, or the 503 unreachable page
-//! when no state was ever fetched — never a shape this build
-//! does not understand.
+//! answers 503 JSON. An `api_version` mismatch always renders
+//! the 503 unreachable page naming the mismatch — never the
+//! stale cache, and never a shape this build does not
+//! understand.
 //!
 //! Mutations require a loopback peer at this edge and again
 //! at the daemon, so they work only when browser, UI, and
@@ -33,7 +32,7 @@ use std::time::{Duration, Instant};
 
 use freshcrab::api::{
     encode_query_value, escape_html, is_api_target, is_json_content_type, mutation_authorized,
-    parse_query, read_request, sanitize_for_log, HttpRequest, ParseError, Response,
+    parse_query, read_request, sanitize_for_log, DeadlineReader, HttpRequest, ParseError, Response,
     CONNECTION_TIMEOUT_SECS,
 };
 use freshcrab_api::{ApiVersionDto, EntryViewDto, StateDto, WorkerLogPageDto, API_VERSION};
@@ -216,7 +215,6 @@ fn daemon_request(
         }
     }
     let mut stream = daemon.connect()?;
-    stream.set_read_timeout(Some(Duration::from_secs(CONNECTION_TIMEOUT_SECS)))?;
     stream.set_write_timeout(Some(Duration::from_secs(CONNECTION_TIMEOUT_SECS)))?;
     let mut head = format!(
         "{method} {target} HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\nContent-Length: {}\r\n",
@@ -235,9 +233,13 @@ fn daemon_request(
     // The state DTO carries the whole queue; bound the read so a
     // broken daemon cannot make the UI buffer without limit.
     // One byte past the cap proves overflow instead of silently
-    // truncating into a parse failure.
+    // truncating into a parse failure. One deadline bounds the
+    // whole read, not a fresh socket timeout per chunk: a
+    // slow-drip daemon cannot hold this single-threaded server
+    // past the connection timeout.
     const MAX_RESPONSE: u64 = 64 * 1024 * 1024;
-    Read::by_ref(&mut stream)
+    let deadline = Instant::now() + Duration::from_secs(CONNECTION_TIMEOUT_SECS);
+    Read::by_ref(&mut DeadlineReader::new(&mut stream, deadline))
         .take(MAX_RESPONSE + 1)
         .read_to_end(&mut raw)?;
     if raw.len() as u64 > MAX_RESPONSE {
@@ -249,6 +251,15 @@ fn daemon_request(
     parse_raw_response(&raw)
 }
 
+/// Parse one daemon response strictly: the daemon always
+/// answers HTTP/1.1 with one `Content-Type` and one
+/// `Content-Length` and exactly that many body bytes, so
+/// anything else — a short body (early EOF), extra bytes past
+/// the declared length, a missing, malformed, or duplicate
+/// length, chunked framing, a malformed header line — is
+/// refused whole. A truncated body must never be proxied
+/// under the daemon's success status with a rewritten shorter
+/// `Content-Length`, passing incomplete JSON off as complete.
 fn parse_raw_response(raw: &[u8]) -> std::io::Result<RawResponse> {
     let bad = |message: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, message);
     let head_end = raw
@@ -262,43 +273,75 @@ fn parse_raw_response(raw: &[u8]) -> std::io::Result<RawResponse> {
         .next()
         .ok_or_else(|| bad("daemon response is empty"))?;
     let mut parts = status_line.splitn(3, ' ');
-    let _version = parts.next();
+    let version = parts.next().unwrap_or("");
+    if version != "HTTP/1.0" && version != "HTTP/1.1" {
+        return Err(bad("daemon response version is malformed"));
+    }
     let status: u16 = parts
         .next()
+        .filter(|s| s.len() == 3 && s.bytes().all(|b| b.is_ascii_digit()))
         .and_then(|s| s.parse().ok())
+        .filter(|status| (200..=599).contains(status))
         .ok_or_else(|| bad("daemon response status is malformed"))?;
     let reason = parts.next().unwrap_or("").to_string();
-    let mut content_type = "application/octet-stream".to_string();
+    if reason.chars().any(char::is_control) {
+        return Err(bad("daemon response reason is malformed"));
+    }
+    let mut content_type: Option<String> = None;
     let mut content_length: Option<usize> = None;
     for line in lines {
-        if let Some((name, value)) = line.split_once(':') {
-            if name.eq_ignore_ascii_case("content-type") {
-                content_type = value.trim().to_string();
-            } else if name.eq_ignore_ascii_case("content-length") {
-                content_length = Some(
-                    value
-                        .trim()
-                        .parse()
-                        .map_err(|_| bad("daemon response content-length is malformed"))?,
-                );
+        let (name, value) = line
+            .split_once(':')
+            .ok_or_else(|| bad("daemon response header is malformed"))?;
+        let value = value.trim();
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            || value.chars().any(|c| c.is_control() && c != '\t')
+        {
+            return Err(bad("daemon response header is malformed"));
+        }
+        if name.eq_ignore_ascii_case("content-type") {
+            if content_type.is_some() {
+                return Err(bad("daemon response has duplicate Content-Type"));
             }
+            if value.is_empty() {
+                return Err(bad("daemon response Content-Type is empty"));
+            }
+            content_type = Some(value.to_string());
+        } else if name.eq_ignore_ascii_case("content-length") {
+            if content_length.is_some() {
+                return Err(bad("daemon response has duplicate Content-Length"));
+            }
+            if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(bad("daemon response Content-Length is malformed"));
+            }
+            content_length = Some(
+                value
+                    .parse()
+                    .map_err(|_| bad("daemon response Content-Length is malformed"))?,
+            );
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            return Err(bad("daemon response uses transfer encoding"));
         }
     }
-    if reason.chars().any(|c| c.is_control()) || content_type.chars().any(|c| c.is_control()) {
-        return Err(bad("daemon response head contains control characters"));
+    let content_length =
+        content_length.ok_or_else(|| bad("daemon response has no Content-Length"))?;
+    let body = &raw[head_end + 4..];
+    if body.len() < content_length {
+        return Err(bad("daemon response body is truncated"));
     }
-    let mut body = raw[head_end + 4..].to_vec();
-    if let Some(len) = content_length {
-        if body.len() < len {
-            return Err(bad("daemon response body is truncated"));
-        }
-        body.truncate(len);
+    if body.len() != content_length {
+        return Err(bad(
+            "daemon response body does not match its Content-Length",
+        ));
     }
     Ok(RawResponse {
         status,
         reason,
-        content_type,
-        body,
+        content_type: content_type.unwrap_or_else(|| "application/octet-stream".to_string()),
+        body: body.to_vec(),
     })
 }
 
@@ -406,7 +449,7 @@ pub fn fetch_entry_view(
 /// last successfully fetched state, for the stale banner.
 pub struct UiServer {
     pub daemon: DaemonUrl,
-    cached: Option<(StateDto, u64)>,
+    cached: Option<StateDto>,
 }
 
 impl UiServer {
@@ -436,16 +479,24 @@ impl UiServer {
         }
         match fetch_state(&self.daemon) {
             Ok(state) => {
-                self.cached = Some((state.clone(), state.snapshot.snapshot_at));
+                self.cached = Some(state.clone());
                 RawResponse::from_response(&self.render(request, &state, None))
             }
+            // A version mismatch is never the stale cache: the
+            // daemon answered, with a shape this build does not
+            // understand, so the named 503 is the answer even
+            // when a previous load cached state.
+            Err(error @ StateError::VersionMismatch { .. }) => {
+                let last = self.cached.as_ref().map(|state| state.snapshot.snapshot_at);
+                RawResponse::from_response(&unreachable_page(&self.daemon, &error, last))
+            }
             Err(error) => match &self.cached {
-                Some((state, at)) => {
+                Some(state) => {
                     let banner = format!(
-                        "<p><mark>Warning</mark> Daemon unreachable at {} ({}) — showing the last known state, snapshot at {}.</p>\n",
+                        "<p><mark>Warning</mark> Daemon unreachable at {} ({}) — showing the stale last known state, snapshot at {}.</p>\n",
                         escape_html(&self.daemon.display()),
                         escape_html(&error.to_string()),
-                        at
+                        state.snapshot.snapshot_at
                     );
                     RawResponse::from_response(&self.render(request, &state.clone(), Some(&banner)))
                 }
@@ -619,11 +670,13 @@ pub fn serve(daemon: DaemonUrl, bind: &str, port: u16) -> std::io::Result<()> {
     let ip: IpAddr = bind
         .parse()
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-    let addr = SocketAddr::new(ip, port);
-    let listener = TcpListener::bind(addr)?;
+    let listener = TcpListener::bind(SocketAddr::new(ip, port))?;
+    // The bound address, not the requested one: --port 0 binds
+    // an ephemeral port, and the log must name the real one.
+    let addr = listener.local_addr()?;
     if !ip.is_loopback() {
         eprintln!(
-            "freshcrab-ui: WARNING: listening on {addr}, which is not loopback — the dashboard has no authentication, so anyone who can reach it can read the queue"
+            "freshcrab-ui: WARNING: listening on {addr}, which is not loopback — the dashboard has no authentication, so anyone who can reach it can read the queue, and mutations from non-loopback peers are refused 403"
         );
     }
     eprintln!(
@@ -661,7 +714,7 @@ pub fn serve(daemon: DaemonUrl, bind: &str, port: u16) -> std::io::Result<()> {
 
 fn handle_connection(stream: &mut TcpStream, server: &mut UiServer) {
     let deadline = Instant::now() + Duration::from_secs(CONNECTION_TIMEOUT_SECS);
-    let response = match read_request(stream, deadline) {
+    let response = match read_request(&mut DeadlineReader::new(stream, deadline), deadline) {
         Ok(request) => server.handle(&request, stream.peer_addr().ok()),
         Err(ParseError::Oversized(target)) => RawResponse::from_response(
             &Response::payload_too_large(is_api_target(target.as_deref())),
