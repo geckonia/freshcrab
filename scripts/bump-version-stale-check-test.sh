@@ -37,14 +37,23 @@
 # dotted, inline-table and quoted-key forms, a duplicated lock
 # entry refuses in any spelling of its name line, a decoded
 # workspace or lock version carrying a trailing newline refuses
-# instead of reading as a clean X.Y.Z, stale markdown
-# fails under every markdown extension and case spelling and in
-# extensionless changelog-style files, a concrete image tag fails
-# in its ui, bare and partial-precision forms and a digest pin
-# fails in its ui, sha512, uppercase-hex and truncated forms and
-# beside a floating or placeholder tag on any surface outside
-# source and test trees, and an extra bump argument is a usage
-# error that edits nothing.
+# instead of reading as a clean X.Y.Z, and a multiline
+# description in [workspace.package] does not shadow the version
+# line the bump rewrites (a dotted, inline-table or
+# multiline-string workspace version is the documented refusal
+# bound). The stale scope is the enumeration in the bump script:
+# stale markdown fails under every markdown extension and case
+# spelling, in changelog-style doc names and in plain-text,
+# markup and shell doc files outside source, test and CI trees,
+# while config/data files and source/test/CI strings pass. A
+# concrete tag on any freshcrab-prefixed image fails in its
+# bare, partial-precision, uppercase-V and alpha-prefixed forms
+# and a digest pin fails in its sha512, uppercase-hex and
+# truncated forms and beside a floating or placeholder tag, on
+# any surface outside source and test trees (benches, examples,
+# fuzz and build.rs included in that exclusion), with
+# backslash-newline continuations joined before either scan. An
+# extra bump argument is a usage error that edits nothing.
 #
 # The fixtures use the synthetic version 9.9.9, not the repo's own:
 # this file lives in the tree the real bump greps, so fixture literals
@@ -76,7 +85,7 @@ cat > "${TMP}/bin/cargo" <<'STUB_EOF'
 # all lock entries (`update`), or emits a regenerated man page
 # (`run`). Anything else is a harness bug, not a bump.
 set -euo pipefail
-new="$(sed -n -e '/^\[workspace\.package\]/,/^\[/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' -e "/^\[workspace\.package\]/,/^\[/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*'\([^']*\)'.*/\1/p" Cargo.toml | head -1)"
+new="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
 case "$1" in
   update)
     tmp="$(mktemp)"
@@ -245,7 +254,7 @@ run_case() {
 assert_bumped() {
   local dir="$1"
   local manifest locked api_locked ui_locked
-  manifest=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$dir/Cargo.toml" | head -1)
+  manifest=$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["workspace"]["package"]["version"])' "$dir/Cargo.toml")
   locked=$(sed -n '/^[[:space:]]*name[[:space:]]*=[[:space:]]*"freshcrab"$/,/^[[:space:]]*version[[:space:]]*=/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$dir/Cargo.lock" | head -1)
   api_locked=$(sed -n '/^[[:space:]]*name[[:space:]]*=[[:space:]]*"freshcrab-api"$/,/^[[:space:]]*version[[:space:]]*=/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$dir/Cargo.lock" | head -1)
   ui_locked=$(sed -n '/^[[:space:]]*name[[:space:]]*=[[:space:]]*"freshcrab-ui"$/,/^[[:space:]]*version[[:space:]]*=/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$dir/Cargo.lock" | head -1)
@@ -348,7 +357,10 @@ assert_release_workflow_surfaces() {
   fi
   (cd "$dir" && eval "$add_line")
   stray=$(cd "$dir" && eval "$stray_line" && printf '%s' "$stray")
-  staged=$(cd "$dir" && git diff --cached --name-only | sort)
+  # LC_ALL=C: the expected order is byte order ('-' before '.');
+  # locale collation orders man/freshcrab.1 before
+  # man/freshcrab-new.1 and fails this case under en_US.UTF-8.
+  staged=$(cd "$dir" && git diff --cached --name-only | LC_ALL=C sort)
   expected=$(printf 'Cargo.lock\nCargo.toml\nman/freshcrab.1')
   if [ -n "$stray" ] || [ "$staged" != "$expected" ]; then
     echo "FAIL: release workflow surfaces (stray=[${stray}] staged=[${staged}])" >&2
@@ -369,7 +381,7 @@ assert_release_workflow_surfaces() {
   rm "$dir/man/freshcrab.1"
   (cd "$dir" && eval "$add_line")
   stray=$(cd "$dir" && eval "$stray_line" && printf '%s' "$stray")
-  staged=$(cd "$dir" && git diff --cached --name-only | sort)
+  staged=$(cd "$dir" && git diff --cached --name-only | LC_ALL=C sort)
   expected=$(printf 'Cargo.lock\nCargo.toml\nman/freshcrab-new.1\nman/freshcrab.1')
   if [ -n "$stray" ] || [ "$staged" != "$expected" ]; then
     echo "FAIL: release workflow man add/prune (stray=[${stray}] staged=[${staged}])" >&2
@@ -596,6 +608,12 @@ printf 'fixture version 9.9.9\n' > "$dir/tests/example.txt"
 printf 'fixture version 9.9.9\n' > "$dir/crates/freshcrab-api/tests/example.txt"
 printf 'uses: example/action@v9.9.9\n' > "$dir/.github/workflows/example.yml"
 printf 'ARG TOOL_VERSION=9.9.9\n' > "$dir/Dockerfile"
+# The documented bound: config/data files and generic doc files
+# inside source, test and CI trees are not stale surfaces.
+printf 'schema_version: 9.9.9\n' > "$dir/config.yaml"
+mkdir -p "$dir/crates/freshcrab-ui/src" "$dir/tests/fixtures"
+printf '<p>9.9.9</p>\n' > "$dir/crates/freshcrab-ui/src/dashboard.html"
+printf '<p>9.9.9</p>\n' > "$dir/tests/fixtures/example.html"
 plant "$dir" "unrelated equal versions"
 run_case "unrelated equal versions pass" pass "$dir"
 assert_bumped "$dir"
@@ -642,6 +660,17 @@ if ! grep -F -q "version = '9.9.10' # workspace version" "$dir/Cargo.toml"; then
   echo "FAIL: bump did not keep the single-quoted workspace line" >&2
   failures=1
 fi
+
+# A quoted workspace version key is valid TOML too: its own
+# string span is not content shadowing the line.
+dir="${TMP}/quoted-key-workspace"
+make_fixture "$dir"
+sed -i.bak 's/version = "9.9.9" # workspace version/"version" = "9.9.9" # workspace version/' "$dir/Cargo.toml"
+rm -f "$dir/Cargo.toml.bak"
+plant "$dir" "quoted-key workspace version"
+assert_workspace_version "$dir" 9.9.9
+run_case "quoted-key workspace version bumps" pass "$dir"
+assert_workspace_version "$dir" 9.9.10
 
 # A duplicated workspace version fails closed, including an empty
 # duplicate beside the real line.
@@ -1024,6 +1053,10 @@ make_fixture "$dir"
   printf 'Image=localhost/freshcrab:latest\n'
   printf 'tags="--tag freshcrab:ci"\n'
   printf 'podman build -t localhost/freshcrab-worker:latest .\n'
+  printf 'podman pull ghcr.io/geckonia/freshcrab:main\n'
+  printf 'podman pull ghcr.io/geckonia/freshcrab:stable\n'
+  printf 'podman pull ghcr.io/geckonia/freshcrab:edge\n'
+  printf 'Volume=freshcrab-state:/var/lib/freshcrab:U\n'
 } >> "$dir/README.md"
 plant "$dir" "floating tags"
 run_case "floating image tags pass" pass "$dir"
@@ -1131,6 +1164,160 @@ for doc_file in CHANGELOG.txt README.rst NEWS.adoc; do
   plant "$dir" "stale version in ${doc_file}"
   run_case "stale version in ${doc_file} fails" fail "$dir"
 done
+
+# Concrete tags in other valid Docker shapes fail like the plain
+# form: an uppercase V, an alpha prefix before the version, and
+# sibling freshcrab-prefixed image names. Assembled, never
+# written out (see image_tag).
+for tag_shape in 'V%s' 'release-%s' 'version-%s' 'v-%s' 'ci-%s'; do
+  dir="${TMP}/tag-shape-${tag_shape%%\%*}"
+  make_fixture "$dir"
+  # shellcheck disable=SC2059 # the shape is the printf format
+  printf "podman pull ghcr.io/geckonia/freshcrab:${tag_shape}\n" "9.9.7" >> "$dir/README.md"
+  plant "$dir" "tag shape ${tag_shape}"
+  run_case "concrete tag shape ${tag_shape} fails" fail "$dir" "concrete freshcrab image tag still appears in"
+done
+
+for image_name in freshcrab-api freshcrab-cli freshcrab-daemon freshcrab-ui-worker freshcrab-worker-ui freshcrab2 freshcrab_foo; do
+  dir="${TMP}/image-name-${image_name}"
+  make_fixture "$dir"
+  printf 'podman pull ghcr.io/geckonia/%s:v%s\n' "$image_name" "9.9.7" >> "$dir/README.md"
+  plant "$dir" "sibling image ${image_name}"
+  run_case "concrete ${image_name} image tag fails" fail "$dir" "concrete freshcrab image tag still appears in"
+done
+
+# A reference split across a backslash-newline continuation is
+# seen joined, in a shell file and a markdown snippet, for a tag
+# and for a digest; the stale scan joins continuations too.
+dir="${TMP}/continuation-tag"
+make_fixture "$dir"
+printf 'podman pull ghcr.io/geckonia/freshcrab:\\\n  v%s\n' "9.9.7" > "$dir/install.sh"
+plant "$dir" "continuation tag"
+run_case "continuation-split tag fails" fail "$dir" "concrete freshcrab image tag still appears in"
+
+dir="${TMP}/continuation-digest"
+make_fixture "$dir"
+printf 'podman pull ghcr.io/geckonia/freshcrab@\\\n  sha256:%s\n' "$digest64" > "$dir/install.sh"
+plant "$dir" "continuation digest"
+run_case "continuation-split digest fails" fail "$dir" "concrete freshcrab image tag still appears in"
+
+dir="${TMP}/continuation-markdown-tag"
+make_fixture "$dir"
+printf 'podman pull ghcr.io/geckonia/freshcrab:\\\n  v%s\n' "9.9.7" >> "$dir/README.md"
+plant "$dir" "continuation tag in markdown"
+run_case "continuation-split markdown tag fails" fail "$dir" "concrete freshcrab image tag still appears in"
+
+dir="${TMP}/continuation-stale"
+make_fixture "$dir"
+printf 'pinned at 9.9.\\\n9\n' >> "$dir/README.md"
+plant "$dir" "continuation stale version"
+run_case "continuation-split stale version fails" fail "$dir"
+
+# The stale enumeration covers the sibling doc names and doc
+# file shapes, not only markdown and the changelog names: a
+# stale copy does not escape by naming the file VERSION, adding
+# .html to CHANGELOG, or using a plain-text, markup or shell
+# file outside the release dirs.
+for stale_file in VERSION VERSION.txt NOTES NOTES.txt TODO AUTHORS NOTICE RELEASE WHATSNEW CHANGELOG.html CHANGELOG.org CHANGELOG.text CHANGELOG.md.txt worker/README.html worker/README.asciidoc worker/README.md.txt worker/release-notes.txt worker/release-notes worker/notes.txt worker/notes.rst worker/notes.adoc worker/notes.asciidoc worker/notes.org worker/notes.html worker/notes.htm worker/guide.txt worker/guide.rst worker/guide.html install.sh worker/run.sh; do
+  stale_label=$(printf '%s' "$stale_file" | tr '/.' '__')
+  dir="${TMP}/stale-shape-${stale_label}"
+  make_fixture "$dir"
+  mkdir -p "$dir/$(dirname "$stale_file")"
+  printf 'pinned at 9.9.9\n' > "$dir/$stale_file"
+  plant "$dir" "stale version in ${stale_file}"
+  run_case "stale version in ${stale_label} fails" fail "$dir"
+done
+
+# A concrete tag string in a cargo source/test tree is a
+# fixture, not a published surface: benches, examples, fuzz,
+# build.rs and a nested src pass like src/ and tests/ do.
+dir="${TMP}/source-tree-tags"
+make_fixture "$dir"
+mkdir -p "$dir/benches" "$dir/examples" "$dir/crates/freshcrab-api/benches" "$dir/crates/freshcrab-api/examples" "$dir/fuzz/fuzz_targets" "$dir/worker/src"
+for source_file in benches/bench.rs examples/demo.rs crates/freshcrab-api/benches/bench.rs crates/freshcrab-api/examples/demo.rs crates/freshcrab-api/build.rs build.rs fuzz/fuzz_targets/example.rs worker/src/main.rs; do
+  printf 'const IMAGE: &str = "%s";\n' "$(image_tag 9.9.7)" > "$dir/$source_file"
+done
+plant "$dir" "tag fixtures in source trees"
+run_case "tag fixtures in source and test trees pass" pass "$dir"
+assert_bumped "$dir"
+
+# A multiline description in [workspace.package] is string
+# content, not keys or headers: one carrying a version line or a
+# table-header line before the real version still bumps, and the
+# description survives byte for byte.
+for description_case in version-line table-line; do
+  dir="${TMP}/multiline-description-${description_case}"
+  make_fixture "$dir"
+  if [ "$description_case" = version-line ]; then
+    description_line='version = "9.9.9"'
+  else
+    description_line='[not-a-table]'
+  fi
+  cat > "$dir/Cargo.toml" <<CASE_EOF
+[workspace]
+members = ["crates/freshcrab-api", "crates/freshcrab-ui"]
+default-members = ["."]
+resolver = "2"
+
+[workspace.package]
+description = """
+${description_line}
+"""
+version = "9.9.9" # workspace version
+
+[package]
+name = "freshcrab"
+version.workspace = true
+edition = "2021"
+CASE_EOF
+  plant "$dir" "multiline description ${description_case}"
+  assert_workspace_version "$dir" 9.9.9
+  run_case "multiline description ${description_case} bumps" pass "$dir"
+  assert_bumped "$dir"
+  assert_workspace_version "$dir" 9.9.10
+  if ! grep -F -q "$description_line" "$dir/Cargo.toml"; then
+    echo "FAIL: multiline description ${description_case} did not survive the bump" >&2
+    failures=1
+  fi
+done
+
+# The documented rewrite bound: a workspace version with no
+# plain single-line string under [workspace.package] — an
+# inline-table or multiline-string form — refuses instead of
+# guessing at the edit, and restores the tree.
+dir="${TMP}/inline-workspace-version"
+make_fixture "$dir"
+cat > "$dir/Cargo.toml" <<'CASE_EOF'
+[workspace]
+members = ["crates/freshcrab-api", "crates/freshcrab-ui"]
+default-members = ["."]
+resolver = "2"
+package = { version = "9.9.9" }
+
+[package]
+name = "freshcrab"
+version.workspace = true
+edition = "2021"
+CASE_EOF
+plant "$dir" "inline workspace version"
+assert_workspace_version "$dir" 9.9.9
+run_case "inline workspace version refuses" fail "$dir" "no single plain [workspace.package] version line to rewrite"
+if [ -n "$(cd "$dir" && git status --porcelain)" ]; then
+  echo "FAIL: inline-workspace refusal left edits behind" >&2
+  failures=1
+fi
+
+dir="${TMP}/multiline-workspace-version"
+make_fixture "$dir"
+sed -i.bak 's/version = "9.9.9" # workspace version/version = """9.9.9"""/' "$dir/Cargo.toml"
+rm -f "$dir/Cargo.toml.bak"
+plant "$dir" "multiline workspace version"
+assert_workspace_version "$dir" 9.9.9
+run_case "multiline workspace version refuses" fail "$dir" "no single plain [workspace.package] version line to rewrite"
+if [ -n "$(cd "$dir" && git status --porcelain)" ]; then
+  echo "FAIL: multiline-workspace refusal left edits behind" >&2
+  failures=1
+fi
 
 # The real tree bumps clean: the workspace line, lock entries and
 # man stamps move to the next patch version, every manifest still
