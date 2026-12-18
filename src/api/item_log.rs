@@ -160,6 +160,13 @@ pub(crate) fn handle(snapshot: &QueueSnapshot, request: &super::HttpRequest) -> 
     }
 }
 
+/// The item page's initial worker-activity page for the UI:
+/// `GET /api/worker-log?package=<package>&instance=<instance>&created_at=<created_at>`
+/// answers 200 with an `Option<WorkerLogPageDto>` JSON body
+/// (`null` when no entry matches that identity, or the entry
+/// has no page — never 404, so a snapshot that advanced
+/// between the UI's state fetch and this fetch yields the
+/// no-page fallback). A missing package or created-at, or a
 /// duplicated query key, is a 400.
 pub fn handle_initial(snapshot: &QueueSnapshot, request: &super::HttpRequest) -> Response {
     let query = &request.query;

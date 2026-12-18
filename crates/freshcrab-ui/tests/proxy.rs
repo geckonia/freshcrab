@@ -338,3 +338,84 @@ fn proxy_refuses_control_characters_in_content_type() {
     let body = String::from_utf8_lossy(&response.body);
     assert!(body.contains("control characters"), "got: {body}");
 }
+
+/// A daemon that answers each connection with the next raw
+/// response verbatim, and stops after the last.
+fn raw_daemon(responses: Vec<String>) -> (DaemonUrl, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = std::thread::spawn(move || {
+        for response in responses {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if String::from_utf8_lossy(&raw).contains("\r\n\r\n") {
+                    break;
+                }
+            }
+            stream.write_all(response.as_bytes()).unwrap();
+        }
+    });
+    (
+        DaemonUrl::parse(&format!("http://127.0.0.1:{port}")).unwrap(),
+        handle,
+    )
+}
+
+fn raw_ok(body: &str) -> String {
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+#[test]
+fn api_version_mismatch_after_successful_load_is_503_not_stale_cache() {
+    // A daemon upgrade mid-run: the first load caches state, the
+    // second answers a different api_version. The mismatch is a
+    // named 503, never the cached HTML under a stale banner.
+    let (daemon, handle) = raw_daemon(vec![
+        raw_ok(&state_json(freshcrab_api::API_VERSION)),
+        raw_ok(&state_json(99)),
+    ]);
+    let mut server = UiServer::new(daemon);
+    let response = server.handle(&get("/"), loopback());
+    assert_eq!(response.status, 200);
+    let response = server.handle(&get("/"), loopback());
+    assert_eq!(response.status, 503);
+    let body = String::from_utf8_lossy(&response.body);
+    assert!(body.contains("99"), "got: {body}");
+    assert!(body.contains("1700000000"), "got: {body}");
+    assert!(!body.contains("last known state"), "got: {body}");
+    handle.join().unwrap();
+}
+
+#[test]
+fn proxy_rejects_incomplete_or_malformed_daemon_responses() {
+    // Extra bytes past the declared length, a missing,
+    // malformed, or duplicate Content-Length, chunked framing,
+    // and a malformed header line are all incomplete or
+    // ambiguous: the proxy answers its own 503 JSON, never the
+    // daemon's success status with a rewritten length.
+    for raw in [
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}extra",
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}",
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: nope\r\nConnection: close\r\n\r\n{}",
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nBadHeaderLine\r\nConnection: close\r\n\r\n{}",
+    ] {
+        let (daemon, handle) = raw_daemon(vec![raw.to_string()]);
+        let mut server = UiServer::new(daemon);
+        let response = server.handle(&get("/api/queue"), loopback());
+        assert_eq!(response.status, 503, "raw: {raw:?}");
+        assert_eq!(response.content_type, "application/json");
+        handle.join().unwrap();
+    }
+}
