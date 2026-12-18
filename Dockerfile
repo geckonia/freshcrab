@@ -4,8 +4,7 @@
 #   1. builder: build the static Rust binaries (cargo build --release):
 #      freshcrab (daemon + CLI) and freshcrab-ui (dashboard).
 #   2. tools: build/install the pinned validator tools (see the pins
-#      below) from crates.io, PyPI, and — for rpmcrab — its
-#      pinned release commit.
+#      below) from crates.io and PyPI.
 #   3. skill: fetch the opensuse-packaging-skill docs at a tagged release.
 #   4. runtime: a minimal openSUSE image with the binary, the pinned
 #      tools, and the remaining distro worker tools (bugwarden,
@@ -18,8 +17,7 @@
 #      start here; the daemon never executes package code locally in
 #      any case, and `%prep` is proven by the OBS build. (`rpm-build`
 #      IS present: rpmcrab links librpmbuild and its SpecCheck needs
-#      it — the distro rpmcrab package pulled it in transitively, and
-#      the pinned build keeps the same runtime set explicitly.)
+#      it; the runtime stage keeps that runtime set explicit.)
 #
 # The opensuse-packaging-skill docs come from outside the distro packages
 # and outside this repo; they are fetched at build time from the tagged
@@ -41,16 +39,14 @@
 # Registry pins are used only where version independence is real;
 # packages that must match a distro library stay distro-sourced (see
 # spec-cleaner's rpm-matching dependencies below). Upgrading a tool
-# is a deliberate pin bump in a PR, gated by CI and the
-# exact-version smoke test in the runtime stage. Sources are the
-# releases we shipped and tested: geectl from crates.io, spec-cleaner
-# from PyPI. rpmcrab is built --locked from a pinned
-# geckonia/rpmcrab release commit: crates.io carries only 0.1.0
-# (2026-09-28, owner plusky), while the current release line is
-# 0.4.x, so no crates.io pin names a current version. The commit
-# SHA is pinned alongside the version (the tag is unsigned and
-# mutable), so a moved tag cannot change the tool under the same
-# version number.
+# is a deliberate pin bump in a PR, gated by CI and
+# the exact-version smoke test in the runtime stage. Sources are the
+# releases we shipped and tested: geectl and rpmcrab from crates.io,
+# spec-cleaner from PyPI. crates.io carries only rpmcrab 0.1.0
+# (2026-09-28, owner plusky), so the declared rpmcrab 0.4.7 pin
+# fails the image build. That red state is intentional: publication
+# is tracked in geckonia/rpmcrab#1751, and no other source is
+# substituted.
 # spec-cleaner itself is the PyPI pin. Its rpm-matching dependencies
 # are deliberately NOT pinned from PyPI: python-rpm-spec and the rpm
 # Python bindings come from the distro, so they match the image's
@@ -63,8 +59,7 @@
 # against the distro rpm-devel headers and runs against the distro
 # librpm/librpmbuild from the same Tumbleweed base.
 ARG GEECTL_VERSION=0.4.2
-ARG RPMCRAB_VERSION=0.4.6
-ARG RPMCRAB_SHA=7e4f30eababb2a127aa6937fb4e221fdef44003c
+ARG RPMCRAB_VERSION=0.4.7
 ARG SPEC_CLEANER_VERSION=1.3.3
 
 # --- Stage 1: build the static binary -------------------------------------
@@ -94,20 +89,20 @@ RUN cargo build --release --locked -p freshcrab -p freshcrab-ui
 FROM registry.opensuse.org/opensuse/tumbleweed:latest AS tools
 
 ARG GEECTL_VERSION
-ARG RPMCRAB_SHA
+ARG RPMCRAB_VERSION
 ARG SPEC_CLEANER_VERSION
 
 RUN zypper --non-interactive refresh && \
     zypper --non-interactive install --no-recommends \
-        cargo cmake rust git clang rpm-devel rpm-build \
+        cargo cmake rust clang rpm-devel rpm-build \
         python3 python3-pip \
         "python3dist(python-rpm-spec)" "python3dist(rpm)" \
     && zypper clean --all
 
 RUN cargo install geectl --version "${GEECTL_VERSION}" --locked \
         --root /opt/tools
-RUN cargo install --git https://github.com/geckonia/rpmcrab \
-        --rev "${RPMCRAB_SHA}" --locked --root /opt/tools rpmcrab
+RUN cargo install rpmcrab --version "${RPMCRAB_VERSION}" --locked \
+        --root /opt/tools
 RUN python3 -m venv --system-site-packages /opt/spec-cleaner && \
     /opt/spec-cleaner/bin/pip install --no-cache-dir \
         "spec-cleaner==${SPEC_CLEANER_VERSION}"
