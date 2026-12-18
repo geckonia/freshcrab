@@ -540,6 +540,26 @@ fn run_direct_filings(
                     .map_err(|err| {
                         store_error(&format!("cannot mark {package} filed as {id}: {err}"))
                     })?;
+                if filing.kind == "submit" && dry_run.live() {
+                    // Pin only round-trippable aliases: a synthetic "default" may name another client.
+                    let resolved = gateway.resolve_instance(&instance).ok();
+                    let alias = resolved
+                        .as_ref()
+                        .filter(|target| {
+                            gateway
+                                .resolve_instance(&target.alias)
+                                .is_ok_and(|route| route.url == target.url)
+                        })
+                        .map_or(instance.as_str(), |r| r.alias.as_str());
+                    if let Some(at) = queue
+                        .find_for(&package, &instance)
+                        .and_then(|e| e.filed_at.as_deref())
+                        .and_then(|s| s.parse().ok())
+                    {
+                        let url = resolved.as_ref().map_or("", |r| r.url.as_str());
+                        queue.outcomes.submitted(&package, alias, &id, at, url);
+                    }
+                }
                 queue.record_decision(
                     DecisionRecord {
                         package: package.clone(),
@@ -4153,6 +4173,98 @@ mod tests {
         assert_eq!(entry.status, "done");
         assert_eq!(entry.sr_id.as_deref(), Some("1400001"));
         assert!(entry.pending_filing.is_none());
+        let original = queue.outcomes.obs_submits[0].clone();
+        assert_eq!(original.instance, "default");
+        assert_eq!(original.id, "1400001");
+        assert_eq!(original.at.to_string(), *entry.filed_at.as_ref().unwrap());
+        assert_eq!(original.state, crate::outcomes::Filing::Open);
+        queue.load().unwrap();
+        queue.outcomes.reconcile(&gateway, original.at);
+        assert_eq!(
+            queue.outcomes.obs_submits[0].state,
+            crate::outcomes::Filing::Unknown
+        );
+        gateway.show_request =
+            Ok(parse_request(&accepted_request_xml().replace("1001", "1400001")).unwrap());
+        queue.outcomes.reconcile(&gateway, original.at + 86_400);
+        queue.save(&dry).unwrap();
+        queue.load().unwrap();
+        queue.outcomes.reconcile(&gateway, original.at + 86_400);
+        assert_eq!(
+            queue.outcomes.obs_submits,
+            vec![crate::outcomes::Outcome {
+                state: crate::outcomes::Filing::Accepted,
+                ..original
+            }]
+        );
+    }
+
+    #[test]
+    fn filing_cannot_follow_default_to_another_obs_server() {
+        use crate::outcomes::Filing;
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &live())
+            .unwrap();
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.file_submit = Ok(Some(("1001".into(), Vec::new())));
+        gateway.show_request = Ok(parse_request(accepted_request_xml()).unwrap());
+        run_submitter(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            None,
+            &live(),
+            false,
+        )
+        .unwrap();
+        queue.load().unwrap();
+        let mut reassigned = FakeObsGateway::new();
+        reassigned.obs_url = "https://other.example.org".into();
+        reassigned.show_request = gateway.show_request.clone();
+        gateway.by_instance.insert("default".into(), reassigned);
+        queue.outcomes.reconcile(&gateway, now_unix());
+        assert_eq!(queue.outcomes.obs_submits[0].state, Filing::Unknown);
+        let fallback = gateway.by_instance.remove("default").unwrap();
+        queue.outcomes.reconcile(&fallback, now_unix());
+        assert_eq!(queue.outcomes.obs_submits[0].state, Filing::Unknown);
+        queue.outcomes.reconcile(&gateway, now_unix());
+        assert_eq!(queue.outcomes.obs_submits[0].state, Filing::Accepted);
+    }
+
+    #[test]
+    fn root_submit_polls_the_filing_client_without_a_default_alias() {
+        for alias in ["other", "default"] {
+            let mut queue = test_queue();
+            let tree = add_stamped_entry(&mut queue);
+            queue
+                .record_pending_filing("foo", submit_filing(tree), &live())
+                .unwrap();
+            let mut gateway = FakeObsGateway::new();
+            gateway.source_files = Ok(gate_files());
+            gateway.file_submit = Ok(Some(("1001".into(), Vec::new())));
+            gateway.show_request = Ok(parse_request(accepted_request_xml()).unwrap());
+            let mut other = FakeObsGateway::new();
+            other.obs_url = "https://api.other.example.org".into();
+            gateway.by_instance.insert(alias.into(), other);
+            let report = run_submitter(
+                &mut queue,
+                &gateway,
+                &config(Some(10)),
+                None,
+                &live(),
+                false,
+            )
+            .unwrap();
+            assert_eq!(report.direct_filed, 1);
+            queue.load().unwrap();
+            queue.outcomes.reconcile(&gateway, now_unix());
+            let row = &queue.outcomes.obs_submits[0];
+            assert_eq!(row.state, crate::outcomes::Filing::Accepted, "{alias}");
+            assert_eq!(row.instance, "");
+        }
     }
 
     #[test]
@@ -4202,6 +4314,7 @@ mod tests {
         // The filed id is the suse fake's, not the default fake's:
         // the filing went through the entry's instance client.
         assert_eq!(entry.sr_id.as_deref(), Some("1400002"));
+        assert_eq!(queue.outcomes.obs_submits[0].instance, "suse");
         assert!(entry.pending_filing.is_none());
     }
 

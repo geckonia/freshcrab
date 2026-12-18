@@ -2294,17 +2294,13 @@ fn route_and_clear_spawn(
     if dry_run.live() {
         crate::obs_build::finish(queue, entry, crate::queue::now_unix());
     }
-    let spawn = queue.take_spawn_for(&entry.package, &entry.instance, dry_run)?;
+    let taken = queue.take_spawn_for_route(&entry.package, &entry.instance, dry_run)?;
     // The baseline is the post-clear state: the clear itself
     // takes the spawn and the revocation timestamp, so a
     // pre-clear snapshot would read the clear as a mutation.
     let cleared = queue.find_for(&entry.package, &entry.instance).cloned();
-    let finish = || {
-        if let Some(spawn) = &spawn {
-            crate::worker_log::finish(entry, &spawn.run_id);
-        }
-    };
-    if let Err(e) = router.route(queue, observer, entry, outcome, report) {
+    let result = router.route(queue, observer, entry, outcome, report);
+    if let Err(e) = &result {
         let mutated = match (&cleared, queue.find_for(&entry.package, &entry.instance)) {
             (Some(baseline), Some(after)) => {
                 let mut baseline = baseline.clone();
@@ -2324,45 +2320,30 @@ fn route_and_clear_spawn(
                 "collect: {}: routing failed after mutating the entry; keeping the cleared spawn so the rescue persists the routed state: {e}",
                 entry.package
             );
-            // The clear is retained, so this run is collected and
-            // never re-collected: count both available samples
-            // and the reported rpmcrab counters once, like the
-            // success path — the caller exits on this error
-            // before its own worker-run and counter recording,
-            // and the cleared spawn cannot be collected again.
-            // (The rollback arm restores the spawn instead, so it
-            // records nothing — the next cycle re-collects the run
-            // and records then.) The metered spend stays
-            // uncommitted: it records only in the caller, after
-            // the routing save lands.
-            if let (Some(metrics), Some(spawn)) = (metrics, &entry.spawn_record) {
-                record_spawn_to_collect(metrics, spawn, &entry.package, now_unix());
-            }
+            // The caller skips worker timing and tool counters on error; dwell is recorded below.
             if let Some(completion) = completion {
                 record_collected_run(metrics, completion, entry, now_unix());
             }
-            finish();
-        } else if let Err(rollback) = queue.rollback_collect_spawn(entry, dry_run) {
-            finish();
-            eprintln!(
-                "collect: {}: could not roll back the spawn record after a routing failure: {rollback}",
-                entry.package
-            );
+        } else if let Some((spawn, revoked_at)) = taken {
+            let run_id = spawn.run_id.clone();
+            if let Err(rollback) = queue.rollback_collect_spawn(entry, spawn, revoked_at, dry_run) {
+                crate::worker_log::finish(entry, &run_id);
+                eprintln!(
+                    "collect: {}: could not roll back the spawn record after a routing failure: {rollback}",
+                    entry.package
+                );
+            }
+            return result;
         }
-        return Err(e);
     }
-    // The clear landed: the routing save persisted the routed +
-    // cleared entry, so no later cycle re-collects this run — the
-    // dwell records once, here, for every collect clearing path.
-    // The sample ends at collection, not at the pipeline-start
-    // clock: the timestamp is read fresh, per entry, so the
-    // discovery and delta watch before this collect count toward
-    // the dwell.
-    if let (Some(metrics), Some(spawn)) = (metrics, &entry.spawn_record) {
-        record_spawn_to_collect(metrics, spawn, &entry.package, now_unix());
+    if let Some((spawn, _)) = taken {
+        crate::worker_log::finish(entry, &spawn.run_id);
+        if let Some(metrics) = metrics {
+            record_spawn_to_collect(metrics, &spawn, &entry.package, now_unix());
+        }
+        queue.cleanup_spawn_target(&spawn, dry_run);
     }
-    finish();
-    Ok(())
+    result
 }
 
 /// The crash path: synthesise the `Stuck` handoff for a run that
@@ -3160,7 +3141,7 @@ pub fn run_pipeline_once(
     // shortcut would report clean and the next cycle's reload
     // would drop it, so the failure rides the report to the
     // cycle-end save (see `finish_cycle`).
-    let save_failed = discovery_save_failed || delta_save_failed;
+    let mut save_failed = discovery_save_failed || delta_save_failed;
 
     // The review queue classifies every snapshot against the
     // ruleset (step 3, report-only: it records the tier and the
@@ -3895,35 +3876,11 @@ pub fn run_pipeline_once(
     drop(reconcile_timer);
     auth_stop(&mut auth_rejected)?;
 
-    // Report-only gates the dispatcher and the acting review
-    // stages: the watcher above has already enqueued, and in live
-    // mode the queue state file was already written (the queue is
-    // the watcher's staging state, not a filing). `dry_run` is the
-    // flag that prevents all writes.
-    if config.report_only {
-        // The stdout JSON is the versioned feed envelope, not the
-        // bare entries array: the coverage verdict rides the feed
-        // so a partial sweep is visible in the output, not only on
-        // stderr (see `crate::feed::FeedReport` and
-        // `docs/report-only-feed.md`).
-        let feed = crate::feed::FeedReport::report_only(entries, &coverage, save_failed);
-        let json = serde_json::to_string_pretty(&feed)
-            .map_err(|e| format!("cannot serialize report-only feed: {e}"))?;
-        return Ok(PipelineReport {
-            dispatched: 0,
-            filed: 0,
-            planned: 0,
-            skipped: 0,
-            cap_stopped: 0,
-            escalated: 0,
-            stuck: 0,
-            parked: 0,
-            held: 0,
-            dispatch_by_forge: std::collections::BTreeMap::new(),
-            save_failed,
-            auth_rejected,
-            stdout_json: json,
-        });
+    let feed = config
+        .report_only
+        .then(|| crate::feed::FeedReport::report_only(entries, &coverage, save_failed));
+    if let Some(report) = finish_observation(queue, &gateway, dry_run, feed, &mut save_failed)? {
+        return Ok(report);
     }
 
     // The dispatcher drives the queued entries through the worker and
@@ -4086,6 +4043,46 @@ pub fn run_pipeline_once(
         auth_rejected,
         stdout_json: json,
     })
+}
+
+// Report-only suppresses actions, not observation of earlier submissions.
+fn finish_observation(
+    queue: &mut Queue,
+    gateway: &dyn crate::obs_gateway::ObsGateway,
+    dry_run: &DryRun,
+    feed: Option<crate::feed::FeedReport>,
+    save_failed: &mut bool,
+) -> Result<Option<PipelineReport>, String> {
+    if dry_run.live()
+        && queue.outcomes.reconcile(gateway, now_unix())
+        && let Err(e) = queue.save(dry_run)
+    {
+        eprintln!("error: saving filing outcomes: {e}");
+        *save_failed = true;
+    }
+    let mut auth_rejected = None;
+    auth_stop(&mut auth_rejected)?;
+    let Some(mut feed) = feed else {
+        return Ok(None);
+    };
+    feed.save_failed |= *save_failed;
+    let json = serde_json::to_string_pretty(&feed)
+        .map_err(|e| format!("cannot serialize report-only feed: {e}"))?;
+    Ok(Some(PipelineReport {
+        dispatched: 0,
+        filed: 0,
+        planned: 0,
+        skipped: 0,
+        cap_stopped: 0,
+        escalated: 0,
+        stuck: 0,
+        parked: 0,
+        held: 0,
+        dispatch_by_forge: std::collections::BTreeMap::new(),
+        save_failed: feed.save_failed,
+        auth_rejected,
+        stdout_json: json,
+    }))
 }
 
 /// The acting identities reviewer discovery resolved per
@@ -20197,6 +20194,89 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn live_report_only_persists_late_decision_before_returning_feed() {
+        use crate::outcomes::Filing;
+        let dir = test_dir("report-outcomes");
+        let mut queue = tmp_queue(&dir);
+        let live = DryRun::new(false);
+        queue.outcomes.submitted(
+            "foo",
+            "default",
+            "7",
+            now_unix() - 86_400,
+            geectl::obs::OBS_API_BASE,
+        );
+        queue.save(&live).unwrap();
+        let mut gateway = FakeObsGateway::new();
+        gateway.show_request = Ok(geectl::obs::parse_request(
+            r#"<request id="7" creator="alice">
+              <action type="submit"><source project="home:alice" package="foo"/>
+                <target project="devel:tools" package="foo"/></action>
+              <state name="accepted" who="bob" when="2026-01-01T00:00:00"/>
+              <description>Update foo</description></request>"#,
+        )
+        .unwrap());
+        let feed = || {
+            Some(crate::feed::FeedReport::report_only(
+                Vec::new(),
+                &crate::watcher::WatchCoverage {
+                    checked: 0,
+                    packages: vec![],
+                    notes: vec![],
+                    warnings: vec![],
+                    failed: vec![],
+                    verdict: crate::discovery::CoverageVerdict::Complete,
+                },
+                false,
+            ))
+        };
+        let mut save_failed = false;
+        finish_observation(
+            &mut queue,
+            &gateway,
+            &DryRun::new(true),
+            feed(),
+            &mut save_failed,
+        )
+        .unwrap();
+        assert_eq!(queue.outcomes.obs_submits[0].state, Filing::Open);
+        crate::error::note_auth_rejection("rejected credentials".into());
+        assert!(finish_observation(&mut queue, &gateway, &live, feed(), &mut save_failed).is_err());
+        assert_eq!(queue.outcomes.obs_submits[0].state, Filing::Open);
+        let report = finish_observation(&mut queue, &gateway, &live, feed(), &mut save_failed)
+            .unwrap()
+            .unwrap();
+        assert_eq!((report.dispatched, report.filed), (0, 0));
+        assert!(!report.save_failed);
+        queue.load().unwrap();
+        assert_eq!(queue.outcomes.obs_submits[0].state, Filing::Accepted);
+        let path = dir.join("queue.json");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        queue.outcomes.obs_submits[0].state = Filing::Open;
+        let failed = finish_observation(&mut queue, &gateway, &live, feed(), &mut save_failed)
+            .unwrap()
+            .unwrap();
+        assert!(failed.save_failed);
+        let envelope: serde_json::Value = serde_json::from_str(&failed.stdout_json).unwrap();
+        assert_eq!(envelope["save_failed"], true);
+        assert_eq!(queue.outcomes.obs_submits[0].state, Filing::Accepted);
+        queue.outcomes.obs_submits[0].state = Filing::Open;
+        save_failed = false;
+        assert!(
+            finish_observation(&mut queue, &gateway, &live, None, &mut save_failed)
+                .unwrap()
+                .is_none()
+        );
+        assert!(save_failed);
+        std::fs::remove_dir(&path).unwrap();
+        queue.save(&live).unwrap();
+        queue.load().unwrap();
+        assert_eq!(queue.outcomes.obs_submits[0].state, Filing::Accepted);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn leap_entry() -> QueueEntry {
         QueueEntry::new(
             "foo",
@@ -22607,6 +22687,10 @@ pub(crate) mod tests {
             "collect must keep the run worktree sources"
         );
         assert!(worktree.join("src").join("lib.rs").exists());
+        assert!(queue.pending_target_cleanups().is_empty());
+        queue.load().unwrap();
+        assert_eq!(queue.outcomes.runs.len(), 1);
+        assert_eq!(queue.outcomes.runs[0].state, crate::outcomes::Run::Ready);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -23128,6 +23212,7 @@ pub(crate) mod tests {
             "unexpected unknown: {}",
             handoff.unknown
         );
+        assert_eq!(queue.outcomes.runs[0].state, crate::outcomes::Run::Failed);
     }
 
     #[test]
@@ -23235,11 +23320,27 @@ pub(crate) mod tests {
 
     #[test]
     fn route_and_clear_spawn_rolls_back_on_routing_failure() {
-        check_collect_rollback(false);
-        check_collect_rollback(true);
+        check_collect_rollback(None, RollbackRetry::Skip);
+        check_collect_rollback(None, RollbackRetry::Stuck);
+        for state in ["requested", "failed"] {
+            check_collect_rollback(Some(state), RollbackRetry::Skip);
+        }
     }
 
-    fn check_collect_rollback(with_completion: bool) {
+    #[test]
+    fn muse_retry_after_rollback_keeps_mutated_clear_on_save_failure() {
+        for state in ["requested", "failed"] {
+            check_collect_rollback(Some(state), RollbackRetry::SaveFailure);
+        }
+    }
+
+    enum RollbackRetry {
+        Skip,
+        Stuck,
+        SaveFailure,
+    }
+
+    fn check_collect_rollback(muse: Option<&str>, kind: RollbackRetry) {
         // The spawn clears before routing so the route's save
         // lands the routed + cleared state in one save — but a
         // routing failure before any mutation must roll it back,
@@ -23250,9 +23351,11 @@ pub(crate) mod tests {
         // rollback case: a failure after mutation keeps the
         // cleared spawn instead (see
         // `collect_crash_route_save_failure_keeps_the_cleared_spawn`).
+        let _clock = crate::observer::PinnedToday::pin_at_instant(5000);
         let dir = test_dir("route-clear-rollback");
-        let workdir = dir.join("run-1");
+        let workdir = dir.join("route-rollback-run");
         std::fs::create_dir_all(&workdir).unwrap();
+        let target = crate::handover::muse_worktree_path(&dir, "route-rollback-run").join("target");
         let mut queue = tmp_queue(&dir);
         let dry = DryRun::new(false);
         let config = test_config();
@@ -23270,8 +23373,21 @@ pub(crate) mod tests {
             "route-rollback-run",
             crate::worker_log::ReportSockets::test(receiver)
         ));
-        let mut spawn =
-            SpawnRecord::new("route-rollback-run", "c1", "c1", workdir.to_str().unwrap());
+        let mut spawn = if let Some(state) = muse {
+            std::fs::create_dir_all(&target).unwrap();
+            let path = write_muse_handover(&dir.join("handover"), "route-rollback-run");
+            let mut value: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            value["state"] = state.into();
+            std::fs::write(&path, value.to_string()).unwrap();
+            SpawnRecord::new_muse(
+                "route-rollback-run",
+                path.to_str().unwrap(),
+                workdir.to_str().unwrap(),
+            )
+        } else {
+            SpawnRecord::new("route-rollback-run", "c1", "c1", workdir.to_str().unwrap())
+        };
         spawn.started_at = "110".into();
         spawn.build_target = Some(
             serde_json::from_value(serde_json::json!({
@@ -23294,7 +23410,8 @@ pub(crate) mod tests {
             .add(entry.clone(), DedupChecks::none(), &dry)
             .expect("queue add");
         queue.save(&dry).unwrap();
-        let entry = queue.find("foo").unwrap().clone();
+        let original = queue.find("foo").unwrap().clone();
+        let mut entry = original.clone();
         let blocked = OcrVerdict::no_go(
             tree,
             "grader".into(),
@@ -23312,6 +23429,14 @@ pub(crate) mod tests {
             .remember_blocked_ocr(&entry, &blocked, blocked.tree(), &dry)
             .unwrap();
         assert!(queue.find("foo").unwrap().blocked_ocr.is_some());
+        queue.outcomes.run(
+            &entry.package,
+            &entry.instance,
+            entry.spawn_record.as_ref().unwrap(),
+            crate::outcomes::Run::Pending,
+        );
+        // The collect snapshot can predate reconciliation of the revocation.
+        entry.revoked_at = None;
         let router = CollectRouter::new(&config, &dry, false);
         let mut report = DispatchReport {
             dispatched: 0,
@@ -23348,7 +23473,11 @@ pub(crate) mod tests {
             started_at: 1000,
             finished_at: 2000,
             model: None,
-            rpmcrab_metrics: None,
+            rpmcrab_metrics: Some(crate::api_dto::RpmcrabMetricsDto {
+                checks_run: 7,
+                findings_error: 1,
+                ..Default::default()
+            }),
             log_tail: vec![],
         };
         let err = route_and_clear_spawn(
@@ -23369,6 +23498,13 @@ pub(crate) mod tests {
         );
         queue.save(&dry).unwrap();
         queue.load().unwrap();
+        if let Some(state) = muse {
+            assert!(target.exists(), "rollback lost the {state} run's target");
+        }
+        assert!(queue.pending_target_cleanups().is_empty());
+        assert_eq!(queue.outcomes.runs.len(), 1);
+        assert_eq!(queue.outcomes.runs[0].state, crate::outcomes::Run::Pending);
+        assert_eq!(metrics.rpmcrab_metrics(), None);
         let stored = queue.find("foo").unwrap();
         assert_eq!(
             stored.revoked_at.as_deref(),
@@ -23387,7 +23523,7 @@ pub(crate) mod tests {
         assert_eq!((finished.observed_at, finished.counts.failed), (120, 1));
         assert!(finished.rows[0].revision_bound);
         let finished = finished.clone();
-        let mut expected = entry.clone();
+        let mut expected = original;
         expected.obs_build = Some(finished.clone());
         assert_eq!(stored, &expected);
         let retry = stored.clone();
@@ -23400,7 +23536,7 @@ pub(crate) mod tests {
         );
         // The restored receiver must still accept reports until the definitive clear.
         sender.send(b"build").unwrap();
-        if with_completion {
+        if matches!(kind, RollbackRetry::Stuck) {
             let handoff = HandoffRecord::from_entry(
                 &retry,
                 HandoffKind::Llm,
@@ -23427,10 +23563,16 @@ pub(crate) mod tests {
                 )
                 .unwrap()
             );
-            assert_eq!(metrics.stage(STAGE_SPAWN_TO_COLLECT).unwrap().count, 1);
             assert_eq!(metrics.stage(STAGE_WORKER_RUN).unwrap().count, 1);
+            assert_eq!(metrics.rpmcrab_metrics(), completion.rpmcrab_metrics);
         } else {
-            route_and_clear_spawn(
+            let fail_save = matches!(kind, RollbackRetry::SaveFailure);
+            let backup = dir.join("before-route.json");
+            if fail_save {
+                std::fs::rename(queue.path(), &backup).unwrap();
+                std::fs::create_dir(queue.path()).unwrap();
+            }
+            let result = route_and_clear_spawn(
                 &mut queue,
                 &router,
                 &None,
@@ -23438,16 +23580,40 @@ pub(crate) mod tests {
                 WorkerOutcome::Skipped {
                     reason: "already updated".into(),
                 },
-                None,
+                fail_save.then_some(&completion),
                 &mut report,
                 &dry,
                 Some(&metrics),
-            )
-            .unwrap();
-            assert_eq!(metrics.stage(STAGE_SPAWN_TO_COLLECT).unwrap().count, 1);
-            assert!(metrics.stage(STAGE_WORKER_RUN).is_none());
-            assert!(queue.find("foo").unwrap().revoked_at.is_none());
+            );
+            if fail_save {
+                result.unwrap_err();
+                assert_eq!(metrics.rpmcrab_metrics(), completion.rpmcrab_metrics);
+                assert_eq!(metrics.stage(STAGE_WORKER_RUN).unwrap().count, 1);
+                std::fs::remove_dir(queue.path()).unwrap();
+                std::fs::rename(backup, queue.path()).unwrap();
+                queue.save(&dry).unwrap();
+                queue.load().unwrap();
+                let stored = queue.find("foo").unwrap();
+                assert_eq!(stored.status, "done");
+                assert!(stored.spawn_record.is_none());
+                assert_eq!(
+                    queue.outcomes.runs[0].state,
+                    crate::outcomes::Run::Cancelled
+                );
+                assert_eq!(target.exists(), muse == Some("requested"));
+                assert_eq!(
+                    queue.pending_target_cleanups().len(),
+                    usize::from(muse == Some("requested"))
+                );
+            } else {
+                result.unwrap();
+                // On success the caller records the completion after routing.
+                assert_eq!(metrics.rpmcrab_metrics(), None);
+                assert!(metrics.stage(STAGE_WORKER_RUN).is_none());
+            }
         }
+        assert_eq!(metrics.stage(STAGE_SPAWN_TO_COLLECT).unwrap().count, 1);
+        assert!(queue.find("foo").unwrap().revoked_at.is_none());
         let (_, sample) = crate::worker_log::samples()
             .into_iter()
             .find(|(id, _)| id == "route-rollback-run")
@@ -23460,6 +23626,15 @@ pub(crate) mod tests {
         let cleared = queue.find("foo").unwrap();
         assert!(cleared.spawn_record.is_none() && cleared.revoked_at.is_none());
         assert_eq!(cleared.obs_build.as_ref(), Some(&finished));
+        assert_eq!(queue.outcomes.runs.len(), 1);
+        assert_eq!(
+            queue.outcomes.runs[0].state,
+            if matches!(kind, RollbackRetry::Stuck) {
+                crate::outcomes::Run::Failed
+            } else {
+                crate::outcomes::Run::Cancelled
+            }
+        );
         queue
             .record_spawn_for(
                 &entry.package,
@@ -24065,6 +24240,7 @@ pub(crate) mod tests {
         assert_eq!(summary.queue_requeued, 0);
         assert_eq!(summary.queue_parked, 0);
         assert_eq!(summary.queue_content_silence, 0);
+        assert_eq!(queue.outcomes.runs[0].state, crate::outcomes::Run::Pending);
         let stored = queue.find("foo").unwrap();
         assert_eq!(stored.status, "pending");
         assert!(stored.lock.is_some());
@@ -24100,6 +24276,10 @@ pub(crate) mod tests {
         })
         .unwrap();
         assert_eq!(summary.queue_requeued, 1);
+        assert_eq!(
+            queue.outcomes.runs[0].state,
+            crate::outcomes::Run::Cancelled
+        );
         assert_eq!(summary.queue_parked, 0);
         let stored = queue.find("foo").unwrap();
         assert_eq!(stored.status, "pending");
@@ -24562,6 +24742,148 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn matching_claim_keeps_reclaimed_spawn_collectible_after_reload() {
+        let dir = test_dir("spawn-claim-race");
+        let dry = DryRun::new(false);
+        let mut queue = tmp_queue(&dir);
+        let id = "spawn-claim-race";
+        queue.add(leap_entry(), DedupChecks::none(), &dry).unwrap();
+        queue.set_status("foo", "in_progress", &dry).unwrap();
+        queue.lock_entry("foo", "worker", 1000, &dry).unwrap();
+        let spawn = SpawnRecord::new(id, "c1", "c1", dir.to_str().unwrap());
+        queue
+            .record_spawn_for("foo", "", spawn.clone(), &dry)
+            .unwrap();
+        queue.save(&dry).unwrap();
+        let mut cli = Queue::open_read(queue.path()).unwrap();
+        let (receiver, sender) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        receiver.set_nonblocking(true).unwrap();
+        assert!(crate::worker_log::register(
+            id,
+            crate::worker_log::ReportSockets::test(receiver)
+        ));
+        let report = queue
+            .reclaim_stale(now_unix(), &dry, &|_| {
+                crate::config::DEFAULT_CLAIM_WINDOW_SECS
+            })
+            .unwrap();
+        assert_eq!(report.requeued, 1);
+        assert!(queue.find("foo").unwrap().spawn_record.is_none());
+        cli.claim_entry_for("foo", "", "worker", Some(id), &dry)
+            .unwrap();
+        assert_eq!(
+            cli.save_if_unmodified(&dry).unwrap(),
+            crate::queue::GuardedSave::Written
+        );
+        queue.save(&dry).unwrap();
+        queue.load().unwrap();
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "in_progress");
+        assert_eq!(
+            entry.lock.as_ref().unwrap().external_run.as_deref(),
+            Some(id)
+        );
+        assert_eq!(entry.spawn_record.as_ref(), Some(&spawn));
+        assert_eq!(queue.outcomes.runs[0].state, crate::outcomes::Run::Pending);
+        sender.send(b"build").unwrap();
+        let inspector = FakeInspector::new();
+        inspector.state("c1", ContainerState::Exited { exit_code: 1 });
+        let report = collect_finished_runs(
+            &mut queue,
+            &mut None,
+            &test_config(),
+            &dry,
+            false,
+            &crash_worker(&gateway_for_leap_foo(), &DryRunExecutor, &dry),
+            &inspector,
+            now_unix(),
+        )
+        .unwrap();
+        // The original lock's item window has expired.
+        assert_eq!(report.escalated, 1);
+        queue.load().unwrap();
+        assert!(queue.find("foo").unwrap().spawn_record.is_none());
+        assert_eq!(queue.outcomes.runs.len(), 1);
+        assert_eq!(queue.outcomes.runs[0].state, crate::outcomes::Run::Failed);
+        assert!(sender.send(b"file").is_err());
+        crate::worker_log::abandon(id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn matching_claim_keeps_muse_target_until_definitive_clear() {
+        let (dir, mut queue, dry, target) = competing_muse_claim("muse-claim-race");
+        queue.save(&dry).unwrap();
+        queue.load().unwrap();
+        assert!(target.exists());
+        assert!(queue.pending_target_cleanups().is_empty());
+        assert!(queue.find("foo").unwrap().spawn_record.is_some());
+        queue.clear_spawn_for("foo", "", &dry).unwrap();
+        #[cfg(unix)]
+        assert!(!target.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn competing_muse_claim(tag: &str) -> (std::path::PathBuf, Queue, DryRun, std::path::PathBuf) {
+        let (dir, mut queue, dry, _) = muse_spawn_setup(tag, 1000);
+        let target = crate::handover::muse_worktree_path(&dir, "run-1").join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        queue.save(&dry).unwrap();
+        let mut cli = Queue::open_read(queue.path()).unwrap();
+        let report = queue
+            .reclaim_stale(now_unix(), &dry, &|_| {
+                crate::config::DEFAULT_CLAIM_WINDOW_SECS
+            })
+            .unwrap();
+        assert_eq!(report.requeued, 1);
+        cli.claim_entry_for("foo", "", "worker-1", Some("run-1"), &dry)
+            .unwrap();
+        assert_eq!(
+            cli.save_if_unmodified(&dry).unwrap(),
+            crate::queue::GuardedSave::Written
+        );
+        (dir, queue, dry, target)
+    }
+
+    #[test]
+    fn superseded_muse_spawn_stays_cleared_and_releases_its_target() {
+        for local in [true, false] {
+            let (dir, mut queue, dry, target) = competing_muse_claim("muse-claim-lost");
+            if local {
+                queue
+                    .claim_entry_for("foo", "", "local", Some("new"), &dry)
+                    .unwrap();
+                queue
+                    .record_spawn_for("foo", "", SpawnRecord::new("new", "c2", "c2", "work"), &dry)
+                    .unwrap();
+            } else {
+                let mut cli = Queue::open_read(queue.path()).unwrap();
+                cli.set_status("foo", "blocked", &dry).unwrap();
+                assert_eq!(
+                    cli.save_if_unmodified(&dry).unwrap(),
+                    crate::queue::GuardedSave::Written
+                );
+            }
+            queue.save(&dry).unwrap();
+            queue.load().unwrap();
+            let entry = queue.find("foo").unwrap();
+            if local {
+                assert_eq!(entry.lock.as_ref().unwrap().locked_by, "local");
+                assert_eq!(entry.spawn_record.as_ref().unwrap().run_id, "new");
+            } else {
+                assert_eq!(entry.status, "blocked");
+                assert!(entry.spawn_record.is_none());
+                assert_eq!(queue.outcomes.runs[0].state, crate::outcomes::Run::Failed);
+            }
+            queue.sweep_pending_target_cleanups(&dry);
+            #[cfg(unix)]
+            assert!(!target.exists());
+            assert!(queue.pending_target_cleanups().is_empty());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
     fn reclaim_keeps_claimed_newly_revoked_run_worktree_target() {
         // The lifecycle race (plusky CR4): a stale takeover or
         // reclaim publishes `revoked` and clears the spawn in the
@@ -24702,6 +25024,9 @@ pub(crate) mod tests {
         .unwrap();
         let cleared = queue.clear_spawn_for("foo", "", &dry).unwrap();
         assert!(cleared.is_some());
+        queue.save(&dry).unwrap();
+        queue.load().unwrap();
+        assert_eq!(queue.outcomes.runs[0].state, crate::outcomes::Run::Unknown);
         assert!(queue.find("foo").unwrap().spawn_record.is_none());
         assert!(
             worktree.join("target").join("debug").join("foo").exists(),

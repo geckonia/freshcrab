@@ -622,6 +622,7 @@ fn route_ready_to_file(
     // never records beside this filing — the entry escalates
     // instead, and no cap is spent and no filing is recorded.
     if ocr_verdict.tree() != filing.tree {
+        queue.finish_run(entry, crate::outcomes::Run::Failed, dry_run);
         let reason = format!(
             "OCR verdict tree {} does not match filing tree {}",
             ocr_verdict.tree(),
@@ -695,6 +696,7 @@ fn route_ready_to_file(
     // so it is reported at once, not only on the success path.
     *slot_reserved = reserved;
     queue.record_pending_filing_for(&entry.package, &entry.instance, filing, dry_run)?;
+    queue.finish_run(entry, crate::outcomes::Run::Ready, dry_run);
     if testing {
         queue.mark_testing_for(&entry.package, &entry.instance, dry_run)?;
     }
@@ -755,6 +757,18 @@ impl<'a> CollectRouter<'a> {
     ) -> Result<(), QueueError> {
         let mut outage_packages: std::collections::HashSet<String> =
             std::collections::HashSet::new();
+        match &outcome {
+            WorkerOutcome::Skipped { .. } => {
+                queue.finish_run(entry, crate::outcomes::Run::Cancelled, self.dry_run);
+            }
+            WorkerOutcome::Stuck { .. }
+            | WorkerOutcome::Escalated { .. }
+            | WorkerOutcome::NoDevelProject
+            | WorkerOutcome::NotMaintained { .. } => {
+                queue.finish_run(entry, crate::outcomes::Run::Failed, self.dry_run);
+            }
+            _ => {}
+        }
         match outcome {
             WorkerOutcome::Skipped { reason } => {
                 // Already handled (devel already new, or an open SR
@@ -2017,11 +2031,12 @@ impl<'a> Dispatcher<'a> {
             // a late lock look older than it is, so a slow batch's
             // late locks go stale (30 minutes without progress) and
             // reclaimable (1 hour) early by up to the batch duration.
+            let dispatched_at = now_unix();
             if let Err(e) = queue.lock_entry_for(
                 &entry.package,
                 &entry.instance,
                 DISPATCHER_EXECUTOR,
-                now_unix(),
+                dispatched_at,
                 self.dry_run,
             ) {
                 // The unit never started: release the reservation
@@ -2101,7 +2116,28 @@ impl<'a> Dispatcher<'a> {
             let mut refused_spawn: Option<SpawnRecord> = None;
             let outcome_result: Result<(), QueueError> = (|| {
                 queue.report_progress();
-                match self.worker.run(&entry, queue) {
+                let outcome = self.worker.run(&entry, queue);
+                // Only now do we know whether the backend supplied its own run ID.
+                if self.dry_run.live() {
+                    use crate::outcomes::Run;
+                    match &outcome {
+                        WorkerOutcome::Started { .. } | WorkerOutcome::Planned { .. } => {}
+                        WorkerOutcome::Skipped { .. } => {
+                            queue.record_inline(&entry, dispatched_at, Run::Cancelled)
+                        }
+                        WorkerOutcome::ReadyToFile { .. } => {
+                            queue.record_inline(&entry, dispatched_at, Run::Pending)
+                        }
+                        WorkerOutcome::AuthRejected { .. }
+                        | WorkerOutcome::Stuck { .. }
+                        | WorkerOutcome::Escalated { .. }
+                        | WorkerOutcome::NoDevelProject
+                        | WorkerOutcome::NotMaintained { .. } => {
+                            queue.record_inline(&entry, dispatched_at, Run::Failed)
+                        }
+                    }
+                }
+                match outcome {
                     WorkerOutcome::Skipped { reason } => {
                         // Already handled (devel already new, or an open SR
                         // targets it): nothing to file, mark done. The cap
@@ -6700,6 +6736,12 @@ mod tests {
         assert_eq!(report.filed, 0);
         assert_eq!(report.cap_remaining, Some(20));
         assert_eq!(queue.find("foo").unwrap().status, "done");
+        queue.load().unwrap();
+        assert_eq!(queue.outcomes.runs.len(), 1);
+        assert_eq!(
+            queue.outcomes.runs[0].state,
+            crate::outcomes::Run::Cancelled
+        );
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -6753,6 +6795,9 @@ mod tests {
         assert_eq!(gateway.has_open_sr_calls(), vec!["foo".to_string()]);
         assert_eq!(queue.find("foo").unwrap().status, "pending");
         assert_eq!(queue.find("bar").unwrap().status, "pending");
+        queue.load().unwrap();
+        assert_eq!(queue.outcomes.runs.len(), 1);
+        assert_eq!(queue.outcomes.runs[0].state, crate::outcomes::Run::Failed);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -7551,6 +7596,11 @@ mod tests {
         assert_eq!(report.dispatched, 1);
         assert_eq!(report.escalated, 1);
         assert_eq!(queue.find("föö").unwrap().status, "escalated");
+        queue.load().unwrap();
+        let runs = &queue.outcomes.runs;
+        assert_eq!(runs.len(), 2);
+        assert_ne!(runs[0].id, runs[1].id);
+        assert!(runs.iter().all(|r| r.state == crate::outcomes::Run::Failed));
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -8109,6 +8159,16 @@ mod tests {
             .unwrap();
         assert_eq!(report.dispatched, 2);
         assert_eq!(report.parked, 2);
+        assert_eq!(
+            queue
+                .outcomes
+                .runs
+                .iter()
+                .filter(|r| r.package == "foo")
+                .count(),
+            1
+        );
+        assert_eq!(queue.outcomes.runs[0].id, "run-1");
         let foo = queue.find("foo").unwrap();
         assert_eq!(foo.status, "in_progress");
         assert!(foo.lock.is_some());
@@ -8827,6 +8887,9 @@ mod tests {
         let found = queue.find("foo").unwrap();
         assert!(found.pending_filing.is_some());
         assert!(found.testing);
+        queue.load().unwrap();
+        assert_eq!(queue.outcomes.runs.len(), 1);
+        assert_eq!(queue.outcomes.runs[0].state, crate::outcomes::Run::Ready);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -9317,6 +9380,7 @@ mod tests {
     #[test]
     fn dispatch_ready_to_file_mismatched_verdict_escalates() {
         let (report, queue, path) = dispatch_with_verdict(go_verdict("other"));
+        assert_eq!(queue.outcomes.runs[0].state, crate::outcomes::Run::Failed);
         assert_eq!(report.escalated, 1);
         assert_eq!(report.outcomes[0].outcome, "escalated");
         assert!(report.outcomes[0].reason.contains("does not match"));
@@ -10317,6 +10381,30 @@ mod tests {
             .unwrap();
         assert_eq!(report.escalated, 1);
         assert_eq!(report.outcomes[0].reason, "not maintained on leap-15.5");
+    }
+
+    #[test]
+    fn held_run_is_ready_but_not_submitted() {
+        let (cfg, live, mut queue) = collect_router_setup();
+        let router = CollectRouter::new(&cfg, &live, true);
+        let mut item = entry("foo", UpdateKind::Routine);
+        item.spawn_record = Some(SpawnRecord::new("held", "c", "c", "work"));
+        router
+            .route(
+                &mut queue,
+                &None,
+                &item,
+                WorkerOutcome::ReadyToFile {
+                    plan: collect_plan(),
+                    filing: Box::new(collect_filing("tree")),
+                    ocr_verdict: Box::new(collect_verdict("tree")),
+                },
+                &mut empty_report(),
+            )
+            .unwrap();
+        assert!(queue.find("foo").unwrap().testing);
+        assert_eq!(queue.outcomes.runs[0].state, crate::outcomes::Run::Ready);
+        assert!(queue.outcomes.obs_submits.is_empty());
     }
 
     #[test]

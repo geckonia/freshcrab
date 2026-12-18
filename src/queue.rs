@@ -205,6 +205,18 @@ pub const RECLAIM_AFTER_SECS: u64 = 60 * 60;
 /// timestamp, a content report refreshes both.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ItemLock {
+    /// External claims have no spawn, and their journal can roll over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_run: Option<String>,
+    /// Keep the provisional identity on the lock until first naming or completion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) unnamed_run: Option<UnnamedRun>,
+    /// Older locks can lack a run ID even after a named claim.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tracks_external_run: bool,
+    /// First naming preserves progress; a restart can reuse the same lock and second.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub named_in_place: bool,
     /// The executor holding the lock (worker id).
     pub locked_by: String,
     /// When the lock was taken (epoch seconds, like `updated_at`).
@@ -241,11 +253,29 @@ pub struct ItemLock {
     pub progress_at: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct UnnamedRun {
+    pub id: String,
+    pub at: u64,
+}
+
 impl ItemLock {
+    fn assignment(&self) -> (&str, &str, Option<&str>) {
+        (
+            &self.locked_by,
+            &self.locked_at,
+            self.external_run.as_deref(),
+        )
+    }
+
     /// Take a lock for `executor` at `now` (epoch seconds).
     pub fn new(executor: &str, now: u64) -> Self {
         let at = now.to_string();
         ItemLock {
+            external_run: None,
+            unnamed_run: None,
+            tracks_external_run: false,
+            named_in_place: false,
             locked_by: executor.to_string(),
             locked_at: at.clone(),
             last_progress_at: at.clone(),
@@ -352,15 +382,19 @@ impl ItemLock {
     /// moves `progress_at` with the step and refs that changed with
     /// it. Each ref moves only when the report carried it (`None`
     /// keeps the recorded value, like `report_content`), and
-    /// `pending_filing` sticks once set — clearing it takes a fresh
-    /// lock. A disk lock from another holder or take time is a
+    /// `pending_filing` sticks once set for the attempt.
+    /// A disk lock from another holder, run or take time is a
     /// different lock incarnation (re-taken after reclaim, or a
     /// hand edit): nothing merges, the daemon's lock wins. Returns
     /// true when any field was adopted.
     pub fn merge_heartbeat(&mut self, disk: &ItemLock) -> bool {
-        if self.locked_by != disk.locked_by || self.locked_at != disk.locked_at {
+        if self.assignment() != disk.assignment() {
             return false;
         }
+        self.merge_progress(disk)
+    }
+
+    fn merge_progress(&mut self, disk: &ItemLock) -> bool {
         let secs = |s: &str| s.parse::<u64>().unwrap_or(0);
         let mut merged = false;
         // Same-second reports merge too: the stamps are
@@ -2021,6 +2055,18 @@ pub(crate) fn graduation_releases(graduated: bool, declined: bool) -> bool {
     graduated && !declined
 }
 
+enum ClaimStart {
+    At(u64),
+    Continued(Option<u64>),
+    Restart,
+}
+
+pub(crate) enum LegacyAssignment<'a> {
+    Named { id: &'a str, started: Option<u64> },
+    Working,
+    UnnamedClaim,
+}
+
 impl QueueEntry {
     pub fn new(
         package: &str,
@@ -2899,6 +2945,8 @@ struct QueueStoreFile<Entries = Vec<QueueEntry>, Reviews = Vec<ReviewRecord>> {
     pending_target_cleanups: Vec<PendingTargetCleanup>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     update_checks: Vec<Check>,
+    #[serde(default)]
+    outcomes: crate::outcomes::Outcomes,
 }
 
 /// The last pipeline pass's per-forge dispatch counts: what the cycle
@@ -2927,6 +2975,38 @@ pub struct LastCycleDispatch {
     /// recorded a cap stop yet).
     #[serde(default)]
     pub cap_stopped: usize,
+}
+
+// Failed writes leave the merge in memory without advancing the load snapshot.
+#[derive(Clone)]
+enum EntryMergeBaseline {
+    StaleRequeue(Option<String>),
+    Adopted {
+        prior: Box<QueueEntry>,
+        reclaimed_spawn: bool,
+    },
+}
+
+impl EntryMergeBaseline {
+    fn assignment_unchanged(&self, entry: &QueueEntry) -> bool {
+        match self {
+            Self::Adopted { prior, .. } => {
+                entry.lock.as_ref().map(ItemLock::assignment)
+                    == prior.lock.as_ref().map(ItemLock::assignment)
+                    && entry.status == prior.status
+                    && entry.pending_filing == prior.pending_filing
+                    && entry.action_intent == prior.action_intent
+                    && entry.spawn_record == prior.spawn_record
+            }
+            Self::StaleRequeue(_) => {
+                entry.lock.is_none()
+                    && entry.status == "pending"
+                    && entry.pending_filing.is_none()
+                    && entry.action_intent.is_none()
+                    && entry.spawn_record.is_none()
+            }
+        }
+    }
 }
 
 /// The queue, backed by a JSON state file. Besides the updater
@@ -2994,8 +3074,8 @@ pub struct Queue {
     /// and refreshed after a successful save; never touched by a
     /// failed save or a `Changed` guarded save.
     loaded_entries: std::collections::HashMap<(String, String), QueueEntry>,
-    // A disk merge mutates memory before the write can fail. Keep retirements
-    // for the next successful save or reload, not the provisional merge.
+    // Both merge and reclaim can lose a spawn provisionally. Retire its receiver
+    // only when a successful save or reload confirms the removal.
     merged_away_spawns: crate::worker_log::Parked,
     /// The review records as loaded (or as last successfully saved):
     /// the same oracle for review records, keyed by (instance,
@@ -3017,6 +3097,7 @@ pub struct Queue {
     /// persisted; cleared on load, and pruned on snapshot refresh
     /// to entries that still hold a lock.
     entry_locks_taken: std::collections::HashSet<(String, String)>,
+    merge_baselines: std::collections::HashMap<(String, String), EntryMergeBaseline>,
     /// The same, for review records, keyed by (instance, reference).
     record_locks_taken: std::collections::HashSet<(String, String)>,
     entries: Vec<QueueEntry>,
@@ -3066,6 +3147,7 @@ pub struct Queue {
     /// resolution — waiting for the reclaim sweep. Persisted
     /// with the store (see `QueueStoreFile`).
     pending_target_cleanups: Vec<PendingTargetCleanup>,
+    pub(crate) outcomes: crate::outcomes::Outcomes,
     /// Daily-SR-cap slots the dispatcher has reserved for handoffs
     /// this run. In-memory only, never persisted (see
     /// `QueueStoreFile`): a restart starts with none reserved, and
@@ -3303,6 +3385,7 @@ impl Queue {
             loaded_reviews: std::collections::HashMap::new(),
             loaded_pending_cleanups: std::collections::HashSet::new(),
             entry_locks_taken: std::collections::HashSet::new(),
+            merge_baselines: std::collections::HashMap::new(),
             record_locks_taken: std::collections::HashSet::new(),
             entries: Vec::new(),
             reviews: Vec::new(),
@@ -3321,6 +3404,7 @@ impl Queue {
             update_checks: Vec::new(),
             check_instance: None,
             check_wake: None,
+            outcomes: Default::default(),
             reserved_sr_slots: 0,
             lock_file,
             notifier: Notifier::disabled(),
@@ -3402,6 +3486,7 @@ impl Queue {
                 last_cycle_dispatch: None,
                 pending_target_cleanups: Vec::new(),
                 update_checks: Vec::new(),
+                outcomes: Default::default(),
             }
         } else {
             serde_json::from_str(text)
@@ -3485,6 +3570,8 @@ impl Queue {
         self.last_cycle_dispatch = store.last_cycle_dispatch;
         self.pending_target_cleanups = store.pending_target_cleanups;
         self.update_checks = store.update_checks;
+        self.outcomes = store.outcomes;
+        self.outcomes.normalize_loaded();
         // A (re)load means nothing in memory was taken by this
         // process: every lock in the store came from the file, so
         // a CLI takeover of one is adopted like any other disk
@@ -3504,12 +3591,14 @@ impl Queue {
     /// a mutable load and after a successful `save` or a `Written`
     /// guarded save, never after a failed or refused write.
     fn refresh_loaded_snapshots(&mut self) {
+        self.pending_target_cleanups = self.committed_target_cleanups();
         if !self.merged_away_spawns.is_empty() {
             crate::worker_log::reconcile(
                 std::mem::take(&mut self.merged_away_spawns),
                 &self.entries,
             );
         }
+        self.merge_baselines.clear();
         self.loaded_entries = self
             .entries
             .iter()
@@ -3620,7 +3709,8 @@ impl Queue {
             return Ok((false, None));
         }
         self.comparisons_dirty |= disk.comparisons_dirty;
-        let mut merged = false;
+        let mut merged =
+            self.loaded_hash != disk.loaded_hash && self.outcomes.merge_disk(&disk.outcomes);
         // Only guarded writers append; cycle outcomes apply by ID after this merge.
         if self.update_checks != disk.update_checks {
             self.update_checks = disk.update_checks;
@@ -3666,6 +3756,13 @@ impl Queue {
             if first_match(candidates, disk_entry).is_none() {
                 candidates.push(disk_entry);
                 additions.push(disk_entry.clone());
+                self.merge_baselines.insert(
+                    (disk_entry.package.clone(), disk_entry.instance.clone()),
+                    EntryMergeBaseline::Adopted {
+                        prior: Box::new(disk_entry.clone()),
+                        reclaimed_spawn: false,
+                    },
+                );
                 merged = true;
             }
         }
@@ -3733,20 +3830,107 @@ impl Queue {
             let snapshot = self
                 .loaded_entries
                 .get(&(disk_entry.package.clone(), disk_entry.instance.clone()));
-            let daemon_took = self
-                .entry_locks_taken
-                .contains(&(entry.package.clone(), entry.instance.clone()));
+            let key = (entry.package.clone(), entry.instance.clone());
+            let daemon_took = self.entry_locks_taken.contains(&key);
             let parked = snapshot.filter(|old| {
                 self.lock_file.is_some()
                     && old.spawn_record.is_some()
                     && old.spawn_record == entry.spawn_record
             });
-            if Self::merge_entry_fields(entry, snapshot, disk_entry, daemon_took, now)? {
+            let disk_assignment = disk_entry.lock.as_ref().map(ItemLock::assignment);
+            let competing =
+                daemon_took && entry.lock.as_ref().map(ItemLock::assignment) != disk_assignment;
+            if Self::merge_entry_fields(
+                entry,
+                snapshot,
+                disk_entry,
+                daemon_took,
+                self.merge_baselines.get(&key),
+                now,
+            )? {
                 merged = true;
                 if let Some(old) = parked.filter(|old| old.spawn_record != entry.spawn_record) {
                     self.merged_away_spawns
                         .extend(crate::worker_log::parked(std::slice::from_ref(old)));
                 }
+                // A takeover ends local ownership even if the write later fails.
+                let yielded =
+                    competing && entry.lock.as_ref().map(ItemLock::assignment) == disk_assignment;
+                if yielded {
+                    self.entry_locks_taken.remove(&key);
+                }
+                if (!daemon_took || yielded)
+                    && entry.instance == disk_entry.instance
+                    && entry.lock.as_ref().map(ItemLock::assignment) == disk_assignment
+                    && entry.status == disk_entry.status
+                {
+                    let provisional = match self.merge_baselines.get(&key) {
+                        Some(EntryMergeBaseline::StaleRequeue(run)) => run.as_deref(),
+                        _ => None,
+                    };
+                    // First naming can win after a local reclaim staged the generated ID.
+                    if let Some(run) = snapshot
+                        .and_then(|e| e.lock.as_ref())
+                        .and_then(|l| l.unnamed_run.as_ref())
+                        && provisional == Some(run.id.as_str())
+                        && !disk
+                            .outcomes
+                            .runs
+                            .iter()
+                            .any(|r| r.instance == entry.instance && r.id == run.id)
+                    {
+                        self.outcomes.runs.retain(|r| {
+                            r.instance != entry.instance
+                                || r.package != entry.package
+                                || r.id != run.id
+                                || !matches!(
+                                    r.state,
+                                    crate::outcomes::Run::Cancelled | crate::outcomes::Run::Unknown
+                                )
+                        });
+                    }
+                    self.outcomes
+                        .resume_adopted_claim(entry, provisional, &disk.outcomes);
+                    // A provisional adoption can lose its lock before a retry. The CLI
+                    // clears the lock, but only reclaim owns the staged spawn removal.
+                    let reclaimed_spawn = entry.spawn_record.is_some()
+                        && entry.spawn_record == disk_entry.spawn_record
+                        && match self.merge_baselines.get(&key) {
+                            Some(EntryMergeBaseline::StaleRequeue(_)) => {
+                                snapshot.is_some_and(|old| old.spawn_record == entry.spawn_record)
+                            }
+                            Some(EntryMergeBaseline::Adopted {
+                                prior,
+                                reclaimed_spawn,
+                            }) => *reclaimed_spawn && prior.spawn_record == entry.spawn_record,
+                            None => false,
+                        };
+                    if entry.lock.is_none() && reclaimed_spawn {
+                        entry.spawn_record = None;
+                        entry.revoked_at = None;
+                    }
+                    // The merged row also contains unsaved local edits.
+                    self.merge_baselines.insert(
+                        key,
+                        EntryMergeBaseline::Adopted {
+                            prior: Box::new(disk_entry.clone()),
+                            reclaimed_spawn,
+                        },
+                    );
+                }
+            }
+            // A worker can start another run without taking a new lock.
+            // Only the run on the merged lock can still report a result.
+            let owner = entry.lock.as_ref().and_then(|l| l.external_run.as_deref());
+            if entry.instance == disk_entry.instance
+                && disk_entry
+                    .lock
+                    .as_ref()
+                    .and_then(|l| l.external_run.as_deref())
+                    .is_some_and(|id| Some(id) != owner)
+            {
+                self.outcomes
+                    .finish_claim(disk_entry, crate::outcomes::Run::Unknown);
             }
         }
         for record in self.reviews.iter_mut() {
@@ -3808,6 +3992,16 @@ impl Queue {
             && memory.locked_by == disk_lock.locked_by
             && memory.locked_at == disk_lock.locked_at
         {
+            // Progress is sticky within a run, never across a worker restart.
+            if memory.external_run != disk_lock.external_run {
+                if snapshot
+                    .as_ref()
+                    .is_some_and(|s| s.external_run == memory.external_run)
+                {
+                    return (disk.clone(), true);
+                }
+                return (Some(memory.clone()), false);
+            }
             let mut lock = memory.clone();
             let adopted = lock.merge_heartbeat(disk_lock);
             return (Some(lock), adopted);
@@ -3858,11 +4052,56 @@ impl Queue {
         snapshot: Option<&QueueEntry>,
         disk: &QueueEntry,
         daemon_took: bool,
+        baseline: Option<&EntryMergeBaseline>,
         now: u64,
     ) -> Result<bool, QueueError> {
-        let Some(snapshot) = snapshot else {
+        let previous = match baseline {
+            Some(EntryMergeBaseline::Adopted { prior, .. }) => Some(prior.as_ref()),
+            _ => None,
+        };
+        let Some(snapshot) = previous.or(snapshot) else {
             return Ok(false);
         };
+        // Only the initial stale requeue needs special treatment. On retry,
+        // compare against what we adopted, even if it had already completed.
+        let provisional = !daemon_took
+            && baseline.is_some_and(|r| r.assignment_unchanged(entry))
+            && (previous.is_some() || snapshot.lock.as_ref().is_none_or(|old| old.is_stale(now)))
+            && [&*entry, disk].iter().all(|e| {
+                e.instance == snapshot.instance
+                    && e.created_at == snapshot.created_at
+                    && e.upstream_version == snapshot.upstream_version
+                    && e.factory_version == snapshot.factory_version
+                    && e.target == snapshot.target
+            });
+        let completed = baseline.is_some()
+            && disk.lock.is_none()
+            && match disk.status.as_str() {
+                "blocked" | "escalated" | "done" => disk.status != snapshot.status,
+                "pending" => {
+                    disk.pending_filing.is_some() && disk.pending_filing != snapshot.pending_filing
+                }
+                _ => false,
+            };
+        let keep_local_assignment = (completed || previous.is_some())
+            && !provisional
+            && entry.lock.as_ref().is_none_or(|l| !l.reclaimable(now));
+        // Same-worker restarts change the run ID; heartbeats don't.
+        let replacement = provisional
+            && disk.status == "in_progress"
+            && disk.lock.as_ref().is_some_and(|new| {
+                !new.reclaimable(now)
+                    && snapshot.lock.as_ref().is_none_or(|old| {
+                        old.locked_by != new.locked_by
+                            || (new.external_run.is_some() && new.external_run != old.external_run)
+                    })
+            });
+        let adopt_assignment = replacement || (provisional && (previous.is_some() || completed));
+        // Reclaim cleared the spawn locally, but a matching claim still needs it for collect.
+        let resume_spawn = replacement
+            && disk.spawn_record.as_ref().is_some_and(|spawn| {
+                disk.lock.as_ref().and_then(|l| l.external_run.as_deref()) == Some(&spawn.run_id)
+            });
         let mem_v = serde_json::to_value(&*entry)
             .map_err(|e| QueueError(format!("cannot serialize queue entry: {e}")))?;
         let snap_v = serde_json::to_value(snapshot)
@@ -3887,6 +4126,28 @@ impl Queue {
             // was adopted — none of the three follows the plain
             // adopt-when-untouched rule.
             if key == "events" || key == "lock" || key == "updated_at" {
+                continue;
+            }
+            // A new local take can return to the snapshot's in_progress status.
+            // Don't attach the other run's completion to the winning entry.
+            if keep_local_assignment
+                && matches!(
+                    key,
+                    "status"
+                        | "pending_filing"
+                        | "testing"
+                        | "sr_id"
+                        | "filed_at"
+                        | "filed_filing"
+                        | "declined_filing"
+                        | "escalated_at"
+                        | "escalation_reason"
+                        | "escalation_pending"
+                        | "escalation_notified"
+                        | "handoff"
+                        | "handoff_decision"
+                )
+            {
                 continue;
             }
             if key == "escalation_pending" {
@@ -3916,7 +4177,10 @@ impl Queue {
                     continue;
                 }
             }
-            if mem_v.get(key) == snap_v.get(key) {
+            if mem_v.get(key) == snap_v.get(key)
+                || (key == "status" && adopt_assignment)
+                || (resume_spawn && matches!(key, "spawn_record" | "revoked_at"))
+            {
                 if disk_v.get(key) != mem_v.get(key) {
                     adopted = true;
                 }
@@ -3953,9 +4217,33 @@ impl Queue {
         // stale one yields to the disk lock; a changed or removed
         // disk lock on an untouched entry is a CLI takeover or clear
         // and is adopted whole.
-        let (merged_lock, lock_adopted) =
-            Self::merge_lock_fields(&entry.lock, &snapshot.lock, &disk.lock, daemon_took, now);
+        // A heartbeat changes progress, not ownership of a provisionally adopted run.
+        let same_assignment = entry.lock.as_ref().map(ItemLock::assignment)
+            == disk.lock.as_ref().map(ItemLock::assignment);
+        let (mut merged_lock, lock_adopted) = if adopt_assignment && !same_assignment {
+            (disk.lock.clone(), entry.lock != disk.lock)
+        } else if keep_local_assignment || (adopt_assignment && disk.lock == snapshot.lock) {
+            (entry.lock.clone(), false)
+        } else {
+            Self::merge_lock_fields(&entry.lock, &snapshot.lock, &disk.lock, daemon_took, now)
+        };
         adopted = adopted || lock_adopted;
+        // Resolve ownership first. Only the original unnamed attempt can contribute
+        // progress to the winning named run, even if several CLI writes intervened.
+        if let (Some(winner), Some(local), Some(remote)) =
+            (&mut merged_lock, &entry.lock, &disk.lock)
+            && winner.named_in_place
+            && local.external_run.is_none() != remote.external_run.is_none()
+            && local.locked_by == remote.locked_by
+            && local.locked_at == remote.locked_at
+        {
+            let mut progress = local.clone();
+            adopted |= progress.merge_progress(remote);
+            winner.last_progress_at = progress.last_progress_at;
+            winner.progress_at = progress.progress_at;
+            winner.progress = progress.progress;
+            winner.step = progress.step;
+        }
         let mut merged_entry: QueueEntry = serde_json::from_value(merged_v)
             .map_err(|e| QueueError(format!("cannot deserialize merged queue entry: {e}")))?;
         // The serialized merge carries the digest, never the display bytes.
@@ -4186,6 +4474,7 @@ impl Queue {
         // overwritten by the blind rename below (see
         // `merge_disk_changes`).
         let (_, disk) = self.merge_disk_state()?;
+        self.outcomes.retain(now);
         let previous = self.update_checks.clone();
         for (id, outcome) in results {
             if let Some(check) = self
@@ -4275,8 +4564,9 @@ impl Queue {
             llm_backend_outage: self.llm_backend_outage.clone(),
             llm_outage_packages: self.llm_outage_packages.clone(),
             last_cycle_dispatch: self.last_cycle_dispatch.clone(),
-            pending_target_cleanups: self.pending_target_cleanups.clone(),
             update_checks: self.update_checks.clone(),
+            pending_target_cleanups: self.committed_target_cleanups(),
+            outcomes: self.outcomes.clone(),
         };
         let mut text = serde_json::to_string_pretty(&store)
             .map_err(|e| QueueError(format!("cannot serialize queue: {e}")))?;
@@ -4317,6 +4607,7 @@ impl Queue {
             self.loaded_entries.values(),
             self.comparisons_dirty,
         );
+        self.outcomes.retain(now_unix());
         let text = self.serialize_for_save()?;
         let written = crate::atomic::atomic_write_if_unchanged_with_hooks(
             Path::new(&self.path),
@@ -4718,6 +5009,18 @@ impl Queue {
         now: u64,
         dry_run: &DryRun,
     ) -> Result<(), QueueError> {
+        self.reconcile_stale_assignment(package, instance, worker, None, now, dry_run)
+    }
+
+    fn reconcile_stale_assignment(
+        &mut self,
+        package: &str,
+        instance: &str,
+        worker: &str,
+        continuing: Option<&str>,
+        now: u64,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
         if !self.stale_takeover_eligible(package, instance, worker, now)? {
             return Ok(());
         }
@@ -4752,6 +5055,7 @@ impl Queue {
         // The spawn record clears with the lock, like the reclaim
         // arms: a lingering record would refuse the next spawn
         // when the entry is re-queued.
+        self.cancel_run_except(package, instance, continuing);
         self.clear_spawn_for(package, instance, dry_run)?;
         let entry = self
             .entries
@@ -4830,23 +5134,54 @@ impl Queue {
         now: u64,
         dry_run: &DryRun,
     ) -> Result<(), QueueError> {
+        if let Some(entry) = self.start_work_for(package, instance, executor, None, now, dry_run)?
+            && let Some(step) = step
+        {
+            entry.lock.as_mut().expect("lock taken above").step = Some(step.to_string());
+        }
+        Ok(())
+    }
+
+    fn start_work_for(
+        &mut self,
+        package: &str,
+        instance: &str,
+        executor: &str,
+        run: Option<&str>,
+        now: u64,
+        dry_run: &DryRun,
+    ) -> Result<Option<&mut QueueEntry>, QueueError> {
         self.working_transition_eligible(package, instance, executor, now)?;
         if !dry_run.allow(&format!("start work on {package} for {executor}")) {
-            return Ok(());
+            return Ok(None);
         }
-        self.reconcile_stale_lock_for(package, instance, executor, now, dry_run)?;
+        self.reconcile_stale_assignment(package, instance, executor, run, now, dry_run)?;
         self.lock_entry_for(package, instance, executor, now, dry_run)?;
         let entry = self
             .entries
             .iter_mut()
             .find(|e| e.matches_identity(package, instance))
             .ok_or_else(|| Self::no_entry_error(package, instance))?;
-        entry.status = "in_progress".to_string();
-        if let Some(step) = step {
-            entry.lock.as_mut().expect("lock taken above").step = Some(step.to_string());
+        let lock = entry.lock.as_mut().expect("lock taken above");
+        if run.is_none()
+            && entry.spawn_record.is_none()
+            && lock.tracks_external_run
+            && lock.external_run.is_none()
+            && lock.unnamed_run.is_none()
+        {
+            let at = if entry.status == "in_progress" {
+                lock.locked_at.parse().unwrap_or(now)
+            } else {
+                now
+            };
+            let id = self
+                .outcomes
+                .generated_id(&format!("unnamed:{package}"), instance, at);
+            lock.unnamed_run = Some(UnnamedRun { id, at });
         }
+        entry.status = "in_progress".to_string();
         entry.updated_at = now_iso();
-        Ok(())
+        Ok(Some(entry))
     }
 
     /// Set the status of the entry for `package`. In dry-run, prints what
@@ -4902,6 +5237,12 @@ impl Queue {
         // blocked, escalated, or re-pending entry holds no lock, so a
         // stale lock can never pin an entry that is not running.
         if status != "in_progress" {
+            let result = match status {
+                "blocked" | "escalated" => crate::outcomes::Run::Failed,
+                "pending" if entry.pending_filing.is_some() => crate::outcomes::Run::Ready,
+                _ => crate::outcomes::Run::Unknown,
+            };
+            self.outcomes.finish_claim(entry, result);
             entry.lock = None;
         }
         entry.updated_at = now_iso();
@@ -5595,10 +5936,16 @@ impl Queue {
     pub(crate) fn decision_rollback(&self) -> impl FnOnce(&mut Self) + use<> {
         let entries = self.entries.clone();
         let reviews = self.reviews.clone();
+        let outcomes = self.outcomes.clone();
+        let baselines = self.merge_baselines.clone();
+        let ownership = self.entry_locks_taken.clone();
         let stamps = (self.loaded_mtime, self.loaded_hash);
         move |queue| {
             queue.entries = entries;
             queue.reviews = reviews;
+            queue.outcomes = outcomes;
+            queue.merge_baselines = baselines;
+            queue.entry_locks_taken = ownership;
             (queue.loaded_mtime, queue.loaded_hash) = stamps;
         }
     }
@@ -6025,6 +6372,8 @@ impl Queue {
         // for entries parked in_progress, which would otherwise
         // strand a cycle with a reserved cap slot.
         entry.status = "pending".to_string();
+        self.outcomes
+            .finish_claim(entry, crate::outcomes::Run::Ready);
         entry.lock = None;
         entry.updated_at = now_iso();
         if fresh_filing {
@@ -6035,6 +6384,84 @@ impl Queue {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn record_inline(
+        &mut self,
+        entry: &QueueEntry,
+        at: u64,
+        state: crate::outcomes::Run,
+    ) {
+        let Some(lock) = self
+            .entries
+            .iter_mut()
+            .find(|e| {
+                e.matches_identity(&entry.package, &entry.instance) && e.spawn_record.is_none()
+            })
+            .and_then(|e| e.lock.as_mut())
+        else {
+            return;
+        };
+        if lock.external_run.is_some()
+            || lock.unnamed_run.is_some()
+            || Some(lock.assignment()) != entry.lock.as_ref().map(ItemLock::assignment)
+        {
+            return;
+        }
+        let id = self.outcomes.generated_id("inline", &entry.instance, at);
+        if state == crate::outcomes::Run::Pending {
+            lock.external_run = Some(id.clone());
+        }
+        self.outcomes
+            .record_run(&entry.package, &entry.instance, &id, at, state);
+    }
+
+    pub(crate) fn finish_run(
+        &mut self,
+        entry: &QueueEntry,
+        state: crate::outcomes::Run,
+        dry_run: &DryRun,
+    ) {
+        if dry_run.live() {
+            self.outcomes.finish_claim(entry, state);
+            if let Some(spawn) = &entry.spawn_record {
+                self.outcomes
+                    .run(&entry.package, &entry.instance, spawn, state);
+            }
+        }
+    }
+
+    fn cancel_run_except(&mut self, package: &str, instance: &str, continuing: Option<&str>) {
+        if let Some(entry) = self
+            .entries
+            .iter()
+            .find(|e| e.matches_identity(package, instance))
+        {
+            // A stale worker can hand the same attempt to its successor.
+            let active = entry.lock.as_ref().and_then(|lock| {
+                lock.external_run.as_deref().or_else(|| {
+                    if !lock.tracks_external_run
+                        && let Some(LegacyAssignment::Named { id, .. }) =
+                            Self::legacy_assignment(entry, lock, now_unix())
+                    {
+                        return Some(id);
+                    }
+                    None
+                })
+            });
+            if continuing.is_none() || active != continuing {
+                self.outcomes
+                    .finish_claim(entry, crate::outcomes::Run::Cancelled);
+            }
+            if let Some(spawn) = entry
+                .spawn_record
+                .as_ref()
+                .filter(|s| Some(s.run_id.as_str()) != continuing)
+            {
+                self.outcomes
+                    .run(package, instance, spawn, crate::outcomes::Run::Cancelled);
+            }
+        }
     }
 
     /// Record the live-executor spawn for the (package, instance)
@@ -6086,6 +6513,8 @@ impl Queue {
         {
             entry.obs_build = None;
         }
+        self.outcomes
+            .run(package, instance, &spawn, crate::outcomes::Run::Pending);
         entry.spawn_record = Some(spawn);
         // A fresh spawn supersedes any earlier revoke: its window
         // starts from its own revoke, never from a previous run's.
@@ -6094,7 +6523,7 @@ impl Queue {
         Ok(())
     }
 
-    /// Restore a spawn record cleared by `clear_spawn_for` after
+    /// Restore a spawn record taken by `take_spawn_for_route` after
     /// a routing failure that mutated nothing (see
     /// `route_and_clear_spawn` in pipeline.rs): the spawn comes
     /// back together with the revocation timestamp the clear
@@ -6115,7 +6544,11 @@ impl Queue {
         if !dry_run.allow(&format!("restore spawn for {package}")) {
             return Ok(());
         }
+        let cleanup = (spawn.backend == AgentBackend::Muse).then(|| spawn.run_id.clone());
         self.record_spawn_for(package, instance, spawn, dry_run)?;
+        if let Some(run_id) = cleanup {
+            self.pending_target_cleanups.retain(|c| c.run_id != run_id);
+        }
         if let Some(revoked_at) = revoked_at {
             let entry = self
                 .entries
@@ -6169,22 +6602,43 @@ impl Queue {
         instance: &str,
         dry_run: &DryRun,
     ) -> Result<Option<String>, QueueError> {
-        let spawn = self.take_spawn_for(package, instance, dry_run)?;
+        let Some((spawn, _)) = self.take_spawn_for(package, instance, dry_run)? else {
+            return Ok(None);
+        };
         if self.lock_file.is_some()
-            && let (Some(spawn), Some(entry)) = (&spawn, self.find_for(package, instance))
+            && let Some(entry) = self.find_for(package, instance)
         {
             crate::worker_log::finish(entry, &spawn.run_id);
         }
-        Ok(spawn.and_then(|s| s.handover_path))
+        self.cleanup_spawn_target(&spawn, dry_run);
+        Ok(spawn.handover_path)
     }
 
-    // Collection can roll this removal back if routing fails before mutation.
-    pub(crate) fn take_spawn_for(
+    pub(crate) fn take_spawn_for_route(
         &mut self,
         package: &str,
         instance: &str,
         dry_run: &DryRun,
-    ) -> Result<Option<SpawnRecord>, QueueError> {
+    ) -> Result<Option<(SpawnRecord, Option<String>)>, QueueError> {
+        let taken = self.take_spawn_for(package, instance, dry_run)?;
+        // The routing or reclaim save must include a retry if we crash before cleanup.
+        if let Some((spawn, _)) = &taken
+            && let Some(path) = spawn
+                .handover_path
+                .as_deref()
+                .filter(|_| spawn.backend == AgentBackend::Muse)
+        {
+            self.stage_target_cleanup(&spawn.run_id, path);
+        }
+        Ok(taken)
+    }
+
+    fn take_spawn_for(
+        &mut self,
+        package: &str,
+        instance: &str,
+        dry_run: &DryRun,
+    ) -> Result<Option<(SpawnRecord, Option<String>)>, QueueError> {
         if !dry_run.allow(&format!("clear spawn for {package}")) {
             return Ok(None);
         }
@@ -6199,8 +6653,14 @@ impl Queue {
         // The spawn is gone, so the attestation window is moot:
         // a later spawn starts its own window from its own
         // revoke, never from this run's.
-        entry.revoked_at = None;
+        let revoked_at = entry.revoked_at.take();
         entry.updated_at = now_iso();
+        self.outcomes
+            .run(package, instance, &spawn, crate::outcomes::Run::Unknown);
+        Ok(Some((spawn, revoked_at)))
+    }
+
+    pub(crate) fn cleanup_spawn_target(&mut self, spawn: &SpawnRecord, dry_run: &DryRun) {
         // A cleared Muse spawn's worktree is dead: the run id
         // is never reused (see `new_run_id`), so no later run
         // re-enters it — drop its build cache here, at the one
@@ -6214,11 +6674,7 @@ impl Queue {
         // record is already taken, the failure is logged by the
         // helper, and the cleanup is recorded for the reclaim
         // sweep instead of being lost (see
-        // `sweep_pending_target_cleanups`). The clear itself
-        // stays live-only through the `allow` gate above, like
-        // every other queue mutator. The entry borrow ends at
-        // the timestamp write above, so the data-dir resolution
-        // below borrows the queue after it.
+        // `sweep_pending_target_cleanups`).
         // The build cache goes only once the run is confirmed
         // terminal: the handover file reads `completed`,
         // `collected`, or `failed` for the matching run (the
@@ -6242,6 +6698,8 @@ impl Queue {
         // pre-handover record loads with None; `new_muse`
         // always records a path.
         if spawn.backend == AgentBackend::Muse {
+            self.pending_target_cleanups
+                .retain(|c| c.run_id != spawn.run_id);
             let terminal = spawn.handover_path.as_deref().is_some_and(|path| {
                 crate::handover::run_worktree_cleanup_safe(
                     std::path::Path::new(path),
@@ -6304,13 +6762,30 @@ impl Queue {
                 );
             }
         }
-        Ok(Some(spawn))
     }
 
     /// The deferred run-worktree cleanups waiting for the reclaim
     /// sweep: one entry per Muse run whose cache deletion could
     /// not finish when the spawn was cleared. Test-only:
     /// production code reads the field directly in the sweep.
+    // Exclude the winning spawn from the write, but retain its cleanup in memory
+    // until the write succeeds and refresh_loaded_snapshots commits that choice.
+    fn committed_target_cleanups(&self) -> Vec<PendingTargetCleanup> {
+        if self.pending_target_cleanups.is_empty() {
+            return Vec::new();
+        }
+        let live: std::collections::HashSet<_> = self
+            .entries
+            .iter()
+            .filter_map(|e| e.spawn_record.as_ref().map(|s| s.run_id.as_str()))
+            .collect();
+        self.pending_target_cleanups
+            .iter()
+            .filter(|c| !live.contains(c.run_id.as_str()))
+            .cloned()
+            .collect()
+    }
+
     #[cfg(test)]
     pub(crate) fn pending_target_cleanups(&self) -> &[PendingTargetCleanup] {
         &self.pending_target_cleanups
@@ -6323,18 +6798,24 @@ impl Queue {
     /// clears name it. The reason names why it deferred, so the
     /// log line states the actual cause on every path.
     fn record_pending_target_cleanup(&mut self, run_id: &str, handover_path: &str, reason: &str) {
+        if self.stage_target_cleanup(run_id, handover_path) {
+            eprintln!("deferring run worktree target cleanup for run {run_id}: {reason}");
+        }
+    }
+
+    fn stage_target_cleanup(&mut self, run_id: &str, handover_path: &str) -> bool {
         if self
             .pending_target_cleanups
             .iter()
             .any(|pending| pending.run_id == run_id)
         {
-            return;
+            return false;
         }
         self.pending_target_cleanups.push(PendingTargetCleanup {
             run_id: run_id.to_string(),
             handover_path: handover_path.to_string(),
         });
-        eprintln!("deferring run worktree target cleanup for run {run_id}: {reason}");
+        true
     }
 
     /// Sweep the deferred run-worktree cleanups (see
@@ -6368,7 +6849,22 @@ impl Queue {
         let pending = std::mem::take(&mut self.pending_target_cleanups);
         let mut kept = Vec::new();
         let mut cleaned = 0;
+        // A guarded claim may still win an unsaved reclaim.
+        let provisional: std::collections::HashSet<_> = self
+            .merge_baselines
+            .values()
+            .filter_map(|baseline| match baseline {
+                EntryMergeBaseline::StaleRequeue(run) => run.as_deref(),
+                EntryMergeBaseline::Adopted { prior, .. } => {
+                    prior.spawn_record.as_ref().map(|s| s.run_id.as_str())
+                }
+            })
+            .collect();
         for cleanup in pending {
+            if provisional.contains(cleanup.run_id.as_str()) {
+                kept.push(cleanup);
+                continue;
+            }
             if crate::handover::run_worktree_cleanup_safe(
                 std::path::Path::new(&cleanup.handover_path),
                 &cleanup.run_id,
@@ -6543,11 +7039,10 @@ impl Queue {
     pub(crate) fn rollback_collect_spawn(
         &mut self,
         original: &QueueEntry,
+        spawn: SpawnRecord,
+        revoked_at: Option<String>,
         dry_run: &DryRun,
     ) -> Result<(), QueueError> {
-        let Some(spawn) = original.spawn_record.clone() else {
-            return Ok(());
-        };
         let staged = self
             .find_for(&original.package, &original.instance)
             .is_some_and(|e| e.blocked_ocr.is_some());
@@ -6555,7 +7050,7 @@ impl Queue {
             &original.package,
             &original.instance,
             spawn,
-            original.revoked_at.clone(),
+            revoked_at,
             dry_run,
         )?;
         if !staged || !dry_run.live() {
@@ -6895,6 +7390,16 @@ impl Queue {
         let at = at.ok_or_else(|| Self::no_entry_error(package, instance))?;
         let from = Self::board_phase(&self.entries[at]);
         let entry = &mut self.entries[at];
+        self.outcomes
+            .finish_claim(entry, crate::outcomes::Run::Failed);
+        if let Some(spawn) = &entry.spawn_record {
+            self.outcomes.run(
+                &entry.package,
+                &entry.instance,
+                spawn,
+                crate::outcomes::Run::Failed,
+            );
+        }
         entry.status = "escalated".to_string();
         // An escalated entry keeps no pending filing: the human
         // owns the triage now, and the submitter must not file it
@@ -7012,6 +7517,8 @@ impl Queue {
             .find(|e| e.matches_identity(package, instance))
             .ok_or_else(|| Self::no_entry_error(package, instance))?;
         entry.status = "pending".to_string();
+        self.outcomes
+            .finish_claim(entry, crate::outcomes::Run::Failed);
         entry.lock = None;
         // A parked entry keeps no pending filing: the re-spawn
         // hands a fresh one when the worker completes, and the
@@ -7511,10 +8018,44 @@ impl Queue {
             .map(|e| (e.package.clone(), e.instance.clone()))
             .collect();
         let count = stranded.len();
-        for (package, instance) in &stranded {
-            self.set_status_for(package, instance, "pending", dry_run)?;
+        for (package, instance) in stranded {
+            let run = self.requeue_run(&package, &instance);
+            self.set_status_for(&package, &instance, "pending", dry_run)?;
+            if dry_run.live() {
+                self.note_stale_requeue((package, instance), run);
+            }
         }
         Ok(count)
+    }
+
+    fn requeue_run(&self, package: &str, instance: &str) -> Option<String> {
+        let entry = self.find_for(package, instance)?;
+        let lock = entry.lock.as_ref()?;
+        let id = lock
+            .external_run
+            .as_ref()
+            .or_else(|| entry.spawn_record.as_ref().map(|spawn| &spawn.run_id))
+            .or_else(|| lock.unnamed_run.as_ref().map(|run| &run.id))?;
+        // A legacy spawn can acquire its first history row during cancellation.
+        self.outcomes
+            .runs
+            .iter()
+            .rev()
+            .find(|r| r.instance == instance && r.id == *id)
+            .is_none_or(|r| {
+                r.package == package
+                    && matches!(
+                        r.state,
+                        crate::outcomes::Run::Pending | crate::outcomes::Run::Unknown
+                    )
+            })
+            .then(|| id.clone())
+    }
+
+    fn note_stale_requeue(&mut self, key: (String, String), run: Option<String>) {
+        self.entry_locks_taken.remove(&key);
+        self.merge_baselines
+            .insert(key, EntryMergeBaseline::StaleRequeue(run));
     }
 
     /// Take the assignment lock on the entry for `package`: the
@@ -7577,13 +8118,16 @@ impl Queue {
                 )));
             }
             None => {
-                entry.lock = Some(ItemLock::new(executor, now));
+                entry.lock = Some(ItemLock {
+                    tracks_external_run: true,
+                    ..ItemLock::new(executor, now)
+                });
                 entry.attempts += 1;
                 // This process owns the lock from here on: a later
                 // merge keeps it over a disk lock (see
                 // `merge_lock_fields`).
-                self.entry_locks_taken
-                    .insert((package.to_string(), instance.to_string()));
+                let key = (package.to_string(), instance.to_string());
+                self.entry_locks_taken.insert(key);
             }
         }
         entry.updated_at = now_iso();
@@ -8091,6 +8635,100 @@ impl Queue {
         Ok(line)
     }
 
+    fn claim_start(entry: &QueueEntry, worker: &str, id: &str, now: u64) -> Option<ClaimStart> {
+        let Some(lock) = &entry.lock else {
+            return Some(ClaimStart::At(now));
+        };
+        if let Some(active) = &lock.external_run {
+            return (active != id).then_some(ClaimStart::Restart);
+        }
+        if entry.status != "in_progress" || entry.spawn_record.is_some() {
+            return Some(ClaimStart::At(now));
+        }
+
+        let locked_at = match &lock.unnamed_run {
+            Some(run) => run.at,
+            None => lock.locked_at.parse::<u64>().ok()?,
+        };
+        let assignment_start = if lock.locked_by != worker {
+            ClaimStart::At(now)
+        } else {
+            ClaimStart::Continued(
+                (crate::outcomes::Outcomes::oldest_start(now)..=now)
+                    .contains(&locked_at)
+                    .then_some(locked_at),
+            )
+        };
+        if lock.tracks_external_run {
+            return Some(assignment_start);
+        }
+
+        match Self::legacy_assignment(entry, lock, now)? {
+            LegacyAssignment::Named { id: active, .. } if active != id => Some(ClaimStart::Restart),
+            LegacyAssignment::Named { started, .. } if lock.locked_by != worker => {
+                started.map(ClaimStart::At)
+            }
+            LegacyAssignment::Named { started, .. } => Some(ClaimStart::Continued(started)),
+            LegacyAssignment::Working => Some(assignment_start),
+            LegacyAssignment::UnnamedClaim => {
+                (lock.locked_by != worker).then_some(ClaimStart::At(now))
+            }
+        }
+    }
+
+    pub(crate) fn legacy_assignment<'a>(
+        entry: &'a QueueEntry,
+        lock: &ItemLock,
+        now: u64,
+    ) -> Option<LegacyAssignment<'a>> {
+        // Pre-upgrade locks lack the run ID. A bounded journal may retain only
+        // renewals, so require evidence of the original claim for this lock.
+        let locked_at = lock.locked_at.parse::<u64>().ok()?;
+        let mut working_start = false;
+        let mut original = None;
+        for event in &entry.events {
+            if event.event != "claimed" {
+                working_start |= event.time == lock.locked_at
+                    && event.agent == lock.locked_by
+                    && event.package == entry.package
+                    && event.instance == entry.instance
+                    && BOARD_WORKING_PHASES.contains(&event.to.as_str());
+                continue;
+            }
+            let at = event.time.parse::<u64>().ok()?;
+            if at < locked_at {
+                continue;
+            }
+            if at > now
+                || event.package != entry.package
+                || event.instance != entry.instance
+                || event.agent != lock.locked_by
+            {
+                return None;
+            }
+            let run = event.next.as_deref().filter(|s| !s.trim().is_empty());
+            match original {
+                // A later claim names the work already acquired by this holder.
+                _ if working_start && run.is_none() => continue,
+                None if working_start && BOARD_WORKING_PHASES.contains(&event.from.as_str()) => {
+                    original = Some((run, locked_at));
+                }
+                None if at == locked_at || event.from == "queued" => original = Some((run, at)),
+                Some((first, start)) if first == run && at >= start => {}
+                _ => return None,
+            }
+        }
+        match original {
+            Some((Some(id), at)) => Some(LegacyAssignment::Named {
+                id,
+                started: (at >= crate::outcomes::Outcomes::oldest_start(now)).then_some(at),
+            }),
+            _ if working_start => Some(LegacyAssignment::Working),
+            Some((None, _)) => Some(LegacyAssignment::UnnamedClaim),
+            None => None,
+        }
+    }
+
     /// Take the assignment lock on an entry for an external
     /// worker (#632): the `freshcrab claim` backend, the missing
     /// wire for the STALL half of the skill's heartbeat check.
@@ -8136,20 +8774,96 @@ impl Queue {
         // board_phase returns a static phase, so capturing it
         // here holds no borrow over the mutation below.
         let from = Self::board_phase(&self.entries[at]);
+        let current = &self.entries[at];
+        let run_id = run.filter(|id| !id.trim().is_empty());
+        let start = run_id.and_then(|id| Self::claim_start(current, worker, id, now));
+        if let Some(id) = run_id {
+            use crate::outcomes::Run;
+            if self
+                .outcomes
+                .runs
+                .iter()
+                .rev()
+                .find(|r| r.instance == instance && r.id == id)
+                .is_some_and(|r| {
+                    r.package != package || !matches!(r.state, Run::Pending | Run::Unknown)
+                })
+            {
+                return Err(QueueError(format!(
+                    "cannot claim {package}: run {id} already finished or belongs to another package"
+                )));
+            }
+        }
+        // Only a takeover by another worker reconciles the attached spawn.
+        if let (Some(spawn), Some(id)) = (&current.spawn_record, run_id)
+            && spawn.run_id != id
+            && current
+                .lock
+                .as_ref()
+                .is_none_or(|lock| lock.locked_by == worker)
+        {
+            return Err(QueueError(format!(
+                "cannot claim {package}: run {id} differs from attached spawn {}",
+                spawn.run_id
+            )));
+        }
         // The shared transition: a pending filing refuses the
         // claim, and a stale lock is reconciled (never silently
         // dropped) before the lock is taken. The transition's
         // eligibility runs in dry-run too, so the gate below
         // guards only the journal, never the refusals.
-        self.transition_to_working_for(package, instance, worker, None, now, dry_run)?;
+        self.start_work_for(package, instance, worker, run_id, now, dry_run)?;
         if !dry_run.allow(&format!("claim {package} for {worker}")) {
             return Ok(());
         }
         let entry = &mut self.entries[at];
+        let started_at = match start {
+            Some(ClaimStart::Restart) => {
+                let lock = entry.lock.as_mut().expect("claim took lock");
+                lock.named_in_place = false;
+                lock.progress_at = now.to_string();
+                lock.step = None;
+                lock.progress = HandoffProgress::default();
+                Some(now)
+            }
+            Some(ClaimStart::Continued(at)) => {
+                entry.lock.as_mut().expect("claim took lock").named_in_place = true;
+                at
+            }
+            Some(ClaimStart::At(at)) => Some(at),
+            None => None,
+        };
         // `to` is the board phase after the claim (the lock step,
         // or updating), never the store status.
         let to = Self::board_phase(entry);
         let mut journal = QueueEvent::now(package, instance, from, to, "claimed", worker);
+        journal.time = now.to_string();
+        if let Some(id) = run_id {
+            if !matches!(start, Some(ClaimStart::Continued(_)))
+                && entry.lock.as_ref().and_then(|l| l.external_run.as_deref()) != Some(id)
+            {
+                self.outcomes
+                    .finish_claim(entry, crate::outcomes::Run::Cancelled);
+            }
+            let lock = entry.lock.as_mut().expect("claim took lock");
+            lock.unnamed_run = None;
+            lock.external_run = Some(id.to_owned());
+            if let Some(spawn) = &entry.spawn_record {
+                self.outcomes
+                    .run(package, instance, spawn, crate::outcomes::Run::Pending);
+            } else if let Some(started) = started_at {
+                self.outcomes.record_run(
+                    package,
+                    instance,
+                    id,
+                    started,
+                    crate::outcomes::Run::Pending,
+                );
+            } else {
+                self.outcomes
+                    .finish_claim(entry, crate::outcomes::Run::Pending);
+            }
+        }
         journal.next = run.map(str::to_string);
         self.push_event(at, journal);
         Ok(())
@@ -8237,6 +8951,8 @@ impl Queue {
             .iter_mut()
             .find(|e| e.matches_identity(package, instance))
             .ok_or_else(|| Self::no_entry_error(package, instance))?;
+        self.outcomes
+            .finish_claim(entry, crate::outcomes::Run::Unknown);
         entry.lock = None;
         entry.updated_at = now_iso();
         Ok(())
@@ -8638,6 +9354,10 @@ impl Queue {
                     }
                 }
             }
+            let run = self.requeue_run(&package, &instance);
+            if dry_run.live() {
+                self.cancel_run_except(&package, &instance, None);
+            }
             match intent {
                 Some(_) => {
                     self.escalate_for(&package, &instance, &reason, dry_run)?;
@@ -8654,12 +9374,24 @@ impl Queue {
                 }
                 None => {
                     self.set_status_for(&package, &instance, "pending", dry_run)?;
-                    // The requeued entry keeps no live spawn, for
-                    // the same reason as the escalated arm above.
-                    if let Some(path) = self.clear_spawn_for(&package, &instance, dry_run)? {
+                    // Retire the receiver only after a save confirms the spawn is gone.
+                    if dry_run.live()
+                        && self.lock_file.is_some()
+                        && let Some(entry) = self
+                            .find_for(&package, &instance)
+                            .filter(|e| e.spawn_record.is_some())
+                    {
+                        let parked = crate::worker_log::parked(std::slice::from_ref(entry));
+                        self.merged_away_spawns.extend(parked);
+                    }
+                    if let Some((spawn, _)) =
+                        self.take_spawn_for_route(&package, &instance, dry_run)?
+                        && let Some(path) = spawn.handover_path
+                    {
                         report.cleared_handover_paths.push((path, reason));
                     }
                     if dry_run.live() {
+                        self.note_stale_requeue((package, instance), run);
                         report.requeued += 1;
                     }
                 }
@@ -12733,6 +13465,7 @@ mod tests {
         let mut queue = Queue::open(path).unwrap();
         add_foo(&mut queue);
         queue.escalate("foo", "needs judgment", &live()).unwrap();
+        add_entry(&mut queue, "claimed", UpdateKind::Routine);
         queue.save(&live()).unwrap();
         let stamps = (queue.loaded_mtime, queue.loaded_hash);
         let baseline = queue.loaded_entries.clone();
@@ -12740,6 +13473,8 @@ mod tests {
 
         let mut cli = Queue::open_read(path).unwrap();
         cli.entries[0].attempts = 2;
+        cli.claim_entry_for("claimed", "", "worker", Some("run"), &live())
+            .unwrap();
         assert!(matches!(
             cli.save_if_unmodified(&live()).unwrap(),
             GuardedSave::Written
@@ -12769,6 +13504,7 @@ mod tests {
         rollback(&mut queue);
         assert_eq!((queue.loaded_mtime, queue.loaded_hash), stamps);
         assert_eq!(queue.loaded_entries, baseline);
+        assert!(queue.outcomes.runs.is_empty());
         assert_eq!(
             queue.find("foo"),
             baseline.get(&("foo".into(), String::new()))
@@ -12776,6 +13512,8 @@ mod tests {
 
         // A leaked first merge would look like a local edit and win over the newer CLI value.
         cli.entries[0].attempts = 3;
+        cli.claim_entry_for("claimed", "", "worker", Some("next"), &live())
+            .unwrap();
         assert!(matches!(
             cli.save_if_unmodified(&live()).unwrap(),
             GuardedSave::Written
@@ -12784,6 +13522,13 @@ mod tests {
         queue.load().unwrap();
         let foo = queue.find("foo").unwrap();
         assert_eq!(foo.attempts, 3);
+        let lock = queue.find("claimed").unwrap().lock.as_ref().unwrap();
+        assert_eq!(lock.external_run.as_deref(), Some("next"));
+        assert_eq!(
+            queue.outcomes.runs[0].state,
+            crate::outcomes::Run::Cancelled
+        );
+        assert_eq!(queue.outcomes.runs[1].state, crate::outcomes::Run::Pending);
         assert_eq!(foo.status, "escalated");
         assert!(foo.handoff_decision.is_none());
         assert!(queue.find("dirty").is_some());
@@ -22417,6 +23162,1278 @@ third"
     }
 
     #[test]
+    fn competing_reclaim_preserves_the_replacement_claim_until_completion() {
+        for original_worker in ["old-worker", "worker-1"] {
+            assert_replacement_survives(original_worker, false, RECLAIM_AFTER_SECS);
+        }
+    }
+
+    #[test]
+    fn reset_of_unlocked_entry_preserves_a_concurrent_claim() {
+        let path = tmp_path();
+        let mut daemon = Queue::open(&path).unwrap();
+        add_foo(&mut daemon);
+        daemon.set_status("foo", "in_progress", &live()).unwrap();
+        daemon.save(&live()).unwrap();
+        let mut cli = Queue::open_read(&path).unwrap();
+        assert_eq!(daemon.reset_stale_in_progress(&live()).unwrap(), 1);
+        cli.claim_entry_for("foo", "", "worker-1", Some("replacement"), &live())
+            .unwrap();
+        assert_eq!(
+            cli.save_if_unmodified(&live()).unwrap(),
+            GuardedSave::Written
+        );
+        daemon.save(&live()).unwrap();
+        cli.load().unwrap();
+        let entry = cli.find("foo").unwrap();
+        assert_eq!(entry.status, "in_progress");
+        assert_eq!(
+            entry.lock.as_ref().unwrap().external_run.as_deref(),
+            Some("replacement")
+        );
+    }
+
+    #[test]
+    fn competing_reset_preserves_the_replacement_claim_until_completion() {
+        assert_replacement_survives("worker-1", true, WORKER_LIMIT_SECS);
+        assert_replacement_survives("old-worker", true, RECLAIM_AFTER_SECS);
+    }
+
+    fn unsaved_requeue(original_worker: &str, reset: bool, age: u64) -> (Queue, Queue) {
+        let path = tmp_path();
+        let mut daemon = Queue::open(&path).unwrap();
+        add_foo(&mut daemon);
+        daemon
+            .claim_entry_for("foo", "", original_worker, Some("first"), &live())
+            .unwrap();
+        let lock = daemon.entries[0].lock.as_mut().unwrap();
+        let started = (now_unix() - age).to_string();
+        lock.locked_at = started.clone();
+        lock.last_progress_at = started.clone();
+        lock.progress_at = started;
+        daemon.save(&live()).unwrap();
+        let cli = Queue::open_read(&path).unwrap();
+        if reset {
+            assert_eq!(daemon.reset_stale_in_progress(&live()).unwrap(), 1);
+        } else {
+            assert_eq!(
+                daemon
+                    .reclaim_stale(now_unix(), &live(), &|_| {
+                        crate::config::DEFAULT_CLAIM_WINDOW_SECS
+                    })
+                    .unwrap()
+                    .requeued,
+                1
+            );
+        }
+        (daemon, cli)
+    }
+
+    fn competing_requeue(original_worker: &str, reset: bool, age: u64) -> (Queue, Queue) {
+        let (daemon, mut cli) = unsaved_requeue(original_worker, reset, age);
+        cli.claim_entry_for("foo", "", "worker-1", Some("replacement"), &live())
+            .unwrap();
+        assert_eq!(
+            cli.save_if_unmodified(&live()).unwrap(),
+            GuardedSave::Written
+        );
+        (daemon, cli)
+    }
+
+    #[test]
+    fn persisted_reset_follows_the_winning_same_id_claim_through_reload() {
+        use crate::outcomes::Run;
+        let (mut daemon, mut cli) = unsaved_requeue("old", true, RECLAIM_AFTER_SECS);
+        let started = daemon.outcomes.runs[0].at;
+        daemon
+            .outcomes
+            .record_run("bar", "other", "first", started, Run::Unknown);
+        daemon.save(&live()).unwrap();
+        cli.load().unwrap();
+        assert!(cli.find("foo").unwrap().lock.is_none());
+        assert_eq!(cli.outcomes.runs[0].state, Run::Unknown);
+        cli.claim_entry_for("foo", "", "worker-1", Some("first"), &live())
+            .unwrap();
+        assert_eq!(cli.outcomes.runs[0].state, Run::Pending);
+        // A pending row alone is not evidence of a winning assignment.
+        cli.outcomes.runs[1].state = Run::Pending;
+        assert_eq!(
+            cli.save_if_unmodified(&live()).unwrap(),
+            GuardedSave::Written
+        );
+        daemon.save(&live()).unwrap();
+        daemon.load().unwrap();
+        let lock = daemon.find("foo").unwrap().lock.as_ref().unwrap();
+        assert_eq!(lock.locked_by, "worker-1");
+        assert_eq!(lock.external_run.as_deref(), Some("first"));
+        assert_eq!(daemon.outcomes.runs[0].state, Run::Pending);
+        assert_eq!(daemon.outcomes.runs[0].at, started);
+        assert_eq!(daemon.outcomes.runs[1].state, Run::Unknown);
+        complete_replacement(&mut cli, "blocked");
+        daemon.save(&live()).unwrap();
+        daemon.load().unwrap();
+        assert_eq!(daemon.outcomes.runs[0].state, Run::Failed);
+        assert_eq!(daemon.outcomes.runs[1].state, Run::Unknown);
+    }
+
+    #[test]
+    fn persisted_reset_does_not_revive_a_losing_claim_or_terminal_result() {
+        use crate::outcomes::Run;
+        for state in [Run::Unknown, Run::Ready, Run::Failed, Run::Cancelled] {
+            let (mut daemon, mut cli) = unsaved_requeue("old", true, RECLAIM_AFTER_SECS);
+            daemon.save(&live()).unwrap();
+            cli.load().unwrap();
+            cli.claim_entry_for("foo", "", "worker-1", Some("first"), &live())
+                .unwrap();
+            assert_eq!(
+                cli.save_if_unmodified(&live()).unwrap(),
+                GuardedSave::Written
+            );
+            if state == Run::Unknown {
+                daemon
+                    .claim_entry_for("foo", "", "local", Some("second"), &live())
+                    .unwrap();
+            } else {
+                daemon
+                    .outcomes
+                    .record_run("foo", "", "first", now_unix(), state);
+            }
+            daemon.save(&live()).unwrap();
+            daemon.load().unwrap();
+            assert_eq!(daemon.outcomes.runs[0].state, state);
+            if state == Run::Unknown {
+                assert_eq!(
+                    daemon.find("foo").unwrap().lock.as_ref().unwrap().locked_by,
+                    "local"
+                );
+                assert_eq!(daemon.outcomes.runs[1].state, Run::Pending);
+            }
+        }
+    }
+
+    #[test]
+    fn winning_same_run_takeover_survives_provisional_reclaim_and_completion() {
+        use crate::outcomes::Run;
+        for reset in [false, true] {
+            for finish_first in [false, true] {
+                let (mut daemon, mut cli) = unsaved_requeue("old", reset, RECLAIM_AFTER_SECS);
+                let started = cli.outcomes.runs[0].at;
+                cli.claim_entry_for("foo", "", "worker-1", Some("first"), &live())
+                    .unwrap();
+                assert_eq!(
+                    cli.save_if_unmodified(&live()).unwrap(),
+                    GuardedSave::Written
+                );
+                if finish_first {
+                    complete_replacement(&mut cli, "blocked");
+                }
+                daemon.save(&live()).unwrap();
+                if !finish_first {
+                    cli.load().unwrap();
+                    let lock = cli.find("foo").unwrap().lock.as_ref().unwrap();
+                    assert_eq!(lock.locked_by, "worker-1");
+                    assert_eq!(lock.external_run.as_deref(), Some("first"));
+                    assert_eq!(cli.outcomes.runs[0].state, Run::Pending);
+                    cli.claim_entry_for("foo", "", "worker-1", Some("first"), &live())
+                        .unwrap();
+                    cli.record_external_event("foo", "", &board_event("blocked"), &live())
+                        .unwrap();
+                    assert_eq!(
+                        cli.save_if_unmodified(&live()).unwrap(),
+                        GuardedSave::Written
+                    );
+                    daemon.save(&live()).unwrap();
+                }
+                daemon.load().unwrap();
+                assert_eq!(daemon.find("foo").unwrap().status, "blocked");
+                assert!(daemon.find("foo").unwrap().lock.is_none());
+                assert_eq!(daemon.outcomes.runs.len(), 1);
+                assert_eq!(daemon.outcomes.runs[0].at, started);
+                assert_eq!(daemon.outcomes.runs[0].state, Run::Failed);
+            }
+        }
+    }
+
+    #[test]
+    fn same_run_takeover_losing_to_a_local_claim_does_not_undo_cancellation() {
+        use crate::outcomes::Run;
+        let (mut daemon, mut cli) = unsaved_requeue("old", false, RECLAIM_AFTER_SECS);
+        daemon
+            .claim_entry_for("foo", "", "local", Some("new"), &live())
+            .unwrap();
+        cli.claim_entry_for("foo", "", "worker-1", Some("first"), &live())
+            .unwrap();
+        assert_eq!(
+            cli.save_if_unmodified(&live()).unwrap(),
+            GuardedSave::Written
+        );
+        daemon.save(&live()).unwrap();
+        daemon.load().unwrap();
+        let lock = daemon.find("foo").unwrap().lock.as_ref().unwrap();
+        assert_eq!(lock.external_run.as_deref(), Some("new"));
+        assert_eq!(daemon.outcomes.runs[0].state, Run::Cancelled);
+        assert_eq!(daemon.outcomes.runs[1].state, Run::Pending);
+    }
+
+    #[test]
+    fn committed_reclaim_prevents_same_run_takeover() {
+        let (mut daemon, mut cli) = unsaved_requeue("old", false, RECLAIM_AFTER_SECS);
+        cli.claim_entry_for("foo", "", "worker-1", Some("first"), &live())
+            .unwrap();
+        daemon.save(&live()).unwrap();
+        assert_eq!(
+            cli.save_if_unmodified(&live()).unwrap(),
+            GuardedSave::Changed
+        );
+        cli.load().unwrap();
+        assert!(
+            cli.claim_entry_for("foo", "", "worker-1", Some("first"), &live())
+                .is_err()
+        );
+        assert_eq!(cli.outcomes.runs[0].state, crate::outcomes::Run::Cancelled);
+        assert!(cli.find("foo").unwrap().lock.is_none());
+    }
+
+    fn complete_replacement(cli: &mut Queue, phase: &str) {
+        cli.load().unwrap();
+        if matches!(phase, "ready-to-file" | "filed") {
+            cli.record_pending_filing("foo", pending_filing(), &live())
+                .unwrap();
+        }
+        if phase == "filed" {
+            cli.mark_filed_for("foo", "", "123", "default", "foo", &live())
+                .unwrap();
+        } else {
+            let mut event = board_event(phase);
+            if phase == "waiting-user" {
+                event.ask = Some("Which path?".into());
+            }
+            cli.record_external_event("foo", "", &event, &live())
+                .unwrap();
+        }
+        assert_eq!(
+            cli.save_if_unmodified(&live()).unwrap(),
+            GuardedSave::Written
+        );
+    }
+
+    #[test]
+    fn competing_reclaim_preserves_completion_before_first_save() {
+        assert_replacement_completion(false);
+    }
+
+    #[test]
+    fn failed_muse_adoption_defers_cleanup_until_the_winning_save() {
+        assert_failed_spawn_adoption(true);
+    }
+
+    #[test]
+    fn failed_podman_adoption_releases_only_the_completed_spawn() {
+        assert_failed_spawn_adoption(false);
+    }
+
+    fn assert_failed_spawn_adoption(muse: bool) {
+        for blocked in [false, true] {
+            let tmp = crate::test_support::test_tempdir().unwrap();
+            let path = tmp.path().join("queue.json");
+            let path = path.to_str().unwrap();
+            let mut daemon = Queue::open(path).unwrap();
+            add_foo(&mut daemon);
+            daemon.set_status("foo", "in_progress", &live()).unwrap();
+            daemon.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
+            let target = crate::handover::muse_worktree_path(tmp.path(), "race").join("target");
+            fs::create_dir_all(&target).unwrap();
+            let handover = tmp.path().join("handover/race.json");
+            daemon
+                .record_spawn_for(
+                    "foo",
+                    "",
+                    if muse {
+                        SpawnRecord::new_muse("race", handover.to_str().unwrap(), "work")
+                    } else {
+                        SpawnRecord::new("race", "c1", "c1", "work")
+                    },
+                    &live(),
+                )
+                .unwrap();
+            daemon.save(&live()).unwrap();
+            let mut cli = Queue::open_read(path).unwrap();
+            let report = daemon
+                .reclaim_stale(now_unix(), &live(), &|_| {
+                    crate::config::DEFAULT_CLAIM_WINDOW_SECS
+                })
+                .unwrap();
+            assert_eq!(report.requeued, 1);
+            daemon.entries[0].cves.push("CVE-2026-1234".into());
+            cli.claim_entry_for("foo", "", "worker-1", Some("race"), &live())
+                .unwrap();
+            assert_eq!(
+                cli.save_if_unmodified(&live()).unwrap(),
+                GuardedSave::Written
+            );
+            let err = daemon
+                .save_with_writer(&live(), &[], now_unix(), |_, text| {
+                    let store: QueueStoreFile = serde_json::from_str(text).unwrap();
+                    assert!(store.entries[0].spawn_record.is_some());
+                    assert!(store.pending_target_cleanups.is_empty());
+                    Err("failed adoption".into())
+                })
+                .unwrap_err();
+            assert_eq!(err.0, "failed adoption");
+            daemon.sweep_pending_target_cleanups(&live());
+            assert!(target.exists());
+            if blocked {
+                complete_replacement(&mut cli, "blocked");
+            }
+            daemon.save(&live()).unwrap();
+            daemon.load().unwrap();
+            let entry = daemon.find("foo").unwrap();
+            assert_eq!(entry.cves, ["CVE-2026-1234"]);
+            if blocked {
+                assert_eq!(entry.status, "blocked");
+                assert!(entry.spawn_record.is_none());
+                assert_eq!(daemon.pending_target_cleanups().len(), usize::from(muse));
+                assert_eq!(daemon.outcomes.runs[0].state, crate::outcomes::Run::Failed);
+                daemon
+                    .record_spawn_for(
+                        "foo",
+                        "",
+                        SpawnRecord::new("next", "c2", "c2", "work2"),
+                        &live(),
+                    )
+                    .unwrap();
+            } else {
+                assert_eq!(entry.spawn_record.as_ref().unwrap().run_id, "race");
+                assert!(daemon.pending_target_cleanups().is_empty());
+                daemon.sweep_pending_target_cleanups(&live());
+                assert!(target.exists());
+                daemon.clear_spawn_for("foo", "", &live()).unwrap();
+            }
+            daemon.sweep_pending_target_cleanups(&live());
+            #[cfg(unix)]
+            assert_eq!(target.exists(), !muse);
+            assert!(daemon.pending_target_cleanups().is_empty());
+            daemon.save(&live()).unwrap();
+            daemon.load().unwrap();
+            fs::create_dir_all(&target).unwrap();
+            daemon.sweep_pending_target_cleanups(&live());
+            assert!(target.exists());
+        }
+    }
+
+    #[test]
+    fn failed_reclaim_save_does_not_resurrect_a_completed_replacement() {
+        assert_replacement_completion(true);
+    }
+
+    #[test]
+    fn retry_after_two_failed_saves_follows_the_next_claim_through_restart() {
+        assert_next_claim_after_failed_saves(None);
+    }
+
+    #[test]
+    fn retry_after_two_failed_saves_follows_the_next_completion_through_restart() {
+        assert_next_claim_after_failed_saves(Some("waiting-user"));
+        assert_next_claim_after_failed_saves(Some("ready-to-file"));
+    }
+
+    fn assert_next_claim_after_failed_saves(completion: Option<&str>) {
+        use crate::outcomes::Run;
+        let (mut daemon, mut cli) = competing_requeue("old-worker", false, RECLAIM_AFTER_SECS);
+        daemon.entries[0].cves.push("CVE-2026-1234".into());
+        fail_after_claim_merge(&mut daemon);
+        complete_replacement(&mut cli, "blocked");
+        daemon.entries[0].cves.push("CVE-2026-5678".into());
+        let err = daemon
+            .save_with_writer(&live(), &[], now_unix(), |_, text| {
+                let store: QueueStoreFile = serde_json::from_str(text).unwrap();
+                let entry = &store.entries[0];
+                assert_eq!(entry.status, "blocked");
+                assert!(entry.lock.is_none());
+                assert_eq!(store.outcomes.runs[1].state, Run::Failed);
+                Err("second write failure".into())
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("second write failure"));
+        cli.set_status("foo", "pending", &live()).unwrap();
+        cli.claim_entry_for("foo", "", "worker-2", Some("next"), &live())
+            .unwrap();
+        assert_eq!(
+            cli.save_if_unmodified(&live()).unwrap(),
+            GuardedSave::Written
+        );
+        if let Some(phase) = completion {
+            if phase == "waiting-user" {
+                let mut event = board_event(phase);
+                event.agent = "worker-2".into();
+                event.ask = Some("Next run's question".into());
+                cli.record_external_event("foo", "", &event, &live())
+                    .unwrap();
+            } else {
+                cli.record_pending_filing("foo", pending_filing(), &live())
+                    .unwrap();
+            }
+            assert_eq!(
+                cli.save_if_unmodified(&live()).unwrap(),
+                GuardedSave::Written
+            );
+        }
+        daemon.save(&live()).unwrap();
+        let path = daemon.path.clone();
+        drop(daemon);
+        let restarted = Queue::open(&path).unwrap();
+        let entry = restarted.find("foo").unwrap();
+        assert_eq!(entry.cves, ["CVE-2026-1234", "CVE-2026-5678"]);
+        let expected = if completion == Some("waiting-user") {
+            assert_eq!(entry.status, "escalated");
+            assert!(entry.lock.is_none());
+            assert_eq!(
+                entry.handoff.as_ref().unwrap().unknown,
+                "Next run's question"
+            );
+            Run::Failed
+        } else if completion.is_some() {
+            assert_eq!(entry.status, "pending");
+            assert!(entry.lock.is_none());
+            assert!(entry.pending_filing.is_some());
+            Run::Ready
+        } else {
+            assert_eq!(entry.status, "in_progress");
+            let lock = entry.lock.as_ref().unwrap();
+            assert_eq!(lock.locked_by, "worker-2");
+            assert_eq!(lock.external_run.as_deref(), Some("next"));
+            Run::Pending
+        };
+        assert_eq!(entry.attempts, cli.find("foo").unwrap().attempts);
+        let runs = &restarted.outcomes.runs;
+        assert_eq!(runs.len(), 3);
+        assert_eq!(runs[0].state, Run::Cancelled);
+        assert_eq!(runs[1].id, "replacement");
+        assert_eq!(runs[1].state, Run::Failed);
+        assert_eq!(runs[2].id, "next");
+        assert_eq!(runs[2].state, expected);
+    }
+
+    #[test]
+    fn retry_keeps_a_new_local_run_by_the_adopted_worker() {
+        use crate::outcomes::Run;
+        for (remote, fail_again, expected) in [
+            ("replacement", false, Run::Failed),
+            ("competing", false, Run::Unknown),
+            ("competing", true, Run::Unknown),
+            ("competing", true, Run::Failed),
+            ("local-run", true, Run::Pending),
+        ] {
+            let (mut daemon, mut cli) = competing_requeue("old-worker", false, RECLAIM_AFTER_SECS);
+            daemon.entries[0].cves.push("CVE-2026-1234".into());
+            fail_after_claim_merge(&mut daemon);
+            daemon
+                .claim_entry_for("foo", "", "worker-1", Some("local-run"), &live())
+                .unwrap();
+            cli.claim_entry_for("foo", "", "worker-1", Some(remote), &live())
+                .unwrap();
+            add_entry(&mut cli, "bar", UpdateKind::Routine);
+            cli.claim_entry_for("bar", "", "worker-2", Some("unrelated"), &live())
+                .unwrap();
+            assert_eq!(
+                cli.save_if_unmodified(&live()).unwrap(),
+                GuardedSave::Written
+            );
+            if fail_again {
+                let err = daemon
+                    .save_with_writer(&live(), &[], now_unix(), |_, _| {
+                        Err("second write failure".into())
+                    })
+                    .unwrap_err();
+                assert!(err.to_string().contains("second write failure"));
+            }
+            if expected == Run::Failed {
+                complete_replacement(&mut cli, "waiting-user");
+            }
+            daemon.save(&live()).unwrap();
+            let path = daemon.path.clone();
+            drop(daemon);
+            let daemon = Queue::open(&path).unwrap();
+            let entry = daemon.find("foo").unwrap();
+            assert_eq!(entry.status, "in_progress");
+            assert!(entry.handoff.is_none());
+            assert_eq!(
+                entry.lock.as_ref().unwrap().external_run.as_deref(),
+                Some("local-run")
+            );
+            assert_eq!(entry.cves, ["CVE-2026-1234"]);
+            let state = |id| {
+                daemon
+                    .outcomes
+                    .runs
+                    .iter()
+                    .find(|r| r.id == id)
+                    .unwrap()
+                    .state
+            };
+            assert_eq!(state("local-run"), Run::Pending);
+            assert_eq!(state(remote), expected, "{remote}, fail_again={fail_again}");
+            assert_eq!(state("unrelated"), Run::Pending);
+            assert_eq!(
+                daemon
+                    .find("bar")
+                    .unwrap()
+                    .lock
+                    .as_ref()
+                    .unwrap()
+                    .external_run
+                    .as_deref(),
+                Some("unrelated")
+            );
+            if remote != "replacement" {
+                assert_eq!(state("replacement"), Run::Cancelled);
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_retry_follows_completion() {
+        ordinary_claim_retry("blocked", false);
+    }
+
+    #[test]
+    fn heartbeat_after_failed_adoption_follows_cli_completion() {
+        ordinary_claim_retry("blocked", true);
+    }
+
+    #[test]
+    fn ordinary_retry_follows_same_worker_restart() {
+        ordinary_claim_retry("restart", false);
+    }
+
+    #[test]
+    fn heartbeat_after_failed_adoption_follows_cli_restart() {
+        ordinary_claim_retry("restart", true);
+    }
+
+    #[test]
+    fn ordinary_retry_preserves_local_restart() {
+        ordinary_claim_retry("local", false);
+        ordinary_claim_retry("local", true);
+    }
+
+    fn ordinary_claim_retry(action: &str, heartbeat: bool) {
+        use crate::outcomes::Run;
+        for twice in [false, true] {
+            let path = tmp_path();
+            let mut daemon = Queue::open(&path).unwrap();
+            add_entry(&mut daemon, "foo", UpdateKind::Routine);
+            daemon.save(&live()).unwrap();
+            let mut cli = Queue::open_read(&path).unwrap();
+            daemon.entries[0].cves.push("CVE-2026-1234".into());
+            cli.claim_entry_for("foo", "", "worker-1", Some("replacement"), &live())
+                .unwrap();
+            assert_eq!(
+                cli.save_if_unmodified(&live()).unwrap(),
+                GuardedSave::Written
+            );
+            fail_after_claim_merge(&mut daemon);
+            daemon.entries[0].cves.push("CVE-2026-5678".into());
+            if twice {
+                cli.claim_entry_for("foo", "", "worker-1", Some("middle"), &live())
+                    .unwrap();
+                assert_eq!(
+                    cli.save_if_unmodified(&live()).unwrap(),
+                    GuardedSave::Written
+                );
+                let err = daemon
+                    .save_with_writer(&live(), &[], now_unix(), |_, _| {
+                        Err("second write failure".into())
+                    })
+                    .unwrap_err();
+                assert!(err.to_string().contains("second write failure"));
+                assert_eq!(
+                    daemon
+                        .find("foo")
+                        .unwrap()
+                        .lock
+                        .as_ref()
+                        .unwrap()
+                        .external_run
+                        .as_deref(),
+                    Some("middle")
+                );
+            }
+            if action == "local" {
+                daemon
+                    .claim_entry_for("foo", "", "worker-1", Some("local"), &live())
+                    .unwrap();
+            }
+            if heartbeat {
+                daemon
+                    .heartbeat_entry(
+                        "foo",
+                        Some("validate".into()),
+                        HandoffProgress::default(),
+                        now_unix() + 1,
+                        &live(),
+                    )
+                    .unwrap();
+            }
+            if action == "blocked" {
+                complete_replacement(&mut cli, "blocked");
+            } else {
+                cli.claim_entry_for("foo", "", "worker-1", Some("next"), &live())
+                    .unwrap();
+                assert_eq!(
+                    cli.save_if_unmodified(&live()).unwrap(),
+                    GuardedSave::Written
+                );
+            }
+            daemon.save(&live()).unwrap();
+            drop(daemon);
+            let restarted = Queue::open(&path).unwrap();
+            let entry = restarted.find("foo").unwrap();
+            assert_eq!(entry.cves, ["CVE-2026-1234", "CVE-2026-5678"]);
+            let state = |id| {
+                restarted
+                    .outcomes
+                    .runs
+                    .iter()
+                    .find(|r| r.id == id)
+                    .unwrap()
+                    .state
+            };
+            if twice {
+                assert_eq!(state("replacement"), Run::Cancelled);
+            }
+            let prior = if twice { "middle" } else { "replacement" };
+            if action == "blocked" {
+                assert_eq!(entry.status, "blocked");
+                assert!(entry.lock.is_none());
+                assert_eq!(state(prior), Run::Failed);
+            } else {
+                let owner = if action == "local" { "local" } else { "next" };
+                assert_eq!(entry.status, "in_progress");
+                assert_eq!(
+                    entry.lock.as_ref().unwrap().external_run.as_deref(),
+                    Some(owner)
+                );
+                assert_eq!(state(prior), Run::Cancelled);
+                assert_eq!(state(owner), Run::Pending);
+                if heartbeat {
+                    let step = entry.lock.as_ref().unwrap().step.as_deref();
+                    assert_eq!(step, (action == "local").then_some("validate"));
+                }
+                if action == "local" {
+                    assert_eq!(state("next"), Run::Unknown);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn first_naming_after_failed_adoption_keeps_newer_daemon_progress() {
+        assert_first_naming_merge("daemon");
+    }
+
+    #[test]
+    fn first_naming_after_failed_adoption_merges_newer_cli_progress() {
+        assert_first_naming_merge("cli");
+        assert_first_naming_merge("local");
+    }
+
+    #[test]
+    fn first_naming_cannot_transfer_progress_to_a_replacement_or_completion() {
+        for case in ["holder", "retaken", "restart", "blocked"] {
+            assert_first_naming_merge(case);
+        }
+    }
+
+    fn assert_first_naming_merge(case: &str) {
+        use crate::observer::PinnedToday;
+        use crate::outcomes::Run;
+
+        let path = tmp_path();
+        let mut daemon = Queue::open(&path).unwrap();
+        let now = day_start(now_unix()) + 60;
+        let acquired = now - 7200;
+        let mut cli = {
+            let _clock = PinnedToday::pin_at_instant(acquired);
+            add_foo(&mut daemon);
+            daemon.save(&live()).unwrap();
+            let mut cli = Queue::open_read(&path).unwrap();
+            cli.claim_entry_for("foo", "", "worker-1", None, &live())
+                .unwrap();
+            assert_eq!(
+                cli.save_if_unmodified(&live()).unwrap(),
+                GuardedSave::Written
+            );
+            daemon.entries[0].cves.push("CVE-2026-1234".into());
+            let err = daemon
+                .save_with_writer(&live(), &[], now_unix(), |_, _| {
+                    Err("failed adoption".into())
+                })
+                .unwrap_err();
+            assert_eq!(err.0, "failed adoption");
+            cli
+        };
+        let _clock = PinnedToday::pin_at_instant(now);
+        let local = if matches!(case, "cli" | "local") {
+            now - 1
+        } else {
+            now + 1
+        };
+        daemon
+            .heartbeat_entry(
+                "foo",
+                Some("validate".into()),
+                HandoffProgress {
+                    branch_project: Some("home:daemon".into()),
+                    ..Default::default()
+                },
+                local,
+                &live(),
+            )
+            .unwrap();
+        if case == "retaken" {
+            cli.set_status("foo", "pending", &live()).unwrap();
+        }
+        let holder = if case == "holder" {
+            "worker-2"
+        } else {
+            "worker-1"
+        };
+        let naming = if case == "local" {
+            &mut daemon
+        } else {
+            &mut cli
+        };
+        naming
+            .claim_entry_for("foo", "", holder, Some("named"), &live())
+            .unwrap();
+        match case {
+            "cli" | "local" => cli
+                .heartbeat_entry(
+                    "foo",
+                    Some("build".into()),
+                    HandoffProgress {
+                        gate_stamp_tree: Some("tree".into()),
+                        ..Default::default()
+                    },
+                    now,
+                    &live(),
+                )
+                .unwrap(),
+            "restart" => cli
+                .claim_entry_for("foo", "", holder, Some("next"), &live())
+                .unwrap(),
+            "blocked" => cli.set_status("foo", "blocked", &live()).unwrap(),
+            _ => {}
+        }
+        assert_eq!(
+            cli.save_if_unmodified(&live()).unwrap(),
+            GuardedSave::Written
+        );
+        daemon.save(&live()).unwrap();
+        daemon.load().unwrap();
+        let entry = daemon.find("foo").unwrap();
+        let runs = &daemon.outcomes.runs;
+        assert_eq!(entry.cves, ["CVE-2026-1234"]);
+        if case == "blocked" {
+            assert_eq!(entry.status, "blocked");
+            assert!(entry.lock.is_none());
+            assert_eq!(runs[0].state, Run::Failed);
+            return;
+        }
+        let lock = entry.lock.as_ref().unwrap();
+        assert_eq!(lock.locked_by, holder);
+        let id = if case == "restart" { "next" } else { "named" };
+        assert_eq!(lock.external_run.as_deref(), Some(id));
+        assert_eq!(runs.last().unwrap().state, Run::Pending);
+        if matches!(case, "daemon" | "cli" | "local") {
+            assert_eq!(runs.len(), 1);
+            assert_eq!(runs[0].at, acquired);
+            assert_eq!(lock.last_progress_at, local.max(now).to_string());
+            assert_eq!(lock.progress_at_secs(), local.max(now));
+            assert_eq!(lock.progress.branch_project.as_deref(), Some("home:daemon"));
+            if matches!(case, "cli" | "local") {
+                assert_eq!(lock.step.as_deref(), Some("build"));
+                assert_eq!(lock.progress.gate_stamp_tree.as_deref(), Some("tree"));
+            } else {
+                assert_eq!(lock.step.as_deref(), Some("validate"));
+            }
+        } else {
+            assert_eq!(lock.progress, HandoffProgress::default(), "{case}");
+            assert_eq!(lock.progress_at_secs(), now);
+            assert_eq!(runs.last().unwrap().at, now);
+            if case == "restart" {
+                assert_eq!(runs[0].state, Run::Cancelled);
+            }
+        }
+    }
+
+    #[test]
+    fn heartbeat_after_failed_adoption_merges_progress_for_the_same_run() {
+        let now = now_unix();
+        let _clock = crate::observer::PinnedToday::pin_at_instant(now);
+        let path = tmp_path();
+        let mut daemon = Queue::open(&path).unwrap();
+        add_entry(&mut daemon, "foo", UpdateKind::Routine);
+        daemon.save(&live()).unwrap();
+        let mut cli = Queue::open_read(&path).unwrap();
+        daemon.entries[0].cves.push("CVE-2026-1234".into());
+        cli.claim_entry_for("foo", "", "worker-1", Some("replacement"), &live())
+            .unwrap();
+        cli.heartbeat_entry(
+            "foo",
+            Some("build".into()),
+            HandoffProgress::default(),
+            now,
+            &live(),
+        )
+        .unwrap();
+        assert_eq!(
+            cli.save_if_unmodified(&live()).unwrap(),
+            GuardedSave::Written
+        );
+        fail_after_claim_merge(&mut daemon);
+        daemon
+            .heartbeat_entry(
+                "foo",
+                Some("validate".into()),
+                HandoffProgress {
+                    branch_project: Some("home:worker".into()),
+                    ..Default::default()
+                },
+                now,
+                &live(),
+            )
+            .unwrap();
+        fail_after_claim_merge(&mut daemon);
+        assert_eq!(
+            daemon
+                .find("foo")
+                .unwrap()
+                .lock
+                .as_ref()
+                .unwrap()
+                .step
+                .as_deref(),
+            Some("validate")
+        );
+        cli.heartbeat_entry(
+            "foo",
+            Some("build".into()),
+            HandoffProgress {
+                gate_stamp_tree: Some("tree".into()),
+                ..Default::default()
+            },
+            now + 2,
+            &live(),
+        )
+        .unwrap();
+        assert_eq!(
+            cli.save_if_unmodified(&live()).unwrap(),
+            GuardedSave::Written
+        );
+        daemon
+            .heartbeat_entry("foo", None, HandoffProgress::default(), now + 3, &live())
+            .unwrap();
+        daemon.save(&live()).unwrap();
+        daemon.load().unwrap();
+        let lock = daemon.find("foo").unwrap().lock.as_ref().unwrap();
+        assert_eq!(lock.step.as_deref(), Some("build"));
+        assert_eq!(lock.progress.branch_project.as_deref(), Some("home:worker"));
+        assert_eq!(lock.progress.gate_stamp_tree.as_deref(), Some("tree"));
+        assert_eq!(lock.progress_at_secs(), now + 2);
+        assert_eq!(lock.last_progress_at, (now + 3).to_string());
+        assert_eq!(daemon.outcomes.runs.len(), 1);
+        assert_eq!(daemon.outcomes.runs[0].state, crate::outcomes::Run::Pending);
+    }
+
+    fn fail_after_claim_merge(daemon: &mut Queue) {
+        let err = daemon
+            .save_with_writer(&live(), &[], now_unix(), |_, text| {
+                let store: QueueStoreFile = serde_json::from_str(text).unwrap();
+                let entry = &store.entries[0];
+                assert_eq!(entry.status, "in_progress");
+                assert_eq!(
+                    entry.lock.as_ref().unwrap().external_run.as_deref(),
+                    Some("replacement")
+                );
+                assert_eq!(entry.cves, ["CVE-2026-1234"]);
+                Err("injected write failure".into())
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("injected write failure"));
+        assert_eq!(
+            daemon
+                .find("foo")
+                .unwrap()
+                .lock
+                .as_ref()
+                .unwrap()
+                .external_run
+                .as_deref(),
+            Some("replacement")
+        );
+    }
+
+    fn assert_replacement_completion(fail_first_write: bool) {
+        use crate::outcomes::Run;
+        for (phase, status, result) in [
+            ("blocked", "blocked", Run::Failed),
+            ("waiting-user", "escalated", Run::Failed),
+            ("ready-to-file", "pending", Run::Ready),
+            ("filed", "done", Run::Ready),
+        ] {
+            for reset in [false, true] {
+                let (mut daemon, mut cli) = if reset {
+                    competing_requeue("worker-1", true, WORKER_LIMIT_SECS)
+                } else {
+                    competing_requeue("old-worker", false, RECLAIM_AFTER_SECS)
+                };
+                daemon.entries[0].cves.push("CVE-2026-1234".into());
+                if fail_first_write {
+                    fail_after_claim_merge(&mut daemon);
+                    if reset {
+                        daemon
+                            .heartbeat_entry(
+                                "foo",
+                                None,
+                                HandoffProgress::default(),
+                                now_unix() + 1,
+                                &live(),
+                            )
+                            .unwrap();
+                    }
+                }
+                complete_replacement(&mut cli, phase);
+                daemon.save(&live()).unwrap();
+                let path = daemon.path.clone();
+                drop(daemon);
+                let mut restarted = Queue::open(&path).unwrap();
+                let entry = restarted.find("foo").unwrap();
+                assert_eq!(entry.status, status, "{phase}, reset={reset}");
+                assert_eq!(entry.cves, ["CVE-2026-1234"]);
+                assert!(entry.lock.is_none());
+                assert_eq!(entry.pending_filing.is_some(), phase == "ready-to-file");
+                if phase == "waiting-user" {
+                    assert_eq!(entry.handoff.as_ref().unwrap().unknown, "Which path?");
+                }
+                if phase == "filed" {
+                    assert_eq!(entry.sr_id.as_deref(), Some("123"));
+                }
+                let runs = &restarted.outcomes.runs;
+                assert_eq!(runs.len(), 2);
+                assert_eq!(runs[0].state, Run::Cancelled);
+                assert_eq!(runs[1].id, "replacement");
+                assert_eq!(runs[1].state, result);
+                if phase == "blocked" {
+                    let mut next = Queue::open_read(&path).unwrap();
+                    next.set_status("foo", "pending", &live()).unwrap();
+                    next.claim_entry_for("foo", "", "worker-2", Some("next"), &live())
+                        .unwrap();
+                    assert_eq!(
+                        next.save_if_unmodified(&live()).unwrap(),
+                        GuardedSave::Written
+                    );
+                    restarted.save(&live()).unwrap();
+                    next.load().unwrap();
+                    assert_eq!(
+                        next.find("foo")
+                            .unwrap()
+                            .lock
+                            .as_ref()
+                            .unwrap()
+                            .external_run
+                            .as_deref(),
+                        Some("next")
+                    );
+                    assert_eq!(next.outcomes.runs[1].state, Run::Failed);
+                    assert_eq!(next.outcomes.runs[2].state, Run::Pending);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn completed_replacement_does_not_block_a_different_version() {
+        let (mut daemon, mut cli) = competing_requeue("old-worker", false, RECLAIM_AFTER_SECS);
+        daemon.entries[0].upstream_version = "99.0".into();
+        complete_replacement(&mut cli, "blocked");
+        daemon.save(&live()).unwrap();
+        daemon.load().unwrap();
+        let entry = daemon.find("foo").unwrap();
+        assert_eq!(entry.upstream_version, "99.0");
+        assert_eq!(entry.status, "pending");
+    }
+
+    #[test]
+    fn completed_replacement_does_not_override_new_local_work() {
+        for (finish, phase) in [
+            (false, "blocked"),
+            (true, "blocked"),
+            (false, "waiting-user"),
+            (false, "ready-to-file"),
+            (false, "filed"),
+        ] {
+            let (mut daemon, mut cli) = competing_requeue("old-worker", false, RECLAIM_AFTER_SECS);
+            daemon
+                .claim_entry_for("foo", "", "local", Some("local-run"), &live())
+                .unwrap();
+            if finish {
+                daemon.set_status_for("foo", "", "done", &live()).unwrap();
+            }
+            complete_replacement(&mut cli, phase);
+            daemon.save(&live()).unwrap();
+            daemon.load().unwrap();
+            let entry = daemon.find("foo").unwrap();
+            assert!(entry.handoff.is_none());
+            assert!(entry.pending_filing.is_none());
+            assert!(entry.sr_id.is_none());
+            if finish {
+                assert_eq!(entry.status, "done");
+                assert!(entry.lock.is_none());
+            } else {
+                assert_eq!(entry.status, "in_progress");
+                assert_eq!(
+                    entry.lock.as_ref().unwrap().external_run.as_deref(),
+                    Some("local-run")
+                );
+            }
+        }
+    }
+
+    fn assert_replacement_survives(original_worker: &str, reset: bool, age: u64) {
+        use crate::outcomes::Run;
+        let (mut daemon, mut cli) = competing_requeue(original_worker, reset, age);
+        daemon.save(&live()).unwrap();
+        cli.load().unwrap();
+        let entry = cli.find("foo").unwrap();
+        assert_eq!(entry.status, "in_progress");
+        let lock = entry.lock.as_ref().unwrap();
+        assert_eq!(lock.locked_by, "worker-1");
+        assert_eq!(lock.external_run.as_deref(), Some("replacement"));
+        assert!(
+            cli.claim_entry_for("foo", "", "intruder", Some("third"), &live())
+                .is_err()
+        );
+        cli.record_external_event("foo", "", &board_event("blocked"), &live())
+            .unwrap();
+        assert_eq!(
+            cli.save_if_unmodified(&live()).unwrap(),
+            GuardedSave::Written
+        );
+        daemon.save(&live()).unwrap();
+        daemon.load().unwrap();
+        let entry = daemon.find("foo").unwrap();
+        assert_eq!(entry.status, "blocked");
+        assert!(entry.lock.is_none());
+        assert_eq!(daemon.outcomes.runs.len(), 2);
+        assert_eq!(daemon.outcomes.runs[0].id, "first");
+        assert_eq!(daemon.outcomes.runs[0].state, Run::Cancelled);
+        assert_eq!(daemon.outcomes.runs[1].id, "replacement");
+        assert_eq!(daemon.outcomes.runs[1].state, Run::Failed);
+    }
+
+    #[test]
+    fn stale_requeue_does_not_restore_the_original_lock_on_heartbeat() {
+        let path = tmp_path();
+        let mut daemon = Queue::open(&path).unwrap();
+        add_foo(&mut daemon);
+        daemon
+            .claim_entry_for("foo", "", "old", Some("first"), &live())
+            .unwrap();
+        let lock = daemon.entries[0].lock.as_mut().unwrap();
+        lock.locked_at = "1000".into();
+        lock.last_progress_at = "1000".into();
+        lock.progress_at = "1000".into();
+        daemon.save(&live()).unwrap();
+        let mut cli = Queue::open_read(&path).unwrap();
+        daemon
+            .reclaim_stale(now_unix(), &live(), &|_| {
+                crate::config::DEFAULT_CLAIM_WINDOW_SECS
+            })
+            .unwrap();
+        cli.heartbeat_entry(
+            "foo",
+            Some("build".into()),
+            HandoffProgress::default(),
+            now_unix(),
+            &live(),
+        )
+        .unwrap();
+        assert_eq!(
+            cli.save_if_unmodified(&live()).unwrap(),
+            GuardedSave::Written
+        );
+        daemon.save(&live()).unwrap();
+        daemon.load().unwrap();
+        assert!(daemon.find("foo").unwrap().lock.is_none());
+        assert_eq!(
+            daemon.outcomes.runs[0].state,
+            crate::outcomes::Run::Cancelled
+        );
+    }
+
+    #[test]
+    fn local_completion_before_first_save_closes_competing_cli_claim() {
+        let path = tmp_path();
+        let mut daemon = Queue::open(&path).unwrap();
+        add_foo(&mut daemon);
+        daemon.save(&live()).unwrap();
+        let mut cli = Queue::open_read(&path).unwrap();
+        daemon
+            .lock_entry("foo", "dispatcher", now_unix(), &live())
+            .unwrap();
+        cli.claim_entry_for("foo", "", "worker-1", Some("disk-run"), &live())
+            .unwrap();
+        assert_eq!(
+            cli.save_if_unmodified(&live()).unwrap(),
+            GuardedSave::Written
+        );
+        daemon.set_status_for("foo", "", "done", &live()).unwrap();
+        daemon.save(&live()).unwrap();
+        cli.load().unwrap();
+        let entry = cli.find("foo").unwrap();
+        assert_eq!(entry.status, "done");
+        assert!(entry.lock.is_none());
+        assert_eq!(cli.outcomes.runs.len(), 1);
+        assert_eq!(cli.outcomes.runs[0].id, "disk-run");
+        assert_eq!(cli.outcomes.runs[0].state, crate::outcomes::Run::Unknown);
+    }
+
+    #[test]
+    fn fresh_local_claim_after_reclaim_wins_over_a_changed_disk_run() {
+        let path = tmp_path();
+        let mut daemon = Queue::open(&path).unwrap();
+        add_foo(&mut daemon);
+        daemon.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
+        daemon.save(&live()).unwrap();
+        let mut cli = Queue::open_read(&path).unwrap();
+        daemon
+            .reclaim_stale(now_unix(), &live(), &|_| {
+                crate::config::DEFAULT_CLAIM_WINDOW_SECS
+            })
+            .unwrap();
+        daemon
+            .claim_entry_for("foo", "", "local", Some("local-run"), &live())
+            .unwrap();
+        cli.claim_entry_for("foo", "", "worker-1", Some("disk-run"), &live())
+            .unwrap();
+        assert_eq!(
+            cli.save_if_unmodified(&live()).unwrap(),
+            GuardedSave::Written
+        );
+        daemon.save(&live()).unwrap();
+        daemon.load().unwrap();
+        let lock = daemon.find("foo").unwrap().lock.as_ref().unwrap();
+        assert_eq!(lock.locked_by, "local");
+        assert_eq!(lock.external_run.as_deref(), Some("local-run"));
+        let mut event = board_event("blocked");
+        event.agent = "local".into();
+        daemon
+            .record_external_event("foo", "", &event, &live())
+            .unwrap();
+        let state = |id| {
+            daemon
+                .outcomes
+                .runs
+                .iter()
+                .find(|r| r.id == id)
+                .unwrap()
+                .state
+        };
+        assert_eq!(state("local-run"), crate::outcomes::Run::Failed);
+        assert_eq!(state("disk-run"), crate::outcomes::Run::Unknown);
+    }
+
+    #[test]
+    fn daemon_follows_cli_completion_after_yielding_its_stale_claim() {
+        assert_yielded_claim(false);
+    }
+
+    #[test]
+    fn failed_save_follows_cli_completion_after_yielding_its_stale_claim() {
+        assert_yielded_claim(true);
+    }
+
+    fn assert_yielded_claim(fail: bool) {
+        use crate::outcomes::Run;
+        let path = tmp_path();
+        let mut daemon = Queue::open(&path).unwrap();
+        add_foo(&mut daemon);
+        daemon
+            .claim_entry_for("foo", "", "worker-a", Some("first"), &live())
+            .unwrap();
+        let lock = daemon.entries[0].lock.as_mut().unwrap();
+        let started = (now_unix() - RECLAIM_AFTER_SECS).to_string();
+        lock.locked_at = started.clone();
+        lock.last_progress_at = started.clone();
+        lock.progress_at = started;
+        daemon.save(&live()).unwrap();
+        let mut cli = Queue::open_read(&path).unwrap();
+        cli.claim_entry_for("foo", "", "worker-1", Some("replacement"), &live())
+            .unwrap();
+        assert_eq!(
+            cli.save_if_unmodified(&live()).unwrap(),
+            GuardedSave::Written
+        );
+        daemon.entries[0].cves.push("CVE-2026-1234".into());
+        if fail {
+            fail_after_claim_merge(&mut daemon);
+        } else {
+            daemon.save(&live()).unwrap();
+        }
+        complete_replacement(&mut cli, "blocked");
+        daemon.save(&live()).unwrap();
+        let stored = Queue::open_read(&path).unwrap();
+        let entry = stored.find("foo").unwrap();
+        assert!(entry.lock.is_none(), "{:?}", entry.lock);
+        assert_eq!(entry.status, "blocked");
+        assert_eq!(entry.cves, ["CVE-2026-1234"]);
+        assert_eq!(stored.outcomes.runs[0].state, Run::Cancelled);
+        assert_eq!(stored.outcomes.runs[1].id, "replacement");
+        assert_eq!(stored.outcomes.runs[1].state, Run::Failed);
+    }
+
+    #[test]
+    fn daemon_save_preserves_cli_takeover_and_new_external_run() {
+        use crate::outcomes::Run;
+        let path = tmp_path();
+        let mut daemon = Queue::open(&path).unwrap();
+        add_foo(&mut daemon);
+        daemon.lock_entry("foo", "worker-a", 1000, &live()).unwrap();
+        daemon
+            .record_spawn_for(
+                "foo",
+                "",
+                SpawnRecord::new("first", "c", "c", "work"),
+                &live(),
+            )
+            .unwrap();
+        daemon.save(&live()).unwrap();
+        let mut cli = Queue::open_read(&path).unwrap();
+        cli.claim_entry_for("foo", "", "worker-b", Some("second"), &live())
+            .unwrap();
+        assert_eq!(
+            cli.save_if_unmodified(&live()).unwrap(),
+            GuardedSave::Written
+        );
+        daemon.outcomes.submitted(
+            "other",
+            "default",
+            "42",
+            now_unix(),
+            geectl::obs::OBS_API_BASE,
+        );
+        daemon.save(&live()).unwrap();
+        let stored = Queue::open_read(&path).unwrap();
+        assert_eq!(stored.outcomes.runs.len(), 2);
+        assert_eq!(stored.outcomes.runs[0].state, Run::Cancelled);
+        assert_eq!(stored.outcomes.runs[1].state, Run::Pending);
+        assert_eq!(stored.outcomes.runs[1].id, "second");
+        assert_eq!(stored.outcomes.obs_submits.len(), 1);
+    }
+
+    #[test]
     fn daemon_save_adopts_a_cli_takeover_of_a_stale_lock() {
         // CR3 finding 1: the daemon starts with a stale lock held
         // by A (snapshot and memory both hold A) and the CLI claim
@@ -22690,6 +24707,38 @@ third"
     }
 
     #[test]
+    fn run_projection_survives_replay_and_entry_replacement() {
+        use crate::outcomes::Run;
+        let path = tmp_path();
+        fs::write(&path, "[]").unwrap();
+        let mut q = Queue::open(&path).unwrap();
+        assert_eq!(q.outcomes.coverage_start, None);
+        add_entry(&mut q, "foo", UpdateKind::Routine);
+        let spawn = SpawnRecord::new("one", "c", "c", "work");
+        q.record_spawn_for("foo", "", spawn.clone(), &live())
+            .unwrap();
+        let entry = q.find("foo").unwrap().clone();
+        q.clear_spawn_for("foo", "", &live()).unwrap();
+        q.finish_run(&entry, Run::Failed, &live());
+        q.finish_run(&entry, Run::Failed, &live());
+        q.entries.clear();
+        q.save(&live()).unwrap();
+        q.load().unwrap();
+        assert!(q.outcomes.coverage_start.is_some());
+        q.outcomes.run("foo", "", &spawn, Run::Pending);
+        q.outcomes.run("foo", "other", &spawn, Run::Pending);
+        assert_eq!(q.outcomes.runs.len(), 2);
+        assert_eq!(q.outcomes.runs[0].state, Run::Failed);
+        assert_eq!(q.outcomes.runs[1].state, Run::Pending);
+        let oldest = day_start(now_unix()) - 90 * 86_400;
+        q.outcomes.runs[0].at = oldest - 1;
+        q.outcomes.runs[1].at = oldest;
+        q.outcomes.retain(oldest + 90 * 86_400 + 60);
+        assert_eq!(q.outcomes.runs.len(), 1);
+        assert_eq!(q.outcomes.runs[0].at, oldest);
+    }
+
+    #[test]
     fn reclaim_clears_the_spawn_and_names_its_handover_file() {
         // A stale parked entry re-queues without its spawn: the
         // lock is gone, so a lingering spawn record would refuse
@@ -22741,6 +24790,9 @@ third"
             q.find("foo").unwrap().spawn_record.as_ref().unwrap().run_id,
             "run-2"
         );
+        assert_eq!(q.outcomes.runs.len(), 2);
+        assert_eq!(q.outcomes.runs[0].state, crate::outcomes::Run::Cancelled);
+        assert_eq!(q.outcomes.runs[1].state, crate::outcomes::Run::Pending);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -23390,12 +25442,115 @@ third"
     }
 
     #[test]
+    fn same_worker_restart_gets_a_fresh_content_window_after_merge() {
+        use crate::observer::PinnedToday;
+        use crate::outcomes::Run;
+
+        for disk_wins in [true, false] {
+            let path = tmp_path();
+            let mut daemon = Queue::open(&path).unwrap();
+            let now = day_start(now_unix()) + 60;
+            let old = now - 7200;
+            {
+                let _clock = PinnedToday::pin_at_instant(old);
+                add_foo(&mut daemon);
+                daemon
+                    .claim_entry_for("foo", "", "worker-1", Some("old"), &live())
+                    .unwrap();
+                daemon
+                    .heartbeat_entry(
+                        "foo",
+                        Some("validate".into()),
+                        HandoffProgress {
+                            branch_project: Some("home:old".into()),
+                            gate_stamp_tree: Some("old-tree".into()),
+                            pending_filing: true,
+                        },
+                        old,
+                        &live(),
+                    )
+                    .unwrap();
+                daemon.save(&live()).unwrap();
+            }
+            let _clock = PinnedToday::pin_at_instant(now);
+            let mut cli = Queue::open_read(&path).unwrap();
+            let owner = if disk_wins { &mut cli } else { &mut daemon };
+            owner
+                .claim_entry_for("foo", "", "worker-1", Some("new"), &live())
+                .unwrap();
+            assert_eq!(owner.escalate_content_silence(now, &live()).unwrap(), 0);
+            if !disk_wins {
+                cli.heartbeat_entry(
+                    "foo",
+                    Some("build".into()),
+                    HandoffProgress::default(),
+                    now,
+                    &live(),
+                )
+                .unwrap();
+            }
+            assert_eq!(
+                cli.save_if_unmodified(&live()).unwrap(),
+                GuardedSave::Written
+            );
+            daemon.save(&live()).unwrap();
+            daemon.load().unwrap();
+            let lock = daemon.find("foo").unwrap().lock.as_ref().unwrap();
+            assert_eq!(lock.external_run.as_deref(), Some("new"));
+            assert_eq!(lock.progress_at_secs(), now);
+            assert_eq!(lock.step, None);
+            assert_eq!(lock.progress, HandoffProgress::default());
+            assert_eq!(daemon.escalate_content_silence(now, &live()).unwrap(), 0);
+            assert_eq!(daemon.outcomes.runs.len(), 2);
+            let runs = &daemon.outcomes.runs;
+            assert_eq!((runs[0].at, runs[0].state), (old, Run::Cancelled));
+            assert_eq!((runs[1].at, runs[1].state), (now, Run::Pending));
+            daemon.set_status("foo", "blocked", &live()).unwrap();
+            daemon.save(&live()).unwrap();
+            daemon.load().unwrap();
+            assert_eq!(daemon.outcomes.runs[0].state, Run::Cancelled);
+            assert_eq!(daemon.outcomes.runs[1].state, Run::Failed);
+        }
+    }
+
+    #[test]
+    fn naming_and_renewing_the_same_attempt_do_not_postpone_content_silence() {
+        let now = now_unix();
+        let old = now - 7200;
+        let mut q = Queue::open(&tmp_path()).unwrap();
+        {
+            let _clock = crate::observer::PinnedToday::pin_at_instant(old);
+            add_foo(&mut q);
+            q.record_external_event("foo", "", &board_event("updating"), &live())
+                .unwrap();
+        }
+        let _clock = crate::observer::PinnedToday::pin_at_instant(now);
+        for run in [Some("same"), Some("same"), None] {
+            q.claim_entry_for("foo", "", "worker-1", run, &live())
+                .unwrap();
+            let lock = q.find("foo").unwrap().lock.as_ref().unwrap();
+            assert_eq!(lock.progress_at_secs(), old);
+            assert_eq!(lock.step.as_deref(), Some("updating"));
+        }
+        assert_eq!(q.escalate_content_silence(now, &live()).unwrap(), 1);
+        assert_eq!(q.outcomes.runs.len(), 1);
+        assert_eq!(q.outcomes.runs[0].state, crate::outcomes::Run::Failed);
+    }
+
+    #[test]
     fn content_silence_escalates_heartbeating_lock_with_frozen_content() {
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
         add_entry(&mut q, "foo", UpdateKind::Routine);
         q.set_status("foo", "in_progress", &live()).unwrap();
         q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new("frozen", "c1", "c1", "work"),
+            &live(),
+        )
+        .unwrap();
         // Content reported at take time, then bare heartbeats:
         // alive for the full reclaim window, never advancing.
         q.heartbeat_entry(
@@ -23424,6 +25579,8 @@ third"
         );
         assert!(reason.contains("gate stamp tree deadbeef"), "{reason}");
         assert!(entry.lock.is_none());
+        assert!(entry.spawn_record.is_some());
+        assert_eq!(q.outcomes.runs[0].state, crate::outcomes::Run::Failed);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -24075,6 +26232,62 @@ third"
         assert_eq!(stamp.recorded_at, "0");
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn partial_history_with_future_states_loads_as_unknown() {
+        let path = tmp_path();
+        let row = serde_json::json!({"instance":"","id":"1","package":"foo","at":now_unix(),"state":"future"});
+        for key in ["runs", "obs_submits"] {
+            let mut missing = row.clone();
+            missing.as_object_mut().unwrap().remove("state");
+            missing["id"] = "2".into();
+            fs::write(
+                &path,
+                serde_json::json!({"entries":[], "outcomes":{(key): [row, row, missing]}})
+                    .to_string(),
+            )
+            .unwrap();
+            let q = Queue::open(&path).unwrap();
+            if key == "runs" {
+                assert_eq!(q.outcomes.runs.len(), 2);
+                assert!(
+                    q.outcomes
+                        .runs
+                        .iter()
+                        .all(|r| r.state == crate::outcomes::Run::Unknown)
+                );
+            } else {
+                assert_eq!(q.outcomes.obs_submits.len(), 2);
+                assert!(
+                    q.outcomes
+                        .obs_submits
+                        .iter()
+                        .all(|r| r.state == crate::outcomes::Filing::Unknown)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn partial_outcomes_without_cursor_load_and_resume_at_zero() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        add_foo(&mut queue);
+        queue
+            .claim_entry_for("foo", "", "worker", Some("run"), &live())
+            .unwrap();
+        queue.save(&live()).unwrap();
+        let mut store: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        store["outcomes"].as_object_mut().unwrap().remove("cursor");
+        fs::write(&path, store.to_string()).unwrap();
+
+        queue.load().unwrap();
+        assert_eq!(queue.outcomes.runs[0].id, "run");
+        queue.save(&live()).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["outcomes"]["cursor"], 0);
     }
 
     #[test]
@@ -24802,6 +27015,857 @@ third"
         assert_eq!(entry.events[0].event, "step-5");
         assert_eq!(entry.events[199].event, "step-204");
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn late_claim_evidence_resolves_unknown_after_spawn_clear() {
+        use crate::outcomes::Run;
+        for result in [Run::Ready, Run::Cancelled] {
+            let mut q = Queue::open(&tmp_path()).unwrap();
+            add_foo(&mut q);
+            q.claim_entry_for("foo", "", "worker-1", Some("run-9"), &live())
+                .unwrap();
+            q.record_spawn_for(
+                "foo",
+                "",
+                SpawnRecord::new("run-9", "c1", "c1", "work"),
+                &live(),
+            )
+            .unwrap();
+            q.clear_spawn_for("foo", "", &live()).unwrap();
+            assert_eq!(q.outcomes.runs[0].state, Run::Unknown);
+            if result == Run::Ready {
+                q.record_pending_filing("foo", pending_filing(), &live())
+                    .unwrap();
+            }
+            q.cancel_run_except("foo", "", None);
+            assert_eq!(q.outcomes.runs.len(), 1);
+            assert_eq!(q.outcomes.runs[0].state, result);
+        }
+    }
+
+    #[test]
+    fn unnamed_external_work_is_one_attempt_across_reload_and_midnight() {
+        use crate::observer::PinnedToday;
+        use crate::outcomes::Run;
+        let started = day_start(now_unix()) - 60;
+        for claim in [true, false] {
+            let mut q = Queue::open(&tmp_path()).unwrap();
+            {
+                let _clock = PinnedToday::pin_at_instant(started);
+                add_foo(&mut q);
+                if claim {
+                    q.claim_entry_for("foo", "", "worker-1", None, &live())
+                        .unwrap();
+                } else {
+                    q.record_external_event("foo", "", &board_event("updating"), &live())
+                        .unwrap();
+                }
+                q.save(&live()).unwrap();
+            }
+            let _clock = PinnedToday::pin_at_instant(started + 120);
+            q.load().unwrap();
+            q.claim_entry_for("foo", "", "worker-1", None, &live())
+                .unwrap();
+            q.record_external_event("foo", "", &board_event("blocked"), &live())
+                .unwrap();
+            q.save(&live()).unwrap();
+            q.load().unwrap();
+            assert_eq!(q.outcomes.runs.len(), 1);
+            let run = &q.outcomes.runs[0];
+            assert_eq!((run.at, run.state), (started, Run::Failed));
+            assert!(!run.id.is_empty());
+        }
+    }
+
+    #[test]
+    fn first_naming_wins_over_provisional_unnamed_reclaim() {
+        let path = tmp_path();
+        let now = now_unix();
+        let mut daemon = Queue::open(&path).unwrap();
+        add_foo(&mut daemon);
+        {
+            let _clock = crate::observer::PinnedToday::pin_at_instant(now - 7200);
+            daemon
+                .claim_entry_for("foo", "", "worker-1", None, &live())
+                .unwrap();
+            daemon.save(&live()).unwrap();
+        }
+        let mut cli = Queue::open_read(&path).unwrap();
+        assert_eq!(
+            daemon.reclaim_stale(now, &live(), &|_| 0).unwrap().requeued,
+            1
+        );
+        cli.claim_entry_for("foo", "", "worker-1", Some("named"), &live())
+            .unwrap();
+        assert_eq!(
+            cli.save_if_unmodified(&live()).unwrap(),
+            GuardedSave::Written
+        );
+        daemon.save(&live()).unwrap();
+        daemon.load().unwrap();
+        assert_eq!(daemon.outcomes.runs.len(), 1);
+        assert_eq!(daemon.outcomes.runs[0].id, "named");
+        assert_eq!(daemon.outcomes.runs[0].state, crate::outcomes::Run::Pending);
+    }
+
+    #[test]
+    fn legacy_unnamed_completion_and_reclaim_mark_the_lock_day() {
+        let now = day_start(now_unix()) + 7200;
+        let _clock = crate::observer::PinnedToday::pin_at_instant(now);
+        let started = day_start(now) - 60;
+        for working in [true, false] {
+            for reclaim in [true, false] {
+                let mut q = legacy_claim(started);
+                let event = q.entries[0].events.last_mut().unwrap();
+                event.next = None;
+                if working {
+                    event.event = "transition".into();
+                    event.to = "updating".into();
+                }
+                let mut q = reopen_legacy_entry(&q);
+                if reclaim {
+                    assert_eq!(q.reclaim_stale(now, &live(), &|_| 0).unwrap().requeued, 1);
+                } else {
+                    q.set_status("foo", "blocked", &live()).unwrap();
+                }
+                q.save(&live()).unwrap();
+                q.load().unwrap();
+                assert!(q.outcomes.runs.is_empty());
+                assert!(q.outcomes.unknown_start_days.contains(&day_start(started)));
+            }
+        }
+    }
+
+    #[test]
+    fn inline_result_cannot_duplicate_or_displace_an_external_attempt() {
+        use crate::outcomes::Run;
+        for state in [Run::Failed, Run::Cancelled, Run::Pending] {
+            let mut q = Queue::open(&tmp_path()).unwrap();
+            add_foo(&mut q);
+            let now = now_unix();
+            q.lock_entry("foo", "worker-1", now, &live()).unwrap();
+            let before = q.find("foo").unwrap().clone();
+            q.claim_entry_for("foo", "", "worker-1", Some("external"), &live())
+                .unwrap();
+            let named = q.find("foo").unwrap().clone();
+            q.record_inline(&before, now, state);
+            q.record_inline(&named, now, state);
+            assert_eq!(q.outcomes.runs.len(), 1);
+            assert_eq!(q.outcomes.runs[0].state, Run::Pending);
+            q.escalate_for("foo", "", "blocked", &live()).unwrap();
+            q.save(&live()).unwrap();
+            q.load().unwrap();
+            assert_eq!(q.outcomes.runs.len(), 1);
+            assert_eq!(q.outcomes.runs[0].id, "external");
+            assert_eq!(q.outcomes.runs[0].state, Run::Failed);
+        }
+    }
+
+    #[test]
+    fn legacy_clear_and_reclaim_keep_verified_original_attempt() {
+        use crate::outcomes::Run;
+        let started = day_start(now_unix()) - 7200;
+        for expected in [Run::Unknown, Run::Cancelled] {
+            let mut q = reopen_legacy_entry(&legacy_claim(started));
+            if expected == Run::Unknown {
+                q.unlock_entry_for("foo", "", &live()).unwrap();
+            } else {
+                q.claim_entry_for("foo", "", "worker-2", Some("new"), &live())
+                    .unwrap();
+            }
+            q.save(&live()).unwrap();
+            q.load().unwrap();
+            let row = q.outcomes.runs.iter().find(|r| r.id == "legacy").unwrap();
+            assert_eq!((row.at, row.state), (started, expected));
+        }
+    }
+
+    #[test]
+    fn legacy_claim_renewal_uses_the_original_journal_day() {
+        let started = day_start(now_unix()) - 2;
+        let mut q = legacy_claim(started);
+        let mut renewal = q.entries[0].events.last().unwrap().clone();
+        renewal.from = "updating".into();
+        renewal.time = (started + 1).to_string();
+        q.entries[0].events.push(renewal);
+        q.save(&live()).unwrap();
+        q.load().unwrap();
+        q.claim_entry_for("foo", "", "worker-1", Some("legacy"), &live())
+            .unwrap();
+        q.record_external_event("foo", "", &board_event("blocked"), &live())
+            .unwrap();
+        q.save(&live()).unwrap();
+        q.load().unwrap();
+        assert_eq!(q.outcomes.runs.len(), 1);
+        assert_eq!(q.outcomes.runs[0].at, started);
+        assert_eq!(q.outcomes.runs[0].state, crate::outcomes::Run::Failed);
+    }
+
+    fn legacy_claim(started: u64) -> Queue {
+        let mut q = Queue::open(&tmp_path()).unwrap();
+        add_foo(&mut q);
+        q.claim_entry_for("foo", "", "worker-1", Some("legacy"), &live())
+            .unwrap();
+        let entry = &mut q.entries[0];
+        entry.lock = Some(ItemLock::new("worker-1", started));
+        entry.events.last_mut().unwrap().time = started.to_string();
+        q.outcomes.runs.clear();
+        q
+    }
+
+    #[test]
+    fn ambiguous_or_expired_legacy_renewal_does_not_create_a_new_run() {
+        for case in [
+            "missing",
+            "truncated",
+            "foreign",
+            "instance",
+            "invalid",
+            "conflict",
+            "expired",
+        ] {
+            let started = if case == "expired" {
+                1000
+            } else {
+                day_start(now_unix()) - 2
+            };
+            let mut q = legacy_claim(started);
+            let events = &mut q.entries[0].events;
+            match case {
+                "missing" => events.clear(),
+                "truncated" => {
+                    let later = events.last_mut().unwrap();
+                    later.from = "updating".into();
+                    later.time = (started + 1).to_string();
+                }
+                "foreign" => events.last_mut().unwrap().agent = "other".into(),
+                "instance" => events.last_mut().unwrap().instance = "default".into(),
+                "invalid" => events.last_mut().unwrap().time = "invalid".into(),
+                "conflict" => {
+                    let mut other = events.last().unwrap().clone();
+                    other.next = Some("different".into());
+                    events.push(other);
+                }
+                _ => {}
+            }
+            for _ in 0..2 {
+                q.save(&live()).unwrap();
+                q.load().unwrap();
+                q.claim_entry_for("foo", "", "worker-1", Some("legacy"), &live())
+                    .unwrap();
+                assert!(q.outcomes.runs.is_empty(), "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn first_named_claim_uses_the_working_events_day() {
+        assert_assignment_start(false, false);
+    }
+
+    #[test]
+    fn first_named_claim_uses_the_working_takeovers_day() {
+        assert_assignment_start(true, false);
+    }
+
+    #[test]
+    fn unnamed_renewals_keep_the_assignment_start_after_journal_rollover() {
+        assert_assignment_start(true, true);
+    }
+
+    fn assert_assignment_start(takeover: bool, renew: bool) {
+        use crate::observer::PinnedToday;
+        use crate::outcomes::Run;
+
+        let started = day_start(now_unix()) - 60;
+        let mut q = Queue::open(&tmp_path()).unwrap();
+        {
+            let _clock = PinnedToday::pin_at_instant(started - 7200);
+            add_foo(&mut q);
+            if takeover {
+                q.claim_entry_for("foo", "", "previous", Some("old"), &live())
+                    .unwrap();
+            }
+        }
+        {
+            let _clock = PinnedToday::pin_at_instant(started);
+            q.record_external_event("foo", "", &board_event("updating"), &live())
+                .unwrap();
+            q.save(&live()).unwrap();
+        }
+        {
+            let _clock = PinnedToday::pin_at_instant(started + 90);
+            q.load().unwrap();
+            q.record_external_event("foo", "", &board_event("gating"), &live())
+                .unwrap();
+            if renew {
+                q.entries[0].events.clear();
+                q.claim_entry_for("foo", "", "worker-1", None, &live())
+                    .unwrap();
+            }
+            q.save(&live()).unwrap();
+        }
+        let _clock = PinnedToday::pin_at_instant(started + 120);
+        q.load().unwrap();
+        q.claim_entry_for("foo", "", "worker-1", Some("first"), &live())
+            .unwrap();
+        q.save(&live()).unwrap();
+        q.load().unwrap();
+        q.claim_entry_for("foo", "", "worker-1", Some("first"), &live())
+            .unwrap();
+        q.record_external_event("foo", "", &board_event("blocked"), &live())
+            .unwrap();
+        q.save(&live()).unwrap();
+        q.load().unwrap();
+        assert_eq!(q.find("foo").unwrap().status, "blocked");
+        assert_eq!(q.outcomes.runs.len(), usize::from(takeover) + 1);
+        if takeover {
+            assert_eq!(q.outcomes.runs[0].state, Run::Cancelled);
+        }
+        let run = q.outcomes.runs.last().unwrap();
+        assert_eq!(run.id, "first");
+        assert_eq!(run.at, started);
+        assert_eq!(run.state, Run::Failed);
+    }
+
+    fn reopen_legacy_entry(q: &Queue) -> Queue {
+        let path = tmp_path();
+        fs::write(&path, serde_json::json!({"entries": q.entries}).to_string()).unwrap();
+        Queue::open(&path).unwrap()
+    }
+
+    #[test]
+    fn legacy_takeover_without_claim_evidence_cannot_date_a_run() {
+        let now = day_start(now_unix()) + 7200;
+        let _clock = crate::observer::PinnedToday::pin_at_instant(now);
+        for started in [day_start(now) - 60, 1000] {
+            for id in ["legacy", "different"] {
+                let mut q = legacy_claim(started);
+                q.entries[0].events.clear();
+                let mut loaded = reopen_legacy_entry(&q);
+                loaded
+                    .claim_entry_for("foo", "", "worker-2", Some(id), &live())
+                    .unwrap();
+                loaded.save(&live()).unwrap();
+                loaded.load().unwrap();
+                assert_eq!(
+                    loaded.find("foo").unwrap().lock.as_ref().unwrap().locked_by,
+                    "worker-2"
+                );
+                loaded.set_status("foo", "blocked", &live()).unwrap();
+                loaded.save(&live()).unwrap();
+                loaded.load().unwrap();
+                assert!(loaded.outcomes.runs.is_empty(), "{started} {id}");
+            }
+        }
+    }
+
+    #[test]
+    fn direct_legacy_filing_recovers_only_a_verified_retained_claim() {
+        let now = day_start(now_unix()) + 7200;
+        let _clock = crate::observer::PinnedToday::pin_at_instant(now);
+        for case in [
+            "named",
+            "missing",
+            "truncated",
+            "expired",
+            "unnamed",
+            "mixed",
+        ] {
+            let started = if case == "expired" {
+                1000
+            } else {
+                day_start(now) - 60
+            };
+            let mut q = legacy_claim(started);
+            let events = &mut q.entries[0].events;
+            match case {
+                "missing" => events.clear(),
+                "truncated" => {
+                    let event = events.last_mut().unwrap();
+                    event.from = "updating".into();
+                    event.time = (started + 120).to_string();
+                }
+                "unnamed" => events.last_mut().unwrap().next = None,
+                "mixed" => {
+                    let mut event = events.last().unwrap().clone();
+                    event.next = Some("different".into());
+                    events.push(event);
+                }
+                _ => {}
+            }
+            let mut loaded = reopen_legacy_entry(&q);
+            loaded
+                .record_pending_filing("foo", pending_filing(), &live())
+                .unwrap();
+            loaded.save(&live()).unwrap();
+            loaded.load().unwrap();
+            assert_eq!(
+                loaded.outcomes.runs.len(),
+                usize::from(case == "named"),
+                "{case}"
+            );
+            if case == "named" {
+                let row = &loaded.outcomes.runs[0];
+                assert_eq!(row.at, started);
+                assert_eq!(row.id, "legacy");
+                assert_eq!(row.state, crate::outcomes::Run::Ready);
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_working_claim_requires_consistent_run_and_assignment_evidence() {
+        let now = day_start(now_unix()) + 7200;
+        let _clock = crate::observer::PinnedToday::pin_at_instant(now);
+        for case in [
+            "transfer",
+            "new",
+            "unnamed",
+            "working",
+            "mixed",
+            "missing",
+            "truncated",
+            "foreign",
+            "expired",
+        ] {
+            let started = if case == "expired" {
+                crate::outcomes::Outcomes::oldest_start(now) - 60
+            } else {
+                day_start(now) - 60
+            };
+            let mut q = legacy_claim(started);
+            let events = &mut q.entries[0].events;
+            let mut claim = events.pop().unwrap();
+            let mut work = claim.clone();
+            work.event = "transition".into();
+            work.next = None;
+            if case != "truncated" {
+                events.push(work);
+            }
+            claim.from = "updating".into();
+            claim.time = (started + 120).to_string();
+            events.push(claim.clone());
+            claim.time = (started + 180).to_string();
+            match case {
+                "mixed" => claim.next = Some("other".into()),
+                "foreign" => claim.agent = "other".into(),
+                _ => {}
+            }
+            events.push(claim);
+            if case == "missing" {
+                events.clear();
+            }
+            if matches!(case, "working" | "unnamed") {
+                events.retain(|e| e.event != "claimed");
+                if case == "unnamed" {
+                    events.last_mut().unwrap().event = "claimed".into();
+                }
+            }
+            let id = if case == "new" { "new" } else { "legacy" };
+            for worker in ["worker-1", "worker-2"] {
+                let mut loaded = reopen_legacy_entry(&q);
+                loaded
+                    .claim_entry_for("foo", "", worker, Some(id), &live())
+                    .unwrap();
+                let expected = match case {
+                    "transfer" => Some(started),
+                    "new" => Some(now),
+                    "working" | "unnamed" if worker == "worker-2" => Some(now),
+                    "working" => Some(started),
+                    _ => None,
+                };
+                assert_eq!(
+                    loaded
+                        .outcomes
+                        .runs
+                        .iter()
+                        .find(|r| r.id == id)
+                        .map(|r| r.at),
+                    expected,
+                    "{case} {worker}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_working_lock_needs_evidence_at_acquisition_not_later_progress() {
+        let started = day_start(now_unix()) - 60;
+        for offset in [0, 1] {
+            let mut q = Queue::open(&tmp_path()).unwrap();
+            add_foo(&mut q);
+            q.record_external_event("foo", "", &board_event("updating"), &live())
+                .unwrap();
+            let entry = &mut q.entries[0];
+            entry.lock = Some(ItemLock::new("worker-1", started));
+            entry.events.last_mut().unwrap().time = (started + offset).to_string();
+            q.claim_entry_for("foo", "", "worker-1", None, &live())
+                .unwrap();
+            q.save(&live()).unwrap();
+            q.load().unwrap();
+            q.claim_entry_for("foo", "", "worker-1", Some("first"), &live())
+                .unwrap();
+            assert_eq!(
+                q.outcomes.runs.first().map(|r| r.at),
+                (offset == 0).then_some(started)
+            );
+        }
+    }
+
+    #[test]
+    fn an_expired_unnamed_assignment_cannot_restart_at_first_naming() {
+        let mut q = Queue::open(&tmp_path()).unwrap();
+        {
+            let _clock = crate::observer::PinnedToday::pin_at_instant(1000);
+            add_foo(&mut q);
+            q.claim_entry_for("foo", "", "worker-1", None, &live())
+                .unwrap();
+            q.save(&live()).unwrap();
+        }
+        q.load().unwrap();
+        q.claim_entry_for("foo", "", "worker-1", Some("first"), &live())
+            .unwrap();
+        assert!(q.outcomes.runs.is_empty());
+        q.claim_entry_for("foo", "", "worker-1", Some("second"), &live())
+            .unwrap();
+        assert_eq!(q.outcomes.runs.len(), 1);
+        assert_eq!(q.outcomes.runs[0].id, "second");
+    }
+
+    #[test]
+    fn named_takeover_after_working_event_survives_completion_and_reload() {
+        use crate::observer::PinnedToday;
+        use crate::outcomes::Run;
+
+        let started = day_start(now_unix()) + 3600;
+        let mut q = Queue::open(&tmp_path()).unwrap();
+        {
+            let _clock = PinnedToday::pin_at_instant(started - 7200);
+            add_foo(&mut q);
+            q.record_external_event("foo", "", &board_event("updating"), &live())
+                .unwrap();
+            q.save(&live()).unwrap();
+        }
+        let _clock = PinnedToday::pin_at_instant(started);
+        q.load().unwrap();
+        let entry = q.find("foo").unwrap();
+        assert!(entry.events.iter().all(|e| e.event != "claimed"));
+        assert!(entry.lock.as_ref().unwrap().reclaimable(started));
+        q.claim_entry_for("foo", "", "worker-2", Some("new"), &live())
+            .unwrap();
+        q.save(&live()).unwrap();
+        q.load().unwrap();
+        let pending = q.outcomes.runs.clone();
+        let _later = PinnedToday::pin_at_instant(started + 60);
+        let mut blocked = board_event("blocked");
+        blocked.agent = "worker-2".into();
+        q.record_external_event("foo", "", &blocked, &live())
+            .unwrap();
+        q.save(&live()).unwrap();
+        q.load().unwrap();
+        assert_eq!(q.find("foo").unwrap().status, "blocked");
+        assert_eq!(q.outcomes.runs.len(), 2);
+        assert_eq!(q.outcomes.runs[0].state, Run::Cancelled);
+        assert_eq!(q.outcomes.runs[0].at, started - 7200);
+        let run = &q.outcomes.runs[1];
+        assert_eq!(run.id, "new");
+        assert_eq!(run.at, started);
+        assert_eq!(run.state, Run::Failed);
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending[0], q.outcomes.runs[0]);
+        assert_eq!(pending[1].state, Run::Pending);
+        assert_eq!(pending[1].at, started);
+    }
+
+    #[test]
+    fn takeover_does_not_restart_an_expired_legacy_run() {
+        let mut q = legacy_claim(1000);
+        q.claim_entry_for("foo", "", "worker-2", Some("legacy"), &live())
+            .unwrap();
+        q.save(&live()).unwrap();
+        q.load().unwrap();
+        assert_eq!(
+            q.find("foo").unwrap().lock.as_ref().unwrap().locked_by,
+            "worker-2"
+        );
+        assert!(q.outcomes.runs.is_empty());
+    }
+
+    #[test]
+    fn unnamed_claim_does_not_date_a_renewal_or_override_legacy_evidence() {
+        let started = day_start(now_unix()) - 7200;
+        for (worker, prior) in [("worker-1", false), ("worker-2", true)] {
+            let mut q = legacy_claim(started);
+            let events = &mut q.entries[0].events;
+            if prior {
+                let mut renewal = events.last().unwrap().clone();
+                renewal.from = "updating".into();
+                renewal.time = (started + 1).to_string();
+                events.push(renewal);
+            }
+            events.last_mut().unwrap().next = None;
+            q.claim_entry_for("foo", "", worker, Some("legacy"), &live())
+                .unwrap();
+            assert!(q.outcomes.runs.is_empty(), "{worker}");
+        }
+    }
+
+    #[test]
+    fn distinct_id_after_a_legacy_claim_starts_a_new_run() {
+        let mut q = legacy_claim(day_start(now_unix()) - 2);
+        let before = now_unix();
+        q.claim_entry_for("foo", "", "worker-1", Some("new"), &live())
+            .unwrap();
+        assert_eq!(q.outcomes.runs.len(), 2);
+        assert_eq!(q.outcomes.runs[0].state, crate::outcomes::Run::Cancelled);
+        assert_eq!(q.outcomes.runs[1].id, "new");
+        assert!(q.outcomes.runs[1].at >= before);
+    }
+
+    #[test]
+    fn continuing_expired_external_claim_does_not_restart_the_cohort_clock() {
+        let mut q = Queue::open(&tmp_path()).unwrap();
+        add_foo(&mut q);
+        q.claim_entry_for("foo", "", "worker-1", Some("expired"), &live())
+            .unwrap();
+        q.outcomes.runs[0].at = 1000;
+        q.save(&live()).unwrap();
+        q.load().unwrap();
+        assert!(q.outcomes.runs.is_empty());
+        q.claim_entry_for("foo", "", "worker-1", Some("expired"), &live())
+            .unwrap();
+        q.save(&live()).unwrap();
+        q.load().unwrap();
+        assert_eq!(
+            q.find("foo")
+                .unwrap()
+                .lock
+                .as_ref()
+                .unwrap()
+                .external_run
+                .as_deref(),
+            Some("expired")
+        );
+        assert!(q.outcomes.runs.is_empty());
+        let lock = q.entries[0].lock.as_mut().unwrap();
+        lock.locked_at = "1000".into();
+        lock.last_progress_at = "1000".into();
+        lock.progress_at = "1000".into();
+        q.claim_entry_for("foo", "", "worker-2", Some("expired"), &live())
+            .unwrap();
+        assert!(q.outcomes.runs.is_empty());
+        q.claim_entry_for("foo", "", "worker-2", Some("fresh"), &live())
+            .unwrap();
+        assert_eq!(q.outcomes.runs.len(), 1);
+        assert_eq!(q.outcomes.runs[0].id, "fresh");
+    }
+
+    #[test]
+    fn external_run_survives_reload_repeated_claim_and_ready_event() {
+        use crate::outcomes::Run;
+        let mut q = Queue::open(&tmp_path()).unwrap();
+        add_foo(&mut q);
+        q.claim_entry_for("foo", "", "worker-1", Some("run-9"), &live())
+            .unwrap();
+        let started = q.find("foo").unwrap().events.last().unwrap().time.clone();
+        q.save(&live()).unwrap();
+        q.load().unwrap();
+        q.claim_entry_for("foo", "", "worker-1", Some("run-9"), &live())
+            .unwrap();
+        assert_eq!(q.outcomes.runs.len(), 1);
+        assert_eq!(q.outcomes.runs[0].state, Run::Pending);
+        assert!(
+            q.record_external_event("foo", "", &board_event("ready-to-file"), &live())
+                .is_err()
+        );
+        assert_eq!(q.outcomes.runs[0].state, Run::Pending);
+        q.record_pending_filing("foo", pending_filing(), &live())
+            .unwrap();
+        q.record_external_event("foo", "", &board_event("ready-to-file"), &live())
+            .unwrap();
+        assert_eq!(q.outcomes.runs[0].state, Run::Ready);
+        assert_eq!(q.outcomes.runs[0].at.to_string(), started);
+        assert!(q.outcomes.obs_submits.is_empty());
+    }
+
+    #[test]
+    fn ready_event_finishes_only_the_external_holder() {
+        let mut q = Queue::open(&tmp_path()).unwrap();
+        add_foo(&mut q);
+        q.claim_entry_for("foo", "", "worker-1", Some("run-1"), &live())
+            .unwrap();
+        q.entries[0].pending_filing = Some(pending_filing());
+        let mut event = board_event("ready-to-file");
+        event.agent = "other".into();
+        assert!(q.record_external_event("foo", "", &event, &live()).is_err());
+        assert_eq!(q.outcomes.runs[0].state, crate::outcomes::Run::Pending);
+        event.agent = "worker-1".into();
+        q.record_external_event("foo", "", &event, &live()).unwrap();
+        assert_eq!(q.outcomes.runs[0].state, crate::outcomes::Run::Ready);
+        assert!(q.find("foo").unwrap().lock.is_none());
+    }
+
+    #[test]
+    fn matching_claim_keeps_a_legacy_spawn_in_its_original_utc_day() {
+        let mut q = Queue::open(&tmp_path()).unwrap();
+        add_foo(&mut q);
+        let now = now_unix();
+        q.lock_entry("foo", "worker-1", now, &live()).unwrap();
+        let started = now - now % 86_400 - 1;
+        let mut spawn = SpawnRecord::new("legacy", "c", "c", "work");
+        spawn.started_at = started.to_string();
+        q.entries[0].spawn_record = Some(spawn);
+        q.save(&live()).unwrap();
+        q.load().unwrap();
+        assert!(q.outcomes.runs.is_empty());
+        q.claim_entry_for("foo", "", "worker-1", Some("legacy"), &live())
+            .unwrap();
+        q.record_external_event("foo", "", &board_event("blocked"), &live())
+            .unwrap();
+        q.save(&live()).unwrap();
+        q.load().unwrap();
+        assert_eq!(q.outcomes.runs.len(), 1);
+        assert_eq!(q.outcomes.runs[0].at, started);
+        assert_eq!(q.outcomes.runs[0].state, crate::outcomes::Run::Failed);
+    }
+
+    #[test]
+    fn claim_limits_run_ids_by_character_before_taking_the_lock() {
+        let mut q = Queue::open(&tmp_path()).unwrap();
+        add_foo(&mut q);
+        let id = "🦀".repeat(300);
+        let before = q.find("foo").unwrap().clone();
+        for dry_run in [dry(), live()] {
+            let err = q
+                .claim_entry_for("foo", "", "worker", Some(&format!("{id}x")), &dry_run)
+                .unwrap_err();
+            assert!(err.to_string().contains("invalid run"));
+        }
+        assert_eq!(q.find("foo").unwrap(), &before);
+        assert!(q.outcomes.runs.is_empty());
+        q.claim_entry_for("foo", "", "worker", Some(&id), &live())
+            .unwrap();
+        assert_eq!(q.outcomes.runs[0].id, id);
+    }
+
+    #[test]
+    fn same_worker_claim_cannot_split_a_spawn_into_two_attempts() {
+        use crate::outcomes::Run;
+        let mut q = Queue::open(&tmp_path()).unwrap();
+        add_foo(&mut q);
+        q.lock_entry("foo", "worker-1", now_unix(), &live())
+            .unwrap();
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new("spawn", "c", "c", "work"),
+            &live(),
+        )
+        .unwrap();
+        let before = q.find("foo").unwrap().clone();
+        assert!(
+            q.claim_entry_for("foo", "", "worker-1", Some("other"), &live())
+                .is_err()
+        );
+        assert_eq!(q.find("foo").unwrap(), &before);
+        q.claim_entry_for("foo", "", "worker-1", Some("spawn"), &live())
+            .unwrap();
+        assert_eq!(q.find("foo").unwrap().attempts, before.attempts);
+        q.record_external_event("foo", "", &board_event("blocked"), &live())
+            .unwrap();
+        q.save(&live()).unwrap();
+        q.load().unwrap();
+        assert_eq!(q.outcomes.runs.len(), 1);
+        assert_eq!(q.outcomes.runs[0].id, "spawn");
+        assert_eq!(q.outcomes.runs[0].state, Run::Failed);
+    }
+
+    #[test]
+    fn same_id_takeover_keeps_one_attempt_through_completion_and_reload() {
+        use crate::outcomes::Run;
+        let mut q = Queue::open(&tmp_path()).unwrap();
+        add_foo(&mut q);
+        q.claim_entry_for("foo", "", "old", Some("run"), &live())
+            .unwrap();
+        let start = q.outcomes.runs[0].at;
+        let lock = q.entries[0].lock.as_mut().unwrap();
+        lock.last_progress_at = "1000".into();
+        lock.progress_at = "1000".into();
+        lock.locked_at = "1000".into();
+        q.save(&live()).unwrap();
+        q.load().unwrap();
+        q.claim_entry_for("foo", "", "worker-1", Some("run"), &live())
+            .unwrap();
+        q.save(&live()).unwrap();
+        q.load().unwrap();
+        let owner = q.find("foo").unwrap().lock.as_ref().unwrap();
+        assert_eq!(owner.locked_by, "worker-1");
+        assert_eq!(owner.external_run.as_deref(), Some("run"));
+        let active = q.outcomes.runs[0].state;
+        q.claim_entry_for("foo", "", "worker-1", Some("run"), &live())
+            .unwrap();
+        q.record_external_event("foo", "", &board_event("blocked"), &live())
+            .unwrap();
+        q.save(&live()).unwrap();
+        q.load().unwrap();
+        assert_eq!(q.outcomes.runs.len(), 1);
+        assert_eq!(q.outcomes.runs[0].at, start);
+        assert_eq!(q.outcomes.runs[0].state, Run::Failed);
+        assert_eq!(active, Run::Pending);
+    }
+
+    #[test]
+    fn claim_refuses_terminal_run_before_changing_the_live_assignment() {
+        use crate::outcomes::Run;
+        let mut q = Queue::open(&tmp_path()).unwrap();
+        add_foo(&mut q);
+        q.claim_entry_for("foo", "", "worker-1", Some("first"), &live())
+            .unwrap();
+        q.claim_entry_for("foo", "", "worker-1", Some("next"), &live())
+            .unwrap();
+        q.save(&live()).unwrap();
+        q.load().unwrap();
+        assert_eq!(q.outcomes.runs[0].state, Run::Cancelled);
+        let before = q.find("foo").unwrap().clone();
+        for dry_run in [dry(), live()] {
+            assert!(
+                q.claim_entry_for("foo", "", "worker-1", Some("first"), &dry_run)
+                    .is_err()
+            );
+        }
+        assert_eq!(q.find("foo").unwrap(), &before);
+        assert_eq!(q.outcomes.runs[1].state, Run::Pending);
+        q.record_external_event("foo", "", &board_event("blocked"), &live())
+            .unwrap();
+        q.set_status("foo", "pending", &live()).unwrap();
+        assert!(
+            q.claim_entry_for("foo", "", "other", Some("next"), &live())
+                .is_err()
+        );
+        assert!(q.find("foo").unwrap().lock.is_none());
+        assert_eq!(q.outcomes.runs[1].state, Run::Failed);
+    }
+
+    #[test]
+    fn external_takeover_cancels_then_block_fails_only_the_new_attempt() {
+        use crate::outcomes::Run;
+        let mut q = Queue::open(&tmp_path()).unwrap();
+        add_foo(&mut q);
+        q.claim_entry_for("foo", "", "old", Some("old-run"), &live())
+            .unwrap();
+        let lock = q.entries[0].lock.as_mut().unwrap();
+        lock.last_progress_at = "1000".into();
+        lock.progress_at = "1000".into();
+        lock.locked_at = "1000".into();
+        q.claim_entry_for("foo", "", "worker-1", Some("retry"), &live())
+            .unwrap();
+        q.record_external_event("foo", "", &board_event("blocked"), &live())
+            .unwrap();
+        assert_eq!(q.outcomes.runs.len(), 2);
+        assert_eq!(q.outcomes.runs[0].state, Run::Cancelled);
+        assert_eq!(q.outcomes.runs[1].state, Run::Failed);
     }
 
     #[test]
