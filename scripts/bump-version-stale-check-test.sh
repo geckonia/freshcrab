@@ -31,11 +31,14 @@
 # manifest carrying a literal version instead of inheriting fails
 # closed in both the bump and the workspace-version check, and a
 # missing or duplicated workspace version fails closed too. The
-# literal check counts every `version` key form TOML accepts
-# (single-quoted, quoted key), the inheritance check accepts the
-# dotted and inline-table forms, and a concrete image tag fails in
-# its ui, bare-semver and partial-precision forms on any surface
-# outside source and test trees.
+# manifests are parsed as TOML, so every `version` key form TOML
+# accepts counts (single-quoted, quoted key, dotted, a literal
+# behind a multiline string), the inheritance check accepts the
+# dotted, inline-table and quoted-key forms, a duplicated lock
+# entry refuses in any spelling of its name line, stale markdown
+# fails under any extension or case spelling, and a concrete image
+# tag fails in its ui, bare and partial-precision forms on any
+# surface outside source and test trees.
 #
 # The fixtures use the synthetic version 9.9.9, not the repo's own:
 # this file lives in the tree the real bump greps, so fixture literals
@@ -757,6 +760,150 @@ mkdir -p "$dir/docs/assets"
 printf '%s\x00binary\n' "$(image_tag 9.9.7)" > "$dir/docs/assets/blob.bin"
 plant "$dir" "binary tag hit"
 run_case "binary tag hit fails" fail "$dir" "concrete freshcrab image tag still appears in a binary file:"
+
+# A literal hidden behind a multiline string whose content looks
+# like a table header is still a second version key: the manifest
+# does not parse, and neither check reads it as inherited.
+dir="${TMP}/multiline-fake-header"
+make_fixture "$dir"
+cat >> "$dir/crates/freshcrab-api/Cargo.toml" <<'CASE_EOF'
+description = """
+[not-a-table]
+"""
+version = "9.9.10"
+CASE_EOF
+plant "$dir" "literal behind multiline string"
+assert_workspace_version "$dir" diverge
+run_case "literal behind multiline string fails" fail "$dir" "crates/freshcrab-api/Cargo.toml does not inherit the workspace version"
+
+# A dotted package.version key beside the [package] table is a
+# second version copy in the same way.
+dir="${TMP}/dotted-package-version"
+make_fixture "$dir"
+printf 'package.version = "9.9.10"\n' | cat - "$dir/crates/freshcrab-api/Cargo.toml" > "$dir/api.toml"
+mv "$dir/api.toml" "$dir/crates/freshcrab-api/Cargo.toml"
+plant "$dir" "dotted package version"
+assert_workspace_version "$dir" diverge
+run_case "dotted package.version fails" fail "$dir" "crates/freshcrab-api/Cargo.toml does not inherit the workspace version"
+
+# A dotted workspace version beside the [workspace.package] table
+# duplicates the single source.
+dir="${TMP}/dotted-workspace-version"
+make_fixture "$dir"
+printf 'workspace.package.version = "9.9.8"\n' | cat - "$dir/Cargo.toml" > "$dir/root.toml"
+mv "$dir/root.toml" "$dir/Cargo.toml"
+plant "$dir" "dotted workspace version"
+assert_workspace_version "$dir" diverge "no single X.Y.Z [workspace.package] version found"
+run_case "dotted workspace version fails" fail "$dir" "no single X.Y.Z [workspace.package] version found in Cargo.toml"
+
+# A duplicated workspace version behind a multiline string fails
+# the same way.
+dir="${TMP}/multiline-workspace-duplicate"
+make_fixture "$dir"
+cat > "$dir/Cargo.toml" <<'CASE_EOF'
+[workspace]
+members = ["crates/freshcrab-api", "crates/freshcrab-ui"]
+default-members = ["."]
+resolver = "2"
+
+[workspace.package]
+version = "9.9.9" # workspace version
+description = """
+[not-a-table]
+"""
+version = "9.9.8"
+
+[package]
+name = "freshcrab"
+version.workspace = true
+edition = "2021"
+CASE_EOF
+plant "$dir" "workspace duplicate behind multiline string"
+assert_workspace_version "$dir" diverge "no single X.Y.Z [workspace.package] version found"
+run_case "workspace duplicate behind multiline string fails" fail "$dir" "no single X.Y.Z [workspace.package] version found in Cargo.toml"
+
+# `version.workspace = 1` is not the boolean cargo requires.
+dir="${TMP}/inherit-int"
+make_fixture "$dir"
+sed -i.bak 's/version\.workspace = true/version.workspace = 1/' "$dir/crates/freshcrab-api/Cargo.toml"
+rm -f "$dir/crates/freshcrab-api/Cargo.toml.bak"
+plant "$dir" "inheritance is an int"
+assert_workspace_version "$dir" diverge
+run_case "integer inheritance fails" fail "$dir" "crates/freshcrab-api/Cargo.toml does not inherit the workspace version"
+
+# A quoted inheritance key is valid TOML and inherits.
+dir="${TMP}/quoted-key-inherit"
+make_fixture "$dir"
+sed -i.bak 's/version\.workspace = true/"version".workspace = true/' "$dir/crates/freshcrab-api/Cargo.toml"
+rm -f "$dir/crates/freshcrab-api/Cargo.toml.bak"
+plant "$dir" "quoted inheritance key"
+assert_workspace_version "$dir" 9.9.9
+run_case "quoted-key inheritance passes" pass "$dir"
+assert_workspace_version "$dir" 9.9.10
+
+# Single-component and bare partial-precision tags pin a release
+# line just as surely as a full version. Assembled, never written
+# out (see image_tag).
+dir="${TMP}/major-tag"
+make_fixture "$dir"
+printf 'podman pull ghcr.io/geckonia/freshcrab:v%s\n' "9" >> "$dir/README.md"
+plant "$dir" "major-only tag"
+run_case "major-only image tag fails" fail "$dir" "concrete freshcrab image tag still appears in"
+
+dir="${TMP}/bare-partial-tag"
+make_fixture "$dir"
+printf 'podman pull ghcr.io/geckonia/freshcrab:%s\n' "9.9" >> "$dir/README.md"
+plant "$dir" "bare partial tag"
+run_case "bare partial-precision image tag fails" fail "$dir" "concrete freshcrab image tag still appears in"
+
+dir="${TMP}/ui-major-tag"
+make_fixture "$dir"
+printf 'podman pull ghcr.io/geckonia/freshcrab-ui:v%s\n' "9" >> "$dir/README.md"
+plant "$dir" "ui major-only tag"
+run_case "major-only ui image tag fails" fail "$dir" "concrete freshcrab image tag still appears in"
+
+# A duplicated lock entry refuses in every TOML spelling of its
+# name line, not only the canonical one cargo writes.
+dir="${TMP}/lock-duplicate-comment"
+make_fixture "$dir"
+printf '\n[[package]]\nname = "freshcrab" # duplicate\nversion = "1.2.3"\n' >> "$dir/Cargo.lock"
+plant "$dir" "duplicate lock entry with comment"
+run_case "duplicate lock entry with comment fails" fail "$dir" "expected exactly one Cargo.lock entry for freshcrab (got 2)"
+
+dir="${TMP}/lock-duplicate-single-quote"
+make_fixture "$dir"
+printf "\n[[package]]\nname = 'freshcrab'\nversion = \"1.2.3\"\n" >> "$dir/Cargo.lock"
+plant "$dir" "duplicate lock entry single-quoted"
+run_case "duplicate lock entry single-quoted fails" fail "$dir" "expected exactly one Cargo.lock entry for freshcrab (got 2)"
+
+dir="${TMP}/lock-duplicate-quoted-key"
+make_fixture "$dir"
+printf '\n[[package]]\n"name" = "freshcrab"\nversion = "1.2.3"\n' >> "$dir/Cargo.lock"
+plant "$dir" "duplicate lock entry quoted key"
+run_case "duplicate lock entry quoted key fails" fail "$dir" "expected exactly one Cargo.lock entry for freshcrab (got 2)"
+
+# Markdown is a release surface under every extension and case
+# spelling, not only lowercase .md.
+dir="${TMP}/worker-stale-upper-md"
+make_fixture "$dir"
+mkdir -p "$dir/worker"
+printf 'pinned at 9.9.9\n' > "$dir/worker/UPPER.MD"
+plant "$dir" "stale version in uppercase markdown"
+run_case "stale version in uppercase markdown fails" fail "$dir"
+
+dir="${TMP}/worker-stale-markdown-ext"
+make_fixture "$dir"
+mkdir -p "$dir/worker"
+printf 'pinned at 9.9.9\n' > "$dir/worker/notes.markdown"
+plant "$dir" "stale version in .markdown file"
+run_case "stale version in .markdown file fails" fail "$dir"
+
+dir="${TMP}/worker-stale-mdx"
+make_fixture "$dir"
+mkdir -p "$dir/worker"
+printf 'pinned at 9.9.9\n' > "$dir/worker/notes.mdx"
+plant "$dir" "stale version in mdx file"
+run_case "stale version in mdx file fails" fail "$dir"
 
 # The real tree bumps clean: the workspace line, lock entries and
 # man stamps move to the next patch version, every manifest still

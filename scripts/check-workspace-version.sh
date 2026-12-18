@@ -23,42 +23,56 @@ set -euo pipefail
 # moves, so a version the bump would refuse cannot print here either.
 semver='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
 
-# Tolerant [workspace.package] version read: spaces around the table
-# name, the dotted key and `=`, either quote style for the key and
-# the value, and a trailing comment are allowed — every form TOML
-# itself accepts. Anything else (no workspace table, a version only
-# in [package]) yields nothing and fails closed below. Every match
-# is printed, not just the first: a duplicated version line is a
-# second copy, and the caller refuses anything but exactly one.
+# Manifests are parsed with tomllib (python3.11+), not pattern-matched:
+# every form TOML accepts — quoted keys and table headers, either
+# quote style, dotted keys, inline tables, a literal hidden behind a
+# multiline string — reads the same way cargo reads it, and a
+# duplicated key is a parse error. A parse failure, a missing table
+# or a non-string version yields nothing and fails closed below
+# (same rule as scripts/bump-version.sh).
 workspace_version() {
-  sed -n \
-    -e '/^[[:space:]]*\[[[:space:]]*workspace[[:space:]]*\.[[:space:]]*package[[:space:]]*\]/,/^[[:space:]]*\[/s/^[[:space:]]*["'\'']\{0,1\}version["'\'']\{0,1\}[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' \
-    -e "/^[[:space:]]*\[[[:space:]]*workspace[[:space:]]*\.[[:space:]]*package[[:space:]]*\]/,/^[[:space:]]*\[/s/^[[:space:]]*[\"']\{0,1\}version[\"']\{0,1\}[[:space:]]*=[[:space:]]*'\([^']*\)'.*/\1/p" \
-    Cargo.toml
+  python3 - <<'PYEOF'
+import tomllib
+
+try:
+    with open("Cargo.toml", "rb") as fh:
+        version = tomllib.load(fh)["workspace"]["package"]["version"]
+except Exception:
+    raise SystemExit(0)
+if isinstance(version, str):
+    print(version)
+PYEOF
 }
 
-# A manifest inherits exactly when its [package] table carries one
-# inheritance line — dotted (`version.workspace = true`, spaces
-# around the dot allowed) or inline-table
-# (`version = { workspace = true }`) — and no other `version` key
-# beside it in any form TOML accepts (quoted key, single-quoted
-# literal, `version.workspace = false`).
+# A manifest inherits exactly when its package version is the
+# inheritance table and nothing else: `version.workspace = true` in
+# any TOML spelling parses to that table, a literal version parses
+# to a string, and a literal beside the inheritance line does not
+# parse at all. The bool check is exact: `version.workspace = 1`
+# parses to an int, which cargo rejects and Python would equate
+# with True.
 inherits_workspace_version() {
-  local file="$1" inherit versionish
-  inherit=$(sed -n \
-    -e '/^[[:space:]]*\[[[:space:]]*package[[:space:]]*\]/,/^[[:space:]]*\[/s/^[[:space:]]*version[[:space:]]*\.[[:space:]]*workspace[[:space:]]*=[[:space:]]*true[[:space:]]*\(#.*\)\{0,1\}$/yes/p' \
-    -e '/^[[:space:]]*\[[[:space:]]*package[[:space:]]*\]/,/^[[:space:]]*\[/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*{[[:space:]]*workspace[[:space:]]*=[[:space:]]*true[[:space:]]*}[[:space:]]*\(#.*\)\{0,1\}$/yes/p' \
-    "$file" | grep -c . || true)
-  versionish=$(sed -n \
-    -e '/^[[:space:]]*\[[[:space:]]*package[[:space:]]*\]/,/^[[:space:]]*\[/s/^[[:space:]]*["'\'']\{0,1\}version["'\'']\{0,1\}[[:space:]]*\./yes/p' \
-    -e '/^[[:space:]]*\[[[:space:]]*package[[:space:]]*\]/,/^[[:space:]]*\[/s/^[[:space:]]*["'\'']\{0,1\}version["'\'']\{0,1\}[[:space:]]*=/yes/p' \
-    "$file" | grep -c . || true)
-  [ "$inherit" -eq 1 ] && [ "$versionish" -eq 1 ]
+  python3 - "$1" <<'PYEOF'
+import sys
+import tomllib
+
+try:
+    with open(sys.argv[1], "rb") as fh:
+        version = tomllib.load(fh)["package"]["version"]
+except Exception:
+    raise SystemExit(1)
+ok = (
+    isinstance(version, dict)
+    and len(version) == 1
+    and version.get("workspace") is True
+)
+raise SystemExit(0 if ok else 1)
+PYEOF
 }
 
 version=$(workspace_version)
-# Count lines, empty ones included: a duplicated empty version
-# line beside the real one is still a second copy.
+# Count lines, empty ones included: an empty version, or one
+# carrying a newline, is not a single X.Y.Z version.
 if [ "$(printf '%s\n' "$version" | grep -c '' || true)" -ne 1 ] || ! [[ "$version" =~ $semver ]]; then
   echo "no single X.Y.Z [workspace.package] version found in Cargo.toml (got '$version')" >&2
   exit 1

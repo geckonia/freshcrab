@@ -20,8 +20,8 @@
 # unrelated versions that can equal this repo's by coincidence, so
 # they are not grepped for the old version. A second check refuses
 # any concrete freshcrab image tag anywhere outside source and test
-# trees, at any age and precision: the placeholder is the
-# only tag form the docs may carry, so a concrete tag is a pinned
+# trees, at any age and precision: the placeholder is the only
+# tag form the docs may carry, so a concrete tag is a pinned
 # copy whether it lags the old version, equals it, or runs ahead.
 # The script rewrites the workspace line
 # and regenerates the pages, then verifies the result, so a
@@ -84,42 +84,56 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Tolerant [workspace.package] version read: spaces around the table
-# name, the dotted key and `=`, either quote style for the key and
-# the value, and a trailing comment are allowed — every form TOML
-# itself accepts (same rule as scripts/check-workspace-version.sh).
-# Every match is printed, not just the first: a duplicated version
-# line is a second copy, and the caller refuses anything but exactly
-# one. A version only in [package] yields nothing and fails closed
-# below.
+# Manifests are parsed with tomllib (python3.11+), not pattern-matched:
+# every form TOML accepts — quoted keys and table headers, either
+# quote style, dotted keys, inline tables, a literal hidden behind a
+# multiline string — reads the same way cargo reads it, and a
+# duplicated key is a parse error. A parse failure, a missing table
+# or a non-string version yields nothing and fails closed below
+# (same rule as scripts/check-workspace-version.sh).
 workspace_version() {
-  sed -n \
-    -e '/^[[:space:]]*\[[[:space:]]*workspace[[:space:]]*\.[[:space:]]*package[[:space:]]*\]/,/^[[:space:]]*\[/s/^[[:space:]]*["'\'']\{0,1\}version["'\'']\{0,1\}[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' \
-    -e "/^[[:space:]]*\[[[:space:]]*workspace[[:space:]]*\.[[:space:]]*package[[:space:]]*\]/,/^[[:space:]]*\[/s/^[[:space:]]*[\"']\{0,1\}version[\"']\{0,1\}[[:space:]]*=[[:space:]]*'\([^']*\)'.*/\1/p" \
-    Cargo.toml
+  python3 - <<'PYEOF'
+import tomllib
+
+try:
+    with open("Cargo.toml", "rb") as fh:
+        version = tomllib.load(fh)["workspace"]["package"]["version"]
+except Exception:
+    raise SystemExit(0)
+if isinstance(version, str):
+    print(version)
+PYEOF
 }
 
-# A manifest inherits exactly when its [package] table carries one
-# inheritance line — dotted or inline-table — and no other `version`
-# key beside it in any form TOML accepts (quoted key, single-quoted
-# literal, `version.workspace = false`) (same rule as
-# scripts/check-workspace-version.sh).
+# A manifest inherits exactly when its package version is the
+# inheritance table and nothing else: `version.workspace = true` in
+# any TOML spelling parses to that table, a literal version parses
+# to a string, and a literal beside the inheritance line does not
+# parse at all. The bool check is exact: `version.workspace = 1`
+# parses to an int, which cargo rejects and Python would equate
+# with True.
 inherits_workspace_version() {
-  local file="$1" inherit versionish
-  inherit=$(sed -n \
-    -e '/^[[:space:]]*\[[[:space:]]*package[[:space:]]*\]/,/^[[:space:]]*\[/s/^[[:space:]]*version[[:space:]]*\.[[:space:]]*workspace[[:space:]]*=[[:space:]]*true[[:space:]]*\(#.*\)\{0,1\}$/yes/p' \
-    -e '/^[[:space:]]*\[[[:space:]]*package[[:space:]]*\]/,/^[[:space:]]*\[/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*{[[:space:]]*workspace[[:space:]]*=[[:space:]]*true[[:space:]]*}[[:space:]]*\(#.*\)\{0,1\}$/yes/p' \
-    "$file" | grep -c . || true)
-  versionish=$(sed -n \
-    -e '/^[[:space:]]*\[[[:space:]]*package[[:space:]]*\]/,/^[[:space:]]*\[/s/^[[:space:]]*["'\'']\{0,1\}version["'\'']\{0,1\}[[:space:]]*\./yes/p' \
-    -e '/^[[:space:]]*\[[[:space:]]*package[[:space:]]*\]/,/^[[:space:]]*\[/s/^[[:space:]]*["'\'']\{0,1\}version["'\'']\{0,1\}[[:space:]]*=/yes/p' \
-    "$file" | grep -c . || true)
-  [ "$inherit" -eq 1 ] && [ "$versionish" -eq 1 ]
+  python3 - "$1" <<'PYEOF'
+import sys
+import tomllib
+
+try:
+    with open(sys.argv[1], "rb") as fh:
+        version = tomllib.load(fh)["package"]["version"]
+except Exception:
+    raise SystemExit(1)
+ok = (
+    isinstance(version, dict)
+    and len(version) == 1
+    and version.get("workspace") is True
+)
+raise SystemExit(0 if ok else 1)
+PYEOF
 }
 
 old=$(workspace_version)
-# Count lines, empty ones included: a duplicated empty version line
-# beside the real one is still a second copy.
+# Count lines, empty ones included: an empty version, or one
+# carrying a newline, is not a single X.Y.Z version.
 if [ "$(printf '%s\n' "$old" | grep -c '' || true)" -ne 1 ] || ! [[ "$old" =~ $semver ]]; then
   echo "no single X.Y.Z [workspace.package] version found in Cargo.toml (got '$old')" >&2
   exit 1
@@ -131,18 +145,37 @@ for manifest in Cargo.toml crates/freshcrab-api/Cargo.toml crates/freshcrab-ui/C
   fi
 done
 
-# Lock-entry version read, scoped to the exact package name so the
-# freshcrab entry can never satisfy the freshcrab-api read or the
-# reverse.
-lock_version() {
-  sed -n "/^[[:space:]]*name[[:space:]]*=[[:space:]]*\"$1\"$/,/^[[:space:]]*version[[:space:]]*=/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*\"\([^\"]*\)\".*/\1/p" Cargo.lock | head -1
+# Lock entries are parsed with tomllib like the manifests, scoped
+# to the exact package name so the freshcrab entry can never satisfy
+# the freshcrab-api read or the reverse. A second lock entry under a
+# workspace crate's name (a registry dependency that happens to
+# share it) would make the read ambiguous: which entry cargo moves
+# is then not the one verified. Refuse anything but exactly one
+# entry per crate, in any TOML spelling of the name line.
+read_lock_entries() {
+  python3 - <<'PYEOF'
+import tomllib
+
+try:
+    with open("Cargo.lock", "rb") as fh:
+        packages = tomllib.load(fh)["package"]
+except Exception:
+    raise SystemExit(0)
+for package in packages:
+    if isinstance(package, dict) and package.get("name") in (
+        "freshcrab",
+        "freshcrab-api",
+        "freshcrab-ui",
+    ):
+        print(package["name"], package.get("version", ""))
+PYEOF
 }
-# A second lock entry under a workspace crate's name (a registry
-# dependency that happens to share it) would make the first-match
-# read above ambiguous: which entry cargo moves is then not the one
-# verified. Refuse anything but exactly one entry per crate.
+lock_entries=$(read_lock_entries)
+lock_version() {
+  printf '%s\n' "$lock_entries" | sed -n "s/^$1 //p"
+}
 for crate in freshcrab freshcrab-api freshcrab-ui; do
-  entries=$(grep -c "^[[:space:]]*name[[:space:]]*=[[:space:]]*\"$crate\"[[:space:]]*$" Cargo.lock || true)
+  entries=$(printf '%s\n' "$lock_entries" | grep -c "^$crate " || true)
   if [ "$entries" -ne 1 ]; then
     echo "expected exactly one Cargo.lock entry for $crate (got $entries)" >&2
     exit 1
@@ -213,8 +246,11 @@ subst() { # sed-script file
 old_re=${old//./\\.}
 
 # Rewrite the one workspace line in whichever quote style it
-# carries; the key's own quoting rides in the captured prefix.
-ws_range='/^[[:space:]]*\[[[:space:]]*workspace[[:space:]]*\.[[:space:]]*package[[:space:]]*\]/,/^[[:space:]]*\[/'
+# carries; the key's own quoting rides in the captured prefix. A
+# workspace version written as a dotted or inline-table key parses
+# above but matches no line here, so the diff guard below refuses
+# the bump and restores the tree rather than guessing at the edit.
+ws_range='/^[[:space:]]*\[[[:space:]]*["'\'']\{0,1\}workspace["'\'']\{0,1\}[[:space:]]*\.[[:space:]]*["'\'']\{0,1\}package["'\'']\{0,1\}[[:space:]]*\]/,/^[[:space:]]*\[/'
 subst "${ws_range}s/^\([[:space:]]*[\"']\{0,1\}version[\"']\{0,1\}[[:space:]]*=[[:space:]]*\)\"$old_re\"\(.*\)/\1\"$new\"\2/; ${ws_range}s/^\([[:space:]]*[\"']\{0,1\}version[\"']\{0,1\}[[:space:]]*=[[:space:]]*\)'$old_re'\(.*\)/\1'$new'\2/" Cargo.toml
 
 # -p freshcrab -p freshcrab-api -p freshcrab-ui updates only the
@@ -270,6 +306,8 @@ done
 # pages are covered by the stale-version grep below, not by this
 # check.
 manifest=$(workspace_version)
+# Cargo rewrote the lock above; re-read its entries before verifying.
+lock_entries=$(read_lock_entries)
 locked=$(lock_version freshcrab)
 api_locked=$(lock_version freshcrab-api)
 ui_locked=$(lock_version freshcrab-ui)
@@ -318,7 +356,7 @@ check_stale_version() {
   # tag, so an exact `freshcrab:v<old>` reference on a release
   # surface is a stale copy like any other. That exception is what
   # let the docs pin lag two releases unnoticed.
-  git grep -E -n "(^|[^0-9.])$check_old_re([^0-9.]|$)" -- ':(glob)**/*.md' docs contrib completions man scripts >"$stale_tmp" || stale_rc=$?
+  git grep -E -n "(^|[^0-9.])$check_old_re([^0-9.]|$)" -- ':(glob,icase)**/*.md' ':(glob,icase)**/*.markdown' ':(glob,icase)**/*.mdx' docs contrib completions man scripts >"$stale_tmp" || stale_rc=$?
   if [ "$stale_rc" -gt 1 ]; then
     echo "stale-version check failed (git grep exit $stale_rc)" >&2
     exit 1
@@ -359,9 +397,9 @@ done
 # releases behind the tree, and no bump ever grepped for it), nor
 # one that runs ahead of it. So refuse any concrete freshcrab image
 # tag — `freshcrab:v<version>` or `freshcrab-ui:v<version>` at any
-# precision (vX.Y pins a release line just as surely), and the
-# bare-semver form without the `v` — anywhere outside source and
-# test trees, where a pinned image reference would likewise be a
+# precision (vX and vX.Y pin a release line just as surely), and
+# the bare form without the `v` at any precision — anywhere
+# outside source and test trees, where a pinned image reference would likewise be a
 # copy of this repo's version: the placeholder `vX.Y.Z` is the only
 # tag form allowed, at any age. The pattern names this repo's
 # image, so unrelated versions in those files — action pins, tool
@@ -369,7 +407,7 @@ done
 # image-tag string there is a fixture, not a published surface.
 tag_tmp=$(mktemp)
 tag_rc=0
-git grep -E -n 'freshcrab(-ui)?:(v[0-9]+(\.[0-9]+)+|[0-9]+\.[0-9]+\.[0-9]+)' -- . ':(exclude)src' ':(exclude)tests' ':(exclude,glob)crates/*/src/**' ':(exclude,glob)crates/*/tests/**' >"$tag_tmp" || tag_rc=$?
+git grep -E -n 'freshcrab(-ui)?:v?[0-9]+(\.[0-9]+)*' -- . ':(exclude)src' ':(exclude)tests' ':(exclude,glob)crates/*/src/**' ':(exclude,glob)crates/*/tests/**' >"$tag_tmp" || tag_rc=$?
 if [ "$tag_rc" -gt 1 ]; then
   echo "concrete image-tag check failed (git grep exit $tag_rc)" >&2
   exit 1
