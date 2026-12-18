@@ -31,12 +31,13 @@ use std::cmp::Ordering;
 pub use sandogasa_rpmvercmp::rpmvercmp;
 
 fn parse_epoch(version: &str) -> (u64, &str) {
-    if let Some((epoch, rest)) = version.split_once(':') {
-        if !epoch.is_empty() && epoch.chars().all(|c| c.is_ascii_digit()) {
-            // A huge epoch saturates to u64::MAX (it sorts above every
-            // real epoch); falling through to 0 would sort it below everything.
-            return (epoch.parse::<u64>().unwrap_or(u64::MAX), rest);
-        }
+    if let Some((epoch, rest)) = version.split_once(':')
+        && !epoch.is_empty()
+        && epoch.chars().all(|c| c.is_ascii_digit())
+    {
+        // A huge epoch saturates to u64::MAX (it sorts above every
+        // real epoch); falling through to 0 would sort it below everything.
+        return (epoch.parse::<u64>().unwrap_or(u64::MAX), rest);
     }
     (0, version)
 }

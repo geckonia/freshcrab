@@ -1620,25 +1620,25 @@ impl Observer {
             estimate,
             estimate_micros,
         );
-        if let Some(cap) = self.settings.token_cap {
-            if month_tokens > cap {
-                return Ok(BudgetDecision::BudgetExhausted {
-                    reason: format!(
-                        "month token budget spent: {month_tokens} of {cap} tokens accounted for (overshoot {} tokens)",
-                        month_tokens - cap
-                    ),
-                });
-            }
+        if let Some(cap) = self.settings.token_cap
+            && month_tokens > cap
+        {
+            return Ok(BudgetDecision::BudgetExhausted {
+                reason: format!(
+                    "month token budget spent: {month_tokens} of {cap} tokens accounted for (overshoot {} tokens)",
+                    month_tokens - cap
+                ),
+            });
         }
-        if let Some(cap) = self.settings.money_cap_micros {
-            if month_micros > cap {
-                return Ok(BudgetDecision::BudgetExhausted {
-                    reason: format!(
-                        "month money budget spent: {month_micros} of {cap} micro-dollars accounted for (overshoot {} micro-dollars)",
-                        month_micros - cap
-                    ),
-                });
-            }
+        if let Some(cap) = self.settings.money_cap_micros
+            && month_micros > cap
+        {
+            return Ok(BudgetDecision::BudgetExhausted {
+                reason: format!(
+                    "month money budget spent: {month_micros} of {cap} micro-dollars accounted for (overshoot {} micro-dollars)",
+                    month_micros - cap
+                ),
+            });
         }
         let (today_tokens, today_micros) = self.spent_today_at(today);
         let (day_tokens, day_micros) = projected_spend(
@@ -1647,23 +1647,23 @@ impl Observer {
             estimate,
             estimate_micros,
         );
-        if let Some(allowance) = self.daily_allowance_tokens_at(today) {
-            if day_tokens > allowance {
-                return Ok(BudgetDecision::Throttled {
-                    reason: format!(
-                        "day token allowance spent: {day_tokens} of {allowance} tokens accounted for today"
-                    ),
-                });
-            }
+        if let Some(allowance) = self.daily_allowance_tokens_at(today)
+            && day_tokens > allowance
+        {
+            return Ok(BudgetDecision::Throttled {
+                reason: format!(
+                    "day token allowance spent: {day_tokens} of {allowance} tokens accounted for today"
+                ),
+            });
         }
-        if let Some(allowance) = self.daily_allowance_micros_at(today) {
-            if day_micros > allowance {
-                return Ok(BudgetDecision::Throttled {
-                    reason: format!(
-                        "day money allowance spent: {day_micros} of {allowance} micro-dollars accounted for today"
-                    ),
-                });
-            }
+        if let Some(allowance) = self.daily_allowance_micros_at(today)
+            && day_micros > allowance
+        {
+            return Ok(BudgetDecision::Throttled {
+                reason: format!(
+                    "day money allowance spent: {day_micros} of {allowance} micro-dollars accounted for today"
+                ),
+            });
         }
         let reservation = Reservation {
             id: self.next_reservation,
@@ -1893,21 +1893,21 @@ impl Observer {
             ));
         }
         let (month_tokens, month_micros) = self.spent_in_current_month_at(today);
-        if let Some(cap) = self.settings.token_cap {
-            if month_tokens > cap {
-                parts.push(format!(
-                    "month token spend {month_tokens} passed the cap of {cap} tokens by {}",
-                    month_tokens - cap
-                ));
-            }
+        if let Some(cap) = self.settings.token_cap
+            && month_tokens > cap
+        {
+            parts.push(format!(
+                "month token spend {month_tokens} passed the cap of {cap} tokens by {}",
+                month_tokens - cap
+            ));
         }
-        if let Some(cap) = self.settings.money_cap_micros {
-            if month_micros > cap {
-                parts.push(format!(
-                    "month money spend {month_micros} passed the cap of {cap} micro-dollars by {}",
-                    month_micros - cap
-                ));
-            }
+        if let Some(cap) = self.settings.money_cap_micros
+            && month_micros > cap
+        {
+            parts.push(format!(
+                "month money spend {month_micros} passed the cap of {cap} micro-dollars by {}",
+                month_micros - cap
+            ));
         }
         if !parts.is_empty() {
             eprintln!(

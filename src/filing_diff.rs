@@ -381,10 +381,10 @@ fn reconcile(
     // Reserve room for new captures before filling gaps from the sidecar.
     let mut budget = CacheBudget::default();
     for entry in entries.iter_mut() {
-        if let Some(record) = entry.comparison.as_deref() {
-            if entry.comparison_id.as_ref() != Some(&record.id()) || !budget.admit(record) {
-                entry.comparison = None;
-            }
+        if let Some(record) = entry.comparison.as_deref()
+            && (entry.comparison_id.as_ref() != Some(&record.id()) || !budget.admit(record))
+        {
+            entry.comparison = None;
         }
     }
     let mut dirty = false;
@@ -441,10 +441,10 @@ pub(crate) fn publish(entries: &mut [QueueEntry], record: Record) {
         return;
     }
     for entry in entries.iter_mut() {
-        if let Some(previous) = entry.comparison.as_deref() {
-            if !previous.matches(entry) || !budget.admit(previous) {
-                entry.comparison = None;
-            }
+        if let Some(previous) = entry.comparison.as_deref()
+            && (!previous.matches(entry) || !budget.admit(previous))
+        {
+            entry.comparison = None;
         }
     }
     if let Some(entry) = entries.iter_mut().find(|e| record.matches(e)) {

@@ -294,10 +294,10 @@ pub fn confirmed_candidate(
     // Direct upstream check: an error fails the confirmation
     // instead of defaulting to false — a garbage upstream
     // response must not read as "no release".
-    if let Some(checker) = upstream {
-        if checker.confirm(package, &version)? {
-            return Ok(Some(primary));
-        }
+    if let Some(checker) = upstream
+        && checker.confirm(package, &version)?
+    {
+        return Ok(Some(primary));
     }
 
     Ok(None)

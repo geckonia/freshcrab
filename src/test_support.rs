@@ -2595,10 +2595,10 @@ impl ObsGateway for FakeObsGateway {
             return Err(crate::obs_gateway::no_obs_client_error(instance));
         }
         if instance.is_empty() {
-            if let Some(alias) = &self.default_alias {
-                if let Some(view) = self.by_instance.get(alias) {
-                    return Ok(view);
-                }
+            if let Some(alias) = &self.default_alias
+                && let Some(view) = self.by_instance.get(alias)
+            {
+                return Ok(view);
             }
             return Ok(self);
         }
@@ -2636,14 +2636,14 @@ impl ObsGateway for FakeObsGateway {
             return Err(crate::obs_gateway::no_obs_client_error(instance));
         }
         if instance.is_empty() {
-            if let Some(alias) = &self.default_alias {
-                if let Some(view) = self.by_instance.get(alias) {
-                    return Ok(ResolvedInstance {
-                        alias: alias.clone(),
-                        is_default: true,
-                        url: view.resolved_url(),
-                    });
-                }
+            if let Some(alias) = &self.default_alias
+                && let Some(view) = self.by_instance.get(alias)
+            {
+                return Ok(ResolvedInstance {
+                    alias: alias.clone(),
+                    is_default: true,
+                    url: view.resolved_url(),
+                });
             }
             return Ok(ResolvedInstance {
                 alias: default_alias,
@@ -3816,15 +3816,15 @@ impl PullRequestSource for FakeSource {
         let mut visible = opinion.clone();
         for (stored, answer) in &self.show_answers {
             if *stored == reference.to_string() {
-                if let Ok(pr) = answer {
-                    if let Some(asked) = pr.reviews.iter().find(|r| {
+                if let Ok(pr) = answer
+                    && let Some(asked) = pr.reviews.iter().find(|r| {
                         r.state == OpinionState::Asked
                             && r.reviewer
                                 .split(", ")
                                 .any(|part| part == visible.reviewer.as_str())
-                    }) {
-                        visible.reviewer = asked.reviewer.clone();
-                    }
+                    })
+                {
+                    visible.reviewer = asked.reviewer.clone();
                 }
                 break;
             }

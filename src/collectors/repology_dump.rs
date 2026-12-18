@@ -359,14 +359,14 @@ fn scan_dump<R: std::io::BufRead>(mut read: R) -> Result<HashMap<String, Candida
             terminated = true;
             break;
         }
-        if let Some(row) = parse_copy_row(&line, cols)? {
-            if !row.shadow {
-                aggs.entry(row.effname.clone()).or_default().add(
-                    &row.repo,
-                    &row.version,
-                    row.versionclass,
-                );
-            }
+        if let Some(row) = parse_copy_row(&line, cols)?
+            && !row.shadow
+        {
+            aggs.entry(row.effname.clone()).or_default().add(
+                &row.repo,
+                &row.version,
+                row.versionclass,
+            );
         }
     }
     if columns.is_none() {
@@ -596,10 +596,10 @@ impl<'a> RepologyDump<'a> {
         let today = utc_today();
         {
             let cache = self.cache.lock().unwrap();
-            if let Some((date, map)) = cache.map.as_ref() {
-                if *date == today {
-                    return Ok(map.clone());
-                }
+            if let Some((date, map)) = cache.map.as_ref()
+                && *date == today
+            {
+                return Ok(map.clone());
             }
         }
         let (path, date) = self.ensure_dump(&today)?;
@@ -616,10 +616,11 @@ impl<'a> RepologyDump<'a> {
         // identity, so it retries the scan instead.
         if let Some(scanned) = scanned {
             let cache = self.cache.lock().unwrap();
-            if let Some((failed_date, failed_identity, error)) = cache.failure.as_ref() {
-                if *failed_date == date && *failed_identity == scanned {
-                    return Err(error.clone());
-                }
+            if let Some((failed_date, failed_identity, error)) = cache.failure.as_ref()
+                && *failed_date == date
+                && *failed_identity == scanned
+            {
+                return Err(error.clone());
             }
         }
         let map = match scan_file(&path) {
@@ -651,10 +652,10 @@ impl<'a> RepologyDump<'a> {
             }
         };
         let mut cache = self.cache.lock().unwrap();
-        if let Some((cached_date, cached_map)) = cache.map.as_ref() {
-            if *cached_date == date {
-                return Ok(cached_map.clone());
-            }
+        if let Some((cached_date, cached_map)) = cache.map.as_ref()
+            && *cached_date == date
+        {
+            return Ok(cached_map.clone());
         }
         cache.map = Some((date, map.clone()));
         // The generation that failed structurally is gone — replaced
@@ -781,16 +782,16 @@ impl<'a> RepologyDump<'a> {
             copied
         };
         let final_size = offset + copied;
-        if let Some(total) = total {
-            if final_size != total {
-                // A corrupt partial never wedges the fallback: drop
-                // it and fail, so the next call starts clean.
-                let _ = std::fs::remove_file(&part_path);
-                let _ = std::fs::remove_file(&part_meta_path);
-                return Err(HttpError::Other(format!(
-                    "repology dump download size mismatch: got {final_size} bytes, expected {total}"
-                )));
-            }
+        if let Some(total) = total
+            && final_size != total
+        {
+            // A corrupt partial never wedges the fallback: drop
+            // it and fail, so the next call starts clean.
+            let _ = std::fs::remove_file(&part_path);
+            let _ = std::fs::remove_file(&part_meta_path);
+            return Err(HttpError::Other(format!(
+                "repology dump download size mismatch: got {final_size} bytes, expected {total}"
+            )));
         }
         std::fs::rename(&part_path, file_path)
             .map_err(|e| HttpError::Other(format!("repology dump rename failed: {e}")))?;

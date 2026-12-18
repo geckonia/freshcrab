@@ -64,13 +64,12 @@ pub fn send(dir: &Path, step: Option<&str>) {
     let Some(step) = token(step.unwrap_or("heartbeat").as_bytes()) else {
         return;
     };
-    if let Ok(socket) = UnixDatagram::unbound() {
-        if socket.set_nonblocking(true).is_ok()
-            && socket.send_to(step.as_bytes(), dir.join(SOCKET)).is_err()
-        {
-            // A full step queue cannot accept its own loss marker.
-            let _ = socket.send_to(b"!", dir.join(LOSS_SOCKET));
-        }
+    if let Ok(socket) = UnixDatagram::unbound()
+        && socket.set_nonblocking(true).is_ok()
+        && socket.send_to(step.as_bytes(), dir.join(SOCKET)).is_err()
+    {
+        // A full step queue cannot accept its own loss marker.
+        let _ = socket.send_to(b"!", dir.join(LOSS_SOCKET));
     }
 }
 
@@ -347,10 +346,10 @@ pub fn stopped(id: &str) {
         && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
     {
         // Even after restart or capacity refusal, a confirmed exit ends polling.
-        if runs.iter().filter(|r| r.sample.unavailable).count() >= MAX_RUNS {
-            if let Some(index) = runs.iter().position(|r| r.sample.unavailable) {
-                runs.remove(index);
-            }
+        if runs.iter().filter(|r| r.sample.unavailable).count() >= MAX_RUNS
+            && let Some(index) = runs.iter().position(|r| r.sample.unavailable)
+        {
+            runs.remove(index);
         }
         runs.push_back(Run {
             id: id.into(),
@@ -398,10 +397,10 @@ pub(crate) fn reconcile(mut before: Parked, entries: &[QueueEntry]) {
     for spawn in entries.iter().filter_map(|e| e.spawn_record.as_ref()) {
         before.remove(&spawn.run_id);
     }
-    if !before.is_empty() {
-        if let Ok(mut runs) = RUNS.lock() {
-            retire_removed(&mut runs, before, Instant::now());
-        }
+    if !before.is_empty()
+        && let Ok(mut runs) = RUNS.lock()
+    {
+        retire_removed(&mut runs, before, Instant::now());
     }
 }
 

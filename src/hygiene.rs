@@ -1211,17 +1211,17 @@ fn git_maintained_packages_for_project(
         packages: Vec::new(),
         partial_failures: Vec::new(),
     };
-    if !resolved.unresolved_packages.is_empty() {
-        if let Some(error) = resolved.unresolved_error {
-            let mut affected = resolved.unresolved_packages;
-            affected.sort();
-            affected.dedup();
-            outcome.partial_failures.push(GitScopeFailure {
-                project: project.to_string(),
-                packages: affected,
-                error,
-            });
-        }
+    if !resolved.unresolved_packages.is_empty()
+        && let Some(error) = resolved.unresolved_error
+    {
+        let mut affected = resolved.unresolved_packages;
+        affected.sort();
+        affected.dedup();
+        outcome.partial_failures.push(GitScopeFailure {
+            project: project.to_string(),
+            packages: affected,
+            error,
+        });
     }
     for group in &resolved.groups {
         if crate::error::auth_rejection_noted() {
@@ -1470,10 +1470,10 @@ fn git_maintained_packages_for_group(
                 continue;
             }
         };
-        if members.iter().any(|member| member == login) {
-            if let Ok(listed) = file.packages_for_group(group_name) {
-                matched.extend(listed);
-            }
+        if members.iter().any(|member| member == login)
+            && let Ok(listed) = file.packages_for_group(group_name)
+        {
+            matched.extend(listed);
         }
     }
     matched.sort();

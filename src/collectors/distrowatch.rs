@@ -148,10 +148,10 @@ impl PageSink {
                 None
             }
         };
-        if let Some(cell) = cell {
-            if let Some(frame) = self.tables.borrow_mut().last_mut() {
-                frame.row.push(cell);
-            }
+        if let Some(cell) = cell
+            && let Some(frame) = self.tables.borrow_mut().last_mut()
+        {
+            frame.row.push(cell);
         }
     }
 
@@ -161,15 +161,15 @@ impl PageSink {
     fn close_row(&self) {
         self.close_cell();
         let mut tables = self.tables.borrow_mut();
-        if let Some(frame) = tables.last_mut() {
-            if frame.in_row {
-                let row = std::mem::take(&mut frame.row);
-                let wraps_table = frame.wraps_table;
-                frame.in_row = false;
-                drop(tables);
-                if !wraps_table {
-                    self.rows.borrow_mut().push(row);
-                }
+        if let Some(frame) = tables.last_mut()
+            && frame.in_row
+        {
+            let row = std::mem::take(&mut frame.row);
+            let wraps_table = frame.wraps_table;
+            frame.in_row = false;
+            drop(tables);
+            if !wraps_table {
+                self.rows.borrow_mut().push(row);
             }
         }
     }
@@ -221,10 +221,8 @@ impl TokenSink for PageSink {
                             .is_some_and(|(cell_depth, cell)| {
                                 *cell_depth == depth && cell.trim().is_empty()
                             });
-                    if wraps_row {
-                        if let Some(frame) = self.tables.borrow_mut().last_mut() {
-                            frame.wraps_table = true;
-                        }
+                    if wraps_row && let Some(frame) = self.tables.borrow_mut().last_mut() {
+                        frame.wraps_table = true;
                     }
                     self.tables.borrow_mut().push(TableFrame::default());
                 }
@@ -315,10 +313,10 @@ impl TokenSink for PageSink {
                 // dropped, like `close_cell` drops a close for
                 // a cell at another depth.
                 let depth = self.tables.borrow().len();
-                if let Some((cell_depth, cell)) = self.cells.borrow_mut().last_mut() {
-                    if *cell_depth == depth {
-                        cell.push_str(&text);
-                    }
+                if let Some((cell_depth, cell)) = self.cells.borrow_mut().last_mut()
+                    && *cell_depth == depth
+                {
+                    cell.push_str(&text);
                 }
             }
             _ => {}

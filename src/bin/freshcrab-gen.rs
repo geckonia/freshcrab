@@ -608,14 +608,14 @@ mod tests {
             let page = fs::read_to_string(man_dir.join(name)).unwrap();
             for line in page.lines() {
                 let line = line.trim();
-                if let Some(target) = line.strip_suffix("(1)") {
-                    if let Some(rest) = target.strip_prefix("freshcrab") {
-                        let target = format!("freshcrab{}.1", rest.replace("\\-", "-"));
-                        assert!(
-                            pages.contains(&target),
-                            "page {name} references {target}, which was not generated"
-                        );
-                    }
+                if let Some(target) = line.strip_suffix("(1)")
+                    && let Some(rest) = target.strip_prefix("freshcrab")
+                {
+                    let target = format!("freshcrab{}.1", rest.replace("\\-", "-"));
+                    assert!(
+                        pages.contains(&target),
+                        "page {name} references {target}, which was not generated"
+                    );
                 }
             }
         }

@@ -918,17 +918,16 @@ impl UreqClient {
             && response.get_redirect_history().is_none_or(|h| h.len() == 1)
             && fixed_variant(response.headers())
             && storable(response.headers())
+            && let Some((header, value)) = validator(response.headers())
         {
-            if let Some((header, value)) = validator(response.headers()) {
-                self.remember(
-                    url,
-                    ValidatedBody {
-                        header,
-                        validator: value.to_owned(),
-                        body: body.clone(),
-                    },
-                );
-            }
+            self.remember(
+                url,
+                ValidatedBody {
+                    header,
+                    validator: value.to_owned(),
+                    body: body.clone(),
+                },
+            );
         }
         Ok(body)
     }
@@ -1485,12 +1484,12 @@ impl HttpClient for FakeHttpClient {
         // supplied, not a presented token recorded here.
         self.stall_if_stalled(url);
         self.bearer_gets.lock().unwrap().push(url.to_string());
-        if let Some(required) = self.bearer_required.lock().unwrap().get(url) {
-            if required != token {
-                return Err(HttpError::AuthRejected(format!(
-                    "http status: 401 for {url}"
-                )));
-            }
+        if let Some(required) = self.bearer_required.lock().unwrap().get(url)
+            && required != token
+        {
+            return Err(HttpError::AuthRejected(format!(
+                "http status: 401 for {url}"
+            )));
         }
         canned(&self.responses, url, "no canned response", true)
     }

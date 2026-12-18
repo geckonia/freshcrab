@@ -257,12 +257,12 @@ where
                             // best-effort: the delivery already
                             // landed, so a failed save only risks
                             // one duplicate, never a loss.
-                            if queue.promote_delivered_notifications() {
-                                if let Err(e) = queue.save_if_unmodified(dry_run) {
-                                    eprintln!(
-                                        "could not persist delivered-notification markers ({e}): the next run may re-send once"
-                                    );
-                                }
+                            if queue.promote_delivered_notifications()
+                                && let Err(e) = queue.save_if_unmodified(dry_run)
+                            {
+                                eprintln!(
+                                    "could not persist delivered-notification markers ({e}): the next run may re-send once"
+                                );
                             }
                             return Ok(value);
                         }
@@ -394,12 +394,12 @@ where
                         // best-effort: the delivery already
                         // landed, so a failed save only risks
                         // one duplicate, never a loss.
-                        if queue.promote_delivered_notifications() {
-                            if let Err(e) = queue.save_if_unmodified(dry_run) {
-                                eprintln!(
-                                    "could not persist delivered-notification markers ({e}): the next run may re-send once"
-                                );
-                            }
+                        if queue.promote_delivered_notifications()
+                            && let Err(e) = queue.save_if_unmodified(dry_run)
+                        {
+                            eprintln!(
+                                "could not persist delivered-notification markers ({e}): the next run may re-send once"
+                            );
                         }
                         return Ok(value);
                     }
@@ -843,15 +843,15 @@ fn main() -> ExitCode {
         if let Err(code) = check_event_text(event, "event") {
             return code;
         }
-        if let Some(blocker) = blocker {
-            if let Err(code) = check_event_text(blocker, "blocker") {
-                return code;
-            }
+        if let Some(blocker) = blocker
+            && let Err(code) = check_event_text(blocker, "blocker")
+        {
+            return code;
         }
-        if let Some(ask) = ask {
-            if let Err(code) = check_event_text_nonblank(ask, "ask") {
-                return code;
-            }
+        if let Some(ask) = ask
+            && let Err(code) = check_event_text_nonblank(ask, "ask")
+        {
+            return code;
         }
         if options.len() > freshcrab::queue::EVENT_OPTIONS_CAP {
             eprintln!(
@@ -865,15 +865,15 @@ fn main() -> ExitCode {
                 return code;
             }
         }
-        if let Some(version) = factory_version {
-            if let Err(code) = check_event_text(version, "factory-version") {
-                return code;
-            }
+        if let Some(version) = factory_version
+            && let Err(code) = check_event_text(version, "factory-version")
+        {
+            return code;
         }
-        if let Some(version) = upstream_version {
-            if let Err(code) = check_event_text(version, "upstream-version") {
-                return code;
-            }
+        if let Some(version) = upstream_version
+            && let Err(code) = check_event_text(version, "upstream-version")
+        {
+            return code;
         }
         if ask.is_some() && to != "waiting-user" {
             eprintln!("--ask is only valid with --to waiting-user");
@@ -932,10 +932,10 @@ fn main() -> ExitCode {
         if let Err(code) = check_event_text_nonblank(worker, "worker") {
             return code;
         }
-        if let Some(run) = run {
-            if let Err(code) = check_event_text(run, "run") {
-                return code;
-            }
+        if let Some(run) = run
+            && let Err(code) = check_event_text(run, "run")
+        {
+            return code;
         }
         claim_args = Some((
             package.clone(),

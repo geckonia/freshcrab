@@ -1385,15 +1385,15 @@ pub fn render_activity_graph(per_day: &[DayActivity]) -> String {
                 escape_html(&first.date)
             ));
         }
-        if n > 1 {
-            if let Some(last) = per_day.last() {
-                out.push_str(&format!(
-                    "<text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"end\">{}</text>\n",
-                    LEFT + plot_w,
-                    HEIGHT - 8.0,
-                    escape_html(&last.date)
-                ));
-            }
+        if n > 1
+            && let Some(last) = per_day.last()
+        {
+            out.push_str(&format!(
+                "<text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"end\">{}</text>\n",
+                LEFT + plot_w,
+                HEIGHT - 8.0,
+                escape_html(&last.date)
+            ));
         }
         for pct in [0.0, 25.0, 50.0, 75.0, 100.0] {
             out.push_str(&format!(

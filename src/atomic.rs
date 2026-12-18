@@ -229,13 +229,13 @@ pub(crate) fn read_guarded_bytes(
     if !opened.is_file() {
         return Err(format!("cannot read file {path:?}: not a regular file"));
     }
-    if let Some(cap) = max_bytes {
-        if opened.len() > cap {
-            return Err(format!(
-                "cannot read file {path:?}: {} bytes, over the {cap}-byte cap",
-                opened.len()
-            ));
-        }
+    if let Some(cap) = max_bytes
+        && opened.len() > cap
+    {
+        return Err(format!(
+            "cannot read file {path:?}: {} bytes, over the {cap}-byte cap",
+            opened.len()
+        ));
     }
     let mtime = opened
         .modified()
@@ -249,13 +249,13 @@ pub(crate) fn read_guarded_bytes(
         }
         .map_err(|e| format!("cannot read file {path:?}: {e}"))?;
     }
-    if let Some(cap) = max_bytes {
-        if bytes.len() as u64 > cap {
-            return Err(format!(
-                "cannot read file {path:?}: {} bytes, over the {cap}-byte cap",
-                bytes.len()
-            ));
-        }
+    if let Some(cap) = max_bytes
+        && bytes.len() as u64 > cap
+    {
+        return Err(format!(
+            "cannot read file {path:?}: {} bytes, over the {cap}-byte cap",
+            bytes.len()
+        ));
     }
     Ok(Some((bytes, mtime)))
 }

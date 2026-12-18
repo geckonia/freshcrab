@@ -172,26 +172,27 @@ pub fn judge_build(
         .filter(|(cell, code, _)| *code != "succeeded" || cell.dirty)
         .map(|(cell, code, _)| (*cell, *code))
         .collect();
-    if !waiting.is_empty() && waiting.iter().all(|(_, code)| *code == "scheduled") {
-        if let Some(previous) = previous {
-            // QUEUED-STUCK is sticky: a build still only-scheduled
-            // stays stuck — it already waited 30 minutes to get
-            // here, so re-judging it Pending would flap the recheck
-            // between an hour and ten minutes.
-            if previous.verdict == BuildWaitVerdict::QueuedStuck {
-                return (
-                    BuildWaitVerdict::QueuedStuck,
-                    format!("only scheduled cells left for {display_package} for 30+ minutes"),
-                );
-            }
-            if previous.verdict == BuildWaitVerdict::Pending
-                && now.saturating_sub(previous.recorded_at) >= QUEUED_STUCK_SECS
-            {
-                return (
-                    BuildWaitVerdict::QueuedStuck,
-                    format!("only scheduled cells left for {display_package} for 30+ minutes"),
-                );
-            }
+    if !waiting.is_empty()
+        && waiting.iter().all(|(_, code)| *code == "scheduled")
+        && let Some(previous) = previous
+    {
+        // QUEUED-STUCK is sticky: a build still only-scheduled
+        // stays stuck — it already waited 30 minutes to get
+        // here, so re-judging it Pending would flap the recheck
+        // between an hour and ten minutes.
+        if previous.verdict == BuildWaitVerdict::QueuedStuck {
+            return (
+                BuildWaitVerdict::QueuedStuck,
+                format!("only scheduled cells left for {display_package} for 30+ minutes"),
+            );
+        }
+        if previous.verdict == BuildWaitVerdict::Pending
+            && now.saturating_sub(previous.recorded_at) >= QUEUED_STUCK_SECS
+        {
+            return (
+                BuildWaitVerdict::QueuedStuck,
+                format!("only scheduled cells left for {display_package} for 30+ minutes"),
+            );
         }
     }
     if !waiting.is_empty() && waiting.iter().all(|(_, code)| *code == "blocked") {
