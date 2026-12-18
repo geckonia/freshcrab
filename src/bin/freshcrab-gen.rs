@@ -36,7 +36,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use clap_complete::Shell;
-use freshcrab::cli::cli_command;
+use freshcrab::cli::{cli_command, ui_cli_command};
 
 /// Render one man page. The file name is derived from the title here, so
 /// the call site never re-derives it: the file is `{title}.1`. The
@@ -318,6 +318,17 @@ fn run(root: PathBuf) -> Result<(), Box<dyn Error>> {
     // `help` children get pages too, so the `freshcrab-help.1`
     // SUBCOMMANDS cross-references resolve.
     render_man_tree(&man_dir, &cmd, "freshcrab", &mut expected, &mut page_count)?;
+    // The second shipped binary gets its page from the same
+    // definition site, so assets-drift covers it too.
+    let mut ui_cmd = ui_cli_command();
+    ui_cmd.build();
+    render_man_tree(
+        &man_dir,
+        &ui_cmd,
+        "freshcrab-ui",
+        &mut expected,
+        &mut page_count,
+    )?;
     prune_stale_man_pages(&man_dir, &expected)?;
 
     fs::create_dir_all(&completions_dir)?;
@@ -343,15 +354,30 @@ fn run(root: PathBuf) -> Result<(), Box<dyn Error>> {
             clap_complete::generate(shell, &mut comp_cmd, "freshcrab", &mut file);
         }
     }
-    let expected_completions: HashSet<String> =
-        ["freshcrab.bash", "freshcrab.zsh", "freshcrab.fish"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
+    for (shell, ext) in [
+        (Shell::Bash, "bash"),
+        (Shell::Zsh, "zsh"),
+        (Shell::Fish, "fish"),
+    ] {
+        let path = completions_dir.join(format!("freshcrab-ui.{ext}"));
+        let mut file = fs::File::create(&path)?;
+        clap_complete::generate(shell, &mut ui_cmd, "freshcrab-ui", &mut file);
+    }
+    let expected_completions: HashSet<String> = [
+        "freshcrab.bash",
+        "freshcrab.zsh",
+        "freshcrab.fish",
+        "freshcrab-ui.bash",
+        "freshcrab-ui.zsh",
+        "freshcrab-ui.fish",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
     prune_stale_completions(&completions_dir, &expected_completions)?;
 
     println!(
-        "wrote {page_count} man pages and 3 completions under {}",
+        "wrote {page_count} man pages and 6 completions under {}",
         root.display()
     );
     Ok(())
@@ -596,7 +622,7 @@ mod tests {
     }
 
     #[test]
-    fn run_writes_a_page_per_command_and_three_completions_and_prunes_orphans_on_a_second_run() {
+    fn run_writes_a_page_per_command_and_six_completions_and_prunes_orphans_on_a_second_run() {
         let tmp = freshcrab::test_support::test_tempdir().unwrap();
         let root = tmp.path().to_path_buf();
         run(root.clone()).unwrap();
@@ -605,9 +631,11 @@ mod tests {
         // children get pages too, and `decide`, `record-verdict`,
         // `heartbeat`, `event`, `claim`, `forward-check` and
         // `record-tokens` each add their own page plus a help page:
-        // twenty-five in all.
-        assert_eq!(fs::read_dir(root.join("man")).unwrap().count(), 25);
-        assert_eq!(fs::read_dir(root.join("completions")).unwrap().count(), 3);
+        // twenty-five, plus the freshcrab-ui page: twenty-six.
+        assert_eq!(fs::read_dir(root.join("man")).unwrap().count(), 26);
+        assert_eq!(fs::read_dir(root.join("completions")).unwrap().count(), 6);
+        assert!(root.join("man").join("freshcrab-ui.1").exists());
+        assert!(root.join("completions").join("freshcrab-ui.bash").exists());
         let hygiene_page =
             fs::read_to_string(root.join("man").join("freshcrab-hygiene.1")).unwrap();
         assert!(hygiene_page.contains("hygiene"));
@@ -656,6 +684,7 @@ mod tests {
         }
         let expected: HashSet<String> = [
             "freshcrab.1",
+            "freshcrab-ui.1",
             "freshcrab-hygiene.1",
             "freshcrab-daemon.1",
             "freshcrab-status.1",
@@ -690,8 +719,8 @@ mod tests {
         run(root.clone()).unwrap();
         assert!(!root.join("man").join("freshcrab-old.1").exists());
         assert!(!root.join("completions").join("freshcrab.old.bash").exists());
-        assert_eq!(fs::read_dir(root.join("man")).unwrap().count(), 25);
-        assert_eq!(fs::read_dir(root.join("completions")).unwrap().count(), 3);
+        assert_eq!(fs::read_dir(root.join("man")).unwrap().count(), 26);
+        assert_eq!(fs::read_dir(root.join("completions")).unwrap().count(), 6);
     }
 
     #[test]

@@ -36,7 +36,7 @@ pub fn render(out: &mut String, item: &Item<'_>, page: Option<&WorkerLogPageDto>
         escape_html(&p.run_id),
         p.next,
         p.terminal && !p.more,
-        p.source,
+        escape_html(&p.source),
         escape_html(&p.run_id)
     );
     if p.source != "OpenCode" {
@@ -61,7 +61,7 @@ pub fn render(out: &mut String, item: &Item<'_>, page: Option<&WorkerLogPageDto>
             r#"<li><time data-time="{}">{}</time> · {} · <strong>{}</strong> — {}</li>"#,
             event.time,
             event.time,
-            event.severity,
+            escape_html(&event.severity),
             escape_html(&event.step),
             escape_html(&event.message)
         );

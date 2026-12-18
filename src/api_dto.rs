@@ -3,9 +3,9 @@
 //! view, the worker-log page, and the mutation request/response
 //! bodies, plus [`API_VERSION`].
 //!
-//! This crate is types and serialization only — nothing serves
-//! yet, and no behaviour lives here. The daemon will serve these
-//! shapes as JSON; the UI will render from them. Record types
+//! This module is types and serialization only — no behaviour
+//! lives here. The daemon serves these shapes as JSON; the UI
+//! renders from them. Record types
 //! (`QueueEntry`, `ReviewRecord`) embed without duplicated
 //! shapes — duplicating them here would drift — but the served
 //! entries are the daemon's redacted, spawn-scrubbed copy (see
@@ -41,15 +41,15 @@
 //! rules, exactly as today — deserializing a request DTO
 //! directly would accept null optionals and empty strings and
 //! reject duplicates, all behaviour changes. The mutation
-//! content-type rule travels with the proxy: the UI forwards
-//! the browser's Content-Type verbatim and the daemon enforces
-//! `application/json` (415) as today; status and body pass
+//! content-type rule travels with the proxy: the UI checks
+//! `application/json` at its edge (415) and forwards the
+//! browser's Content-Type; the daemon enforces it again
+//! (415); status and body pass
 //! through the proxy unchanged.
 //!
-//! Rendering-helper surface (the UI-crate leaf owns this): the
-//! data crosses in these DTOs, but the pure helpers rendering
-//! reads are `pub(crate)` today and must widen or move with the
-//! UI code — `status::{held_filings, escalated_entries,
+//! Rendering-helper surface: the data crosses in these DTOs,
+//! and the pure helpers rendering reads are public in the root
+//! lib for the UI crate — `status::{held_filings, escalated_entries,
 //! escalated_records, in_progress_entries, in_progress_records,
 //! parked_records, orphaned_records, credential_sources,
 //! format_micros, format_cycle_time,
@@ -60,8 +60,8 @@
 //! `observer::{package_totals, PackageTotal, PackageTotals,
 //! TokenAttribution::overflow_status}`,
 //! `queue::sr_filed_in_range`, `filing_diff::View::html`, and
-//! the `webui::{ocr, item_log, spend}` submodules. Two helpers
-//! take `&Config`, which the UI will not hold: action-cap rows
+//! the `api::{ocr, item_log, spend}` submodules. Two helpers
+//! take `&Config`, which the UI does not hold: action-cap rows
 //! and effective priority re-derive from the DTO caps and
 //! priority overrides instead (first-match override over the
 //! kind/hotfix default; cap rows from review action history
@@ -80,10 +80,11 @@ use std::collections::BTreeSet;
 
 /// The wire-contract version. Same-repo lockstep releases make
 /// skew a deployment error, not a compatibility surface: on a
-/// mismatch the UI renders its daemon-unreachable page with the
-/// mismatch named, rather than rendering a shape it does not
+/// mismatch the UI treats the daemon as unreachable (stale
+/// cache under a banner naming the mismatch, else the 503
+/// page), rather than rendering a shape it does not
 /// understand. Bump on any breaking DTO change.
-pub const API_VERSION: u32 = 1;
+pub const API_VERSION: u32 = 2;
 
 /// The version-only probe shape: what a version check reads
 /// before trusting a full [`StateDto`]. A breaking DTO change
@@ -96,13 +97,15 @@ pub struct ApiVersionDto {
     pub daemon_version: String,
 }
 
-/// The published state as one DTO: what `GET /api/state` will
-/// serve and what the UI renders every page from. Served from
+/// The published state as one DTO: what `GET /api/state`
+/// serves and what the UI renders every page from. Per-entry
+/// OCR/comparison views are not in here: the item page fetches
+/// its one entry's view from `GET /api/entry-view`, so a page
+/// fetch never ships every entry's patch and findings. Served from
 /// the daemon's published snapshot; a read never blocks on a
 /// cycle. Before the first publish there is no state to serve:
-/// the daemon answers 503 (today's dashboard falls back to a
-/// per-request take and 503s only when that yields nothing;
-/// the split has no per-request take, so unseeded is 503).
+/// the daemon answers 503: there is no per-request take for
+/// the state DTO, so unseeded is 503.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StateDto {
     /// Always [`API_VERSION`] as served; the UI refuses a shape
@@ -147,20 +150,16 @@ pub struct SnapshotDto {
     pub hygiene_watched: BTreeSet<String>,
     /// When the snapshot was taken, epoch seconds.
     pub snapshot_at: u64,
-    /// Daemon-computed per-entry views (OCR classification,
-    /// filing comparison), one per entry in `entries` in the
-    /// same order, keyed by the entry identity (`package`,
-    /// `instance` — unique per entry by queue compaction).
-    /// These cannot be re-derived UI-side:
-    /// the OCR view classifies the original entry, never the
-    /// redacted copy the snapshot carries, and the comparison
-    /// record lives in a daemon sidecar (`#[serde(skip)]` on the
-    /// entry), so neither crosses inside `entries`.
-    pub entry_views: Vec<EntryViewDto>,
 }
 
-/// The daemon-computed views for one updater entry, keyed by
-/// the entry identity (`package`, `instance`).
+/// The daemon-computed view for one updater entry, served by
+/// `GET /api/entry-view?package=&instance=&created_at=` as an
+/// `Option<EntryViewDto>` (`null` when no entry matches that
+/// generation, never 404 — the same contract as the
+/// worker-log page). These cannot be re-derived UI-side: the
+/// OCR view classifies the original entry, never the redacted
+/// copy the snapshot carries, and the comparison record lives
+/// in a daemon sidecar (`#[serde(skip)]` on the entry).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EntryViewDto {
     pub package: String,

@@ -59,6 +59,7 @@ pub fn report(step: Option<&str>) {
     }
 }
 
+#[doc(hidden)]
 pub fn send(dir: &Path, step: Option<&str>) {
     let Some(step) = token(step.unwrap_or("heartbeat").as_bytes()) else {
         return;
@@ -307,6 +308,7 @@ pub(crate) fn register(id: &str, socket: ReportSockets) -> bool {
     true
 }
 
+#[doc(hidden)]
 pub fn listen(dir: &Path, id: &str) -> bool {
     bind(dir).is_some_and(|socket| register(id, socket))
 }
@@ -316,6 +318,7 @@ pub(crate) fn unlink(dir: &Path) {
     let _ = std::fs::remove_file(dir.join(LOSS_SOCKET));
 }
 
+#[doc(hidden)]
 pub fn abandon(id: &str) {
     if let Ok(mut runs) = RUNS.lock() {
         runs.retain(|run| run.id != id);
@@ -332,6 +335,7 @@ fn close(run: &mut Run, now: Instant) {
     run.updated = now;
 }
 
+#[doc(hidden)]
 pub fn stopped(id: &str) {
     let Ok(mut runs) = RUNS.lock() else { return };
     if let Some(run) = runs.iter_mut().find(|r| r.id == id) {

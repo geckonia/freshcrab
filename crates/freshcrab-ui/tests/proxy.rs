@@ -149,6 +149,31 @@ fn daemon_url_parse_accepts_host_port_and_rejects_paths() {
     assert!(DaemonUrl::parse("http://user@127.0.0.1:8081").is_err());
     assert!(DaemonUrl::parse("http://127.0.0.1:99999").is_err());
     assert!(DaemonUrl::parse("127.0.0.1:8081").is_err());
+    // The url crate is the grammar: invalid hosts refuse here,
+    // valid forms normalize instead of failing later opaque.
+    assert_eq!(
+        DaemonUrl::parse("http://%31%32%37.0.0.1:8081")
+            .unwrap()
+            .host,
+        "127.0.0.1"
+    );
+    assert!(DaemonUrl::parse("http://ho_st:8081").is_err());
+    assert!(DaemonUrl::parse("http://host:+8081").is_err());
+    assert!(DaemonUrl::parse("http://127.0.0.1:0").is_err());
+    let shorthand = DaemonUrl::parse("http://127.1:8081").unwrap();
+    assert_eq!(shorthand.host, "127.0.0.1");
+    assert!(DaemonUrl::parse("HTTP://127.0.0.1:8081").is_ok());
+    assert_eq!(DaemonUrl::parse("http://127.0.0.1:80").unwrap().port, 80);
+    assert!(DaemonUrl::parse("http://example.com.:8081").is_ok());
+    // Non-canonical forms refuse loudly, never remap :80.
+    assert!(DaemonUrl::parse("http://127.0.0.1:80 ").is_err());
+    assert!(DaemonUrl::parse("http://127.0.0.1:8\t0").is_err());
+    assert!(DaemonUrl::parse("http://127.0.0.1:80\\").is_err());
+    assert!(DaemonUrl::parse("http:/\\/127.0.0.1:80").is_err());
+    assert!(DaemonUrl::parse("http:///127.0.0.1:80").is_err());
+    assert!(DaemonUrl::parse("http:////127.0.0.1:80").is_err());
+    let v6 = DaemonUrl::parse("http://[::1]:8081").unwrap();
+    assert_eq!(v6.display(), "http://[::1]:8081");
 }
 
 #[test]
@@ -176,7 +201,12 @@ fn daemon_down_proxy_returns_503_json() {
 #[test]
 fn html_renders_from_state_and_stale_cache_after_daemon_dies() {
     let (daemon, _seen, handle) = canned_daemon(
-        vec![("/api/state", 200, "application/json", state_json(1))],
+        vec![(
+            "/api/state",
+            200,
+            "application/json",
+            state_json(freshcrab_api::API_VERSION),
+        )],
         1,
     );
     let mut server = UiServer::new(daemon);
@@ -188,7 +218,24 @@ fn html_renders_from_state_and_stale_cache_after_daemon_dies() {
     let response = server.handle(&get("/"), loopback());
     assert_eq!(response.status, 200);
     let body = String::from_utf8_lossy(&response.body);
-    assert!(body.contains("stale"), "got: {body}");
+    assert!(
+        body.contains("Daemon unreachable at"),
+        "stale banner missing: {body}"
+    );
+    // A stale 404 item page carries the banner too: it must
+    // not read as live.
+    let mut item = get("/item");
+    item.query = vec![
+        ("kind".to_string(), "updater".to_string()),
+        ("package".to_string(), "nope".to_string()),
+    ];
+    let response = server.handle(&item, loopback());
+    assert_eq!(response.status, 404);
+    let body = String::from_utf8_lossy(&response.body);
+    assert!(
+        body.contains("Daemon unreachable at"),
+        "stale banner missing on 404: {body}"
+    );
 }
 
 #[test]
@@ -251,4 +298,43 @@ fn mutation_edge_refuses_non_loopback_and_wrong_content_type() {
     request.content_type = Some("application/json".to_string());
     let response = server.handle(&request, loopback());
     assert_eq!(response.status, 503);
+}
+
+#[test]
+fn proxy_refuses_truncated_daemon_response() {
+    // Daemon claims 100 bytes, sends {} and closes: the proxy
+    // must not re-frame that as a complete 200.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = stream.read(&mut buf);
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{}",
+            )
+            .unwrap();
+    });
+    let daemon = DaemonUrl::parse(&format!("http://127.0.0.1:{port}")).unwrap();
+    let mut server = UiServer::new(daemon);
+    let response = server.handle(&get("/api/queue"), loopback());
+    assert_eq!(response.status, 503);
+    let body = String::from_utf8_lossy(&response.body);
+    assert!(body.contains("truncated"), "got: {body}");
+    handle.join().unwrap();
+}
+
+#[test]
+fn proxy_refuses_control_characters_in_content_type() {
+    let daemon = DaemonUrl::parse("http://127.0.0.1:1").unwrap();
+    let mut server = UiServer::new(daemon);
+    let mut request = get("/api/decide");
+    request.method = "POST".to_string();
+    request.content_type = Some("application/json; x\rInjected: evil".to_string());
+    request.body = b"{}".to_vec();
+    let response = server.handle(&request, loopback());
+    assert_eq!(response.status, 503);
+    let body = String::from_utf8_lossy(&response.body);
+    assert!(body.contains("control characters"), "got: {body}");
 }

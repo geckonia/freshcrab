@@ -70,6 +70,30 @@ mod tests {
         .expect("review fixture")
     }
 
+    fn entry_view() -> EntryViewDto {
+        EntryViewDto {
+            package: "tmux".to_string(),
+            instance: "default".to_string(),
+            ocr: OcrViewDto {
+                verdict: "GO".to_string(),
+                binding: "Stored stamp matches the filing tree".to_string(),
+                grader: Some("grader-a".to_string()),
+                tree: Some("tree-1".to_string()),
+                findings: vec![OcrFinding {
+                    file: "tmux.spec".to_string(),
+                    line: 12,
+                    evidence: "nit evidence".to_string(),
+                    grade: freshcrab::worker::OcrGrade::Nit,
+                }],
+                truncated: true,
+            },
+            comparison: ComparisonViewDto::Missing {
+                status: "unavailable".to_string(),
+                reason: "Comparison missing or evicted".to_string(),
+            },
+        }
+    }
+
     fn state() -> StateDto {
         let mut by_forge = BTreeMap::new();
         by_forge.insert(
@@ -95,27 +119,6 @@ mod tests {
                 reserved_sr_slots: 1,
                 hygiene_watched: BTreeSet::from(["tmux".to_string(), "vim".to_string()]),
                 snapshot_at: 1_700_000_300,
-                entry_views: vec![EntryViewDto {
-                    package: "tmux".to_string(),
-                    instance: "default".to_string(),
-                    ocr: OcrViewDto {
-                        verdict: "GO".to_string(),
-                        binding: "Stored stamp matches the filing tree".to_string(),
-                        grader: Some("grader-a".to_string()),
-                        tree: Some("tree-1".to_string()),
-                        findings: vec![OcrFinding {
-                            file: "tmux.spec".to_string(),
-                            line: 12,
-                            evidence: "nit evidence".to_string(),
-                            grade: freshcrab::worker::OcrGrade::Nit,
-                        }],
-                        truncated: true,
-                    },
-                    comparison: ComparisonViewDto::Missing {
-                        status: "unavailable".to_string(),
-                        reason: "Comparison missing or evicted".to_string(),
-                    },
-                }],
             },
             budget: BudgetDto {
                 snapshot: BudgetSnapshot {
@@ -194,11 +197,11 @@ mod tests {
             json["config_view"]["priority_overrides"][0]["priority"],
             "security"
         );
-        assert_eq!(json["snapshot"]["entry_views"][0]["ocr"]["truncated"], true);
-        assert_eq!(
-            json["snapshot"]["entry_views"][0]["comparison"]["status"],
-            "unavailable"
-        );
+        assert!(json["snapshot"].get("entry_views").is_none());
+        let view = entry_view();
+        let view_json = serde_json::to_value(&view).unwrap();
+        assert_eq!(view_json["ocr"]["truncated"], true);
+        assert_eq!(view_json["comparison"]["status"], "unavailable");
         // The version probe reads the stable prefix on its own.
         let probe: ApiVersionDto = serde_json::from_value(json.clone()).expect("version probe");
         assert_eq!(probe.api_version, API_VERSION);
@@ -216,13 +219,15 @@ mod tests {
         state.config_view.config_error = Some("bad yaml".to_string());
         state.poll = None;
         state.snapshot.last_cycle_dispatch = None;
-        state.snapshot.entry_views[0].ocr.grader = None;
-        state.snapshot.entry_views[0].ocr.tree = None;
-        state.snapshot.entry_views[0].ocr.findings[0].grade = freshcrab::worker::OcrGrade::Low;
+        let mut view = entry_view();
+        view.ocr.grader = None;
+        view.ocr.tree = None;
+        view.ocr.findings[0].grade = freshcrab::worker::OcrGrade::Low;
         state.config_view.daily_sr_cap = None;
         state.config_view.max_review_actions_per_day = None;
         state.budget.degraded = Some("ledger save failed".to_string());
         assert_eq!(round_trip(&state), state);
+        assert_eq!(round_trip(&view), view);
     }
 
     #[test]

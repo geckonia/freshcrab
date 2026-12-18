@@ -400,6 +400,33 @@ pub enum Commands {
     },
 }
 
+/// The `freshcrab-ui` command line: defined here, beside the
+/// daemon CLI, so the man/completion generator covers both
+/// shipped binaries from the one definition site and the UI
+/// binary parses exactly what the assets document.
+#[derive(Debug, Parser)]
+#[command(
+    name = "freshcrab-ui",
+    version,
+    about = "Web dashboard for the freshcrab daemon, served from its JSON API"
+)]
+pub struct UiArgs {
+    /// Daemon API base URL (http://host:port).
+    #[arg(long, default_value = "http://127.0.0.1:8081")]
+    pub daemon_url: String,
+    /// Bind address for the dashboard (IP literal).
+    #[arg(long, default_value = "127.0.0.1")]
+    pub bind: String,
+    /// Port for the dashboard.
+    #[arg(long, default_value_t = 8080)]
+    pub port: u16,
+}
+
+/// The `freshcrab-ui` clap command, for the asset generator.
+pub fn ui_cli_command() -> clap::Command {
+    UiArgs::command()
+}
+
 /// The shared clap `Command` definition, for the generator.
 pub fn cli_command() -> clap::Command {
     Cli::command()

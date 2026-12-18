@@ -89,8 +89,15 @@ podman run --rm --network host --entrypoint freshcrab-ui freshcrab \
 On a bridge network instead, set `api_bind: 0.0.0.0` in the
 daemon config, run the UI with `--bind 0.0.0.0` and a
 `--daemon-url` naming the daemon container, and publish only the
-dashboard port (`-p 127.0.0.1:8080:8080`). Mutations stay
-loopback-only at both hops either way. Daemon down, the UI
+dashboard port (`-p 127.0.0.1:8080:8080`). That deployment is
+read-only: mutations require a loopback peer at the UI edge
+and again at the daemon, and on a bridge neither hop sees
+loopback (the browser arrives via the bridge gateway, the UI
+via its container address), so priority/decide/review-decide
+answer 403. Mutations work only when browser, UI, and daemon
+share loopback — host networking or one network namespace.
+There is no mutation token; an auth model for the bridge
+topology is undecided. Daemon down, the UI
 serves its last snapshot under a stale banner (or a 503
 unreachable page when it never fetched one) and proxied `/api/*`
 answers 503 JSON. `ui_bind`/`ui_port` in an existing daemon

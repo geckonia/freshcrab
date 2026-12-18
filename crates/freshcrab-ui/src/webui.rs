@@ -89,6 +89,7 @@ pub fn route_html(
     request: &HttpRequest,
     state: &StateDto,
     worker_log: Option<&WorkerLogPageDto>,
+    entry_view: Option<&EntryViewDto>,
 ) -> Response {
     let dashboard = dashboard_from_state(state);
     let config = config_from_view(&state.config_view);
@@ -141,9 +142,7 @@ pub fn route_html(
         "/item" => match item_from_query(snapshot, &request.query) {
             Ok(Some(item)) => {
                 let entry_view = match &item {
-                    Item::Updater(entry) => state.snapshot.entry_views.iter().find(|view| {
-                        view.package == entry.package && view.instance == entry.instance
-                    }),
+                    Item::Updater(_) => entry_view,
                     Item::Reviewer(_) => None,
                 };
                 Response::ok(
