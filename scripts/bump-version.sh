@@ -24,9 +24,11 @@
 # this repo's by coincidence, so they are not grepped for the old
 # version. A second check refuses a concrete tag or digest pin on
 # any freshcrab-prefixed image name anywhere outside source and
-# test trees, at any age and precision: the placeholder is the
-# only version form the docs may carry, so a concrete tag or
-# digest is a pinned copy whether it lags the old version, equals
+# test trees — and in the release dirs whole, where a nested src/,
+# tests/ or build.rs is still a published surface — at any age and
+# precision: the placeholder is the only version form the docs may
+# carry, so a concrete tag or digest is a pinned copy whether it
+# lags the old version, equals
 # it, or runs ahead. Both checks scan tracked and untracked
 # non-ignored files with backslash-newline continuations joined,
 # so a reference split across a shell continuation line is seen
@@ -561,6 +563,11 @@ DOC_SUFFIXES = MARKDOWN_EXTS | DOC_EXTS
 
 
 def in_source_or_test(parts):
+    # The release dirs are scanned whole: a nested src/, tests/ or
+    # build.rs under one is a published surface, not a source or
+    # test tree, so the exclusion never applies there.
+    if parts[0] in RELEASE_DIRS:
+        return False
     if parts[-1] == "build.rs":
         return True
     dirs = parts[:-1]
@@ -746,9 +753,10 @@ done
 # tag two releases behind the tree, and no bump ever grepped for
 # it), nor one that runs ahead of it. So refuse any concrete
 # freshcrab image tag or digest pin outside source and test
-# trees, where a pinned image reference would likewise be a copy
-# of this repo's version: the placeholder `vX.Y.Z` is the only
-# version form allowed, at any age, and a floating tag stays
+# trees (the release dirs whole, nested src/, tests/ and build.rs
+# included), where a pinned image reference would likewise be a
+# copy of this repo's version: the placeholder `vX.Y.Z` is the
+# only version form allowed, at any age, and a floating tag stays
 # allowed only without a digest. The pattern names this repo's
 # image, so unrelated versions in those files — action pins,
 # tool pins — do not match it.
