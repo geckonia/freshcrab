@@ -11,8 +11,10 @@ geectl, rpmcrab and spec-cleaner are pinned to defined versions
 (see the Dockerfile pins); the other tools are distro versions.
 Invoke them by name; do not build them from source.
 
-- `rpmcrab` — the linter. Run it over the built RPMs: `rpmcrab <rpm>`.
-  Target: 0 errors / 0 warnings.
+- `rpmcrab` — the linter. Run it over the built RPMs with
+  `--format json`: `rpmcrab --format json <rpm>`; keep its
+  `summary.metrics` object for the completion file. Target:
+  0 errors / 0 warnings.
 - `spec-cleaner` — the spec cleaner. Run it in full mode as the final
   step: `spec-cleaner -i --remove-groups --suse-copyright <spec>`.
 - `geectl` — the OBS client. Branch, build, and commit with it (see
@@ -355,7 +357,7 @@ them into the Muse brief.
 
 You work in a fresh clone on the configured worker host; run cargo, `gh`, `geectl`, `rpmcrab`, and `spec-cleaner` natively there. No container is involved. Clone fresh once into `<worktree>` and work there.
 
-- `rpmcrab` — the linter. Run it over the built RPMs: `rpmcrab <rpm>`. Target: 0 errors / 0 warnings.
+- `rpmcrab` — the linter. Run it over the built RPMs with `--format json`: `rpmcrab --format json <rpm>`; keep its `summary.metrics` object for the completion file. Target: 0 errors / 0 warnings.
 - `spec-cleaner` — the spec cleaner. Run it in full mode as the final step: `spec-cleaner -i --remove-groups --suse-copyright <spec>`.
 - `geectl` — the OBS client. Branch, build, and commit with it (see below). You never file a submit request in this run — a separate submitter agent run files (step 7).
 - `bugwarden` — the Bugzilla helper. It is not on the host: for bug-involved items, run it inside the worker-image container (`podman run --rm localhost/freshcrab-worker:latest bugwarden ...`); until that image exists, escalate the bug-reading part instead of improvising it.
@@ -403,7 +405,7 @@ them into the external brief.
 
 You work inside the watcher container; run cargo, `gh`, `geectl`, `rpmcrab`, and `spec-cleaner` there. No SSH and no worktree host are involved: the tools are on PATH in the container, and the daemon's data dir, config, and queue are mounted at the daemon's paths (see the handover file). Work in a fresh checkout inside the container — clone fresh once into a temp dir and work there.
 
-- `rpmcrab` — the linter. Run it over the built RPMs: `rpmcrab <rpm>`. Target: 0 errors / 0 warnings.
+- `rpmcrab` — the linter. Run it over the built RPMs with `--format json`: `rpmcrab --format json <rpm>`; keep its `summary.metrics` object for the completion file. Target: 0 errors / 0 warnings.
 - `spec-cleaner` — the spec cleaner. Run it in full mode as the final step: `spec-cleaner -i --remove-groups --suse-copyright <spec>`.
 - `geectl` — the OBS client. Branch, build, and commit with it (see below). You never file a submit request in this run — a separate submitter agent run files (step 7).
 - `bugwarden` — the Bugzilla helper. Use it to read bugs and post comments when a bug is involved.

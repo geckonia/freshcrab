@@ -545,8 +545,14 @@ fn cycle_tab_renders_tool_metrics() {
         },
         rpmcrab: Some(freshcrab::api_dto::RpmcrabMetricsDto {
             checks_run: 10,
-            findings_error: 4,
-            ..Default::default()
+            checks_skipped: 11,
+            packages_parsed: 12,
+            specfiles_parsed: 13,
+            parse_failures: 14,
+            findings_error: 15,
+            findings_warning: 16,
+            findings_info: 17,
+            findings_filtered: 18,
         }),
     };
     let html = freshcrab_ui::webui::render_dashboard(
@@ -560,9 +566,24 @@ fn cycle_tab_renders_tool_metrics() {
         &tool_metrics,
     );
     assert!(html.contains("<div id=\"tool-metrics\"><h2>Tool metrics</h2>"));
-    assert!(html.contains("geectl HTTP requests</th><td>1,234</td>"));
-    assert!(html.contains("rpmcrab checks run</th><td>10</td>"));
-    assert!(html.contains("rpmcrab findings (error)</th><td>4</td>"));
+    for row in [
+        "geectl HTTP requests</th><td>1,234</td>",
+        "geectl HTTP retries</th><td>3</td>",
+        "geectl HTTP errors</th><td>2</td>",
+        "geectl cache hits</th><td>40</td>",
+        "geectl cache misses</th><td>9</td>",
+        "rpmcrab checks run</th><td>10</td>",
+        "rpmcrab checks skipped</th><td>11</td>",
+        "rpmcrab packages parsed</th><td>12</td>",
+        "rpmcrab specfiles parsed</th><td>13</td>",
+        "rpmcrab parse failures</th><td>14</td>",
+        "rpmcrab findings (error)</th><td>15</td>",
+        "rpmcrab findings (warning)</th><td>16</td>",
+        "rpmcrab findings (info)</th><td>17</td>",
+        "rpmcrab findings filtered</th><td>18</td>",
+    ] {
+        assert!(html.contains(row), "missing row {row}: {html}");
+    }
     let html = freshcrab_ui::webui::render_dashboard(
         &snapshot,
         &canned_panel(&snapshot, &config),

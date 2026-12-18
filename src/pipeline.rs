@@ -23437,6 +23437,43 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn collected_run_records_reported_rpmcrab_metrics() {
+        // The aggregation wiring: a collected completion's
+        // counters enter the retained sum, and a completion
+        // reporting none leaves it absent (the dashboard serves
+        // null until a run reports).
+        let metrics = Metrics::new();
+        let mut completion = CompletionFile {
+            run_id: "run-1".to_string(),
+            package: "foo".to_string(),
+            steps: CompletedSteps::all(),
+            gate_stamp_tree: "tree".to_string(),
+            branch_project: "home:scarabeus_iv:branches:foo".to_string(),
+            pending_filing: None,
+            verdict: None,
+            tokens_input: None,
+            tokens_cache_read: None,
+            tokens_cache_write: None,
+            tokens_out: None,
+            started_at: 1000,
+            finished_at: 2000,
+            model: None,
+            rpmcrab_metrics: None,
+            log_tail: vec![],
+        };
+        record_collected_run(Some(&metrics), &completion, &leap_entry(), 3000);
+        assert_eq!(metrics.rpmcrab_metrics(), None);
+        let reported = crate::api_dto::RpmcrabMetricsDto {
+            checks_run: 10,
+            findings_error: 2,
+            ..Default::default()
+        };
+        completion.rpmcrab_metrics = Some(reported.clone());
+        record_collected_run(Some(&metrics), &completion, &leap_entry(), 3000);
+        assert_eq!(metrics.rpmcrab_metrics(), Some(reported));
+    }
+
+    #[test]
     fn collected_run_timing_distinguishes_silent_skip_from_overflow() {
         // OCR nits 1+3 on #817: the end-to-end test above pins only
         // the recording side - it cannot observe the silence, and
