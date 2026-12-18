@@ -429,7 +429,7 @@ impl ConfigCache {
                 let message = e.to_string();
                 if self.gate.note_failure(&message) {
                     eprintln!(
-                        "freshcrab-ui: config reload failed: {}, falling back to defaults",
+                        "freshcrab-api: config reload failed: {}, falling back to defaults",
                         sanitize_for_log(&message)
                     );
                 }
@@ -490,7 +490,7 @@ impl ScanCache {
                 let message = e.to_string();
                 if self.gate.note_failure(&message) {
                     eprintln!(
-                        "freshcrab-ui: instance scan failed: {}",
+                        "freshcrab-api: instance scan failed: {}",
                         sanitize_for_log(&message)
                     );
                 }
@@ -538,7 +538,7 @@ fn lock_queue_or_503<'a>(
         Some(guard) => Ok(guard),
         None => {
             eprintln!(
-                "freshcrab-ui: {target_desc} refused: queue locked by a cycle, retry after the cycle"
+                "freshcrab-api: {target_desc} refused: queue locked by a cycle, retry after the cycle"
             );
             Err(Response::service_unavailable(
                 true,
@@ -1296,12 +1296,12 @@ fn handle_priority(
         .map(|addr| addr.to_string())
         .unwrap_or_else(|| "unknown".to_string());
     if !mutation_authorized(remote) {
-        eprintln!("freshcrab-ui: refused priority mutation from {remote_str} (not loopback)");
+        eprintln!("freshcrab-api: refused priority mutation from {remote_str} (not loopback)");
         return Response::forbidden(true);
     }
     if !is_json_content_type(request.content_type.as_deref()) {
         eprintln!(
-            "freshcrab-ui: refused priority mutation from {remote_str} (content type is not application/json)"
+            "freshcrab-api: refused priority mutation from {remote_str} (content type is not application/json)"
         );
         return Response::unsupported_media_type(true);
     }
@@ -1347,7 +1347,7 @@ fn handle_priority(
         Ok(stored) => stored,
         Err(e) => {
             eprintln!(
-                "freshcrab-ui: priority update failed for {}: {}",
+                "freshcrab-api: priority update failed for {}: {}",
                 sanitize_for_log(&handle),
                 sanitize_for_log(&e.to_string())
             );
@@ -1367,7 +1367,7 @@ fn handle_priority(
         body["warning"] = serde_json::json!("no current item matches this handle");
     }
     eprintln!(
-        "freshcrab-ui: priority {}: {old} -> {} from {remote_str}{}",
+        "freshcrab-api: priority {}: {old} -> {} from {remote_str}{}",
         sanitize_for_log(&handle),
         stored.as_str(),
         if unknown {
@@ -1482,12 +1482,12 @@ fn handle_decide(
         .map(|addr| addr.to_string())
         .unwrap_or_else(|| "unknown".to_string());
     if !mutation_authorized(remote) {
-        eprintln!("freshcrab-ui: refused decide mutation from {remote_str} (not loopback)");
+        eprintln!("freshcrab-api: refused decide mutation from {remote_str} (not loopback)");
         return Response::forbidden(true);
     }
     if !is_json_content_type(request.content_type.as_deref()) {
         eprintln!(
-            "freshcrab-ui: refused decide mutation from {remote_str} (content type is not application/json)"
+            "freshcrab-api: refused decide mutation from {remote_str} (content type is not application/json)"
         );
         return Response::unsupported_media_type(true);
     }
@@ -1565,7 +1565,7 @@ fn handle_decide(
             }
             Err(e) => {
                 eprintln!(
-                    "freshcrab-ui: decide failed for {}: {}",
+                    "freshcrab-api: decide failed for {}: {}",
                     sanitize_for_log(&body.package),
                     sanitize_for_log(&e.to_string())
                 );
@@ -1596,7 +1596,7 @@ fn handle_decide(
             }
             Err(e) => {
                 eprintln!(
-                    "freshcrab-ui: decide failed for {}: {}",
+                    "freshcrab-api: decide failed for {}: {}",
                     sanitize_for_log(&body.package),
                     sanitize_for_log(&e.to_string())
                 );
@@ -1612,7 +1612,7 @@ fn handle_decide(
             rollback(&mut locked);
         }
         eprintln!(
-            "freshcrab-ui: decide save failed for {}: {}",
+            "freshcrab-api: decide save failed for {}: {}",
             sanitize_for_log(&body.package),
             sanitize_for_log(&e.to_string())
         );
@@ -1627,7 +1627,7 @@ fn handle_decide(
     }
     let recorded = !dry_run.enabled();
     eprintln!(
-        "freshcrab-ui: decide {}: {} ({outcome}) from {remote_str}{}",
+        "freshcrab-api: decide {}: {} ({outcome}) from {remote_str}{}",
         sanitize_for_log(&body.package),
         sanitize_for_log(&body.decision),
         if recorded {
@@ -1693,12 +1693,12 @@ fn handle_review_decide(
         .map(|addr| addr.to_string())
         .unwrap_or_else(|| "unknown".to_string());
     if !mutation_authorized(remote) {
-        eprintln!("freshcrab-ui: refused review-decide mutation from {remote_str} (not loopback)");
+        eprintln!("freshcrab-api: refused review-decide mutation from {remote_str} (not loopback)");
         return Response::forbidden(true);
     }
     if !is_json_content_type(request.content_type.as_deref()) {
         eprintln!(
-            "freshcrab-ui: refused review-decide mutation from {remote_str} (content type is not application/json)"
+            "freshcrab-api: refused review-decide mutation from {remote_str} (content type is not application/json)"
         );
         return Response::unsupported_media_type(true);
     }
@@ -1726,7 +1726,7 @@ fn handle_review_decide(
         // like the live path.
         if !HUMAN_DECISIONS.contains(&decision.as_str()) {
             eprintln!(
-                "freshcrab-ui: review-decide failed for {} on {}: invalid human decision {} (expected one of {})",
+                "freshcrab-api: review-decide failed for {} on {}: invalid human decision {} (expected one of {})",
                 sanitize_for_log(&reference),
                 sanitize_for_log(&instance),
                 sanitize_for_log(&decision),
@@ -1741,7 +1741,7 @@ fn handle_review_decide(
             return Response::not_found(true);
         }
         eprintln!(
-            "freshcrab-ui: review-decide {} on {}: {} (would-record, dry-run: not recorded) from {remote_str}",
+            "freshcrab-api: review-decide {} on {}: {} (would-record, dry-run: not recorded) from {remote_str}",
             sanitize_for_log(&reference),
             sanitize_for_log(&instance),
             sanitize_for_log(&decision)
@@ -1769,7 +1769,7 @@ fn handle_review_decide(
             if let Err(e) = saved {
                 rollback(&mut locked);
                 eprintln!(
-                    "freshcrab-ui: review-decide save failed for {} on {}: {}",
+                    "freshcrab-api: review-decide save failed for {} on {}: {}",
                     sanitize_for_log(&reference),
                     sanitize_for_log(&instance),
                     sanitize_for_log(&e.to_string())
@@ -1778,7 +1778,7 @@ fn handle_review_decide(
             }
             refresh_published_snapshot(published, &locked);
             eprintln!(
-                "freshcrab-ui: review-decide {} on {}: {} (recorded) from {remote_str}",
+                "freshcrab-api: review-decide {} on {}: {} (recorded) from {remote_str}",
                 sanitize_for_log(&reference),
                 sanitize_for_log(&instance),
                 sanitize_for_log(&decision)
@@ -1796,7 +1796,7 @@ fn handle_review_decide(
         Ok(false) => Response::not_found(true),
         Err(e) => {
             eprintln!(
-                "freshcrab-ui: review-decide failed for {} on {}: {}",
+                "freshcrab-api: review-decide failed for {} on {}: {}",
                 sanitize_for_log(&reference),
                 sanitize_for_log(&instance),
                 sanitize_for_log(&e.to_string())
@@ -3186,15 +3186,14 @@ pub fn activity_stats(snapshot: &QueueSnapshot, from: u64, to: u64, now: u64) ->
 }
 
 /// Spawn the daemon API server thread, bound once at startup to
-/// `bind:port`. A bind failure is fatal: the daemon exits 1,
-/// since an enabled API is not optional (disable it explicitly
-/// with `api_port: 0`).
-/// Spawn the daemon API server thread on `bind:port`, starting
-/// from the daemon's already-loaded config and reloading it
-/// per request. The bind is parsed as an IP literal (config
-/// load already rejects non-IP binds; this parse is the
-/// defence for any other caller), and a non-loopback bind
-/// warns loudly: the API has no authentication for reads.
+/// `bind:port`, starting from the daemon's already-loaded
+/// config and reloading it per request. A bind failure is
+/// fatal: the daemon exits 1, since an enabled API is not
+/// optional (disable it explicitly with `api_port: 0`). The
+/// bind is parsed as an IP literal (config load already
+/// rejects non-IP binds; this parse is the defence for any
+/// other caller), and a non-loopback bind warns loudly: the
+/// API has no authentication for reads.
 pub(crate) fn spawn_api_server(
     state: Arc<ApiState>,
     bind: &str,
@@ -3208,16 +3207,18 @@ pub(crate) fn spawn_api_server(
     let listener = TcpListener::bind(addr)?;
     if !ip.is_loopback() {
         eprintln!(
-            "freshcrab-ui: WARNING: listening on {addr}, which is not loopback — there is no authentication, so anyone who can reach it can read the queue"
+            "freshcrab-api: WARNING: listening on {addr}, which is not loopback — there is no authentication, so anyone who can reach it can read the queue"
         );
     }
-    eprintln!("freshcrab-ui: listening on {addr}");
+    eprintln!("freshcrab-api: listening on {addr}");
     let handle = thread::Builder::new()
         .name("freshcrab-api".to_string())
         .spawn(move || {
             let result = catch_unwind(AssertUnwindSafe(|| serve(listener, state, initial)));
             if result.is_err() {
-                eprintln!("freshcrab-ui: server thread panicked, listener down (daemon continues)");
+                eprintln!(
+                    "freshcrab-api: server thread panicked, listener down (daemon continues)"
+                );
             }
         })?;
     Ok(handle)
@@ -3243,7 +3244,7 @@ fn serve(listener: TcpListener, state: Arc<ApiState>, initial: Config) {
             Err(e) => {
                 if accept_log_due(last_accept_log) {
                     eprintln!(
-                        "freshcrab-ui: accept failed ({}), backing off",
+                        "freshcrab-api: accept failed ({}), backing off",
                         sanitize_for_log(&e.to_string())
                     );
                     last_accept_log = Some(Instant::now());
@@ -3265,7 +3266,7 @@ fn serve(listener: TcpListener, state: Arc<ApiState>, initial: Config) {
             )
         }));
         if result.is_err() {
-            eprintln!("freshcrab-ui: handler panic, connection dropped");
+            eprintln!("freshcrab-api: handler panic, connection dropped");
         }
     }
 }
@@ -8255,10 +8256,10 @@ mod tests {
 
     #[test]
     fn server_starts_on_a_non_loopback_bind() {
-        // A `ui_bind` of `0.0.0.0` still starts the server — the
-        // off-loopback bind logs a warning, it does not refuse
-        // to listen. Reached over loopback, the dashboard answers
-        // as usual.
+        // An `api_bind` of `0.0.0.0` still starts the server —
+        // the off-loopback bind logs a warning, it does not
+        // refuse to listen. Reached over loopback, the API
+        // answers as usual.
         let path = crate::test_support::test_tmp_root().join(format!(
             "freshcrab-webui-smoke-v4-{}.json",
             std::process::id()
@@ -8301,7 +8302,7 @@ mod tests {
 
     #[test]
     fn server_binds_ipv6_loopback() {
-        // The IPv6 half of the loopback smoke test: a `ui_bind`
+        // The IPv6 half of the loopback smoke test: an `api_bind`
         // of `::1` binds as "[::1]:port", never "::1:port", which
         // TcpListener::bind rejects outright.
         let path = crate::test_support::test_tmp_root().join(format!(
@@ -8469,7 +8470,7 @@ mod tests {
         // A crafted value with an embedded newline must not be able
         // to forge a log line: no control character survives, and
         // the value is capped at one line.
-        let crafted = "ok\nFAKE freshcrab-ui: listening on 1.2.3.4\r\nmore\x00tail";
+        let crafted = "ok\nFAKE freshcrab-api: listening on 1.2.3.4\r\nmore\x00tail";
         let clean = sanitize_for_log(crafted);
         assert_eq!(sanitize_for_log("a\nb"), "a\u{FFFD}b");
         assert!(
@@ -8527,7 +8528,7 @@ mod tests {
         let write_config = |port, seconds| {
             use std::io::Write;
             let mut file = std::fs::File::create(&path).unwrap();
-            writeln!(file, "ui_port: {port}").unwrap();
+            writeln!(file, "api_port: {port}").unwrap();
             file.set_modified(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(seconds))
                 .unwrap();
         };
@@ -8535,7 +8536,7 @@ mod tests {
         let mut cache = ConfigCache::default();
         let mut config = Config::default();
         cache.reload_if_stale(path.to_str().unwrap(), &mut config);
-        assert_eq!(config.ui_port, 9001);
+        assert_eq!(config.api_port, 9001);
         assert_eq!(
             cache.gate.mtime,
             std::fs::metadata(&path).unwrap().modified().ok()
@@ -8544,16 +8545,16 @@ mod tests {
         // the defaults, like the status path, and records the error.
         write_config(9002, 20);
         cache.reload_if_stale(path.to_str().unwrap(), &mut config);
-        assert_eq!(config.ui_port, 9002);
+        assert_eq!(config.api_port, 9002);
         std::fs::remove_file(&path).unwrap();
         cache.reload_if_stale(path.to_str().unwrap(), &mut config);
-        assert_eq!(config.ui_port, crate::config::DEFAULT_UI_PORT);
+        assert_eq!(config.api_port, crate::config::DEFAULT_API_PORT);
         assert!(cache.gate.last_error.is_some());
         assert!(cache.config_error().is_some());
         // A restored file reloads again and clears the error.
         write_config(9003, 30);
         cache.reload_if_stale(path.to_str().unwrap(), &mut config);
-        assert_eq!(config.ui_port, 9003);
+        assert_eq!(config.api_port, 9003);
         assert!(cache.config_error().is_none());
     }
 

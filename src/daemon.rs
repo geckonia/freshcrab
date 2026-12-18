@@ -32,6 +32,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
@@ -2494,7 +2495,7 @@ fn persist_auth_breaker(auth_breaker: &AuthBreaker, breaker_path: &std::path::Pa
 /// flag is untouched: no save ran, so a dirty queue stays
 /// dirty and its reload stays skipped.
 fn finish_cycle_without_obs_client(
-    ui_state: &Arc<UiState>,
+    api_state: &Arc<ApiState>,
     queue_clean: bool,
     dry_run: &DryRun,
     ui_base_url: Option<String>,
@@ -2503,15 +2504,15 @@ fn finish_cycle_without_obs_client(
     breaker_path: &std::path::Path,
 ) {
     {
-        let mut queue = lock_queue(&ui_state.queue);
-        let observer = lock_observer(&ui_state.observer);
+        let mut queue = lock_queue(&api_state.queue);
+        let observer = lock_observer(&api_state.observer);
         let reloaded = maybe_reload_queue(&mut queue, queue_clean, dry_run);
-        ui_state.watch_cycle(&mut queue, reloaded);
+        api_state.watch_cycle(&mut queue, reloaded);
         // The notification link line follows the reloaded
         // config, like a cycle that runs.
         queue.notifier().set_ui_base_url(ui_base_url);
         queue.on_progress = None;
-        ui_state.publish(
+        api_state.publish(
             &queue,
             &observer,
             None,
@@ -2523,6 +2524,27 @@ fn finish_cycle_without_obs_client(
         );
     }
     persist_auth_breaker(auth_breaker, breaker_path);
+}
+
+/// Start the daemon's only HTTP listener: the JSON/mutation
+/// API on `api_bind:api_port`. Legacy `ui_bind`/`ui_port`
+/// config is accepted for migration, warned about once here,
+/// and never bound — so a legacy dashboard address that now
+/// equals the API address cannot collide with itself.
+/// `api_port: 0` is the explicit headless choice and leaves
+/// no HTTP listener at all.
+fn start_api_listener(
+    state: Arc<ApiState>,
+    config: &Config,
+) -> std::io::Result<Option<JoinHandle<()>>> {
+    if let Some(warning) = config.legacy_ui_warning() {
+        eprintln!("{warning}");
+    }
+    if config.api_port == 0 {
+        eprintln!("freshcrab-api: disabled (api_port: 0), daemon is headless");
+        return Ok(None);
+    }
+    spawn_api_server(state, &config.api_bind, config.api_port, config.clone()).map(Some)
 }
 
 /// Run the daemon: reclaim stale locks, check the budget is
@@ -2628,7 +2650,7 @@ pub fn run_daemon(
         }
     }
     let mut current = config;
-    // The queue is shared with the dashboard server thread:
+    // The queue is shared with the API server thread:
     // the thread serves snapshots of the in-memory queue, never
     // the file, and takes them under a try_lock, so a cycle
     // never blocks on a dashboard request
@@ -2636,50 +2658,37 @@ pub fn run_daemon(
     // intentionally dropped: the thread is detached and serves
     // until the process exits.
     let shared_queue = Arc::new(Mutex::new(queue));
-    // The observer is shared with the dashboard server thread
+    // The observer is shared with the API server thread
     // the same way: the thread snapshots the budget from the
     // in-memory observer, never the ledger file, so the panel
     // shows live reservations. The daemon loop locks
     // it per cycle, like the queue.
     let shared_observer = Arc::new(Mutex::new(observer));
-    let ui_state = Arc::new(ApiState {
+    let api_state = Arc::new(ApiState {
         queue: Arc::clone(&shared_queue),
         observer: Arc::clone(&shared_observer),
         published: ArcSwap::from_pointee(PublishedState::default()),
         config_path: config_path.to_string(),
         dry_run_override,
     });
-    // Seed the published dashboard state from the freshly loaded
+    // Seed the published API state from the freshly loaded
     // queue and observer, so the first request already renders the
     // daemon's state as-is instead of 503ing until a request
     // lands between cycles.
-    ui_state.publish(
+    api_state.publish(
         &lock_queue(&shared_queue),
         &lock_observer(&shared_observer),
         None,
         CycleStatus::default(),
     );
-    if let Some(warning) = crate::config::deprecated_ui_keys_warning(&current) {
-        eprintln!("{warning}");
-    }
     // The daemon API listener (JSON/mutations for the
     // standalone UI): fatal on bind failure when enabled,
     // disabled explicitly by `api_port: 0` (headless).
-    let _api_server = if current.api_port == 0 {
-        eprintln!("freshcrab-api: disabled (api_port: 0), daemon is headless");
-        None
-    } else {
-        match spawn_api_server(
-            Arc::clone(&ui_state),
-            &current.api_bind,
-            current.api_port,
-            current.clone(),
-        ) {
-            Ok(handle) => Some(handle),
-            Err(e) => {
-                eprintln!("cannot start the daemon API ({e})");
-                return ExitCode::from(1);
-            }
+    let _api_server = match start_api_listener(Arc::clone(&api_state), &current) {
+        Ok(handle) => handle,
+        Err(e) => {
+            eprintln!("cannot start the daemon API ({e})");
+            return ExitCode::from(1);
         }
     };
     // Freshly opened, the in-memory queue matches the file.
@@ -2738,7 +2747,7 @@ pub fn run_daemon(
             testing.warn_if_dry_run(dry_run);
         }
         let cycle_started = now_unix();
-        ui_state.mark_cycle_started(cycle_started);
+        api_state.mark_cycle_started(cycle_started);
         // Rebuild the OBS client from the current credential
         // resolution every cycle: rotation recovery must reach
         // the pipeline and cleanup, not only the poll. A build
@@ -2752,7 +2761,7 @@ pub fn run_daemon(
                     "cannot build the OBS client ({e}): skipping this cycle, no forge work presented"
                 );
                 finish_cycle_without_obs_client(
-                    &ui_state,
+                    &api_state,
                     queue_clean,
                     dry_run,
                     current.ui_base_url.clone(),
@@ -2768,7 +2777,7 @@ pub fn run_daemon(
             let mut queue = lock_queue(&shared_queue);
             let mut observer = lock_observer(&shared_observer);
             let reloaded = maybe_reload_queue(&mut queue, queue_clean, dry_run);
-            ui_state.watch_cycle(&mut queue, reloaded);
+            api_state.watch_cycle(&mut queue, reloaded);
             // The notification link line follows the reloaded config:
             // a base-URL change lands this cycle.
             queue
@@ -2802,7 +2811,7 @@ pub fn run_daemon(
             // locks, so the dashboard always has a snapshot to
             // serve — even when no request ever lands between
             // cycles.
-            ui_state.publish(
+            api_state.publish(
                 &queue,
                 &observer,
                 poll,
@@ -2857,6 +2866,79 @@ mod tests {
             client.clone(),
         );
         (notifier, client)
+    }
+
+    fn api_state(dir: &Path) -> Arc<ApiState> {
+        let queue_path = dir.join("queue.json");
+        Arc::new(ApiState {
+            queue: Arc::new(Mutex::new(tmp_queue(dir))),
+            observer: Arc::new(Mutex::new(
+                Observer::initialize(
+                    &ObserverSettings::default(),
+                    queue_path.to_str().unwrap(),
+                    &DryRun::new(true),
+                )
+                .unwrap(),
+            )),
+            published: ArcSwap::from_pointee(PublishedState::default()),
+            config_path: dir.join("config.yaml").to_str().unwrap().to_string(),
+            dry_run_override: None,
+        })
+    }
+
+    fn free_port(bind: &str) -> u16 {
+        std::net::TcpListener::bind((bind, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    #[test]
+    fn legacy_ui_listener_config_binds_only_the_daemon_api() {
+        // Every overlap shape that used to make the embedded UI
+        // and daemon API fight for one address: identical binds,
+        // legacy wildcard over API loopback, API wildcard over
+        // legacy loopback, and IPv6 loopback.
+        for (ui_bind, api_bind) in [
+            ("127.0.0.1", "127.0.0.1"),
+            ("0.0.0.0", "127.0.0.1"),
+            ("127.0.0.1", "0.0.0.0"),
+            ("::1", "::1"),
+        ] {
+            let dir = crate::test_support::test_tempdir().unwrap();
+            let state = api_state(dir.path());
+            let port = free_port(api_bind);
+            let config = load_config_text(&format!(
+                "ui_bind: {ui_bind}\nui_port: {port}\napi_bind: {api_bind}\napi_port: {port}\n"
+            ))
+            .unwrap();
+
+            let _server = start_api_listener(Arc::clone(&state), &config)
+                .unwrap()
+                .expect("the daemon API listener starts");
+            std::net::TcpStream::connect((api_bind, port)).unwrap();
+
+            // A second startup attempt reaches the same single
+            // API address and fails there; there is no legacy UI
+            // listener to bind first or fall back to.
+            let error = start_api_listener(state, &config).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
+        }
+    }
+
+    #[test]
+    fn headless_api_port_zero_leaves_no_http_listener() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let state = api_state(dir.path());
+        let port = free_port("127.0.0.1");
+        let config =
+            load_config_text(&format!("ui_bind: 0.0.0.0\nui_port: {port}\napi_port: 0\n")).unwrap();
+
+        assert!(start_api_listener(state, &config).unwrap().is_none());
+        // The legacy UI address is still free: headless means no
+        // embedded dashboard listener and no API listener.
+        let _listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
     }
 
     use crate::queue::{now_iso, now_unix, DecisionRecord, DedupChecks, QueueEntry, UpdateKind};
@@ -7911,22 +7993,22 @@ mod tests {
         let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
         queued_entry(&mut queue, "foo");
         queue.save(&live()).unwrap();
-        let ui_state = Arc::new(UiState {
+        let state = Arc::new(ApiState {
             queue: Arc::new(Mutex::new(queue)),
             observer: Arc::new(Mutex::new(observer_in(dir.path(), 1_000_000, 1_000_000))),
             published: ArcSwap::from_pointee(PublishedState::default()),
             config_path: "config.yaml".to_string(),
             dry_run_override: None,
         });
-        ui_state.publish(
-            &lock_queue(&ui_state.queue),
-            &lock_observer(&ui_state.observer),
+        state.publish(
+            &lock_queue(&state.queue),
+            &lock_observer(&state.observer),
             None,
             CycleStatus::default(),
         );
         let cycle_started = now_unix();
-        ui_state.mark_cycle_started(cycle_started);
-        assert!(ui_state.read_published().unwrap().cycle.in_progress);
+        state.mark_cycle_started(cycle_started);
+        assert!(state.read_published().unwrap().cycle.in_progress);
         // An external edit lands behind the daemon's back, and
         // the tripped breaker has not been persisted yet.
         write_store(dir.path(), &["foo", "external"]);
@@ -7936,7 +8018,7 @@ mod tests {
         assert!(!breaker_path.exists());
 
         finish_cycle_without_obs_client(
-            &ui_state,
+            &state,
             true,
             &live(),
             None,
@@ -7945,7 +8027,7 @@ mod tests {
             &breaker_path,
         );
 
-        let published = ui_state.read_published().unwrap();
+        let published = state.read_published().unwrap();
         assert!(!published.cycle.in_progress);
         assert_eq!(published.cycle.started_at, Some(cycle_started));
         assert!(published.cycle.finished_at.is_some());
@@ -7954,7 +8036,7 @@ mod tests {
             .entries
             .iter()
             .any(|entry| entry.package == "external"));
-        assert!(lock_queue(&ui_state.queue).find("external").is_some());
+        assert!(lock_queue(&state.queue).find("external").is_some());
         assert!(breaker_path.exists());
         assert!(AuthBreaker::load(&breaker_path, cycle_started, 42).is_tripped());
     }

@@ -1121,7 +1121,7 @@ live in the daemon alone, so the dashboard unit is secret-less.
   the container interface (`api_bind: 0.0.0.0`, `--bind 0.0.0.0`)
   and publish the dashboard port. `ui_bind`/`ui_port` in the
   daemon config are deprecated and ignored for one release (one
-  startup warning when non-default); the dashboard bind is the
+  startup warning naming them); the dashboard bind is the
   UI process's own flags now.
 - Routes: the UI serves `GET /` (the dashboard page), `GET
   /item?...`, `GET /budget`, and `GET /activity` as HTML, and
