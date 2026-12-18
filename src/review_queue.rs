@@ -274,7 +274,6 @@ use crate::handover::{
 };
 use crate::ident::{forge_of_backend, package_of_target, split_repository};
 use crate::notify::{strip_newlines, Notifier, NotifyEvent};
-use crate::obs_gateway::retry_transient;
 use crate::queue::{
     is_today, now_iso, now_unix, unreadable_wait, DedupChecks, GuardedSave, HandoffDecision,
     HandoffKind, HandoffProgress, HandoffRecord, ItemLock, Queue, QueueEntry, ReclaimReport,
@@ -7228,9 +7227,7 @@ fn queued_repositories(
             unresolved.push(package.clone());
             continue;
         }
-        match retry_transient(|| {
-            crate::error::guarded_geectl(|| obs.devel_project(FACTORY_PROJECT, package))
-        }) {
+        match crate::error::guarded_geectl(|| obs.devel_project(FACTORY_PROJECT, package)) {
             Ok(Some(record)) => {
                 repositories.insert(format!("{}/{}", record.project, record.package));
             }
@@ -28574,8 +28571,12 @@ mod tests {
 
         let http = FakeHttpClient::new().with_status(url, 500, "boom");
         let (repos, unresolved) = queued_repositories(&http, &scan, &store, filing);
-        // A transient failure gets one retry budget across both instances.
-        assert_eq!(http.authed_gets(), [url; 3]);
+        // A transient failure gets one attempt across both
+        // instances: geectl is the one retry layer, so the
+        // lookup defers on the returned error (the package stays
+        // unresolved and the gate fails it closed) instead of
+        // re-issuing inline.
+        assert_eq!(http.authed_gets(), [url]);
         assert_eq!(repos, BTreeSet::from(["openSUSE:Factory/foo".to_string()]));
         assert_eq!(unresolved, ["foo"]);
         let _ = fs::remove_file(&path);

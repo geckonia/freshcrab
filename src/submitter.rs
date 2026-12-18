@@ -3736,9 +3736,7 @@ fn build_forward_payload(
     // failed listing defers (retryable); a moved tree escalates
     // (the binding is stale for this revision, and a human or a
     // new review decides).
-    let current = match crate::obs_gateway::retry_transient(|| {
-        gateway.source_files(&candidate.devel_project, &candidate.package)
-    }) {
+    let current = match gateway.source_files(&candidate.devel_project, &candidate.package) {
         Ok(files) => files,
         Err(err) => {
             if is_auth_error(&err) {
@@ -3750,9 +3748,11 @@ fn build_forward_payload(
             )));
         }
     };
-    let pinned = match crate::obs_gateway::retry_transient(|| {
-        gateway.source_files_at_rev(&candidate.devel_project, &candidate.package, &rev)
-    }) {
+    let pinned = match gateway.source_files_at_rev(
+        &candidate.devel_project,
+        &candidate.package,
+        &rev,
+    ) {
         Ok(files) => files,
         Err(err) => {
             if is_auth_error(&err) {
@@ -3780,19 +3780,16 @@ fn build_forward_payload(
             candidate.package
         )));
     }
-    // The devel `.changes` read retries transient failures inline,
-    // like the two listings above it: a flaky read must not defer
-    // the forward a full hour on the `Retryable` backoff.
-    // The retry closure runs up to three times, so the revision
-    // is cloned per attempt instead of moved into it.
-    let changes = match crate::obs_gateway::retry_transient(|| {
-        gateway.source_file(
-            &candidate.devel_project,
-            &candidate.package,
-            &format!("{}.changes", candidate.package),
-            Some(rev.clone()),
-        )
-    }) {
+    // The devel `.changes` read goes through geectl's retry
+    // layer like the two listings above it; a failure past
+    // that layer defers the forward on the `Retryable`
+    // backoff instead of re-issuing inline here.
+    let changes = match gateway.source_file(
+        &candidate.devel_project,
+        &candidate.package,
+        &format!("{}.changes", candidate.package),
+        Some(rev.clone()),
+    ) {
         Ok(changes) => changes,
         Err(err) if err.kind() == ErrorKind::NotFound => {
             return Err(ForwardBuildError::Fatal(format!(
@@ -11606,10 +11603,10 @@ mod tests {
     }
 
     #[test]
-    fn forward_changes_read_retries_a_transient_failure() {
-        // The devel `.changes` read retries transient failures
-        // inline, like the two listings above it: one flaky read
-        // must not defer the forward a full hour.
+    fn forward_changes_read_failure_defers_without_inline_retry() {
+        // No freshcrab-side retry layer: one failed devel
+        // `.changes` read (past geectl's own retry layer) defers
+        // the forward as Retryable instead of re-issuing inline.
         let mut gateway = FakeObsGateway::new();
         gateway.source_files = Ok(gate_files());
         gateway.source_file = Ok(
@@ -11631,11 +11628,11 @@ mod tests {
             head: None,
         };
         let original = parse_request(accepted_request_xml()).expect("parse request");
-        assert!(
-            build_forward_payload(&gateway, &candidate, &original, &candidate.package).is_ok(),
-            "payload builds after one flaky changes read"
-        );
-        // The injected failure was consumed: the read ran twice.
+        assert!(matches!(
+            build_forward_payload(&gateway, &candidate, &original, &candidate.package),
+            Err(ForwardBuildError::Retryable(_))
+        ));
+        // The injected failure was consumed by the single read.
         assert_eq!(*gateway.source_file_failures.borrow(), 0);
     }
 

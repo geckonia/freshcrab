@@ -4604,14 +4604,14 @@ fn queued_package_set(
             unresolved.push(package);
             continue;
         }
-        // A single flaky devel read must not discard the whole
-        // scope set: retry transient errors first. A package whose
+        // A single failed devel read must not discard the whole
+        // scope set. A package whose
         // devel name still cannot be resolved contributes only
         // its Factory name and is listed as unresolved — a
         // contributor item targeting the unknown devel name would
         // otherwise be silently dropped, so the gate fails that
         // package closed instead of filing over it.
-        match devel_project_with_retry(&obs, FACTORY_PROJECT, &package) {
+        match devel_project_lookup(&obs, FACTORY_PROJECT, &package) {
             Ok(Some(record)) => {
                 devel.insert(
                     package.clone(),
@@ -4635,36 +4635,16 @@ fn queued_package_set(
     }
 }
 
-/// True when a geectl error is transient: retrying may succeed.
-/// Resolve one package's devel project, retrying transient forge
-/// errors up to three attempts, with a short backoff between
-/// attempts: a 429 (mapped to ServerError by geectl) retried at
-/// once only deepens the rate limit, and a flaky 500 needs a beat
-/// to recover. The successful names are kept as
-/// the loop goes, so a failure late in the set does not discard
-/// the names already resolved — only the fallback to unscoped
-/// discovery discards them, after the retries.
-fn devel_project_with_retry(
+/// Resolve one package's devel project. No freshcrab-side
+/// retry: geectl's HTTP client is the one retry layer, and a
+/// failure past it falls back to unscoped discovery in the
+/// caller instead of re-issuing inline.
+fn devel_project_lookup(
     obs: &geectl::obs::ObsClient,
     project: &str,
     package: &str,
 ) -> Result<Option<DevelRecord>, GeectlError> {
-    devel_project_with_retry_with_sleeper(obs, project, package, &mut std::thread::sleep)
-}
-
-/// The same lookup with an injected sleeper: tests pass a no-wait
-/// sleeper so exhausting the retries does not sleep through the
-/// 100/200 ms backoff in real time.
-fn devel_project_with_retry_with_sleeper(
-    obs: &geectl::obs::ObsClient,
-    project: &str,
-    package: &str,
-    sleep: &mut dyn FnMut(std::time::Duration),
-) -> Result<Option<DevelRecord>, GeectlError> {
-    crate::obs_gateway::retry_transient_with_sleeper(
-        || crate::error::guarded_geectl(|| obs.devel_project(project, package)),
-        sleep,
-    )
+    crate::error::guarded_geectl(|| obs.devel_project(project, package))
 }
 
 /// The discovery budgets for a scoped run over `set_len` queued
@@ -15871,7 +15851,7 @@ mod gate_tests {
 
     /// An HTTP client whose `_meta` read fails with a transient
     /// error for the first `failures` calls, then answers the
-    /// canned devel meta: the devel retry's test double.
+    /// canned devel meta: the devel lookup's test double.
     struct FlakyMetaHttp {
         calls: std::sync::Mutex<usize>,
         failures: usize,
@@ -15984,18 +15964,32 @@ mod gate_tests {
     }
 
     #[test]
-    fn devel_lookup_retries_a_transient_failure() {
-        // The first `_meta` read fails with a transient error;
-        // the retry succeeds and the devel pair resolves.
+    fn devel_lookup_single_attempt_no_outer_retry() {
+        // The `_meta` read fails transiently: no freshcrab-side
+        // retry re-issues it (geectl's client is the one retry
+        // layer, and this fake sits below it), so the lookup
+        // errors after exactly one call.
         let http = FlakyMetaHttp {
             calls: std::sync::Mutex::new(0),
             failures: 1,
         };
         let http: &'static FlakyMetaHttp = Box::leak(Box::new(http));
         let obs = crate::test_support::test_obs_client(http);
-        let found =
-            devel_project_with_retry_with_sleeper(&obs, "openSUSE:Factory", "foo", &mut |_| {})
-                .unwrap();
+        assert!(devel_project_lookup(&obs, "openSUSE:Factory", "foo").is_err());
+        assert_eq!(*http.calls.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn devel_lookup_resolves_devel_pair() {
+        // A clean `_meta` read resolves the devel pair in one
+        // call.
+        let http = FlakyMetaHttp {
+            calls: std::sync::Mutex::new(0),
+            failures: 0,
+        };
+        let http: &'static FlakyMetaHttp = Box::leak(Box::new(http));
+        let obs = crate::test_support::test_obs_client(http);
+        let found = devel_project_lookup(&obs, "openSUSE:Factory", "foo").unwrap();
         assert_eq!(
             found,
             Some(geectl::obs::DevelRecord {
@@ -16004,30 +15998,7 @@ mod gate_tests {
                 source: geectl::obs::DevelSource::ObsMeta,
             })
         );
-        assert_eq!(*http.calls.lock().unwrap(), 2);
-    }
-
-    #[test]
-    fn devel_lookup_gives_up_after_three_transient_failures() {
-        // Three transient failures exhaust the retries: the
-        // lookup errors and the caller falls back to unscoped
-        // discovery, instead of retrying forever. The sleeper is a
-        // no-op: the three failures are real, only the 100/200 ms
-        // backoffs are skipped.
-        let http = FlakyMetaHttp {
-            calls: std::sync::Mutex::new(0),
-            failures: 3,
-        };
-        let http: &'static FlakyMetaHttp = Box::leak(Box::new(http));
-        let obs = crate::test_support::test_obs_client(http);
-        assert!(devel_project_with_retry_with_sleeper(
-            &obs,
-            "openSUSE:Factory",
-            "foo",
-            &mut |_| {}
-        )
-        .is_err());
-        assert_eq!(*http.calls.lock().unwrap(), 3);
+        assert_eq!(*http.calls.lock().unwrap(), 1);
     }
 
     fn discovery_record(bucket_c: Vec<ReviewerDiscoveryBucketItem>) -> ReviewerDiscoveryRecord {
