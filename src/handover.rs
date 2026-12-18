@@ -735,33 +735,20 @@ impl ReviewHandoverFile {
     }
 }
 
-/// Format epoch seconds as RFC 3339 UTC (`2026-12-12T09:58:29Z`).
-/// Hand-rolled (no chrono in the tree): Howard Hinnant's
-/// civil-from-days algorithm, pinned by known vectors below.
+/// Format epoch seconds as RFC 3339 UTC (`2026-12-12T09:58:29Z`)
+/// via the `time` crate. Out-of-range input saturates to the
+/// nearest representable instant instead of wrapping.
 pub fn rfc3339_from_unix(secs: u64) -> String {
-    let days = secs / 86_400;
-    let secs_of_day = secs % 86_400;
-    let (year, month, day) = civil_from_days(days);
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
-        secs_of_day / 3_600,
-        (secs_of_day % 3_600) / 60,
-        secs_of_day % 60
-    )
-}
-
-fn civil_from_days(days: u64) -> (u64, u32, u32) {
-    let z = days as i64 + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097) as u64;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    (y as u64, m as u32, d as u32)
+    // Clamp into the RFC 3339 year range 0000..=9999.
+    const MIN_SECS: i64 = -62_167_219_200; // 0000-01-01T00:00:00Z
+    const MAX_SECS: i64 = 253_402_300_799; // 9999-12-31T23:59:59Z
+    let secs = i64::try_from(secs)
+        .unwrap_or(i64::MAX)
+        .clamp(MIN_SECS, MAX_SECS);
+    let dt = time::OffsetDateTime::from_unix_timestamp(secs)
+        .expect("clamped timestamp is representable");
+    dt.format(&time::format_description::well_known::Rfc3339)
+        .expect("RFC 3339 formatting of a UTC timestamp cannot fail")
 }
 
 /// A fresh run id: a v4 UUID from `/dev/urandom`. The time+pid
@@ -4520,6 +4507,8 @@ mod tests {
         assert_eq!(rfc3339_from_unix(0), "1970-01-01T00:00:00Z");
         assert_eq!(rfc3339_from_unix(1_700_000_000), "2023-11-14T22:13:20Z");
         assert_eq!(rfc3339_from_unix(1_797_069_509), "2026-12-12T09:58:29Z");
+        // Out-of-range input saturates instead of wrapping.
+        assert_eq!(rfc3339_from_unix(u64::MAX), "9999-12-31T23:59:59Z");
     }
 
     #[test]

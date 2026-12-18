@@ -4504,7 +4504,7 @@ fn description_for(
 fn format_changes_date(epoch_secs: u64) -> String {
     let days = (epoch_secs / 86_400) as i64;
     let secs_of_day = epoch_secs % 86_400;
-    let (year, month, day) = civil_from_days(days);
+    let (year, month, day) = crate::observer::civil_from_days(days);
     let weekday =
         ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][((days + 4).rem_euclid(7)) as usize];
     let month_name = [
@@ -4514,22 +4514,6 @@ fn format_changes_date(epoch_secs: u64) -> String {
     let mm = (secs_of_day % 3600) / 60;
     let ss = secs_of_day % 60;
     format!("{weekday} {month_name} {day} {hh:02}:{mm:02}:{ss:02} UTC {year}")
-}
-
-/// Days since the Unix epoch -> (year, month, day). The civil_from_days
-/// algorithm (public domain).
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    let y = if m <= 2 { y + 1 } else { y };
-    (y, m, d)
 }
 
 #[cfg(test)]
@@ -5312,12 +5296,6 @@ mod tests {
             format_changes_date(1_795_089_600),
             "Thu Nov 19 12:00:00 UTC 2026"
         );
-    }
-
-    #[test]
-    fn civil_from_days_roundtrip() {
-        assert_eq!(civil_from_days(0), (1970, 1, 1));
-        assert_eq!(civil_from_days(20_000), (2024, 10, 4));
     }
 
     #[test]

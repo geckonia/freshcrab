@@ -17,7 +17,10 @@
 //! saturates to `u64::MAX` instead of falling through to 0, a non-numeric
 //! `:` prefix stays part of the version, and a trailing `-` yields an empty
 //! release that compares equal to no release. The unit tests below pin all
-//! three.
+//! three. Re-evaluated against sandogasa-rpmvercmp 0.29.1 (2026-12-18):
+//! the crate still diverges on all three (huge epoch sorts below a real
+//! epoch, `foo:1.0` reads equal to `1.0`, `1.0-` reads newer than `1.0`),
+//! so the local splitting stays until upstream semantics match.
 
 use std::cmp::Ordering;
 

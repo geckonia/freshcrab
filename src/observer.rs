@@ -634,20 +634,19 @@ impl BudgetLedger {
     }
 }
 
-/// Days in `month` of `year` (Gregorian calendar).
+/// Days in `month` of `year` (Gregorian calendar, via `time`).
+/// An invalid month reads 0.
 pub fn days_in_month(year: u32, month: u32) -> u32 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400)) {
-                29
-            } else {
-                28
-            }
-        }
-        _ => 0,
-    }
+    let Ok(month) = u8::try_from(month) else {
+        return 0;
+    };
+    let Ok(month) = time::Month::try_from(month) else {
+        return 0;
+    };
+    // Leap-ness is periodic with 400 years, so a year beyond the
+    // i32 range reduces modulo 400 instead of saturating.
+    let year = i32::try_from(year % 400).expect("year modulo 400 fits i32");
+    u32::from(month.length(year))
 }
 
 // The injected test clock: while a test pins the clock, every
@@ -842,8 +841,7 @@ impl Drop for PinnedEpochTick {
     }
 }
 
-/// The current UTC date as (year, month, day), from the civil-from-days
-/// algorithm (Howard Hinnant's), in standard-library-only form.
+/// The current UTC date as (year, month, day).
 pub fn today_utc() -> (u32, u32, u32) {
     #[cfg(test)]
     if let Some(now) = PINNED_NOW.with(|pinned| pinned.get()) {
@@ -863,22 +861,28 @@ pub fn today_utc() -> (u32, u32, u32) {
     civil_from_days((secs / 86_400) as i64)
 }
 
-/// Convert days since the Unix epoch to a (year, month, day) civil date.
-/// The one civil-date conversion in the crate: the shared day-key
-/// helpers in `queue.rs` build on this, so no second civil-date
-/// implementation can drift from it.
+/// Convert days since the Unix epoch to a (year, month, day) civil
+/// date via the `time` crate. The one civil-date conversion in the
+/// crate: the shared day-key helpers in `queue.rs` build on this, so
+/// no second civil-date implementation can drift from it.
+/// Out-of-range input saturates: past the representable end it
+/// reads 9999-12-31, and years before 0 clamp to year 0.
 pub(crate) fn civil_from_days(z: i64) -> (u32, u32, u32) {
-    let z = z + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    let year = if m <= 2 { y + 1 } else { y };
-    (year as u32, m, d)
+    let julian = z.saturating_add(i64::from(UNIX_EPOCH_JULIAN_DAY));
+    let julian = i32::try_from(julian).unwrap_or(if julian < 0 { i32::MIN } else { i32::MAX });
+    let date = time::Date::from_julian_day(julian).unwrap_or(if julian < 0 {
+        time::Date::MIN
+    } else {
+        time::Date::MAX
+    });
+    // The tuple is unsigned: years before 0 saturate to year 0
+    // (no caller passes pre-epoch days; the clamp keeps the
+    // documented saturation contract true for every input).
+    (
+        date.year().max(0) as u32,
+        date.month() as u32,
+        date.day() as u32,
+    )
 }
 
 /// The Julian day number of the Unix epoch (1970-01-01): the
@@ -2597,6 +2601,11 @@ mod tests {
         // 2000-02-29 is a leap day (divisible by 400).
         assert_eq!(civil_from_days(11_016), (2000, 2, 29));
         assert_eq!(civil_from_days(20_454), (2026, 1, 1));
+        // Out-of-range input saturates, never wraps the unsigned year.
+        assert_eq!(civil_from_days(i64::MIN).0, 0);
+        // -0001-06-15 clamps the year to 0, keeping month and day.
+        assert_eq!(civil_from_days(-719_728), (0, 6, 15));
+        assert_eq!(civil_from_days(i64::MAX), (9999, 12, 31));
     }
 
     #[test]
@@ -2607,6 +2616,10 @@ mod tests {
         assert_eq!(days_in_month(2000, 2), 29);
         assert_eq!(days_in_month(1900, 2), 28);
         assert_eq!(days_in_month(2026, 13), 0);
+        // No truncation: a month past u8 is invalid, not month 1.
+        assert_eq!(days_in_month(2026, 257), 0);
+        // A huge leap year keeps its leap day (400-year cycle).
+        assert_eq!(days_in_month(4_294_967_292, 2), 29);
     }
 
     #[test]

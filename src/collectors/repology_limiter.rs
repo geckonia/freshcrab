@@ -77,8 +77,8 @@ struct CounterFile {
 
 /// UTC date (`YYYY-MM-DD`) for a `SystemTime`: days since the epoch
 /// converted with the crate's one civil-date conversion
-/// (`crate::observer::civil_from_days`), so the daily cap needs no
-/// date crate and no second implementation can drift from it.
+/// (`crate::observer::civil_from_days`, backed by the `time` crate),
+/// so no second implementation can drift from it.
 pub(crate) fn utc_today() -> String {
     utc_date_string(SystemTime::now())
 }
