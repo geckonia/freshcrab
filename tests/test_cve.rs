@@ -1,9 +1,6 @@
-//! Integration tests for CVE validation: the changelog rule and the
-//! unimplemented validator stub.
+//! Integration tests for CVE validation: the changelog rule.
 
-use freshcrab::cve::{
-    changelog_names_cve, CveId, CveValidation, CveValidator, NotImplementedValidator,
-};
+use freshcrab::cve::{changelog_names_cve, CveId};
 
 #[test]
 fn cve_id_parses_and_normalizes() {
@@ -28,19 +25,4 @@ fn changelog_rule_is_the_validation() {
     assert!(changelog_names_cve(fixed, &cve));
     let not_fixed = "- Update to 2.0.\n";
     assert!(!changelog_names_cve(not_fixed, &cve));
-}
-
-#[test]
-fn stub_validator_fails_loudly() {
-    let validator = NotImplementedValidator;
-    let cve = CveId::parse("CVE-2026-12345").unwrap();
-    let err = validator.validate("foo", "1.9", &cve).unwrap_err();
-    assert!(err.to_string().contains("not implemented"));
-    // The regression-test hook fails loudly too.
-    let err = validator
-        .has_regression_test("foo", "1.9", &cve)
-        .unwrap_err();
-    assert!(err.to_string().contains("not implemented"));
-    // The validation outcome type exists for the Leap step.
-    assert_ne!(CveValidation::Fixed, CveValidation::NotFixed);
 }

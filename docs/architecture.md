@@ -102,7 +102,7 @@ flowchart TD
   in_progress / done / blocked / escalated). Security-first
   ordering: CVE-driven entries before routine ones.
 - Factory and Leap are targets. Leap and CVE validation use
-  per-target policy and a CVE validator interface; the Leap watcher
+  per-target policy and the changelog-carries-the-CVE rule; the Leap watcher
   logic, the CVE data-source integration, and Leap SR filing are
   part of it. Detail: `docs/leap-and-cve.md`.
 
@@ -1023,11 +1023,10 @@ design — provide named, tested seams:
 - **CVE validation** (`src/cve.rs`): the rule is that a security
   fix's changelog (`.changes`) entry must carry the CVE reference,
   and validation compares the changelog against the CVE list. The
-  `changelog_names_cve` check is implemented and tested; the
-  `CveValidator` trait is the interface an implementation uses
-  against the CVE data source and the OBS changelog. The Factory
-  path skips the validator. The trait also carries a
-  `has_regression_test` hook: a backport is not complete without a
+  `changelog_names_cve` check is implemented and tested, applied
+  by the worker to a submission's `.changes` entry, with geectl's
+  expected-refs changelog validation in the gates. There is no
+  validator trait seam. A backport is not complete without a
   `%check` regression test that fails on the unpatched code and
   passes with the fix (or a documented reason why none is
   feasible) — the changelog is the claim, the test is the proof.
@@ -1235,7 +1234,6 @@ src/
   target.rs            distribution targets (Factory / Leap) + the
                        per-target update-policy hook
   cve.rs               CVE validation: the changelog-carries-the-CVE rule
-                       + the validator interface
   watcher.rs           collectors + confirmation + Factory compare
   queue.rs             one queue store, deduplication, security-first
                        ordering (kind: routine / security); filed SR ids
@@ -1258,7 +1256,7 @@ tests/
   test_watcher.rs      watcher with canned fixtures (no live network)
   test_queue.rs        deduplication + persistence
   test_config.rs       config loading, validation, exclusions
-  test_cve.rs          CVE id parsing + the changelog rule + the stub
+  test_cve.rs          CVE id parsing + the changelog rule
   test_sr.rs           SR filing: dry-run logs the exact payload and
                        files nothing; live POSTs the XML and returns the
                        request id; no credentials fails closed

@@ -167,7 +167,7 @@ impl<'de> Deserialize<'de> for Target {
 /// Factory's policy is a plain RPM version comparison. Leap's policy
 /// (planned) is backport-aware: a CVE is fixed when the backported
 /// patch is present in the Leap package, even if the version did not
-/// rise — so it consults the CVE validator (`crate::cve`) instead of
+/// rise — so it applies the CVE changelog rule (`crate::cve`) instead of
 /// comparing versions alone. The watcher holds a policy behind this
 /// trait (`Watcher::with_policy`) so the Leap policy can replace the
 /// Factory one without changing the watcher.

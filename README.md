@@ -32,7 +32,7 @@ instead), so an SR is filed only on a plan that was executed.
 
 Leap and CVE validation are the remaining work — see
 `docs/leap-and-cve.md`. The scaffold exists (distribution targets with
-Leap gated off, the CVE validation rule and validator interface,
+Leap gated off, the CVE validation rule,
 security-first queue ordering); the Leap watcher logic, the CVE
 data-source integration, and Leap SR filing are still open.
 
@@ -286,7 +286,6 @@ src/
   target.rs            distribution targets (Factory / Leap) + the
                        per-target update-policy hook
   cve.rs               CVE validation: the changelog-carries-the-CVE rule
-                       + the validator interface (planned)
   watcher.rs           collectors + confirmation + Factory compare
   queue.rs             queue state file, deduplication
   geectl (dependency)  OBS client for the Factory reads, the dedup
@@ -306,7 +305,7 @@ tests/
   test_watcher.rs      watcher with canned fixtures (no live network)
   test_queue.rs        deduplication + persistence
   test_config.rs       config loading, validation, exclusions
-  test_cve.rs          CVE id parsing + the changelog rule + the stub
+  test_cve.rs          CVE id parsing + the changelog rule
   test_sr.rs           SR filing: dry-run logs the exact payload and
                        files nothing; live POSTs the XML and returns the
                        request id; no credentials fails closed
