@@ -39,8 +39,8 @@
 //!   zero when it changes, so a download straddling the 04:00 UTC
 //!   rollover never splices two different dumps.
 
-use crate::collectors::repology_limiter::utc_today;
 use crate::collectors::Candidate;
+use crate::collectors::repology_limiter::utc_today;
 use crate::http::{HttpClient, HttpError};
 use crate::version::rpmvercmp;
 use fs2::FileExt;

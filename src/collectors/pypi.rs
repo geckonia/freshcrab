@@ -12,7 +12,7 @@
 //! `python3-` or `python-` (see `crate::collectors::pypi_name`); the
 //! prefix is stripped for the PyPI name.
 
-use crate::collectors::{encode_path, is_prerelease_version, Candidate, Collector, VersionOutcome};
+use crate::collectors::{Candidate, Collector, VersionOutcome, encode_path, is_prerelease_version};
 use crate::http::{HttpClient, HttpError};
 use crate::version::{parse_rfc3339_to_epoch, rpmvercmp};
 use serde::Deserialize;

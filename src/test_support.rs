@@ -5443,9 +5443,11 @@ mod tests {
             ..PullRequestSearch::default()
         };
         let error = source.search(&query).unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("unscoped search: pass a backend"));
+        assert!(
+            error
+                .to_string()
+                .contains("unscoped search: pass a backend")
+        );
         // A scoped search still answers with the default results.
         let query = PullRequestSearch {
             backend: Some(PullRequestBackend::Obs),
@@ -5460,10 +5462,12 @@ mod tests {
         // reads No — never UNKNOWN. A failing read must be canned
         // explicitly.
         let source = FakeSource::new(vec![]);
-        assert!(source
-            .maintainers("openSUSE:Factory", "foo")
-            .unwrap()
-            .is_empty());
+        assert!(
+            source
+                .maintainers("openSUSE:Factory", "foo")
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

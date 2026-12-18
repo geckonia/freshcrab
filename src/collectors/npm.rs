@@ -11,10 +11,10 @@
 //! `crate::collectors::source0`): the package name is the registry
 //! name from the `Source0` URL, scoped names included (`@scope/name`).
 
-use crate::collectors::{is_semver_prerelease_version, Candidate, Collector, VersionOutcome};
+use crate::collectors::{Candidate, Collector, VersionOutcome, is_semver_prerelease_version};
 use crate::http::{HttpClient, HttpError};
 use crate::version::{parse_rfc3339_to_epoch, rpmvercmp};
-use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Deserialize;
 use std::collections::HashMap;
 

@@ -353,17 +353,19 @@ mod tests {
         let report = FeedReport::report_only(
             Vec::new(),
             &coverage(CoverageVerdict::CompleteExceptDeliberate(vec![
-                "qux".to_string()
+                "qux".to_string(),
             ])),
             false,
         );
         let json = serde_json::to_value(&report).unwrap();
         assert_eq!(json["coverage"]["verdict"], "complete");
-        assert!(json["coverage"]["warnings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|w| w.as_str().unwrap().contains("qux")));
+        assert!(
+            json["coverage"]["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w.as_str().unwrap().contains("qux"))
+        );
     }
 
     #[test]

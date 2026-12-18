@@ -5,14 +5,13 @@
 
 use arc_swap::ArcSwap;
 use freshcrab::api::{
-    activity_stats, age_text, budget_json, filtered_sorted_rows, grouped_tokens, item_from_query,
-    record_row, resolve_activity_range, spend, utc_time, ActivityQuery, CycleStatus, Item,
-    ItemLookupError,
+    ActivityQuery, CycleStatus, Item, ItemLookupError, activity_stats, age_text, budget_json,
+    filtered_sorted_rows, grouped_tokens, item_from_query, record_row, resolve_activity_range,
+    spend, utc_time,
 };
 use freshcrab::api::{
-    item_log, parse_query, route_api, state_dto, ApiState, BudgetPanel, BudgetTake,
-    DashboardSnapshot, HttpRequest, ListQuery, PublishedState, QueueRow, QueueSnapshot, Response,
-    ScanCache,
+    ApiState, BudgetPanel, BudgetTake, DashboardSnapshot, HttpRequest, ListQuery, PublishedState,
+    QueueRow, QueueSnapshot, Response, ScanCache, item_log, parse_query, route_api, state_dto,
 };
 use freshcrab::config::Config;
 use freshcrab::daemon::PollSummary;
@@ -20,10 +19,11 @@ use freshcrab::dispatcher::ForgeDispatchCounts;
 use freshcrab::dry_run::DryRun;
 use freshcrab::observer::{BudgetSnapshot, Observer, TokenAttribution};
 use freshcrab::queue::{
-    day_start, now_unix, parse_day, DedupChecks, HandoffKind, HandoffProgress, HandoffRecord,
-    ItemLock, LastCycleDispatch, PendingFiling, Queue, QueueEntry, UpdateKind, DAY_SECS,
+    DAY_SECS, DedupChecks, HandoffKind, HandoffProgress, HandoffRecord, ItemLock,
+    LastCycleDispatch, PendingFiling, Queue, QueueEntry, UpdateKind, day_start, now_unix,
+    parse_day,
 };
-use freshcrab::review_queue::{format_cap, ReviewAction, ReviewRecord};
+use freshcrab::review_queue::{ReviewAction, ReviewRecord, format_cap};
 use freshcrab::target::Target;
 use std::collections::{BTreeMap, HashSet};
 use std::net::SocketAddr;
@@ -1073,15 +1073,17 @@ fn worker_log_browser() {
     );
     std::fs::write(dir.path().join("log.json"), log.body).unwrap();
     freshcrab::worker_log::abandon("browser-run");
-    assert!(std::process::Command::new("python3")
-        .arg(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../tests/worker_log_browser.py"
-        ))
-        .arg(dir.path())
-        .status()
-        .unwrap()
-        .success());
+    assert!(
+        std::process::Command::new("python3")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../tests/worker_log_browser.py"
+            ))
+            .arg(dir.path())
+            .status()
+            .unwrap()
+            .success()
+    );
 }
 
 #[test]
@@ -1225,15 +1227,17 @@ fn dashboard_browser() {
     );
     assert_eq!(response.status, 200);
     capture("decision");
-    assert!(std::process::Command::new("python3")
-        .arg(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../tests/dashboard_browser.py"
-        ))
-        .arg(dir.path())
-        .status()
-        .unwrap()
-        .success());
+    assert!(
+        std::process::Command::new("python3")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../tests/dashboard_browser.py"
+            ))
+            .arg(dir.path())
+            .status()
+            .unwrap()
+            .success()
+    );
 }
 
 #[test]
@@ -1616,9 +1620,10 @@ fn activity_routes_render_stats_graph_and_dashboard_link() {
     // 5 reviewed / 3 rejected, not the 3-day totals.
     assert!(page.body.contains("Rejected by us 60.0% (3 of 5)"));
     assert!(page.body.contains("Rejected to us 50.0% (1 of 2)"));
-    assert!(page
-        .body
-        .contains("<td>100.0%</td><td>0.0%</td><td>0.0%</td>"));
+    assert!(
+        page.body
+            .contains("<td>100.0%</td><td>0.0%</td><td>0.0%</td>")
+    );
     assert!(page.body.contains("<td>50.0%</td><td>50.0%</td><td>—</td>"));
     assert!(page.body.contains("<svg"));
     assert!(page.body.contains("Per-day %"));
@@ -1826,18 +1831,22 @@ fn item_lookup_needs_kind_and_names_nothing_unknown() {
             .unwrap()
             .is_none()
     );
-    assert!(item_from_query(
-        &snapshot,
-        &parse_query("kind=review&ref=obs:1&instance=default")
-    )
-    .unwrap()
-    .is_some());
-    assert!(item_from_query(
-        &snapshot,
-        &parse_query("kind=review&ref=obs:1&instance=other")
-    )
-    .unwrap()
-    .is_none());
+    assert!(
+        item_from_query(
+            &snapshot,
+            &parse_query("kind=review&ref=obs:1&instance=default")
+        )
+        .unwrap()
+        .is_some()
+    );
+    assert!(
+        item_from_query(
+            &snapshot,
+            &parse_query("kind=review&ref=obs:1&instance=other")
+        )
+        .unwrap()
+        .is_none()
+    );
     // A query matching more than one item is ambiguous (400),
     // not the first match: a package in two instances, or a
     // reference in two instances, with no instance given.
@@ -1855,18 +1864,22 @@ fn item_lookup_needs_kind_and_names_nothing_unknown() {
         Err(ItemLookupError::Ambiguous)
     ));
     // Naming the instance disambiguates.
-    assert!(item_from_query(
-        &ambiguous,
-        &parse_query("kind=updater&package=theta&instance=other")
-    )
-    .unwrap()
-    .is_some());
-    assert!(item_from_query(
-        &ambiguous,
-        &parse_query("kind=review&ref=obs:1&instance=other")
-    )
-    .unwrap()
-    .is_some());
+    assert!(
+        item_from_query(
+            &ambiguous,
+            &parse_query("kind=updater&package=theta&instance=other")
+        )
+        .unwrap()
+        .is_some()
+    );
+    assert!(
+        item_from_query(
+            &ambiguous,
+            &parse_query("kind=review&ref=obs:1&instance=other")
+        )
+        .unwrap()
+        .is_some()
+    );
     // And the route answers 400 with the ambiguous wording.
     let config = canned_config();
     let response = route_test(
@@ -1929,10 +1942,12 @@ fn spend_links_combine_instances_and_escape_exact_names() {
     let render = |url: &str| route_test_with_budget(&get(url), &snapshot, &budget, &config).body;
     let link = "/budget?period=month&amp;package=a%2B%3C%26";
     for instance in ["one", "two"] {
-        assert!(render(&format!(
-            "/item?kind=updater&package=a%2B%3C%26&instance={instance}"
-        ))
-        .contains(link));
+        assert!(
+            render(&format!(
+                "/item?kind=updater&package=a%2B%3C%26&instance={instance}"
+            ))
+            .contains(link)
+        );
     }
     let table = render("/budget");
     assert!(table.contains(link), "{table}");

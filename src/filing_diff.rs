@@ -557,7 +557,9 @@ pub(crate) fn view(entry: &QueueEntry) -> View<'_> {
 
 impl View<'_> {
     pub fn html(&self, escape: fn(&str) -> String) -> String {
-        let mut out = String::from("<section aria-labelledby=\"filing-diff\"><h2 id=\"filing-diff\">Spec and changelog</h2>");
+        let mut out = String::from(
+            "<section aria-labelledby=\"filing-diff\"><h2 id=\"filing-diff\">Spec and changelog</h2>",
+        );
         let reason = match self {
             View::Missing { reason, .. } => Some(*reason),
             View::Current(record) => match &record.evidence {
@@ -650,9 +652,12 @@ mod tests {
             panic!()
         };
         assert!(!truncated);
-        assert_eq!(patch, "--- a/a.spec\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-old\n\
+        assert_eq!(
+            patch,
+            "--- a/a.spec\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-old\n\
             --- a/b.changes\n+++ b/b.changes\n@@ -2,1 +2,1 @@\n-2\n+B\n@@ -4,0 +5,1 @@\n+5\n\\ No newline at end of file\n\
-            --- /dev/null\n+++ b/z.spec\n@@ -0,0 +1,1 @@\n+old\n");
+            --- /dev/null\n+++ b/z.spec\n@@ -0,0 +1,1 @@\n+old\n"
+        );
         let same = || snapshot(&[("same.spec", "x")]);
         assert!(
             matches!(diff(same(), same()), Evidence::Available { patch, truncated:false, .. } if patch.is_empty())
@@ -715,18 +720,22 @@ mod tests {
         let mut budget = Budget::default();
         let mut missing = listing(b"ok");
         missing.srcmd5 = None;
-        assert!(budget
-            .snapshot(&read, "devel", "foo", missing, Some(&validated))
-            .is_err());
-        assert!(budget
-            .snapshot(
-                &read,
-                "devel",
-                "foo",
-                listing(&vec![0; INPUT + 1]),
-                Some(&validated)
-            )
-            .is_err());
+        assert!(
+            budget
+                .snapshot(&read, "devel", "foo", missing, Some(&validated))
+                .is_err()
+        );
+        assert!(
+            budget
+                .snapshot(
+                    &read,
+                    "devel",
+                    "foo",
+                    listing(&vec![0; INPUT + 1]),
+                    Some(&validated)
+                )
+                .is_err()
+        );
         assert_eq!(calls.get(), 0);
         let snap = budget
             .snapshot(&read, "devel", "foo", listing(b"ok"), Some(&validated))

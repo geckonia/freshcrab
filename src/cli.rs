@@ -1104,16 +1104,18 @@ mod tests {
             Cli::try_parse_from(["freshcrab", "decide", "foo", "--fingerprint", "build:why?"])
                 .is_err()
         );
-        assert!(Cli::try_parse_from([
-            "freshcrab",
-            "decide",
-            "foo",
-            "--fingerprint",
-            "build:why?",
-            "--decision",
-            "go"
-        ])
-        .is_err());
+        assert!(
+            Cli::try_parse_from([
+                "freshcrab",
+                "decide",
+                "foo",
+                "--fingerprint",
+                "build:why?",
+                "--decision",
+                "go"
+            ])
+            .is_err()
+        );
     }
 
     #[test]
@@ -1772,22 +1774,24 @@ mod tests {
         // The backend is a closed vocabulary (opencode | muse):
         // a mistyped backend must fail parsing (exit 2), never
         // land as a bogus key in the attribution rows.
-        assert!(Cli::try_parse_from([
-            "freshcrab",
-            "record-tokens",
-            "--package",
-            "foo",
-            "--step",
-            "build",
-            "--model",
-            "test-model",
-            "--backend",
-            "opencod",
-            "--input",
-            "100",
-            "--output",
-            "50",
-        ])
-        .is_err());
+        assert!(
+            Cli::try_parse_from([
+                "freshcrab",
+                "record-tokens",
+                "--package",
+                "foo",
+                "--step",
+                "build",
+                "--model",
+                "test-model",
+                "--backend",
+                "opencod",
+                "--input",
+                "100",
+                "--output",
+                "50",
+            ])
+            .is_err()
+        );
     }
 }

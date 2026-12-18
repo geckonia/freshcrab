@@ -39,8 +39,8 @@
 //! re-case the client to dodge the block.
 
 use crate::collectors::repology_dump::RepologyDump;
-use crate::collectors::repology_limiter::{RepologyLimiter, DAILY_CAP, MIN_INTERVAL};
-use crate::collectors::{encode_path, Candidate, Collector, VersionOutcome};
+use crate::collectors::repology_limiter::{DAILY_CAP, MIN_INTERVAL, RepologyLimiter};
+use crate::collectors::{Candidate, Collector, VersionOutcome, encode_path};
 use crate::http::{HttpClient, HttpError};
 use crate::version::rpmvercmp;
 use serde::Deserialize;

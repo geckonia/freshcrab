@@ -11,8 +11,8 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::Read;
 use std::sync::Mutex;
-use ureq::http::HeaderMap;
 use ureq::ResponseExt;
+use ureq::http::HeaderMap;
 
 pub const USER_AGENT: &str = concat!(
     "freshcrab/",
@@ -170,11 +170,7 @@ fn stream_identity(response: &ureq::http::Response<ureq::Body>, url: &str) -> Op
         })
         .or_else(|| {
             let uri = response.get_uri().to_string();
-            if uri != url {
-                Some(uri)
-            } else {
-                None
-            }
+            if uri != url { Some(uri) } else { None }
         })
 }
 
@@ -568,7 +564,7 @@ fn credentialed_body(resp: ureq::http::Response<ureq::Body>) -> Result<String, H
 /// The value for an HTTP `Authorization: Basic ...` header. Uses the
 /// `base64` crate (a direct dependency).
 pub fn basic_auth_header(username: &str, password: &str) -> String {
-    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
     format!(
         "Basic {}",
         STANDARD.encode(format!("{username}:{password}"))
@@ -2221,14 +2217,10 @@ mod tests {
                 let mut body = String::new();
                 reader.read_to_string(&mut body).unwrap();
                 assert_eq!(body, "0123456789");
-                let (mut reader, status, total, identity) =
-                    client.get_stream(url, None).unwrap();
+                let (mut reader, status, total, identity) = client.get_stream(url, None).unwrap();
                 assert_eq!(status, 200);
                 assert_eq!(total, Some(5));
-                assert_eq!(
-                    identity.as_deref(),
-                    Some("Wed, 16 Dec 2026 04:10:20 GMT")
-                );
+                assert_eq!(identity.as_deref(), Some("Wed, 16 Dec 2026 04:10:20 GMT"));
                 let mut body = String::new();
                 reader.read_to_string(&mut body).unwrap();
                 assert_eq!(body, "hello");
@@ -3312,29 +3304,37 @@ mod tests {
         // not an auth rejection: there are no credentials to reject.
         let denied = http.get("https://example.invalid/denied").unwrap_err();
         assert!(!denied.is_auth_rejected());
-        assert!(!http
-            .get("https://example.invalid/forbidden")
-            .unwrap_err()
-            .is_auth_rejected());
+        assert!(
+            !http
+                .get("https://example.invalid/forbidden")
+                .unwrap_err()
+                .is_auth_rejected()
+        );
         // A 401 on a credentialed call is an auth rejection, a
         // 403 a forbidden.
-        assert!(http
-            .get_auth("https://example.invalid/denied", "u", "p")
-            .unwrap_err()
-            .is_auth_rejected());
-        assert!(http
-            .get_auth("https://example.invalid/forbidden", "u", "p")
-            .unwrap_err()
-            .is_forbidden());
-        assert!(!http
-            .get_auth("https://example.invalid/forbidden", "u", "p")
-            .unwrap_err()
-            .is_auth_rejected());
+        assert!(
+            http.get_auth("https://example.invalid/denied", "u", "p")
+                .unwrap_err()
+                .is_auth_rejected()
+        );
+        assert!(
+            http.get_auth("https://example.invalid/forbidden", "u", "p")
+                .unwrap_err()
+                .is_forbidden()
+        );
+        assert!(
+            !http
+                .get_auth("https://example.invalid/forbidden", "u", "p")
+                .unwrap_err()
+                .is_auth_rejected()
+        );
         // A 500 on a credentialed call is still a plain failure.
-        assert!(!http
-            .get_auth("https://example.invalid/broken", "u", "p")
-            .unwrap_err()
-            .is_auth_rejected());
+        assert!(
+            !http
+                .get_auth("https://example.invalid/broken", "u", "p")
+                .unwrap_err()
+                .is_auth_rejected()
+        );
         let missing = http.get("https://example.invalid/missing").unwrap_err();
         assert!(!missing.is_auth_rejected());
         // A 400 is a bad request by status, on the fake as on the
@@ -3351,10 +3351,12 @@ mod tests {
         let broken = http.get("https://example.invalid/broken").unwrap_err();
         assert!(!broken.is_auth_rejected());
         // No canned response at all is still a plain failure.
-        assert!(!http
-            .get("https://example.invalid/unknown")
-            .unwrap_err()
-            .is_auth_rejected());
+        assert!(
+            !http
+                .get("https://example.invalid/unknown")
+                .unwrap_err()
+                .is_auth_rejected()
+        );
     }
 
     #[test]
@@ -3367,8 +3369,8 @@ mod tests {
         // stall before the other GET is timed: without it the
         // test could pass vacuously if the thread never started.
         // The 10 s bound is far above a local fake round trip.
-        use std::sync::mpsc;
         use std::sync::Arc;
+        use std::sync::mpsc;
         use std::time::{Duration, Instant};
         let stalled_url = "https://example.invalid/stalled";
         let other_url = "https://example.invalid/other";
@@ -3421,27 +3423,34 @@ mod tests {
         assert!(http.authed_gets().is_empty());
         // A 401 on a bearer <redacted> is an auth rejection, a 403 a
         // forbidden, like on a Basic call; a 500 is a plain failure.
-        assert!(http
-            .get_bearer("https://example.invalid/denied", "tok-secret")
-            .unwrap_err()
-            .is_auth_rejected());
-        assert!(http
-            .get_bearer("https://example.invalid/forbidden", "tok-secret")
-            .unwrap_err()
-            .is_forbidden());
-        assert!(!http
-            .get_bearer("https://example.invalid/forbidden", "tok-secret")
-            .unwrap_err()
-            .is_auth_rejected());
-        assert!(!http
-            .get_bearer("https://example.invalid/broken", "tok-secret")
-            .unwrap_err()
-            .is_auth_rejected());
+        assert!(
+            http.get_bearer("https://example.invalid/denied", "tok-secret")
+                .unwrap_err()
+                .is_auth_rejected()
+        );
+        assert!(
+            http.get_bearer("https://example.invalid/forbidden", "tok-secret")
+                .unwrap_err()
+                .is_forbidden()
+        );
+        assert!(
+            !http
+                .get_bearer("https://example.invalid/forbidden", "tok-secret")
+                .unwrap_err()
+                .is_auth_rejected()
+        );
+        assert!(
+            !http
+                .get_bearer("https://example.invalid/broken", "tok-secret")
+                .unwrap_err()
+                .is_auth_rejected()
+        );
         // A 404 is a not-found by status, on the fake as on the real client.
-        assert!(http
-            .get_bearer("https://example.invalid/missing", "tok-secret")
-            .unwrap_err()
-            .is_not_found());
+        assert!(
+            http.get_bearer("https://example.invalid/missing", "tok-secret")
+                .unwrap_err()
+                .is_not_found()
+        );
         // The token never appears in an error: a missing canned
         // response and a rejection both carry only the URL and the
         // status, never the credential.
@@ -3612,11 +3621,13 @@ mod tests {
                 "io {kind:?} should map to Timeout"
             );
         }
-        assert!(!map_body_read_error(ureq::Error::Io(std::io::Error::new(
-            std::io::ErrorKind::UnexpectedEof,
-            "eof"
-        )))
-        .is_timeout());
+        assert!(
+            !map_body_read_error(ureq::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "eof"
+            )))
+            .is_timeout()
+        );
         assert!(!map_body_read_error(ureq::Error::StatusCode(500)).is_timeout());
     }
 
@@ -3709,7 +3720,9 @@ mod tests {
         // is a permission denial, not a throttle: global
         // stopping is reserved for confirmed throttling.
         scripted_gets(
-            &["403 Forbidden\r\n\r\n{\"message\": \"Forbidden\", \"detail\": \"see the rate limit documentation for details\"}"],
+            &[
+                "403 Forbidden\r\n\r\n{\"message\": \"Forbidden\", \"detail\": \"see the rate limit documentation for details\"}",
+            ],
             |client, url| {
                 let err = client.get_bearer(url, "token").unwrap_err();
                 assert!(err.is_forbidden(), "{err:?}");
@@ -3725,7 +3738,9 @@ mod tests {
         // the bearer path: a 403 that carries a rate-limit signal
         // is a throttle there too, not an auth rejection.
         scripted_gets(
-            &["403 Forbidden\r\nRetry-After: 60\r\n\r\n{\"message\": \"You have exceeded a secondary rate limit.\"}"],
+            &[
+                "403 Forbidden\r\nRetry-After: 60\r\n\r\n{\"message\": \"You have exceeded a secondary rate limit.\"}",
+            ],
             |client, url| {
                 let err = client.get_auth(url, "user", "pass").unwrap_err();
                 assert!(err.is_rate_limited(), "{err:?}");
@@ -3881,7 +3896,9 @@ mod tests {
         // not in the error's own top-level message: the 403 is a
         // permission denial, not a throttle.
         scripted_gets(
-            &["403 Forbidden\r\n\r\n{\"error\": {\"message\": \"API rate limit exceeded for user ID 1.\"}}"],
+            &[
+                "403 Forbidden\r\n\r\n{\"error\": {\"message\": \"API rate limit exceeded for user ID 1.\"}}",
+            ],
             |client, url| {
                 let err = client.get_bearer(url, "token").unwrap_err();
                 assert!(err.is_forbidden(), "{err:?}");
@@ -4192,13 +4209,15 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NotFound);
         assert!(GeectlHttpClient::post_json(&http, "https://example.invalid/x", "{}").is_err());
-        assert!(GeectlHttpClient::put(
-            &http,
-            "https://example.invalid/x",
-            "<x/>",
-            &Credentials::None
-        )
-        .is_err());
+        assert!(
+            GeectlHttpClient::put(
+                &http,
+                "https://example.invalid/x",
+                "<x/>",
+                &Credentials::None
+            )
+            .is_err()
+        );
         assert!(
             GeectlHttpClient::delete(&http, "https://example.invalid/x", &Credentials::None)
                 .is_err()

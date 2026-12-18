@@ -39,24 +39,24 @@ use crate::config::Config;
 use crate::dispatcher::forge_dispatch_key;
 use crate::dry_run::DryRun;
 use crate::error::store_error;
-use crate::factory::{parse_spec_version, FACTORY_PROJECT};
+use crate::factory::{FACTORY_PROJECT, parse_spec_version};
 use crate::forward::{
-    autoforward_gate, evaluate_forward, gate_input_from_authority, DevelRelation, ForwardDecision,
-    ForwardFiling, ForwardInput, ForwardInputs, ForwardProof, ForwardState, ForwardVerdict,
-    ReviewerRole,
+    DevelRelation, ForwardDecision, ForwardFiling, ForwardInput, ForwardInputs, ForwardProof,
+    ForwardState, ForwardVerdict, ReviewerRole, autoforward_gate, evaluate_forward,
+    gate_input_from_authority,
 };
-use crate::gates::{pool_gate_input, pool_route, record_pool_stamp_from_gate, PoolRoute};
+use crate::gates::{PoolRoute, pool_gate_input, pool_route, record_pool_stamp_from_gate};
 use crate::hygiene::is_branch_of;
 use crate::ident::split_repository;
 use crate::obs_gateway::{FilingError, ObsGateway};
 use crate::queue::{
-    graduation_releases, now_iso, now_unix, testing_hold_withholds, DecisionRecord, HandoffKind,
-    HandoffRecord, PendingFiling, Queue, QueueEntry, VerdictProof, OCR_REVIEW_STEP,
+    DecisionRecord, HandoffKind, HandoffRecord, OCR_REVIEW_STEP, PendingFiling, Queue, QueueEntry,
+    VerdictProof, graduation_releases, now_iso, now_unix, testing_hold_withholds,
 };
 use crate::review_queue::{ReviewQueue, ReviewRecord};
 use crate::sources::ForgeKind;
 use crate::version::is_newer;
-use crate::worker::{OcrVerdict, MAINTENANCE_PROJECT};
+use crate::worker::{MAINTENANCE_PROJECT, OcrVerdict};
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::gitea::PrCreateOptions;
 use geectl::obs::{
@@ -666,8 +666,8 @@ fn run_direct_filings(
                             filing.validator_refusal_count = count;
                             if count >= VALIDATOR_REFUSAL_ESCALATE_AFTER {
                                 Some(format!(
-                                "validator refusal for {package}: rule {rule} refused the filing {count} cycles in a row; escalating for a human"
-                            ))
+                                    "validator refusal for {package}: rule {rule} refused the filing {count} cycles in a row; escalating for a human"
+                                ))
                             } else {
                                 None
                             }
@@ -4713,7 +4713,8 @@ mod tests {
             "an open maintenance_incident request already targets foo",
         );
         match map_filing_error(
-            post_error::post_once(|| Err::<(), _>(FilingError::from_error(incident.clone()))).unwrap_err(),
+            post_error::post_once(|| Err::<(), _>(FilingError::from_error(incident.clone())))
+                .unwrap_err(),
             "foo",
             "OBS",
             "filing the maintenance incident",
@@ -5451,47 +5452,55 @@ mod tests {
     fn declined_own_fixed_reads_the_carries_answer() {
         let mut gateway = FakeObsGateway::new();
         gateway.source_revision_carries_current = Ok(false);
-        assert!(declined_own_fixed(
-            &gateway,
-            "devel:languages:python",
-            "foo",
-            Some("abc123"),
-            true
-        )
-        .expect("carries read"));
+        assert!(
+            declined_own_fixed(
+                &gateway,
+                "devel:languages:python",
+                "foo",
+                Some("abc123"),
+                true
+            )
+            .expect("carries read")
+        );
         // An absent devel package never reads fixed: the gateway
         // reports an absent package as not carried (Ok(false)),
         // which is not a change — the decline stands.
-        assert!(!declined_own_fixed(
-            &gateway,
-            "devel:languages:python",
-            "foo",
-            Some("abc123"),
-            false
-        )
-        .expect("carries read"));
+        assert!(
+            !declined_own_fixed(
+                &gateway,
+                "devel:languages:python",
+                "foo",
+                Some("abc123"),
+                false
+            )
+            .expect("carries read")
+        );
         // The tree is unchanged: the decline is not fixed.
         gateway.source_revision_carries_current = Ok(true);
-        assert!(!declined_own_fixed(
-            &gateway,
-            "devel:languages:python",
-            "foo",
-            Some("abc123"),
-            true
-        )
-        .expect("carries read"));
+        assert!(
+            !declined_own_fixed(
+                &gateway,
+                "devel:languages:python",
+                "foo",
+                Some("abc123"),
+                true
+            )
+            .expect("carries read")
+        );
         // A failed carries read is an error, never unfixed: the
         // caller fails closed on it.
         gateway.source_revision_carries_current =
             Err(GeectlError::new(ErrorKind::ServerError, "boom"));
-        assert!(declined_own_fixed(
-            &gateway,
-            "devel:languages:python",
-            "foo",
-            Some("abc123"),
-            true
-        )
-        .is_err());
+        assert!(
+            declined_own_fixed(
+                &gateway,
+                "devel:languages:python",
+                "foo",
+                Some("abc123"),
+                true
+            )
+            .is_err()
+        );
         // No pinned revision: unfixed without asking.
         assert!(
             !declined_own_fixed(&gateway, "devel:languages:python", "foo", None, true)
@@ -5516,7 +5525,7 @@ mod tests {
             GeectlError::new(ErrorKind::NotFound, "no such package"),
         );
         gateway.search_requests = Ok(vec![
-            parse_request(declined_request_xml()).expect("parse request")
+            parse_request(declined_request_xml()).expect("parse request"),
         ]);
         gateway.source_revision_carries_current =
             Err(GeectlError::new(ErrorKind::ServerError, "boom"));
@@ -6045,10 +6054,10 @@ mod tests {
         // The accepted history forwards this source to Factory/foo,
         // and the mapping confirms foo is this package's Factory
         // name: Factory held it, so it is not new to Factory.
-        gateway.search_requests = Ok(vec![parse_request(
-            accepted_forward_bar_to_factory_foo_request_xml(),
-        )
-        .expect("parse request")]);
+        gateway.search_requests = Ok(vec![
+            parse_request(accepted_forward_bar_to_factory_foo_request_xml())
+                .expect("parse request"),
+        ]);
         gateway.devel_project_by_key.insert(
             "foo".to_string(),
             ("devel:languages:python".to_string(), "bar".to_string()),
@@ -6182,10 +6191,10 @@ mod tests {
         // The accepted history holds the old forward to foo, but
         // the mapping is silent for foo: unconfirmed, so the
         // forward is stale rename history, never held evidence.
-        gateway.search_requests = Ok(vec![parse_request(
-            accepted_forward_bar_to_factory_foo_request_xml(),
-        )
-        .expect("parse request")]);
+        gateway.search_requests = Ok(vec![
+            parse_request(accepted_forward_bar_to_factory_foo_request_xml())
+                .expect("parse request"),
+        ]);
         gateway.file_forward = Ok(Some(("1400001".to_string(), Vec::new())));
         let report = run_submitter(
             &mut queue,

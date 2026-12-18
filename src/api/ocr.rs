@@ -1,10 +1,10 @@
 //! Store-only OCR detail. Classify the original entry, never the clipped display copy.
-use super::{escape_html, Config, QueueEntry, Serialize};
+use super::{Config, QueueEntry, Serialize, escape_html};
 use crate::live_executor::LOG_FILE;
-use crate::queue::{VerdictProof, OCR_REVIEW_STEP};
+use crate::queue::{OCR_REVIEW_STEP, VerdictProof};
 use crate::worker::{
-    public_escalation_reason as safe_reason, sensitive_evidence, valid_gate_stamp_tree, OcrFinding,
-    OcrGrade, OcrSummary, OcrVerdictKind,
+    OcrFinding, OcrGrade, OcrSummary, OcrVerdictKind, public_escalation_reason as safe_reason,
+    sensitive_evidence, valid_gate_stamp_tree,
 };
 use std::fmt::Write;
 

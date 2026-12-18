@@ -2,7 +2,7 @@
 //! the `/api/*` proxy, and mutation auth at the UI edge.
 
 use freshcrab::api::{
-    state_dto, BudgetTake, CycleStatus, DashboardSnapshot, HttpRequest, QueueSnapshot, ScanCache,
+    BudgetTake, CycleStatus, DashboardSnapshot, HttpRequest, QueueSnapshot, ScanCache, state_dto,
 };
 use freshcrab::config::Config;
 use freshcrab::observer::BudgetSnapshot;
@@ -309,7 +309,10 @@ fn update_check_checks_the_browser_peer_before_proxying() {
         )
     };
     let body = r#"{"instance":"obs/https/api.opensuse.org","package":"curl","target":"factory"}"#;
-    let wire = format!("POST /api/update-check HTTP/1.1\r\nHost: localhost:8080\r\nOrigin: http://localhost:8080\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+    let wire = format!(
+        "POST /api/update-check HTTP/1.1\r\nHost: localhost:8080\r\nOrigin: http://localhost:8080\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
     assert!(matches!(
         parse(&wire.replace(
             "Origin: http://localhost:8080",

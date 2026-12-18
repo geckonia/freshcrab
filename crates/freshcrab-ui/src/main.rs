@@ -6,7 +6,7 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use freshcrab::cli::UiArgs;
-use freshcrab_ui::{serve, DaemonUrl};
+use freshcrab_ui::{DaemonUrl, serve};
 
 fn main() -> ExitCode {
     let args = UiArgs::parse();

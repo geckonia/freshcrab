@@ -1506,9 +1506,11 @@ mod tests {
             parts.iter().map(|p| p.len()).collect::<Vec<_>>(),
             vec![8, 4, 4, 4, 12]
         );
-        assert!(parts
-            .iter()
-            .all(|p| p.chars().all(|c| c.is_ascii_hexdigit())));
+        assert!(
+            parts
+                .iter()
+                .all(|p| p.chars().all(|c| c.is_ascii_hexdigit()))
+        );
         assert_eq!(&parts[2][..1], "4");
     }
 
@@ -2220,9 +2222,11 @@ mod tests {
         let Execution::Started { spawn } = execution else {
             panic!("expected Started, got {execution:?}");
         };
-        assert!(crate::worker_log::samples()
-            .iter()
-            .any(|(id, _)| id == &spawn.run_id));
+        assert!(
+            crate::worker_log::samples()
+                .iter()
+                .any(|(id, _)| id == &spawn.run_id)
+        );
         // Fake workers never reach collection to release the process-wide receiver.
         crate::worker_log::abandon(&spawn.run_id);
         spawn
@@ -2242,9 +2246,11 @@ mod tests {
             .unwrap();
         let spawn = take_started(execution);
         assert_uuid_shape(&spawn.run_id);
-        assert!(!crate::worker_log::samples()
-            .iter()
-            .any(|(id, _)| id == &spawn.run_id));
+        assert!(
+            !crate::worker_log::samples()
+                .iter()
+                .any(|(id, _)| id == &spawn.run_id)
+        );
         assert_eq!(spawn.backend, AgentBackend::Opencode);
         assert_eq!(
             spawn.container_id,
@@ -2284,9 +2290,10 @@ mod tests {
         assert_eq!(spec.image, "localhost/freshcrab-worker:latest");
         assert_eq!(spec.container_name, spawn.container_name.unwrap());
         assert_eq!(spec.workdir_host, workdir);
-        assert!(spec
-            .env_values
-            .contains(&("FRESHCRAB_STEP_REPORTS".into(), "1".into())));
+        assert!(
+            spec.env_values
+                .contains(&("FRESHCRAB_STEP_REPORTS".into(), "1".into()))
+        );
         // The container runs as the workdir owner.
         {
             use std::os::unix::fs::MetadataExt;
@@ -2604,9 +2611,11 @@ mod tests {
         let workdir = dir.path().join(&entries[0]);
         assert!(!workdir.join(".steps").exists());
         assert!(!workdir.join(".steps-loss").exists());
-        assert!(!crate::worker_log::samples()
-            .iter()
-            .any(|(id, _)| id == &entries[0]));
+        assert!(
+            !crate::worker_log::samples()
+                .iter()
+                .any(|(id, _)| id == &entries[0])
+        );
         assert!(workdir.join(BRIEF_FILE).is_file());
         assert!(workdir.join(CONTEXT_FILE).is_file());
     }
@@ -2715,9 +2724,11 @@ mod tests {
             "/srv/runs/run-1",
         ));
         assert_eq!(*killed.borrow(), vec!["cid-1".to_string()]);
-        assert!(!crate::worker_log::samples()
-            .iter()
-            .any(|(id, _)| id == "rejected-run"));
+        assert!(
+            !crate::worker_log::samples()
+                .iter()
+                .any(|(id, _)| id == "rejected-run")
+        );
     }
 
     #[test]

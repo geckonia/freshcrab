@@ -41,8 +41,8 @@ use crate::sources::github::GitHubSource;
 use crate::sources::gitlab::GitLabSource;
 use crate::sources::jira::JiraSource;
 use crate::sources::{
-    gitea_handle, obs_handle, ForgeDescription, ForgeKind, ForgeSource, HostTokens, InertSource,
-    ItemKind, PollPage, PollScope, SourceError, SourceHealth, SourceItem,
+    ForgeDescription, ForgeKind, ForgeSource, HostTokens, InertSource, ItemKind, PollPage,
+    PollScope, SourceError, SourceHealth, SourceItem, gitea_handle, obs_handle,
 };
 use crate::target::MaintenanceRoute;
 use geectl::error::ErrorKind;
@@ -1306,13 +1306,15 @@ mod tests {
         assert_eq!(matched.forge, ForgeKind::Gitea);
         assert_eq!(matched.instance, "gitea-pool");
         // No down instance anywhere: no match.
-        assert!(down
-            .matching_for_entry(&entry("healthy", &Target::Factory), Some("healthy"), None)
-            .is_none());
+        assert!(
+            down.matching_for_entry(&entry("healthy", &Target::Factory), Some("healthy"), None)
+                .is_none()
+        );
         // No filing alias and a healthy own instance: no match.
-        assert!(down
-            .matching_for_entry(&entry("healthy", &Target::Factory), None, None)
-            .is_none());
+        assert!(
+            down.matching_for_entry(&entry("healthy", &Target::Factory), None, None)
+                .is_none()
+        );
     }
 
     #[test]

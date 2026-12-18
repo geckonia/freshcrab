@@ -88,19 +88,19 @@
 //! the cap is a local guard.
 
 use crate::config::Config;
-use crate::discovery::{dispatch_gate, GateError, GateInput, GateKind};
+use crate::discovery::{GateError, GateInput, GateKind, dispatch_gate};
 use crate::dry_run::DryRun;
 use crate::handover::remove_orphan_handover_file;
-use crate::notify::{strip_newlines, NotifyEvent};
+use crate::notify::{NotifyEvent, strip_newlines};
 use crate::obs_gateway::OBS_CREDENTIAL_SOURCES;
 use crate::observer::{BudgetDecision, Observer, Reservation};
 use crate::queue::{
-    now_iso, now_unix, DecisionRecord, HandoffKind, HandoffRecord, PendingFiling, Queue,
-    QueueEntry, QueueError, SpawnRecord, UpdateKind, OCR_REVIEW_STEP,
+    DecisionRecord, HandoffKind, HandoffRecord, OCR_REVIEW_STEP, PendingFiling, Queue, QueueEntry,
+    QueueError, SpawnRecord, UpdateKind, now_iso, now_unix,
 };
-use crate::sources::registry::{DownMatch, DownSet};
 use crate::sources::ForgeKind;
-use crate::waits::{judge_build, next_check_delay, BuildWaitVerdict, WaitState};
+use crate::sources::registry::{DownMatch, DownSet};
+use crate::waits::{BuildWaitVerdict, WaitState, judge_build, next_check_delay};
 use crate::worker::{AuthForge, OcrVerdict, UpdatePlan, Worker, WorkerOutcome};
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::obs::BuildResults;
@@ -3086,7 +3086,7 @@ mod tests {
 
     #[test]
     fn factory_comparison_follows_the_gated_filing_without_get_time_reads() {
-        use crate::api::{get_for_test, QueueSnapshot};
+        use crate::api::{QueueSnapshot, get_for_test};
         use geectl::obs::{DirectoryListing, SourceFile};
 
         struct Graded(String);
@@ -3250,9 +3250,11 @@ mod tests {
             assert_eq!(gateway.display_calls.get(), calls, "{case}");
             let cache = dir.path().join("queue.comparisons");
             if case == "public" {
-                assert!(fs::read_to_string(&cache)
-                    .unwrap()
-                    .contains("Version:        1.9"));
+                assert!(
+                    fs::read_to_string(&cache)
+                        .unwrap()
+                        .contains("Version:        1.9")
+                );
                 queue
                     .set_status_for("foo", "obs", "escalated", &dry)
                     .unwrap();
@@ -3269,11 +3271,13 @@ mod tests {
                 ));
             }
             assert_eq!(fs::read_to_string(cache).unwrap(), "[]", "{case}");
-            assert!(queue
-                .find_for("foo", "obs")
-                .unwrap()
-                .comparison_id
-                .is_none());
+            assert!(
+                queue
+                    .find_for("foo", "obs")
+                    .unwrap()
+                    .comparison_id
+                    .is_none()
+            );
         }
     }
 
@@ -3596,9 +3600,11 @@ mod tests {
         let state = crate::api::watch_test_cycle(queue, std::path::Path::new(&path));
         let mut queue = state.queue.lock().unwrap();
         let persisted = fs::read(&path).unwrap();
-        assert!(state.read_published().unwrap().snapshot.entries[0]
-            .pending_filing
-            .is_some());
+        assert!(
+            state.read_published().unwrap().snapshot.entries[0]
+                .pending_filing
+                .is_some()
+        );
         for skipped in [&entry, &testing] {
             dispatcher
                 .skip_entry(
@@ -4281,9 +4287,11 @@ mod tests {
             .collect();
         assert_eq!(entries.len(), 2);
         assert!(entries.iter().all(|e| e.status == "pending"));
-        assert!(entries
-            .iter()
-            .all(|e| e.handoff.as_ref().unwrap().attempt == 1));
+        assert!(
+            entries
+                .iter()
+                .all(|e| e.handoff.as_ref().unwrap().attempt == 1)
+        );
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -4381,9 +4389,11 @@ mod tests {
         assert_eq!(report.skipped, 1);
         assert_eq!(report.outcomes[0].package, "hotfix-pkg");
         assert_eq!(report.outcomes[0].outcome, "escalated");
-        assert!(report.outcomes[0]
-            .reason
-            .contains("without a handoff record"));
+        assert!(
+            report.outcomes[0]
+                .reason
+                .contains("without a handoff record")
+        );
         assert_eq!(*worker.called.lock().unwrap(), vec!["routine-pkg"]);
         let entry = queue.find("hotfix-pkg").unwrap();
         assert_eq!(entry.status, "escalated");
@@ -6522,11 +6532,13 @@ mod tests {
         assert!(report.outcomes.is_empty());
         let entry = queue.find("foo").unwrap();
         assert_eq!(entry.status, "escalated");
-        assert!(entry
-            .escalation_reason
-            .as_ref()
-            .unwrap()
-            .contains("file SR 1401757 for foo"));
+        assert!(
+            entry
+                .escalation_reason
+                .as_ref()
+                .unwrap()
+                .contains("file SR 1401757 for foo")
+        );
         assert!(entry.lock.is_none());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
@@ -6589,11 +6601,13 @@ mod tests {
         assert!(report.outcomes.is_empty());
         let entry = queue.find("foo").unwrap();
         assert_eq!(entry.status, "escalated");
-        assert!(entry
-            .escalation_reason
-            .as_ref()
-            .unwrap()
-            .contains("frozen at step 'validate'"));
+        assert!(
+            entry
+                .escalation_reason
+                .as_ref()
+                .unwrap()
+                .contains("frozen at step 'validate'")
+        );
         assert!(entry.lock.is_none());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
@@ -6904,9 +6918,11 @@ mod tests {
         let posted = client.posted();
         assert_eq!(posted.len(), 2);
         assert!(posted.iter().all(|(_, body)| body.contains("seed-pkg")));
-        assert!(posted
-            .iter()
-            .all(|(_, body)| !body.contains("foo escalated")));
+        assert!(
+            posted
+                .iter()
+                .all(|(_, body)| !body.contains("foo escalated"))
+        );
         drop(queue);
         let _ = fs::remove_dir(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
@@ -7028,10 +7044,11 @@ mod tests {
         let found = queue.find("foo").unwrap();
         assert!(found.lock.is_none());
         assert_eq!(found.attempts, 0);
-        assert!(dry
-            .plan()
-            .iter()
-            .any(|l| l.contains("lock foo for dispatcher")));
+        assert!(
+            dry.plan()
+                .iter()
+                .any(|l| l.contains("lock foo for dispatcher"))
+        );
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -7085,9 +7102,11 @@ mod tests {
         assert_eq!(report.filed, 0);
         assert_eq!(report.outcomes[0].package, "foo");
         assert_eq!(report.outcomes[0].outcome, "skipped");
-        assert!(report.outcomes[0]
-            .reason
-            .contains("already locked by other-daemon"));
+        assert!(
+            report.outcomes[0]
+                .reason
+                .contains("already locked by other-daemon")
+        );
         assert_eq!(report.outcomes[1].package, "bar");
         assert_eq!(report.outcomes[1].outcome, "escalated");
         assert_eq!(queue.find("foo").unwrap().status, "pending");
@@ -7204,11 +7223,13 @@ mod tests {
         assert_eq!(report.escalated, 0);
         let found = queue.find("foo").unwrap();
         assert_eq!(found.status, "escalated");
-        assert!(found
-            .escalation_reason
-            .as_deref()
-            .unwrap_or("")
-            .contains("unreconciled action intent"));
+        assert!(
+            found
+                .escalation_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("unreconciled action intent")
+        );
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -7242,10 +7263,11 @@ mod tests {
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.dispatched, 0);
         assert_eq!(queue.find("foo").unwrap().status, "in_progress");
-        assert!(dry
-            .plan()
-            .iter()
-            .any(|l| l.contains("set foo status to pending")));
+        assert!(
+            dry.plan()
+                .iter()
+                .any(|l| l.contains("set foo status to pending"))
+        );
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -7287,11 +7309,13 @@ mod tests {
         assert_eq!(report.escalated, 1);
         let found = queue.find("foo").unwrap();
         assert_eq!(found.status, "escalated");
-        assert!(found
-            .escalation_reason
-            .as_deref()
-            .unwrap_or_default()
-            .contains("devel version check failed"));
+        assert!(
+            found
+                .escalation_reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("devel version check failed")
+        );
         assert!(found.escalated_at.is_some());
         // The reason survives a save + reload.
         queue.save(&live).unwrap();
@@ -7299,11 +7323,13 @@ mod tests {
         let queue = Queue::open(&path).unwrap();
         let found = queue.find("foo").unwrap();
         assert_eq!(found.status, "escalated");
-        assert!(found
-            .escalation_reason
-            .as_deref()
-            .unwrap_or_default()
-            .contains("devel version check failed"));
+        assert!(
+            found
+                .escalation_reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("devel version check failed")
+        );
         drop(queue);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
@@ -7344,11 +7370,13 @@ mod tests {
         assert_eq!(report.escalated, 1);
         let found = queue.find("foo").unwrap();
         assert_eq!(found.status, "escalated");
-        assert!(found
-            .escalation_reason
-            .as_deref()
-            .unwrap_or_default()
-            .contains("open-SR check failed"));
+        assert!(
+            found
+                .escalation_reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("open-SR check failed")
+        );
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -7565,9 +7593,11 @@ mod tests {
         assert_eq!(report.dispatched, 1);
         assert_eq!(report.escalated, 1);
         assert_eq!(report.outcomes[0].outcome, "escalated");
-        assert!(report.outcomes[0]
-            .reason
-            .contains("no maintained instance for foo on leap-15.6"));
+        assert!(
+            report.outcomes[0]
+                .reason
+                .contains("no maintained instance for foo on leap-15.6")
+        );
         // Dry-run changed no queue state: the entry is still pending.
         assert_eq!(queue.find("foo").unwrap().status, "pending");
         let _ = fs::remove_file(&path);
@@ -7677,11 +7707,13 @@ mod tests {
         let found = queue.find("foo").unwrap();
         assert_eq!(found.status, "escalated");
         assert_eq!(found.sr_id, None);
-        assert!(found
-            .escalation_reason
-            .as_deref()
-            .unwrap_or_default()
-            .contains("no maintained instance for foo on leap-15.6"));
+        assert!(
+            found
+                .escalation_reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("no maintained instance for foo on leap-15.6")
+        );
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -8011,11 +8043,13 @@ mod tests {
             ) -> Result<GateInput, GateError> {
                 let published = self.0.read_published().unwrap();
                 assert!(published.snapshot.entries.iter().all(|e| e.lock.is_none()));
-                assert!(published
-                    .snapshot
-                    .entries
-                    .iter()
-                    .all(|e| e.status == "pending"));
+                assert!(
+                    published
+                        .snapshot
+                        .entries
+                        .iter()
+                        .all(|e| e.status == "pending")
+                );
                 allow_gate().gate_input(queue, package, entry)
             }
 
@@ -8086,10 +8120,12 @@ mod tests {
         assert_eq!(spawn.run_id, "run-1");
         assert_eq!(spawn.container_id.as_deref(), Some("container-1"));
         assert!(spawn.handover_path.is_none());
-        assert!(report
-            .outcomes
-            .iter()
-            .any(|o| o.package == "foo" && o.outcome == "started"));
+        assert!(
+            report
+                .outcomes
+                .iter()
+                .any(|o| o.package == "foo" && o.outcome == "started")
+        );
     }
 
     #[test]
@@ -8552,9 +8588,11 @@ mod tests {
         assert_eq!(report.escalated, 5);
         assert_eq!(report.outcomes.len(), 6);
         assert_eq!(report.outcomes[0].outcome, "stuck");
-        assert!(report.outcomes[1..]
-            .iter()
-            .all(|o| o.outcome == "escalated"));
+        assert!(
+            report.outcomes[1..]
+                .iter()
+                .all(|o| o.outcome == "escalated")
+        );
         let parked = queue.find("park").unwrap();
         assert_eq!(parked.status, "pending");
         assert!(parked.lock.is_none());
@@ -10329,9 +10367,11 @@ mod tests {
             .unwrap();
         assert_eq!(report.escalated, 1);
         assert_eq!(report.outcomes[0].outcome, "escalated");
-        assert!(report.outcomes[0]
-            .reason
-            .contains("does not match filing tree"));
+        assert!(
+            report.outcomes[0]
+                .reason
+                .contains("does not match filing tree")
+        );
         assert!(queue.find("foo").unwrap().pending_filing.is_none());
     }
 
@@ -10392,46 +10432,52 @@ mod tests {
         let router = CollectRouter::new(&cfg, &live, false);
         let mut report = empty_report();
         let entry = entry("foo", UpdateKind::Routine);
-        assert!(router
-            .route(
-                &mut queue,
-                &None,
-                &entry,
-                WorkerOutcome::AuthRejected {
-                    reason: "unauthorized".to_string(),
-                    forge: AuthForge::Obs,
-                },
-                &mut report,
-            )
-            .is_err());
-        assert!(router
-            .route(
-                &mut queue,
-                &None,
-                &entry,
-                WorkerOutcome::Planned {
-                    plan: collect_plan(),
-                    payload: None,
-                },
-                &mut report,
-            )
-            .is_err());
-        assert!(router
-            .route(
-                &mut queue,
-                &None,
-                &entry,
-                WorkerOutcome::Started {
-                    spawn: SpawnRecord::new(
-                        "run-1",
-                        "container-1",
-                        "freshcrab-worker-run-1",
-                        "/srv/work/run-1",
-                    ),
-                },
-                &mut report,
-            )
-            .is_err());
+        assert!(
+            router
+                .route(
+                    &mut queue,
+                    &None,
+                    &entry,
+                    WorkerOutcome::AuthRejected {
+                        reason: "unauthorized".to_string(),
+                        forge: AuthForge::Obs,
+                    },
+                    &mut report,
+                )
+                .is_err()
+        );
+        assert!(
+            router
+                .route(
+                    &mut queue,
+                    &None,
+                    &entry,
+                    WorkerOutcome::Planned {
+                        plan: collect_plan(),
+                        payload: None,
+                    },
+                    &mut report,
+                )
+                .is_err()
+        );
+        assert!(
+            router
+                .route(
+                    &mut queue,
+                    &None,
+                    &entry,
+                    WorkerOutcome::Started {
+                        spawn: SpawnRecord::new(
+                            "run-1",
+                            "container-1",
+                            "freshcrab-worker-run-1",
+                            "/srv/work/run-1",
+                        ),
+                    },
+                    &mut report,
+                )
+                .is_err()
+        );
         assert!(report.outcomes.is_empty());
     }
 }

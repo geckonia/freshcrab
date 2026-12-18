@@ -4,7 +4,7 @@
 
 use std::fmt::Write;
 
-use freshcrab::api::{escape_html, Item};
+use freshcrab::api::{Item, escape_html};
 use freshcrab_api::WorkerLogPageDto;
 
 /// Render the worker-activity section for one item from the
@@ -22,7 +22,10 @@ pub fn render(out: &mut String, item: &Item<'_>, page: Option<&WorkerLogPageDto>
                 .last_progress_at
                 .parse::<u64>()
                 .map_or_else(|_| "unknown".into(), |n| n.to_string());
-            let _ = write!(out, "<h2>Worker Activity</h2><p>Step stream unsupported or unavailable. Heartbeat only: {time} (Unix time).</p>");
+            let _ = write!(
+                out,
+                "<h2>Worker Activity</h2><p>Step stream unsupported or unavailable. Heartbeat only: {time} (Unix time).</p>"
+            );
         }
         return;
     };

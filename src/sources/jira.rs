@@ -39,9 +39,9 @@ use crate::config::build_jira_jql;
 use crate::error::map_keyed_error;
 use crate::http::{HttpClient, HttpError};
 use crate::sources::{
-    env_token, jira_handle, parse_failure_description, ForgeDescription, ForgeKind, ForgeSource,
-    ItemKind, PollPage, PollScope, SourceError, SourceHealth, SourceItem, MAX_POLL_PAGES,
-    POLL_LIMIT,
+    ForgeDescription, ForgeKind, ForgeSource, ItemKind, MAX_POLL_PAGES, POLL_LIMIT, PollPage,
+    PollScope, SourceError, SourceHealth, SourceItem, env_token, jira_handle,
+    parse_failure_description,
 };
 use serde::Deserialize;
 

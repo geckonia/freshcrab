@@ -41,7 +41,7 @@
 use crate::ident::last_segment_package;
 use crate::sources::ForgeKind;
 use crate::target::Target;
-use crate::url::{raw_authority, validate_https_base, HttpsBaseError};
+use crate::url::{HttpsBaseError, raw_authority, validate_https_base};
 use crate::validate::{
     is_email_like, is_owner_repo, is_project_key, no_whitespace, trimmed_nonempty,
 };
@@ -4769,10 +4769,12 @@ mod tests {
     fn maintenance_gitea_host_loads_and_rejects_whitespace() {
         let config = load_config_text("maintenance_gitea_host: pool-gitea\n").unwrap();
         assert_eq!(config.maintenance_gitea_host, "pool-gitea");
-        assert!(load_config_text("maintenance_gitea_host: ''\n")
-            .unwrap()
-            .maintenance_gitea_host
-            .is_empty());
+        assert!(
+            load_config_text("maintenance_gitea_host: ''\n")
+                .unwrap()
+                .maintenance_gitea_host
+                .is_empty()
+        );
         assert!(load_config_text("maintenance_gitea_host: 'has space'\n").is_err());
     }
 
@@ -4841,9 +4843,10 @@ mod tests {
             vec!["geckonia/other".to_string(), "geckonia/geectl".to_string()]
         );
         // A repo listed for host A is never returned for host B.
-        assert!(!cfg
-            .github_repos_for_host("ghe.example.com")
-            .contains(&"geckonia/freshcrab".to_string()));
+        assert!(
+            !cfg.github_repos_for_host("ghe.example.com")
+                .contains(&"geckonia/freshcrab".to_string())
+        );
         // A host with no list polls nothing, even when the default
         // list is set: the default list never leaks to a second host.
         let cfg = load_config_text(
@@ -4857,16 +4860,18 @@ mod tests {
     fn github_repos_per_host_rejects() {
         // A suffixed key for a host the forges list does not
         // configure fails: the list would silently poll nothing.
-        assert!(load_config_text(
-            "forges:\n  - github\ngithub_repos_GHE_EXAMPLE_COM:\n  - geckonia/other\n"
-        )
-        .is_err());
+        assert!(
+            load_config_text(
+                "forges:\n  - github\ngithub_repos_GHE_EXAMPLE_COM:\n  - geckonia/other\n"
+            )
+            .is_err()
+        );
         // A suffixed key for the default host fails: the default
         // host reads `github_repos`.
-        assert!(load_config_text(
-            "forges:\n  - github\ngithub_repos_GITHUB_COM:\n  - geckonia/other\n"
-        )
-        .is_err());
+        assert!(
+            load_config_text("forges:\n  - github\ngithub_repos_GITHUB_COM:\n  - geckonia/other\n")
+                .is_err()
+        );
         // An invalid entry in a per-host list fails, naming the key.
         let err = load_config_text(
             "forges:\n  - github:ghe.example.com\ngithub_repos_GHE_EXAMPLE_COM:\n  - not-a-repo\n",
@@ -5106,10 +5111,12 @@ mod tests {
         );
         assert!(load_config_text("observer:\n  prices:\n    - test-model=-1.00:2.00\n").is_err());
         // Duplicate model.
-        assert!(load_config_text(
-            "observer:\n  prices:\n    - test-model=1.00:2.00\n    - test-model=1.00:2.00\n"
-        )
-        .is_err());
+        assert!(
+            load_config_text(
+                "observer:\n  prices:\n    - test-model=1.00:2.00\n    - test-model=1.00:2.00\n"
+            )
+            .is_err()
+        );
         // Duplicate subkey.
         assert!(load_config_text("observer:\n  token_cap: 1\n  token_cap: 2\n").is_err());
     }
@@ -5142,10 +5149,12 @@ mod tests {
         // Wrong type.
         assert!(load_config_text("planner:\n  poll_interval_seconds: often\n").is_err());
         // Duplicate subkey.
-        assert!(load_config_text(
-            "planner:\n  poll_interval_seconds: 60\n  poll_interval_seconds: 120\n"
-        )
-        .is_err());
+        assert!(
+            load_config_text(
+                "planner:\n  poll_interval_seconds: 60\n  poll_interval_seconds: 120\n"
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -5220,15 +5229,19 @@ mod tests {
         assert_eq!(cfg.agent.as_ref().unwrap().command, "opencode");
         // A whitespace-only image or workdir is rejected at load,
         // not late in the spawner.
-        assert!(load_config_text(&base.replace(
-            "container_image: localhost/freshcrab-worker:latest",
-            "container_image: '   '",
-        ))
-        .is_err());
-        assert!(load_config_text(
-            &base.replace("workdir_root: /srv/freshcrab/runs", "workdir_root: '   '",)
-        )
-        .is_err());
+        assert!(
+            load_config_text(&base.replace(
+                "container_image: localhost/freshcrab-worker:latest",
+                "container_image: '   '",
+            ))
+            .is_err()
+        );
+        assert!(
+            load_config_text(
+                &base.replace("workdir_root: /srv/freshcrab/runs", "workdir_root: '   '",)
+            )
+            .is_err()
+        );
         // Padded values are stored trimmed.
         let cfg = load_config_text(&base.replace(
             "container_image: localhost/freshcrab-worker:latest",
@@ -5659,10 +5672,12 @@ mod tests {
         // A typo'd override name loads fine and silently never
         // applies when the watch list names packages: it must
         // fail load, like a lockstep partner outside the list.
-        assert!(load_config_text(
-            "packages:\n  - ffmpeg-4\npackage_overrides:\n  ffmpeg4:\n    pin: 1.0\n"
-        )
-        .is_err());
+        assert!(
+            load_config_text(
+                "packages:\n  - ffmpeg-4\npackage_overrides:\n  ffmpeg4:\n    pin: 1.0\n"
+            )
+            .is_err()
+        );
         // With no watch list the load cannot know the Factory
         // list, so any valid name passes.
         assert!(load_config_text("package_overrides:\n  ffmpeg4:\n    pin: 1.0\n").is_ok());
@@ -5720,15 +5735,15 @@ mod tests {
         // An empty skip reason.
         assert!(load_config_text("package_overrides:\n  foo:\n    skip: \"\"\n").is_err());
         // A bad regex.
-        assert!(load_config_text(
-            "package_overrides:\n  foo:\n    track:\n      tag_regex: \"[\"\n"
-        )
-        .is_err());
+        assert!(
+            load_config_text("package_overrides:\n  foo:\n    track:\n      tag_regex: \"[\"\n")
+                .is_err()
+        );
         // An unknown registry.
-        assert!(load_config_text(
-            "package_overrides:\n  foo:\n    track:\n      registry: bogus\n"
-        )
-        .is_err());
+        assert!(
+            load_config_text("package_overrides:\n  foo:\n    track:\n      registry: bogus\n")
+                .is_err()
+        );
         // An unknown forge.
         assert!(load_config_text(
             "package_overrides:\n  foo:\n    track:\n      forge: gitlab\n      repo: owner/repo\n"
@@ -5739,10 +5754,10 @@ mod tests {
             load_config_text("package_overrides:\n  foo:\n    track:\n      forge: github\n")
                 .is_err()
         );
-        assert!(load_config_text(
-            "package_overrides:\n  foo:\n    track:\n      repo: owner/repo\n"
-        )
-        .is_err());
+        assert!(
+            load_config_text("package_overrides:\n  foo:\n    track:\n      repo: owner/repo\n")
+                .is_err()
+        );
         // A bad repo shape.
         assert!(load_config_text(
             "package_overrides:\n  foo:\n    track:\n      forge: github\n      repo: not-a-repo\n"
@@ -5757,10 +5772,12 @@ mod tests {
             "package_overrides:\n  foo:\n    track:\n      forge: github\n      repo: owner/repo?per_page=1\n"
         )
         .is_err());
-        assert!(load_config_text(
-            "package_overrides:\n  foo:\n    track:\n      forge: github\n      repo: ../repo\n"
-        )
-        .is_err());
+        assert!(
+            load_config_text(
+                "package_overrides:\n  foo:\n    track:\n      forge: github\n      repo: ../repo\n"
+            )
+            .is_err()
+        );
         assert!(load_config_text(
             "package_overrides:\n  foo:\n    track:\n      forge: github\n      repo: owner/..\n"
         )
@@ -5775,20 +5792,26 @@ mod tests {
         )
         .is_err());
         // A subdirectory track is known but unsupported.
-        assert!(load_config_text(
-            "package_overrides:\n  foo:\n    track:\n      subdirectory: crates/foo\n"
-        )
-        .is_err());
+        assert!(
+            load_config_text(
+                "package_overrides:\n  foo:\n    track:\n      subdirectory: crates/foo\n"
+            )
+            .is_err()
+        );
         // A package cannot lockstep with itself.
-        assert!(load_config_text(
-            "packages:\n  - foo\npackage_overrides:\n  foo:\n    lockstep_with: foo\n"
-        )
-        .is_err());
+        assert!(
+            load_config_text(
+                "packages:\n  - foo\npackage_overrides:\n  foo:\n    lockstep_with: foo\n"
+            )
+            .is_err()
+        );
         // A lockstep partner outside the watch list.
-        assert!(load_config_text(
-            "packages:\n  - foo\npackage_overrides:\n  foo:\n    lockstep_with: baz\n"
-        )
-        .is_err());
+        assert!(
+            load_config_text(
+                "packages:\n  - foo\npackage_overrides:\n  foo:\n    lockstep_with: baz\n"
+            )
+            .is_err()
+        );
         // A lockstep partner that is excluded.
         assert!(load_config_text(
             "packages:\n  - foo\n  - bar\nexclusions:\n  - bar\npackage_overrides:\n  foo:\n    lockstep_with: bar\n"
@@ -5804,10 +5827,10 @@ mod tests {
         // A package entry must be a mapping, not a scalar.
         assert!(load_config_text("package_overrides:\n  foo: bar\n").is_err());
         // A duplicate package, and a duplicate field.
-        assert!(load_config_text(
-            "package_overrides:\n  foo:\n    pin: 1.0\n  foo:\n    pin: 2.0\n"
-        )
-        .is_err());
+        assert!(
+            load_config_text("package_overrides:\n  foo:\n    pin: 1.0\n  foo:\n    pin: 2.0\n")
+                .is_err()
+        );
         assert!(
             load_config_text("package_overrides:\n  foo:\n    pin: 1.0\n    pin: 2.0\n").is_err()
         );
@@ -5861,9 +5884,11 @@ mod tests {
         let path = dir.path().join("config.yaml");
         std::fs::write(&path, "priority_overrides:\n  - vim:urgent\n").unwrap();
         assert!(set_priority_override(&path, "kernel", Priority::Hotfix).is_err());
-        assert!(std::fs::read_to_string(&path)
-            .unwrap()
-            .contains("vim:urgent"));
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("vim:urgent")
+        );
     }
 
     #[test]

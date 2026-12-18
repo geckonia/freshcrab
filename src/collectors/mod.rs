@@ -31,7 +31,7 @@ use crate::http::HttpError;
 use crate::version::rpmvercmp;
 use std::cmp::Ordering;
 
-use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
 /// Bytes percent-encoded in a URL path segment: everything except
 /// alphanumerics and `-_.+:` (see `encode_path`). Note `~` is encoded

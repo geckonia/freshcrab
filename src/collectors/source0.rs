@@ -615,11 +615,7 @@ fn spec_tag_value<'a>(line: &'a str, tag: &str) -> Option<&'a str> {
         .split_whitespace()
         .next()
         .unwrap_or("");
-    if token.is_empty() {
-        None
-    } else {
-        Some(token)
-    }
+    if token.is_empty() { None } else { Some(token) }
 }
 
 /// Read `Name:` / `URL:` / `Source0:` from a spec, macro-expanded.
@@ -1133,7 +1129,9 @@ mod tests {
         );
         // A name still carrying a macro is not a registry identity.
         assert_eq!(
-            source_registry("https://files.pythonhosted.org/packages/source/f/%{name}/%{name}-%{version}.tar.gz"),
+            source_registry(
+                "https://files.pythonhosted.org/packages/source/f/%{name}/%{name}-%{version}.tar.gz"
+            ),
             None
         );
     }

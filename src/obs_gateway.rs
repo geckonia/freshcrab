@@ -276,7 +276,7 @@ pub trait ObsGateway {
     /// error: the caller escalates instead of guessing whether the
     /// subproject is free.
     fn branch_subproject_packages(&self, project: &str)
-        -> Result<Option<Vec<String>>, GeectlError>;
+    -> Result<Option<Vec<String>>, GeectlError>;
     fn devel_project(
         &self,
         project: &str,
@@ -472,7 +472,7 @@ pub trait ObsGateway {
     /// leap-16.0). A read: it runs in dry-run too. Needs the Gitea
     /// arm; without one it fails closed.
     fn maintenance_pool(&self, package: &str, release: &str)
-        -> Result<PoolResolution, GeectlError>;
+    -> Result<PoolResolution, GeectlError>;
     /// The login the Gitea token belongs to: the fork owner a
     /// maintenance pull request is filed from. A read: it runs in
     /// dry-run too. Needs the Gitea arm; without one it fails closed.
@@ -2340,7 +2340,12 @@ mod tests {
         let rev = "a".repeat(32);
         let request =
             PublicDisplayFile::new("devel:tools", "foo", "a?rev=other.spec", &rev, 42).unwrap();
-        assert_eq!(request.url(), format!("https://api.opensuse.org/public/source/devel:tools/foo/a%3Frev%3Dother.spec?rev={rev}"));
+        assert_eq!(
+            request.url(),
+            format!(
+                "https://api.opensuse.org/public/source/devel:tools/foo/a%3Frev%3Dother.spec?rev={rev}"
+            )
+        );
         assert_eq!(request.limit(), 42);
         for project in [
             "https://private.invalid",
@@ -3797,9 +3802,11 @@ mod workflow_reviewers_tests {
             vec!["alice".to_string(), "bob".to_string()]
         );
         assert!(parse_workflow_reviewers("{}").unwrap().is_empty());
-        assert!(parse_workflow_reviewers(r#"{"Reviewers": []}"#)
-            .unwrap()
-            .is_empty());
+        assert!(
+            parse_workflow_reviewers(r#"{"Reviewers": []}"#)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

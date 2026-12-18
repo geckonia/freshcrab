@@ -302,14 +302,18 @@ mod tests {
     #[test]
     fn implemented_gate() {
         assert!(Target::Factory.is_implemented());
-        assert!(!Target::Leap {
-            version: "16.0".to_string()
-        }
-        .is_implemented());
-        assert!(Target::Leap {
-            version: "16.0".to_string()
-        }
-        .is_leap());
+        assert!(
+            !Target::Leap {
+                version: "16.0".to_string()
+            }
+            .is_implemented()
+        );
+        assert!(
+            Target::Leap {
+                version: "16.0".to_string()
+            }
+            .is_leap()
+        );
         assert!(!Target::Factory.is_leap());
     }
 

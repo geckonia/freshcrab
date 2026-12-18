@@ -155,15 +155,17 @@ fn dry_run_logs_payload_and_posts_nothing() {
     // The dry-run plan records the would-file action. The filing runs
     // through geectl's DryRun, so the lines land in geectl's plan, not
     // freshcrab's.
-    assert!(dry
-        .plan()
-        .iter()
-        .any(|l| l.contains("would: file submit request for foo to devel:languages:python")));
+    assert!(
+        dry.plan()
+            .iter()
+            .any(|l| l.contains("would: file submit request for foo to devel:languages:python"))
+    );
     // And the would-be payload detail lines are there too.
-    assert!(dry
-        .plan()
-        .iter()
-        .any(|l| l.contains("source: home:scarabeus_iv/foo")));
+    assert!(
+        dry.plan()
+            .iter()
+            .any(|l| l.contains("source: home:scarabeus_iv/foo"))
+    );
 }
 
 #[test]
@@ -188,18 +190,24 @@ fn live_posts_xml_and_returns_request_id() {
         "https://api.opensuse.org/request?cmd=create&addrevision=1"
     );
     assert!(posted[0].1.contains("<action type=\"submit\">"));
-    assert!(posted[0]
-        .1
-        .contains("<source project=\"home:scarabeus_iv\" package=\"foo\" />"));
-    assert!(posted[0]
-        .1
-        .contains("<target project=\"devel:languages:python\" package=\"foo\" />"));
+    assert!(
+        posted[0]
+            .1
+            .contains("<source project=\"home:scarabeus_iv\" package=\"foo\" />")
+    );
+    assert!(
+        posted[0]
+            .1
+            .contains("<target project=\"devel:languages:python\" package=\"foo\" />")
+    );
     assert!(posted[0].1.contains("Update foo to 2.0"));
     // The filed SR carries the cleanup default: the source branch dies
     // on accept.
-    assert!(posted[0]
-        .1
-        .contains("<options><sourceupdate>cleanup</sourceupdate></options>"));
+    assert!(
+        posted[0]
+            .1
+            .contains("<options><sourceupdate>cleanup</sourceupdate></options>")
+    );
     // The post-create sweep is a credentialed search: it lands in
     // the authed GETs, not the plain ones.
     assert!(http.authed_gets().contains(&sweep_url()));

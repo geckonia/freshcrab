@@ -18,10 +18,10 @@
 use crate::atomic::{atomic_write, atomic_write_if_unchanged, hash_bytes, is_symlink_loop};
 use crate::config::{AgentBackend, AgentSettings};
 use crate::dry_run::DryRun;
-use crate::live_executor::{read_workdir_file, WorkdirReadError, MAX_COMPLETION_FILE_BYTES};
+use crate::live_executor::{MAX_COMPLETION_FILE_BYTES, WorkdirReadError, read_workdir_file};
 use crate::obs_gateway::ObsGateway;
 use crate::queue::{
-    now_unix, HandoffDecision, HandoffProgress, HandoffRecord, Queue, SpawnRecord, UpdateKind,
+    HandoffDecision, HandoffProgress, HandoffRecord, Queue, SpawnRecord, UpdateKind, now_unix,
 };
 use crate::target::Target;
 use crate::worker::{Execution, SkillVerdictSource, UpdateExecutor, UpdatePlan};
@@ -4520,9 +4520,11 @@ mod tests {
             parts.iter().map(|p| p.len()).collect::<Vec<_>>(),
             vec![8, 4, 4, 4, 12]
         );
-        assert!(parts
-            .iter()
-            .all(|p| p.chars().all(|c| c.is_ascii_hexdigit())));
+        assert!(
+            parts
+                .iter()
+                .all(|p| p.chars().all(|c| c.is_ascii_hexdigit()))
+        );
         assert_eq!(&parts[2][..1], "4");
         assert_ne!(new_run_id(), id);
     }
@@ -4660,8 +4662,11 @@ mod tests {
         assert!(brief.contains(
             "--target-dir '/srv/fresh'\\''crab $dir \"x\"/worktrees/freshcrab-muse-run-1/target'"
         ));
-        assert!(brief
-            .contains("--queue '/srv/fresh'\\''crab/queue $staged \"x\".json' --live heartbeat"));
+        assert!(
+            brief.contains(
+                "--queue '/srv/fresh'\\''crab/queue $staged \"x\".json' --live heartbeat"
+            )
+        );
         assert!(!brief.contains("<worktree>"));
         assert!(!brief.contains("<worktree-quoted>"));
         assert!(!brief.contains("<queue-path>"));
@@ -4991,20 +4996,24 @@ always `null`
         assert!(err.contains("{{run_id}}"), "{err}");
         assert!(err.contains("run-1"), "{err}");
         // The brief slot is exempt: it is filled after the check.
-        assert!(check_no_unfilled_markers(
-            "brief {{brief_text}} here",
-            &SPAWN_PLACEHOLDERS,
-            Some("brief_text"),
-            "run-1",
-        )
-        .is_ok());
-        assert!(check_no_unfilled_markers(
-            "nothing to fill",
-            &SPAWN_PLACEHOLDERS,
-            Some("brief_text"),
-            "run-1",
-        )
-        .is_ok());
+        assert!(
+            check_no_unfilled_markers(
+                "brief {{brief_text}} here",
+                &SPAWN_PLACEHOLDERS,
+                Some("brief_text"),
+                "run-1",
+            )
+            .is_ok()
+        );
+        assert!(
+            check_no_unfilled_markers(
+                "nothing to fill",
+                &SPAWN_PLACEHOLDERS,
+                Some("brief_text"),
+                "run-1",
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -5437,15 +5446,17 @@ always `null`
     #[test]
     fn render_refuses_an_unknown_brief_shape() {
         let weird = "# Brief\n\nNo tools section, no step 7.\n";
-        assert!(render_muse_brief(
-            weird,
-            &factory_plan(),
-            "run-1",
-            "default",
-            Path::new("/srv"),
-            "/srv/queue.json",
-        )
-        .is_err());
+        assert!(
+            render_muse_brief(
+                weird,
+                &factory_plan(),
+                "run-1",
+                "default",
+                Path::new("/srv"),
+                "/srv/queue.json",
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -5491,10 +5502,12 @@ always `null`
         assert_eq!(value["target"], serde_json::json!("factory"));
         assert_eq!(value["kind"], "routine");
         assert_eq!(value["plan"]["package"], "foo");
-        assert!(value["brief_text"]
-            .as_str()
-            .unwrap()
-            .contains("## Tools via SSH"));
+        assert!(
+            value["brief_text"]
+                .as_str()
+                .unwrap()
+                .contains("## Tools via SSH")
+        );
         assert!(value["created_at"].as_str().unwrap().ends_with('Z'));
         // The file deserializes through the schema, not just JSON.
         let back: HandoverFile = serde_json::from_str(&text).unwrap();
@@ -5533,9 +5546,10 @@ always `null`
         let handover_path = spawn.handover_path.clone().unwrap();
         let back = HandoverFile::read_from(Path::new(&handover_path)).unwrap();
         assert_eq!(back.queue_path, "/srv/freshcrab/queue.json.tmux-staged");
-        assert!(back
-            .brief_text
-            .contains("--queue '/srv/freshcrab/queue.json.tmux-staged' --live heartbeat"));
+        assert!(
+            back.brief_text
+                .contains("--queue '/srv/freshcrab/queue.json.tmux-staged' --live heartbeat")
+        );
         assert!(!back.brief_text.contains("<data-dir>/queue.json"));
     }
 
@@ -5608,26 +5622,30 @@ always `null`
         let dir = crate::test_support::test_tempdir().unwrap();
         let handover_dir = dir.path().join("handover");
         let key = "a".repeat(64);
-        assert!(write_review_handover(
-            &handover_dir,
-            "default",
-            "obs:42",
-            "foo",
-            &key,
-            "",
-            "/srv/freshcrab/queue.json",
-        )
-        .is_err());
-        assert!(write_review_handover(
-            &handover_dir,
-            "default",
-            "obs:42",
-            "foo",
-            &key,
-            "/srv/freshcrab/config.yaml",
-            "",
-        )
-        .is_err());
+        assert!(
+            write_review_handover(
+                &handover_dir,
+                "default",
+                "obs:42",
+                "foo",
+                &key,
+                "",
+                "/srv/freshcrab/queue.json",
+            )
+            .is_err()
+        );
+        assert!(
+            write_review_handover(
+                &handover_dir,
+                "default",
+                "obs:42",
+                "foo",
+                &key,
+                "/srv/freshcrab/config.yaml",
+                "",
+            )
+            .is_err()
+        );
         // Nothing was written for either refused handover.
         assert!(std::fs::read_dir(&handover_dir).unwrap().next().is_none());
     }
@@ -5900,27 +5918,33 @@ always `null`
         // No appendix at all, and a Muse-only appendix: both
         // fail instead of handing the watcher a container brief.
         let plain = "# Update worker brief\n\n## Tools in the container\n\n## Steps (in order)\n\n7. file\n\n## Completion file\n";
-        assert!(render_external_brief(
-            plain,
-            &factory_plan(),
-            "run-1",
-            "default",
-            Path::new("/srv"),
-            "/srv/freshcrab/config.yaml",
-            "/srv/freshcrab/queue.json",
-        )
-        .is_err());
-        let muse_only = format!("{plain}\n## Muse variant\n\n### Tools via SSH\n\ntools\n\n### Step 7 (Muse)\n\nstep\n\n### Completion file (Muse)\n\ncompletion\n");
-        assert!(render_external_brief(
-            &muse_only,
-            &factory_plan(),
-            "run-1",
-            "default",
-            Path::new("/srv"),
-            "/srv/freshcrab/config.yaml",
-            "/srv/freshcrab/queue.json",
-        )
-        .is_err());
+        assert!(
+            render_external_brief(
+                plain,
+                &factory_plan(),
+                "run-1",
+                "default",
+                Path::new("/srv"),
+                "/srv/freshcrab/config.yaml",
+                "/srv/freshcrab/queue.json",
+            )
+            .is_err()
+        );
+        let muse_only = format!(
+            "{plain}\n## Muse variant\n\n### Tools via SSH\n\ntools\n\n### Step 7 (Muse)\n\nstep\n\n### Completion file (Muse)\n\ncompletion\n"
+        );
+        assert!(
+            render_external_brief(
+                &muse_only,
+                &factory_plan(),
+                "run-1",
+                "default",
+                Path::new("/srv"),
+                "/srv/freshcrab/config.yaml",
+                "/srv/freshcrab/queue.json",
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -6869,9 +6893,10 @@ always `null`
         // the queue entry for this run is labeled with the empty
         // string, so the heartbeat must carry that.
         assert_eq!(back.heartbeat.instance, "");
-        assert!(back
-            .brief_text
-            .contains("- Package: foo (instance default)"));
+        assert!(
+            back.brief_text
+                .contains("- Package: foo (instance default)")
+        );
     }
 
     #[test]
@@ -7938,12 +7963,13 @@ always `null`
         let outcome = revoke_handover_file(&recorded, "run-1", "reclaimed stale lock").unwrap();
         assert_eq!(outcome, RevokeOutcome::RevokedWithUnusableCompletion);
         assert_eq!(read_handover_file(&recorded).state, HANDOVER_STATE_REVOKED);
-        assert!(dir
-            .path()
-            .join("work")
-            .join("run-1")
-            .join("completion.json")
-            .is_dir());
+        assert!(
+            dir.path()
+                .join("work")
+                .join("run-1")
+                .join("completion.json")
+                .is_dir()
+        );
     }
 
     #[test]

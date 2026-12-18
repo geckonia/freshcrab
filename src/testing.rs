@@ -20,7 +20,7 @@
 //! itself is a live-mode check in the submitter — a dry-run plans,
 //! never holds.
 
-use crate::dry_run::{parse_env_bool, DryRun};
+use crate::dry_run::{DryRun, parse_env_bool};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The global testing mode.
@@ -115,16 +115,22 @@ mod tests {
     #[test]
     fn resolve_precedence_cli_over_env_over_config() {
         // CLI wins over env and config.
-        assert!(resolve(Some(true), Some("false".to_string()), false)
-            .unwrap()
-            .enabled());
+        assert!(
+            resolve(Some(true), Some("false".to_string()), false)
+                .unwrap()
+                .enabled()
+        );
         // Env wins over config.
-        assert!(resolve(None, Some("true".to_string()), false)
-            .unwrap()
-            .enabled());
-        assert!(!resolve(None, Some("false".to_string()), true)
-            .unwrap()
-            .enabled());
+        assert!(
+            resolve(None, Some("true".to_string()), false)
+                .unwrap()
+                .enabled()
+        );
+        assert!(
+            !resolve(None, Some("false".to_string()), true)
+                .unwrap()
+                .enabled()
+        );
         // Config is the fallback.
         assert!(resolve(None, None, true).unwrap().enabled());
         assert!(!resolve(None, None, false).unwrap().enabled());
@@ -134,9 +140,11 @@ mod tests {
     fn resolve_no_testing_flag_forces_off() {
         // --no-testing wins over env and config, like --live wins
         // for dry-run.
-        assert!(!resolve(Some(false), Some("true".to_string()), true)
-            .unwrap()
-            .enabled());
+        assert!(
+            !resolve(Some(false), Some("true".to_string()), true)
+                .unwrap()
+                .enabled()
+        );
         assert!(!resolve(Some(false), None, true).unwrap().enabled());
     }
 
@@ -149,8 +157,10 @@ mod tests {
     fn resolve_empty_env_falls_back_to_config() {
         // An empty env var counts as unset.
         assert!(resolve(None, Some("".to_string()), true).unwrap().enabled());
-        assert!(!resolve(None, Some("   ".to_string()), false)
-            .unwrap()
-            .enabled());
+        assert!(
+            !resolve(None, Some("   ".to_string()), false)
+                .unwrap()
+                .enabled()
+        );
     }
 }

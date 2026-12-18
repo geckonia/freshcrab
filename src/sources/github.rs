@@ -29,9 +29,9 @@ use crate::error::map_keyed_error;
 use crate::http::{HttpClient, HttpError};
 use crate::ident::split_repository;
 use crate::sources::{
-    github_handle, parse_failure_description, parse_list_rows, reject_non_bare_host,
-    ForgeDescription, ForgeKind, ForgeSource, ItemKind, PollPage, PollScope, SourceCheck,
-    SourceError, SourceHealth, SourceItem, SourceReview, MAX_POLL_PAGES,
+    ForgeDescription, ForgeKind, ForgeSource, ItemKind, MAX_POLL_PAGES, PollPage, PollScope,
+    SourceCheck, SourceError, SourceHealth, SourceItem, SourceReview, github_handle,
+    parse_failure_description, parse_list_rows, reject_non_bare_host,
 };
 use crate::validate::no_whitespace;
 use geectl::pull_request::OpinionState;
@@ -513,7 +513,7 @@ impl<'a> GitHubSource<'a> {
                     "github token rejected",
                     "github request forbidden",
                     "github request failed",
-                ))
+                ));
             }
         };
         let (pulls, skipped, raw_rows) = parse_list_rows(&body, "github", "github pulls response")?;
@@ -588,7 +588,7 @@ impl<'a> GitHubSource<'a> {
                     "github token rejected",
                     "github request forbidden",
                     "github request failed",
-                ))
+                ));
             }
         };
         self.memberships.borrow_mut().insert(key, member);
@@ -1080,7 +1080,9 @@ impl<'a> GitHubSource<'a> {
                 return Err(error);
             }
             Err(error) => {
-                eprintln!("github: acting identity read failed ({error}): polling without an identity; own items count against the limit and the discovery leg reads UNKNOWN");
+                eprintln!(
+                    "github: acting identity read failed ({error}): polling without an identity; own items count against the limit and the discovery leg reads UNKNOWN"
+                );
                 None
             }
         };
@@ -1431,9 +1433,9 @@ impl<'a> GitHubSource<'a> {
                     }
                     Err(error) => {
                         eprintln!(
-                                "github: reviews read failed for {}/{}#{} ({error}): leaving the review state unread",
-                                pending.owner, pending.name, pending.number
-                            );
+                            "github: reviews read failed for {}/{}#{} ({error}): leaving the review state unread",
+                            pending.owner, pending.name, pending.number
+                        );
                         note_enrichment_error(
                             &error,
                             &mut enrichment_failures,
@@ -1479,9 +1481,9 @@ impl<'a> GitHubSource<'a> {
                     }
                     Err(error) => {
                         eprintln!(
-                                "github: check-runs read failed for {}/{}#{} ({error}): leaving the check state unread",
-                                pending.owner, pending.name, pending.number
-                            );
+                            "github: check-runs read failed for {}/{}#{} ({error}): leaving the check state unread",
+                            pending.owner, pending.name, pending.number
+                        );
                         note_enrichment_error(
                             &error,
                             &mut enrichment_failures,
@@ -2209,9 +2211,10 @@ mod tests {
         assert_eq!(item.reviews.len(), 1);
         assert_eq!(item.reviews[0].reviewer, "erin");
         // The reads went over the bearer path.
-        assert!(http
-            .bearer_gets()
-            .contains(&reviews_url("geckonia", "freshcrab", 12)));
+        assert!(
+            http.bearer_gets()
+                .contains(&reviews_url("geckonia", "freshcrab", 12))
+        );
     }
 
     #[test]
@@ -2338,9 +2341,10 @@ mod tests {
         assert_eq!(item.checks[0].name, "ci");
         assert_eq!(item.checks[0].state, "success");
         // The reads went over the bearer token, keyed off the head.
-        assert!(http
-            .bearer_gets()
-            .contains(&check_runs_url("geckonia", "freshcrab", "aaa1111")));
+        assert!(
+            http.bearer_gets()
+                .contains(&check_runs_url("geckonia", "freshcrab", "aaa1111"))
+        );
     }
 
     #[test]
@@ -2414,9 +2418,11 @@ mod tests {
         assert_eq!(item.review_state, "");
         assert!(item.reviews.is_empty());
         assert_eq!(item.review_sha, "");
-        assert!(!http
-            .bearer_gets()
-            .contains(&reviews_url("geckonia", "freshcrab", 12)));
+        assert!(
+            !http
+                .bearer_gets()
+                .contains(&reviews_url("geckonia", "freshcrab", 12))
+        );
     }
 
     #[test]
@@ -3234,9 +3240,10 @@ mod tests {
             .unwrap();
         assert_eq!(reviews.len(), 101);
         assert_eq!(pages, 2);
-        assert!(http
-            .bearer_gets()
-            .contains(&reviews_url_page("geckonia", "freshcrab", 12, 2)));
+        assert!(
+            http.bearer_gets()
+                .contains(&reviews_url_page("geckonia", "freshcrab", 12, 2))
+        );
         let (state, entries) = GitHubSource::collapse_reviews(&reviews, &[], &[], "aaa1111");
         assert_eq!(state, "changes_requested");
         assert_eq!(entries.len(), 1);
@@ -4261,10 +4268,11 @@ mod tests {
         assert!(page.truncated);
         assert_eq!(page.items.len(), 2);
         assert_eq!(page.items[0].handle, "github:github.com:geckonia/geectl#12");
-        assert!(page
-            .items
-            .iter()
-            .all(|item| item.target == "geckonia/geectl"));
+        assert!(
+            page.items
+                .iter()
+                .all(|item| item.target == "geckonia/geectl")
+        );
     }
 
     #[test]
@@ -4550,10 +4558,12 @@ mod tests {
         assert!(!page.truncated);
         assert_eq!(page.items.len(), 2);
         assert_eq!(page.items[0].handle, "github:github.com:geckonia/geectl#12");
-        assert!(!http
-            .bearer_gets()
-            .iter()
-            .any(|url| url.contains("repos/geckonia/freshcrab/pulls")));
+        assert!(
+            !http
+                .bearer_gets()
+                .iter()
+                .any(|url| url.contains("repos/geckonia/freshcrab/pulls"))
+        );
     }
 
     #[test]
@@ -4872,10 +4882,12 @@ mod tests {
         let page = source.poll(&PollScope::default()).unwrap();
         assert!(page.truncated);
         assert!(page.items.is_empty());
-        assert!(!http
-            .bearer_gets()
-            .iter()
-            .any(|url| url.contains("repos/geckonia/freshcrab/pulls")));
+        assert!(
+            !http
+                .bearer_gets()
+                .iter()
+                .any(|url| url.contains("repos/geckonia/freshcrab/pulls"))
+        );
     }
 
     #[test]
@@ -4909,9 +4921,11 @@ mod tests {
         let url = "https://api.github.com/orgs/geckonia/teams/a%20team/memberships/octocat";
         let http = FakeHttpClient::new().with(url, r#"{"state": "active", "role": "member"}"#);
         let source = new_source(&http, &repos());
-        assert!(source
-            .is_team_member("geckonia", "a team", "octocat")
-            .unwrap());
+        assert!(
+            source
+                .is_team_member("geckonia", "a team", "octocat")
+                .unwrap()
+        );
         assert_eq!(http.bearer_gets(), vec![url.to_string()]);
     }
 
@@ -5096,14 +5110,18 @@ mod tests {
         let url = "https://api.github.com/orgs/geckonia/teams/reviewers/memberships/octocat";
         let http = FakeHttpClient::new().with(url, r#"{"state": "active", "role": "member"}"#);
         let source = new_source(&http, &repos());
-        assert!(source
-            .is_team_member("geckonia", "reviewers", "octocat")
-            .unwrap());
+        assert!(
+            source
+                .is_team_member("geckonia", "reviewers", "octocat")
+                .unwrap()
+        );
         // The second read is served from the cache: no second
         // request was made.
-        assert!(source
-            .is_team_member("geckonia", "reviewers", "octocat")
-            .unwrap());
+        assert!(
+            source
+                .is_team_member("geckonia", "reviewers", "octocat")
+                .unwrap()
+        );
         assert_eq!(
             http.bearer_gets()
                 .iter()
@@ -5123,12 +5141,16 @@ mod tests {
             .with_status(missing, 404, "not found")
             .with(pending, r#"{"state": "pending"}"#);
         let source = new_source(&http, &repos());
-        assert!(!source
-            .is_team_member("geckonia", "reviewers", "ghost")
-            .unwrap());
-        assert!(!source
-            .is_team_member("geckonia", "reviewers", "waiting")
-            .unwrap());
+        assert!(
+            !source
+                .is_team_member("geckonia", "reviewers", "ghost")
+                .unwrap()
+        );
+        assert!(
+            !source
+                .is_team_member("geckonia", "reviewers", "waiting")
+                .unwrap()
+        );
     }
 
     #[test]

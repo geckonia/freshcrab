@@ -6,7 +6,7 @@
 //! ids refused) and the `is_pending_code` waiting set. They test only
 //! the contract freshcrab depends on, not geectl's internals.
 
-use geectl::obs::{is_pending_code, CveId};
+use geectl::obs::{CveId, is_pending_code};
 use serde::Deserialize;
 
 fn from_json(s: &str) -> Result<CveId, serde_json::Error> {

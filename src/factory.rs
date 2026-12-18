@@ -171,10 +171,12 @@ mod tests {
         );
         let obs = crate::test_support::test_obs_client(&http);
         let factory = FactoryClient::new(&obs);
-        assert!(factory
-            .get_service("foo")
-            .unwrap()
-            .contains("https://github.com/owner/foo.git"));
+        assert!(
+            factory
+                .get_service("foo")
+                .unwrap()
+                .contains("https://github.com/owner/foo.git")
+        );
     }
 
     #[test]

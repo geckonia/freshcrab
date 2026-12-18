@@ -5,7 +5,7 @@
 //! `items` array; each item has a `version` field holding the latest known
 //! version. No authentication is needed for these read-only queries.
 
-use crate::collectors::{encode_query, Candidate, Collector, VersionOutcome};
+use crate::collectors::{Candidate, Collector, VersionOutcome, encode_query};
 use crate::http::{HttpClient, HttpError};
 use serde::Deserialize;
 

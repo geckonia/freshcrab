@@ -1281,10 +1281,11 @@ fn live_heartbeat_reports_steps_on_the_worker_mount() {
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        assert!(dir
-            .join("handover")
-            .join(format!("{backend}.alive"))
-            .exists());
+        assert!(
+            dir.join("handover")
+                .join(format!("{backend}.alive"))
+                .exists()
+        );
     }
     for step in ["branch", "bump", "build"] {
         report(step);
@@ -1869,14 +1870,16 @@ fn clear_backoff_clears_a_corrupt_wait_through_the_cli() {
         "stdout was: {stdout}"
     );
     let queue = Queue::open(&path).unwrap();
-    assert!(queue
-        .find("foo")
-        .unwrap()
-        .pending_filing
-        .as_ref()
-        .unwrap()
-        .retry_after
-        .is_none());
+    assert!(
+        queue
+            .find("foo")
+            .unwrap()
+            .pending_filing
+            .as_ref()
+            .unwrap()
+            .retry_after
+            .is_none()
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

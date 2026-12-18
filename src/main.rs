@@ -27,15 +27,15 @@ use freshcrab::http::UreqClient;
 use freshcrab::metrics::Metrics;
 use freshcrab::notify::Notifier;
 use freshcrab::obs_gateway::{
-    with_devel_gitea_credentials, GeectlObsGateway, OBS_CREDENTIAL_SOURCES,
+    GeectlObsGateway, OBS_CREDENTIAL_SOURCES, with_devel_gitea_credentials,
 };
 use freshcrab::observer::{Observer, TokenSplit};
 use freshcrab::queue::{
-    now_unix, testing_graduation_fingerprint_for, ExternalEvent, GuardedSave, HandoffDecision,
-    HandoffProgress, Queue, HEARTBEAT_SAVE_ATTEMPTS, HEARTBEAT_SAVE_RETRY_DELAY,
+    ExternalEvent, GuardedSave, HEARTBEAT_SAVE_ATTEMPTS, HEARTBEAT_SAVE_RETRY_DELAY,
+    HandoffDecision, HandoffProgress, Queue, now_unix, testing_graduation_fingerprint_for,
 };
 use freshcrab::review_queue::{
-    enumerate_instances, Instance, InstanceScan, PendingGrade, ReviewQueue, VerdictFinding,
+    Instance, InstanceScan, PendingGrade, ReviewQueue, VerdictFinding, enumerate_instances,
 };
 use freshcrab::sources::registry::DownSet;
 use freshcrab::testing::resolve as resolve_testing;
@@ -598,14 +598,18 @@ fn main() -> ExitCode {
                 .subcommand_matches("status")
                 .is_some_and(|m| m.value_source("limit") == Some(ValueSource::CommandLine))
         {
-            eprintln!("--limit has no effect on status --json / --in-flight: the live view is not rendered");
+            eprintln!(
+                "--limit has no effect on status --json / --in-flight: the live view is not rendered"
+            );
             return ExitCode::from(2);
         }
         // --packages scopes the --json view only: the --in-flight
         // answer is global, so a --packages filter would be
         // silently ignored — refuse it instead of answering globally.
         if *in_flight && matches.value_source("packages") == Some(ValueSource::CommandLine) {
-            eprintln!("--packages has no effect on status --in-flight: the answer is global, not per-package");
+            eprintln!(
+                "--packages has no effect on status --in-flight: the answer is global, not per-package"
+            );
             return ExitCode::from(2);
         }
         status_config = Some((
@@ -1430,7 +1434,9 @@ fn main() -> ExitCode {
             return code;
         }
         if review_event_id.is_some() != snapshot_hash.is_some() {
-            eprintln!("--review-event-id and --snapshot-hash travel together (the approval-evidence triple)");
+            eprintln!(
+                "--review-event-id and --snapshot-hash travel together (the approval-evidence triple)"
+            );
             return ExitCode::from(2);
         }
         let record = HandoffDecision::new(

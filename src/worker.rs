@@ -56,14 +56,14 @@
 use crate::cve::changelog_names_cve;
 use crate::dry_run::DryRun;
 use crate::gates::{
-    evaluate_gate, validate_changelog_snapshots, CheckOutcome, GateCheck, GateRecord, GateVerdict,
+    CheckOutcome, GateCheck, GateRecord, GateVerdict, evaluate_gate, validate_changelog_snapshots,
 };
-use crate::live_executor::{read_workdir_file, CompletionFile, WorkdirReadError, VERDICT_FILE};
+use crate::live_executor::{CompletionFile, VERDICT_FILE, WorkdirReadError, read_workdir_file};
 use crate::metrics::{Metrics, STAGE_SPAWN};
-use crate::obs_gateway::{is_missing_gitea_arm, ObsGateway};
+use crate::obs_gateway::{ObsGateway, is_missing_gitea_arm};
 use crate::queue::{
-    now_unix, HandoffDecision, HandoffKind, HandoffProgress, HandoffRecord, PendingFiling, Queue,
-    QueueEntry, SpawnRecord, UpdateKind, OCR_REVIEW_STEP,
+    HandoffDecision, HandoffKind, HandoffProgress, HandoffRecord, OCR_REVIEW_STEP, PendingFiling,
+    Queue, QueueEntry, SpawnRecord, UpdateKind, now_unix,
 };
 use crate::target::{MaintenanceRoute, Target};
 use crate::version::is_newer;
@@ -3947,8 +3947,7 @@ impl<'a> Worker<'a> {
         } else {
             Some(format!(
                 "add a %check regression test for {} that fails on the unpatched code and passes with the fix, or document why none is feasible",
-                cves
-                    .iter()
+                cves.iter()
                     .map(|c| c.as_str())
                     .collect::<Vec<_>>()
                     .join(", ")
@@ -4241,10 +4240,11 @@ fn filing_for_submit(
     PendingFiling {
         kind: "submit".to_string(),
         source_project: branch_project.to_string(),
-        source_packages: vec![plan
-            .devel_package
-            .clone()
-            .unwrap_or_else(|| plan.package.clone())],
+        source_packages: vec![
+            plan.devel_package
+                .clone()
+                .unwrap_or_else(|| plan.package.clone()),
+        ],
         target_project: devel_project.to_string(),
         target_releaseproject: None,
         description: plan.description.clone(),
@@ -5400,10 +5400,12 @@ mod tests {
         );
         gateway.acting_login = None;
         let worker3 = Worker::new(&gateway, &executor, "", &dry);
-        assert!(worker3
-            .resolve_branch_project(&gateway, &entry("foo"), "foo")
-            .unwrap()
-            .is_none());
+        assert!(
+            worker3
+                .resolve_branch_project(&gateway, &entry("foo"), "foo")
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -6032,10 +6034,11 @@ mod tests {
                     other => panic!("expected Submit payload, got {other:?}"),
                 }
                 // The dry-run plan records the would-do steps.
-                assert!(dry
-                    .plan()
-                    .iter()
-                    .any(|l| l.contains("would branch foo from devel:languages:python")));
+                assert!(
+                    dry.plan()
+                        .iter()
+                        .any(|l| l.contains("would branch foo from devel:languages:python"))
+                );
             }
             other => panic!("expected Planned, got {other:?}"),
         }
@@ -7044,9 +7047,11 @@ mod tests {
         );
         // A mistyped CVE fails the plan, never the payload.
         let bad = entry("foo").with_cves(vec!["not-a-cve".to_string()]);
-        assert!(worker
-            .build_plan(&bad, Some("devel:languages:python"), None, None)
-            .is_err());
+        assert!(
+            worker
+                .build_plan(&bad, Some("devel:languages:python"), None, None)
+                .is_err()
+        );
     }
 
     #[test]
@@ -7161,10 +7166,12 @@ mod tests {
             &mut queue, &fresh, "slfo-1.2", &dry
         ));
         assert!(crate::gates::pool_gate_input(&queue, &fresh, "slfo-1.2", false).is_some());
-        assert!(Worker::fresh_pool_entry(&queue, &other)
-            .unwrap()
-            .gate_stamp
-            .is_none());
+        assert!(
+            Worker::fresh_pool_entry(&queue, &other)
+                .unwrap()
+                .gate_stamp
+                .is_none()
+        );
     }
 
     #[test]
@@ -7192,13 +7199,15 @@ mod tests {
         assert!(plan.description.contains("CVE-2026-12345"));
         // A Leap plan is a backport: its description and .changes
         // entry must not claim a version bump.
-        assert!(plan
-            .description
-            .contains("Backport the fix for foo to Leap 15.6"));
+        assert!(
+            plan.description
+                .contains("Backport the fix for foo to Leap 15.6")
+        );
         assert!(!plan.description.contains("Bumps Version"));
-        assert!(plan
-            .changes_entry
-            .contains("Backport the fix for CVE-2026-12345"));
+        assert!(
+            plan.changes_entry
+                .contains("Backport the fix for CVE-2026-12345")
+        );
         assert!(!plan.changes_entry.contains("Update to version"));
     }
 
@@ -7236,9 +7245,11 @@ mod tests {
                         assert!(payload.validate_xml().is_ok());
                         // The filed description is the backport text,
                         // not a version-bump claim.
-                        assert!(payload
-                            .description()
-                            .contains("Backport the fix for foo to Leap 15.6"));
+                        assert!(
+                            payload
+                                .description()
+                                .contains("Backport the fix for foo to Leap 15.6")
+                        );
                         assert!(!payload.description().contains("Bumps Version"));
                     }
                     other => panic!("expected Maintenance payload, got {other:?}"),
@@ -9077,12 +9088,16 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let entry = entry("foo");
         let completion = muse_completion();
-        assert!(worker
-            .check_branch_project(&entry, &completion, Some("home:scarabeus_iv"))
-            .is_none());
-        assert!(worker
-            .check_branch_project(&entry, &completion, None)
-            .is_some());
+        assert!(
+            worker
+                .check_branch_project(&entry, &completion, Some("home:scarabeus_iv"))
+                .is_none()
+        );
+        assert!(
+            worker
+                .check_branch_project(&entry, &completion, None)
+                .is_some()
+        );
         match worker.check_branch_project(&entry, &completion, Some("home:other:branches:foo")) {
             Some(WorkerOutcome::Escalated { reason, handoff }) => {
                 assert_eq!(
@@ -9793,9 +9808,11 @@ mod tests {
         assert_eq!(parsed.findings().len(), 1);
         assert_eq!(parsed.findings()[0].file, "foo.spec");
         assert_eq!(parsed.findings()[0].line, 42);
-        assert!(parsed.findings()[0]
-            .evidence
-            .contains("does not match the tarball"));
+        assert!(
+            parsed.findings()[0]
+                .evidence
+                .contains("does not match the tarball")
+        );
     }
 
     #[test]
@@ -10379,9 +10396,11 @@ mod tests {
             assert!(v.validate().is_ok());
             assert_eq!(v.findings()[0].file, "foo.spec");
             for value in [v.grader(), v.tree(), v.at(), v.model().unwrap_or("")] {
-                assert!(!value
-                    .chars()
-                    .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')));
+                assert!(
+                    !value
+                        .chars()
+                        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+                );
             }
         }
         verdict.findings[0].file = "private/sample.spec".into();
@@ -10480,19 +10499,21 @@ mod tests {
         // A verdict that cannot name its grader cannot gate
         // a filing — the grader identity is what the independence
         // rule compares.
-        assert!(OcrVerdict::go_with_nits(
-            "abc123".to_string(),
-            String::new(),
-            None,
-            "2026-12-09T17:30:00Z".to_string(),
-            vec![OcrFinding {
-                file: "foo.spec".to_string(),
-                line: 1,
-                evidence: "nit".to_string(),
-                grade: OcrGrade::Nit,
-            }],
-        )
-        .is_err());
+        assert!(
+            OcrVerdict::go_with_nits(
+                "abc123".to_string(),
+                String::new(),
+                None,
+                "2026-12-09T17:30:00Z".to_string(),
+                vec![OcrFinding {
+                    file: "foo.spec".to_string(),
+                    line: 1,
+                    evidence: "nit".to_string(),
+                    grade: OcrGrade::Nit,
+                }],
+            )
+            .is_err()
+        );
         let mut shape = serde_json::to_value(test_verdict()).expect("verdict serializes");
         shape["grader"] = serde_json::json!("   ");
         assert!(serde_json::from_value::<OcrVerdict>(shape).is_err());
@@ -10697,10 +10718,12 @@ mod tests {
             reported[0].1.branch_project.as_deref(),
             Some("home:scarabeus_iv")
         );
-        assert!(reported
-            .iter()
-            .skip(1)
-            .all(|(_, p)| p == &HandoffProgress::default()));
+        assert!(
+            reported
+                .iter()
+                .skip(1)
+                .all(|(_, p)| p == &HandoffProgress::default())
+        );
     }
 
     #[test]

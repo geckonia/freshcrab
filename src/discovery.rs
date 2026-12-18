@@ -3332,7 +3332,7 @@ mod tests {
     use super::*;
     use crate::http::FakeHttpClient;
     use crate::queue::Queue;
-    use crate::test_support::{live, tmp_path, FakeSource};
+    use crate::test_support::{FakeSource, live, tmp_path};
     use geectl::error::ErrorKind;
     use geectl::pull_request::{PullRequest, PullRequestEndpoint, ReviewOpinion};
 
@@ -3747,12 +3747,10 @@ mod tests {
                 "boom",
             );
         let obs = crate::test_support::test_obs_client_as(&http, "bob");
-        assert!(ProjectMetaRead::project_maintainers(
-            &obs,
-            "devel:foo",
-            &GroupMembershipCache::new()
-        )
-        .is_err());
+        assert!(
+            ProjectMetaRead::project_maintainers(&obs, "devel:foo", &GroupMembershipCache::new())
+                .is_err()
+        );
     }
 
     #[test]
@@ -3761,12 +3759,10 @@ mod tests {
         // without them the read fails before any request.
         let http = FakeHttpClient::new();
         let obs = crate::test_support::test_obs_client(&http);
-        assert!(ProjectMetaRead::project_maintainers(
-            &obs,
-            "devel:foo",
-            &GroupMembershipCache::new()
-        )
-        .is_err());
+        assert!(
+            ProjectMetaRead::project_maintainers(&obs, "devel:foo", &GroupMembershipCache::new())
+                .is_err()
+        );
     }
 
     #[test]
@@ -3972,10 +3968,7 @@ mod tests {
             "team review reviewers carries no resolvable org: membership cannot be verified",
             "team review carries no team slug: membership cannot be verified",
         ] {
-            assert!(
-                UnknownItem::reason_is_stable(reason),
-                "{reason} is stable"
-            );
+            assert!(UnknownItem::reason_is_stable(reason), "{reason} is stable");
         }
         for reason in [
             "detail budget reached",
@@ -4258,28 +4251,32 @@ mod tests {
         let mut lookups = 0;
         let mut directory = GroupDirectory::new(&source);
         let memberships = GroupMembershipCache::new();
-        assert!(user_maintains_package(
-            &source,
-            "carol",
-            "devel:foo",
-            "foo",
-            &mut directory,
-            &memberships,
-            &mut lookups,
-            10
-        )
-        .unwrap());
-        assert!(!user_maintains_package(
-            &source,
-            "mallory",
-            "devel:foo",
-            "foo",
-            &mut directory,
-            &memberships,
-            &mut lookups,
-            10
-        )
-        .unwrap());
+        assert!(
+            user_maintains_package(
+                &source,
+                "carol",
+                "devel:foo",
+                "foo",
+                &mut directory,
+                &memberships,
+                &mut lookups,
+                10
+            )
+            .unwrap()
+        );
+        assert!(
+            !user_maintains_package(
+                &source,
+                "mallory",
+                "devel:foo",
+                "foo",
+                &mut directory,
+                &memberships,
+                &mut lookups,
+                10
+            )
+            .unwrap()
+        );
         assert_eq!(source.group_members_calls(), 1);
     }
 
@@ -4351,17 +4348,19 @@ mod tests {
         // fails, so reaching the expansion fails the test.
         let mut lookups = 0;
         let mut directory = GroupDirectory::new(&source);
-        assert!(user_maintains_package(
-            &source,
-            "carol",
-            "devel:foo",
-            "foo",
-            &mut directory,
-            &GroupMembershipCache::new(),
-            &mut lookups,
-            10
-        )
-        .unwrap());
+        assert!(
+            user_maintains_package(
+                &source,
+                "carol",
+                "devel:foo",
+                "foo",
+                &mut directory,
+                &GroupMembershipCache::new(),
+                &mut lookups,
+                10
+            )
+            .unwrap()
+        );
     }
 
     #[test]
@@ -4388,39 +4387,45 @@ mod tests {
         source = source.with_group_members("team", Ok(vec!["carol".to_string()]));
         let mut lookups = 0;
         let mut directory = GroupDirectory::new(&source);
-        assert!(user_maintains_package(
-            &source,
-            "team",
-            "devel:foo",
-            "foo",
-            &mut directory,
-            &GroupMembershipCache::new(),
-            &mut lookups,
-            10
-        )
-        .is_err());
-        assert!(user_maintains_package(
-            &source,
-            "carol",
-            "devel:foo",
-            "foo",
-            &mut directory,
-            &GroupMembershipCache::new(),
-            &mut lookups,
-            10
-        )
-        .unwrap());
-        assert!(!user_maintains_package(
-            &source,
-            "mallory",
-            "devel:foo",
-            "foo",
-            &mut directory,
-            &GroupMembershipCache::new(),
-            &mut lookups,
-            10
-        )
-        .unwrap());
+        assert!(
+            user_maintains_package(
+                &source,
+                "team",
+                "devel:foo",
+                "foo",
+                &mut directory,
+                &GroupMembershipCache::new(),
+                &mut lookups,
+                10
+            )
+            .is_err()
+        );
+        assert!(
+            user_maintains_package(
+                &source,
+                "carol",
+                "devel:foo",
+                "foo",
+                &mut directory,
+                &GroupMembershipCache::new(),
+                &mut lookups,
+                10
+            )
+            .unwrap()
+        );
+        assert!(
+            !user_maintains_package(
+                &source,
+                "mallory",
+                "devel:foo",
+                "foo",
+                &mut directory,
+                &GroupMembershipCache::new(),
+                &mut lookups,
+                10
+            )
+            .unwrap()
+        );
     }
 
     #[test]
@@ -4617,13 +4622,15 @@ mod tests {
             )),
         );
         let mut directory = GroupDirectory::new(&source);
-        assert!(groups_of_user(
-            &source,
-            "carol",
-            &mut directory,
-            &GroupMembershipCache::new()
-        )
-        .is_err());
+        assert!(
+            groups_of_user(
+                &source,
+                "carol",
+                &mut directory,
+                &GroupMembershipCache::new()
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -4670,10 +4677,12 @@ mod tests {
         let discovery = reviewer_discovery(&source, &source, "carol", 0, 10);
         assert!(!discovery.is_complete());
         assert!(matches!(discovery.obs_leg, LegOutcome::Unknown(_)));
-        assert!(discovery
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("group member read failed")));
+        assert!(
+            discovery
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("group member read failed"))
+        );
     }
 
     #[test]
@@ -5473,9 +5482,11 @@ mod tests {
         );
         assert_eq!(discovery.unknown_items.len(), 1);
         assert_eq!(discovery.unknown_items[0].handle, "obs:11");
-        assert!(discovery.unknown_items[0]
-            .reason
-            .contains("not project/package"));
+        assert!(
+            discovery.unknown_items[0]
+                .reason
+                .contains("not project/package")
+        );
     }
 
     #[test]
@@ -5493,9 +5504,11 @@ mod tests {
         assert!(discovery.bucket_a.is_empty());
         assert_eq!(discovery.unknown_items.len(), 1);
         assert_eq!(discovery.unknown_items[0].handle, "obs:11");
-        assert!(discovery.unknown_items[0]
-            .reason
-            .contains("not project/package"));
+        assert!(
+            discovery.unknown_items[0]
+                .reason
+                .contains("not project/package")
+        );
     }
 
     #[test]
@@ -5708,10 +5721,12 @@ mod tests {
         assert!(discovery.is_complete());
         assert_eq!(discovery.bucket_b.len(), 2);
         for id in [1, 2] {
-            assert!(discovery
-                .bucket_b
-                .iter()
-                .any(|item| item.reference == PullRequestRef::Obs(id)));
+            assert!(
+                discovery
+                    .bucket_b
+                    .iter()
+                    .any(|item| item.reference == PullRequestRef::Obs(id))
+            );
         }
         let searches = source.searches();
         let (query, groups) = &searches[0];
@@ -5850,9 +5865,11 @@ mod tests {
         assert!(discovery.bucket_b.is_empty());
         assert_eq!(discovery.unknown_items.len(), 1);
         assert_eq!(discovery.unknown_items[0].handle, "obs:31");
-        assert!(discovery.unknown_items[0]
-            .reason
-            .contains("unrecognized review target part"));
+        assert!(
+            discovery.unknown_items[0]
+                .reason
+                .contains("unrecognized review target part")
+        );
     }
 
     #[test]
@@ -6274,10 +6291,12 @@ mod tests {
         assert!(matches!(discovery.obs_leg, LegOutcome::Unknown(_)));
         assert!(matches!(discovery.gitea_leg, LegOutcome::Known));
         assert!(discovery.bucket_b.is_empty());
-        assert!(discovery
-            .warnings
-            .iter()
-            .any(|w| w.contains("group list read failed")));
+        assert!(
+            discovery
+                .warnings
+                .iter()
+                .any(|w| w.contains("group list read failed"))
+        );
     }
 
     #[test]
@@ -6320,9 +6339,11 @@ mod tests {
         assert!(matches!(discovery.obs_leg, LegOutcome::Known));
         assert_eq!(discovery.unknown_items.len(), 1);
         assert_eq!(discovery.unknown_items[0].handle, "obs:9");
-        assert!(discovery.unknown_items[0]
-            .reason
-            .contains("detail fetch failed"));
+        assert!(
+            discovery.unknown_items[0]
+                .reason
+                .contains("detail fetch failed")
+        );
     }
 
     #[test]
@@ -6624,9 +6645,11 @@ mod tests {
         let (discovery, _) = classify_github_row(&source, &row, 10);
         assert!(discovery.bucket_github.is_empty());
         assert_eq!(discovery.unknown_items.len(), 1);
-        assert!(discovery.unknown_items[0]
-            .reason
-            .contains("no resolvable org"));
+        assert!(
+            discovery.unknown_items[0]
+                .reason
+                .contains("no resolvable org")
+        );
     }
 
     #[test]
@@ -6666,9 +6689,11 @@ mod tests {
             classify_github_row(&source, &github_row("alice", &[], &["reviewers"], &[]), 10);
         assert!(discovery.bucket_github.is_empty());
         assert_eq!(discovery.unknown_items.len(), 1);
-        assert!(discovery.unknown_items[0]
-            .reason
-            .contains("team membership read failed"));
+        assert!(
+            discovery.unknown_items[0]
+                .reason
+                .contains("team membership read failed")
+        );
         // A direct ask on the same row buckets it despite the
         // failed team read.
         let (discovery, _) = classify_github_row(
@@ -6897,10 +6922,12 @@ mod tests {
         assert_eq!(outcome, LegOutcome::Truncated { shown: 1 });
         assert_eq!(discovery.bucket_github.len(), 1);
         assert_eq!(discovery.bucket_github[0].author, "alice");
-        assert!(discovery
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("truncated")));
+        assert!(
+            discovery
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("truncated"))
+        );
     }
 
     #[test]
@@ -7012,10 +7039,12 @@ mod tests {
             discovery.gitlab_leg,
             LegOutcome::Unknown("poll failed".to_string())
         );
-        assert!(discovery
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("poll failed")));
+        assert!(
+            discovery
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("poll failed"))
+        );
         assert!(!discovery.is_complete());
     }
 
@@ -7057,10 +7086,12 @@ mod tests {
             &mut |_user, _row, _leg_discovery| {},
         );
         assert_eq!(outcome, LegOutcome::Unknown("poll failed".to_string()));
-        assert!(discovery
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("poll failed")));
+        assert!(
+            discovery
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("poll failed"))
+        );
     }
 
     #[test]
@@ -7605,10 +7636,11 @@ mod tests {
             view.rows.iter().filter(|r| is_decline(r.status)).count(),
             20
         );
-        assert!(view
-            .rows
-            .iter()
-            .any(|r| r.status == PullRequestStatus::Open));
+        assert!(
+            view.rows
+                .iter()
+                .any(|r| r.status == PullRequestStatus::Open)
+        );
     }
 
     #[test]
@@ -7737,10 +7769,11 @@ mod tests {
         }
         let view = status_view(&source, &heads, make_summaries(), StatusOpts::default());
         assert_eq!(view.rows.len(), 5);
-        assert!(view
-            .rows
-            .iter()
-            .all(|row| matches!(row.stale, StaleState::Stale { .. })));
+        assert!(
+            view.rows
+                .iter()
+                .all(|row| matches!(row.stale, StaleState::Stale { .. }))
+        );
         let capped = status_view(
             &source,
             &heads,
@@ -7750,10 +7783,12 @@ mod tests {
                 ..StatusOpts::default()
             },
         );
-        assert!(!capped
-            .rows
-            .iter()
-            .all(|row| matches!(row.stale, StaleState::Stale { .. })));
+        assert!(
+            !capped
+                .rows
+                .iter()
+                .all(|row| matches!(row.stale, StaleState::Stale { .. }))
+        );
     }
 
     #[test]

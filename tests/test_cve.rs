@@ -1,6 +1,6 @@
 //! Integration tests for CVE validation: the changelog rule.
 
-use freshcrab::cve::{changelog_names_cve, CveId};
+use freshcrab::cve::{CveId, changelog_names_cve};
 
 #[test]
 fn cve_id_parses_and_normalizes() {
