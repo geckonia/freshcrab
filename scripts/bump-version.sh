@@ -90,9 +90,14 @@ trap cleanup EXIT
 # multiline string — reads the same way cargo reads it, and a
 # duplicated key is a parse error. A parse failure, a missing table
 # or a non-string version yields nothing and fails closed below
-# (same rule as scripts/check-workspace-version.sh).
+# (same rule as scripts/check-workspace-version.sh). The decoded version
+# is validated with a fullmatch before it is printed: the caller
+# reads it through shell command substitution, which strips
+# trailing newlines, so a version carrying one would otherwise
+# read as a clean X.Y.Z.
 workspace_version() {
   python3 - <<'PYEOF'
+import re
 import tomllib
 
 try:
@@ -100,7 +105,9 @@ try:
         version = tomllib.load(fh)["workspace"]["package"]["version"]
 except Exception:
     raise SystemExit(0)
-if isinstance(version, str):
+if isinstance(version, str) and re.fullmatch(
+    r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", version
+):
     print(version)
 PYEOF
 }
@@ -151,9 +158,15 @@ done
 # workspace crate's name (a registry dependency that happens to
 # share it) would make the read ambiguous: which entry cargo moves
 # is then not the one verified. Refuse anything but exactly one
-# entry per crate, in any TOML spelling of the name line.
+# entry per crate, in any TOML spelling of the name line. Each
+# decoded version is validated with a fullmatch before it is
+# printed, for the same command-substitution reason as the
+# workspace version above; an invalid version prints empty, so
+# the entry still counts here and fails the X.Y.Z check below
+# instead of vanishing from the count.
 read_lock_entries() {
   python3 - <<'PYEOF'
+import re
 import tomllib
 
 try:
@@ -167,7 +180,12 @@ for package in packages:
         "freshcrab-api",
         "freshcrab-ui",
     ):
-        print(package["name"], package.get("version", ""))
+        version = package.get("version", "")
+        if not isinstance(version, str) or not re.fullmatch(
+            r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", version
+        ):
+            version = ""
+        print(package["name"], version)
 PYEOF
 }
 lock_entries=$(read_lock_entries)
