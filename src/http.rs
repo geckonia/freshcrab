@@ -1226,6 +1226,49 @@ impl FakeHttpClient {
         }
     }
 
+    /// Reject a read of a bearer-required URL that does not
+    /// present the required token: the canned body serves only
+    /// that token, on every GET path. The error variant follows
+    /// the presenting path: a credentialed read reads a 401 as
+    /// an auth rejection, an unauthenticated read as a plain
+    /// failure, matching the real client's status mapping.
+    fn check_bearer_required(
+        &self,
+        url: &str,
+        presented: Option<&str>,
+        credentialed: bool,
+    ) -> Result<(), HttpError> {
+        let required = self.bearer_required.lock().unwrap().get(url).cloned();
+        match required {
+            Some(required) if presented != Some(required.as_str()) => {
+                let message = format!("http status: 401 for {url}");
+                Err(if credentialed {
+                    HttpError::AuthRejected(message)
+                } else {
+                    HttpError::Other(message)
+                })
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Record a POST and serve its canned response:
+    /// `credentialed` decides the status mapping, so a canned
+    /// 401/403 on a credentialed POST is an auth failure.
+    fn post_canned(&self, url: &str, body: &str, credentialed: bool) -> Result<String, HttpError> {
+        self.posted_auth.lock().unwrap().push(credentialed);
+        self.posted
+            .lock()
+            .unwrap()
+            .push((url.to_string(), body.to_string()));
+        canned(
+            &self.post_responses,
+            url,
+            "no canned POST response",
+            credentialed,
+        )
+    }
+
     /// Add a canned response for a POST to `url`.
     pub fn with_post(self, url: &str, body: &str) -> Self {
         self.with_post_status(url, 200, body)
@@ -1276,7 +1319,7 @@ impl FakeHttpClient {
         self.posted_json.lock().unwrap().clone()
     }
 
-    /// Whether each recorded POST carried HTTP Basic auth, in order
+    /// Whether each recorded POST carried credentials, in order
     /// (parallel to `posted()`). Tests assert the filing POST was
     /// authenticated; production leaves it unused.
     pub fn posted_auth(&self) -> Vec<bool> {
@@ -1354,6 +1397,30 @@ fn truncate_to_range(
     Ok(body[..limit].to_string())
 }
 
+/// The refusal geectl's transport gives an SSH key presented
+/// as HTTP credentials.
+fn ssh_key_http_refusal() -> geectl::error::GeectlError {
+    geectl::error::GeectlError::new(
+        geectl::error::ErrorKind::MissingCredentials,
+        "HTTP accepts Basic credentials or a Bearer token; an SSH key cannot authenticate it",
+    )
+}
+
+/// Whether geectl credentials authenticate an HTTP request:
+/// Basic and Bearer do, None does not, and an SSH key is
+/// refused, matching geectl's transport.
+fn geectl_credentialed(
+    credentials: &geectl::auth::Credentials,
+) -> Result<bool, geectl::error::GeectlError> {
+    match credentials {
+        geectl::auth::Credentials::Basic { .. } | geectl::auth::Credentials::Bearer { .. } => {
+            Ok(true)
+        }
+        geectl::auth::Credentials::None => Ok(false),
+        geectl::auth::Credentials::SshKey { .. } => Err(ssh_key_http_refusal()),
+    }
+}
+
 /// Turn a canned (status, body) pair into the `HttpClient` result:
 /// 2xx is the body, 404 is a not-found, 429 is a rate limit, and any
 /// other status is a plain failure — except on a credentialed call
@@ -1411,18 +1478,21 @@ impl HttpClient for FakeHttpClient {
     fn get(&self, url: &str) -> Result<String, HttpError> {
         self.stall_if_stalled(url);
         self.gets.lock().unwrap().push(url.to_string());
+        self.check_bearer_required(url, None, false)?;
         canned(&self.responses, url, "no canned response", false)
     }
 
     fn get_keyed(&self, url: &str) -> Result<String, HttpError> {
         self.stall_if_stalled(url);
         self.gets.lock().unwrap().push(url.to_string());
+        self.check_bearer_required(url, None, true)?;
         canned(&self.responses, url, "no canned response", true)
     }
 
     fn get_stream(&self, url: &str, range_from: Option<u64>) -> Result<StreamedGet, HttpError> {
         self.stall_if_stalled(url);
         self.gets.lock().unwrap().push(url.to_string());
+        self.check_bearer_required(url, None, false)?;
         // The status mapping mirrors `canned`, so a test that cans a
         // 400 or a 429 exercises the same variant production reads —
         // but the body stays bytes: a dump fixture is not UTF-8 text.
@@ -1471,6 +1541,7 @@ impl HttpClient for FakeHttpClient {
         let _ = (username, password);
         self.stall_if_stalled(url);
         self.authed_gets.lock().unwrap().push(url.to_string());
+        self.check_bearer_required(url, None, true)?;
         canned(&self.responses, url, "no canned response", true)
     }
 
@@ -1484,28 +1555,12 @@ impl HttpClient for FakeHttpClient {
         // supplied, not a presented token recorded here.
         self.stall_if_stalled(url);
         self.bearer_gets.lock().unwrap().push(url.to_string());
-        if let Some(required) = self.bearer_required.lock().unwrap().get(url)
-            && required != token
-        {
-            return Err(HttpError::AuthRejected(format!(
-                "http status: 401 for {url}"
-            )));
-        }
+        self.check_bearer_required(url, Some(token), true)?;
         canned(&self.responses, url, "no canned response", true)
     }
 
     fn post(&self, url: &str, body: &str, auth: Option<(&str, &str)>) -> Result<String, HttpError> {
-        self.posted_auth.lock().unwrap().push(auth.is_some());
-        self.posted
-            .lock()
-            .unwrap()
-            .push((url.to_string(), body.to_string()));
-        canned(
-            &self.post_responses,
-            url,
-            "no canned POST response",
-            auth.is_some(),
-        )
+        self.post_canned(url, body, auth.is_some())
     }
 }
 
@@ -1534,15 +1589,24 @@ impl geectl::http::HttpClient for FakeHttpClient {
                 <Self as HttpClient>::get_auth(self, url, username, password)
                     .map_err(|e| crate::error::http_to_geectl(&e))
             }
-            // No credentials (or a non-Basic pair, which OBS cannot
-            // use): a plain unauthenticated read. That matches
-            // geectl's transport, which passes `Credentials::None`
-            // through to a plain GET (`apply_auth` and
-            // `require_credentials_transport` both accept it); the
-            // no-credentials MissingCredentials refusal is raised by
-            // `ObsClient` methods (`has_open_sr`, `create_request`)
-            // before any HTTP call, so the fake leaves it unproduced.
-            _ => <Self as HttpClient>::get(self, url).map_err(|e| crate::error::http_to_geectl(&e)),
+            geectl::auth::Credentials::Bearer { token } => {
+                // The fake's `get_bearer` records the URL in
+                // `bearer_gets` and enforces a bearer-required
+                // fixture, exactly as the production path
+                // presents the token.
+                <Self as HttpClient>::get_bearer(self, url, token)
+                    .map_err(|e| crate::error::http_to_geectl(&e))
+            }
+            // No credentials: a plain unauthenticated read,
+            // matching geectl's transport, which passes
+            // `Credentials::None` through to a plain GET. The
+            // no-credentials MissingCredentials refusal is raised
+            // by `ObsClient` methods before any HTTP call, so
+            // the fake leaves it unproduced.
+            geectl::auth::Credentials::None => {
+                <Self as HttpClient>::get(self, url).map_err(|e| crate::error::http_to_geectl(&e))
+            }
+            geectl::auth::Credentials::SshKey { .. } => Err(ssh_key_http_refusal()),
         }
     }
 
@@ -1597,13 +1661,8 @@ impl geectl::http::HttpClient for FakeHttpClient {
         body: &str,
         credentials: &geectl::auth::Credentials,
     ) -> Result<String, geectl::error::GeectlError> {
-        let auth = match credentials {
-            geectl::auth::Credentials::Basic { username, password } => {
-                Some((username.as_str(), password.as_str()))
-            }
-            _ => None,
-        };
-        <Self as HttpClient>::post(self, url, body, auth)
+        let credentialed = geectl_credentialed(credentials)?;
+        self.post_canned(url, body, credentialed)
             .map_err(|e| crate::error::http_to_geectl(&e))
     }
 
@@ -1673,13 +1732,18 @@ impl geectl::http::HttpClient for FakeHttpClient {
         body: &str,
         credentials: &geectl::auth::Credentials,
     ) -> Result<String, geectl::error::GeectlError> {
+        let credentialed = geectl_credentialed(credentials)?;
         self.puts
             .lock()
             .unwrap()
             .push((url.to_string(), body.to_string()));
-        let auth = matches!(credentials, geectl::auth::Credentials::Basic { .. });
-        canned(&self.put_responses, url, "no canned put response", auth)
-            .map_err(|e| crate::error::http_to_geectl(&e))
+        canned(
+            &self.put_responses,
+            url,
+            "no canned put response",
+            credentialed,
+        )
+        .map_err(|e| crate::error::http_to_geectl(&e))
     }
 
     fn put_file(
@@ -1699,13 +1763,13 @@ impl geectl::http::HttpClient for FakeHttpClient {
         url: &str,
         credentials: &geectl::auth::Credentials,
     ) -> Result<String, geectl::error::GeectlError> {
+        let credentialed = geectl_credentialed(credentials)?;
         self.deletes.lock().unwrap().push(url.to_string());
-        let auth = matches!(credentials, geectl::auth::Credentials::Basic { .. });
         canned(
             &self.delete_responses,
             url,
             "no canned delete response",
-            auth,
+            credentialed,
         )
         .map_err(|e| crate::error::http_to_geectl(&e))
     }
@@ -4262,5 +4326,162 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NetworkError);
+    }
+
+    #[test]
+    fn fake_bearer_required_serves_only_the_required_token() {
+        // `with_bearer` serves only the required token, on every
+        // GET path: a wrong Bearer token, Basic credentials, and
+        // no credentials all read a 401. The geectl `get_with`
+        // and `get_bytes` Bearer arms route to the bearer path,
+        // and an SSH key is refused before any request records.
+        use geectl::auth::Credentials;
+        use geectl::error::ErrorKind;
+        use geectl::http::HttpClient as GeectlHttpClient;
+        let url = "https://example.invalid/index";
+        let http = FakeHttpClient::new().with_bearer(url, "instance-token", "body");
+        assert_eq!(http.get_bearer(url, "instance-token").unwrap(), "body");
+        assert!(matches!(
+            http.get_bearer(url, "other-token"),
+            Err(HttpError::AuthRejected(_))
+        ));
+        assert!(matches!(
+            http.get_auth(url, "u", &crate::test_support::fake_password()),
+            Err(HttpError::AuthRejected(_))
+        ));
+        assert_eq!(
+            GeectlHttpClient::get_with(
+                &http,
+                url,
+                &Credentials::Basic {
+                    username: "u".to_string(),
+                    password: crate::test_support::fake_password(),
+                },
+            )
+            .unwrap_err()
+            .kind(),
+            ErrorKind::AuthFailed
+        );
+        assert!(matches!(
+            http.get_keyed(url),
+            Err(HttpError::AuthRejected(_))
+        ));
+        assert!(matches!(
+            http.get_stream(url, None),
+            Err(HttpError::Other(_))
+        ));
+        assert!(matches!(
+            <FakeHttpClient as HttpClient>::get(&http, url),
+            Err(HttpError::Other(_))
+        ));
+        let bearer = |token: &str| Credentials::Bearer {
+            token: token.to_string(),
+        };
+        assert_eq!(
+            GeectlHttpClient::get_with(&http, url, &bearer("instance-token")).unwrap(),
+            "body"
+        );
+        assert_eq!(
+            GeectlHttpClient::get_with(&http, url, &bearer("other-token"))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::AuthFailed
+        );
+        assert!(GeectlHttpClient::get_with(&http, url, &Credentials::None).is_err());
+        assert_eq!(
+            GeectlHttpClient::get_bytes(&http, url, &bearer("instance-token")).unwrap(),
+            b"body".to_vec()
+        );
+        assert_eq!(
+            GeectlHttpClient::get_bytes(&http, url, &bearer("other-token"))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::AuthFailed
+        );
+        let ssh = Credentials::SshKey {
+            path: "id_ed25519".into(),
+        };
+        assert_eq!(
+            GeectlHttpClient::get_with(&http, url, &ssh)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::MissingCredentials
+        );
+        assert_eq!(http.bearer_gets(), vec![url.to_string(); 6]);
+    }
+
+    #[test]
+    fn geectl_impl_post_put_delete_map_bearer_as_credentialed() {
+        // Bearer authenticates like Basic on the mutation paths:
+        // a canned 401 is an auth failure, the same 401 without
+        // credentials is a network error, and an SSH key is
+        // refused before the request records.
+        use geectl::auth::Credentials;
+        use geectl::error::ErrorKind;
+        use geectl::http::HttpClient as GeectlHttpClient;
+        let url = "https://example.invalid/x";
+        let http = FakeHttpClient::new()
+            .with_post_status(url, 401, "unauthorized")
+            .with_put_status(url, 401, "unauthorized")
+            .with_delete_status(url, 401, "unauthorized");
+        let bearer = Credentials::Bearer {
+            token: "instance-token".to_string(),
+        };
+        assert_eq!(
+            GeectlHttpClient::post(&http, url, "<x/>", &bearer)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::AuthFailed
+        );
+        assert_eq!(
+            GeectlHttpClient::post(&http, url, "<x/>", &Credentials::None)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::NetworkError
+        );
+        assert_eq!(http.posted_auth(), vec![true, false]);
+        assert_eq!(
+            GeectlHttpClient::put(&http, url, "<x/>", &bearer)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::AuthFailed
+        );
+        assert_eq!(
+            GeectlHttpClient::put(&http, url, "<x/>", &Credentials::None)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::NetworkError
+        );
+        assert_eq!(
+            GeectlHttpClient::delete(&http, url, &bearer)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::AuthFailed
+        );
+        assert_eq!(
+            GeectlHttpClient::delete(&http, url, &Credentials::None)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::NetworkError
+        );
+        let ssh = Credentials::SshKey {
+            path: "id_ed25519".into(),
+        };
+        for kind in [
+            GeectlHttpClient::post(&http, url, "<x/>", &ssh)
+                .unwrap_err()
+                .kind(),
+            GeectlHttpClient::put(&http, url, "<x/>", &ssh)
+                .unwrap_err()
+                .kind(),
+            GeectlHttpClient::delete(&http, url, &ssh)
+                .unwrap_err()
+                .kind(),
+        ] {
+            assert_eq!(kind, ErrorKind::MissingCredentials);
+        }
+        assert_eq!(http.posted().len(), 2);
+        assert_eq!(http.puts().len(), 2);
+        assert_eq!(http.deletes().len(), 2);
     }
 }

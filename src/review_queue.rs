@@ -27028,7 +27028,20 @@ mod tests {
         // resolution.
         for (alias_url, gitea_default, expect_devel) in [
             ("https://api.opensuse.org", "https://src.opensuse.org", true),
+            (
+                "https://api.opensuse.org",
+                "https://src.opensuse.org:443",
+                true,
+            ),
+            ("https://api.opensuse.org", "https://SRC.OPENSUSE.ORG", true),
+            ("https://API.OPENSUSE.ORG", "https://src.opensuse.org", true),
             ("https://api.opensuse.org", "https://gitea.example", false),
+            ("https://api.opensuse.org", "http://src.opensuse.org", false),
+            (
+                "https://api.opensuse.org",
+                "https://src.opensuse.org:8443",
+                false,
+            ),
             ("https://obs.example", "https://src.opensuse.org", false),
         ] {
             let file_config = geectl_config::Config {
@@ -27043,7 +27056,7 @@ mod tests {
                     if url == alias_url {
                         Ok(Credentials::Basic {
                             username: "u".to_string(),
-                            password: "p".to_string(),
+                            password: crate::test_support::fake_password(),
                         })
                     } else {
                         Ok(Credentials::None)
