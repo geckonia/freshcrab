@@ -366,7 +366,7 @@ done
 # here in full: a spelling left out of the list is a surface the
 # check does not grep.
 stale_surfaces=(docs contrib completions man scripts)
-for stale_ext in md markdown mdx mdown mdwn mkd mkdn mkdown mdtxt mdtext mdc ronn qmd rmd workbook; do
+for stale_ext in md markdown mdx mdown mdwn mkd mkdn mkdown mdtxt mdtext mdc livemd ronn scd qmd rmd workbook; do
   stale_surfaces+=(":(glob,icase)**/*.$stale_ext")
 done
 for stale_doc in CHANGELOG CHANGES HISTORY NEWS README CONTRIBUTING INSTALL; do
@@ -434,23 +434,27 @@ done
 # lags further than the old version (the docs once pinned a tag two
 # releases behind the tree, and no bump ever grepped for it), nor
 # one that runs ahead of it. So refuse any concrete freshcrab image
-# tag — `freshcrab:v<version>` or `freshcrab-ui:v<version>` at any
-# precision (vX and vX.Y pin a release line just as surely), and
-# the bare form without the `v` at any precision — and any digest
-# pin, which pins the exact image without naming a version at all:
-# a sha256 or sha512 digest in any hex case or length, alone or
-# beside a tag. The refusal applies anywhere outside source and
-# test trees, where a pinned image reference would likewise be a
-# copy of this repo's version: the placeholder `vX.Y.Z` is the only
-# version form allowed, at any age. Floating tags (`latest`, the
-# CI build's `ci`) name no version and stay allowed. The pattern
+# tag — `freshcrab:v<version>`, `freshcrab-ui:v<version>` or the
+# locally built `freshcrab-worker:v<version>` at any precision (vX
+# and vX.Y pin a release line just as surely), and the bare form
+# without the `v` at any precision — and any digest pin, which pins
+# the exact image without naming a version at all: a sha256, sha384
+# or sha512 digest in any algorithm or hex case or length, alone or
+# beside any tag. A floating or placeholder tag beside a digest
+# still pins the exact image, so it refuses like a concrete tag;
+# such a tag stays allowed only without the digest. The refusal
+# applies anywhere outside source and test trees, where a pinned
+# image reference would likewise be a copy of this repo's version:
+# the placeholder `vX.Y.Z` is the only version form allowed, at any
+# age. Floating tags (`latest`, the CI build's `ci`) name no
+# version and stay allowed on their own. The pattern
 # names this repo's image, so unrelated versions in those files —
 # action pins, tool pins — do not match it. Source and tests stay
 # out of scope: an image-tag string there is a fixture, not a
 # published surface.
 tag_tmp=$(mktemp)
 tag_rc=0
-git grep -E -n 'freshcrab(-ui)?(:v?[0-9]+(\.[0-9]+)*|@sha(256|512):[0-9a-fA-F]+)' -- . ':(exclude)src' ':(exclude)tests' ':(exclude,glob)crates/*/src/**' ':(exclude,glob)crates/*/tests/**' >"$tag_tmp" || tag_rc=$?
+git grep -E -n 'freshcrab(-ui|-worker)?(:v?[0-9]+(\.[0-9]+)*|(:[A-Za-z0-9_][A-Za-z0-9_.-]*)?@[Ss][Hh][Aa](256|384|512):[0-9a-fA-F]+)' -- . ':(exclude)src' ':(exclude)tests' ':(exclude,glob)crates/*/src/**' ':(exclude,glob)crates/*/tests/**' >"$tag_tmp" || tag_rc=$?
 if [ "$tag_rc" -gt 1 ]; then
   echo "concrete image-tag check failed (git grep exit $tag_rc)" >&2
   exit 1
