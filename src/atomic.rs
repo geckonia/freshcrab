@@ -53,6 +53,21 @@ fn landed_mode(path: &Path, policy: ModePolicy) -> u32 {
 /// name instead of a lossy replacement. Any failure removes the tmp file
 /// instead of leaving an orphan behind.
 fn write_tmp_file(path: &Path, text: &str, policy: ModePolicy) -> Result<PathBuf, String> {
+    write_open_tmp_file(path, text, policy).map(|(tmp, _)| tmp)
+}
+
+pub(crate) fn write_private_tmp_file(
+    path: &Path,
+    text: &str,
+) -> Result<(PathBuf, std::fs::File), String> {
+    write_open_tmp_file(path, text, ModePolicy::Private)
+}
+
+fn write_open_tmp_file(
+    path: &Path,
+    text: &str,
+    policy: ModePolicy,
+) -> Result<(PathBuf, std::fs::File), String> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -111,8 +126,7 @@ fn write_tmp_file(path: &Path, text: &str, policy: ModePolicy) -> Result<PathBuf
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("cannot fsync file {tmp:?}: {e}"));
     }
-    drop(file);
-    Ok(tmp)
+    Ok((tmp, file))
 }
 
 #[cfg(test)]
@@ -140,7 +154,7 @@ pub(crate) fn sync_parent_dir(path: &Path, action: &str, landed: &str, durabilit
 /// rename's durability is unconfirmed. Reporting failure after the write
 /// landed made the config writer exit 1 on a written config and the queue
 /// save discard notifications for a landed save.
-fn rename_tmp_file(tmp: &Path, path: &Path) -> Result<bool, String> {
+pub(crate) fn rename_tmp_file(tmp: &Path, path: &Path) -> Result<bool, String> {
     #[cfg(test)]
     FAIL_RENAME.with_borrow_mut(|target| {
         if target.as_deref() == Some(path) {
@@ -480,6 +494,17 @@ pub(crate) fn guard_lock(path: &Path) -> Result<std::fs::File, String> {
     guard_lock_with_retry_hook(path, &mut || {}, &mut std::thread::sleep)
 }
 
+fn check_guard_file(
+    lock_path: &Path,
+    metadata: std::io::Result<std::fs::Metadata>,
+) -> Result<(), String> {
+    let metadata = metadata.map_err(|e| format!("cannot inspect guard lock {lock_path:?}: {e}"))?;
+    if !metadata.is_file() {
+        return Err(format!("not a regular guard lock: {lock_path:?}"));
+    }
+    Ok(())
+}
+
 /// Take the exclusive compare-and-replace lock for `path`, calling
 /// `on_would_block` on every `WouldBlock` before sleeping for the next
 /// attempt, and sleeping through `sleep`. Production callers pass a
@@ -493,12 +518,21 @@ fn guard_lock_with_retry_hook(
     sleep: &mut dyn FnMut(std::time::Duration),
 ) -> Result<std::fs::File, String> {
     let lock_path = guard_lock_path(path);
-    let file = open_lock_file(&lock_path).map_err(|e| {
-        format!(
-            "cannot write {}: cannot open guard lock {lock_path:?}: {e}",
-            path.display()
-        )
-    })?;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = OpenOptions::new()
+        .create(true)
+        .mode(0o600)
+        .truncate(false)
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(&lock_path)
+        .map_err(|e| {
+            format!(
+                "cannot write {}: cannot open guard lock {lock_path:?}: {e}",
+                path.display()
+            )
+        })?;
+    check_guard_file(&lock_path, file.metadata())?;
     // A timeout is transient, not a failure: a scheduling delay
     // under load can hold the lock for a whole window, so the
     // acquisition retries across further windows on the same lock
@@ -644,6 +678,21 @@ mod tests {
             .map(|e| e.path())
             .filter(|p| p.extension().is_some_and(|ext| ext == "tmp"))
             .collect()
+    }
+
+    #[test]
+    fn guard_metadata_error_is_distinct_from_non_regular_lock() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path();
+        let error = std::io::Error::from_raw_os_error(libc::EIO);
+        let detail = error.to_string();
+        let message = check_guard_file(path, Err(error)).unwrap_err();
+        assert!(message.contains(&detail), "{message}");
+        assert!(message.contains(path.to_str().unwrap()));
+        assert_eq!(
+            check_guard_file(path, path.metadata()).unwrap_err(),
+            format!("not a regular guard lock: {path:?}")
+        );
     }
 
     #[test]

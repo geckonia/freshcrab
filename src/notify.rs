@@ -2662,6 +2662,7 @@ pub(crate) mod tests {
             factory_version: "1".to_string(),
             upstream_version: "2".to_string(),
             source: String::new(),
+            fix_work_origin: None,
             status: "escalated".to_string(),
             target: Target::Factory,
             kind: crate::queue::UpdateKind::Routine,

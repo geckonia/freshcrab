@@ -9,9 +9,11 @@
 //! `GET /api/worker-log` (the item page's initial
 //! worker-activity page), the existing
 //! `/api/queue`, `/api/item`, `/api/item/log`, `/api/budget` and
-//! `/api/activity` JSON handlers, and the mutations
+//! `/api/activity` JSON handlers, `GET /api/scope`, and the mutations
 //! (`POST /api/priority`, `/api/decide`, `/api/review-decide`,
-//! `/api/update-check`, `/api/item/cancel`, `/api/item/retry`)
+//! `/api/update-check`, `/api/item/cancel`, `/api/item/retry`,
+//! `/api/scope/preview`, `/api/scope/apply`)
+
 //! with their loopback-only peer rule, `application/json`
 //! requirement, audit lines, and 503 while a cycle holds the
 //! queue lock. Every mutation parse rejects a browser `Origin`
@@ -46,6 +48,7 @@
 pub mod builds;
 pub mod item_log;
 pub mod ocr;
+mod scope;
 pub mod spend;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -88,7 +91,7 @@ use crate::review_queue::{
 pub use crate::status::format_cycle_time;
 use crate::status::{StatusData, present_instance_names};
 
-/// The largest request the parser accepts (headers + body): 64 KiB.
+/// Maximum request head including the terminating blank line, excluding the body.
 pub const MAX_REQUEST_BYTES: usize = 64 * 1024;
 /// The largest request body the parser accepts: 64 KiB.
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
@@ -785,17 +788,14 @@ pub struct HttpRequest {
 
 /// Why a request could not be parsed: malformed (a bad request
 /// line, a bad header, a non-UTF-8 head), oversized (past the
-/// caps), or incomplete (the connection closed mid-request).
-/// `Malformed` and `Oversized` carry the request target when the
-/// request line parsed before the failure, so the error shape can
-/// follow the path (`/api/*` errors are JSON); `None` is a
-/// request whose line never parsed.
+/// caps), or incomplete (EOF or timeout). Keep the target when
+/// known so the listener can audit refusals and return JSON for `/api/*`.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ParseError {
     Forbidden,
     Malformed(Option<String>),
     Oversized(Option<String>),
-    Incomplete,
+    Incomplete(Option<String>),
 }
 
 /// Whether a request target names an `/api/*` route, for the
@@ -862,7 +862,7 @@ fn read_chunk<R: Read>(
             Ok(n) => return Ok(n),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
                 if Instant::now() >= deadline {
-                    return Err(ParseError::Incomplete);
+                    return Err(ParseError::Incomplete(target));
                 }
             }
             Err(e)
@@ -871,7 +871,7 @@ fn read_chunk<R: Read>(
                     std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
                 ) =>
             {
-                return Err(ParseError::Incomplete);
+                return Err(ParseError::Incomplete(target));
             }
             Err(_) => return Err(ParseError::Malformed(target)),
         }
@@ -893,7 +893,7 @@ pub fn read_request<R: Read>(
     deadline: Instant,
     peer: Option<SocketAddr>,
 ) -> Result<HttpRequest, ParseError> {
-    let result = read_request_at(reader, deadline, false, peer);
+    let result = read_request_at(reader, deadline, false, peer).map(|(request, _)| request);
     if let Err(ParseError::Malformed(Some(target)) | ParseError::Oversized(Some(target))) = &result
         && let Some(path) = target
             .split('?')
@@ -905,25 +905,50 @@ pub fn read_request<R: Read>(
     result
 }
 
+fn partial_scope_target(head: &[u8]) -> Option<String> {
+    // Request line only: the headers (and the scope Host gate)
+    // may not have arrived yet.
+    let end = find_subslice(head, b"\r\n")?;
+    let line = std::str::from_utf8(&head[..end]).ok()?;
+    let mut parts = line.split(' ');
+    let method = parts.next()?;
+    let target = parts.next()?;
+    let version = parts.next()?;
+    if parts.next().is_some()
+        || !matches!(version, "HTTP/1.0" | "HTTP/1.1")
+        || !target.starts_with('/')
+        || target.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let path = target.split('?').next()?;
+    (method == "POST" && scope::handles(path)).then(|| path.to_owned())
+}
+
 fn read_request_at<R: Read>(
     reader: &mut R,
     deadline: Instant,
     daemon: bool,
     peer: Option<SocketAddr>,
-) -> Result<HttpRequest, ParseError> {
+) -> Result<(HttpRequest, bool), ParseError> {
     let mut head: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 4096];
     let head_end = loop {
         if Instant::now() >= deadline {
-            return Err(ParseError::Incomplete);
+            return Err(ParseError::Incomplete(partial_scope_target(&head)));
         }
         if head.len() > MAX_REQUEST_BYTES {
-            return Err(ParseError::Oversized(None));
+            return Err(ParseError::Oversized(partial_scope_target(&head)));
         }
-        let n = read_chunk(reader, &mut chunk, deadline, None)?;
-        if n == 0 {
-            return Err(ParseError::Incomplete);
-        }
+        let n = match read_chunk(reader, &mut chunk, deadline, None) {
+            Ok(0) | Err(ParseError::Incomplete(_)) => {
+                return Err(ParseError::Incomplete(partial_scope_target(&head)));
+            }
+            Err(ParseError::Malformed(_)) => {
+                return Err(ParseError::Malformed(partial_scope_target(&head)));
+            }
+            result => result?,
+        };
         head.extend_from_slice(&chunk[..n]);
         if let Some(end) = find_subslice(&head, b"\r\n\r\n") {
             break end + 4;
@@ -935,37 +960,43 @@ fn read_request_at<R: Read>(
         method,
         content_type,
         update_check_v1,
+        scope_protocol,
     } = parse_head(&head[..head_end], daemon, peer)?;
+
     if content_length > MAX_BODY_BYTES {
         return Err(ParseError::Oversized(Some(target.clone())));
     }
     let mut body: Vec<u8> = head.split_off(head_end);
     while body.len() < content_length {
         if Instant::now() >= deadline {
-            return Err(ParseError::Incomplete);
+            return Err(ParseError::Incomplete(Some(target)));
         }
         if body.len() > MAX_BODY_BYTES {
             return Err(ParseError::Oversized(Some(target.clone())));
         }
         let n = read_chunk(reader, &mut chunk, deadline, Some(target.clone()))?;
         if n == 0 {
-            return Err(ParseError::Incomplete);
+            return Err(ParseError::Incomplete(Some(target)));
         }
         body.extend_from_slice(&chunk[..n]);
     }
     body.truncate(content_length);
+
     let (path, query) = match target.split_once('?') {
         Some((path, query)) => (path, query),
         None => (target.as_str(), ""),
     };
-    Ok(HttpRequest {
-        method,
-        path: path.to_string(),
-        query: parse_query(query),
-        body,
-        content_type,
-        update_check_v1,
-    })
+    Ok((
+        HttpRequest {
+            method,
+            path: path.to_string(),
+            query: parse_query(query),
+            body,
+            content_type,
+            update_check_v1,
+        },
+        scope_protocol,
+    ))
 }
 
 struct RequestHead {
@@ -974,6 +1005,7 @@ struct RequestHead {
     content_length: usize,
     content_type: Option<String>,
     update_check_v1: bool,
+    scope_protocol: bool,
 }
 
 #[cfg(test)]
@@ -1033,7 +1065,12 @@ fn read_origin_allowed(
 pub fn is_mutation_path(path: &str) -> bool {
     matches!(
         path,
-        "/api/priority" | "/api/decide" | "/api/review-decide" | update_check::PATH
+        "/api/priority"
+            | "/api/decide"
+            | "/api/review-decide"
+            | "/api/scope/preview"
+            | "/api/scope/apply"
+            | update_check::PATH
     ) || is_worker_control(path)
 }
 
@@ -1055,16 +1092,26 @@ fn parse_head(
     daemon: bool,
     peer: Option<SocketAddr>,
 ) -> Result<RequestHead, ParseError> {
-    let text = std::str::from_utf8(bytes).map_err(|_| ParseError::Malformed(None))?;
+    if bytes.len() > MAX_REQUEST_BYTES {
+        return Err(ParseError::Oversized(partial_scope_target(bytes)));
+    }
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| ParseError::Malformed(partial_scope_target(bytes)))?;
     let mut lines = text
         .strip_suffix("\r\n")
         .ok_or(ParseError::Malformed(None))?
         .lines();
+
     let request_line = lines.next().ok_or(ParseError::Malformed(None))?;
     let mut parts = request_line.split(' ');
     let method = parts.next().ok_or(ParseError::Malformed(None))?;
     let target = parts.next().ok_or(ParseError::Malformed(None))?;
     let update_check = target.split('?').next() == Some(update_check::PATH) && method == "POST";
+    let scope_post =
+        method == "POST" && scope::handles(target.split('?').next().unwrap_or_default());
+    let scope_read = matches!(method, "GET" | "HEAD")
+        && matches!(target.split('?').next(), Some("/api/scope" | "/scope"));
+
     let version = parts
         .next()
         .ok_or_else(|| ParseError::Malformed(Some(target.to_string())))?;
@@ -1104,11 +1151,12 @@ fn parse_head(
     let mut content_length: Option<usize> = None;
     let mut content_type: Option<String> = None;
     let mut update_check_v1 = false;
+    let mut scope_protocol = None;
     let path = target.split('?').next().unwrap_or_default();
     let worker_control = is_worker_control(path);
     let mutation = method == "POST" && is_mutation_path(path);
     let read = matches!(method, "GET" | "HEAD");
-    let gated = mutation || worker_control || read;
+    let gated = mutation || worker_control || read || scope_post;
     let mut protocol = None;
     let (mut host, mut origin, mut site) = (None, None, None);
     for line in lines {
@@ -1120,6 +1168,12 @@ fn parse_head(
             .split_once(':')
             .ok_or_else(|| ParseError::Malformed(Some(target.to_string())))?;
         if !token(name) || value.chars().any(|c| c.is_control() && c != '\t') {
+            return Err(ParseError::Malformed(Some(target.to_string())));
+        }
+        if scope_post
+            && name.eq_ignore_ascii_case("x-freshcrab-scope")
+            && scope_protocol.replace(value.trim()).is_some()
+        {
             return Err(ParseError::Malformed(Some(target.to_string())));
         }
         if name.eq_ignore_ascii_case("content-length") {
@@ -1167,7 +1221,16 @@ fn parse_head(
             }
         }
     }
-    let origin_allowed = if mutation || worker_control {
+    let origin_allowed = if scope_read {
+        // Scope reads require a local Host even with no Origin:
+        // a DNS-rebound site reaches loopback under its own name.
+        // Browser navigation carries Sec-Fetch-Site: none.
+        local_host(host)
+            && site.is_none_or(|value| matches!(value, "same-origin" | "none"))
+            && origin.is_none_or(|o| o.strip_prefix("http://") == host)
+    } else if scope_post {
+        local_host(host) && local_origin(host, origin, site)
+    } else if mutation || worker_control {
         local_origin(host, origin, site)
     } else if read {
         read_origin_allowed(host, origin, site, peer)
@@ -1195,6 +1258,7 @@ fn parse_head(
         content_length: content_length.unwrap_or(0),
         content_type,
         update_check_v1,
+        scope_protocol: scope_protocol == Some("1"),
     })
 }
 
@@ -3578,6 +3642,23 @@ fn serve(listener: TcpListener, state: Arc<ApiState>, initial: Config) {
     }
 }
 
+/// Only log recognized endpoints, never the raw target from a rejected request.
+pub fn audit_scope_request(
+    boundary: &str,
+    target: Option<&str>,
+    remote: Option<SocketAddr>,
+    status: u16,
+) {
+    let Some(path) = target
+        .and_then(|s| s.split('?').next())
+        .filter(|s| scope::handles(s))
+    else {
+        return;
+    };
+    let peer = remote.map_or_else(|| "unknown".into(), |addr| addr.to_string());
+    eprintln!("{boundary}: {path} from {peer}: {status}");
+}
+
 /// One connection: read the request, snapshot the queue, reload
 /// the config when the file changed (defaults on failure),
 /// route, respond.
@@ -3597,7 +3678,36 @@ fn handle_connection(
         true,
         peer,
     ) {
-        Ok(request) => {
+        Ok((request, scope_protocol)) if scope::handles(&request.path) => {
+            let remote = peer;
+            let mut replaced = false;
+            // Legacy proxies forward JSON from unchecked peers but cannot send this header.
+            let response = if request.method == "POST" && !scope_protocol {
+                Response::forbidden(true)
+            } else {
+                scope::handle(
+                    &request,
+                    &state.config_path,
+                    &state.queue,
+                    remote,
+                    &mut replaced,
+                )
+            };
+            if request.method == "POST" || response.status >= 400 {
+                audit_scope_request(
+                    "freshcrab-api",
+                    Some(&request.path),
+                    remote,
+                    response.status,
+                );
+            }
+            if replaced {
+                *config_cache = ConfigCache::default();
+                config_cache.reload_if_stale(&state.config_path, config);
+            }
+            response
+        }
+        Ok((request, _)) => {
             if request.path == "/api/item/log" {
                 if stream.set_nonblocking(true).is_err() {
                     return;
@@ -3665,14 +3775,26 @@ fn handle_connection(
                 stream.peer_addr().ok(),
             )
         }
+
+        Err(ParseError::Forbidden) => Response::forbidden(true),
         Err(ParseError::Oversized(target)) => {
+            audit_scope_request(
+                "freshcrab-api",
+                target.as_deref(),
+                stream.peer_addr().ok(),
+                413,
+            );
             refused_request(stream, target.as_deref(), Response::payload_too_large(true))
         }
-        Err(ParseError::Malformed(target)) => {
+        Err(ParseError::Malformed(target) | ParseError::Incomplete(target)) => {
+            audit_scope_request(
+                "freshcrab-api",
+                target.as_deref(),
+                stream.peer_addr().ok(),
+                400,
+            );
             refused_request(stream, target.as_deref(), Response::bad_request(true))
         }
-        Err(ParseError::Incomplete) => Response::bad_request(true),
-        Err(ParseError::Forbidden) => Response::forbidden(true),
     };
     respond(stream, &response);
 }
@@ -8734,7 +8856,7 @@ mod tests {
         );
         assert_eq!(
             parse_request(b"GET / HTTP/1.1\r\nContent-Length: 5\r\n\r\nhel"),
-            Err(ParseError::Incomplete)
+            Err(ParseError::Incomplete(Some("/".into())))
         );
         assert_eq!(
             parse_request(b"GET / HTTP/1.1\r\nContent-Length: notanumber\r\n\r\n"),
@@ -8827,6 +8949,28 @@ mod tests {
     }
 
     #[test]
+    fn scope_reads_and_posts_require_a_local_host() {
+        // DNS rebinding: a loopback peer with an evil Host and
+        // no Origin must not read scope or reach the scope page.
+        for head in [
+            "GET /api/scope HTTP/1.1\r\nHost: evil.example\r\n\r\n",
+            "GET /api/scope HTTP/1.1\r\n\r\n",
+            "GET /scope HTTP/1.1\r\nHost: evil.example\r\n\r\n",
+            "POST /api/scope/preview HTTP/1.1\r\nHost: evil.example\r\nContent-Length: 0\r\n\r\n",
+            "GET /api/scope HTTP/1.1\r\nHost: localhost\r\nHost: evil.example\r\n\r\n",
+        ] {
+            assert!(parse_head(head.as_bytes(), false, None).is_err(), "{head}");
+        }
+        for head in [
+            "GET /api/scope HTTP/1.1\r\nHost: localhost:8080\r\n\r\n",
+            "GET /api/scope HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nOrigin: http://127.0.0.1:8080\r\n\r\n",
+            "GET /scope HTTP/1.1\r\nHost: [::1]:8080\r\nSec-Fetch-Site: none\r\n\r\n",
+        ] {
+            assert!(parse_head(head.as_bytes(), false, None).is_ok(), "{head}");
+        }
+    }
+
+    #[test]
     fn read_request_reads_a_head_and_body_one_byte_at_a_time() {
         let raw = b"GET /?q=a+b HTTP/1.1\r\nContent-Length: 3\r\n\r\nxyz";
         let mut reader = OneByteReader { bytes: raw, pos: 0 };
@@ -8835,6 +8979,48 @@ mod tests {
         assert_eq!(request.path, "/");
         assert_eq!(request.query, vec![("q".to_string(), "a b".to_string())]);
         assert_eq!(request.body, b"xyz");
+    }
+
+    #[test]
+    fn completed_head_limit_counts_the_terminator_but_not_the_body() {
+        let mut raw =
+            b"POST /api/scope/apply?opaque=secret HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\nX-Pad: "
+                .to_vec();
+        raw.resize(MAX_REQUEST_BYTES - 4, b'a');
+        raw.extend_from_slice(b"\r\n\r\ndata");
+        for split in [0, 7, MAX_REQUEST_BYTES - 2] {
+            let mut reader = raw[..split].chain(&raw[split..]);
+            let request =
+                read_request(&mut reader, Instant::now() + Duration::from_secs(5), None).unwrap();
+            assert_eq!(request.body, b"data");
+        }
+        raw.insert(MAX_REQUEST_BYTES - 4, b'a');
+        for split in [0, 7, MAX_REQUEST_BYTES - 2] {
+            let mut reader = raw[..split].chain(&raw[split..]);
+            assert_eq!(
+                read_request(&mut reader, Instant::now() + Duration::from_secs(5), None),
+                Err(ParseError::Oversized(Some("/api/scope/apply".into())))
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_header_encoding_preserves_only_a_valid_scope_post_line() {
+        for (line, target) in [
+            (
+                &b"POST /api/scope/preview?opaque=secret HTTP/1.1"[..],
+                Some("/api/scope/preview"),
+            ),
+            (b"POST /api/scope/preview?opaque=\xff HTTP/1.1", None),
+            (b"POST /api/scope/preview HTTP/9.9", None),
+            (b"POST /api/other HTTP/1.1", None),
+        ] {
+            let mut reader = line.chain(&b"\r\nX-Bad: \xff\r\n\r\n"[..]);
+            assert_eq!(
+                read_request(&mut reader, Instant::now() + Duration::from_secs(5), None),
+                Err(ParseError::Malformed(target.map(String::from)))
+            );
+        }
     }
 
     #[test]
@@ -8857,7 +9043,7 @@ mod tests {
         let mut reader = raw.as_slice();
         assert_eq!(
             read_request(&mut reader, Instant::now() - Duration::from_secs(1), None),
-            Err(ParseError::Incomplete)
+            Err(ParseError::Incomplete(None))
         );
     }
 
@@ -8893,7 +9079,7 @@ mod tests {
         client.write_all(b"GET / HTTP/1.1\r\n").unwrap();
         // Stall: hold the connection open, send nothing more.
         let (result, elapsed) = server.join().unwrap();
-        assert_eq!(result, Err(ParseError::Incomplete));
+        assert_eq!(result, Err(ParseError::Incomplete(None)));
         assert!(
             elapsed < Duration::from_secs(5),
             "stalled client held the read for {elapsed:?}"
@@ -8930,12 +9116,46 @@ mod tests {
     }
 
     #[test]
+    fn stalled_scope_headers_retain_only_a_complete_request_line() {
+        for (line, target) in [
+            (
+                "POST /api/scope/apply?opaque=secret HTTP/1.1\r\nX-Partial: secret",
+                Some("/api/scope/apply"),
+            ),
+            ("POST /api/scope/apply HTTP/1.1", None),
+        ] {
+            let mut reader = line
+                .as_bytes()
+                .chain(FailOnceReader::new(std::io::ErrorKind::TimedOut, b""));
+            assert_eq!(
+                read_request(&mut reader, Instant::now() + Duration::from_secs(5), None),
+                Err(ParseError::Incomplete(target.map(String::from)))
+            );
+        }
+    }
+
+    #[test]
+    fn stalled_scope_body_keeps_the_target_for_the_rejecting_listener() {
+        for kind in [std::io::ErrorKind::TimedOut, std::io::ErrorKind::WouldBlock] {
+            let head =
+                b"POST /api/scope/apply?opaque=secret HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\n{";
+            let mut reader = head.as_slice().chain(FailOnceReader::new(kind, b""));
+            assert_eq!(
+                read_request(&mut reader, Instant::now() + Duration::from_secs(5), None),
+                Err(ParseError::Incomplete(Some(
+                    "/api/scope/apply?opaque=secret".into()
+                )))
+            );
+        }
+    }
+
+    #[test]
     fn read_request_maps_a_timed_out_read_to_incomplete() {
         let mut reader =
             FailOnceReader::new(std::io::ErrorKind::TimedOut, b"GET / HTTP/1.1\r\n\r\n");
         assert_eq!(
             read_request(&mut reader, Instant::now() + Duration::from_secs(60), None),
-            Err(ParseError::Incomplete)
+            Err(ParseError::Incomplete(None))
         );
     }
 
@@ -8945,7 +9165,7 @@ mod tests {
             FailOnceReader::new(std::io::ErrorKind::WouldBlock, b"GET / HTTP/1.1\r\n\r\n");
         assert_eq!(
             read_request(&mut reader, Instant::now() + Duration::from_secs(60), None),
-            Err(ParseError::Incomplete)
+            Err(ParseError::Incomplete(None))
         );
     }
 

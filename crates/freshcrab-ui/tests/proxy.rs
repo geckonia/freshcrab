@@ -424,6 +424,100 @@ fn update_check_checks_the_browser_peer_before_proxying() {
         1
     );
     assert!(seen[0].as_bytes().ends_with(&request.body));
+    assert!(!seen[0].contains("X-Freshcrab-Scope"));
+}
+
+#[test]
+fn scope_edge_errors_are_audited_once() {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "scope_edge_refusals_and_lost_responses",
+            "--nocapture",
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stderr}");
+    assert!(!stderr.contains("secret"));
+    let lines: Vec<_> = stderr
+        .lines()
+        .filter(|line| line.starts_with("freshcrab-ui: /api/scope"))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "freshcrab-ui: /api/scope/preview from 127.0.0.1:12345: 415",
+            "freshcrab-ui: /api/scope/preview from 127.0.0.1:12345: 503",
+            "freshcrab-ui: /api/scope/apply from 127.0.0.1:12345: 415",
+            "freshcrab-ui: /api/scope/apply from 127.0.0.1:12345: 503",
+        ]
+    );
+}
+
+#[test]
+fn scope_edge_refusals_and_lost_responses() {
+    let (daemon, handle) = raw_daemon(vec![String::new(), String::new()]);
+    let mut server = UiServer::new(daemon);
+    for path in ["/api/scope/preview", "/api/scope/apply"] {
+        let mut request = get(path);
+        request.method = "POST".into();
+        request.query.push(("opaque".into(), "secret".into()));
+        request.body = b"{}".to_vec();
+        request.content_type = Some("text/plain".into());
+        assert_eq!(server.handle(&request, loopback()).status, 415);
+        request.content_type = Some("application/json".into());
+        let response = server.handle(&request, loopback());
+        assert_eq!(response.status, 503);
+        if path.ends_with("/apply") {
+            assert!(
+                String::from_utf8(response.body)
+                    .unwrap()
+                    .contains("may have been replaced")
+            );
+        }
+    }
+    handle.join().unwrap();
+}
+
+#[test]
+fn scope_protocol_is_set_only_for_authorized_posts() {
+    let (daemon, seen, handle) = canned_daemon(
+        vec![("/api/scope", 200, "application/json", "{}".into())],
+        3,
+    );
+    let mut server = UiServer::new(daemon);
+    for peer in [None, Some("192.0.2.1:1234".parse().unwrap())] {
+        for path in ["/api/scope", "/api/scope/preview", "/api/scope/apply"] {
+            for method in ["GET", "HEAD", "OPTIONS", "POST"] {
+                let mut request = get(path);
+                request.method = method.into();
+                assert_eq!(server.handle(&request, peer).status, 403, "{method} {path}");
+            }
+        }
+    }
+    assert_eq!(server.handle(&get("/api/scope"), loopback()).status, 200);
+    for action in ["preview", "apply"] {
+        let wire = format!(
+            "POST /api/scope/{action} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nX-Freshcrab-Scope: 1\r\nContent-Length: 2\r\n\r\n{{}}"
+        );
+        let request = freshcrab::api::read_request(
+            &mut wire.as_bytes(),
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+            loopback(),
+        )
+        .unwrap();
+        let remote = Some("192.0.2.1:1234".parse().unwrap());
+        assert_eq!(server.handle(&request, remote).status, 403);
+        assert_eq!(server.handle(&request, loopback()).status, 200);
+    }
+    handle.join().unwrap();
+    let seen = seen.lock().unwrap();
+    assert!(!seen[0].contains("X-Freshcrab-Scope"));
+    for post in &seen[1..] {
+        assert_eq!(post.matches("X-Freshcrab-Scope: 1\r\n").count(), 1);
+        assert!(!post.contains("Freshcrab-Update-Check"));
+    }
 }
 
 #[test]
@@ -455,7 +549,13 @@ fn worker_controls_forward_only_the_worker_protocol() {
 
 #[test]
 fn mutation_edge_refuses_non_loopback_and_wrong_content_type() {
-    for path in ["/api/decide", "/api/item/cancel", "/api/item/retry"] {
+    for path in [
+        "/api/decide",
+        "/api/item/cancel",
+        "/api/item/retry",
+        "/api/scope/preview",
+        "/api/scope/apply",
+    ] {
         assert_mutation_edge(path);
     }
 }

@@ -191,8 +191,13 @@ impl RawResponse {
     }
 
     fn render(&self) -> Vec<u8> {
+        let frame_policy = if self.content_type.starts_with("text/html") {
+            "X-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'\r\n"
+        } else {
+            ""
+        };
         let head = format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{frame_policy}Connection: close\r\n\r\n",
             self.status,
             self.reason,
             self.content_type,
@@ -234,14 +239,17 @@ fn daemon_request(
     if let Some(content_type) = content_type {
         head.push_str(&format!("Content-Type: {content_type}\r\n"));
     }
-    if authorized_mutation && target.split('?').next() == Some("/api/update-check") {
-        head.push_str("Freshcrab-Update-Check: v1\r\n");
-    } else if authorized_mutation
-        && freshcrab::api::is_worker_control(target.split('?').next().unwrap_or_default())
-    {
-        head.push_str(&format!(
-            "{WORKER_CONTROL_HEADER}: {WORKER_CONTROL_PROTOCOL}\r\n"
-        ));
+    if authorized_mutation {
+        match target.split('?').next() {
+            Some("/api/update-check") => head.push_str("Freshcrab-Update-Check: v1\r\n"),
+            Some("/api/scope/preview" | "/api/scope/apply") => {
+                head.push_str("X-Freshcrab-Scope: 1\r\n")
+            }
+            Some(path) if freshcrab::api::is_worker_control(path) => head.push_str(&format!(
+                "{WORKER_CONTROL_HEADER}: {WORKER_CONTROL_PROTOCOL}\r\n"
+            )),
+            _ => {}
+        }
     }
     head.push_str("\r\n");
     stream.write_all(head.as_bytes())?;
@@ -630,7 +638,7 @@ impl UiServer {
         }
         if !matches!(
             request.path.as_str(),
-            "/" | "/budget" | "/item" | "/activity"
+            "/" | "/budget" | "/item" | "/activity" | "/scope"
         ) {
             return RawResponse::from_response(&Response::not_found_route(false));
         }
@@ -758,6 +766,14 @@ impl UiServer {
     }
 
     fn proxy(&self, request: &HttpRequest, remote: Option<SocketAddr>) -> RawResponse {
+        let scope = matches!(
+            request.path.as_str(),
+            "/api/scope" | "/api/scope/preview" | "/api/scope/apply"
+        );
+        if scope && !mutation_authorized(remote) {
+            freshcrab::api::audit_scope_request("freshcrab-ui", Some(&request.path), remote, 403);
+            return RawResponse::from_response(&Response::forbidden(true));
+        }
         let mutation = request.method == "POST" && freshcrab::api::is_mutation_path(&request.path);
         if mutation {
             let remote_str = remote
@@ -771,10 +787,19 @@ impl UiServer {
                 return RawResponse::from_response(&Response::forbidden(true));
             }
             if !is_json_content_type(request.content_type.as_deref()) {
-                eprintln!(
-                    "freshcrab-ui: refused mutation {} from {remote_str} (content type is not application/json)",
-                    sanitize_for_log(&request.path)
-                );
+                if scope {
+                    freshcrab::api::audit_scope_request(
+                        "freshcrab-ui",
+                        Some(&request.path),
+                        remote,
+                        415,
+                    );
+                } else {
+                    eprintln!(
+                        "freshcrab-ui: refused mutation {} from {remote_str} (content type is not application/json)",
+                        sanitize_for_log(&request.path)
+                    );
+                }
                 return RawResponse::from_response(&Response::unsupported_media_type(true));
             }
         }
@@ -788,6 +813,20 @@ impl UiServer {
             mutation,
         ) {
             Ok(response) => response,
+            Err(_) if scope => {
+                freshcrab::api::audit_scope_request(
+                    "freshcrab-ui",
+                    Some(&request.path),
+                    remote,
+                    503,
+                );
+                let message = if mutation && request.path == "/api/scope/apply" {
+                    "No valid daemon response. The config file may have been replaced."
+                } else {
+                    "No valid daemon response."
+                };
+                RawResponse::from_response(&Response::service_unavailable(true, message))
+            }
             Err(e) => RawResponse::from_response(&Response::service_unavailable(
                 true,
                 &format!("daemon unreachable: {e}"),
@@ -891,13 +930,26 @@ fn handle_connection(stream: &mut TcpStream, server: &mut UiServer) {
     let peer = stream.peer_addr().ok();
     let response = match read_request(&mut DeadlineReader::new(stream, deadline), deadline, peer) {
         Ok(request) => server.handle(&request, stream.peer_addr().ok()),
-        Err(ParseError::Oversized(target)) => RawResponse::from_response(
-            &Response::payload_too_large(is_api_target(target.as_deref())),
-        ),
-        Err(ParseError::Malformed(target)) => {
+        Err(ParseError::Oversized(target)) => {
+            freshcrab::api::audit_scope_request(
+                "freshcrab-ui",
+                target.as_deref(),
+                stream.peer_addr().ok(),
+                413,
+            );
+            RawResponse::from_response(&Response::payload_too_large(is_api_target(
+                target.as_deref(),
+            )))
+        }
+        Err(ParseError::Malformed(target) | ParseError::Incomplete(target)) => {
+            freshcrab::api::audit_scope_request(
+                "freshcrab-ui",
+                target.as_deref(),
+                stream.peer_addr().ok(),
+                400,
+            );
             RawResponse::from_response(&Response::bad_request(is_api_target(target.as_deref())))
         }
-        Err(ParseError::Incomplete) => RawResponse::from_response(&Response::bad_request(false)),
         Err(ParseError::Forbidden) => RawResponse::from_response(&Response::forbidden(true)),
     };
     let _ = stream.write_all(&response.render());

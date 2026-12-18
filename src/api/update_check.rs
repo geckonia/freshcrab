@@ -169,7 +169,7 @@ mod tests {
             ),
             ("Sec-Fetch-Site: cross-site", false),
             (
-                "Sec-Fetch-Site: same-origin\r\nSec-Fetch-Site: same-origin",
+                "Sec-Fetch-Site: same-origin\r\nsec-fetch-site: same-origin",
                 false,
             ),
         ] {

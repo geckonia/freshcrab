@@ -1646,6 +1646,12 @@ impl DeclinedFiling {
     }
 }
 
+pub(crate) enum EntryScope<'a> {
+    Package,
+    Repository(&'a str, &'a ReviewRecord),
+    StaleFix,
+}
+
 /// One queued update.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QueueEntry {
@@ -1665,6 +1671,9 @@ pub struct QueueEntry {
     /// The collector that confirmed the upstream version.
     #[serde(default)]
     pub source: String,
+    /// The same review reference can be rebound while its old fix is queued.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix_work_origin: Option<String>,
     pub status: String,
     /// The distribution this update is for.
     #[serde(default)]
@@ -2148,6 +2157,7 @@ impl QueueEntry {
             factory_version: factory_version.to_string(),
             upstream_version: upstream_version.to_string(),
             source: source.to_string(),
+            fix_work_origin: None,
             status: "pending".to_string(),
             target: target.clone(),
             kind,
@@ -3810,6 +3820,20 @@ impl Queue {
         self.merge_disk_state().map(|(merged, _)| merged)
     }
 
+    // Only entries and reviews mirror the daemon merge; preview must not advance its save baseline.
+    pub(crate) fn merged_scope_view(&self, disk: &StatusQueue) -> Result<StatusQueue, QueueError> {
+        let mut view = Self::empty(&self.path, None);
+        view.entries.clone_from(&self.entries);
+        view.reviews.clone_from(&self.reviews);
+        view.loaded_entries.clone_from(&self.loaded_entries);
+        view.loaded_reviews.clone_from(&self.loaded_reviews);
+        view.merge_baselines.clone_from(&self.merge_baselines);
+        view.entry_locks_taken.clone_from(&self.entry_locks_taken);
+        view.record_locks_taken.clone_from(&self.record_locks_taken);
+        view.merge_loaded_state(disk)?;
+        Ok(StatusQueue(view))
+    }
+
     fn merge_disk_state(&mut self) -> Result<(bool, Option<String>), QueueError> {
         // One read: this text is both the existence check and the
         // parse input, so the merge can never approve one version of
@@ -4090,6 +4114,7 @@ impl Queue {
                 merged = true;
             }
         }
+
         Ok(merged)
     }
 
@@ -5798,6 +5823,7 @@ impl Queue {
             existing.factory_version = entry.factory_version;
             existing.upstream_version = entry.upstream_version;
             existing.source = entry.source;
+            existing.fix_work_origin = entry.fix_work_origin;
             existing.target = entry.target;
             existing.kind = entry.kind;
             // The refresh carries the incoming identity: a Hotfix
@@ -5953,33 +5979,269 @@ impl Queue {
         now: u64,
         urgent_cap: usize,
     ) -> Vec<&QueueEntry> {
+        self.pending_in_scope(config, now, urgent_cap, None)
+    }
+
+    pub(crate) fn entry_scope(&self, entry: &QueueEntry) -> EntryScope<'_> {
+        if entry.kind == UpdateKind::Hotfix {
+            let record = self.find_review(&entry.instance, &entry.source);
+            // Legacy fixes remain review work even if their review disappeared.
+            if entry.fix_work_origin.is_some()
+                || record.is_some()
+                || entry.source.starts_with("obs:")
+                || entry.source.starts_with("gitea:")
+                || entry.source.starts_with("github:")
+                || entry.source.starts_with("gitlab:")
+            {
+                return record
+                    .and_then(|r| {
+                        r.routed_fix_target(entry)
+                            .map(|target| EntryScope::Repository(target, r))
+                    })
+                    .unwrap_or(EntryScope::StaleFix);
+            }
+        }
+        EntryScope::Package
+    }
+
+    pub(crate) fn watches_entry(
+        &self,
+        config: &crate::config::Config,
+        entry: &QueueEntry,
+        membership: Option<&BTreeSet<String>>,
+    ) -> bool {
+        self.watches_entry_with_gateway(config, entry, membership, None)
+    }
+
+    pub(crate) fn watches_entry_with_gateway(
+        &self,
+        config: &crate::config::Config,
+        entry: &QueueEntry,
+        membership: Option<&BTreeSet<String>>,
+        gateway: Option<&dyn crate::obs_gateway::ObsGateway>,
+    ) -> bool {
+        use crate::factory::FACTORY_PROJECT;
+        let member = |name: &str| membership.is_none_or(|names| names.contains(name));
+        let (target, record) = match self.entry_scope(entry) {
+            EntryScope::Package => return member(&entry.package) && config.watched(&entry.package),
+            EntryScope::StaleFix => return false,
+            EntryScope::Repository(target, record) => (target, record),
+        };
+        if record.backend != "obs" {
+            // Bound fix work admits on its package: maintained
+            // or CLI membership of the repository basename, the
+            // bare package, or the full repository selector.
+            // Exclusions on either name still win.
+            return member(crate::ident::last_segment_package(target))
+                && config.repository_in_scope(target, Some(&entry.package));
+        }
+        let Some(gateway) = gateway else {
+            // Offline selection binds the bare package to this
+            // already-routed repository; the live gateway check
+            // below still verifies the OBS mapping at dispatch.
+            return member(&entry.package)
+                && config.repository_in_scope(target, Some(&entry.package));
+        };
+        let Some((project, package)) = crate::ident::split_repository(ForgeKind::Obs, target)
+        else {
+            return false;
+        };
+        if package != entry.package
+            || config.exclusions.contains(&entry.package)
+            || membership.is_some_and(BTreeSet::is_empty)
+            || crate::error::auth_rejection_noted()
+            || !gateway
+                .resolve_instance(&entry.instance)
+                .is_ok_and(|instance| {
+                    instance.is_default
+                        && geectl::auth::same_api_url(&instance.url, &record.instance_url)
+                            .unwrap_or(false)
+                })
+        {
+            return false;
+        }
+        // Cheap impossibility check before any live OBS read:
+        // an alias destination can only match a bare package
+        // selector, so a qualified-only list that does not name
+        // this repository admits nothing here.
+        if !config.packages.is_empty()
+            && !config.packages.iter().any(|p| p == target)
+            && !config.packages.iter().any(|p| !p.contains('/'))
+        {
+            return false;
+        }
+        let view = match gateway.for_instance(&entry.instance) {
+            Ok(view) => view,
+            Err(e) => {
+                eprintln!(
+                    "scope: {}: OBS gateway unavailable for {}: {e}; deferring",
+                    entry.package, target
+                );
+                return false;
+            }
+        };
+        let destinations = match view.factory_packages_for_devel(project, package) {
+            Ok(destinations) => destinations,
+            Err(e) => {
+                eprintln!(
+                    "scope: {}: Factory destinations for {} unreadable: {e}; deferring",
+                    entry.package, target
+                );
+                return false;
+            }
+        };
+        // Reverse search can omit an implicit same-name destination.
+        let same = match view.devel_project(FACTORY_PROJECT, package) {
+            Ok(Some((p, n))) => p == project && n == package,
+            Ok(None) => false,
+            Err(e) if e.kind() == ErrorKind::NotFound => false,
+            Err(e) => {
+                eprintln!(
+                    "scope: {}: devel mapping for {} unreadable: {e}; deferring",
+                    entry.package, target
+                );
+                return false;
+            }
+        };
+        let allowed = |name| member(name) && config.repository_in_scope(target, Some(name));
+        // A new package has no Factory destination and no
+        // confirmed same-name mapping yet: the forward leg
+        // resolves that shape as unconfirmed, so bound fix work
+        // admits on the selector alone. A recorded destination
+        // under another name is a rename, not a new package.
+        let previously_renamed = [
+            record.forward_factory_package.as_deref(),
+            record.testing_factory_package.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|name| name != package);
+        match destinations.as_slice() {
+            [] => allowed(package) && (same || !previously_renamed),
+            [name] if name == package => same && allowed(package),
+            [name] if !same && allowed(name) => {
+                matches!(view.devel_project(FACTORY_PROJECT, name), Ok(Some((p, n))) if p == project && n == package)
+            }
+            _ => false,
+        }
+    }
+
+    fn legacy_fix_review_mut(&mut self, instance: &str, source: &str) -> Option<&mut ReviewRecord> {
+        if !instance.is_empty() {
+            return self.find_review_mut(instance, source);
+        }
+        // Unlabelled work predates instance stamps. Never release a colliding grade.
+        let mut matches = self.reviews.iter_mut().filter(|r| r.reference == source);
+        let record = matches.next()?;
+        matches.next().is_none().then_some(record)
+    }
+
+    pub(crate) fn escalate_stale_fixes(&mut self, dry_run: &DryRun) -> Result<usize, QueueError> {
+        let stale: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|entry| {
+                entry.status == "pending"
+                    && entry.lock.is_none()
+                    && entry.spawn_record.is_none()
+                    && matches!(self.entry_scope(entry), EntryScope::StaleFix)
+            })
+            .map(|entry| {
+                (
+                    entry.package.clone(),
+                    entry.instance.clone(),
+                    entry
+                        .fix_work_origin
+                        .is_none()
+                        .then(|| entry.source.clone()),
+                    entry.action_intent.clone(),
+                )
+            })
+            .collect();
+        for (package, instance, legacy, intent) in &stale {
+            let reason =
+                "Hotfix review provenance missing or stale; recheck the review before retrying";
+            if let Some(intent) = intent {
+                // Escalation consumes the intent. Keep the routed grade: the action may have landed.
+                self.escalate_for(
+                    package,
+                    instance,
+                    &format!("{reason}; unreconciled action intent: {intent}"),
+                    dry_run,
+                )?;
+                continue;
+            }
+            self.escalate_for(package, instance, reason, dry_run)?;
+            if dry_run.live()
+                && let Some(record) = legacy
+                    .as_ref()
+                    .and_then(|source| self.legacy_fix_review_mut(instance, source))
+                && record.routed_grade_target(package).is_some()
+            {
+                record.fix_work_routed_key = None;
+            }
+        }
+        Ok(stale.len())
+    }
+
+    pub(crate) fn pending_in_scope(
+        &self,
+        config: &crate::config::Config,
+        now: u64,
+        urgent_cap: usize,
+        membership: Option<&BTreeSet<String>>,
+    ) -> Vec<&QueueEntry> {
+        self.pending_matching(config, now, urgent_cap, |entry| {
+            self.watches_entry(config, entry, membership)
+        })
+    }
+
+    pub(crate) fn pending_matching(
+        &self,
+        config: &crate::config::Config,
+        now: u64,
+        urgent_cap: usize,
+        eligible: impl Fn(&QueueEntry) -> bool,
+    ) -> Vec<&QueueEntry> {
+        self.pending_matching_bounded(config, now, urgent_cap, usize::MAX, usize::MAX, eligible)
+            .0
+    }
+
+    /// `pending_matching` with a bound on eligibility
+    /// evaluations: the dispatcher's eligibility check can do
+    /// live OBS reads, so evaluating every pending entry each
+    /// cycle is unbounded work. Evaluation runs in scan order
+    /// (urgent head, rotated Routine tail, urgent tail) and
+    /// stops at `max_evaluated` evaluations or `max_eligible`
+    /// eligible entries. Returns the eligible entries in scan
+    /// order and the last Routine package evaluated, so the
+    /// caller can advance the scan cursor past an ineligible
+    /// prefix instead of re-evaluating it every cycle.
+    pub(crate) fn pending_matching_bounded(
+        &self,
+        config: &crate::config::Config,
+        now: u64,
+        urgent_cap: usize,
+        max_evaluated: usize,
+        max_eligible: usize,
+        eligible: impl Fn(&QueueEntry) -> bool,
+    ) -> (Vec<&QueueEntry>, Option<String>) {
         // A zero cap would invert urgency: every urgent entry
         // would trail Routine (see the split below). The only
         // caller passes a batch size clamped to at least 1;
         // clamp here too so a future zero-cap caller cannot
         // invert.
         let urgent_cap = urgent_cap.max(1);
-        let pending = self.pending_prioritized(config, now);
-        let (urgent, routine): (Vec<&QueueEntry>, Vec<&QueueEntry>) =
-            pending.into_iter().partition(|e| {
-                config
-                    .effective_priority(&e.package, e.kind.default_priority())
-                    .rank()
-                    < Priority::Routine.rank()
-            });
-        // Cap the urgent prefix per scan at `urgent_cap` (the
-        // dispatcher batch size): the urgent entries past the
-        // cap go behind the rotated Routine tail, so a persistent
-        // urgent skip prefix cannot occupy the whole scan bound
-        // and starve Routine work. Urgent entries still lead
-        // while they dispatch.
-        let (urgent_head, urgent_tail): (Vec<&QueueEntry>, Vec<&QueueEntry>) =
-            if urgent.len() > urgent_cap {
-                let (head, tail) = urgent.split_at(urgent_cap);
-                (head.to_vec(), tail.to_vec())
-            } else {
-                (urgent, Vec::new())
-            };
+        let is_urgent = |e: &QueueEntry| {
+            config
+                .effective_priority(&e.package, e.kind.default_priority())
+                .rank()
+                < Priority::Routine.rank()
+        };
+        let (urgent, routine): (Vec<&QueueEntry>, Vec<&QueueEntry>) = self
+            .pending_prioritized(config, now)
+            .into_iter()
+            .partition(|e| is_urgent(e));
         let rotated = match &self.scan_cursor {
             Some(cursor) => match routine.iter().position(|e| &e.package == cursor) {
                 Some(pos) => {
@@ -5991,11 +6253,60 @@ impl Queue {
             },
             None => routine,
         };
-        urgent_head
-            .into_iter()
-            .chain(rotated)
-            .chain(urgent_tail)
-            .collect()
+        let mut evaluated = 0usize;
+        let mut last_routine: Option<String> = None;
+        let mut urgent_head: Vec<&QueueEntry> = Vec::new();
+        let mut urgent_tail: Vec<&QueueEntry> = Vec::new();
+        let mut routine_eligible: Vec<&QueueEntry> = Vec::new();
+        let mut urgent_iter = urgent.into_iter();
+        // Urgent head first: evaluate until the cap fills.
+        for entry in urgent_iter.by_ref() {
+            if evaluated >= max_evaluated
+                || urgent_head.len() >= urgent_cap
+                || urgent_head.len() >= max_eligible
+            {
+                // Put the unevaluated urgent entry back at the
+                // head of the tail scan below.
+                urgent_tail.push(entry);
+                break;
+            }
+            evaluated += 1;
+            if eligible(entry) {
+                urgent_head.push(entry);
+            }
+        }
+        // Rotated Routine tail next.
+        for entry in rotated {
+            if evaluated >= max_evaluated
+                || urgent_head.len() + routine_eligible.len() >= max_eligible
+            {
+                break;
+            }
+            evaluated += 1;
+            last_routine = Some(entry.package.clone());
+            if eligible(entry) {
+                routine_eligible.push(entry);
+            }
+        }
+        // Remaining urgent entries trail the Routine tail.
+        let tail_candidates: Vec<&QueueEntry> =
+            urgent_tail.into_iter().chain(urgent_iter).collect();
+        let mut tail_eligible: Vec<&QueueEntry> = Vec::new();
+        for entry in tail_candidates {
+            if evaluated >= max_evaluated
+                || urgent_head.len() + routine_eligible.len() + tail_eligible.len() >= max_eligible
+            {
+                break;
+            }
+            evaluated += 1;
+            if eligible(entry) {
+                tail_eligible.push(entry);
+            }
+        }
+        let mut result = urgent_head;
+        result.extend(routine_eligible);
+        result.extend(tail_eligible);
+        (result, last_routine)
     }
 
     /// The dispatch scan cursor: the package the last scan stopped
@@ -6231,6 +6542,21 @@ impl Queue {
                     .map(|(_, package)| package.to_string())
             })
             .collect()
+    }
+
+    pub(crate) fn learn_fix_pins(&mut self, pins: &std::collections::HashMap<String, String>) {
+        if pins.is_empty() {
+            return;
+        }
+        for entry in &mut self.entries {
+            if let Some(pinned) = entry
+                .fix_work_origin
+                .as_ref()
+                .and_then(|origin| pins.get(origin))
+            {
+                entry.fix_work_origin = Some(pinned.clone());
+            }
+        }
     }
 
     /// The review records, mutably. The review queue
@@ -13119,6 +13445,118 @@ mod tests {
         let entry = q.find("qux").unwrap();
         assert!(entry.pending_filing.is_some());
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn legacy_maintenance_forge_orphans_never_dispatch() {
+        for source in ["github:owner/foo#42", "gitlab:group/sub/foo!42"] {
+            let mut q = Queue::open(&tmp_path()).unwrap();
+            let entry =
+                QueueEntry::new("foo", "", "", source, &Target::Factory, UpdateKind::Hotfix);
+            q.add(entry, DedupChecks::none(), &live()).unwrap();
+            let cfg = crate::config::Config {
+                packages: vec!["foo".into()],
+                ..Default::default()
+            };
+            assert!(q.pending_in_scope(&cfg, 0, 1, None).is_empty());
+            assert_eq!(q.escalate_stale_fixes(&live()).unwrap(), 1);
+            assert_eq!(q.find("foo").unwrap().status, "escalated");
+        }
+    }
+
+    #[test]
+    fn stale_fix_preserves_a_revoked_workers_collect_path() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let mut q = crate::test_support::tmp_queue(dir.path());
+        let handover = write_test_handover(dir.path(), "run-1.json", "run-1", "revoked");
+        fs::write(dir.path().join("work/run-1/completion.json"), "{}").unwrap();
+        let entry = QueueEntry::new(
+            "foo",
+            "",
+            "",
+            "obs:42",
+            &Target::Factory,
+            UpdateKind::Hotfix,
+        );
+        q.add(entry, DedupChecks::none(), &live()).unwrap();
+        q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new_muse(
+                "run-1",
+                handover.to_str().unwrap(),
+                dir.path().to_str().unwrap(),
+            ),
+            &live(),
+        )
+        .unwrap();
+        assert_eq!(q.reclaimable_entries(4601).count(), 1);
+        q.reclaim_stale(4601, &live(), &|_| crate::config::DEFAULT_CLAIM_WINDOW_SECS)
+            .unwrap();
+        q.unlock_entry("foo", &live()).unwrap();
+        for attested in [false, true] {
+            if attested {
+                write_test_handover(dir.path(), "run-1.json", "run-1", "completed");
+            }
+            let entry = q.find("foo").unwrap();
+            assert!(entry.lock.is_none() && entry.spawn_record.is_some());
+            assert_eq!(entry.status, "pending");
+            assert!(matches!(q.entry_scope(entry), EntryScope::StaleFix));
+            assert_eq!(q.escalate_stale_fixes(&live()).unwrap(), 0);
+            let entry = q.find("foo").unwrap();
+            assert!(entry.spawn_record.is_some());
+            assert_eq!(entry.muse_spawn_finished(), attested);
+        }
+    }
+
+    #[test]
+    fn stale_fix_escalates_residual_intent_only_after_unlock() {
+        let mut q = Queue::open(&tmp_path()).unwrap();
+        let mut entry = QueueEntry::new(
+            "foo",
+            "",
+            "",
+            "obs:42",
+            &Target::Factory,
+            UpdateKind::Hotfix,
+        );
+        entry.fix_work_origin = Some("old".into());
+        entry.pending_filing = Some(pending_filing());
+        q.add(entry, DedupChecks::none(), &live()).unwrap();
+        q.lock_entry("foo", "submitter", now_unix(), &live())
+            .unwrap();
+        q.record_action_intent("foo", "file SR for foo", &live())
+            .unwrap();
+        assert_eq!(q.escalate_stale_fixes(&live()).unwrap(), 0);
+        q.unlock_entry("foo", &live()).unwrap();
+        assert!(q.find("foo").unwrap().action_intent.is_some());
+        assert_eq!(q.escalate_stale_fixes(&live()).unwrap(), 1);
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        assert!(entry.action_intent.is_none());
+        assert!(entry.pending_filing.is_none());
+    }
+
+    #[test]
+    fn stale_fix_with_deferred_filing_escalates() {
+        let mut q = Queue::open(&tmp_path()).unwrap();
+        let mut entry = QueueEntry::new(
+            "foo",
+            "",
+            "",
+            "obs:42",
+            &Target::Factory,
+            UpdateKind::Hotfix,
+        );
+        entry.fix_work_origin = Some("old".into());
+        entry.pending_filing = Some(pending_filing());
+        q.add(entry, DedupChecks::none(), &live()).unwrap();
+        assert!(q.find("foo").unwrap().pending_filing.is_some());
+        assert_eq!(q.escalate_stale_fixes(&live()).unwrap(), 1);
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        assert!(entry.pending_filing.is_none());
     }
 
     #[test]
@@ -24793,6 +25231,24 @@ third"
         );
     }
 
+    #[test]
+    fn preview_follows_replacement_after_provisional_reclaim() {
+        for failed in [false, true] {
+            let (mut daemon, mut cli) = competing_requeue("old-worker", false, RECLAIM_AFTER_SECS);
+            daemon.entries[0].cves.push("CVE-2026-1234".into());
+            if failed {
+                fail_after_claim_merge(&mut daemon);
+            }
+            complete_replacement(&mut cli, "blocked");
+            let preview = daemon
+                .merged_scope_view(&StatusQueue::open(&daemon.path).unwrap())
+                .unwrap();
+            daemon.save(&live()).unwrap();
+            assert_eq!(daemon.find("foo").unwrap().status, "blocked");
+            assert_eq!(preview.find("foo").unwrap().status, "blocked");
+        }
+    }
+
     fn assert_replacement_completion(fail_first_write: bool) {
         use crate::outcomes::Run;
         for (phase, status, result) in [
@@ -27235,6 +27691,37 @@ third"
         let q = Queue::open(&path).unwrap();
         assert_eq!(q.scan_cursor(), Some("ccc"));
         assert_eq!(order(&q, &config), vec!["ddd", "aaa", "bbb", "ccc"]);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn pending_matching_bounded_limits_evaluations_and_advances_past_prefix() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        for name in ["aaa", "bbb", "ccc", "ddd", "eee"] {
+            add_entry(&mut q, name, UpdateKind::Routine);
+        }
+        let config = crate::config::Config::default();
+        let calls = std::cell::Cell::new(0usize);
+        let (batch, last) = q.pending_matching_bounded(&config, 0, 1, 2, 2, |entry| {
+            calls.set(calls.get() + 1);
+            entry.package == "eee"
+        });
+        assert!(batch.is_empty());
+        assert_eq!(calls.get(), 2);
+        assert_eq!(last.as_deref(), Some("bbb"));
+        // Advancing the cursor past the evaluated prefix lets
+        // the next scan reach the eligible tail.
+        q.set_scan_cursor(last);
+        let (batch, _) =
+            q.pending_matching_bounded(&config, 0, 1, 2, 2, |entry| entry.package == "eee");
+        assert!(batch.is_empty());
+        q.set_scan_cursor(Some("ddd".to_string()));
+        let (batch, _) =
+            q.pending_matching_bounded(&config, 0, 1, 2, 2, |entry| entry.package == "eee");
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].package, "eee");
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
