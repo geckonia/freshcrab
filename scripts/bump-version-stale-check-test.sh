@@ -1,26 +1,33 @@
 #!/usr/bin/env bash
 # Regression tests for the stale-version check in scripts/bump-version.sh.
 #
-# The published image tag `ghcr.io/geckonia/freshcrab:v<old>` is exempt
-# from the check only as an exact reference; a suffixed tag, a second
-# stale occurrence on the same line, and a binary hit still fail the
-# check (fail-closed), while two or three exact tags on one line pass.
-# A fail case must show the diagnostic for the branch it pins — the
-# binary case requires the binary-specific one, so a generic stale
-# rejection cannot count as its success — and a passing bump must move
-# the three manifests, the lock entries and the man-page version, so a no-op exit 0
-# cannot count as success. Each case runs the real script end to end in a
-# scratch git repo with a stub `cargo` on PATH: the stub applies the
-# version already written to Cargo.toml to all lock entries and emits a
-# regenerated man page, so the script reaches the stale check without
-# a network fetch or a real build. The bumped fixture also exercises
-# the release workflow's exact staging and stray-file allowlist lines
-# (extracted from .github/workflows/release.yml, so the test cannot
-# drift from the workflow it pins), and a member lagging the root —
-# the integration order where a root bump lands beside a member that
-# has not moved yet — must synchronize instead of failing the bump's
-# diff guard. A member already at the target stays put; one past it
-# refuses the downgrade.
+# [workspace.package] in Cargo.toml is the single source of the
+# release version and every manifest inherits it, so a bump moves
+# that one line, the lock entries and the man-page version. The docs
+# name the published image with the placeholder tag
+# `ghcr.io/geckonia/freshcrab:vX.Y.Z`, never a concrete copy. The
+# published image tag `ghcr.io/geckonia/freshcrab:v<old>` is exempt
+# from the stale check only as an exact reference; a suffixed tag, a
+# second stale occurrence on the same line, and a binary hit still
+# fail the check (fail-closed), while two or three exact tags on one
+# line pass. A fail case must show the diagnostic for the branch it
+# pins — the binary case requires the binary-specific one, so a
+# generic stale rejection cannot count as its success — and a passing
+# bump must move the workspace line, the lock entries and the
+# man-page version while the member manifests stay put, so a no-op
+# exit 0 cannot count as success. Each case runs the real script end
+# to end in a scratch git repo with a stub `cargo` on PATH: the stub
+# applies the workspace version already written to Cargo.toml to all
+# lock entries and emits a regenerated man page, so the script
+# reaches the stale check without a network fetch or a real build.
+# The bumped fixture also exercises the release workflow's exact
+# staging and stray-file allowlist lines (extracted from
+# .github/workflows/release.yml, so the test cannot drift from the
+# workflow it pins), and a lock entry lagging the workspace version
+# must synchronize instead of failing the bump's diff guard. A
+# manifest carrying a literal version instead of inheriting fails
+# closed in both the bump and the workspace-version check, and a
+# missing workspace version fails closed too.
 #
 # The fixtures use the synthetic version 9.9.9, not the repo's own:
 # this file lives in the tree the real bump greps, so fixture literals
@@ -43,11 +50,11 @@ failures=0
 mkdir -p "${TMP}/bin"
 cat > "${TMP}/bin/cargo" <<'STUB_EOF'
 #!/usr/bin/env bash
-# Applies the [package] version already written to Cargo.toml to
+# Applies the [workspace.package] version already written to Cargo.toml to
 # all lock entries (`update`), or emits a regenerated man page
 # (`run`). Anything else is a harness bug, not a bump.
 set -euo pipefail
-new="$(sed -n '/^\[package\]/,/^\[/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.toml | head -1)"
+new="$(sed -n '/^\[workspace\.package\]/,/^\[/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.toml | head -1)"
 case "$1" in
   update)
     tmp="$(mktemp)"
@@ -68,30 +75,38 @@ esac
 STUB_EOF
 chmod +x "${TMP}/bin/cargo"
 
-# make_fixture DIR — a scratch repo at version 9.9.9 whose docs carry
-# the exact published image tag in both forms the real docs use (a
-# `podman pull` line ending at the tag, and a continuation line with
-# the tag followed by a space and a backslash).
+# make_fixture DIR — a scratch repo at workspace version 9.9.9 whose
+# docs carry the placeholder image tag in both forms the real docs
+# use (a `podman pull` line ending at the tag, and a continuation
+# line with the tag followed by a space and a backslash).
 make_fixture() {
   local dir="$1"
   mkdir -p "$dir/scripts" "$dir/man" "$dir/docs" "$dir/crates/freshcrab-api" "$dir/crates/freshcrab-ui"
   cp "${BUMP}" "$dir/scripts/bump-version.sh"
   cat > "$dir/Cargo.toml" <<'EOF'
+[workspace]
+members = ["crates/freshcrab-api", "crates/freshcrab-ui"]
+default-members = ["."]
+resolver = "2"
+
+[workspace.package]
+version = "9.9.9" # workspace version
+
 [package]
 name = "freshcrab"
-version = "9.9.9" # root version
+version.workspace = true
 edition = "2021"
 EOF
   cat > "$dir/crates/freshcrab-api/Cargo.toml" <<'EOF'
 [package]
 name = "freshcrab-api"
-version = "9.9.9" # member version
+version.workspace = true
 edition = "2021"
 EOF
   cat > "$dir/crates/freshcrab-ui/Cargo.toml" <<'EOF'
 [package]
 name = "freshcrab-ui"
-version = "9.9.9" # member version
+version.workspace = true
 edition = "2021"
 EOF
   cat > "$dir/Cargo.lock" <<'EOF'
@@ -113,13 +128,13 @@ version = "9.9.9"
 EOF
   printf '.TH FRESHCRAB 1 "" "freshcrab 9.9.9"\n' > "$dir/man/freshcrab.1"
   cat > "$dir/README.md" <<'EOF'
-podman pull ghcr.io/geckonia/freshcrab:v9.9.9
-  ghcr.io/geckonia/freshcrab:v9.9.9 \
+podman pull ghcr.io/geckonia/freshcrab:vX.Y.Z
+  ghcr.io/geckonia/freshcrab:vX.Y.Z \
     --some-flag
 EOF
   cat > "$dir/docs/runbook.md" <<'EOF'
-podman pull ghcr.io/geckonia/freshcrab:v9.9.9
-  ghcr.io/geckonia/freshcrab:v9.9.9 \
+podman pull ghcr.io/geckonia/freshcrab:vX.Y.Z
+  ghcr.io/geckonia/freshcrab:vX.Y.Z \
     --some-flag
 EOF
   (cd "$dir" && git init -q -b main && git add -A \
@@ -166,28 +181,31 @@ run_case() {
   failures=1
 }
 
-# assert_bumped DIR — a successful bump moved all five version
-# surfaces to 9.9.10: the three manifests, the lock entries, and
-# the man page.
+# assert_bumped DIR — a successful bump moved every version surface
+# to 9.9.10: the workspace line, the lock entries, and the man page,
+# while the member manifests still inherit and carry no literal.
 # Exit 0 alone would also pass for a script that did nothing.
 assert_bumped() {
   local dir="$1"
-  local manifest api_manifest ui_manifest locked api_locked ui_locked
-  manifest=$(sed -n '/^\[package\]/,/^\[/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$dir/Cargo.toml" | head -1)
-  api_manifest=$(sed -n '/^\[package\]/,/^\[/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$dir/crates/freshcrab-api/Cargo.toml" | head -1)
+  local manifest locked api_locked ui_locked
+  manifest=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$dir/Cargo.toml" | head -1)
   locked=$(sed -n '/^[[:space:]]*name[[:space:]]*=[[:space:]]*"freshcrab"$/,/^[[:space:]]*version[[:space:]]*=/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$dir/Cargo.lock" | head -1)
   api_locked=$(sed -n '/^[[:space:]]*name[[:space:]]*=[[:space:]]*"freshcrab-api"$/,/^[[:space:]]*version[[:space:]]*=/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$dir/Cargo.lock" | head -1)
-  ui_manifest=$(sed -n '/^\[package\]/,/^\[/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$dir/crates/freshcrab-ui/Cargo.toml" | head -1)
   ui_locked=$(sed -n '/^[[:space:]]*name[[:space:]]*=[[:space:]]*"freshcrab-ui"$/,/^[[:space:]]*version[[:space:]]*=/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$dir/Cargo.lock" | head -1)
-  if [ "$manifest" != "9.9.10" ] || [ "$api_manifest" != "9.9.10" ] || [ "$ui_manifest" != "9.9.10" ] || [ "$locked" != "9.9.10" ] || [ "$api_locked" != "9.9.10" ] || [ "$ui_locked" != "9.9.10" ]; then
-    echo "FAIL: bumped versions wrong (Cargo.toml=$manifest crates/freshcrab-api/Cargo.toml=$api_manifest crates/freshcrab-ui/Cargo.toml=$ui_manifest Cargo.lock=$locked/$api_locked/$ui_locked, expected 9.9.10)" >&2
+  if [ "$manifest" != "9.9.10" ] || [ "$locked" != "9.9.10" ] || [ "$api_locked" != "9.9.10" ] || [ "$ui_locked" != "9.9.10" ]; then
+    echo "FAIL: bumped versions wrong (Cargo.toml=$manifest Cargo.lock=$locked/$api_locked/$ui_locked, expected 9.9.10)" >&2
     failures=1
     return
   fi
-  if ! grep -F -q 'version = "9.9.10" # root version' "$dir/Cargo.toml" \
-    || ! grep -F -q 'version = "9.9.10" # member version' "$dir/crates/freshcrab-api/Cargo.toml" \
-    || ! grep -F -q 'version = "9.9.10" # member version' "$dir/crates/freshcrab-ui/Cargo.toml"; then
-    echo "FAIL: bump dropped a trailing version-line comment" >&2
+  if ! grep -F -q 'version = "9.9.10" # workspace version' "$dir/Cargo.toml"; then
+    echo "FAIL: bump dropped the trailing workspace version-line comment" >&2
+    failures=1
+    return
+  fi
+  if ! grep -F -q 'version.workspace = true' "$dir/Cargo.toml" \
+    || ! grep -F -q 'version.workspace = true' "$dir/crates/freshcrab-api/Cargo.toml" \
+    || ! grep -F -q 'version.workspace = true' "$dir/crates/freshcrab-ui/Cargo.toml"; then
+    echo "FAIL: a manifest stopped inheriting the workspace version" >&2
     failures=1
     return
   fi
@@ -200,15 +218,15 @@ assert_bumped() {
   echo "ok: bumped surfaces carry 9.9.10"
 }
 
-# assert_workspace_version DIR EXPECTED — the shared lockstep check
-# prints EXPECTED in the fixture, or fails showing the divergence
-# diagnostic when EXPECTED is "diverge".
+# assert_workspace_version DIR EXPECTED — the shared workspace check
+# prints EXPECTED in the fixture, or fails showing the
+# does-not-inherit diagnostic when EXPECTED is "diverge".
 assert_workspace_version() {
   local dir="$1" expect="$2" rc=0 out
   out=$(cd "$dir" && bash "$WORKSPACE_VERSION" 2>&1) || rc=$?
   if [ "$expect" = diverge ]; then
     case "$out" in
-      *"workspace versions diverge"*) ;;
+      *"does not inherit the workspace version"*) ;;
       *) rc=0 ;;
     esac
     if [ "$rc" -ne 0 ]; then
@@ -228,16 +246,15 @@ assert_workspace_version() {
 }
 
 # assert_released_decision DIR RELEASED EXPECTED — the post-release
-# current-version decision: bump when the root still carries the
-# released version (a lagging member synchronizes in the bump),
-# nothing when both surfaces moved past it, diverge when the root
-# moved but the member did not follow.
+# current-version decision: bump when the workspace still carries the
+# released version, nothing when it already moved past it, diverge
+# when a manifest carries a literal instead of inheriting.
 assert_released_decision() {
   local dir="$1" released="$2" expect="$3" rc=0 out
   out=$(cd "$dir" && bash "$WORKSPACE_VERSION" --released "$released" 2>&1) || rc=$?
   if [ "$expect" = diverge ]; then
     case "$out" in
-      *"workspace versions diverge"*) ;;
+      *"does not inherit the workspace version"*) ;;
       *) rc=0 ;;
     esac
     if [ "$rc" -ne 0 ]; then
@@ -258,8 +275,9 @@ assert_released_decision() {
 
 # assert_release_workflow_surfaces DIR — run the release workflow's
 # exact staging line and stray-file allowlist (extracted from
-# release.yml) against the bumped fixture: every version surface,
-# the member manifest included, stages, nothing is stray, and a
+# release.yml) against the bumped fixture: every version surface
+# stages (the member manifests carry no copy and do not move),
+# nothing is stray, and a
 # further unstaged change is still caught, so the allowlist cannot
 # pass vacuously.
 assert_release_workflow_surfaces() {
@@ -274,7 +292,7 @@ assert_release_workflow_surfaces() {
   (cd "$dir" && eval "$add_line")
   stray=$(cd "$dir" && eval "$stray_line" && printf '%s' "$stray")
   staged=$(cd "$dir" && git diff --cached --name-only | sort)
-  expected=$(printf 'Cargo.lock\nCargo.toml\ncrates/freshcrab-api/Cargo.toml\ncrates/freshcrab-ui/Cargo.toml\nman/freshcrab.1')
+  expected=$(printf 'Cargo.lock\nCargo.toml\nman/freshcrab.1')
   if [ -n "$stray" ] || [ "$staged" != "$expected" ]; then
     echo "FAIL: release workflow surfaces (stray=[${stray}] staged=[${staged}])" >&2
     failures=1
@@ -290,44 +308,43 @@ assert_release_workflow_surfaces() {
   echo "ok: release workflow stages every version surface and catches strays"
 }
 
-# The exact published tag in both docs passes: it points at the
-# current release and is not a stale version surface.
-dir="${TMP}/exact-tag"
+# The placeholder tag in both docs passes: it carries no version
+# copy, so there is nothing to go stale.
+dir="${TMP}/placeholder-tag"
 make_fixture "$dir"
-run_case "exact-tag passes" pass "$dir"
+run_case "placeholder tag passes" pass "$dir"
 assert_bumped "$dir"
 assert_workspace_version "$dir" 9.9.10
 assert_released_decision "$dir" 9.9.10 bump
 assert_released_decision "$dir" 9.9.9 nothing
 assert_release_workflow_surfaces "$dir"
 
-# A member lagging the root (root bump integrated beside an unmoved
-# member) synchronizes on the next bump instead of failing the diff
-# guard, and the lockstep check refuses the divergence until it does.
-dir="${TMP}/member-lags"
+# A lock entry lagging the workspace version (a workspace bump
+# integrated beside a lockfile that has not moved yet) synchronizes
+# on the next bump instead of failing the diff guard. The workspace
+# check reads the manifests only, so it still prints the workspace
+# version while the lock lags.
+dir="${TMP}/lock-lags"
 make_fixture "$dir"
-sed -i.bak 's/version = "9.9.9"/version = "9.9.8"/' "$dir/crates/freshcrab-api/Cargo.toml"
 sed -i.bak '/^name = "freshcrab-api"$/{n;s/^version = "9.9.9"/version = "9.9.8"/;}' "$dir/Cargo.lock"
-rm -f "$dir/crates/freshcrab-api/Cargo.toml.bak" "$dir/Cargo.lock.bak"
-plant "$dir" "member lags root"
-assert_workspace_version "$dir" diverge
+rm -f "$dir/Cargo.lock.bak"
+plant "$dir" "lock entry lags workspace"
+assert_workspace_version "$dir" 9.9.9
 assert_released_decision "$dir" 9.9.9 bump
-assert_released_decision "$dir" 9.9.8 diverge
-run_case "lagging member synchronizes" pass "$dir"
+run_case "lagging lock entry synchronizes" pass "$dir"
 assert_bumped "$dir"
 assert_workspace_version "$dir" 9.9.10
 
-# A stale reference to the lagging member's old version fails the
-# bump: every distinct surface old is stale-checked, not only the
-# root's.
-dir="${TMP}/member-lags-stale"
+# A stale reference to the lagging lock entry's old version fails
+# the bump: every distinct surface old is stale-checked, not only
+# the workspace version.
+dir="${TMP}/lock-lags-stale-ref"
 make_fixture "$dir"
-sed -i.bak 's/version = "9.9.9"/version = "9.9.8"/' "$dir/crates/freshcrab-api/Cargo.toml"
 sed -i.bak '/^name = "freshcrab-api"$/{n;s/^version = "9.9.9"/version = "9.9.8"/;}' "$dir/Cargo.lock"
-rm -f "$dir/crates/freshcrab-api/Cargo.toml.bak" "$dir/Cargo.lock.bak"
+rm -f "$dir/Cargo.lock.bak"
 printf 'pinned at 9.9.8\n' > "$dir/notes.md"
-plant "$dir" "member lags with stale reference"
-run_case "stale member-old reference fails" fail "$dir" "old version 9.9.8 still appears in"
+plant "$dir" "lock lags with stale reference"
+run_case "stale lock-old reference fails" fail "$dir" "old version 9.9.8 still appears in"
 
 # Same for a lock entry lagging the manifests.
 dir="${TMP}/lock-lags-stale"
@@ -339,40 +356,52 @@ plant "$dir" "lock lags with stale reference"
 run_case "stale lock-old reference fails" fail "$dir" "old version 9.9.7 still appears in"
 
 # The docs image-tag exception applies per old: an exact tag for the
-# lagging member's version in the docs passes, like the root's.
-dir="${TMP}/member-lags-doc-tag"
+# lagging lock entry's version in the docs passes, like the
+# workspace version's would.
+dir="${TMP}/lock-lags-doc-tag"
 make_fixture "$dir"
-sed -i.bak 's/version = "9.9.9"/version = "9.9.8"/' "$dir/crates/freshcrab-api/Cargo.toml"
 sed -i.bak '/^name = "freshcrab-api"$/{n;s/^version = "9.9.9"/version = "9.9.8"/;}' "$dir/Cargo.lock"
-rm -f "$dir/crates/freshcrab-api/Cargo.toml.bak" "$dir/Cargo.lock.bak"
+rm -f "$dir/Cargo.lock.bak"
 printf 'podman pull ghcr.io/geckonia/freshcrab:v9.9.8\n' >> "$dir/README.md"
-plant "$dir" "member lags with docs tag"
-run_case "docs tag for member old passes" pass "$dir"
+plant "$dir" "lock lags with docs tag"
+run_case "docs tag for lock old passes" pass "$dir"
 assert_bumped "$dir"
 
-# A member already at the target (member integrated beside an
-# unmoved root) stays put while the root and its lock entry move.
-dir="${TMP}/member-at-target"
+# A member carrying a literal version instead of inheriting fails
+# closed in the workspace check and the bump, before any edit: the
+# literal is a second copy the bump does not own, even when it
+# happens to equal the target.
+dir="${TMP}/member-literal"
 make_fixture "$dir"
-sed -i.bak 's/version = "9.9.9"/version = "9.9.10"/' "$dir/crates/freshcrab-api/Cargo.toml"
-sed -i.bak '/^name = "freshcrab-api"$/{n;s/^version = "9.9.9"/version = "9.9.10"/;}' "$dir/Cargo.lock"
-rm -f "$dir/crates/freshcrab-api/Cargo.toml.bak" "$dir/Cargo.lock.bak"
-plant "$dir" "member at target"
-run_case "member at target stays" pass "$dir"
-assert_bumped "$dir"
-
-# A member past the target refuses the downgrade before any edit.
-dir="${TMP}/member-ahead"
-make_fixture "$dir"
-sed -i.bak 's/version = "9.9.9"/version = "9.9.11"/' "$dir/crates/freshcrab-api/Cargo.toml"
-sed -i.bak '/^name = "freshcrab-api"$/{n;s/^version = "9.9.9"/version = "9.9.11"/;}' "$dir/Cargo.lock"
-rm -f "$dir/crates/freshcrab-api/Cargo.toml.bak" "$dir/Cargo.lock.bak"
-plant "$dir" "member ahead of target"
-run_case "member ahead refuses downgrade" fail "$dir" "refusing to downgrade crates/freshcrab-api/Cargo.toml from 9.9.11 to 9.9.10"
+sed -i.bak 's/version\.workspace = true/version = "9.9.10"/' "$dir/crates/freshcrab-api/Cargo.toml"
+rm -f "$dir/crates/freshcrab-api/Cargo.toml.bak"
+plant "$dir" "member carries a literal version"
+assert_workspace_version "$dir" diverge
+assert_released_decision "$dir" 9.9.9 diverge
+run_case "literal member version fails" fail "$dir" "crates/freshcrab-api/Cargo.toml does not inherit the workspace version"
 if [ -n "$(cd "$dir" && git status --porcelain)" ]; then
-  echo "FAIL: downgrade refusal left edits behind" >&2
+  echo "FAIL: literal-member refusal left edits behind" >&2
   failures=1
 fi
+
+# Same for the root package: a literal beside the workspace line is
+# refused even when it equals the workspace version.
+dir="${TMP}/root-literal"
+make_fixture "$dir"
+sed -i.bak 's/version\.workspace = true/version = "9.9.9"/' "$dir/Cargo.toml"
+rm -f "$dir/Cargo.toml.bak"
+plant "$dir" "root carries a literal version"
+assert_workspace_version "$dir" diverge
+run_case "literal root version fails" fail "$dir" "Cargo.toml does not inherit the workspace version"
+
+# A missing workspace version fails closed in both scripts: there is
+# no single source left to derive from.
+dir="${TMP}/no-workspace-version"
+make_fixture "$dir"
+sed -i.bak '/^version = "9.9.9" # workspace version$/d' "$dir/Cargo.toml"
+rm -f "$dir/Cargo.toml.bak"
+plant "$dir" "workspace version removed"
+run_case "missing workspace version fails" fail "$dir" "no single X.Y.Z [workspace.package] version found in Cargo.toml"
 
 # A suffixed tag is not the published tag: the stale check matched it
 # before the exception, and the exception must not strip its prefix.

@@ -4,10 +4,13 @@
 
 Every release publishes the image to `ghcr.io/geckonia/freshcrab`,
 tagged with the release version. Pull the image for the release you
-want to run:
+want to run, substituting `X.Y.Z` with that version — the
+[latest release](https://github.com/geckonia/freshcrab/releases) —
+the tag is a placeholder here, never a pinned copy that can lag a
+release:
 
 ```sh
-podman pull ghcr.io/geckonia/freshcrab:v0.1.3
+podman pull ghcr.io/geckonia/freshcrab:vX.Y.Z
 ```
 
 If the pull reports the image as not found or unauthorized, log in
@@ -32,7 +35,7 @@ podman run --rm \
   -v "$PWD/review_ruleset.json:/app/review_ruleset.json:ro,z" \
   -v "$PWD/state:/app/state:z" \
   --network host \
-  ghcr.io/geckonia/freshcrab:v0.1.3 \
+  ghcr.io/geckonia/freshcrab:vX.Y.Z \
   --live --testing --config /app/config.yaml --queue /app/state/queue.json daemon
 ```
 
