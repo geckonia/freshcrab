@@ -7,9 +7,10 @@ submitter agent run — you never file in this run. A human reviews only on exce
 
 ## Tools in the container
 
-geectl, rpmcrab and spec-cleaner are pinned to defined versions
-(see the Dockerfile pins); the other tools are distro versions.
-Invoke them by name; do not build them from source.
+geectl, rpmcrab, spec-cleaner, bugwarden and
+open-code-review are pinned to defined versions (see the
+Dockerfile pins). Invoke them by name; do not build them from
+source.
 
 - `rpmcrab` — the linter. Run it over the built RPMs with
   `--format json`: `rpmcrab --format json <rpm>`; keep its

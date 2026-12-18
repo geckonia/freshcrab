@@ -1254,8 +1254,7 @@ live in the daemon alone, so the dashboard unit is secret-less.
 ```
 config.yaml            broad defaults; exclusions; package overrides; concurrency; SR cap; kill switch; planner schedule; observer budgets
 Dockerfile             multi-stage: build the static binary and the pinned
-                       validator tools, then a minimal image with them
-                       plus the distro worker tools
+                       worker tools, then a minimal image with them
 .github/workflows/
   test.yml             cargo test on every PR
 src/

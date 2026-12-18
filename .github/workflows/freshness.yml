@@ -5,9 +5,15 @@
 #   - any `cargo audit` advisory,
 #   - any `cargo deny check` failure (licenses, advisories, sources),
 #   - any unused dependency (`cargo machete`),
-#   - a stale `Cargo.lock` (not up to date with Cargo.toml).
+#   - a stale `Cargo.lock` (not up to date with Cargo.toml),
 #   - a Pico CSS pin that is no longer the npm latest
-#     (scripts/check-pico-version.py).
+#     (scripts/check-pico-version.py),
+#   - a Dockerfile tool pin differing from its registry's latest
+#     release (behind it, or ahead of it awaiting publication), a
+#     fixed-release base-image digest behind the upstream image, or
+#     a digest reappearing on the rolling Tumbleweed base
+#     (`scripts/check-tool-pins.py`, run last so its known-red
+#     declared pins never mask the audit checks above).
 #
 # Separate from test.yml: a freshness failure does not block
 # feature PRs. It is visible (README badge) and fails while a
@@ -57,3 +63,8 @@ jobs:
       - uses: geckonia/shared-ci-actions/freshness@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
       - name: Pico CSS pin is the npm latest
         run: python3 scripts/check-pico-version.py
+      # Last on purpose: the declared rpmcrab/bugwarden pins are red
+      # until crates.io publication, and that must not skip the
+      # audit checks above.
+      - name: Worker tool pins are current
+        run: python3 scripts/check-tool-pins.py

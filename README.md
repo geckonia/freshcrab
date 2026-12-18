@@ -138,28 +138,28 @@ them too (the OBS API accepts HTTP Basic auth).
 
 ## Tools in the container
 
-geectl, rpmcrab and spec-cleaner are pinned to defined versions in
-the Dockerfile (geectl and rpmcrab from crates.io, spec-cleaner from
-PyPI — see the pins and rationale there and in `docs/runbook.md`),
-so distro rebuilds cannot silently change the validator tool
-versions. The image as a whole is not frozen: its Tumbleweed base and distro
-runtime libraries still float, and spec-cleaner's rpm-matching
-dependencies (python-rpm-spec and the rpm Python bindings) are
-deliberately distro-sourced so they match the image's rpm. The image
-provides:
+geectl, rpmcrab, spec-cleaner, bugwarden and open-code-review are
+pinned to exact versions in the Dockerfile (crates.io / PyPI /
+npm), so distro rebuilds cannot change tool versions. The
+Tumbleweed base floats on `latest` (rolling distro). Distro
+runtime libraries come from zypper; spec-cleaner's rpm-matching
+dependencies are distro-sourced to match the image's rpm. The
+image provides:
 
 - `rpmcrab` — the linter (`rpmcrab <rpm>`).
 - `spec-cleaner` — the spec cleaner
   (`spec-cleaner -i --remove-groups --suse-copyright <spec>`).
 - `geectl` — the OBS client.
 - `bugwarden` — the Bugzilla helper.
+- `ocr` — the review grader (open-code-review).
 - opensuse-packaging-skill docs — at
   `/usr/share/doc/freshcrab/opensuse-packaging-skill/` (fetched at
   build time from tag v4.7.1 of openSUSE/openSUSE-packaging-skill,
   not in the repo; see `docs/runbook.md`).
 
-The agent invokes them by name; see `worker/brief.md` and
-`docs/runbook.md`.
+The agent runtime is deployment configuration and is not shipped
+in this image; it runs elsewhere and invokes these tools by name.
+See `worker/brief.md` and `docs/runbook.md`.
 
 ## Dry-run
 
@@ -188,9 +188,11 @@ stdout stays machine-readable JSON. See `docs/runbook.md`.
 
 ## Keeping dependencies fresh
 
-Dependabot is on (`.github/dependabot.yml`), weekly, for three
-ecosystems: Rust dependencies (`cargo`), GitHub Actions
-(`github-actions`), and the container base image (`docker`). The setup
+Dependabot is on (`.github/dependabot.yml`), weekly, for two
+ecosystems: Rust dependencies (`cargo`) and GitHub Actions
+(`github-actions`). The Tumbleweed base floats on `latest` (rolling
+distro), so there is no container base pin for Dependabot to bump.
+The setup
 is strict:
 
 - **No grouping** — each dependency update gets its own PR, so nothing
@@ -200,6 +202,12 @@ is strict:
 - Dependabot PRs go through the same branch protection as any other
   change (green CI + at least 1 approving review) and are **not**
   auto-merged.
+
+The Dockerfile worker-tool version ARGs are invisible to
+Dependabot, so a weekly workflow,
+`.github/workflows/tool-pin-bump.yml`, bumps pins that are behind
+their registry and opens a PR; pins ahead of their registry are
+left untouched.
 
 A separate weekly workflow, `.github/workflows/freshness.yml`, keeps
 the repo from rotting. It **fails** (not just reports) on:
@@ -264,11 +272,10 @@ See `docs/runbook.md` for the full reference.
 ```
 config.yaml            broad defaults; exclusions; concurrency; SR cap; kill switch
 Dockerfile             multi-stage: build the static binary and the pinned
-                       validator tools, then a minimal image with them
-                       plus the distro worker tools
+                       worker tools, then a minimal image with them
 deny.toml              cargo-deny policy: allowed licenses, advisories, sources
 .github/
-  dependabot.yml       Dependabot: cargo + github-actions + docker, weekly,
+  dependabot.yml       Dependabot: cargo + github-actions, weekly,
                        no grouping, no suppressing PR limit
   workflows/
     test.yml           cargo test on every PR
