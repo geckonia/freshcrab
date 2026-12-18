@@ -2382,8 +2382,8 @@ mod tests {
     #[test]
     fn get_stream_stalled_body_times_out() {
         // The control: a body that stops progressing fails on the
-        // stall cap instead of hanging the sweep — or, on the old
-        // code, succeeding once the peer resumes. The agent carries
+        // stall cap instead of hanging the sweep or succeeding
+        // once the peer resumes. The agent carries
         // no global timeout here, so only the stall cap can fail
         // the read; the gap (3 s) is past it (1 s) and the read
         // must fail well before the peer resumes.
@@ -3876,9 +3876,9 @@ mod tests {
     #[test]
     fn rate_limited_403_with_message_past_old_cap_is_a_throttle() {
         // The message names the limit, but only after 10 KiB of
-        // padding: the old 8 KiB cap cut the body before the
-        // message and the throttle was missed. The message is
-        // inside the cap now, so the 403 reads as a throttle.
+        // padding: an 8 KiB cap would cut the body before the
+        // message and miss the throttle. The message is inside
+        // the cap, so the 403 reads as a throttle.
         let body = format!(
             "{{\"pad\": \"{}\", \"message\": \"API rate limit exceeded.\"}}",
             "x".repeat(10_000)

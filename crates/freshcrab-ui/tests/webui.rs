@@ -629,9 +629,9 @@ fn dashboard_rows_with_the_same_updated_at_render_the_same_age() {
     // boundary mid-page. The epoch tick arms the pinned
     // clock to advance 2s on every `now_unix()` read, so a
     // render loop that re-read the clock per row would see
-    // 61s and 63s ("1m ago") instead of the captured 59s:
-    // the test fails on the pre-fix loop, not just on a
-    // builder that re-reads. The tick is armed only for the
+    // 61s and 63s ("1m ago") instead of the captured 59s, so
+    // the test catches a render loop that re-reads the clock,
+    // not just a builder that does. The tick is armed only for the
     // render, after the snapshot is built, so no setup read
     // moves the pin. The clock is pinned, so the expected
     // age is exact, not just equal between rows.

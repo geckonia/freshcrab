@@ -157,8 +157,8 @@ fn max_version(packages: &[&RepologyPackage]) -> Option<String> {
 
 /// The Repology API client: every request goes through the shared
 /// limiter, so no caller can bypass pacing by constructing a fresh
-/// collector — the old per-instance `Cell<Instant>` pace never
-/// engaged on the sequential path, which builds a collector per
+/// collector — a per-instance `Cell<Instant>` pace would never
+/// engage on the sequential path, which builds a collector per
 /// package. The limiter enforces the terms (1 request/second, a
 /// daily cap well under the ~1000/day block threshold) and marks
 /// the API blocked for the rest of the day after a 429.

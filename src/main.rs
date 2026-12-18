@@ -205,11 +205,11 @@ fn check_event_text_nonblank(text: &str, field: &str) -> Result<(), ExitCode> {
 /// path: load the queue without the exclusive lock, run the act on
 /// the review view, and save only when the file has not moved under
 /// the load — reloading and re-applying the act when it has. The
-/// daemon holds the exclusive queue lock across cycles, so the
-/// exclusive open the review actions used to take always failed
-/// while the daemon ran; the coordinated save is the write path
-/// these actions share with the heartbeat (see `guarded_save_retry`),
-/// with the same attempt bound and backoff. The act runs once per
+/// daemon holds the exclusive queue lock across cycles, so an
+/// exclusive open here would fail while the daemon runs; the
+/// coordinated save is the write path these actions share with
+/// the heartbeat (see `guarded_save_retry`), with the same
+/// attempt bound and backoff. The act runs once per
 /// attempt, so it must be re-runnable: a grade value is cloned per
 /// attempt, never moved in. The view borrows the store, so it lives
 /// only inside one attempt: a Changed save drops it with its
@@ -345,8 +345,8 @@ where
 /// path: load the queue without the exclusive lock, run the act, and
 /// save only when the file has not moved under the load — reloading
 /// and re-applying the act when it has. The daemon holds the
-/// exclusive queue lock across cycles, so the exclusive open this
-/// used to take always failed while the daemon ran; the coordinated
+/// exclusive queue lock across cycles, so an exclusive open
+/// here would fail while the daemon runs; the coordinated
 /// save is the write path these actions share with the heartbeat
 /// (see `guarded_save_retry`), with the same attempt bound and
 /// backoff. The act runs once per attempt, so it must be re-runnable:
@@ -1018,8 +1018,8 @@ fn main() -> ExitCode {
         // `--queue` pointing at state the report-only sweeps never
         // read. The check is presence-based, so a default change
         // cannot drift it.
-        // The refusal order is the old hand-written order, and
-        // the first refused flag wins: the checks run from one
+        // The refusal order is pinned, and the first refused
+        // flag wins: the checks run from one
         // ordered list, not three statements that can drift
         // apart.
         let refusals: [(&str, &str, bool); 9] = [
@@ -3161,10 +3161,10 @@ mod tests {
         // The plain-credentials scan shape: the OBS default
         // carries only OBS credentials, the Gitea default only
         // Gitea credentials — the shape geectl enumeration
-        // yields when no [instances] aliases exist. The old
-        // per-instance lookup asked the OBS entry for its own
-        // Gitea client and always came back empty; the
-        // scan-wide selection finds the Gitea instance.
+        // yields when no [instances] aliases exist. A
+        // per-instance lookup would ask the OBS entry for its
+        // own Gitea client and come back empty; the scan-wide
+        // selection finds the Gitea instance.
         let http = build_geectl_http().expect("the HTTP client builds");
         let scan = InstanceScan {
             instances: vec![

@@ -638,8 +638,8 @@ fn unresolvable_tumbleweed_indirection_counts_the_repo() {
     // backports subproject, but the referenced repo does not exist
     // there: the indirection cannot be resolved, so the repo counts
     // (fail-closed) and its missing failure evidence vetoes the
-    // listing. With the old fail-open reading (unresolvable means
-    // Tumbleweed), `gone` would be excluded and solo listed.
+    // listing. A fail-open reading (unresolvable means
+    // Tumbleweed) would exclude `gone` and list solo.
     let http = FakeHttpClient::new()
         .with(&list_url(FACTORY), &directory_xml(&[]))
         .with(&list_url(PROJECT), &directory_xml(&["solo"]))
@@ -687,8 +687,8 @@ fn cyclic_tumbleweed_indirection_counts_the_repo() {
     // backports `loop` repo, which paths back to the project's
     // `loop` repo: the indirection cycles, so the repo counts
     // (fail-closed) and its missing failure evidence vetoes the
-    // listing. With the old fail-open reading (a cycle means
-    // Tumbleweed), `loop` would be excluded and solo listed.
+    // listing. A fail-open reading (a cycle means
+    // Tumbleweed) would exclude `loop` and list solo.
     let http = FakeHttpClient::new()
         .with(&list_url(FACTORY), &directory_xml(&[]))
         .with(&list_url(PROJECT), &directory_xml(&["solo"]))

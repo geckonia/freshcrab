@@ -53,18 +53,18 @@ pub fn dry() -> DryRun {
     DryRun::new(true)
 }
 
-/// A credentialed OBS client over `http` for tests: geectl 0.4.0
-/// builds no client without credentials, so the suites that used
-/// to construct the credential-less `ObsClient::new` build one
-/// with a Basic pair here. The fake HTTP layer matches on URL
-/// only and ignores the pair, so the values are arbitrary. The
+/// A credentialed OBS client over `http` for tests: geectl
+/// builds no client without credentials, so suites build one
+/// with a Basic pair here instead of a credential-less
+/// `ObsClient::new`. The fake HTTP layer matches on URL only
+/// and ignores the pair, so the values are arbitrary. The
 /// client also carries an injected Gitea Bearer token: geectl
-/// 0.4.2 reads the Factory devel-packages index as an
-/// authenticated Gitea raw read and refuses `MissingCredentials`
-/// without one, resolving the developer environment and config
-/// file at consult time when nothing is injected — a test must
-/// never read either, so the token is injected here, once, for
-/// every suite.
+/// reads the Factory devel-packages index as an authenticated
+/// Gitea raw read and refuses `MissingCredentials` without one,
+/// resolving the developer environment and config file at
+/// consult time when nothing is injected — a test must never
+/// read either, so the token is injected here, once, for every
+/// suite.
 pub fn test_obs_client(http: &dyn geectl::http::HttpClient) -> geectl::obs::ObsClient<'_> {
     test_obs_client_as(http, "test")
 }
@@ -1080,8 +1080,8 @@ fn dir_is_writable_at(dirfd: &rustix::fd::OwnedFd) -> bool {
 /// Open `root` as a verified directory handle, walking every
 /// component from a trusted descriptor: each ancestor is opened
 /// without following a link, so a symlinked ancestor anywhere on
-/// the path refuses the open — the old final-component-only
-/// NOFOLLOW could not see one. The handle is proven to be the
+/// the path refuses the open — final-component-only NOFOLLOW
+/// could not see one. The handle is proven to be the
 /// directory the path names (device/inode re-stat) and the whole
 /// path is re-checked for symlinked components, so a component
 /// swapped in after the walk is seen, not swept.
@@ -3999,8 +3999,8 @@ impl PullRequestSource for FakeSource {
 /// The project-meta read over the same canned source: the
 /// discovery checks read project maintainers, scmsync, and
 /// reviewers through it. No test cans these answers, so the
-/// defaults match the old discovery fake's unset keys: no
-/// maintainers, scmsync present, no reviewers.
+/// defaults are the unset-key answers: no maintainers,
+/// scmsync present, no reviewers.
 impl ProjectMetaRead for FakeSource {
     fn project_maintainers(
         &self,
@@ -4340,8 +4340,8 @@ mod tests {
     /// worktree root is unusable (a file occupies test-tmp) and the
     /// system temp dir itself cannot hold new files, so resolving
     /// the root panics instead of returning a root nothing can be
-    /// written under. The child is expected to fail, so it is
-    /// spawned raw and its stderr must carry the panic message.
+    /// written under. The child panics, so it is spawned raw and
+    /// its stderr must carry the panic message.
     #[cfg(unix)]
     #[test]
     fn test_tmp_root_panics_when_no_candidate_holds_new_files() {
@@ -6078,9 +6078,9 @@ mod tests {
         let b = super::test_tmp_fixture_dir("held-lock-rename").unwrap();
         let b_away = b.with_file_name(format!("{}-away", b.file_name().unwrap().to_string_lossy()));
         std::fs::rename(&b, &b_away).unwrap();
-        // A concurrent mark prunes the registry: this is the
-        // interleaving that used to drop B's entry (its path does
-        // not exist right now) and release its flock.
+        // A concurrent mark prunes the registry: the prune must
+        // not drop B's entry while its path transiently does not
+        // exist, or its flock is released.
         let _other = super::test_tempdir().unwrap();
         std::fs::rename(&b_away, &b).unwrap();
         // The lock is still held: a sweep-style acquire must fail.
@@ -6239,9 +6239,9 @@ mod tests {
     /// temp dir whose marker was replaced by a symlink refuses the
     /// removal — the marker is no longer a regular file — but the
     /// drop must still release this handle's registration, and
-    /// only that one. The marker disappearing while the lock stays
-    /// linked used to leave the registry holding the descriptor
-    /// and flock for the process lifetime.
+    /// only that one. If the marker disappears while the lock
+    /// stays linked, the registry must not keep holding the
+    /// descriptor and flock for the process lifetime.
     #[test]
     #[cfg(unix)]
     fn test_tempdir_drop_releases_only_its_own_lock_on_refused_cleanup() {
@@ -6985,8 +6985,8 @@ mod tests {
         std::fs::write(live.join("sentinel.txt"), b"live").unwrap();
         // A fresh directory at the name the fixture function
         // would create, then swapped for the live fixture: the
-        // interleaving where the old marking-failure cleanup
-        // removed the marker, the lock and the directory by path.
+        // interleaving where path-based marking-failure cleanup
+        // would remove the marker, the lock and the directory.
         let fresh = super::test_tmp_fixture_dir("mark-swap-fresh").unwrap();
         let fresh_away = fresh.with_file_name(format!(
             "{}-away",

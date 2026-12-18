@@ -10955,8 +10955,9 @@ mod tests {
     #[test]
     fn forward_superseded_original_is_not_landed() {
         // A superseded original is not landed: the verdict is
-        // NOT-LANDED and nothing files — the old read matched only
-        // New|Review, so Superseded fell through as landed.
+        // NOT-LANDED and nothing files: a read matching only
+        // New|Review would let Superseded fall through as
+        // landed.
         let dry = live();
         let mut queue = test_queue();
         queue.reviews_mut().push(forward_record());

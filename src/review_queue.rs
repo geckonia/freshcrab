@@ -7914,11 +7914,11 @@ impl ArmSummary<SignalInstanceReport> for SignalReport {
 /// `set_unscannable`/`push_instance` pair are identical for every
 /// stage, and `accumulate` sums the listed counters — the same
 /// names on both sides — plus the one renamed counter, the
-/// summary's `skipped` from the instance's `skipped_other`. The
-/// four stages used to repeat both impls with only the type names
-/// and the counter list varying. The field list is the
-/// accumulation: a counter added to an instance report belongs
-/// here, or the summary silently under-counts it.
+/// summary's `skipped` from the instance's `skipped_other`. One
+/// macro serves all four stages; only the type names and the
+/// counter list vary. The field list is the accumulation: a
+/// counter added to an instance report belongs here, or the
+/// summary silently under-counts it.
 macro_rules! review_stage_reports {
     ($summary:ident, $instance:ident, $($field:ident),* $(,)?) => {
         impl ArmReport for $instance {
@@ -12439,9 +12439,8 @@ fn dispatch_review_handovers_with_guard_hook(
                 // that disagrees with the path that names it)
                 // defers instead of being read as this review's
                 // terminal state or replaced with a fresh
-                // request. A `failed` file used to bypass even
-                // the key check; both terminal arms now require
-                // the current key.
+                // request. Both terminal arms, `failed` included,
+                // require the current key.
                 if !review_handover_belongs_to_review(
                     &existing,
                     &record.instance,
@@ -14336,8 +14335,8 @@ pub(crate) fn acting_login(
 }
 
 /// The shared per-arm setup: target selection plus the
-/// pre-loop gates, run once per arm. The four arm drivers used to
-/// repeat this preamble — actionable list, target filter, priority
+/// pre-loop gates, run once per arm. One preamble serves all
+/// four arm drivers — actionable list, target filter, priority
 /// sort, work guard, acting identity, canary probe — with only
 /// the action string varying (and the follow-up arm's extra
 /// grace-expiry predicate, which arrives as `extra_filter`).
@@ -14431,8 +14430,8 @@ impl ArmSetup {
 
 /// The outcome of the shared per-record pre-act check: the
 /// parsed inputs the arm-specific middle and the binding re-check
-/// act on. The four arm drivers used to repeat this prefix —
-/// cooldown, snapshot parse, freshness, reference parse, verdict
+/// act on. One prefix serves all four arm drivers — cooldown,
+/// snapshot parse, freshness, reference parse, verdict
 /// re-derive — with only the expected action string varying.
 pub struct PreAct {
     /// The parsed signal snapshot.
@@ -14473,8 +14472,8 @@ impl PreActSkip {
 /// printed) when the record must not be acted on. The arm-specific
 /// middle (body check, already-recorded, grace) runs after this,
 /// and the binding re-check (`recheck_open_binding`) after that —
-/// the order is the arms' old order, so a record failing both the
-/// middle and the binding check keeps its old skip.
+/// the order is fixed, so a record failing both the middle
+/// and the binding check keeps the middle check's skip.
 pub fn pre_act_check(
     record: &ReviewRecord,
     ruleset: &Ruleset,
@@ -15277,10 +15276,9 @@ const REVIEWER_EXECUTOR: &str = "reviewer";
 
 /// Run one review stage over an already-enumerated scan: install
 /// the live arms, verify the kind's canary on every arm, then run
-/// the arm driver over the arms. The four stage entry points used
-/// to repeat this sequence with only the kind and the arm driver
-/// varying; the driver owns it once, and each stage passes its
-/// kind and its arm closure.
+/// the arm driver over the arms. One sequence serves all four
+/// stage entry points; only the kind and the arm driver vary,
+/// and each stage passes its kind and its arm closure.
 #[allow(clippy::too_many_arguments)]
 fn run_stage<R, S>(
     config: &Config,
@@ -15480,19 +15478,17 @@ enum LockFlow {
 
 /// Take the assignment lock for one record, run the arm body with
 /// it held, and release it once when the body returns — on every
-/// exit path, including the body's early returns. The four arms
-/// used to repeat this discipline with three to eight
-/// `unlock_record` exits each; the helper owns the single unlock,
-/// and the body returns `LockFlow` instead of continuing or
-/// breaking the loop itself. `take` is false only for the accept
-/// arm's already-done or adopted records, where no lock is taken
-/// and the grace phase runs without one: the helper then runs the
-/// body with nothing to release. In dry-run no lock is ever taken
-/// (the lock call itself is a would-do), so the planned path runs
-/// unlocked and the helper releases nothing — the dry-run plan
-/// loses the `would: unlock` line the per-exit unlocks used to
-/// record; no test asserts on it, and the plan still records the
-/// lock and the act. `unlock_record` is idempotent, so the single
+/// exit path, including the body's early returns. The helper owns
+/// the single unlock for all four arms, and the body returns
+/// `LockFlow` instead of continuing or breaking the loop itself.
+/// `take` is false only for the accept arm's already-done or
+/// adopted records, where no lock is taken and the grace phase
+/// runs without one: the helper then runs the body with nothing
+/// to release. In dry-run no lock is ever taken (the lock call
+/// itself is a would-do), so the planned path runs unlocked and
+/// the helper releases nothing — the dry-run plan records the
+/// lock and the act, with no `would: unlock` line; no test
+/// asserts on one. `unlock_record` is idempotent, so the single
 /// release is safe on paths where the body already released the
 /// lock through `escalate`.
 fn with_record_lock<R>(
@@ -15821,15 +15817,16 @@ fn binding_of(pr: &PullRequest) -> ReviewBinding {
 /// The one landing proof for a follow-up write, shared by the
 /// canary leg, the reconcile pass, and the arm's pre-write guard:
 /// whether the trivial fix the grace was seeded for reached the
-/// target. The three used to decide it three ways — the canary
-/// skipped the binding check once the request left Open, the
-/// reconcile pass required the binding even when merged, and the
-/// arm guard read only the diff shape — so one record could read
-/// "canary verified, kind unblocked" and "landing unproven,
-/// parked" at once. The table below is the single decision; the
-/// canary's withdrawn/superseded history-only verify is a
-/// separate, named rule (the lifecycle is over, so the kind must
-/// proceed), not a second landing proof.
+/// target. All three read the same table: deciding it three ways
+/// — the canary skipping the binding check once the request left
+/// Open, the reconcile pass requiring the binding even when
+/// merged, the arm guard reading only the diff shape — would let
+/// one record read "canary verified, kind unblocked" and
+/// "landing unproven, parked" at once. The table below is the
+/// single decision; the canary's withdrawn/superseded
+/// history-only verify is a separate, named rule (the lifecycle
+/// is over, so the kind must proceed), not a second landing
+/// proof.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LandedProof {
     /// The fix content reached the target: the request is open
@@ -17903,7 +17900,8 @@ pub fn follow_up_trivial_on(
         // with the recorded binding, so the proof turns on the
         // diff alone here. (`trivial_only` already implies a
         // fully-inspected, non-empty, changelog-only diff, so the
-        // file checks the old guard spelled out are subsumed.)
+        // file checks a separate guard would spell out are
+        // subsumed.)
         if !matches!(
             follow_up_landed(
                 fresh.status,
@@ -18441,7 +18439,7 @@ fn encode_obs_path_segment(value: &str) -> String {
 /// UTF-8, but a `.changes` file need not be — the commit
 /// normalizes legacy bytes downstream (a Latin-1 entry and its
 /// UTF-8 twin read as the same entry), so refusing one here
-/// would break a write the old unbounded read landed. Failures
+/// would break a write an unbounded read lands. Failures
 /// other than the UTF-8 refusal are `Commit` (the server, not
 /// the record, is at fault).
 fn read_follow_up_file(
@@ -18655,11 +18653,10 @@ fn follow_up_write_obs(
         message,
         geectl::working_copy::ServiceSkips::none(),
         true,
-        // `require_clean_worktree: false` is the old behaviour:
-        // geectl 0.3.7 had no clean-worktree guard at all, and
-        // 0.3.8 skips the read entirely when the flag is off, so
-        // a default commit pays no extra subprocess and gains no
-        // new failure mode.
+        // `require_clean_worktree: false` disables the
+        // clean-worktree guard: geectl skips the read entirely
+        // when the flag is off, so a default commit pays no
+        // extra subprocess and gains no new failure mode.
         false,
         None,
         dry_run,
@@ -31330,7 +31327,8 @@ mod tests {
             LandedProof::Landed
         );
         // A merged request whose binding moved proves no landing:
-        // the canary used to verify here while reconcile parked.
+        // the shared table reads Inconclusive here for every
+        // caller, canary included.
         assert_eq!(
             follow_up_landed(PullRequestStatus::Merged, false, &empty),
             LandedProof::Inconclusive
@@ -40653,11 +40651,11 @@ mod tests {
 
     #[test]
     fn repair_backfill_is_stable_across_loads() {
-        // The rotation bug: the old backfill
-        // appended missing audit fingerprints at the tail, so past
-        // the cap each load re-appended already-evicted old
-        // fingerprints and drained the head, rotating the window
-        // ([08..39] -> [16..39,00..07] -> ...) until it evicted
+        // A tail-append backfill would append missing audit
+        // fingerprints at the tail, so past the cap each load
+        // would re-append already-evicted fingerprints and
+        // drain the head, rotating the window
+        // ([08..39] -> [16..39,00..07] -> ...) until evicting
         // the fingerprint the Accept canary needs. Merging in
         // audit order heals a rotated list on the next load and is
         // a no-op on the load after that.

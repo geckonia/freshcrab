@@ -501,7 +501,7 @@ fn duplicate_api_version_is_503_not_stale_cache() {
     // A repeated api_version is ambiguous, whichever value
     // comes first: parsing into a map collapses the duplicate
     // last-wins, so a mismatch-first body carrying an otherwise
-    // valid compatible state used to render live (200). Every
+    // valid compatible state must not render live (200). Every
     // duplicate — mismatch first, mismatch second, both
     // compatible, or spelled with a JSON escape — is the named
     // mismatch 503 after a successful load, never stale HTML

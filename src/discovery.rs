@@ -112,10 +112,10 @@ impl LegOutcome {
 
     /// True when the leg is an UNKNOWN outcome: the search failed
     /// and the leg proves nothing. The inherent twin of
-    /// `CheckOutcome::is_unknown` — the trait that used to answer
-    /// this for every domain is gone (its `CheckOutcome` impl was
-    /// unreachable: the inherent method always wins over a trait
-    /// method).
+    /// `CheckOutcome::is_unknown`: each domain carries its own
+    /// inherent method, because an inherent method always wins
+    /// over a trait method, so a shared trait impl for a domain
+    /// with an inherent twin is unreachable.
     pub fn is_unknown(&self) -> bool {
         matches!(self, LegOutcome::Unknown(_))
     }
@@ -685,7 +685,7 @@ pub fn reviewer_discovery(
 /// the token owner's review requests on Gitea. The instance-wide open set is
 /// never listed: its rows would eat the row cap and detail budget
 /// before any actionable row is classified. That loses two shapes
-/// the unfiltered poll used to find: bucket A (a submission to a
+/// an unfiltered poll would find: bucket A (a submission to a
 /// package the user maintains, with no reviewer asked — the
 /// filtered search only returns rows carrying a review addressed
 /// to the user or one of their groups, so bucket A never fires
@@ -1055,8 +1055,8 @@ fn cap_leg<R: DiscoveryRow>(
     // Any dropped row truncates: the kept set is short of the
     // total exactly when the cap dropped a row, and a dropped
     // row may have retargeted into scope since the summary was
-    // listed. Unscoped this is the same as the old in-scope
-    // count, because every row is in scope there.
+    // listed. Unscoped this equals the in-scope count, because
+    // every row is in scope there.
     let truncated = kept.len() < total;
     if truncated {
         let shown = kept.len();
@@ -2594,8 +2594,8 @@ pub fn render_final_state(request: &Request) -> String {
 /// `revoked by X`. A fetch failure for one id reads "final state
 /// unknown", never a fabricated outcome. PR RESOLVE lines never
 /// fetch, and NEW INCOMING lines never fetch anything. The
-/// introducing commit renamed this to `fetch_final_requests` +
-/// `render_final_state`; the wrapper keeps the old exported name
+/// implementation is `fetch_final_requests` +
+/// `render_final_state`; the wrapper keeps this exported name
 /// working for callers outside the crate.
 pub fn fetch_final_states(source: &dyn PullRequestSource, ids: &[u64]) -> Vec<(u64, String)> {
     fetch_final_requests(source, ids)
@@ -3413,11 +3413,10 @@ mod tests {
 
     #[test]
     fn fetch_final_states_wrapper_renders_like_the_old_function() {
-        // #766 (OCR F1): the introducing commit renamed this to
-        // `fetch_final_requests` + `render_final_state`; the
-        // wrapper keeps the old exported name working, with the
-        // old contract (rendered strings, "final state unknown"
-        // on a fetch failure).
+        // The implementation is `fetch_final_requests` +
+        // `render_final_state`; the wrapper keeps this exported
+        // name working, with its contract (rendered strings,
+        // "final state unknown" on a fetch failure).
         fn request(id: u64, state: geectl::obs::RequestState, who: &str, comment: &str) -> Request {
             Request {
                 id,
@@ -5410,8 +5409,8 @@ mod tests {
                 realname: None,
             }]),
         );
-        // Unscoped with a row cap of 2: the old order capped the
-        // list first (keeping the two own rows) and dropped both,
+        // Unscoped with a row cap of 2: capping the list first
+        // would keep the two own rows and then drop both,
         // leaving nothing classified and the leg Truncated.
         let discovery = reviewer_discovery(&source, &source, "carol", 2, 10);
         assert!(discovery.is_complete());
@@ -7737,8 +7736,8 @@ mod tests {
     fn status_default_budget_covers_five_rows() {
         // Five rows at three lookups each need 15 detail lookups:
         // the default budget (100) covers them all, so every row
-        // gets its STALE check. The old hardcoded budget of 10
-        // left the last rows unchecked.
+        // gets its STALE check. A hardcoded budget of 10 would
+        // leave the last rows unchecked.
         let mut source = FakeSource::new(vec![]);
         let mut heads = FakeHeads::new();
         heads.current.insert(
@@ -7879,10 +7878,9 @@ mod tests {
         // 45 open rows at the default limit of 40: the cap hides
         // the last 5 in server order. STALE is detail work, so it
         // runs only for the 40 shown rows — the hidden rows are
-        // never fetched, even though their details exist. The old
-        // scattered accounting ran the check for every summary
-        // before the cap, burning the budget on rows the view
-        // never shows.
+        // never fetched, even though their details exist.
+        // Running the check for every summary before the cap
+        // would burn the budget on rows the view never shows.
         let mut source = FakeSource::new(vec![]);
         let heads = FakeHeads::new();
         let mut summaries = Vec::new();

@@ -2113,8 +2113,8 @@ mod tests {
     fn run_status_call_site_budget_binds() {
         // Eleven OBS rows at three detail lookups each need 33
         // lookups: the call-site default budget (100) covers them
-        // all, so every row gets its STALE check. The old hardcoded
-        // budget of 10 left rows 4..11 unchecked with a
+        // all, so every row gets its STALE check. A hardcoded
+        // budget of 10 would leave rows 4..11 unchecked with a
         // "(not fetched: detail budget reached)" note.
         let search_url = "https://api.opensuse.org/search/request?match=state%5B%40name%3D%27new%27%20or%20%40name%3D%27review%27%20or%20%40name%3D%27declined%27%5D";
         let mut http = FakeHttpClient::new();

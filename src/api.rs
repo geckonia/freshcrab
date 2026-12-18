@@ -4547,8 +4547,8 @@ mod tests {
     fn budget_panel_counts_reserved_slots_toward_the_sr_cap() {
         // Reservations spend the cap like filings: nine filed plus
         // one reserved reaches a cap of ten, while nine filed alone
-        // does not — the panel used to ignore reservations, so a
-        // cap-stopped run still showed the cap unreached.
+        // does not — ignoring reservations would show a cap-stopped
+        // run with the cap unreached.
         let mut snapshot = canned_snapshot();
         snapshot.srs_filed_today = 9;
         let config = Config {

@@ -7,10 +7,11 @@
 //! requests/day; the official terms state no daily number, so the
 //! daily cap here is our own safety margin, not a published limit.
 //!
-//! The old pacing lived in `RepologyCollector` as a per-instance
-//! `Cell<Instant>`: the sequential collection path builds a fresh
-//! collector per package, so the pace never engaged across packages,
-//! and nothing capped the day or survived a restart. The limiter
+//! Per-instance pacing in `RepologyCollector` cannot work: the
+//! sequential collection path builds a fresh collector per
+//! package, so a per-instance `Cell<Instant>` pace would never
+//! engage across packages, and nothing would cap the day or
+//! survive a restart. The limiter
 //! here sits in the client path every Repology request goes through
 //! (`RepologyClient::get_project`), and its state is shared: the
 //! Watcher owns one limiter and every per-package collector clones
@@ -533,9 +534,9 @@ mod tests {
 
     #[test]
     fn permit_holds_concurrency_one_across_threads() {
-        // The CR: the old acquire released the mutex before the
-        // request, so a second request could overlap a stalled
-        // first one. A held permit must block the next acquire
+        // Releasing the mutex before the request would let a
+        // second request overlap a stalled first one. A held
+        // permit must block the next acquire
         // until it is dropped.
         let limiter = RepologyLimiter::new(Duration::ZERO, 500, None);
         let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();

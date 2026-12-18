@@ -141,10 +141,10 @@ impl ForwardVerdict {
 
     /// True when the verdict is an UNKNOWN outcome: it cannot be
     /// decided from its inputs, so nothing is filed on it. The
-    /// inherent twin of `CheckOutcome::is_unknown` — the trait
-    /// that used to answer this for every domain is gone (its
-    /// `CheckOutcome` impl was unreachable: the inherent method
-    /// always wins over a trait method).
+    /// inherent twin of `CheckOutcome::is_unknown`: each domain
+    /// carries its own inherent method, because an inherent
+    /// method always wins over a trait method, so a shared trait
+    /// impl for a domain with an inherent twin is unreachable.
     pub fn is_unknown(&self) -> bool {
         matches!(self, ForwardVerdict::Unknown)
     }

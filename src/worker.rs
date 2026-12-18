@@ -934,7 +934,7 @@ fn cap_skill_finding_evidence(item: &str) -> String {
 /// Field names are the schema; a missing or mistyped field fails
 /// the collect reader fail-closed, so the shape is pinned by the
 /// schema test below, not by convention — a Muse completion
-/// carrying `tokens_input` parses, one carrying the old
+/// carrying `tokens_input` parses, one carrying the
 /// `tokens_in` name fails the read. Collect reads this shape;
 /// the schema test below pins the contract.
 pub type MuseCompletion = CompletionFile;
@@ -9409,9 +9409,9 @@ mod tests {
 
     #[test]
     fn muse_completion_old_tokens_in_name_fails_the_read() {
-        // The old Muse
-        // field name is now an unknown field, so a completion
-        // carrying it fails the read instead of silently dropping
+        // The `tokens_in` field name is an unknown field, so a
+        // completion carrying it fails the read instead of
+        // silently dropping
         // the metered input tokens.
         let mut value = muse_completion_json();
         let tokens = value

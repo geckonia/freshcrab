@@ -369,9 +369,9 @@ mod tests {
         let (verdict, reason) = judge_build(&matrix, "foo\nbar", None, 1000);
         assert_eq!(verdict, BuildWaitVerdict::Green);
         assert_eq!(reason, "build green for foobar");
-        // The counterfactual: the old strip-before-match read the
-        // same matrix as NoAnswer — the dispatcher proceeded past
-        // a build it had not judged.
+        // The counterfactual: strip-before-match would read the
+        // same matrix as NoAnswer, and the dispatcher would
+        // proceed past a build it had not judged.
     }
 
     #[test]

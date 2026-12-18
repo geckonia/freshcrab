@@ -14,10 +14,10 @@
 //! stdout JSON the one-shot path prints (the dispatch report, or
 //! the watcher entries in report-only mode). `Err` is a fatal
 //! failure — an OBS auth rejection, a Factory list failure, a
-//! queue save or serialization failure — with the same message the
-//! one-shot path used to print before exiting 1; the daemon logs
-//! it and retries on the next cycle, the one-shot prints it and
-//! exits 1. The pipeline's own progress logging stays on stderr
+//! queue save or serialization failure — carrying the message
+//! for the caller: the daemon logs it and retries on the next
+//! cycle, the one-shot prints it and exits 1. The pipeline's
+//! own progress logging stays on stderr
 //! in both paths, so stdout stays machine-readable JSON.
 
 use std::collections::BTreeSet;
@@ -2209,11 +2209,11 @@ fn route_collected_outcome(
 }
 /// Route one collected outcome and clear the spawn record before
 /// the routing save lands, so the routed + cleared state persists
-/// in a single save: a crash or save failure between the route
-/// save and a later clear save used to leave a routed-but-spawned
-/// entry behind, and re-collecting it rebuilt the crash handoff
-/// with attempt+1 and escalated instead of parking stuck. The
-/// router never reads the queue's spawn record (it routes the
+/// in a single save: a crash or save failure between a route
+/// save and a later clear save would leave a routed-but-spawned
+/// entry behind, and re-collecting it would rebuild the crash
+/// handoff with attempt+1 and escalate instead of parking stuck.
+/// The router never reads the queue's spawn record (it routes the
 /// snapshot entry), so clearing first changes nothing it sees.
 /// On a routing failure the spawn rolls back only when routing
 /// failed before mutating — a Started/Planned/AuthRejected-style
@@ -3362,10 +3362,9 @@ pub fn run_pipeline_once(
     auth_stop(&mut auth_rejected)?;
     // Lock recovery, once per pipeline run: stale locks in both
     // stores are reclaimed here, before the acting stages and
-    // before the dispatcher's `in_progress` reset — the four
-    // review arms used to run this prologue per instance, and the
-    // dispatcher ran its own copy, so the first arm had already
-    // reclaimed everything the rest re-scanned for. The daemon's
+    // before the dispatcher's `in_progress` reset — one pass
+    // here, not a prologue per review arm plus a dispatcher
+    // copy rescanning what the first arm reclaimed. The daemon's
     // cycle runs this pipeline once per cycle, and the one-shot
     // path runs the same pipeline, so one pass covers both. A
     // reclaim failure is fatal: the run must not act on locks
@@ -5385,8 +5384,7 @@ fn baseline_key(instance: &str, reference: &str) -> Option<String> {
 }
 
 /// The handle a baseline key displays as: the reference half. A
-/// key without the separator is a pre-fix baseline entry and
-/// displays as-is.
+/// legacy bare key without the separator displays as-is.
 fn baseline_display(key: &str) -> &str {
     key.split_once("::")
         .map(|(_, reference)| reference)
@@ -5394,7 +5392,7 @@ fn baseline_display(key: &str) -> &str {
 }
 
 /// The instance a baseline handle belongs to: the `::` prefix.
-/// A bare key (a pre-fix baseline entry) has none.
+/// A legacy bare key has none.
 fn baseline_instance(handle: &str) -> Option<&str> {
     handle.split_once("::").map(|(instance, _)| instance)
 }
@@ -5486,9 +5484,9 @@ fn key_skipped(handle: &str, skipped_keys: &[String]) -> bool {
 }
 
 /// Look a current handle up in a previous baseline: a keyed
-/// lookup first, else the bare reference half (a pre-fix baseline
-/// stored bare keys, and the first run after the fix must not log
-/// them as NEW).
+/// lookup first, else the bare reference half (a legacy
+/// baseline stored bare keys, and matching them keeps the run
+/// from logging them as NEW).
 fn baseline_previous<'a>(
     previous: &'a std::collections::BTreeMap<String, String>,
     handle: &str,
@@ -5496,8 +5494,9 @@ fn baseline_previous<'a>(
     baseline_previous_entry(previous, handle).map(|(_, state)| state)
 }
 
-/// The same lookup, keeping the previous key: the caller re-inserts
-/// under the old key, so a bare entry survives verbatim.
+/// The same lookup, keeping the previous key: the caller
+/// re-inserts under the previous key, so a bare entry survives
+/// verbatim.
 fn baseline_previous_entry<'a>(
     previous: &'a std::collections::BTreeMap<String, String>,
     handle: &str,
@@ -5997,9 +5996,9 @@ fn run_delta_watch(
                     );
                 }
                 if leg == "outgoing" || leg == "incoming" {
-                    // The instance rides in the key: a pre-fix
-                    // baseline entry has no separator and yields
-                    // no final-state read (its plain RESOLVE line
+                    // The instance rides in the key: a legacy
+                    // bare baseline entry has no separator and
+                    // yields no final-state read (its plain RESOLVE line
                     // above still prints; a maintenance resolve
                     // prints only the aggregated line).
                     if let Some((instance, rest)) = handle.split_once("::")
@@ -6814,7 +6813,7 @@ pub(crate) fn discover_updates(
         // an open SR for a renamed target. A failed lookup falls
         // back to the Factory name (fail-open, like the
         // devel-version check above): the check still runs, just
-        // under the old name.
+        // under the Factory name.
         let devel_package = |pkg: &str| match obs.devel_project(FACTORY_PROJECT, pkg) {
             Ok(Some(record)) => Some(record.package),
             Ok(None) => None,
@@ -7907,7 +7906,7 @@ mod delta_watch_tests {
             &dry_run,
         );
         let baseline = queue.submission_baseline().unwrap();
-        // The kept baseline is verbatim: the pre-fix bare key is
+        // The kept baseline is verbatim: the legacy bare key is
         // still there, and the prs leg was skipped, not emptied.
         assert!(baseline.prs.contains_key("gitea:devel/foo#1"));
     }
@@ -9629,13 +9628,13 @@ mod delta_watch_tests {
     }
 
     /// A slow-declined maintenance SR still gets its final-state
-    /// read (#766, re-OCR): it was listed open, so the baseline
-    /// adopted it, and the record went terminal with its binding
-    /// kept — but the aggregate branch used to `continue` before
-    /// the read, so the decline was never recorded and the entry
-    /// re-filed the same version blind. The read is silent (the
-    /// aggregated line is the only log line); the decline records
-    /// and the entry escalates like any other incoming resolve.
+    /// read: it was listed open, so the baseline adopted it, and
+    /// the record went terminal with its binding kept — the
+    /// aggregate branch must not `continue` before the read, or
+    /// the decline is never recorded and the entry re-files the
+    /// same version blind. The read is silent (the aggregated
+    /// line is the only log line); the decline records and the
+    /// entry escalates like any other incoming resolve.
     #[test]
     fn delta_watch_reads_final_state_for_slow_declined_maintenance_sr() {
         let path = tmp_path();
@@ -10034,22 +10033,21 @@ mod delta_watch_tests {
     }
 
     /// A failed OBS refresh for the filing's instance leaves a
-    /// tracked filing unresolved (#766, plusky CR 6390591889):
-    /// the diff skips the handle and the save retains it, but
-    /// neither the carry-forward nor the failed reads see it —
-    /// with an empty unresolved set the dispatcher and the
-    /// submitter would re-file the same version blind. The
-    /// failed arm marks the tracked handle unresolved, so the
-    /// pending filing submits nothing; the next healthy poll
-    /// reads the decline and escalates exactly once.
+    /// tracked filing unresolved: the diff skips the handle and
+    /// the save retains it, but neither the carry-forward nor
+    /// the failed reads see it — with an empty unresolved set
+    /// the dispatcher and the submitter would re-file the same
+    /// version blind. The failed arm marks the tracked handle
+    /// unresolved, so the pending filing submits nothing; the
+    /// next healthy poll reads the decline and escalates exactly
+    /// once.
     /// Drive a real submission attempt against the entry's pending
-    /// filing and assert the submitter defers it (#766, OCR nit
-    /// on 061a9ee): the three failed-refresh tests used to assert
-    /// only `filing_unresolved` and claim the pending filing
-    /// submits nothing — the predicate, not the gated behaviour.
-    /// The skip precedes the stamp re-check, so the filing's tree
-    /// is never consulted and no gate stamp is needed; the gateway
-    /// hook proves no submission attempt reaches the server.
+    /// filing and assert the submitter defers it: asserting only
+    /// `filing_unresolved` would pin the predicate, not the gated
+    /// behaviour. The skip precedes the stamp re-check, so the
+    /// filing's tree is never consulted and no gate stamp is
+    /// needed; the gateway hook proves no submission attempt
+    /// reaches the server.
     fn assert_submitter_defers_unresolved_filing(queue: &mut Queue, dry_run: &DryRun) {
         queue
             .record_pending_filing(
@@ -11541,9 +11539,9 @@ mod delta_watch_tests {
         );
     }
 
-    /// The bare-key migration helpers: a pre-fix baseline stores
-    /// bare keys, and the first run after the fix must match them
-    /// to the keyed handles instead of logging NEW + RESOLVE.
+    /// The bare-key migration helpers: a legacy baseline stores
+    /// bare keys, and matching them to the keyed handles keeps
+    /// the run from logging NEW + RESOLVE.
     #[test]
     fn baseline_helpers_match_bare_previous_keys() {
         let mut previous = BTreeMap::new();
@@ -14716,9 +14714,9 @@ mod discovery_tests {
     fn discovery_secondary_github_poll_failure_fails_the_gate() {
         // A secondary host's poll failure must fail the gate: the
         // primary host's leg stays Known, but the run is
-        // incomplete — previously any GitHub failure failed the
-        // leg, and per-host discovery must not let a secondary
-        // host's outage pass as complete.
+        // incomplete, and per-host discovery must not let a
+        // secondary host's outage pass as complete. Any GitHub
+        // failure fails its leg.
         let path = tmp_path();
         let mut queue = Queue::open(&path).unwrap();
         queue_pending(&mut queue, &["freshcrab", "other"]);
@@ -15596,9 +15594,8 @@ mod discovery_tests {
         // The filing date lives in `filed_at`, which no store
         // write touches, so the sweep records states for every
         // entry it covers — including a `done` one — without
-        // re-dating its filing. The caller-side status guard that
-        // used to skip `done` entries (the SR-cap livelock guard)
-        // is deleted with the fix.
+        // re-dating its filing. No caller-side status guard skips
+        // `done` entries here.
         let path = tmp_path();
         let mut queue = Queue::open(&path).unwrap();
         let dry_run = DryRun::new(false);
@@ -18965,8 +18962,8 @@ mod gate_tests {
         let (verdict, _) = judge_build(&results, &build_package, None, 1000);
         assert_eq!(verdict, BuildWaitVerdict::Failed);
         // The counterfactual: the Factory name finds no cells in
-        // the matrix and reads NoAnswer — the old behaviour, which
-        // proceeded to file on the failed devel build.
+        // the matrix and reads NoAnswer; filing on that reading
+        // would proceed on the failed devel build.
         let (verdict, _) = judge_build(&results, "foo", None, 1000);
         assert_eq!(verdict, BuildWaitVerdict::NoAnswer);
     }
@@ -18975,8 +18972,8 @@ mod gate_tests {
     fn gate_scope_follows_the_entry_instance() {
         // A tagged entry gates only on its own instance's buckets:
         // the filing alias scopes unlabeled entries only. The
-        // counterfactual is the old shape, which scoped every
-        // entry to the filing instance — another instance's
+        // counterfactual scopes every entry to the filing
+        // instance — another instance's
         // contributor items then INCOMING-gated a filing on the
         // first.
         let source = PipelineGateSource::new(
@@ -23149,15 +23146,15 @@ pub(crate) mod tests {
 
     #[test]
     fn collect_crash_dwell_ends_at_collection_not_pipeline_start() {
-        // Plusky CR 2026-12-17T09:26:42Z: the dwell sample used to
-        // end at pipeline start — the `now` read before discovery
-        // and delta watch — so a run spawned at 100, with pipeline
-        // start at 110 and collection at 170, reported 10 s instead
-        // of 70 s. The sample now ends at collection: with the
-        // spawn backdated 70 s and the decision clock passed in
-        // 60 s stale (pipeline start), the dwell must read ~70 s,
-        // not the 10 s the stale clock would give. The decision
-        // clock itself is untouched — the crash still routes on it.
+        // The dwell sample ends at collection, not at pipeline
+        // start — the `now` read before discovery and delta
+        // watch: a run spawned at 100, with pipeline start at
+        // 110 and collection at 170, reports 70 s, not 10 s.
+        // With the spawn backdated 70 s and the decision clock
+        // passed in 60 s stale (pipeline start), the dwell must
+        // read ~70 s, not the 10 s the stale clock would give.
+        // The decision clock itself is untouched — the crash
+        // still routes on it.
         let dir = test_dir("crash-dwell-collection-time");
         let workdir = dir.join("run-1");
         std::fs::create_dir_all(&workdir).unwrap();
@@ -23389,10 +23386,9 @@ pub(crate) mod tests {
 
     #[test]
     fn out_of_order_completion_records_no_worker_run() {
-        // The record_collected_run doc used to claim an
-        // out-of-order duration logs once; it is skipped silently
-        // (only the unrepresentable overflow logs). Pin the
-        // recording side: no worker-run observation either way.
+        // An out-of-order duration is skipped silently (only
+        // the unrepresentable overflow logs). Pin the recording
+        // side: no worker-run observation either way.
         let metrics = Metrics::new();
         let completion = CompletionFile {
             run_id: "run-1".to_string(),

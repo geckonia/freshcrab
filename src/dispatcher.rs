@@ -338,11 +338,11 @@ impl DispatchReport {
 const DISPATCHER_EXECUTOR: &str = "dispatcher";
 
 /// Distinct packages with LLM-kind handoffs that declare the LLM
-/// backend down (the outage stop-gap): repeated LLM-call failures
+/// backend down (the outage guard): repeated LLM-call failures
 /// across different items, not one item failing repeatedly (that
 /// is the per-fingerprint cap's job). The set accumulates across
 /// runs in the queue store, so a batch smaller than the threshold
-/// still trips the stop-gap once enough distinct packages have
+/// still trips the guard once enough distinct packages have
 /// been seen. At default concurrency the batch is 3 entries, so 3
 /// is the whole batch failing — a shared-dependency signature,
 /// not a per-item problem. A uniform backend failure reports the
@@ -1052,7 +1052,7 @@ impl<'a> Dispatcher<'a> {
     /// pending: clearing needs a probe, and a Hotfix entry cannot
     /// probe without dispatching LLM work to a down backend.
     ///
-    /// LLM-backend outage stop-gap: the probe clears the outage
+    /// LLM-backend outage guard: the probe clears the outage
     /// only by completing cleanly — a routed handoff (any kind)
     /// or an escalation without one keeps it declared, and the
     /// parked items keep their records. Distinct LLM-kind handoffs
@@ -1202,9 +1202,9 @@ impl<'a> Dispatcher<'a> {
         // the reset below clears `in_progress` entries back to
         // `pending` through `set_status` — which drops the lock —
         // so reclaim must run first, or intent-carrying locks
-        // would never park. The dispatcher used to reclaim here;
-        // the one-shot path runs through the same pipeline, so
-        // the pass covers it without a second copy here.
+        // would never park. The one-shot path runs through the
+        // same pipeline, so the pass covers it without a second
+        // copy here.
         let now = now_unix();
         // Crash recovery: entries stranded in `in_progress` by a
         // crashed earlier run go back to `pending` before the batch
@@ -1300,10 +1300,10 @@ impl<'a> Dispatcher<'a> {
             outcomes: Vec::new(),
         };
         let mut observer = observer;
-        // LLM-backend outage stop-gap: packages with LLM-kind
+        // LLM-backend outage guard: packages with LLM-kind
         // handoffs seen since the last declaration, seeded from
         // the store — the set accumulates across runs, so a batch
-        // smaller than the threshold still trips the stop-gap once
+        // smaller than the threshold still trips the guard once
         // enough distinct packages have been seen. At the
         // threshold the backend is declared down: LLM dispatch
         // pauses, parked items keep their records, and one outage
@@ -1925,8 +1925,9 @@ impl<'a> Dispatcher<'a> {
                     // per-entry clock read above, not the
                     // batch-start `now`: a slow batch's late
                     // entries would otherwise start their window
-                    // in the past (the locks read fresh `now_unix()`
-                    // per entry for the same reason).
+                    // before the entry was judged (the locks read
+                    // fresh `now_unix()` per entry for the same
+                    // reason).
                     let state = WaitState {
                         verdict,
                         next_check_at: entry_now + next_check_delay(verdict),
@@ -2060,7 +2061,7 @@ impl<'a> Dispatcher<'a> {
             report.count_dispatched(ForgeKind::Obs.as_str(), &entry.instance);
             // Whether this entry's outcome keeps a declared
             // outage declared: a routed handoff record, or an
-            // escalation without one. The outage stop-gap reads
+            // escalation without one. The outage guard reads
             // it below (a probe clears the outage only by
             // completing cleanly).
             let mut keeps_outage = false;
@@ -2073,9 +2074,9 @@ impl<'a> Dispatcher<'a> {
             // of propagating it, so a failed `set_status`, `escalate`,
             // `mark_filed`, or `save` releases the reservation and
             // unlocks the entry before the error leaves the run —
-            // neither leaks on an early return. The AuthRejected arm
-            // used to do this inline; the shared cleanup is the same
-            // pattern for every arm.
+            // neither leaks on an early return. The shared cleanup
+            // is the same pattern for every arm, AuthRejected
+            // included.
             // Whether this entry's handoff reserved a daily-SR-cap
             // slot: set when the ReadyToFile arm reserves one, read
             // by the shared cleanup below so a failed outcome
@@ -2088,14 +2089,15 @@ impl<'a> Dispatcher<'a> {
             let mut keep_lock = false;
             // The handover file the Started arm's executor wrote:
             // set by that arm so the shared cleanup below can
-            // remove it when the spawn never landed.
+            // remove it when `record_spawn_for` refuses the
+            // started spawn.
             let mut handover_path: Option<String> = None;
             // The spawn the Started arm's executor produced: set
             // by that arm so the shared cleanup below can stop it
-            // when the spawn never landed — an
-            // opencode spawn is a detached container, and with no
-            // parked entry tracking it, it would run to
-            // completion uncollected.
+            // when `record_spawn_for` refuses the started
+            // spawn — an opencode spawn is a detached
+            // container, and with no parked entry tracking it, it
+            // would run to completion uncollected.
             let mut refused_spawn: Option<SpawnRecord> = None;
             let outcome_result: Result<(), QueueError> = (|| {
                 queue.report_progress();
@@ -2201,8 +2203,8 @@ impl<'a> Dispatcher<'a> {
                         // The executor already wrote the handover
                         // file (Muse backend): from here the
                         // dispatcher owns its cleanup — the shared
-                        // error path below removes it when the spawn
-                        // never lands.
+                        // error path below removes it when
+                        // `record_spawn_for` refuses the spawn.
                         handover_path = spawn.handover_path.clone();
                         refused_spawn = Some(spawn.clone());
                         queue.record_spawn_for(
@@ -2455,8 +2457,7 @@ impl<'a> Dispatcher<'a> {
                             entry.package
                         );
                     }
-                    // The spawn never landed (record_spawn_for
-                    // refused it, or the outcome save failed first):
+                    // `record_spawn_for` refused the spawn:
                     // the handover file the executor already wrote
                     // would sit `requested` with no parked entry
                     // behind it and the watcher would spawn a
@@ -2523,7 +2524,7 @@ impl<'a> Dispatcher<'a> {
                 queue.unlock_entry_for(&entry.package, &entry.instance, self.dry_run)?;
                 queue.report_progress();
             }
-            // LLM-backend outage stop-gap (see `outage_check`): the
+            // LLM-backend outage guard (see `outage_check`): the
             // probe clears the outage only by completing cleanly.
             if self.outage_check(queue, &mut outage_active, keeps_outage, &outage_packages)? {
                 break;
@@ -5405,8 +5406,9 @@ mod tests {
         // cap does not count, and the route is known before the
         // worker runs (`Target::maintenance_route`), so the
         // loop-top skip passes it by. In dry-run the worker plans
-        // without filing — the point is that it ran at all: the
-        // old loop-top break left it unevaluated with no outcome.
+        // without filing — the point is that it ran at all. A
+        // loop-top break on the cap would leave it unevaluated
+        // with no outcome.
         // With a spent cap the OBS-routed Leap entry skips instead
         // (see `dispatch_spent_cap_obs_entry_skips_but_gitea_entry_behind_it_evaluates`).
         let path = tmp_path();
@@ -5440,16 +5442,15 @@ mod tests {
 
     #[test]
     fn dispatch_spent_cap_obs_entry_skips_but_gitea_entry_behind_it_evaluates() {
-        // The blocker: with the cap spent an OBS-routed Leap entry
-        // used to run its full worker, discard the filing at the
-        // handoff, and break with the cursor restored — so every
-        // later run retried the same entry while a Gitea entry
-        // ordered behind it was never evaluated. Now the OBS entry
-        // skips at the loop top with an outcome row and the loop
-        // continues: the Gitea entry behind it still evaluates
-        // in the same run. (A 0 cap no longer spends anything: it
-        // is unlimited, so this test spends the cap with a filing
-        // made earlier today.)
+        // With the cap spent, an OBS-routed Leap entry must skip
+        // at the loop top with an outcome row, and the loop must
+        // continue: running its full worker and discarding the
+        // filing at the handoff would break with the cursor
+        // restored, so every later run would retry the same entry
+        // while a Gitea entry ordered behind it never evaluated.
+        // The Gitea entry behind it still evaluates in the same
+        // run. (A 0 cap spends nothing: it is unlimited, so this
+        // test spends the cap with a filing made earlier today.)
         let _clock = crate::observer::PinnedToday::pin();
         let path = tmp_path();
         let mut queue = Queue::open(&path).unwrap();

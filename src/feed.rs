@@ -3,8 +3,8 @@
 //! guessing.
 //!
 //! The default run prints one JSON value on stdout: a [`FeedReport`].
-//! Its `entries` are the watcher entries — the same [`QueueEntry`]
-//! objects the bare array used to print — and its `coverage` names
+//! Its `entries` are the watcher entries ([`QueueEntry`]
+//! objects) and its `coverage` names
 //! what the sweep could and could not check, so "no candidates" and
 //! "could not check" are distinguishable in the output: a run with
 //! no candidates reads `coverage.verdict` `complete` with empty
@@ -20,8 +20,8 @@
 //! fields may appear within a version; consumers must ignore
 //! unknown fields. A breaking change bumps `schema_version`.
 //! Consumers must check `schema_version` and refuse a version
-//! they do not understand. Version 1 replaces the bare array the
-//! report-only run used to print (see `docs/report-only-feed.md`).
+//! they do not understand. Version 1 is the envelope form (see
+//! `docs/report-only-feed.md`).
 
 use crate::discovery::CoverageVerdict;
 use crate::watcher::{QueueEntry, WatchCoverage, WatcherNote};
