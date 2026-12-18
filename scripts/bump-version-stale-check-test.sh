@@ -38,9 +38,12 @@
 # entry refuses in any spelling of its name line, a decoded
 # workspace or lock version carrying a trailing newline refuses
 # instead of reading as a clean X.Y.Z, stale markdown
-# fails under any extension or case spelling, and a concrete image
-# tag fails in its ui, bare and partial-precision forms on any
-# surface outside source and test trees.
+# fails under every markdown extension and case spelling and in
+# extensionless changelog-style files, a concrete image tag fails
+# in its ui, bare and partial-precision forms and a digest pin
+# fails in its ui, sha512, uppercase-hex and truncated forms on
+# any surface outside source and test trees, and an extra bump
+# argument is a usage error that edits nothing.
 #
 # The fixtures use the synthetic version 9.9.9, not the repo's own:
 # this file lives in the tree the real bump greps, so fixture literals
@@ -673,6 +676,36 @@ if (cd "$dir" && bash "$WORKSPACE_VERSION" --released banana >/dev/null 2>&1); t
   echo "FAIL: --released banana printed a decision" >&2
   failures=1
 fi
+if (cd "$dir" && bash "$WORKSPACE_VERSION" extra >/dev/null 2>&1); then
+  echo "FAIL: workspace version check with an extra argument printed a version" >&2
+  failures=1
+fi
+
+# An extra bump argument is a usage error, not a bump: it refuses
+# before editing, so the tree stays clean at the old version. No
+# argument refuses the same way.
+dir="${TMP}/extra-argument"
+make_fixture "$dir"
+if (cd "$dir" && PATH="${TMP}/bin:${PATH}" bash scripts/bump-version.sh 9.9.10 extra >"${TMP}/extra-argument.out" 2>&1); then
+  echo "FAIL: bump with an extra argument succeeded" >&2
+  sed 's/^/  /' "${TMP}/extra-argument.out" >&2
+  failures=1
+elif ! grep -F -q "usage:" "${TMP}/extra-argument.out"; then
+  echo "FAIL: bump with an extra argument showed no usage diagnostic" >&2
+  sed 's/^/  /' "${TMP}/extra-argument.out" >&2
+  failures=1
+else
+  echo "ok: bump with an extra argument fails"
+fi
+if (cd "$dir" && PATH="${TMP}/bin:${PATH}" bash scripts/bump-version.sh >/dev/null 2>&1); then
+  echo "FAIL: bump with no argument succeeded" >&2
+  failures=1
+fi
+if [ -n "$(cd "$dir" && git status --porcelain)" ]; then
+  echo "FAIL: extra-argument refusal left edits behind" >&2
+  failures=1
+fi
+assert_workspace_version "$dir" 9.9.9
 
 # A workspace version carrying a trailing escaped newline is not
 # X.Y.Z: command substitution strips trailing newlines, so the
@@ -900,6 +933,61 @@ printf 'podman pull ghcr.io/geckonia/freshcrab-ui:v%s\n' "9" >> "$dir/README.md"
 plant "$dir" "ui major-only tag"
 run_case "major-only ui image tag fails" fail "$dir" "concrete freshcrab image tag still appears in"
 
+# A digest pin pins the exact image just as surely as a concrete
+# tag, so it fails in the same way: the ui image, a sha512 digest,
+# uppercase hex and a truncated digest are the same pin shape, and
+# a tag carrying a digest fails through either form. Assembled,
+# never written out (see image_tag).
+digest64=$(printf 'a%.0s' {1..64})
+digest128=$(printf 'b%.0s' {1..128})
+digest_upper=$(printf 'A%.0s' {1..64})
+
+dir="${TMP}/digest-pin"
+make_fixture "$dir"
+printf 'podman pull ghcr.io/geckonia/freshcrab@sha256:%s\n' "$digest64" >> "$dir/README.md"
+plant "$dir" "digest pin"
+run_case "digest pin fails" fail "$dir" "concrete freshcrab image tag still appears in"
+
+dir="${TMP}/ui-digest-pin"
+make_fixture "$dir"
+printf 'podman pull ghcr.io/geckonia/freshcrab-ui@sha256:%s\n' "$digest64" >> "$dir/README.md"
+plant "$dir" "ui digest pin"
+run_case "ui digest pin fails" fail "$dir" "concrete freshcrab image tag still appears in"
+
+dir="${TMP}/sha512-digest-pin"
+make_fixture "$dir"
+printf 'podman pull ghcr.io/geckonia/freshcrab@sha512:%s\n' "$digest128" >> "$dir/README.md"
+plant "$dir" "sha512 digest pin"
+run_case "sha512 digest pin fails" fail "$dir" "concrete freshcrab image tag still appears in"
+
+dir="${TMP}/uppercase-digest-pin"
+make_fixture "$dir"
+printf 'podman pull ghcr.io/geckonia/freshcrab@sha256:%s\n' "$digest_upper" >> "$dir/README.md"
+plant "$dir" "uppercase hex digest pin"
+run_case "uppercase hex digest pin fails" fail "$dir" "concrete freshcrab image tag still appears in"
+
+dir="${TMP}/truncated-digest-pin"
+make_fixture "$dir"
+printf 'podman pull ghcr.io/geckonia/freshcrab@sha256:%s\n' "abc123" >> "$dir/README.md"
+plant "$dir" "truncated digest pin"
+run_case "truncated digest pin fails" fail "$dir" "concrete freshcrab image tag still appears in"
+
+dir="${TMP}/tag-digest-pin"
+make_fixture "$dir"
+printf 'podman pull %s@sha256:%s\n' "$(image_tag 9.9.7)" "$digest64" >> "$dir/README.md"
+plant "$dir" "tag and digest pin"
+run_case "tag and digest pin fails" fail "$dir" "concrete freshcrab image tag still appears in"
+
+# Floating tags are not version copies: the quadlet units and CI
+# name the locally built image that way, so they pass.
+dir="${TMP}/floating-tags"
+make_fixture "$dir"
+printf 'Image=localhost/freshcrab:latest\n' >> "$dir/README.md"
+printf 'tags="--tag freshcrab:ci"\n' >> "$dir/README.md"
+plant "$dir" "floating tags"
+run_case "floating image tags pass" pass "$dir"
+assert_bumped "$dir"
+
 # A duplicated lock entry refuses in every TOML spelling of its
 # name line, not only the canonical one cargo writes.
 dir="${TMP}/lock-duplicate-comment"
@@ -942,6 +1030,58 @@ mkdir -p "$dir/worker"
 printf 'pinned at 9.9.9\n' > "$dir/worker/notes.mdx"
 plant "$dir" "stale version in mdx file"
 run_case "stale version in mdx file fails" fail "$dir"
+
+# The remaining markdown extensions are the same surface: a stale
+# copy does not escape by spelling the extension .mdown or .mkd.
+for ext in mdown mkd mkdn mdwn mkdown mdtxt mdtext mdc ronn qmd rmd workbook; do
+  dir="${TMP}/worker-stale-${ext}"
+  make_fixture "$dir"
+  mkdir -p "$dir/worker"
+  printf 'pinned at 9.9.9\n' > "$dir/worker/notes.${ext}"
+  plant "$dir" "stale version in .${ext} file"
+  run_case "stale version in .${ext} file fails" fail "$dir"
+done
+
+dir="${TMP}/worker-stale-upper-mdown"
+make_fixture "$dir"
+mkdir -p "$dir/worker"
+printf 'pinned at 9.9.9\n' > "$dir/worker/notes.MDOWN"
+plant "$dir" "stale version in uppercase .MDOWN file"
+run_case "stale version in uppercase .MDOWN file fails" fail "$dir"
+
+# Extensionless changelog-style files are markdown surfaces too,
+# at the root and anywhere else, in any case spelling, and with a
+# plain-text or markup suffix on the same basename.
+dir="${TMP}/root-stale-changelog"
+make_fixture "$dir"
+printf 'pinned at 9.9.9\n' > "$dir/CHANGELOG"
+plant "$dir" "stale version in root CHANGELOG"
+run_case "stale version in root CHANGELOG fails" fail "$dir"
+
+for doc_name in CHANGELOG CHANGES HISTORY NEWS README CONTRIBUTING INSTALL; do
+  dir="${TMP}/worker-stale-extensionless-${doc_name}"
+  make_fixture "$dir"
+  mkdir -p "$dir/worker"
+  printf 'pinned at 9.9.9\n' > "$dir/worker/${doc_name}"
+  plant "$dir" "stale version in extensionless ${doc_name}"
+  run_case "stale version in extensionless ${doc_name} fails" fail "$dir"
+done
+
+dir="${TMP}/worker-stale-lowercase-changelog"
+make_fixture "$dir"
+mkdir -p "$dir/worker"
+printf 'pinned at 9.9.9\n' > "$dir/worker/changelog"
+plant "$dir" "stale version in lowercase changelog"
+run_case "stale version in lowercase changelog fails" fail "$dir"
+
+for doc_file in CHANGELOG.txt README.rst NEWS.adoc; do
+  dir="${TMP}/worker-stale-${doc_file}"
+  make_fixture "$dir"
+  mkdir -p "$dir/worker"
+  printf 'pinned at 9.9.9\n' > "$dir/worker/${doc_file}"
+  plant "$dir" "stale version in ${doc_file}"
+  run_case "stale version in ${doc_file} fails" fail "$dir"
+done
 
 # The real tree bumps clean: the workspace line, lock entries and
 # man stamps move to the next patch version, every manifest still

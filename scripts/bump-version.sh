@@ -19,10 +19,11 @@
 # version copy survives there; code, tests and CI configuration carry
 # unrelated versions that can equal this repo's by coincidence, so
 # they are not grepped for the old version. A second check refuses
-# any concrete freshcrab image tag anywhere outside source and test
-# trees, at any age and precision: the placeholder is the only
-# tag form the docs may carry, so a concrete tag is a pinned
-# copy whether it lags the old version, equals it, or runs ahead.
+# any concrete freshcrab image tag or digest pin anywhere outside
+# source and test trees, at any age and precision: the placeholder
+# is the only version form the docs may carry, so a concrete tag
+# or digest is a pinned copy whether it lags the old version,
+# equals it, or runs ahead.
 # The script rewrites the workspace line
 # and regenerates the pages, then verifies the result, so a
 # half-applied bump fails here rather than riding along in a
@@ -35,7 +36,7 @@ set -euo pipefail
 semver='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
 
 new="${1:-}"
-if ! [[ "$new" =~ $semver ]]; then
+if [ $# -ne 1 ] || ! [[ "$new" =~ $semver ]]; then
   echo "usage: $0 X.Y.Z" >&2
   exit 2
 fi
@@ -357,6 +358,25 @@ done
 # other version strings are dependency versions, so they are not
 # grepped either. The man pages are in scope: regenerated above,
 # they must not retain the old stamp.
+#
+# Markdown anywhere means every markdown extension in any case
+# spelling, plus the extensionless changelog-style files (and
+# their plain-text or markup-suffixed forms) that carry release
+# notes without an extension to match on. The set is enumerated
+# here in full: a spelling left out of the list is a surface the
+# check does not grep.
+stale_surfaces=(docs contrib completions man scripts)
+for stale_ext in md markdown mdx mdown mdwn mkd mkdn mkdown mdtxt mdtext mdc ronn qmd rmd workbook; do
+  stale_surfaces+=(":(glob,icase)**/*.$stale_ext")
+done
+for stale_doc in CHANGELOG CHANGES HISTORY NEWS README CONTRIBUTING INSTALL; do
+  stale_surfaces+=(
+    ":(glob,icase)**/$stale_doc"
+    ":(glob,icase)**/$stale_doc.txt"
+    ":(glob,icase)**/$stale_doc.rst"
+    ":(glob,icase)**/$stale_doc.adoc"
+  )
+done
 check_stale_version() {
   local check_old="$1"
   local check_old_re=${check_old//./\\.}
@@ -374,7 +394,7 @@ check_stale_version() {
   # tag, so an exact `freshcrab:v<old>` reference on a release
   # surface is a stale copy like any other. That exception is what
   # let the docs pin lag two releases unnoticed.
-  git grep -E -n "(^|[^0-9.])$check_old_re([^0-9.]|$)" -- ':(glob,icase)**/*.md' ':(glob,icase)**/*.markdown' ':(glob,icase)**/*.mdx' docs contrib completions man scripts >"$stale_tmp" || stale_rc=$?
+  git grep -E -n "(^|[^0-9.])$check_old_re([^0-9.]|$)" -- "${stale_surfaces[@]}" >"$stale_tmp" || stale_rc=$?
   if [ "$stale_rc" -gt 1 ]; then
     echo "stale-version check failed (git grep exit $stale_rc)" >&2
     exit 1
@@ -416,16 +436,21 @@ done
 # one that runs ahead of it. So refuse any concrete freshcrab image
 # tag — `freshcrab:v<version>` or `freshcrab-ui:v<version>` at any
 # precision (vX and vX.Y pin a release line just as surely), and
-# the bare form without the `v` at any precision — anywhere
-# outside source and test trees, where a pinned image reference would likewise be a
+# the bare form without the `v` at any precision — and any digest
+# pin, which pins the exact image without naming a version at all:
+# a sha256 or sha512 digest in any hex case or length, alone or
+# beside a tag. The refusal applies anywhere outside source and
+# test trees, where a pinned image reference would likewise be a
 # copy of this repo's version: the placeholder `vX.Y.Z` is the only
-# tag form allowed, at any age. The pattern names this repo's
-# image, so unrelated versions in those files — action pins, tool
-# pins — do not match it. Source and tests stay out of scope: an
-# image-tag string there is a fixture, not a published surface.
+# version form allowed, at any age. Floating tags (`latest`, the
+# CI build's `ci`) name no version and stay allowed. The pattern
+# names this repo's image, so unrelated versions in those files —
+# action pins, tool pins — do not match it. Source and tests stay
+# out of scope: an image-tag string there is a fixture, not a
+# published surface.
 tag_tmp=$(mktemp)
 tag_rc=0
-git grep -E -n 'freshcrab(-ui)?:v?[0-9]+(\.[0-9]+)*' -- . ':(exclude)src' ':(exclude)tests' ':(exclude,glob)crates/*/src/**' ':(exclude,glob)crates/*/tests/**' >"$tag_tmp" || tag_rc=$?
+git grep -E -n 'freshcrab(-ui)?(:v?[0-9]+(\.[0-9]+)*|@sha(256|512):[0-9a-fA-F]+)' -- . ':(exclude)src' ':(exclude)tests' ':(exclude,glob)crates/*/src/**' ':(exclude,glob)crates/*/tests/**' >"$tag_tmp" || tag_rc=$?
 if [ "$tag_rc" -gt 1 ]; then
   echo "concrete image-tag check failed (git grep exit $tag_rc)" >&2
   exit 1
