@@ -57,9 +57,12 @@
 # exclusion), with backslash-newline continuations joined before
 # either scan. A stale copy at the end of a sentence fails like
 # one mid-sentence, a symlinked surface is scanned through the
-# link under its link path, and WHATS-NEW is a changelog-style
-# doc name like WHATSNEW. An extra bump argument is a usage
-# error that edits nothing.
+# link under its link path, the same directory reached through
+# two link paths is scanned under both, and WHATS-NEW is a
+# changelog-style doc name like WHATSNEW. An extra bump
+# argument is a usage error that edits nothing, and a workspace
+# behind the released version refuses the --released decision
+# instead of reading as already past it.
 #
 # The fixtures use the synthetic version 9.9.9, not the repo's own:
 # this file lives in the tree the real bump greps, so fixture literals
@@ -319,20 +322,26 @@ assert_workspace_version() {
 
 # assert_released_decision DIR RELEASED EXPECTED — the post-release
 # current-version decision: bump when the workspace still carries the
-# released version, nothing when it already moved past it, diverge
-# when a manifest carries a literal instead of inheriting.
+# released version, nothing when it already moved past it, behind
+# when it has not reached it yet, diverge when a manifest carries
+# a literal instead of inheriting.
 assert_released_decision() {
-  local dir="$1" released="$2" expect="$3" rc=0 out
+  local dir="$1" released="$2" expect="$3" rc=0 out diag
   out=$(cd "$dir" && bash "$WORKSPACE_VERSION" --released "$released" 2>&1) || rc=$?
-  if [ "$expect" = diverge ]; then
+  if [ "$expect" = diverge ] || [ "$expect" = behind ]; then
+    if [ "$expect" = diverge ]; then
+      diag="does not inherit the workspace version"
+    else
+      diag="behind the released version"
+    fi
     case "$out" in
-      *"does not inherit the workspace version"*) ;;
+      *"$diag"*) ;;
       *) rc=0 ;;
     esac
     if [ "$rc" -ne 0 ]; then
-      echo "ok: released decision refuses divergence in ${dir##*/}"
+      echo "ok: released decision refuses ${expect} in ${dir##*/}"
     else
-      echo "FAIL: released decision in ${dir##*/} (expected divergence refusal, got exit ${rc}: ${out})" >&2
+      echo "FAIL: released decision in ${dir##*/} (expected ${expect} refusal, got exit ${rc}: ${out})" >&2
       failures=1
     fi
     return
@@ -420,6 +429,10 @@ rm -f "$dir/Cargo.lock.bak"
 plant "$dir" "lock entry lags workspace"
 assert_workspace_version "$dir" 9.9.9
 assert_released_decision "$dir" 9.9.9 bump
+assert_released_decision "$dir" 9.9.10 behind
+assert_released_decision "$dir" 10.0.0 behind
+assert_released_decision "$dir" 99999999999999999999.0.0 behind
+assert_released_decision "$dir" 9.9.8 nothing
 run_case "lagging lock entry synchronizes" pass "$dir"
 assert_bumped "$dir"
 assert_workspace_version "$dir" 9.9.10
@@ -1318,6 +1331,29 @@ ln -s . "$dir/src/shared/self"
 ln -s ../src/shared "$dir/docs/linked-dir"
 plant "$dir" "symlinked directory surface"
 run_case "symlinked directory surface fails" fail "$dir"
+
+# The same directory reached through two paths inside one
+# symlinked directory is scanned under both paths: the src/
+# spelling is excluded, the alias spelling is a surface, and
+# visiting the excluded spelling first must not dedup the
+# surface spelling away. Only the ancestor chain guards cycles.
+dir="${TMP}/symlinked-dir-alias-stale"
+make_fixture "$dir"
+mkdir -p "$dir/src/shared/src"
+printf 'pinned at 9.9.9\n' > "$dir/src/shared/src/guide.txt"
+ln -s src "$dir/src/shared/alias"
+ln -s src/shared "$dir/linked"
+plant "$dir" "symlinked directory alias stale surface"
+run_case "symlinked directory alias stale surface fails" fail "$dir"
+
+dir="${TMP}/symlinked-dir-alias-tag"
+make_fixture "$dir"
+mkdir -p "$dir/src/shared/src"
+printf 'podman pull %s\n' "$(image_tag 9.9.7)" > "$dir/src/shared/src/guide.txt"
+ln -s src "$dir/src/shared/alias"
+ln -s src/shared "$dir/linked"
+plant "$dir" "symlinked directory alias tag surface"
+run_case "symlinked directory alias tag surface fails" fail "$dir" "concrete freshcrab image tag still appears in"
 
 # A broken symlink carries no content to scan and passes.
 dir="${TMP}/broken-symlink-surface"

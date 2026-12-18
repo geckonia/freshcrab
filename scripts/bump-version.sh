@@ -612,25 +612,27 @@ if listing.returncode != 0:
 
 def expand(path):
     # A symlinked directory is listed as the link alone, so its
-    # files are enumerated here under the link path; the inode
-    # set keeps a link cycle from recursing forever. Anything
-    # else is its own single entry.
+    # files are enumerated here under the link path. Only the
+    # ancestor chain guards a link cycle: the same directory
+    # reached through a second path is enumerated again under
+    # that path, because surface classification reads the path —
+    # an excluded spelling (src/...) visited first must not
+    # dedup away a surface spelling (alias/...) of the same
+    # files. Anything else is its own single entry.
     if not (os.path.islink(path) and os.path.isdir(path)):
         yield path, path
         return
-    seen = set()
-    stack = [(path, path)]
+    stack = [(path, path, ())]
     while stack:
-        display, fs_path = stack.pop()
+        display, fs_path, ancestors = stack.pop()
         try:
             stat = os.stat(fs_path)
         except OSError:
             continue
-        key = (stat.st_dev, stat.st_ino)
-        if key in seen:
-            continue
-        seen.add(key)
         yield display, fs_path
+        key = (stat.st_dev, stat.st_ino)
+        if key in ancestors:
+            continue
         try:
             names = sorted(os.listdir(fs_path))
         except OSError as exc:
@@ -639,7 +641,9 @@ def expand(path):
         for name in names:
             child = os.path.join(fs_path, name)
             if os.path.isdir(child):
-                stack.append((display + "/" + name, child))
+                stack.append(
+                    (display + "/" + name, child, ancestors + (key,))
+                )
             else:
                 yield display + "/" + name, child
 
