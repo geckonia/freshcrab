@@ -184,7 +184,13 @@ impl AuthBreaker {
     /// credentials: only `tripped_at` + `fingerprint` are
     /// stored (never credential material, never the reason
     /// text, which may quote a forge). A cleared breaker
-    /// removes the file.
+    /// removes the quarantine first and the state second: an
+    /// interruption between the removals leaves the tripped
+    /// state (fail safe), never an orphan quarantine a restart
+    /// would read as an interrupted fail-safe and revive after
+    /// a legitimate clear. A quarantine that cannot be removed
+    /// keeps the state in place and errors, so the clear
+    /// retries instead of stranding the orphan.
     pub fn save(&self, path: &std::path::Path) -> Result<(), String> {
         match &self.tripped {
             Some(tripped) => {
@@ -195,28 +201,38 @@ impl AuthBreaker {
                 .to_string();
                 crate::atomic::atomic_write(path, &text)
             }
-            None => match std::fs::remove_file(path) {
-                Ok(()) => Ok(()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(e) => Err(format!("cannot remove auth breaker state: {e}")),
-            },
+            None => {
+                remove_state_file(&quarantine_path(path), "auth breaker quarantine")?;
+                remove_state_file(path, "auth breaker state")
+            }
         }
     }
 
-    /// Restore a persisted tripped state. A missing file is a
-    /// closed breaker. Anything else unreadable or malformed
-    /// fails safe, never open: the state is quarantined beside
-    /// the original, the breaker starts tripped for the
-    /// current fingerprint, and a valid tripped state is
-    /// written back at once — a crash-loop must not re-present
-    /// rejected credentials on every restart because the state
-    /// file rotted. A future `tripped_at` (clock skew, hand
-    /// edit) clamps to `now`, so it blocks for one probe
-    /// interval from now, never arbitrarily far out.
+    /// Restore a persisted tripped state. A missing file with
+    /// no quarantine beside it is a closed breaker. Anything
+    /// else unreadable or malformed — and a quarantine orphaned
+    /// by a fail-safe interrupted before its replacement
+    /// landed — fails safe, never open: the breaker starts
+    /// tripped for the current fingerprint and a valid tripped
+    /// state is written back at once, so a crash-loop must not
+    /// re-present rejected credentials on every restart
+    /// because the state file rotted. A future `tripped_at`
+    /// (clock skew, hand edit) clamps to `now`, so it blocks
+    /// for one probe interval from now, never arbitrarily far
+    /// out.
     pub fn load(path: &std::path::Path, now: u64, fingerprint: u64) -> Self {
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if quarantine_path(path).symlink_metadata().is_ok() {
+                    return Self::fail_safe(
+                        path,
+                        now,
+                        fingerprint,
+                        "auth breaker state missing beside its quarantine",
+                        false,
+                    );
+                }
                 return AuthBreaker::default();
             }
             Err(e) => {
@@ -225,6 +241,7 @@ impl AuthBreaker {
                     now,
                     fingerprint,
                     &format!("cannot read auth breaker state: {e}"),
+                    true,
                 );
             }
         };
@@ -249,28 +266,59 @@ impl AuthBreaker {
                     reason: "credentials rejected (restored after restart)".to_string(),
                 }),
             },
-            Err(e) => Self::fail_safe(path, now, fingerprint, &e),
+            Err(e) => Self::fail_safe(path, now, fingerprint, &e, true),
         }
     }
 
-    /// The fail-safe restore for unreadable/malformed state:
-    /// quarantine the file, start tripped for the current
-    /// fingerprint, persist that state immediately. Every step
-    /// is logged; a failed quarantine or write still returns
-    /// the tripped breaker (the cycle-end save retries).
-    fn fail_safe(path: &std::path::Path, now: u64, fingerprint: u64, cause: &str) -> Self {
-        let mut quarantine = path.as_os_str().to_os_string();
-        quarantine.push(".corrupt");
-        let quarantine = std::path::PathBuf::from(quarantine);
-        match std::fs::rename(path, &quarantine) {
-            Ok(()) => eprintln!(
-                "{cause}: quarantined to {}; auth circuit breaker starts tripped (fail safe, not open)",
+    /// The fail-safe restore for unreadable/malformed state (or
+    /// an orphan quarantine): start tripped for the current
+    /// fingerprint and persist that state immediately. The
+    /// original is copied to the quarantine, never renamed
+    /// away, and stays at the state path until the replacement
+    /// is atomically installed over it: a failed write or an
+    /// exit between the steps leaves the malformed original
+    /// (or the orphan quarantine) for the next restart to fail
+    /// safe on again, instead of a missing file reading as a
+    /// closed breaker. Every step is logged; a failed
+    /// quarantine copy or write still returns the tripped
+    /// breaker (the cycle-end save retries).
+    fn fail_safe(
+        path: &std::path::Path,
+        now: u64,
+        fingerprint: u64,
+        cause: &str,
+        quarantine_original: bool,
+    ) -> Self {
+        let quarantine = quarantine_path(path);
+        if quarantine_original {
+            // Replace any stale quarantine without following a
+            // symlink planted at its path; the original stays
+            // put throughout, so an interruption here loses
+            // only the forensic copy.
+            let _ = std::fs::remove_file(&quarantine);
+            let copied = std::fs::File::open(path).and_then(|mut original| {
+                let mut copy = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&quarantine)?;
+                std::io::copy(&mut original, &mut copy)?;
+                copy.sync_all()
+            });
+            match copied {
+                Ok(()) => eprintln!(
+                    "{cause}: quarantined to {}; auth circuit breaker starts tripped (fail safe, not open)",
+                    quarantine.display()
+                ),
+                Err(e) => eprintln!(
+                    "{cause}: cannot quarantine to {} ({e}); auth circuit breaker starts tripped (fail safe, not open)",
+                    quarantine.display()
+                ),
+            }
+        } else {
+            eprintln!(
+                "{cause}: quarantined state at {}; auth circuit breaker starts tripped (fail safe, not open)",
                 quarantine.display()
-            ),
-            Err(e) => eprintln!(
-                "{cause}: cannot quarantine to {} ({e}); auth circuit breaker starts tripped (fail safe, not open)",
-                quarantine.display()
-            ),
+            );
         }
         let breaker = AuthBreaker {
             tripped: Some(TrippedAuth {
@@ -281,10 +329,27 @@ impl AuthBreaker {
         };
         if let Err(e) = breaker.save(path) {
             eprintln!(
-                "cannot persist the fail-safe auth circuit breaker ({e}): it blocks this process and the cycle-end save retries; a restart before a successful save re-reads the quarantined state and fails safe again"
+                "cannot persist the fail-safe auth circuit breaker ({e}): it blocks this process and the cycle-end save retries; a restart before a successful save re-reads the malformed or quarantined state and fails safe again"
             );
         }
         breaker
+    }
+}
+
+/// The quarantine beside an auth-breaker state file: the
+/// malformed original, copied there by the fail-safe restore.
+fn quarantine_path(path: &std::path::Path) -> std::path::PathBuf {
+    let mut quarantine = path.as_os_str().to_os_string();
+    quarantine.push(".corrupt");
+    std::path::PathBuf::from(quarantine)
+}
+
+/// Remove one auth-breaker state file; already-gone is success.
+fn remove_state_file(path: &std::path::Path, what: &str) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("cannot remove {what}: {e}")),
     }
 }
 
@@ -7131,6 +7196,84 @@ mod tests {
         let restored = AuthBreaker::load(&path, 5000, 42);
         assert!(restored.blocks(5000, 42).is_some());
         assert_eq!(restored.tripped_fingerprint(), Some(42));
+    }
+
+    #[test]
+    fn auth_breaker_interrupted_fail_safe_write_stays_blocked_on_restart() {
+        // The interrupted-write boundary: the malformed state is
+        // quarantined but the replacement write fails (full disk,
+        // exit between the steps). The original must still be at
+        // the state path, so a restart fails safe again instead
+        // of seeing NotFound and re-presenting the same rejected
+        // credentials with an open breaker.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json.auth-breaker.json");
+        std::fs::write(&path, "not json").unwrap();
+        crate::atomic::FAIL_RENAME.set(Some(path.clone()));
+        let breaker = AuthBreaker::load(&path, 5000, 42);
+        assert!(crate::atomic::FAIL_RENAME.take().is_none());
+        assert!(breaker.blocks(5000, 42).is_some());
+        // Restart after the failed replacement write: unchanged
+        // credentials stay blocked.
+        let restored = AuthBreaker::load(&path, 5000, 42);
+        assert!(
+            restored.blocks(5000, 42).is_some(),
+            "restart after an interrupted fail-safe write opened the breaker"
+        );
+        assert_eq!(restored.tripped_fingerprint(), Some(42));
+    }
+
+    #[test]
+    fn auth_breaker_orphan_quarantine_fails_safe_on_restart() {
+        // A quarantine with no state file is the residue of a
+        // fail-safe interrupted before the replacement landed
+        // (or left by a version that renamed the original away):
+        // restart must fail safe, never read it as a clear.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json.auth-breaker.json");
+        let quarantine = dir.path().join("queue.json.auth-breaker.json.corrupt");
+        std::fs::write(&quarantine, "not json").unwrap();
+        let breaker = AuthBreaker::load(&path, 5000, 42);
+        assert!(breaker.blocks(5000, 42).is_some());
+        // The valid tripped state is written back, so the next
+        // restart loads it directly and stays blocked.
+        let restored = AuthBreaker::load(&path, 5000, 42);
+        assert!(restored.blocks(5000, 42).is_some());
+        assert_eq!(restored.tripped_fingerprint(), Some(42));
+    }
+
+    #[test]
+    fn auth_breaker_legitimate_clear_does_not_revive_quarantine() {
+        // Clearing after a successful poll removes the quarantine
+        // with the state: the orphan check must not revive a
+        // breaker the credentials have since cleared.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json.auth-breaker.json");
+        let quarantine = dir.path().join("queue.json.auth-breaker.json.corrupt");
+        std::fs::write(&path, "not json").unwrap();
+        let mut breaker = AuthBreaker::load(&path, 5000, 42);
+        assert!(quarantine.exists());
+        breaker.clear();
+        breaker.save(&path).unwrap();
+        assert!(!path.exists());
+        assert!(!quarantine.exists());
+        assert!(!AuthBreaker::load(&path, 5000, 42).is_tripped());
+    }
+
+    #[test]
+    fn auth_breaker_unreadable_state_stays_blocked_on_restart() {
+        // Unreadable, not malformed: a directory at the state
+        // path cannot be copied to the quarantine nor replaced
+        // by the atomic write, and it must still be there on
+        // restart — renaming it away would leave NotFound and
+        // an open breaker.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json.auth-breaker.json");
+        std::fs::create_dir(&path).unwrap();
+        let breaker = AuthBreaker::load(&path, 5000, 42);
+        assert!(breaker.blocks(5000, 42).is_some());
+        let restored = AuthBreaker::load(&path, 5000, 42);
+        assert!(restored.blocks(5000, 42).is_some());
     }
 
     #[test]
