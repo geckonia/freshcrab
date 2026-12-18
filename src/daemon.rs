@@ -36,6 +36,9 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 
+use crate::api::{
+    lock_observer, lock_queue, spawn_api_server, ApiState, CycleStatus, PublishedState,
+};
 use crate::cleanup::{
     execute_cleanup, obsolete_notify_reason, obsolete_repository_key, partition_qualified,
     plan_cleanup, run_sweeps, should_run, stale_package_key, stale_reason, CleanupState,
@@ -61,9 +64,7 @@ use crate::sources::registry::{build_registry, DownSet, ForgePoll, PollOutcome};
 use crate::sources::{env_token, tokens_for_hosts, ForgeKind, HostTokens, PollScope, SourceItem};
 use crate::testing::Testing;
 use crate::watcher::Watcher;
-use crate::webui::{
-    lock_observer, lock_queue, spawn_ui_server, CycleStatus, PublishedState, UiState,
-};
+use crate::webui::spawn_ui_server;
 use geectl::gitea::GiteaClient;
 use geectl::http::UreqClient;
 use geectl::obs::ObsClient;
@@ -2642,7 +2643,7 @@ pub fn run_daemon(
     // shows live reservations. The daemon loop locks
     // it per cycle, like the queue.
     let shared_observer = Arc::new(Mutex::new(observer));
-    let ui_state = Arc::new(UiState {
+    let ui_state = Arc::new(ApiState {
         queue: Arc::clone(&shared_queue),
         observer: Arc::clone(&shared_observer),
         published: ArcSwap::from_pointee(PublishedState::default()),
@@ -2669,6 +2670,26 @@ pub fn run_daemon(
         Err(e) => {
             eprintln!("cannot start the web UI ({e})");
             return ExitCode::from(1);
+        }
+    };
+    // The daemon API listener (JSON/mutations for the
+    // standalone UI): fatal on bind failure when enabled,
+    // disabled explicitly by `api_port: 0` (headless).
+    let _api_server = if current.api_port == 0 {
+        eprintln!("freshcrab-api: disabled (api_port: 0), daemon is headless");
+        None
+    } else {
+        match spawn_api_server(
+            Arc::clone(&ui_state),
+            &current.api_bind,
+            current.api_port,
+            current.clone(),
+        ) {
+            Ok(handle) => Some(handle),
+            Err(e) => {
+                eprintln!("cannot start the daemon API ({e})");
+                return ExitCode::from(1);
+            }
         }
     };
     // Freshly opened, the in-memory queue matches the file.

@@ -114,6 +114,8 @@ const KNOWN_KEYS: &[&str] = &[
     "package_overrides",
     "ui_bind",
     "ui_port",
+    "api_bind",
+    "api_port",
     "ui_base_url",
 ];
 
@@ -500,6 +502,8 @@ pub const DEFAULT_REVIEW_CANARY_SIZE: u32 = 3;
 /// defaults below both read these.
 pub const DEFAULT_UI_BIND: &str = "127.0.0.1";
 pub const DEFAULT_UI_PORT: u16 = 8080;
+pub const DEFAULT_API_BIND: &str = "127.0.0.1";
+pub const DEFAULT_API_PORT: u16 = 8081;
 
 /// Validated configuration.
 #[derive(Debug, Clone, PartialEq)]
@@ -748,6 +752,15 @@ pub struct Config {
     /// startup — changing it needs a restart, since the listener is
     /// bound once.
     pub ui_port: u16,
+    /// The daemon API bind address: the JSON/mutation listener
+    /// the `freshcrab-ui` process talks to. Default `127.0.0.1`
+    /// (loopback). An IP literal only, like `ui_bind`. Read at
+    /// startup — changing it needs a restart.
+    pub api_bind: String,
+    /// The daemon API port. Default `8081`. `0` disables the
+    /// API listener (headless daemon; the UI then has nothing
+    /// to talk to — the operator's explicit choice).
+    pub api_port: u16,
     /// The base URL the notification link line points at. Unset
     /// means no UI line in notifications. Reloaded per cycle like
     /// other config — it only affects notification
@@ -818,6 +831,8 @@ impl Default for Config {
             package_overrides: Vec::new(),
             ui_bind: DEFAULT_UI_BIND.to_string(),
             ui_port: DEFAULT_UI_PORT,
+            api_bind: DEFAULT_API_BIND.to_string(),
+            api_port: DEFAULT_API_PORT,
             ui_base_url: None,
             path: String::new(),
         }
@@ -1737,6 +1752,7 @@ fn require_int(
         "llm_outage_packages" => crate::dispatcher::LLM_OUTAGE_PACKAGES as i64,
         "cleanup_interval_hours" => 168,
         "ui_port" => DEFAULT_UI_PORT as i64,
+        "api_port" => DEFAULT_API_PORT as i64,
         _ => 0,
     };
     require_int_labelled(map, name, name, default, minimum, maximum)
@@ -1922,6 +1938,12 @@ fn validate(map: &serde_yaml::Mapping) -> Result<Config, ConfigError> {
         package_overrides,
         ui_bind: validate_ui_bind(require_string(map, "ui_bind")?)?,
         ui_port: require_int(map, "ui_port", 1, 65535)? as u16,
+        api_bind: validate_bind(
+            require_string(map, "api_bind")?,
+            "api_bind",
+            DEFAULT_API_BIND,
+        )?,
+        api_port: require_int(map, "api_port", 0, 65535)? as u16,
         ui_base_url,
         path: String::new(),
     })
@@ -1933,12 +1955,21 @@ fn validate(map: &serde_yaml::Mapping) -> Result<Config, ConfigError> {
 /// startup, and a name that failed to resolve must not silently
 /// bind somewhere else.
 fn validate_ui_bind(value: String) -> Result<String, ConfigError> {
+    validate_bind(value, "ui_bind", DEFAULT_UI_BIND)
+}
+
+/// Validate a bind value at config load: empty means the
+/// default loopback bind; otherwise an IP literal (v4 or v6).
+/// A hostname is a config error — the bind is resolved once at
+/// startup, and a name that failed to resolve must not silently
+/// bind somewhere else.
+fn validate_bind(value: String, key: &str, default: &str) -> Result<String, ConfigError> {
     if value.is_empty() {
-        return Ok(DEFAULT_UI_BIND.to_string());
+        return Ok(default.to_string());
     }
     value
         .parse::<std::net::IpAddr>()
-        .map_err(|_| ConfigError(format!("ui_bind: expected an IP address, got {value:?}")))?;
+        .map_err(|_| ConfigError(format!("{key}: expected an IP address, got {value:?}")))?;
     Ok(value)
 }
 
@@ -4077,6 +4108,21 @@ mod tests {
             cfg.ui_base_url.as_deref(),
             Some("https://host.example/@user")
         );
+    }
+
+    #[test]
+    fn api_bind_and_port_default_and_parse() {
+        let cfg = load_config_text("").unwrap();
+        assert_eq!(cfg.api_bind, "127.0.0.1");
+        assert_eq!(cfg.api_port, 8081);
+        let cfg = load_config_text("api_bind: 0.0.0.0\napi_port: 9001\n").unwrap();
+        assert_eq!(cfg.api_bind, "0.0.0.0");
+        assert_eq!(cfg.api_port, 9001);
+        // api_port: 0 disables the API listener (headless).
+        let cfg = load_config_text("api_port: 0\n").unwrap();
+        assert_eq!(cfg.api_port, 0);
+        assert!(load_config_text("api_bind: localhost\n").is_err());
+        assert!(load_config_text("api_port: 65536\n").is_err());
     }
 
     #[test]

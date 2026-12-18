@@ -1,4 +1,5 @@
 use super::{escape_html, item_from_query, Item, ItemLookupError, QueueSnapshot, Response};
+use crate::api_dto::{WorkerLogEventDto, WorkerLogPageDto};
 use crate::config::AgentBackend;
 use crate::worker_log::{self, Event, Sample, Samples};
 use serde::Serialize;
@@ -105,7 +106,7 @@ fn page<'a>(
     Some(result)
 }
 
-pub(super) fn handle(snapshot: &QueueSnapshot, request: &super::HttpRequest) -> Response {
+pub(crate) fn handle(snapshot: &QueueSnapshot, request: &super::HttpRequest) -> Response {
     if request.method != "GET" {
         return Response::method_not_allowed(true);
     }
@@ -160,7 +161,7 @@ pub(super) fn handle(snapshot: &QueueSnapshot, request: &super::HttpRequest) -> 
     }
 }
 
-pub(super) fn render(out: &mut String, item: &Item<'_>) {
+pub fn render(out: &mut String, item: &Item<'_>) {
     let samples = worker_log::samples();
     let Some(p) = page(&samples, None, item, 0, LIMIT) else {
         let lock = match item {
@@ -228,4 +229,64 @@ pub(super) fn render(out: &mut String, item: &Item<'_>) {
         r#"</ol><p role="status" aria-live="polite">{status}</p><button hidden type="button">Pause Updates</button></section>"#
     );
     out.push_str(include_str!("item_log.html"));
+}
+
+/// `GET /api/worker-log?package=&instance=&created_at=`: the
+/// item page's initial worker-activity page as a DTO (200 with
+/// `null` when there is no page). The entry is resolved by its
+/// generation identity `(package, instance, created_at)` from
+/// the published snapshot: no match answers `null`, never 404,
+/// so a snapshot that advanced between the UI's state fetch and
+/// this fetch yields the no-page fallback instead of a
+/// different run's page. A missing package or created_at, or a
+/// duplicated query key, is a 400.
+pub(crate) fn handle_initial(snapshot: &QueueSnapshot, request: &super::HttpRequest) -> Response {
+    let query = &request.query;
+    let get = |key: &str| {
+        query
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    };
+    let mut seen = std::collections::HashSet::new();
+    if query.iter().any(|(key, _)| !seen.insert(key)) {
+        return Response::bad_request(true);
+    }
+    let (Some(package), Some(created_at)) = (get("package"), get("created_at")) else {
+        return Response::bad_request(true);
+    };
+    let instance = get("instance").unwrap_or("");
+    let Some(entry) = snapshot.entries.iter().find(|entry| {
+        entry.package == package && entry.instance == instance && entry.created_at == created_at
+    }) else {
+        return Response::json(&Option::<WorkerLogPageDto>::None);
+    };
+    let page = page(
+        &worker_log::samples(),
+        None,
+        &Item::Updater(entry),
+        0,
+        LIMIT,
+    )
+    .map(|p| WorkerLogPageDto {
+        run_id: p.run_id.to_string(),
+        source: p.source.to_string(),
+        events: p
+            .events
+            .iter()
+            .map(|event| WorkerLogEventDto {
+                seq: event.seq,
+                time: event.time,
+                step: event.step.to_string(),
+                severity: event.severity.to_string(),
+                message: event.message.to_string(),
+            })
+            .collect(),
+        next: p.next,
+        gap: p.gap,
+        terminal: p.terminal,
+        more: p.more,
+        heartbeat: p.heartbeat,
+    });
+    Response::json(&page)
 }

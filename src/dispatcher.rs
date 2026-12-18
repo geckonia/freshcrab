@@ -3086,7 +3086,7 @@ mod tests {
 
     #[test]
     fn factory_comparison_follows_the_gated_filing_without_get_time_reads() {
-        use crate::webui::{get_for_test, QueueSnapshot};
+        use crate::api::{get_for_test, QueueSnapshot};
         use geectl::obs::{DirectoryListing, SourceFile};
 
         struct Graded(String);
@@ -3596,7 +3596,7 @@ mod tests {
             .record_pending_filing("foo", pending_filing("foo"), &live)
             .unwrap();
         queue.save(&live).unwrap();
-        let state = crate::webui::watch_test_cycle(queue, std::path::Path::new(&path));
+        let state = crate::api::watch_test_cycle(queue, std::path::Path::new(&path));
         let mut queue = state.queue.lock().unwrap();
         let persisted = fs::read(&path).unwrap();
         assert!(state.read_published().unwrap().snapshot.entries[0]
@@ -7913,7 +7913,7 @@ mod tests {
         let live = DryRun::new(false);
         let path = dir.path().join("queue.json");
         let queue = Queue::open(path.to_str().unwrap()).unwrap();
-        let state = crate::webui::watch_test_cycle(queue, &path);
+        let state = crate::api::watch_test_cycle(queue, &path);
         let mut queue = state.queue.lock().unwrap();
         // Break the queue file after the queue is open: the
         // outcome save cannot land. The file becomes a
@@ -8004,7 +8004,7 @@ mod tests {
             }
         }
 
-        struct WatchingGate<'a>(&'a crate::webui::UiState);
+        struct WatchingGate<'a>(&'a crate::api::ApiState);
         impl GateSource for WatchingGate<'_> {
             fn gate_input(
                 &self,
@@ -8038,7 +8038,7 @@ mod tests {
         queue.set_status("foo", "in_progress", &live).unwrap();
         queue.lock_entry("foo", "crashed", 1000, &live).unwrap();
         queue.save(&live).unwrap();
-        let state = crate::webui::watch_test_cycle(queue, &path);
+        let state = crate::api::watch_test_cycle(queue, &path);
         let mut queue = state.queue.lock().unwrap();
         let report = Dispatcher::new(&Plan, &config(4, None), &live, false, &WatchingGate(&state))
             .dispatch(&mut queue, None)
@@ -8048,7 +8048,7 @@ mod tests {
 
     #[test]
     fn dispatch_started_outcome_parks_the_entry_in_progress() {
-        struct WatchingWorker<'a>(&'a crate::webui::UiState);
+        struct WatchingWorker<'a>(&'a crate::api::ApiState);
         impl WorkerRunner for WatchingWorker<'_> {
             fn run(&self, entry: &QueueEntry, queue: &mut Queue) -> WorkerOutcome {
                 let during = self.0.read_published().unwrap();
@@ -8071,7 +8071,7 @@ mod tests {
         let live = DryRun::new(false);
         let path = dir.path().join("queue.json");
         let queue = Queue::open(path.to_str().unwrap()).unwrap();
-        let state = crate::webui::watch_test_cycle(queue, &path);
+        let state = crate::api::watch_test_cycle(queue, &path);
         let mut queue = state.queue.lock().unwrap();
         let worker = WatchingWorker(&state);
         let cfg = config(4, Some(20));
@@ -8233,7 +8233,7 @@ mod tests {
 
         let mut observer = observer_in(dir.path(), 300_000, 3_000_000_000, 20, 10);
         let queue = Queue::open(&qpath_str).unwrap();
-        let state = crate::webui::watch_test_cycle(queue, &qpath);
+        let state = crate::api::watch_test_cycle(queue, &qpath);
         let mut queue = state.queue.lock().unwrap();
         let mut gateway = gateway_for_foo("1.9", false);
         pin_changelog(&mut gateway, "foo");
