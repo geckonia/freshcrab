@@ -6,10 +6,14 @@
 #   - any `cargo deny check` failure (licenses, advisories, sources),
 #   - any unused dependency (`cargo machete`),
 #   - a stale `Cargo.lock` (not up to date with Cargo.toml).
+#   - a Pico CSS pin that is no longer the npm latest
+#     (scripts/check-pico-version.py).
 #
 # This workflow is separate from test.yml on purpose: a freshness
 # failure does not block feature PRs. But it is visible (README badge)
-# and it stays red until the Dependabot PR is merged. The repo is kept
+# and it stays red until the Dependabot PR is merged (for the Pico
+# CSS pin, which Dependabot cannot see, until the pin is bumped by
+# hand). The repo is kept
 # green by merging Dependabot PRs promptly, not by relaxing the checks.
 # If a check turns out too noisy in practice, it is relaxed deliberately
 # in a PR with a reason — never silently.
@@ -74,3 +78,5 @@ jobs:
         run: cargo audit
       - name: Licenses, advisories, sources
         run: cargo deny check
+      - name: Pico CSS pin is the npm latest
+        run: python3 scripts/check-pico-version.py
