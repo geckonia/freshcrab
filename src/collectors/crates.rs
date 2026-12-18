@@ -14,7 +14,7 @@
 //! name from the `Source0` URL.
 
 use crate::collectors::{
-    encode_path, is_semver_prerelease_version, Candidate, Collector, VersionOutcome,
+    Candidate, Collector, VersionOutcome, encode_path, is_semver_prerelease_version,
 };
 use crate::http::{HttpClient, HttpError};
 use crate::version::{parse_rfc3339_to_epoch, rpmvercmp};

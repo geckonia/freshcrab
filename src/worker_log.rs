@@ -1,5 +1,5 @@
 //! Public worker reports. One datagram is one complete token, never a console line.
-use crate::queue::{now_unix, QueueEntry};
+use crate::queue::{QueueEntry, now_unix};
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 #[cfg(target_os = "linux")]
@@ -7,8 +7,8 @@ use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixDatagram;
 use std::path::Path;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
     Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
 
@@ -235,10 +235,12 @@ pub(crate) fn bind(dir: &Path) -> Option<ReportSockets> {
     if !ensure_drain(&STARTED, || {
         std::thread::Builder::new()
             .name("worker-reports".into())
-            .spawn(|| loop {
-                std::thread::sleep(Duration::from_millis(100));
-                let Ok(mut runs) = RUNS.lock() else { return };
-                maintain(&mut runs, Instant::now());
+            .spawn(|| {
+                loop {
+                    std::thread::sleep(Duration::from_millis(100));
+                    let Ok(mut runs) = RUNS.lock() else { return };
+                    maintain(&mut runs, Instant::now());
+                }
             })
             .is_ok()
     }) {

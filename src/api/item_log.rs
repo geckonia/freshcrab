@@ -1,4 +1,4 @@
-use super::{item_from_query, Item, ItemLookupError, QueueSnapshot, Response};
+use super::{Item, ItemLookupError, QueueSnapshot, Response, item_from_query};
 use crate::api_dto::{WorkerLogEventDto, WorkerLogPageDto};
 use crate::config::AgentBackend;
 use crate::worker_log::{self, Event, Sample, Samples};

@@ -2318,9 +2318,11 @@ mod tests {
         // An empty lookup sweeps nothing: a valid empty answer, not
         // a reason to fall back to the home project.
         let empty = |_: &str| Ok(Vec::new());
-        assert!(resolve_hygiene_projects(&cfg, &[], Some("bob"), &empty)
-            .unwrap()
-            .is_empty());
+        assert!(
+            resolve_hygiene_projects(&cfg, &[], Some("bob"), &empty)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

@@ -27,9 +27,9 @@
 use crate::error::map_keyed_error;
 use crate::http::{HttpClient, HttpError};
 use crate::sources::{
-    gitlab_handle, parse_failure_description, parse_list_rows, reject_non_bare_host,
-    ForgeDescription, ForgeKind, ForgeSource, ItemKind, PollPage, PollScope, SourceError,
-    SourceHealth, SourceItem, MAX_POLL_PAGES,
+    ForgeDescription, ForgeKind, ForgeSource, ItemKind, MAX_POLL_PAGES, PollPage, PollScope,
+    SourceError, SourceHealth, SourceItem, gitlab_handle, parse_failure_description,
+    parse_list_rows, reject_non_bare_host,
 };
 use serde::Deserialize;
 use std::cell::RefCell;
@@ -284,7 +284,9 @@ impl ForgeSource for GitLabSource<'_> {
                 return Err(error);
             }
             Err(error) => {
-                eprintln!("gitlab: acting identity read failed ({error}): polling without an identity; own items count against the limit and the discovery leg reads UNKNOWN");
+                eprintln!(
+                    "gitlab: acting identity read failed ({error}): polling without an identity; own items count against the limit and the discovery leg reads UNKNOWN"
+                );
                 None
             }
         };

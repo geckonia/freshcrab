@@ -16,13 +16,13 @@
 use std::collections::{BTreeMap, HashSet};
 
 use freshcrab::cleanup::{
-    execute_cleanup, partition_qualified, plan_cleanup, HygienePartition, CLEANUP_GRACE_SECS,
+    CLEANUP_GRACE_SECS, HygienePartition, execute_cleanup, partition_qualified, plan_cleanup,
 };
 use freshcrab::dry_run::DryRun;
 use freshcrab::http::FakeHttpClient;
 use freshcrab::hygiene::{
-    run_hygiene, sweep_long_broken, sweep_obsolete_repositories, HygieneReport, LongBrokenPackage,
-    ObsoleteRepository, ProjectHygiene, RepoFailure, BROKEN_DURATION_SECS,
+    BROKEN_DURATION_SECS, HygieneReport, LongBrokenPackage, ObsoleteRepository, ProjectHygiene,
+    RepoFailure, run_hygiene, sweep_long_broken, sweep_obsolete_repositories,
 };
 use freshcrab::queue::HygieneFirstSeen;
 use geectl::auth::Credentials;

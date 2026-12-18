@@ -41,12 +41,12 @@
 //! pinning no revision — those rows read "not checked" with the
 //! reason.
 
-use std::sync::{mpsc, Arc};
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-use crate::config::{load_config, Config};
+use crate::config::{Config, load_config};
 use crate::discovery::{
-    status_view, SourceHead, SourceListing, StaleState, StatusOpts, STATUS_DETAIL_DEADLINE_SECS,
+    STATUS_DETAIL_DEADLINE_SECS, SourceHead, SourceListing, StaleState, StatusOpts, status_view,
 };
 use crate::ident::package_of_target;
 use crate::notify::strip_newlines;
@@ -55,11 +55,10 @@ use crate::queue::{
     ItemLock, PendingFiling, Queue, QueueEntry, StatusQueue, UnknownItemRecord, VerdictProof,
 };
 use crate::review_queue::{
-    action_cap_rows, enumerate_instances, format_cap, format_cap_with, instance_clients,
-    parked_follow_up_intent, today_action_usage, CredentialRef, Instance, InstanceScan,
-    ReviewRecord,
+    CredentialRef, Instance, InstanceScan, ReviewRecord, action_cap_rows, enumerate_instances,
+    format_cap, format_cap_with, instance_clients, parked_follow_up_intent, today_action_usage,
 };
-use crate::sources::jira::{jira_credentials, JiraSource};
+use crate::sources::jira::{JiraSource, jira_credentials};
 use crate::sources::{ForgeKind, SourceHealth};
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::pull_request::{

@@ -13,7 +13,7 @@
 
 use crate::factory::FACTORY_PROJECT;
 use crate::forward::{
-    decide_forward, forward_reason, gate_reason, AutoforwardVerdict, ForwardVerdict,
+    AutoforwardVerdict, ForwardVerdict, decide_forward, forward_reason, gate_reason,
 };
 use crate::obs_gateway::ObsGateway;
 use crate::submitter::forward_input_for_package;
@@ -209,7 +209,7 @@ mod tests {
     use crate::test_support::FakeObsGateway;
     use geectl::error::{ErrorKind, GeectlError};
     use geectl::maintainership::{MaintainerInfo, Maintainership};
-    use geectl::obs::{parse_request, HistoryEntry, NamedRole, Owner};
+    use geectl::obs::{HistoryEntry, NamedRole, Owner, parse_request};
 
     const PROJECT: &str = "devel:languages:python";
     const PACKAGE: &str = "foo";
@@ -280,9 +280,11 @@ mod tests {
         assert_eq!(report.gate, AutoforwardVerdict::Eligible);
         assert_eq!(report.forward, ForwardVerdict::Due);
         assert_eq!(report.exit_code(), 0);
-        assert!(report
-            .gate_reason
-            .contains("holds maintainer on the package"));
+        assert!(
+            report
+                .gate_reason
+                .contains("holds maintainer on the package")
+        );
         assert!(report.forward_reason.contains("new to Factory"));
     }
 
@@ -301,14 +303,18 @@ mod tests {
         assert_eq!(parsed["instance"], "default");
         assert_eq!(parsed["gate"], "ELIGIBLE");
         assert_eq!(parsed["forward"], "DUE");
-        assert!(parsed["gate_reason"]
-            .as_str()
-            .unwrap()
-            .contains("holds maintainer"));
-        assert!(parsed["forward_reason"]
-            .as_str()
-            .unwrap()
-            .contains("new to Factory"));
+        assert!(
+            parsed["gate_reason"]
+                .as_str()
+                .unwrap()
+                .contains("holds maintainer")
+        );
+        assert!(
+            parsed["forward_reason"]
+                .as_str()
+                .unwrap()
+                .contains("new to Factory")
+        );
     }
 
     #[test]
@@ -319,9 +325,11 @@ mod tests {
         assert_eq!(report.gate, AutoforwardVerdict::Blocked);
         assert_eq!(report.forward, ForwardVerdict::Maintainers);
         assert_eq!(report.exit_code(), 3);
-        assert!(report
-            .gate_reason
-            .contains("reviewer role is set on the package"));
+        assert!(
+            report
+                .gate_reason
+                .contains("reviewer role is set on the package")
+        );
         assert!(report.forward_reason.contains("gate is BLOCKED"));
     }
 
@@ -333,9 +341,11 @@ mod tests {
         assert_eq!(report.gate, AutoforwardVerdict::NotYours);
         assert_eq!(report.forward, ForwardVerdict::Maintainers);
         assert_eq!(report.exit_code(), 4);
-        assert!(report
-            .gate_reason
-            .contains("no maintainership the gate accepts"));
+        assert!(
+            report
+                .gate_reason
+                .contains("no maintainership the gate accepts")
+        );
     }
 
     #[test]
@@ -461,7 +471,7 @@ mod tests {
             "Name: foo\nVersion: 2.0\n".to_string(),
         );
         gateway.search_requests = Ok(vec![
-            parse_request(declined_own_request_xml()).expect("parse request")
+            parse_request(declined_own_request_xml()).expect("parse request"),
         ]);
         gateway
     }
@@ -506,9 +516,11 @@ mod tests {
         assert_eq!(report.gate, AutoforwardVerdict::Eligible);
         assert_eq!(report.forward, ForwardVerdict::Gone);
         assert_eq!(report.exit_code(), 0);
-        assert!(report
-            .forward_reason
-            .contains("gone from the devel project"));
+        assert!(
+            report
+                .forward_reason
+                .contains("gone from the devel project")
+        );
     }
 
     #[test]

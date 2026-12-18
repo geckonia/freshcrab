@@ -58,9 +58,9 @@
 //! the queue file), written atomically. Days are UTC days; the
 //! month rolls over visibly (a stderr note, never a silent reset).
 
-use crate::config::{ModelPrice, ObserverSettings, MICROS_PER_MILLION};
+use crate::config::{MICROS_PER_MILLION, ModelPrice, ObserverSettings};
 use crate::dry_run::DryRun;
-use crate::queue::{now_unix, GuardedSave, HEARTBEAT_SAVE_RETRY_DELAY};
+use crate::queue::{GuardedSave, HEARTBEAT_SAVE_RETRY_DELAY, now_unix};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -2423,7 +2423,9 @@ mod tests {
             let start = Instant::now();
             let snapshot = obs.snapshot();
             let snapshot_time = start.elapsed();
-            eprintln!("rows={n} spend={spend:?} record={record:?} update={update:?} snapshot={snapshot_time:?}");
+            eprintln!(
+                "rows={n} spend={spend:?} record={record:?} update={update:?} snapshot={snapshot_time:?}"
+            );
             let numerator = n * (8 * 333_333 + 4_000_000);
             assert_eq!(snapshot.spent_month, (10 * n, numerator / 1_000_000));
             assert_eq!(obs.ledger.carries["obs"], numerator % 1_000_000);
@@ -2922,10 +2924,12 @@ mod tests {
             .unwrap();
         assert_eq!(observer.month(), month_key(year, month).as_str());
         assert_eq!(observer.spent_today_at(today).0, 10);
-        assert!(observer
-            .ledger
-            .days
-            .contains_key(&day_key_from_civil(year, month, today.2)));
+        assert!(
+            observer
+                .ledger
+                .days
+                .contains_key(&day_key_from_civil(year, month, today.2))
+        );
         // The seam takes the caller date directly: a second
         // record through it lands under the same key.
         observer
@@ -2991,10 +2995,12 @@ mod tests {
             )
             .unwrap();
         assert_eq!(observer.spent_today_at((2026, 2, 15)).0, 10);
-        assert!(observer
-            .ledger
-            .days
-            .contains_key(&day_key_from_civil(2026, 2, 15)));
+        assert!(
+            observer
+                .ledger
+                .days
+                .contains_key(&day_key_from_civil(2026, 2, 15))
+        );
     }
 
     #[test]
@@ -3238,29 +3244,33 @@ mod tests {
         assert!(observer.save(&live).is_err());
         // Commit refuses before touching the reservation: the hold
         // stays, and no spend is recorded.
-        assert!(observer
-            .commit(
-                reservation.id,
-                TokenUsage {
-                    input: 100,
-                    output: 0
-                },
-                &live
-            )
-            .is_err());
+        assert!(
+            observer
+                .commit(
+                    reservation.id,
+                    TokenUsage {
+                        input: 100,
+                        output: 0
+                    },
+                    &live
+                )
+                .is_err()
+        );
         assert_eq!(observer.reserved(), (100, 100));
         assert_eq!(observer.spent_today(), (0, 0));
         // Checks refuse too, like the other mutating paths.
-        assert!(observer
-            .check(
-                BudgetClient::Obs,
-                "test-model",
-                TokenUsage {
-                    input: 1,
-                    output: 0,
-                },
-            )
-            .is_err());
+        assert!(
+            observer
+                .check(
+                    BudgetClient::Obs,
+                    "test-model",
+                    TokenUsage {
+                        input: 1,
+                        output: 0,
+                    },
+                )
+                .is_err()
+        );
     }
 
     #[test]
@@ -3527,27 +3537,31 @@ mod tests {
         let mut observer = observer_in(dir.path(), settings(100, 1_000_000_000));
         let dry = DryRun::new(false);
         observer.ledger.month = "not-a-month".to_string();
-        assert!(observer
-            .check(
-                BudgetClient::Obs,
-                "test-model",
-                TokenUsage {
-                    input: 1,
-                    output: 0,
-                },
-            )
-            .is_err());
-        assert!(observer
-            .record_spend(
-                BudgetClient::Obs,
-                "test-model",
-                TokenUsage {
-                    input: 1,
-                    output: 0,
-                },
-                &dry,
-            )
-            .is_err());
+        assert!(
+            observer
+                .check(
+                    BudgetClient::Obs,
+                    "test-model",
+                    TokenUsage {
+                        input: 1,
+                        output: 0,
+                    },
+                )
+                .is_err()
+        );
+        assert!(
+            observer
+                .record_spend(
+                    BudgetClient::Obs,
+                    "test-model",
+                    TokenUsage {
+                        input: 1,
+                        output: 0,
+                    },
+                    &dry,
+                )
+                .is_err()
+        );
         // Load refuses a ledger file with a corrupt month too —
         // a bad month never triggers a spend-resetting rollover.
         let ledger = BudgetLedger {
@@ -3561,12 +3575,14 @@ mod tests {
             serde_json::to_string_pretty(&ledger).unwrap(),
         )
         .unwrap();
-        assert!(Observer::load(
-            &settings(100, 1_000_000_000),
-            dir.path().join("queue.json").to_str().unwrap(),
-            &dry,
-        )
-        .is_err());
+        assert!(
+            Observer::load(
+                &settings(100, 1_000_000_000),
+                dir.path().join("queue.json").to_str().unwrap(),
+                &dry,
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -3698,16 +3714,18 @@ mod tests {
         let mut unpriced = settings(1_000_000, 1_000_000_000);
         unpriced.model_prices.clear();
         observer.update_settings(unpriced);
-        assert!(observer
-            .commit(
-                reservation.id,
-                TokenUsage {
-                    input: 5,
-                    output: 0,
-                },
-                &dry,
-            )
-            .is_err());
+        assert!(
+            observer
+                .commit(
+                    reservation.id,
+                    TokenUsage {
+                        input: 5,
+                        output: 0,
+                    },
+                    &dry,
+                )
+                .is_err()
+        );
         assert_eq!(observer.reserved(), (10, 10));
         // The price returns: the same reservation still commits.
         observer.update_settings(settings(1_000_000, 1_000_000_000));
@@ -3786,16 +3804,18 @@ mod tests {
         let mut unpriced = settings(1_000_000, 1_000_000_000);
         unpriced.model_prices.clear();
         observer.update_settings(unpriced);
-        assert!(observer
-            .commit(
-                reservation.id,
-                TokenUsage {
-                    input: 5,
-                    output: 0,
-                },
-                &dry,
-            )
-            .is_err());
+        assert!(
+            observer
+                .commit(
+                    reservation.id,
+                    TokenUsage {
+                        input: 5,
+                        output: 0,
+                    },
+                    &dry,
+                )
+                .is_err()
+        );
         assert_eq!(observer.month(), stale);
         // The raw sum, not the guarded read: the ledger month is
         // deliberately stale here, so the guarded read is (0, 0) —
@@ -3852,16 +3872,18 @@ mod tests {
         // Break the ledger path after the reservation is held:
         // the commit's save fails.
         fs::remove_dir_all(&sub).unwrap();
-        assert!(observer
-            .commit(
-                reservation.id,
-                TokenUsage {
-                    input: 100,
-                    output: 0
-                },
-                &live
-            )
-            .is_err());
+        assert!(
+            observer
+                .commit(
+                    reservation.id,
+                    TokenUsage {
+                        input: 100,
+                        output: 0
+                    },
+                    &live
+                )
+                .is_err()
+        );
         // The reservation is still held — its estimate still
         // counts — and no spend is recorded: a failed commit
         // changes nothing but degrading the observer.
@@ -3869,16 +3891,18 @@ mod tests {
         assert_eq!(observer.spent_today(), (0, 0));
         // The observer is degraded: a retry refuses, like the
         // other mutating paths, and the hold stays.
-        assert!(observer
-            .commit(
-                reservation.id,
-                TokenUsage {
-                    input: 100,
-                    output: 0
-                },
-                &live
-            )
-            .is_err());
+        assert!(
+            observer
+                .commit(
+                    reservation.id,
+                    TokenUsage {
+                        input: 100,
+                        output: 0
+                    },
+                    &live
+                )
+                .is_err()
+        );
         assert_eq!(observer.reserved(), (100, 100));
         assert_eq!(observer.spent_today(), (0, 0));
     }
@@ -4455,26 +4479,30 @@ mod tests {
         assert_eq!(observer.reservations[0].id, live.id);
         // The expired hold is gone: committing it fails, the live
         // one still commits.
-        assert!(observer
-            .commit(
-                99,
-                TokenUsage {
-                    input: 40,
-                    output: 0,
-                },
-                &dry,
-            )
-            .is_err());
-        assert!(observer
-            .commit(
-                live.id,
-                TokenUsage {
-                    input: 10,
-                    output: 0,
-                },
-                &dry,
-            )
-            .is_ok());
+        assert!(
+            observer
+                .commit(
+                    99,
+                    TokenUsage {
+                        input: 40,
+                        output: 0,
+                    },
+                    &dry,
+                )
+                .is_err()
+        );
+        assert!(
+            observer
+                .commit(
+                    live.id,
+                    TokenUsage {
+                        input: 10,
+                        output: 0,
+                    },
+                    &dry,
+                )
+                .is_ok()
+        );
     }
 
     #[test]
@@ -4536,16 +4564,18 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(decision, BudgetDecision::Proceed(_)));
-        assert!(observer
-            .commit(
-                reservation.id,
-                TokenUsage {
-                    input: 50,
-                    output: 0,
-                },
-                &dry,
-            )
-            .is_ok());
+        assert!(
+            observer
+                .commit(
+                    reservation.id,
+                    TokenUsage {
+                        input: 50,
+                        output: 0,
+                    },
+                    &dry,
+                )
+                .is_ok()
+        );
         assert_eq!(observer.spent_in_current_month(), (150, 150));
     }
 
@@ -4797,10 +4827,11 @@ mod tests {
             .unwrap();
         // In memory it counts; on disk the ledger is untouched.
         assert_eq!(observer.spent_today(), (50, 50));
-        assert!(dry
-            .plan()
-            .iter()
-            .any(|line| line.contains("would: write budget ledger")));
+        assert!(
+            dry.plan()
+                .iter()
+                .any(|line| line.contains("would: write budget ledger"))
+        );
         drop(observer);
         let reloaded = Observer::load(&settings, queue.to_str().unwrap(), &dry).unwrap();
         assert_eq!(reloaded.spent_today(), (0, 0));
@@ -5302,19 +5333,22 @@ mod tests {
         };
         obs.record_external_metered("ok", "build", "z", "test-model", small, &live)
             .unwrap();
-        assert!(obs
-            .record_external_metered("missing", "build", "z", "missing", split, &live)
-            .is_err());
-        assert!(obs
-            .record_external_metered("external", "build", "z", "test-model", split, &live)
-            .unwrap_err()
-            .0
-            .contains("overflows"));
-        assert!(obs
-            .record_attributed("collect", "build", "z", "test-model", split, &live)
-            .unwrap_err()
-            .0
-            .contains("overflows"));
+        assert!(
+            obs.record_external_metered("missing", "build", "z", "missing", split, &live)
+                .is_err()
+        );
+        assert!(
+            obs.record_external_metered("external", "build", "z", "test-model", split, &live)
+                .unwrap_err()
+                .0
+                .contains("overflows")
+        );
+        assert!(
+            obs.record_attributed("collect", "build", "z", "test-model", split, &live)
+                .unwrap_err()
+                .0
+                .contains("overflows")
+        );
         obs.reload_ledger().unwrap();
         assert_eq!(obs.spent_today(), (1, 2));
         let snapshot = obs.snapshot();

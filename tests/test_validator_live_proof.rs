@@ -44,9 +44,9 @@ use freshcrab::discovery::{GroupDirectory, GroupMembershipCache};
 use freshcrab::dry_run::DryRun;
 use freshcrab::queue::Queue;
 use freshcrab::review_queue::{
-    classify, classify_records, comment_on, freshness_token, read_signals, refresh_signals,
-    request_changes_on, triage_comment_body, ActionBudget, Instance, PullRequestSource,
-    ReviewBinding, ReviewQueue, ReviewRecord, Ruleset, SignalSnapshot,
+    ActionBudget, Instance, PullRequestSource, ReviewBinding, ReviewQueue, ReviewRecord, Ruleset,
+    SignalSnapshot, classify, classify_records, comment_on, freshness_token, read_signals,
+    refresh_signals, request_changes_on, triage_comment_body,
 };
 use geectl::auth::Credentials;
 use geectl::pull_request::{
@@ -93,10 +93,10 @@ fn live_record(id: &str, author: &str) -> ReviewRecord {
 /// not be the validator's.
 fn assert_no_submit_build_failure(snapshot: &SignalSnapshot, id: &str) {
     assert!(
-        !(snapshot.build.status == "any_failed"
-            && snapshot.build.target_status != "any_failed"),
+        !(snapshot.build.status == "any_failed" && snapshot.build.target_status != "any_failed"),
         "proof SR obs:{id} carries a submit-side build failure (build={} target={}),          so failed-build-submit would pre-empt the validator rules",
-        snapshot.build.status, snapshot.build.target_status
+        snapshot.build.status,
+        snapshot.build.target_status
     );
 }
 

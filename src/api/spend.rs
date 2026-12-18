@@ -1,5 +1,5 @@
-use super::{encode_query_value, escape_html, format_cycle_time, BudgetPanel};
-use crate::observer::{package_totals, PackageTotal, PackageTotals, TokenAttribution};
+use super::{BudgetPanel, encode_query_value, escape_html, format_cycle_time};
+use crate::observer::{PackageTotal, PackageTotals, TokenAttribution, package_totals};
 use serde::Serialize;
 use std::fmt::Write;
 

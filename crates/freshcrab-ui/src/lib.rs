@@ -28,15 +28,15 @@ pub mod webui;
 
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::{Duration, Instant};
 
 use freshcrab::api::{
-    encode_query_value, escape_html, is_api_target, is_json_content_type, mutation_authorized,
-    parse_query, read_request, sanitize_for_log, DeadlineReader, HttpRequest, ParseError, Response,
-    CONNECTION_TIMEOUT_SECS,
+    CONNECTION_TIMEOUT_SECS, DeadlineReader, HttpRequest, ParseError, Response, encode_query_value,
+    escape_html, is_api_target, is_json_content_type, mutation_authorized, parse_query,
+    read_request, sanitize_for_log,
 };
-use freshcrab_api::{EntryViewDto, StateDto, WorkerLogPageDto, API_VERSION};
+use freshcrab_api::{API_VERSION, EntryViewDto, StateDto, WorkerLogPageDto};
 
 /// The daemon API endpoint the UI talks to: an `http://` base
 /// URL with a host (IP literal or name, resolved per request)

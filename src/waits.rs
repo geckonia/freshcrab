@@ -18,7 +18,7 @@
 //! origin block — the distinction only changes the recheck delay.
 
 use crate::notify::strip_newlines;
-use crate::scope::{is_off, repository_carries_no_evidence, Scope};
+use crate::scope::{Scope, is_off, repository_carries_no_evidence};
 use geectl::obs::{BuildResult, BuildResults};
 use serde::{Deserialize, Serialize};
 

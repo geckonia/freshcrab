@@ -555,12 +555,14 @@ mod tests {
         .is_err());
         // The counterfactual: a complete page with an empty-version
         // target row reads a clean miss.
-        assert!(parse_distrowatch_page(
-            "<table>\n<tr><td class=\"pkg\">foo</td><td></td></tr>\n</table>",
-            "foo"
-        )
-        .unwrap()
-        .is_none());
+        assert!(
+            parse_distrowatch_page(
+                "<table>\n<tr><td class=\"pkg\">foo</td><td></td></tr>\n</table>",
+                "foo"
+            )
+            .unwrap()
+            .is_none()
+        );
     }
 
     #[test]
@@ -697,11 +699,13 @@ mod tests {
     fn truncated_page_with_no_complete_row_is_an_error() {
         // A `<tr` that never closes is a truncated page, not a
         // miss: no complete row parsed, so the table is gone.
-        assert!(parse_distrowatch_page(
-            "<table>\n<tr><td class=\"pkg\">foo</td><td>2.0</td>\n</table>",
-            "foo"
-        )
-        .is_err());
+        assert!(
+            parse_distrowatch_page(
+                "<table>\n<tr><td class=\"pkg\">foo</td><td>2.0</td>\n</table>",
+                "foo"
+            )
+            .is_err()
+        );
         assert!(parse_distrowatch_page("<table><tr", "foo").is_err());
     }
 
@@ -714,19 +718,23 @@ mod tests {
             "qux"
         )
         .is_err());
-        assert!(parse_distrowatch_page(
-            "<table>\n<tr><td class=\"pkg\">foo</td><td>2.0</td></tr>\n<tr",
-            "qux"
-        )
-        .is_err());
+        assert!(
+            parse_distrowatch_page(
+                "<table>\n<tr><td class=\"pkg\">foo</td><td>2.0</td></tr>\n<tr",
+                "qux"
+            )
+            .is_err()
+        );
         // The counterfactual: without the tail the same rows read
         // a clean miss.
-        assert!(parse_distrowatch_page(
-            "<table>\n<tr><td class=\"pkg\">foo</td><td>2.0</td></tr>\n</table>",
-            "qux"
-        )
-        .unwrap()
-        .is_none());
+        assert!(
+            parse_distrowatch_page(
+                "<table>\n<tr><td class=\"pkg\">foo</td><td>2.0</td></tr>\n</table>",
+                "qux"
+            )
+            .unwrap()
+            .is_none()
+        );
     }
 
     #[test]
@@ -830,11 +838,13 @@ mod tests {
             "qux"
         )
         .is_err());
-        assert!(parse_distrowatch_page(
-            "<table>\n<tr><td class=\"pkg\">foo</td><td>2.0</td</tr>\n</table>",
-            "foo"
-        )
-        .is_err());
+        assert!(
+            parse_distrowatch_page(
+                "<table>\n<tr><td class=\"pkg\">foo</td><td>2.0</td</tr>\n</table>",
+                "foo"
+            )
+            .is_err()
+        );
     }
 
     #[test]

@@ -24,64 +24,64 @@ use std::collections::BTreeSet;
 
 use crate::config::{AgentBackend, AgentSettings, Config, DEFAULT_AGENT_MAX_RUN_SECS};
 use crate::discovery::{
-    classify_github, classify_gitlab, discover_leg, fetch_final_requests, render_final_state,
-    reviewer_discovery_split, GateError, GateInput, GroupMembershipCache, LegOutcome,
-    ProjectMetaRead, ReviewRow, ReviewerDiscovery, ReviewerRoleRead, UnknownItem,
+    GateError, GateInput, GroupMembershipCache, LegOutcome, ProjectMetaRead, ReviewRow,
+    ReviewerDiscovery, ReviewerRoleRead, UnknownItem, classify_github, classify_gitlab,
+    discover_leg, fetch_final_requests, render_final_state, reviewer_discovery_split,
 };
 use crate::dispatcher::GateSource;
 use crate::dispatcher::{
-    record_dispatch_outcome, CollectRouter, DispatchEntryOutcome, DispatchReport, Dispatcher,
+    CollectRouter, DispatchEntryOutcome, DispatchReport, Dispatcher, record_dispatch_outcome,
 };
 use crate::dry_run::DryRun;
-use crate::factory::parse_spec_version;
-use crate::factory::FactoryClient;
 use crate::factory::FACTORY_PROJECT;
+use crate::factory::FactoryClient;
+use crate::factory::parse_spec_version;
 use crate::forward::ForwardVerdict;
 use crate::handover::{
-    handover_data_dir, mark_handover_collected, HandoverExecutor, HandoverFile, HandoverReadError,
-    MarkCollectedOutcome, HANDOVER_STATE_COLLECTED, HANDOVER_STATE_COMPLETED,
-    HANDOVER_STATE_FAILED, HANDOVER_STATE_REQUESTED, HANDOVER_STATE_REVOKED,
+    HANDOVER_STATE_COLLECTED, HANDOVER_STATE_COMPLETED, HANDOVER_STATE_FAILED,
+    HANDOVER_STATE_REQUESTED, HANDOVER_STATE_REVOKED, HandoverExecutor, HandoverFile,
+    HandoverReadError, MarkCollectedOutcome, handover_data_dir, mark_handover_collected,
 };
 use crate::ident::{forge_of_backend, package_of_target, split_repository};
 use crate::live_executor::{
-    reports_missing_container, CompletionFile, ContainerInspector, ContainerState, LiveExecutor,
-    PodmanInspector, WorkdirReadError, LOG_FILE,
+    CompletionFile, ContainerInspector, ContainerState, LOG_FILE, LiveExecutor, PodmanInspector,
+    WorkdirReadError, reports_missing_container,
 };
 use crate::metrics::{
     Metrics, STAGE_COLLECT, STAGE_DELTA_WATCH, STAGE_DISPATCH, STAGE_RECLAIM, STAGE_RECONCILE,
-    STAGE_REVIEWER_DISCOVERY, STAGE_REVIEWER_VERDICT, STAGE_REVIEW_CLASSIFY, STAGE_REVIEW_COMMENT,
-    STAGE_REVIEW_DISCOVERY, STAGE_REVIEW_FOLLOWUP, STAGE_REVIEW_REQUEST_CHANGES,
-    STAGE_REVIEW_SIGNALS, STAGE_REVIEW_TRIVIAL, STAGE_SPAWN_TO_COLLECT, STAGE_WORKER_RUN,
+    STAGE_REVIEW_CLASSIFY, STAGE_REVIEW_COMMENT, STAGE_REVIEW_DISCOVERY, STAGE_REVIEW_FOLLOWUP,
+    STAGE_REVIEW_REQUEST_CHANGES, STAGE_REVIEW_SIGNALS, STAGE_REVIEW_TRIVIAL,
+    STAGE_REVIEWER_DISCOVERY, STAGE_REVIEWER_VERDICT, STAGE_SPAWN_TO_COLLECT, STAGE_WORKER_RUN,
 };
 use crate::notify::strip_newlines;
 use crate::obs_gateway::OBS_CREDENTIAL_SOURCES;
 use crate::observer::Observer;
 use crate::queue::checks::{self, Outcome};
 use crate::queue::{
-    now_iso, now_unix, DedupChecks, HandoffKind, HandoffProgress, HandoffRecord, Queue, QueueEntry,
-    QueueError, ReclaimSummary, ReviewerDiscoveryBucketItem, ReviewerDiscoveryInstance,
+    DAILY_SR_CAP_REASON, DedupChecks, HandoffKind, HandoffProgress, HandoffRecord, Queue,
+    QueueEntry, QueueError, ReclaimSummary, ReviewerDiscoveryBucketItem, ReviewerDiscoveryInstance,
     ReviewerDiscoveryRecord, SpawnRecord, StoredUnknownItem, SubmissionBaseline, UnknownItemRecord,
-    DAILY_SR_CAP_REASON,
+    now_iso, now_unix,
 };
 use crate::review_queue::{
-    act_accept_trivial, act_follow_up, acting_login, classify_records, discover,
+    ActionBudget, Instance, InstanceScan, PullRequestSource, ReviewActionKind, ReviewQueue,
+    ReviewStage, act_accept_trivial, act_follow_up, acting_login, classify_records, discover,
     dispatch_review_handovers, effective_obs_url_and_instances, enumerate_instances,
     filing_obs_instance, format_cap, freshness_token, human_handoff_report, instance_clients,
     is_maintenance_target, notify_expired_cooldowns, notify_hotfix_arrivals, own_filings,
     post_comments, reconcile_parked, record_pending_verdicts, refresh_signals, request_changes,
-    review_stage_ready, route_hotfix_fix_work, ActionBudget, Instance, InstanceScan,
-    PullRequestSource, ReviewActionKind, ReviewQueue, ReviewStage,
+    review_stage_ready, route_hotfix_fix_work,
 };
 use crate::sources::github::GitHubSource;
 use crate::sources::gitlab::GitLabSource;
 use crate::sources::registry::DownSet;
-use crate::sources::{env_token, ForgeKind, ForgeSource, PollScope};
+use crate::sources::{ForgeKind, ForgeSource, PollScope, env_token};
 use crate::testing::Testing;
 use crate::watcher::{WatchCoverage, Watcher};
 use crate::worker::{
+    DryRunExecutor, MuseCompletion, MuseVerdictMerge, UpdateExecutor, Worker, WorkerOutcome,
     merge_handover_verdict, merge_muse_verdict, read_verdict_sidecar,
     stable_merge_escalation_reason, validate_external_completion, validate_muse_completion,
-    DryRunExecutor, MuseCompletion, MuseVerdictMerge, UpdateExecutor, Worker, WorkerOutcome,
 };
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::obs::{BuildResults, DevelRecord};
@@ -534,7 +534,9 @@ pub fn select_maintenance_gitea_client<'a>(
                 );
                 none(Some(error))
             } else {
-                eprintln!("maintenance Gitea client: no Gitea instance configured; the maintenance Gitea arm is unavailable");
+                eprintln!(
+                    "maintenance Gitea client: no Gitea instance configured; the maintenance Gitea arm is unavailable"
+                );
                 none(None)
             }
         }
@@ -2322,9 +2324,9 @@ fn route_and_clear_spawn(
         } else if let Err(rollback) = queue.rollback_collect_spawn(entry, dry_run) {
             finish();
             eprintln!(
-                    "collect: {}: could not roll back the spawn record after a routing failure: {rollback}",
-                    entry.package
-                );
+                "collect: {}: could not roll back the spawn record after a routing failure: {rollback}",
+                entry.package
+            );
         }
         return Err(e);
     }
@@ -3226,7 +3228,9 @@ pub fn run_pipeline_once(
     // so it is a dispatch, not a record. A failure is logged
     // loudly and the run continues, like the other review stages.
     if config.report_only {
-        eprintln!("review queue: review handover dispatch skipped: report_only suppresses reviewer dispatch");
+        eprintln!(
+            "review queue: review handover dispatch skipped: report_only suppresses reviewer dispatch"
+        );
     } else {
         match handover_data_dir(queue) {
             Ok(data_dir) => {
@@ -3307,7 +3311,9 @@ pub fn run_pipeline_once(
         Ok(notified) => {
             if notified > 0 {
                 if dry_run.enabled() {
-                    eprintln!("review queue: would record {notified} hotfix arrival notification(s) (dry run)");
+                    eprintln!(
+                        "review queue: would record {notified} hotfix arrival notification(s) (dry run)"
+                    );
                 } else {
                     eprintln!("review queue: recorded {notified} hotfix arrival notification(s)");
                 }
@@ -8619,11 +8625,13 @@ mod delta_watch_tests {
             .unwrap();
         // The filing tracked its own handle, though no review
         // record for the SR exists (it never appeared open).
-        assert!(queue
-            .submission_baseline()
-            .unwrap()
-            .incoming
-            .contains_key("api::obs:1400001"));
+        assert!(
+            queue
+                .submission_baseline()
+                .unwrap()
+                .incoming
+                .contains_key("api::obs:1400001")
+        );
         // The poll refreshes the done entry to pending (clearing
         // the SR id) before the delta watch runs in the cycle.
         queue
@@ -8746,11 +8754,13 @@ mod delta_watch_tests {
             .unwrap();
         // The filing tracked its own handle, though no review
         // record for the SR exists (it never appeared open).
-        assert!(queue
-            .submission_baseline()
-            .unwrap()
-            .incoming
-            .contains_key("api::obs:1400001"));
+        assert!(
+            queue
+                .submission_baseline()
+                .unwrap()
+                .incoming
+                .contains_key("api::obs:1400001")
+        );
         // The poll refreshes the done entry to pending (clearing
         // the SR id) before the delta watch runs in the cycle.
         queue
@@ -8812,11 +8822,13 @@ mod delta_watch_tests {
         assert_eq!(declined.decliner, "carol");
         assert_eq!(declined.comment, "please fix the spec");
         assert_eq!(declined.upstream_version, "2.0");
-        assert!(!queue
-            .submission_baseline()
-            .unwrap()
-            .incoming
-            .contains_key("api::obs:1400001"));
+        assert!(
+            !queue
+                .submission_baseline()
+                .unwrap()
+                .incoming
+                .contains_key("api::obs:1400001")
+        );
         // Identity recovered on a later poll (Basic credentials
         // now resolve a login): the handle already resolved, so
         // the second poll reads nothing more and the decline
@@ -9006,11 +9018,13 @@ mod delta_watch_tests {
             .unwrap();
         // The filing tracked its own handle, though no review
         // record for the SR exists (it never appeared open).
-        assert!(queue
-            .submission_baseline()
-            .unwrap()
-            .incoming
-            .contains_key("api::obs:1400001"));
+        assert!(
+            queue
+                .submission_baseline()
+                .unwrap()
+                .incoming
+                .contains_key("api::obs:1400001")
+        );
         // The poll refreshes the done entry to pending (clearing
         // the SR id) before the delta watch runs in the cycle.
         queue
@@ -9118,11 +9132,13 @@ mod delta_watch_tests {
                 .count(),
             1
         );
-        assert!(!queue
-            .submission_baseline()
-            .unwrap()
-            .incoming
-            .contains_key("api::obs:1400001"));
+        assert!(
+            !queue
+                .submission_baseline()
+                .unwrap()
+                .incoming
+                .contains_key("api::obs:1400001")
+        );
         drop(queue);
         let _ = std::fs::remove_file(&path);
     }
@@ -9169,11 +9185,13 @@ mod delta_watch_tests {
             .unwrap();
         // The filing tracked its own handle, though no review
         // record for the SR exists (it never appeared open).
-        assert!(queue
-            .submission_baseline()
-            .unwrap()
-            .incoming
-            .contains_key("api::obs:1400001"));
+        assert!(
+            queue
+                .submission_baseline()
+                .unwrap()
+                .incoming
+                .contains_key("api::obs:1400001")
+        );
         // The poll refreshes the done entry to pending (clearing
         // the SR id) before the delta watch runs in the cycle.
         queue
@@ -9196,12 +9214,14 @@ mod delta_watch_tests {
             .escalate_for("foo", "", "blocked: needs a human", &dry_run)
             .unwrap();
         assert_eq!(queue.find("foo").unwrap().status, "escalated");
-        assert!(queue
-            .find("foo")
-            .unwrap()
-            .filed_filing
-            .as_ref()
-            .is_some_and(|f| f.sr_id == "1400001"));
+        assert!(
+            queue
+                .find("foo")
+                .unwrap()
+                .filed_filing
+                .as_ref()
+                .is_some_and(|f| f.sr_id == "1400001")
+        );
         let xml = "<request id=\"1400001\" creator=\"freshcrab\"><action type=\"submit\"><source package=\"foo\" project=\"home:freshcrab\" /><target package=\"foo\" project=\"devel:foo\" /></action><state name=\"declined\" when=\"2010-12-27T01:36:29\" who=\"carol\"><comment>please fix the spec</comment></state></request>";
         let http: &'static FakeHttpClient = Box::leak(Box::new(FakeHttpClient::new().with(
             "https://api.opensuse.org/request/1400001?withhistory=1",
@@ -9243,15 +9263,19 @@ mod delta_watch_tests {
         let entry = queue.find("foo").unwrap();
         assert_eq!(entry.status, "escalated");
         assert_eq!(entry.declined_filing, None);
-        assert!(!queue
-            .submission_baseline()
-            .unwrap()
-            .incoming
-            .contains_key("api::obs:1400001"));
-        assert!(!queue
-            .submission_baseline()
-            .unwrap()
-            .filing_unresolved("api", "1400001"));
+        assert!(
+            !queue
+                .submission_baseline()
+                .unwrap()
+                .incoming
+                .contains_key("api::obs:1400001")
+        );
+        assert!(
+            !queue
+                .submission_baseline()
+                .unwrap()
+                .filing_unresolved("api", "1400001")
+        );
         // A second poll reads nothing more.
         run_delta_watch(
             &mut queue,
@@ -9314,11 +9338,13 @@ mod delta_watch_tests {
         queue
             .mark_filed_for("foo", "", "1400001", "api", "foo", &dry_run)
             .unwrap();
-        assert!(queue
-            .submission_baseline()
-            .unwrap()
-            .incoming
-            .contains_key("api::obs:1400001"));
+        assert!(
+            queue
+                .submission_baseline()
+                .unwrap()
+                .incoming
+                .contains_key("api::obs:1400001")
+        );
         // The poll refreshes the done entry to pending (clearing
         // the SR id) before the delta watch runs in the cycle.
         queue
@@ -9590,11 +9616,13 @@ mod delta_watch_tests {
         // No final-state read: the SR is still open, so there is
         // nothing to resolve — and the handle stays tracked.
         assert_eq!(http.authed_gets(), Vec::<String>::new());
-        assert!(queue
-            .submission_baseline()
-            .unwrap()
-            .incoming
-            .contains_key("api::obs:1400001"));
+        assert!(
+            queue
+                .submission_baseline()
+                .unwrap()
+                .incoming
+                .contains_key("api::obs:1400001")
+        );
         let entry = queue.find("foo").unwrap();
         assert_eq!(entry.status, "done");
         assert_eq!(entry.declined_filing, None);
@@ -10392,11 +10420,13 @@ mod delta_watch_tests {
         queue
             .mark_filed_for("foo", "", "1400001", "api", "foo", &dry_run)
             .unwrap();
-        assert!(queue
-            .submission_baseline()
-            .unwrap()
-            .incoming
-            .contains_key("api::obs:1400001"));
+        assert!(
+            queue
+                .submission_baseline()
+                .unwrap()
+                .incoming
+                .contains_key("api::obs:1400001")
+        );
         // The poll refreshes the done entry to pending (clearing
         // the SR id) before the delta watch runs in the cycle.
         queue
@@ -10510,11 +10540,13 @@ mod delta_watch_tests {
             .unwrap();
         // The filing established the baseline with its handle —
         // no delta watch had run yet.
-        assert!(queue
-            .submission_baseline()
-            .unwrap()
-            .incoming
-            .contains_key("api::obs:1400001"));
+        assert!(
+            queue
+                .submission_baseline()
+                .unwrap()
+                .incoming
+                .contains_key("api::obs:1400001")
+        );
         // The poll refreshes the done entry to pending (clearing
         // the SR id) before the delta watch runs in the cycle.
         queue
@@ -10876,11 +10908,13 @@ mod delta_watch_tests {
             )
             .unwrap();
         file_via_dispatcher_and_submitter(&mut queue, Some("api"), "1400002", &dry_run);
-        assert!(queue
-            .submission_baseline()
-            .unwrap()
-            .incoming
-            .contains_key("api::obs:1400002"));
+        assert!(
+            queue
+                .submission_baseline()
+                .unwrap()
+                .incoming
+                .contains_key("api::obs:1400002")
+        );
         // The poll refreshes the done entry to pending again.
         queue
             .add(
@@ -12238,9 +12272,11 @@ mod discovery_tests {
         assert_eq!(disk.update_checks[affected].outcome, expected);
         assert_eq!(disk.update_checks[1 - affected].outcome, Outcome::Pending);
         assert!(disk.update_checks[1 - affected].completed_at.is_none());
-        assert!(!std::fs::read_to_string(path)
-            .unwrap()
-            .contains("private failure detail"));
+        assert!(
+            !std::fs::read_to_string(path)
+                .unwrap()
+                .contains("private failure detail")
+        );
         if fail_save {
             assert!(disk.update_checks[affected].completed_at.is_none());
         } else {
@@ -12548,14 +12584,16 @@ mod discovery_tests {
                     .count(),
                 1
             );
-            assert!(entry
-                .events
-                .last()
-                .unwrap()
-                .blocker
-                .as_ref()
-                .unwrap()
-                .contains("1400001 declined by carol"));
+            assert!(
+                entry
+                    .events
+                    .last()
+                    .unwrap()
+                    .blocker
+                    .as_ref()
+                    .unwrap()
+                    .contains("1400001 declined by carol")
+            );
             assert_eq!(disk.find_for("foo", "obs:other"), sibling.as_ref());
             assert_eq!(client.posted().len(), 1);
             assert!(client.posted()[0].1.contains("1400001"));
@@ -12619,9 +12657,11 @@ mod discovery_tests {
                 .unwrap();
         }
         queue.mark_filed("aaa", "1400001", &live).unwrap();
-        assert!(queue
-            .record_declined_filing("aaa", "", "1400001", "carol", "fix the spec", &live)
-            .unwrap());
+        assert!(
+            queue
+                .record_declined_filing("aaa", "", "1400001", "carol", "fix the spec", &live)
+                .unwrap()
+        );
         queue.escalate("retry", "retry this", &live).unwrap();
         queue.save_and_flush(&live).unwrap();
         assert!(client.posted().is_empty());
@@ -12663,9 +12703,11 @@ mod discovery_tests {
         assert_eq!(disk.update_checks[0].outcome, Outcome::Pending);
         let delivered = client.posted();
         assert_eq!(delivered.len(), 2, "{delivered:?}");
-        assert!(delivered
-            .iter()
-            .any(|(_, body)| body.contains("retry this")));
+        assert!(
+            delivered
+                .iter()
+                .any(|(_, body)| body.contains("retry this"))
+        );
         assert!(delivered.iter().any(|(_, body)| body.contains("keep this")));
 
         assert_eq!(run(&mut queue).is_err(), auth);
@@ -12813,10 +12855,11 @@ mod discovery_tests {
             if auth {
                 assert!(disk.find("bbb").unwrap().source_states.is_empty());
             }
-            assert!(disk
-                .update_checks
-                .iter()
-                .all(|c| c.outcome == Outcome::Pending));
+            assert!(
+                disk.update_checks
+                    .iter()
+                    .all(|c| c.outcome == Outcome::Pending)
+            );
             run(&mut queue, Sweep::Requested).unwrap();
         }
         drop(queue);
@@ -12825,11 +12868,13 @@ mod discovery_tests {
         assert_eq!(queue.update_checks.len(), 7);
         assert!(queue.find("dirty").is_some());
         assert_eq!(queue.update_checks[0].outcome, Outcome::Queued);
-        assert!(queue
-            .find("aaa")
-            .unwrap()
-            .source_states
-            .contains_key("repology"));
+        assert!(
+            queue
+                .find("aaa")
+                .unwrap()
+                .source_states
+                .contains_key("repology")
+        );
         assert!(!queue.in_flight("bbb") && !queue.in_flight("ccc"));
         if auth {
             assert!(queue.find("ccc").unwrap().source_states.is_empty());
@@ -12844,14 +12889,18 @@ mod discovery_tests {
             assert_eq!(queue.update_checks[3].outcome, Outcome::Current);
             assert_eq!(queue.update_checks[4].outcome, Outcome::OutsideScope);
             assert_eq!(queue.update_checks[5].outcome, Outcome::Overridden);
-            assert!(queue
-                .find("current")
-                .unwrap()
-                .source_states
-                .contains_key("repology"));
-            assert!(queue.update_checks[3..6]
-                .iter()
-                .all(|c| c.completed_at.is_some()));
+            assert!(
+                queue
+                    .find("current")
+                    .unwrap()
+                    .source_states
+                    .contains_key("repology")
+            );
+            assert!(
+                queue.update_checks[3..6]
+                    .iter()
+                    .all(|c| c.completed_at.is_some())
+            );
         } else {
             assert_eq!(queue.update_checks[1].outcome, Outcome::Pending);
             if auth {
@@ -13067,10 +13116,12 @@ mod discovery_tests {
             }
             let disk = Queue::open_read(path).unwrap();
             if case == "skip: disabled" {
-                assert!(!fake
-                    .authed_gets()
-                    .iter()
-                    .any(|url| url.ends_with("/foo.spec")));
+                assert!(
+                    !fake
+                        .authed_gets()
+                        .iter()
+                        .any(|url| url.ends_with("/foo.spec"))
+                );
             }
             if case == "tagged" {
                 let entry = disk.find_for("foo", "obs:work").unwrap();
@@ -13204,14 +13255,18 @@ mod discovery_tests {
         // The counterfactual: without the unknown entries the run
         // records nothing, and the gate keeps reading the previous
         // run's stored record as if it were current.
-        assert!(record
-            .instances
-            .iter()
-            .any(|instance| instance.alias == "api"));
-        assert!(record
-            .instances
-            .iter()
-            .any(|instance| instance.alias == "other"));
+        assert!(
+            record
+                .instances
+                .iter()
+                .any(|instance| instance.alias == "api")
+        );
+        assert!(
+            record
+                .instances
+                .iter()
+                .any(|instance| instance.alias == "other")
+        );
     }
 
     /// A previous discovery record naming one complete instance
@@ -13301,10 +13356,12 @@ mod discovery_tests {
         // keeps reading the previous run's stored buckets as if
         // they were current.
         let record = queue.reviewer_discovery().expect("discovery record stored");
-        assert!(record
-            .instances
-            .iter()
-            .any(|instance| instance.alias == "gone"));
+        assert!(
+            record
+                .instances
+                .iter()
+                .any(|instance| instance.alias == "gone")
+        );
     }
 
     #[test]
@@ -13406,14 +13463,18 @@ mod discovery_tests {
         assert!(!instance.github_leg.to_string().contains('\n'));
         assert!(!instance.gitlab_leg.to_string().contains('\n'));
         assert!(instance.obs_leg.to_string().contains("no credsforged line"));
-        assert!(instance
-            .unknown_items
-            .iter()
-            .all(|item| !item.render().contains('\n')));
-        assert!(instance
-            .warnings
-            .iter()
-            .all(|warning| !warning.contains('\n')));
+        assert!(
+            instance
+                .unknown_items
+                .iter()
+                .all(|item| !item.render().contains('\n'))
+        );
+        assert!(
+            instance
+                .warnings
+                .iter()
+                .all(|warning| !warning.contains('\n'))
+        );
     }
 
     /// A dry run never persists the fresh record, so the gate
@@ -13444,10 +13505,12 @@ mod discovery_tests {
         assert!(queue.reviewer_discovery().is_none());
         let fresh = fresh.expect("fresh discovery record returned");
         assert_eq!(fresh.instances.len(), 2);
-        assert!(fresh
-            .instances
-            .iter()
-            .all(|instance| !instance.is_complete()));
+        assert!(
+            fresh
+                .instances
+                .iter()
+                .all(|instance| !instance.is_complete())
+        );
     }
 
     fn gitea_instance(alias: &str, url: &str) -> Instance {
@@ -14634,17 +14697,21 @@ mod discovery_tests {
         // The ask to the wrong identity for its host never
         // buckets anywhere: the octocat ask on the enterprise
         // host is not the enterprise identity's.
-        assert!(!instance
-            .bucket_github_by_host
-            .values()
-            .flatten()
-            .any(|item| item.reference == "github:geckonia/other#6"));
+        assert!(
+            !instance
+                .bucket_github_by_host
+                .values()
+                .flatten()
+                .any(|item| item.reference == "github:geckonia/other#6")
+        );
         // The identity's own item drops on its own host.
-        assert!(!instance
-            .bucket_github_by_host
-            .values()
-            .flatten()
-            .any(|item| item.reference == "github:geckonia/freshcrab#14"));
+        assert!(
+            !instance
+                .bucket_github_by_host
+                .values()
+                .flatten()
+                .any(|item| item.reference == "github:geckonia/freshcrab#14")
+        );
     }
 
     #[test]
@@ -14908,9 +14975,11 @@ mod discovery_tests {
         );
         assert!(!instance.is_complete());
         assert_eq!(instance.unknown_items.len(), 1);
-        assert!(instance.unknown_items[0]
-            .render()
-            .starts_with("github:ghe.example.com:geckonia/other#31: detail budget reached"));
+        assert!(
+            instance.unknown_items[0]
+                .render()
+                .starts_with("github:ghe.example.com:geckonia/other#31: detail budget reached")
+        );
         // The first host's row spent its 201 checks inside the
         // budget and reads no unknown item of its own.
         assert!(!instance.unknown_items.iter().any(|item| {
@@ -15211,18 +15280,22 @@ mod discovery_tests {
                 "github:geckonia/freshcrab#13".to_string(),
             ]
         );
-        assert!(instance
-            .bucket_github
-            .iter()
-            .all(|item| item.package == "freshcrab"));
+        assert!(
+            instance
+                .bucket_github
+                .iter()
+                .all(|item| item.package == "freshcrab")
+        );
         // The out-of-scope `geectl` repo was never read: the
         // packages scope is hoisted to the poll, so its list was
         // not requested at all — the ask drops before fetch, not
         // in the classifier.
-        assert!(!forge_http
-            .bearer_gets()
-            .iter()
-            .any(|url| url.contains("geckonia/geectl")));
+        assert!(
+            !forge_http
+                .bearer_gets()
+                .iter()
+                .any(|url| url.contains("geckonia/geectl"))
+        );
         // The direct reviewer ask and the assignee ask bucket;
         // the identity's own item drops.
         assert_eq!(instance.bucket_gitlab.len(), 2);
@@ -15237,10 +15310,12 @@ mod discovery_tests {
                 "gitlab:group/project!8".to_string(),
             ]
         );
-        assert!(instance
-            .bucket_gitlab
-            .iter()
-            .all(|item| item.package == "project"));
+        assert!(
+            instance
+                .bucket_gitlab
+                .iter()
+                .all(|item| item.package == "project")
+        );
         // The record is stored with the new legs and buckets.
         let record = queue.reviewer_discovery().expect("discovery record stored");
         assert_eq!(record.instances[0].bucket_github.len(), 2);
@@ -15298,10 +15373,12 @@ mod discovery_tests {
         assert!(!instance.is_complete());
         assert!(instance.bucket_github.is_empty());
         assert!(instance.bucket_gitlab.is_empty());
-        assert!(instance
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("GitHub")));
+        assert!(
+            instance
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("GitHub"))
+        );
     }
 
     #[test]
@@ -15356,10 +15433,12 @@ mod discovery_tests {
         assert_eq!(instance.gitlab_leg, LegOutcome::Known);
         assert!(!instance.is_complete());
         assert_eq!(instance.bucket_github.len(), 50);
-        assert!(instance
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("truncated") && warning.contains("github.com")));
+        assert!(
+            instance
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("truncated") && warning.contains("github.com"))
+        );
     }
 
     #[test]
@@ -16019,12 +16098,12 @@ mod discovery_tests {
 #[cfg(test)]
 mod gate_tests {
     use super::*;
-    use crate::discovery::{dispatch_gate, GateKind};
+    use crate::discovery::{GateKind, dispatch_gate};
     use crate::http::FakeHttpClient;
     use crate::queue::UpdateKind;
     use crate::review_queue::{ReviewBinding, ReviewRecord};
     use crate::target::Target;
-    use crate::waits::{judge_build, BuildWaitVerdict};
+    use crate::waits::{BuildWaitVerdict, judge_build};
     use geectl::auth::Credentials;
     use std::collections::BTreeSet;
 
@@ -20016,7 +20095,7 @@ pub(crate) mod tests {
         HandoffDecision, HandoffProgress, ItemLock, PendingFiling, SpawnRecord, UpdateKind,
     };
     use crate::target::Target;
-    use crate::test_support::{gateway_for_leap_foo, tmp_queue, FakeObsGateway};
+    use crate::test_support::{FakeObsGateway, gateway_for_leap_foo, tmp_queue};
     use crate::worker::{
         CompletedSteps, Execution, MuseCompletion, OcrFinding, OcrGrade, OcrVerdict,
         UpdateExecutor, UpdatePlan,
@@ -21334,10 +21413,12 @@ pub(crate) mod tests {
         assert_eq!(report.filed, 0);
         assert_eq!(report.escalated, 0);
         assert_eq!(report.stuck, 0);
-        assert!(report
-            .outcomes
-            .iter()
-            .any(|o| o.package == "foo" && o.outcome == "pending-filing"));
+        assert!(
+            report
+                .outcomes
+                .iter()
+                .any(|o| o.package == "foo" && o.outcome == "pending-filing")
+        );
         let stored = queue.find("foo").unwrap();
         assert!(stored.spawn_record.is_none());
         assert!(stored.pending_filing.is_some());
@@ -21829,10 +21910,12 @@ pub(crate) mod tests {
         assert_eq!(report.filed, 0);
         assert_eq!(report.escalated, 0);
         assert_eq!(report.stuck, 0);
-        assert!(report
-            .outcomes
-            .iter()
-            .any(|o| o.package == "foo" && o.outcome == "pending-filing"));
+        assert!(
+            report
+                .outcomes
+                .iter()
+                .any(|o| o.package == "foo" && o.outcome == "pending-filing")
+        );
         let stored = queue.find("foo").unwrap();
         assert!(stored.spawn_record.is_none());
         assert!(stored.pending_filing.is_some());
@@ -21869,10 +21952,12 @@ pub(crate) mod tests {
         assert_eq!(report.filed, 0);
         assert_eq!(report.escalated, 0);
         assert_eq!(report.stuck, 0);
-        assert!(report
-            .outcomes
-            .iter()
-            .any(|o| o.package == "foo" && o.outcome == "pending-filing"));
+        assert!(
+            report
+                .outcomes
+                .iter()
+                .any(|o| o.package == "foo" && o.outcome == "pending-filing")
+        );
         let stored = queue.find("foo").unwrap();
         assert!(stored.spawn_record.is_none());
         assert!(stored.pending_filing.is_some());
@@ -22431,10 +22516,12 @@ pub(crate) mod tests {
         let report = muse_collect(&mut queue, &dry, &mut None);
         assert_eq!(report.stuck, 0);
         assert_eq!(report.escalated, 0);
-        assert!(report
-            .outcomes
-            .iter()
-            .any(|o| o.package == "foo" && o.outcome == "pending-filing"));
+        assert!(
+            report
+                .outcomes
+                .iter()
+                .any(|o| o.package == "foo" && o.outcome == "pending-filing")
+        );
         let stored = queue.find("foo").unwrap();
         assert!(stored.spawn_record.is_none());
         assert!(stored.pending_filing.is_some());
@@ -22607,10 +22694,12 @@ pub(crate) mod tests {
         let report = muse_collect(&mut queue, &dry, &mut None);
         assert_eq!(report.stuck, 0);
         assert_eq!(report.escalated, 0);
-        assert!(report
-            .outcomes
-            .iter()
-            .any(|o| o.package == "foo" && o.outcome == "pending-filing"));
+        assert!(
+            report
+                .outcomes
+                .iter()
+                .any(|o| o.package == "foo" && o.outcome == "pending-filing")
+        );
         let stored = queue.find("foo").unwrap();
         assert!(stored.spawn_record.is_none());
         assert!(stored.pending_filing.is_some());
@@ -22867,9 +22956,11 @@ pub(crate) mod tests {
         let summary = stored.blocked_ocr.as_ref().unwrap();
         assert_eq!(summary.verdict.tree(), completion.gate_stamp_tree);
         assert_eq!(summary.verdict.findings()[0].line, 3);
-        assert!(!serde_json::to_string(stored)
-            .unwrap()
-            .contains("private details"));
+        assert!(
+            !serde_json::to_string(stored)
+                .unwrap()
+                .contains("private details")
+        );
         let expected = stored.clone();
         drop(queue);
         let mut queue = tmp_queue(&dir);
@@ -23261,9 +23352,13 @@ pub(crate) mod tests {
             "a rolled-back collect must not record the worker run — the next cycle re-collects the run and records then"
         );
         assert_eq!(stored, &entry);
-        assert!(crate::worker_log::samples()
-            .iter()
-            .any(|(id, s)| id == "route-rollback-run" && !s.stopped && s.finished_for.is_none()));
+        assert!(
+            crate::worker_log::samples()
+                .iter()
+                .any(|(id, s)| id == "route-rollback-run"
+                    && !s.stopped
+                    && s.finished_for.is_none())
+        );
         // The restored receiver must still accept reports until the definitive clear.
         sender.send(b"build").unwrap();
         route_and_clear_spawn(
@@ -25005,10 +25100,12 @@ pub(crate) mod tests {
             now_unix(),
         )
         .unwrap();
-        assert!(report
-            .outcomes
-            .iter()
-            .any(|o| o.package == "foo" && o.outcome == "pending-filing"));
+        assert!(
+            report
+                .outcomes
+                .iter()
+                .any(|o| o.package == "foo" && o.outcome == "pending-filing")
+        );
         let stored = queue.find("foo").unwrap();
         assert_eq!(stored.status, "pending");
         assert!(stored.pending_filing.is_some());
@@ -25146,18 +25243,24 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(report.cap_stopped, 1);
-        assert!(crate::worker_log::samples()
-            .iter()
-            .any(|(id, s)| id == "cap-held-run" && s.stopped && s.finished_for.is_none()));
+        assert!(
+            crate::worker_log::samples()
+                .iter()
+                .any(|(id, s)| id == "cap-held-run" && s.stopped && s.finished_for.is_none())
+        );
         crate::worker_log::abandon("cap-held-run");
-        assert!(report
-            .outcomes
-            .iter()
-            .any(|o| o.package == "foo" && o.outcome == "pending-filing"));
-        assert!(report
-            .outcomes
-            .iter()
-            .any(|o| o.package == "foo" && o.outcome == "cap-stopped"));
+        assert!(
+            report
+                .outcomes
+                .iter()
+                .any(|o| o.package == "foo" && o.outcome == "pending-filing")
+        );
+        assert!(
+            report
+                .outcomes
+                .iter()
+                .any(|o| o.package == "foo" && o.outcome == "cap-stopped")
+        );
         let stored: Vec<&QueueEntry> = queue
             .entries()
             .iter()
@@ -25284,10 +25387,12 @@ pub(crate) mod tests {
             now_unix(),
         )
         .unwrap();
-        assert!(report
-            .outcomes
-            .iter()
-            .any(|o| o.package == "foo" && o.outcome == "pending-filing"));
+        assert!(
+            report
+                .outcomes
+                .iter()
+                .any(|o| o.package == "foo" && o.outcome == "pending-filing")
+        );
         assert!(
             metrics.stage(STAGE_WORKER_RUN).is_none(),
             "an overflowing worker run must not record"
@@ -25909,10 +26014,12 @@ pub(crate) mod tests {
             now_unix(),
         )
         .unwrap();
-        assert!(report
-            .outcomes
-            .iter()
-            .any(|o| o.package == "foo" && o.outcome == "pending-filing"));
+        assert!(
+            report
+                .outcomes
+                .iter()
+                .any(|o| o.package == "foo" && o.outcome == "pending-filing")
+        );
         // 3M input tokens at 1000 micros/M + 500k output at 5000
         // micros/M, at the estimate model's price.
         assert_eq!(observer.spent_in_current_month(), (3_500_000, 5500));
@@ -25962,10 +26069,12 @@ pub(crate) mod tests {
             now_unix(),
         )
         .unwrap();
-        assert!(report
-            .outcomes
-            .iter()
-            .any(|o| o.package == "foo" && o.outcome == "pending-filing"));
+        assert!(
+            report
+                .outcomes
+                .iter()
+                .any(|o| o.package == "foo" && o.outcome == "pending-filing")
+        );
         // The saturated input sum (u64::MAX) is what the ledger
         // holds: (MAX * 1000 + 0) / 1M micros, u128 math.
         assert_eq!(

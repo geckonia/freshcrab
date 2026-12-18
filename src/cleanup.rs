@@ -39,8 +39,8 @@
 use crate::config::Config;
 use crate::dry_run::DryRun;
 use crate::hygiene::{
-    run_hygiene, HygieneReport, ObsoleteRepository, AMBIGUOUS_TARGET_PROJECT_REASON,
-    BROKEN_DURATION_DAYS,
+    AMBIGUOUS_TARGET_PROJECT_REASON, BROKEN_DURATION_DAYS, HygieneReport, ObsoleteRepository,
+    run_hygiene,
 };
 use crate::queue::HygieneFirstSeen;
 use geectl::error::{ErrorKind, GeectlError};
@@ -1025,9 +1025,11 @@ mod tests {
         assert_eq!(validation.qualified[0].package, "broken");
         assert_eq!(validation.skipped.len(), 1);
         assert_eq!(validation.skipped[0].package, "unproven");
-        assert!(validation.skipped[0]
-            .reason
-            .contains("no settled failure evidence"));
+        assert!(
+            validation.skipped[0]
+                .reason
+                .contains("no settled failure evidence")
+        );
     }
 
     fn plan_with_broken_and_obsolete() -> CleanupReport {
@@ -1072,9 +1074,11 @@ mod tests {
             .find(|entry| entry.is_package)
             .unwrap();
         assert_eq!(package.key, "pkg:home:alice/broken");
-        assert!(package
-            .reason
-            .contains("long-broken in openSUSE_Tumbleweed (failed)"));
+        assert!(
+            package
+                .reason
+                .contains("long-broken in openSUSE_Tumbleweed (failed)")
+        );
         assert!(package.reason.contains("never integrated"));
         let repo = partition
             .newly_qualified
@@ -1375,12 +1379,16 @@ mod tests {
         let plan = plan_cleanup(&report, &[]);
         assert!(plan.obsolete_repositories.is_empty());
         assert_eq!(plan.stale_packages.skipped_obsolete.len(), 1);
-        assert!(plan.stale_packages.skipped_obsolete[0]
-            .reason
-            .contains("not all repository paths are obsolete"));
-        assert!(plan.stale_packages.skipped_obsolete[0]
-            .reason
-            .contains("1 of 2"));
+        assert!(
+            plan.stale_packages.skipped_obsolete[0]
+                .reason
+                .contains("not all repository paths are obsolete")
+        );
+        assert!(
+            plan.stale_packages.skipped_obsolete[0]
+                .reason
+                .contains("1 of 2")
+        );
     }
 
     #[test]
@@ -1394,12 +1402,16 @@ mod tests {
         let qualified = &plan.obsolete_repositories[0];
         assert_eq!(qualified.repository, "openSUSE_Leap_15.6");
         assert!(qualified.has_ambiguous_path);
-        assert!(qualified
-            .reason
-            .contains("path openSUSE:Leap:15.5/standard"));
-        assert!(qualified
-            .reason
-            .contains("path openSUSE:Leap:15.6/standard"));
+        assert!(
+            qualified
+                .reason
+                .contains("path openSUSE:Leap:15.5/standard")
+        );
+        assert!(
+            qualified
+                .reason
+                .contains("path openSUSE:Leap:15.6/standard")
+        );
         assert!(qualified.reason.contains(AMBIGUOUS_TARGET_PROJECT_REASON));
     }
 
@@ -1423,10 +1435,12 @@ mod tests {
         let partition = partition_qualified(&plan, &first_seen, now);
         assert!(partition.due_packages.is_empty());
         assert_eq!(partition.newly_qualified.len(), 2);
-        assert!(partition
-            .newly_qualified
-            .iter()
-            .any(|entry| entry.is_package));
+        assert!(
+            partition
+                .newly_qualified
+                .iter()
+                .any(|entry| entry.is_package)
+        );
     }
 
     #[test]
@@ -1449,10 +1463,12 @@ mod tests {
         );
         let partition = partition_qualified(&plan, &first_seen, now);
         assert!(partition.due_repositories.is_empty());
-        assert!(partition
-            .newly_qualified
-            .iter()
-            .any(|entry| !entry.is_package));
+        assert!(
+            partition
+                .newly_qualified
+                .iter()
+                .any(|entry| !entry.is_package)
+        );
     }
 
     #[test]

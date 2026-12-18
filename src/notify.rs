@@ -64,7 +64,7 @@
 //! the codebase.
 
 use crate::dry_run::DryRun;
-use crate::http::{scrub_webhook_url, HttpClient, UreqClient};
+use crate::http::{HttpClient, UreqClient, scrub_webhook_url};
 use crate::queue::QueueEntry;
 use crate::review_queue::ReviewRecord;
 use crate::url::{canonical_url, is_http_base, strip_api_suffix};
@@ -1922,9 +1922,11 @@ pub(crate) mod tests {
         assert!(posted[0].1.contains(
             "https://freshcrab.lab.example/item?kind=review&ref=obs%3A123&instance=default"
         ));
-        assert!(posted[0]
-            .1
-            .contains("https://build.opensuse.org/request/show/123"));
+        assert!(
+            posted[0]
+                .1
+                .contains("https://build.opensuse.org/request/show/123")
+        );
     }
 
     #[test]
@@ -1979,9 +1981,11 @@ pub(crate) mod tests {
         notifier.flush(&live());
         let posted = client.posted();
         assert_eq!(posted.len(), 2);
-        assert!(posted[0]
-            .1
-            .contains("https://build.opensuse.org/request/show/123"));
+        assert!(
+            posted[0]
+                .1
+                .contains("https://build.opensuse.org/request/show/123")
+        );
         assert!(!posted[0].1.contains("freshcrab.lab.example"));
     }
 
@@ -2642,16 +2646,20 @@ pub(crate) mod tests {
         let event = review_queue_item(item);
         let message = format_message(&event);
         assert_eq!(message.lines().count(), 2);
-        assert!(message
-            .lines()
-            .next()
-            .unwrap()
-            .contains("injected second line"));
-        assert!(message
-            .lines()
-            .next()
-            .unwrap()
-            .contains("injected author line"));
+        assert!(
+            message
+                .lines()
+                .next()
+                .unwrap()
+                .contains("injected second line")
+        );
+        assert!(
+            message
+                .lines()
+                .next()
+                .unwrap()
+                .contains("injected author line")
+        );
         let slack = format_message_slack(&event);
         assert_eq!(slack.lines().count(), 2);
         // The Unicode separators render as line breaks in

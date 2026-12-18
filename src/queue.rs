@@ -29,12 +29,12 @@ use crate::cli::HEARTBEAT_STEPS;
 use crate::config::{AgentBackend, Priority};
 use crate::discovery::{LegOutcome, UnknownItem};
 use crate::dry_run::DryRun;
-use crate::gates::{record_gate_run, GateRecord, GateRun};
+use crate::gates::{GateRecord, GateRun, record_gate_run};
 use crate::ident::{forge_of_backend, package_of_target};
-use crate::notify::{strip_newlines, EscalationMarker, Notifier, NotifyEvent};
+use crate::notify::{EscalationMarker, Notifier, NotifyEvent, strip_newlines};
 use crate::review_queue::{
-    cap_reached, compact_review_records, repair_review_records, ReviewRecord,
-    TERMINAL_RETENTION_DAYS,
+    ReviewRecord, TERMINAL_RETENTION_DAYS, cap_reached, compact_review_records,
+    repair_review_records,
 };
 use crate::sources::ForgeKind;
 use crate::target::{MaintenanceRoute, Target};
@@ -46,7 +46,7 @@ use checks::{Check, Outcome};
 use fs2::FileExt;
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::obs_name::valid_obs_name;
-use percent_encoding::{utf8_percent_encode, AsciiSet};
+use percent_encoding::{AsciiSet, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
@@ -4578,12 +4578,16 @@ impl Queue {
             Ok(Some(crate::handover::RevokeOutcome::Failed)) => Err(QueueError(format!(
                 "cannot take over {package}: its handover already failed and awaits collection; run collect or reclaim first"
             ))),
-            Ok(Some(crate::handover::RevokeOutcome::RevokedWithCompletion)) => Err(QueueError(format!(
-                "cannot take over {package}: its handover was revoked with an unattested completion and awaits watcher attestation; run reclaim first"
-            ))),
-            Ok(Some(crate::handover::RevokeOutcome::RevokedWithUnusableCompletion)) => Err(QueueError(format!(
-                "cannot take over {package}: its handover was revoked with an unusable completion sidecar and awaits triage; run reclaim first"
-            ))),
+            Ok(Some(crate::handover::RevokeOutcome::RevokedWithCompletion)) => {
+                Err(QueueError(format!(
+                    "cannot take over {package}: its handover was revoked with an unattested completion and awaits watcher attestation; run reclaim first"
+                )))
+            }
+            Ok(Some(crate::handover::RevokeOutcome::RevokedWithUnusableCompletion)) => {
+                Err(QueueError(format!(
+                    "cannot take over {package}: its handover was revoked with an unusable completion sidecar and awaits triage; run reclaim first"
+                )))
+            }
             Ok(Some(_)) | Ok(None) => Ok(()),
             Err(e) if e.is_permanent() => Err(QueueError(format!(
                 "cannot take over {package}: handover file {path} permanently unreadable ({}); reclaim will escalate it for triage",
@@ -9726,8 +9730,8 @@ mod tests {
         )
         .unwrap();
         // A second add while the first is pending (in flight) is skipped.
-        assert!(q
-            .add(
+        assert!(
+            q.add(
                 QueueEntry::new(
                     "foo",
                     "1.9",
@@ -9740,7 +9744,8 @@ mod tests {
                 &live()
             )
             .unwrap()
-            .is_none());
+            .is_none()
+        );
         let _ = fs::remove_file(&path);
     }
 
@@ -9820,8 +9825,8 @@ mod tests {
         .unwrap();
         // A Routine entry (no instance) collides with the pending
         // Hotfix entry: the update waits for the fix work.
-        assert!(q
-            .add(
+        assert!(
+            q.add(
                 QueueEntry::new(
                     "foo",
                     "1.9",
@@ -9834,7 +9839,8 @@ mod tests {
                 &live(),
             )
             .unwrap()
-            .is_none());
+            .is_none()
+        );
         let _ = fs::remove_file(&path);
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
@@ -9853,14 +9859,15 @@ mod tests {
         .unwrap()
         .unwrap();
         // And the reverse: fix work waits for a pending Routine entry.
-        assert!(q
-            .add(
+        assert!(
+            q.add(
                 hotfix_entry("foo", "github:example"),
                 DedupChecks::none(),
                 &live()
             )
             .unwrap()
-            .is_none());
+            .is_none()
+        );
         let _ = fs::remove_file(&path);
     }
 
@@ -9995,8 +10002,8 @@ mod tests {
         )
         .unwrap();
         q.set_status("foo", "done", &live()).unwrap();
-        assert!(q
-            .add(
+        assert!(
+            q.add(
                 QueueEntry::new(
                     "foo",
                     "2.0",
@@ -10009,7 +10016,8 @@ mod tests {
                 &live()
             )
             .unwrap()
-            .is_some());
+            .is_some()
+        );
         let _ = fs::remove_file(&path);
     }
 
@@ -10018,8 +10026,8 @@ mod tests {
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
         let devel = |_pkg: &str| Some("2.0".to_string());
-        assert!(q
-            .add(
+        assert!(
+            q.add(
                 QueueEntry::new(
                     "foo",
                     "1.9",
@@ -10036,10 +10044,11 @@ mod tests {
                 &live()
             )
             .unwrap()
-            .is_none());
+            .is_none()
+        );
         let devel_newer = |_pkg: &str| Some("2.1".to_string());
-        assert!(q
-            .add(
+        assert!(
+            q.add(
                 QueueEntry::new(
                     "foo",
                     "1.9",
@@ -10056,7 +10065,8 @@ mod tests {
                 &live(),
             )
             .unwrap()
-            .is_none());
+            .is_none()
+        );
         let _ = fs::remove_file(&path);
     }
 
@@ -10065,8 +10075,8 @@ mod tests {
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
         let devel = |_pkg: &str| Some("1.9".to_string());
-        assert!(q
-            .add(
+        assert!(
+            q.add(
                 QueueEntry::new(
                     "foo",
                     "1.9",
@@ -10083,7 +10093,8 @@ mod tests {
                 &live()
             )
             .unwrap()
-            .is_some());
+            .is_some()
+        );
         let _ = fs::remove_file(&path);
     }
 
@@ -10092,8 +10103,8 @@ mod tests {
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
         let devel = |_pkg: &str| None;
-        assert!(q
-            .add(
+        assert!(
+            q.add(
                 QueueEntry::new(
                     "foo",
                     "1.9",
@@ -10110,7 +10121,8 @@ mod tests {
                 &live()
             )
             .unwrap()
-            .is_some());
+            .is_some()
+        );
         let _ = fs::remove_file(&path);
     }
 
@@ -10119,8 +10131,8 @@ mod tests {
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
         let has_sr = |_pkg: &str| Ok(true);
-        assert!(q
-            .add(
+        assert!(
+            q.add(
                 QueueEntry::new(
                     "foo",
                     "1.9",
@@ -10137,7 +10149,8 @@ mod tests {
                 &live()
             )
             .unwrap()
-            .is_none());
+            .is_none()
+        );
         let _ = fs::remove_file(&path);
     }
 
@@ -10159,8 +10172,8 @@ mod tests {
             }
         };
         let has_sr = |pkg: &str| Ok(pkg == "foo-renamed");
-        assert!(q
-            .add(
+        assert!(
+            q.add(
                 QueueEntry::new(
                     "foo",
                     "1.9",
@@ -10177,7 +10190,8 @@ mod tests {
                 &live()
             )
             .unwrap()
-            .is_none());
+            .is_none()
+        );
         assert!(q.entries().is_empty());
         let _ = fs::remove_file(&path);
     }
@@ -10190,8 +10204,8 @@ mod tests {
         let mut q = Queue::open(&path).unwrap();
         let devel_package = |_pkg: &str| None;
         let has_sr = |pkg: &str| Ok(pkg == "foo");
-        assert!(q
-            .add(
+        assert!(
+            q.add(
                 QueueEntry::new(
                     "foo",
                     "1.9",
@@ -10208,7 +10222,8 @@ mod tests {
                 &live()
             )
             .unwrap()
-            .is_none());
+            .is_none()
+        );
         assert!(q.entries().is_empty());
         let _ = fs::remove_file(&path);
     }
@@ -10218,8 +10233,8 @@ mod tests {
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
         let has_sr = |_pkg: &str| Ok(false);
-        assert!(q
-            .add(
+        assert!(
+            q.add(
                 QueueEntry::new(
                     "foo",
                     "1.9",
@@ -10236,7 +10251,8 @@ mod tests {
                 &live()
             )
             .unwrap()
-            .is_some());
+            .is_some()
+        );
         let _ = fs::remove_file(&path);
     }
 
@@ -11406,9 +11422,10 @@ mod tests {
         q2.save(&live()).unwrap();
         drop(q2);
         let q3 = Queue::open(&path).unwrap();
-        assert!(!q3
-            .hygiene_first_seen()
-            .contains_key("pkg:home:alice/broken"));
+        assert!(
+            !q3.hygiene_first_seen()
+                .contains_key("pkg:home:alice/broken")
+        );
         assert_eq!(
             q3.hygiene_first_seen()
                 .get("repo:home:alice/openSUSE_Leap_15.6"),
@@ -11720,28 +11737,30 @@ mod tests {
             outcome.cleared.iter().map(|w| w.field).collect::<Vec<_>>(),
             ["retry_after", "cooldown_until", "submitter_retry_after"]
         );
-        assert!(q
-            .find("foo")
-            .unwrap()
-            .pending_filing
-            .as_ref()
-            .unwrap()
-            .retry_after
-            .is_some());
+        assert!(
+            q.find("foo")
+                .unwrap()
+                .pending_filing
+                .as_ref()
+                .unwrap()
+                .retry_after
+                .is_some()
+        );
         assert_eq!(q.reviews()[0].cooldown_until.as_deref(), Some("garbage"));
         // Live: clears the corrupt waits, keeps the live one and the
         // other package's corrupt wait.
         let outcome = q.clear_unreadable_waits("foo", &live());
         assert!(outcome.known);
         assert_eq!(outcome.cleared.len(), 3);
-        assert!(q
-            .find("foo")
-            .unwrap()
-            .pending_filing
-            .as_ref()
-            .unwrap()
-            .retry_after
-            .is_none());
+        assert!(
+            q.find("foo")
+                .unwrap()
+                .pending_filing
+                .as_ref()
+                .unwrap()
+                .retry_after
+                .is_none()
+        );
         assert!(q.reviews()[0].cooldown_until.is_none());
         assert!(q.reviews()[0].submitter_retry_after.is_none());
         assert!(q.reviews()[1].cooldown_until.is_some());
@@ -11758,14 +11777,15 @@ mod tests {
         q.save(&live()).unwrap();
         drop(q);
         let q2 = Queue::open(&path).unwrap();
-        assert!(q2
-            .find("foo")
-            .unwrap()
-            .pending_filing
-            .as_ref()
-            .unwrap()
-            .retry_after
-            .is_none());
+        assert!(
+            q2.find("foo")
+                .unwrap()
+                .pending_filing
+                .as_ref()
+                .unwrap()
+                .retry_after
+                .is_none()
+        );
         assert!(q2.reviews()[0].cooldown_until.is_none());
         assert!(q2.reviews()[1].cooldown_until.is_some());
         drop(q2);
@@ -11960,8 +11980,8 @@ mod tests {
         let mut q = Queue::open(&path).unwrap();
         let dry_run = dry();
         // Would-enqueue: the decision is printed, nothing is added.
-        assert!(q
-            .add(
+        assert!(
+            q.add(
                 QueueEntry::new(
                     "foo",
                     "1.9",
@@ -11974,7 +11994,8 @@ mod tests {
                 &dry_run
             )
             .unwrap()
-            .is_none());
+            .is_none()
+        );
         assert!(q.entries().is_empty());
         assert_eq!(
             dry_run.plan(),
@@ -11982,8 +12003,8 @@ mod tests {
         );
         // Would-skip (devel already new): the reason is printed.
         let devel = |_pkg: &str| Some("2.0".to_string());
-        assert!(q
-            .add(
+        assert!(
+            q.add(
                 QueueEntry::new(
                     "bar",
                     "1.9",
@@ -12000,15 +12021,16 @@ mod tests {
                 &dry_run
             )
             .unwrap()
-            .is_none());
+            .is_none()
+        );
         assert_eq!(
             dry_run.plan()[1],
             "[dry-run] would-skip bar: devel already has 2.0"
         );
         // Would-skip (open SR): the reason is printed.
         let has_sr = |_pkg: &str| Ok(true);
-        assert!(q
-            .add(
+        assert!(
+            q.add(
                 QueueEntry::new(
                     "baz",
                     "1.9",
@@ -12025,7 +12047,8 @@ mod tests {
                 &dry_run
             )
             .unwrap()
-            .is_none());
+            .is_none()
+        );
         assert_eq!(
             dry_run.plan()[2],
             "[dry-run] would-skip baz: open submit request already targets it"
@@ -12192,8 +12215,8 @@ mod tests {
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
         let dry_run = dry();
-        assert!(q
-            .add(
+        assert!(
+            q.add(
                 QueueEntry::new(
                     "foo",
                     "1.9",
@@ -12206,7 +12229,8 @@ mod tests {
                 &dry_run
             )
             .unwrap()
-            .is_none());
+            .is_none()
+        );
         assert_eq!(
             dry_run.plan(),
             vec!["[dry-run] would: enqueue foo 1.9 -> 2.0 (source: repology) (security)"]
@@ -12297,8 +12321,8 @@ mod tests {
                 "open-SR check failed",
             ))
         };
-        assert!(q
-            .add(
+        assert!(
+            q.add(
                 QueueEntry::new(
                     "foo",
                     "1.9",
@@ -12315,7 +12339,8 @@ mod tests {
                 &live()
             )
             .unwrap()
-            .is_none());
+            .is_none()
+        );
         assert!(q.entries().is_empty());
         let _ = fs::remove_file(&path);
     }
@@ -12427,8 +12452,8 @@ mod tests {
         .unwrap();
         q.set_status("foo", "done", &live_run).unwrap();
         let dry_run = dry();
-        assert!(q
-            .add(
+        assert!(
+            q.add(
                 QueueEntry::new(
                     "foo",
                     "2.0",
@@ -12441,7 +12466,8 @@ mod tests {
                 &dry_run
             )
             .unwrap()
-            .is_none());
+            .is_none()
+        );
         assert_eq!(q.find("foo").unwrap().upstream_version, "2.0");
         assert_eq!(q.find("foo").unwrap().status, "done");
         assert_eq!(
@@ -13504,9 +13530,10 @@ mod tests {
         assert!(entry.lock.is_none());
         assert_eq!(entry.handoff.as_ref().unwrap().step, "build");
         // Unknown package errors; dry-run changes nothing.
-        assert!(q
-            .record_stuck_handoff("nope", handoff_record(), &live())
-            .is_err());
+        assert!(
+            q.record_stuck_handoff("nope", handoff_record(), &live())
+                .is_err()
+        );
         q.record_stuck_handoff("foo", handoff_record(), &dry())
             .unwrap();
         assert_eq!(q.find("foo").unwrap().status, "pending");
@@ -13797,13 +13824,14 @@ mod tests {
             .testing_review_fingerprint()
             .expect("held with a snapshot");
         assert_ne!(forward_fingerprint, entry_fingerprint);
-        assert!(!q
-            .record_handoff_decision(
+        assert!(
+            !q.record_handoff_decision(
                 "foo",
                 HandoffDecision::new(&forward_fingerprint, "approve", "tom", None, None),
                 &live(),
             )
-            .unwrap());
+            .unwrap()
+        );
         assert!(q.reviews()[0].testing_review_approved());
         // The entry's own review is untouched by the forward decision.
         let entry = q.find("foo").unwrap();
@@ -13828,13 +13856,14 @@ mod tests {
         let fingerprint = q.reviews()[0]
             .testing_review_fingerprint()
             .expect("refused with a snapshot");
-        assert!(!q
-            .record_handoff_decision(
+        assert!(
+            !q.record_handoff_decision(
                 "foo",
                 HandoffDecision::new(&fingerprint, "approve", "tom", None, None),
                 &live(),
             )
-            .unwrap());
+            .unwrap()
+        );
         assert!(q.reviews()[0].testing_review_approved());
         drop(q);
         let _ = fs::remove_file(&path);
@@ -13908,21 +13937,23 @@ mod tests {
             .unwrap_err();
         assert!(err.0.contains("no queue entry"), "{err:?}");
         assert!(!q.reviews()[0].testing_review_approved());
-        assert!(q
-            .record_handoff_decision(
+        assert!(
+            q.record_handoff_decision(
                 "foo",
                 HandoffDecision::new(&fingerprint, "approve", "tom", None, None),
                 &dry(),
             )
-            .is_ok());
+            .is_ok()
+        );
         assert!(!q.reviews()[0].testing_review_approved());
-        assert!(!q
-            .record_handoff_decision(
+        assert!(
+            !q.record_handoff_decision(
                 "foo",
                 HandoffDecision::new(&fingerprint, "approve", "tom", None, None),
                 &live(),
             )
-            .unwrap());
+            .unwrap()
+        );
         assert!(q.reviews()[0].testing_review_approved());
         drop(q);
         let _ = fs::remove_file(&path);
@@ -13978,13 +14009,14 @@ mod tests {
         assert!(err.0.contains("no queue entry"), "{err:?}");
         assert!(!q.reviews()[0].testing_review_approved());
         // The right package still records.
-        assert!(!q
-            .record_handoff_decision(
+        assert!(
+            !q.record_handoff_decision(
                 "foo",
                 HandoffDecision::new(&fingerprint, "approve", "tom", None, None),
                 &live(),
             )
-            .unwrap());
+            .unwrap()
+        );
         assert!(q.reviews()[0].testing_review_approved());
         drop(q);
         let _ = fs::remove_file(&path);
@@ -14014,28 +14046,31 @@ mod tests {
         q.record_stuck_handoff_for("foo", "", handoff, &live())
             .unwrap();
         assert_eq!(q.find("foo").unwrap().status, "pending");
-        assert!(q
-            .record_handoff_decision(
+        assert!(
+            q.record_handoff_decision(
                 "foo",
                 HandoffDecision::new("ocr-review:deadbeef", "approve", "tom", None, None),
                 &live(),
             )
-            .is_err());
-        assert!(q
-            .record_handoff_decision(
+            .is_err()
+        );
+        assert!(
+            q.record_handoff_decision(
                 "foo",
                 HandoffDecision::new(&fingerprint, "approve", "tom", None, None),
                 &dry(),
             )
-            .is_ok());
+            .is_ok()
+        );
         assert_eq!(q.find("foo").unwrap().handoff_decision, None);
-        assert!(!q
-            .record_handoff_decision(
+        assert!(
+            !q.record_handoff_decision(
                 "foo",
                 HandoffDecision::new(&fingerprint, "approve", "tom", None, None),
                 &live(),
             )
-            .unwrap());
+            .unwrap()
+        );
         assert_eq!(
             q.find("foo")
                 .unwrap()
@@ -15246,13 +15281,14 @@ mod tests {
         let mut q = Queue::open(&path).unwrap();
         add_foo(&mut q);
         // Not escalated: no decision to record.
-        assert!(q
-            .record_handoff_decision(
+        assert!(
+            q.record_handoff_decision(
                 "foo",
                 HandoffDecision::new("build:?", "go", "tom", None, None),
                 &live(),
             )
-            .is_err());
+            .is_err()
+        );
         q.escalate_with_handoff(
             "foo",
             "build failure needs judgment",
@@ -15261,21 +15297,23 @@ mod tests {
         )
         .unwrap();
         // Wrong fingerprint: the decision answers another unknown.
-        assert!(q
-            .record_handoff_decision(
+        assert!(
+            q.record_handoff_decision(
                 "foo",
                 HandoffDecision::new("validate:other?", "go", "tom", None, None),
                 &live(),
             )
-            .is_err());
+            .is_err()
+        );
         assert_eq!(q.find("foo").unwrap().status, "escalated"); // Wrong fingerprint: the decision answers another unknown.
-        assert!(q
-            .record_handoff_decision(
+        assert!(
+            q.record_handoff_decision(
                 "foo",
                 HandoffDecision::new("validate:other?", "go", "tom", None, None),
                 &live(),
             )
-            .is_err());
+            .is_err()
+        );
         assert_eq!(q.find("foo").unwrap().status, "escalated");
         // But a mismatched fingerprint that answers a held forward
         // for the same package records on the forward instead of
@@ -15284,23 +15322,25 @@ mod tests {
         let forward_fingerprint = q.reviews()[0]
             .testing_review_fingerprint()
             .expect("held with a snapshot");
-        assert!(!q
-            .record_handoff_decision(
+        assert!(
+            !q.record_handoff_decision(
                 "foo",
                 HandoffDecision::new(&forward_fingerprint, "approve", "tom", None, None),
                 &live(),
             )
-            .unwrap());
+            .unwrap()
+        );
         assert!(q.reviews()[0].testing_review_approved());
         assert_eq!(q.find("foo").unwrap().status, "escalated");
         // Unknown package errors.
-        assert!(q
-            .record_handoff_decision(
+        assert!(
+            q.record_handoff_decision(
                 "nope",
                 HandoffDecision::new("build:?", "go", "tom", None, None),
                 &live(),
             )
-            .is_err());
+            .is_err()
+        );
         drop(q);
         let _ = fs::remove_file(&path);
     }
@@ -15420,31 +15460,34 @@ mod tests {
         let mut q = Queue::open(&path).unwrap();
         add_foo(&mut q);
         let dry_run = dry();
-        assert!(q
-            .record_handoff_decision(
+        assert!(
+            q.record_handoff_decision(
                 "nope",
                 HandoffDecision::new("build:?", "go", "tom", None, None),
                 &dry_run,
             )
-            .is_err());
-        assert!(q
-            .record_handoff_decision(
+            .is_err()
+        );
+        assert!(
+            q.record_handoff_decision(
                 "foo",
                 HandoffDecision::new("build:?", "go", "tom", None, None),
                 &dry_run,
             )
-            .is_err());
+            .is_err()
+        );
         let record = handoff_record();
         let fingerprint = record.fingerprint.clone();
         q.escalate_with_handoff("foo", "build failure needs judgment", Some(record), &live())
             .unwrap();
-        assert!(q
-            .record_handoff_decision(
+        assert!(
+            q.record_handoff_decision(
                 "foo",
                 HandoffDecision::new("validate:other?", "go", "tom", None, None),
                 &dry_run,
             )
-            .is_err());
+            .is_err()
+        );
         assert_eq!(q.find("foo").unwrap().status, "escalated");
         q.record_handoff_decision(
             "foo",
@@ -15479,13 +15522,14 @@ mod tests {
             &live(),
         )
         .unwrap();
-        assert!(q
-            .record_handoff_decision(
+        assert!(
+            q.record_handoff_decision(
                 "bar",
                 HandoffDecision::new(&hotfix_fingerprint, "go", "tom", None, None),
                 &dry_run,
             )
-            .is_err());
+            .is_err()
+        );
         assert_eq!(q.find("bar").unwrap().status, "escalated");
         drop(q);
         let _ = fs::remove_file(&path);
@@ -15584,8 +15628,8 @@ mod tests {
         .unwrap();
         assert!(q.find("foo").unwrap().handoff.is_some());
         assert!(q.find("foo").unwrap().handoff_decision.is_some());
-        assert!(q
-            .add(
+        assert!(
+            q.add(
                 QueueEntry::new(
                     "foo",
                     "2.0",
@@ -15598,7 +15642,8 @@ mod tests {
                 &live(),
             )
             .unwrap()
-            .is_none());
+            .is_none()
+        );
         assert!(q.find("foo").unwrap().handoff.is_some());
         assert!(q.find("foo").unwrap().handoff_decision.is_some());
         q.set_status("foo", "done", &live()).unwrap();
@@ -15842,7 +15887,7 @@ mod tests {
 
     #[test]
     fn no_go_notifications_omit_findings_including_replayed_reasons() {
-        use crate::worker::{no_go_reason, ocr_no_go_handoff, OcrFinding, OcrGrade};
+        use crate::worker::{OcrFinding, OcrGrade, no_go_reason, ocr_no_go_handoff};
         for replay in [false, true] {
             let dir = crate::test_support::test_tempdir().unwrap();
             let mut queue = crate::test_support::tmp_queue(dir.path());
@@ -15940,9 +15985,11 @@ mod tests {
         assert_eq!(posted.len(), 2);
         assert!(posted[0].1.contains("foo escalated"));
         assert!(posted[0].1.contains("no devel project for this package"));
-        assert!(posted[0]
-            .1
-            .contains("https://build.opensuse.org/package/show/openSUSE:Factory/foo"));
+        assert!(
+            posted[0]
+                .1
+                .contains("https://build.opensuse.org/package/show/openSUSE:Factory/foo")
+        );
         // A second escalation of the same entry with the same reason
         // notifies nothing new (dedup by event+item).
         q.escalate("foo", "no devel project for this package", &live())
@@ -15991,10 +16038,12 @@ mod tests {
         ));
         q.notifier().flush(&live());
         assert_eq!(client.posted().len(), 2);
-        assert!(client
-            .posted()
-            .iter()
-            .any(|(_, body)| body.contains("foo escalated")));
+        assert!(
+            client
+                .posted()
+                .iter()
+                .any(|(_, body)| body.contains("foo escalated"))
+        );
         q.save_and_flush(&live()).unwrap();
         drop(q);
         // Delivered now: a repeat escalation of the same reason
@@ -16067,10 +16116,12 @@ mod tests {
         // unknown package stays Ok (and notifies nothing).
         let dry_run = dry();
         q.escalate("nope", "no devel project", &dry_run).unwrap();
-        assert!(dry_run
-            .plan()
-            .iter()
-            .any(|l| l.contains("would: escalate nope")));
+        assert!(
+            dry_run
+                .plan()
+                .iter()
+                .any(|l| l.contains("would: escalate nope"))
+        );
         // Live: the same call errors, as before.
         assert!(q.escalate("nope", "no devel project", &live()).is_err());
         drop(q);
@@ -16108,8 +16159,8 @@ mod tests {
             called.set(true);
             Ok(false)
         };
-        assert!(q
-            .add(
+        assert!(
+            q.add(
                 QueueEntry::new(
                     "foo",
                     "1.9",
@@ -16126,7 +16177,8 @@ mod tests {
                 &live(),
             )
             .unwrap()
-            .is_none());
+            .is_none()
+        );
         assert!(!called.get());
         let entry = q.find("foo").unwrap();
         assert_eq!(entry.status, "escalated");
@@ -16166,8 +16218,8 @@ mod tests {
             called.set(true);
             Ok(false)
         };
-        assert!(q
-            .add(
+        assert!(
+            q.add(
                 QueueEntry::new(
                     "foo",
                     "1.0",
@@ -16184,7 +16236,8 @@ mod tests {
                 &live(),
             )
             .unwrap()
-            .is_none());
+            .is_none()
+        );
         assert!(!called.get());
         assert_eq!(q.find("foo").unwrap().status, "escalated");
         drop(q);
@@ -16255,8 +16308,8 @@ mod tests {
         )
         .unwrap();
         q.mark_filed("foo", "1400001", &live()).unwrap();
-        assert!(q
-            .record_declined_filing(
+        assert!(
+            q.record_declined_filing(
                 "foo",
                 "",
                 "1400001",
@@ -16264,7 +16317,8 @@ mod tests {
                 "please fix the spec",
                 &live()
             )
-            .unwrap());
+            .unwrap()
+        );
         let entry = q.find("foo").unwrap();
         assert_eq!(entry.status, "done");
         let declined = entry.declined_filing.as_ref().unwrap();
@@ -16316,8 +16370,8 @@ mod tests {
             .unwrap();
         assert_eq!(refreshed.status, "pending");
         assert_eq!(refreshed.sr_id, None);
-        assert!(q
-            .record_declined_filing(
+        assert!(
+            q.record_declined_filing(
                 "foo",
                 "",
                 "1400001",
@@ -16325,14 +16379,17 @@ mod tests {
                 "please fix the spec",
                 &live()
             )
-            .unwrap());
+            .unwrap()
+        );
         let entry = q.find("foo").unwrap();
         assert_eq!(entry.status, "escalated");
-        assert!(entry
-            .escalation_reason
-            .as_ref()
-            .unwrap()
-            .contains("devel SR 1400001 declined by carol"));
+        assert!(
+            entry
+                .escalation_reason
+                .as_ref()
+                .unwrap()
+                .contains("devel SR 1400001 declined by carol")
+        );
         assert!(entry.declined_filing.is_some());
         drop(q);
         let _ = fs::remove_file(&path);
@@ -16345,9 +16402,10 @@ mod tests {
         // escalates.
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
-        assert!(!q
-            .record_declined_filing("foo", "", "1400001", "carol", "nope", &live())
-            .unwrap());
+        assert!(
+            !q.record_declined_filing("foo", "", "1400001", "carol", "nope", &live())
+                .unwrap()
+        );
         drop(q);
         let _ = fs::remove_file(&path);
     }
@@ -16381,8 +16439,8 @@ mod tests {
         .unwrap();
         q.mark_filed("foo", "1400001", &live()).unwrap();
         let clock = PinnedToday::pin_at_instant(1_700_000_000);
-        assert!(q
-            .record_declined_filing(
+        assert!(
+            q.record_declined_filing(
                 "foo",
                 "",
                 "1400001",
@@ -16390,13 +16448,14 @@ mod tests {
                 "please fix the spec",
                 &live()
             )
-            .unwrap());
+            .unwrap()
+        );
         let stamped = q.find("foo").unwrap().updated_at.clone();
         assert_eq!(stamped, "1700000000");
         drop(clock);
         let _clock = PinnedToday::pin_at_instant(1_700_000_100);
-        assert!(q
-            .record_declined_filing(
+        assert!(
+            q.record_declined_filing(
                 "foo",
                 "",
                 "1400001",
@@ -16404,7 +16463,8 @@ mod tests {
                 "please fix the spec",
                 &live()
             )
-            .unwrap());
+            .unwrap()
+        );
         let entry = q.find("foo").unwrap();
         assert_eq!(entry.status, "done");
         assert!(entry.declined_filing.is_some());
@@ -16434,8 +16494,8 @@ mod tests {
         )
         .unwrap();
         q.mark_filed("foo", "1400001", &live()).unwrap();
-        assert!(q
-            .record_declined_filing(
+        assert!(
+            q.record_declined_filing(
                 "foo",
                 "",
                 "1400001",
@@ -16443,7 +16503,8 @@ mod tests {
                 "please fix the spec",
                 &live()
             )
-            .unwrap());
+            .unwrap()
+        );
         let skipped = q
             .add(
                 QueueEntry::new(
@@ -16461,11 +16522,13 @@ mod tests {
         assert!(skipped.is_none());
         let entry = q.find("foo").unwrap();
         assert_eq!(entry.status, "escalated");
-        assert!(entry
-            .escalation_reason
-            .as_ref()
-            .unwrap()
-            .contains("devel SR 1400001 declined by carol"));
+        assert!(
+            entry
+                .escalation_reason
+                .as_ref()
+                .unwrap()
+                .contains("devel SR 1400001 declined by carol")
+        );
         assert!(entry.declined_filing.is_some());
         // A further poll for the same version stays parked on
         // the escalation, like any escalated entry.
@@ -16510,8 +16573,8 @@ mod tests {
         )
         .unwrap();
         q.mark_filed("foo", "1400001", &live()).unwrap();
-        assert!(q
-            .record_declined_filing(
+        assert!(
+            q.record_declined_filing(
                 "foo",
                 "",
                 "1400001",
@@ -16519,7 +16582,8 @@ mod tests {
                 "please fix the spec",
                 &live()
             )
-            .unwrap());
+            .unwrap()
+        );
         let skipped = q
             .add(
                 QueueEntry::new(
@@ -16536,8 +16600,8 @@ mod tests {
             .unwrap();
         assert!(skipped.is_none());
         assert_eq!(q.find("foo").unwrap().status, "escalated");
-        assert!(q
-            .record_handoff_decision(
+        assert!(
+            q.record_handoff_decision(
                 "foo",
                 HandoffDecision::new(
                     "decline-review",
@@ -16548,7 +16612,8 @@ mod tests {
                 ),
                 &live(),
             )
-            .unwrap());
+            .unwrap()
+        );
         let entry = q.find("foo").unwrap();
         assert_eq!(entry.status, "pending");
         assert_eq!(entry.declined_filing, None);
@@ -16583,8 +16648,8 @@ mod tests {
         )
         .unwrap();
         q.mark_filed("foo", "1400001", &live()).unwrap();
-        assert!(q
-            .record_declined_filing(
+        assert!(
+            q.record_declined_filing(
                 "foo",
                 "",
                 "1400001",
@@ -16592,7 +16657,8 @@ mod tests {
                 "please fix the spec",
                 &live()
             )
-            .unwrap());
+            .unwrap()
+        );
         assert!(q.find("foo").unwrap().declined_filing.is_some());
         q.mark_filed_for("foo", "", "1400002", "", "foo", &live())
             .unwrap();
@@ -16644,8 +16710,8 @@ mod tests {
         )
         .unwrap();
         q.mark_filed("foo", "1400001", &live()).unwrap();
-        assert!(q
-            .record_declined_filing(
+        assert!(
+            q.record_declined_filing(
                 "foo",
                 "",
                 "1400001",
@@ -16653,7 +16719,8 @@ mod tests {
                 "please fix the spec",
                 &live()
             )
-            .unwrap());
+            .unwrap()
+        );
         assert!(q.find("foo").unwrap().declined_filing.is_some());
         let refreshed = q
             .add(
@@ -16696,8 +16763,8 @@ mod tests {
         )
         .unwrap();
         q.mark_filed("foo", "1400001", &live()).unwrap();
-        assert!(q
-            .record_declined_filing(
+        assert!(
+            q.record_declined_filing(
                 "foo",
                 "",
                 "1400001",
@@ -16705,7 +16772,8 @@ mod tests {
                 "please fix the spec",
                 &live()
             )
-            .unwrap());
+            .unwrap()
+        );
         let refreshed = q
             .add(
                 QueueEntry::new(
@@ -16770,9 +16838,10 @@ mod tests {
         )
         .unwrap();
         q.mark_filed("foo", "1400001", &live()).unwrap();
-        assert!(q
-            .record_declined_filing("foo", "", "1400001", "carol", "please fix the spec", &dry())
-            .unwrap());
+        assert!(
+            q.record_declined_filing("foo", "", "1400001", "carol", "please fix the spec", &dry())
+                .unwrap()
+        );
         assert_eq!(q.find("foo").unwrap().declined_filing, None);
         drop(q);
         let _ = fs::remove_file(&path);
@@ -16821,8 +16890,8 @@ mod tests {
             .unwrap();
         assert_eq!(refreshed.status, "pending");
         assert_eq!(refreshed.sr_id, None);
-        assert!(!q
-            .record_declined_filing(
+        assert!(
+            !q.record_declined_filing(
                 "foo",
                 "api",
                 "1400001",
@@ -16830,9 +16899,10 @@ mod tests {
                 "please fix the spec",
                 &live()
             )
-            .unwrap());
-        assert!(q
-            .record_declined_filing(
+            .unwrap()
+        );
+        assert!(
+            q.record_declined_filing(
                 "foo-renamed",
                 "api",
                 "1400001",
@@ -16840,7 +16910,8 @@ mod tests {
                 "please fix the spec",
                 &live()
             )
-            .unwrap());
+            .unwrap()
+        );
         let entry = q.find("foo").unwrap();
         assert_eq!(entry.status, "escalated");
         let declined = entry.declined_filing.as_ref().unwrap();
@@ -16888,8 +16959,8 @@ mod tests {
             .unwrap();
         assert_eq!(refreshed.status, "pending");
         assert_eq!(refreshed.sr_id, None);
-        assert!(q
-            .record_declined_filing(
+        assert!(
+            q.record_declined_filing(
                 "foo",
                 "b",
                 "1400001",
@@ -16897,7 +16968,8 @@ mod tests {
                 "please fix the spec",
                 &live()
             )
-            .unwrap());
+            .unwrap()
+        );
         let filed_a = q.entries().iter().find(|e| e.instance == "a").unwrap();
         assert_eq!(filed_a.status, "done");
         assert_eq!(filed_a.declined_filing, None);
@@ -16930,8 +17002,8 @@ mod tests {
         entry.sr_id = Some("1400001".to_string());
         entry.filed_filing = None;
         q.add(entry, DedupChecks::none(), &live()).unwrap();
-        assert!(!q
-            .record_declined_filing(
+        assert!(
+            !q.record_declined_filing(
                 "foo",
                 "",
                 "1400001",
@@ -16939,7 +17011,8 @@ mod tests {
                 "please fix the spec",
                 &live()
             )
-            .unwrap());
+            .unwrap()
+        );
         let entry = q.find("foo").unwrap();
         assert_eq!(entry.status, "done");
         assert_eq!(entry.declined_filing, None);
@@ -17122,12 +17195,13 @@ mod tests {
                 .map(String::as_str),
             Some("open")
         );
-        assert!(q
-            .find("foo")
-            .unwrap()
-            .filed_filing
-            .as_ref()
-            .is_some_and(|f| f.sr_id == "1400001"));
+        assert!(
+            q.find("foo")
+                .unwrap()
+                .filed_filing
+                .as_ref()
+                .is_some_and(|f| f.sr_id == "1400001")
+        );
         drop(q);
         let _ = fs::remove_file(&path);
     }
@@ -17171,8 +17245,8 @@ mod tests {
             .unwrap();
         assert_eq!(refreshed.status, "pending");
         assert_eq!(refreshed.sr_id, None);
-        assert!(q
-            .record_declined_filing(
+        assert!(
+            q.record_declined_filing(
                 "foo",
                 "",
                 "1400001",
@@ -17180,7 +17254,8 @@ mod tests {
                 "please fix the spec",
                 &live()
             )
-            .unwrap());
+            .unwrap()
+        );
         let entry = q.find("foo").unwrap();
         assert_eq!(entry.status, "pending");
         assert_eq!(entry.escalation_reason, None);
@@ -17222,8 +17297,8 @@ mod tests {
         )
         .unwrap();
         q.mark_filed("foo", "1400001", &live()).unwrap();
-        assert!(q
-            .record_declined_filing(
+        assert!(
+            q.record_declined_filing(
                 "foo",
                 "",
                 "1400001",
@@ -17231,7 +17306,8 @@ mod tests {
                 "please fix the spec",
                 &live()
             )
-            .unwrap());
+            .unwrap()
+        );
         // Still done: recorded only, no notification yet.
         assert_eq!(q.find("foo").unwrap().status, "done");
         assert!(q.find("foo").unwrap().escalation_pending.is_none());
@@ -17258,11 +17334,13 @@ mod tests {
         let journal = entry.events.last().unwrap();
         assert_eq!(journal.event, "escalated");
         assert_eq!(journal.to, "waiting-user");
-        assert!(journal
-            .blocker
-            .as_ref()
-            .unwrap()
-            .contains("devel SR 1400001 declined by carol"));
+        assert!(
+            journal
+                .blocker
+                .as_ref()
+                .unwrap()
+                .contains("devel SR 1400001 declined by carol")
+        );
         drop(q);
         let _ = fs::remove_file(&path);
     }
@@ -17290,8 +17368,8 @@ mod tests {
         .unwrap();
         q.mark_filed("foo", "1400001", &live()).unwrap();
         q.set_status("foo", "blocked", &live()).unwrap();
-        assert!(q
-            .record_declined_filing(
+        assert!(
+            q.record_declined_filing(
                 "foo",
                 "",
                 "1400001",
@@ -17299,7 +17377,8 @@ mod tests {
                 "please fix the spec",
                 &live()
             )
-            .unwrap());
+            .unwrap()
+        );
         let entry = q.find("foo").unwrap();
         assert_eq!(entry.status, "blocked");
         assert_eq!(entry.declined_filing.as_ref().unwrap().sr_id, "1400001");
@@ -17346,8 +17425,8 @@ mod tests {
             .unwrap();
         q.mark_filed_for("foo", "b", "1400001", "api", "foo", &live())
             .unwrap();
-        assert!(q
-            .record_declined_filing(
+        assert!(
+            q.record_declined_filing(
                 "foo",
                 "api",
                 "1400001",
@@ -17355,7 +17434,8 @@ mod tests {
                 "please fix the spec",
                 &live()
             )
-            .unwrap());
+            .unwrap()
+        );
         // A poll refresh (no instance stamp) matches both entries;
         // the gate must park the declined one behind, not stop at
         // the non-declined one in front.
@@ -17383,11 +17463,13 @@ mod tests {
         // instance, not the incoming wildcard's (#766): the
         // refresh entry has no instance stamp, so an event built
         // from it would journal the escalation under "".
-        assert!(second
-            .events
-            .iter()
-            .filter(|event| event.event == "escalated")
-            .all(|event| event.instance == "b"));
+        assert!(
+            second
+                .events
+                .iter()
+                .filter(|event| event.event == "escalated")
+                .all(|event| event.instance == "b")
+        );
         // A second poll refresh for the same version must not
         // re-escalate the already-parked sibling: the widened
         // park check sees it behind the front entry, and the
@@ -17522,8 +17604,8 @@ mod tests {
             .unwrap();
         q.mark_filed_for("foo", "b", "1400001", "api", "foo", &live())
             .unwrap();
-        assert!(q
-            .record_declined_filing(
+        assert!(
+            q.record_declined_filing(
                 "foo",
                 "api",
                 "1400002",
@@ -17531,9 +17613,10 @@ mod tests {
                 "please fix the spec",
                 &live()
             )
-            .unwrap());
-        assert!(q
-            .record_declined_filing(
+            .unwrap()
+        );
+        assert!(
+            q.record_declined_filing(
                 "foo",
                 "api",
                 "1400001",
@@ -17541,7 +17624,8 @@ mod tests {
                 "please fix the spec",
                 &live()
             )
-            .unwrap());
+            .unwrap()
+        );
         // A poll refresh (no instance stamp) matches both entries;
         // the gate must escalate both declined siblings.
         let refreshed = q
@@ -17574,11 +17658,13 @@ mod tests {
         // the incoming wildcard's (#766): the refresh entry has
         // no instance stamp, so an event built from it would
         // journal both escalations under "".
-        assert!(first
-            .events
-            .iter()
-            .filter(|event| event.event == "escalated")
-            .all(|event| event.instance == "a"));
+        assert!(
+            first
+                .events
+                .iter()
+                .filter(|event| event.event == "escalated")
+                .all(|event| event.instance == "a")
+        );
         let second = q.entries().iter().find(|e| e.instance == "b").unwrap();
         assert_eq!(second.status, "escalated");
         assert_eq!(second.declined_filing.as_ref().unwrap().sr_id, "1400001");
@@ -17590,11 +17676,13 @@ mod tests {
                 .count(),
             1
         );
-        assert!(second
-            .events
-            .iter()
-            .filter(|event| event.event == "escalated")
-            .all(|event| event.instance == "b"));
+        assert!(
+            second
+                .events
+                .iter()
+                .filter(|event| event.event == "escalated")
+                .all(|event| event.instance == "b")
+        );
         // A second refresh mutates neither: the park holds.
         let first_journal = first.events.len();
         let second_journal = second.events.len();
@@ -17658,8 +17746,8 @@ mod tests {
             .unwrap();
         // Sibling A escalates through the declined gate on the
         // first refresh.
-        assert!(q
-            .record_declined_filing(
+        assert!(
+            q.record_declined_filing(
                 "foo",
                 "api",
                 "1400002",
@@ -17667,7 +17755,8 @@ mod tests {
                 "please fix the spec",
                 &live()
             )
-            .unwrap());
+            .unwrap()
+        );
         let refreshed = q
             .add(
                 QueueEntry::new(
@@ -17689,8 +17778,8 @@ mod tests {
         assert_eq!(second.status, "done");
         // Sibling B's decline is recorded only now, after A
         // escalated — the staggered case.
-        assert!(q
-            .record_declined_filing(
+        assert!(
+            q.record_declined_filing(
                 "foo",
                 "api",
                 "1400001",
@@ -17698,7 +17787,8 @@ mod tests {
                 "please fix the spec",
                 &live()
             )
-            .unwrap());
+            .unwrap()
+        );
         // A wildcard refresh must still escalate B: the park
         // check sees escalated A, but B's decline needs the gate.
         let refreshed = q
@@ -17729,11 +17819,13 @@ mod tests {
                 .count(),
             1
         );
-        assert!(second
-            .events
-            .iter()
-            .filter(|event| event.event == "escalated")
-            .all(|event| event.instance == "b"));
+        assert!(
+            second
+                .events
+                .iter()
+                .filter(|event| event.event == "escalated")
+                .all(|event| event.instance == "b")
+        );
         drop(q);
         let _ = fs::remove_file(&path);
     }
@@ -19119,8 +19211,8 @@ third"
     }
 
     #[test]
-    fn reclaim_stale_escalates_a_revoked_run_whose_completion_sidecar_was_refreshed_past_the_revoked_deadline(
-    ) {
+    fn reclaim_stale_escalates_a_revoked_run_whose_completion_sidecar_was_refreshed_past_the_revoked_deadline()
+     {
         // The CR8 hole: the attestation window was measured from
         // the sidecar's mtime alone, so a sidecar whose mtime is
         // refreshed (or dated in the future) kept a revoked spawn
@@ -20069,9 +20161,11 @@ third"
         entry.updated_at = "0".into();
         let tree = &entry.gate_stamp.as_ref().unwrap().tree;
         let blocked_verdict = no_go_verdict(tree);
-        assert!(queue
-            .remember_blocked_ocr(&entry, &blocked_verdict, tree, &live())
-            .is_err());
+        assert!(
+            queue
+                .remember_blocked_ocr(&entry, &blocked_verdict, tree, &live())
+                .is_err()
+        );
         queue
             .add(entry.clone(), DedupChecks::none(), &live())
             .unwrap();
@@ -20080,9 +20174,11 @@ third"
             .remember_blocked_ocr(&entry, &blocked_verdict, tree, &preview)
             .unwrap();
         assert!(preview.plan().iter().any(|s| s.contains("blocked OCR")));
-        assert!(queue
-            .remember_blocked_ocr(&entry, &go_verdict(tree), tree, &live())
-            .is_err());
+        assert!(
+            queue
+                .remember_blocked_ocr(&entry, &go_verdict(tree), tree, &live())
+                .is_err()
+        );
         assert_eq!(queue.find("foo").unwrap(), &entry);
         queue
             .remember_blocked_ocr(&entry, &blocked_verdict, tree, &live())
@@ -20170,14 +20266,16 @@ third"
                 .add(entry.clone(), DedupChecks::none(), &live())
                 .unwrap();
             let before = queue.find("foo").unwrap().clone();
-            assert!(queue
-                .remember_blocked_ocr(
-                    &entry,
-                    &no_go_verdict(&tree),
-                    &entry.gate_stamp.as_ref().unwrap().tree,
-                    &live()
-                )
-                .is_err());
+            assert!(
+                queue
+                    .remember_blocked_ocr(
+                        &entry,
+                        &no_go_verdict(&tree),
+                        &entry.gate_stamp.as_ref().unwrap().tree,
+                        &live()
+                    )
+                    .is_err()
+            );
             assert_eq!(queue.find("foo").unwrap(), &before);
         }
     }
@@ -20765,14 +20863,16 @@ third"
                 .run_id,
             "run-1"
         );
-        assert!(queue
-            .record_spawn_for(
-                "foo",
-                "",
-                SpawnRecord::new_muse("run-2", "/srv/handover/run-2.json", "/srv/work/run-2"),
-                &live(),
-            )
-            .is_err());
+        assert!(
+            queue
+                .record_spawn_for(
+                    "foo",
+                    "",
+                    SpawnRecord::new_muse("run-2", "/srv/handover/run-2.json", "/srv/work/run-2"),
+                    &live(),
+                )
+                .is_err()
+        );
         let _ = fs::remove_file(&path);
     }
 
@@ -21273,12 +21373,14 @@ third"
         assert!(q.find("foo").unwrap().lock.is_none());
         // Heartbeat and intent on an unlocked entry fail; unlock is
         // idempotent.
-        assert!(q
-            .heartbeat_entry("foo", None, HandoffProgress::default(), 2600, &live())
-            .is_err());
-        assert!(q
-            .record_action_intent("foo", "file SR 1 for foo", &live())
-            .is_err());
+        assert!(
+            q.heartbeat_entry("foo", None, HandoffProgress::default(), 2600, &live())
+                .is_err()
+        );
+        assert!(
+            q.record_action_intent("foo", "file SR 1 for foo", &live())
+                .is_err()
+        );
         q.unlock_entry("foo", &live()).unwrap();
         assert!(q.lock_entry("missing", "worker-1", 1000, &live()).is_err());
         let _ = fs::remove_file(&path);
@@ -21321,8 +21423,8 @@ third"
         assert_eq!(pinned.step.as_deref(), Some("build"));
         // A pair that does not exist errors instead of falling
         // back to the first match.
-        assert!(q
-            .heartbeat_entry_for(
+        assert!(
+            q.heartbeat_entry_for(
                 "foo",
                 "missing",
                 None,
@@ -21330,7 +21432,8 @@ third"
                 2000,
                 &live()
             )
-            .is_err());
+            .is_err()
+        );
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -22220,9 +22323,11 @@ third"
         // The daemon takes the record lock after load and saves.
         {
             let mut reviews = ReviewQueue::new(&mut daemon);
-            assert!(reviews
-                .lock_record("default", "obs:123", "dispatcher", now, &live())
-                .unwrap());
+            assert!(
+                reviews
+                    .lock_record("default", "obs:123", "dispatcher", now, &live())
+                    .unwrap()
+            );
             reviews.save(&live()).unwrap();
         }
         // Another writer replaces the record lock on disk.
@@ -22796,11 +22901,13 @@ third"
         );
         let entry = q.find("foo").unwrap();
         assert_eq!(entry.status, "escalated");
-        assert!(entry
-            .escalation_reason
-            .as_ref()
-            .unwrap()
-            .contains("file SR 1401757 for foo"));
+        assert!(
+            entry
+                .escalation_reason
+                .as_ref()
+                .unwrap()
+                .contains("file SR 1401757 for foo")
+        );
         assert!(entry.lock.is_none());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
@@ -22837,9 +22944,10 @@ third"
         assert_eq!(github.action_intent.as_deref(), Some("file SR for foo"));
         let gitlab = q.find_for("foo", "gitlab:example").unwrap();
         assert!(gitlab.action_intent.is_none());
-        assert!(q
-            .record_action_intent_for("foo", "nowhere:example", "file SR for foo", &live())
-            .is_err());
+        assert!(
+            q.record_action_intent_for("foo", "nowhere:example", "file SR for foo", &live())
+                .is_err()
+        );
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -22876,11 +22984,13 @@ third"
         );
         let entry = q.find("foo").unwrap();
         assert_eq!(entry.status, "escalated");
-        assert!(entry
-            .escalation_reason
-            .as_ref()
-            .unwrap()
-            .contains("file SR for foo"));
+        assert!(
+            entry
+                .escalation_reason
+                .as_ref()
+                .unwrap()
+                .contains("file SR for foo")
+        );
         assert!(entry.lock.is_none());
         // The escalation drops the filing (an escalated entry
         // keeps no pending filing: the human owns the triage now),
@@ -22930,9 +23040,10 @@ third"
         q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
         q.record_action_intent("foo", "file SR 1 for foo", &live())
             .unwrap();
-        assert!(q
-            .record_action_intent("foo", "file SR 2 for foo", &live())
-            .is_err());
+        assert!(
+            q.record_action_intent("foo", "file SR 2 for foo", &live())
+                .is_err()
+        );
         assert_eq!(
             q.find("foo").unwrap().action_intent.as_deref(),
             Some("file SR 1 for foo")
@@ -23059,11 +23170,13 @@ third"
         );
         let parked = q.find_for("foo", "github:example").unwrap();
         assert_eq!(parked.status, "escalated");
-        assert!(parked
-            .escalation_reason
-            .as_ref()
-            .unwrap()
-            .contains("file SR 1401757 for foo"));
+        assert!(
+            parked
+                .escalation_reason
+                .as_ref()
+                .unwrap()
+                .contains("file SR 1401757 for foo")
+        );
         assert!(parked.lock.is_none());
         let other = q.find_for("foo", "gitlab:example").unwrap();
         assert_eq!(other.status, "in_progress");
@@ -23520,8 +23633,8 @@ third"
         // And the strict setter refuses an unknown instance
         // instead of landing the wait on the first entry for the
         // package.
-        assert!(q
-            .set_wait_state_for(
+        assert!(
+            q.set_wait_state_for(
                 "foo",
                 "other",
                 WaitState {
@@ -23532,7 +23645,8 @@ third"
                 },
                 &live(),
             )
-            .is_err());
+            .is_err()
+        );
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -23841,9 +23955,10 @@ third"
         assert_eq!(q.source_state("foo", "repology"), Some(SourceState::Ok));
         assert_eq!(q.source_state("foo", "anitya"), Some(SourceState::Lost));
         assert_eq!(q.source_state("foo", "pypi"), None);
-        assert!(q
-            .set_source_state("missing", "repology", SourceState::Ok, &live())
-            .is_err());
+        assert!(
+            q.set_source_state("missing", "repology", SourceState::Ok, &live())
+                .is_err()
+        );
         q.save(&live()).unwrap();
         drop(q);
         let q = Queue::open(&path).unwrap();
@@ -24060,12 +24175,14 @@ third"
         // queued, and a queued event without versions.
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
-        assert!(q
-            .record_external_event("foo", "", &board_event("nope"), &dry())
-            .is_err());
-        assert!(q
-            .record_external_event("Bad Name!", "", &board_event("queued"), &dry())
-            .is_err());
+        assert!(
+            q.record_external_event("foo", "", &board_event("nope"), &dry())
+                .is_err()
+        );
+        assert!(
+            q.record_external_event("Bad Name!", "", &board_event("queued"), &dry())
+                .is_err()
+        );
         let mut event = board_event("updating");
         event.event = "bad\u{1}event".to_string();
         assert!(q.record_external_event("foo", "", &event, &dry()).is_err());
@@ -24093,12 +24210,14 @@ third"
         event.factory_version = Some("1".to_string());
         event.upstream_version = Some("x".repeat(301));
         assert!(q.record_external_event("foo", "", &event, &dry()).is_err());
-        assert!(q
-            .record_external_event("foo", "", &board_event("queued"), &dry())
-            .is_err());
-        assert!(q
-            .record_external_event("foo", "", &board_event("updating"), &dry())
-            .is_err());
+        assert!(
+            q.record_external_event("foo", "", &board_event("queued"), &dry())
+                .is_err()
+        );
+        assert!(
+            q.record_external_event("foo", "", &board_event("updating"), &dry())
+                .is_err()
+        );
         // A known phase the event cannot write is an input
         // error naming the writable phases, not a store error:
         // filed, landed and forwarded belong to the submitter /
@@ -24141,9 +24260,10 @@ third"
         // A blank claim worker is refused the same way.
         add_foo(&mut q);
         assert!(q.claim_entry_for("foo", "", "  ", None, &dry()).is_err());
-        assert!(q
-            .claim_entry_for("foo", "", "worker-1", None, &dry())
-            .is_ok());
+        assert!(
+            q.claim_entry_for("foo", "", "worker-1", None, &dry())
+                .is_ok()
+        );
         let _ = fs::remove_file(&path);
     }
 
@@ -24185,9 +24305,10 @@ third"
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
         add_foo(&mut q);
-        assert!(q
-            .record_external_event("foo", "", &board_event("queued"), &live())
-            .is_err());
+        assert!(
+            q.record_external_event("foo", "", &board_event("queued"), &live())
+                .is_err()
+        );
         let line = q
             .record_external_event("foo", "", &board_event("updating"), &live())
             .unwrap();
@@ -24222,9 +24343,10 @@ third"
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
         add_foo(&mut q);
-        assert!(q
-            .record_external_event("foo", "", &board_event("ready-to-file"), &live())
-            .is_err());
+        assert!(
+            q.record_external_event("foo", "", &board_event("ready-to-file"), &live())
+                .is_err()
+        );
         q.record_pending_filing("foo", pending_filing(), &live())
             .unwrap();
         let line = q
@@ -24236,15 +24358,18 @@ third"
         let entry = q.find("foo").unwrap();
         assert_eq!(entry.status, "pending");
         assert!(entry.pending_filing.is_some());
-        assert!(q
-            .record_external_event("foo", "", &board_event("filed"), &live())
-            .is_err());
-        assert!(q
-            .record_external_event("foo", "", &board_event("landed"), &live())
-            .is_err());
-        assert!(q
-            .record_external_event("foo", "", &board_event("forwarded"), &live())
-            .is_err());
+        assert!(
+            q.record_external_event("foo", "", &board_event("filed"), &live())
+                .is_err()
+        );
+        assert!(
+            q.record_external_event("foo", "", &board_event("landed"), &live())
+                .is_err()
+        );
+        assert!(
+            q.record_external_event("foo", "", &board_event("forwarded"), &live())
+                .is_err()
+        );
         let _ = fs::remove_file(&path);
     }
 
@@ -24260,9 +24385,10 @@ third"
             .unwrap();
         assert_eq!(q.find("foo").unwrap().status, "blocked");
         q.set_status_for("foo", "", "done", &live()).unwrap();
-        assert!(q
-            .record_external_event("foo", "", &board_event("blocked"), &live())
-            .is_err());
+        assert!(
+            q.record_external_event("foo", "", &board_event("blocked"), &live())
+                .is_err()
+        );
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
         let path = tmp_path();
@@ -24274,9 +24400,10 @@ third"
         event.ask = Some("which path?".to_string());
         q.record_external_event("foo", "", &event, &live()).unwrap();
         assert_eq!(q.find("foo").unwrap().status, "escalated");
-        assert!(q
-            .record_external_event("foo", "", &board_event("blocked"), &live())
-            .is_err());
+        assert!(
+            q.record_external_event("foo", "", &board_event("blocked"), &live())
+                .is_err()
+        );
         let _ = fs::remove_file(&path);
     }
 
@@ -24324,9 +24451,10 @@ third"
         add_foo(&mut q);
         q.record_pending_filing("foo", pending_filing(), &live())
             .unwrap();
-        assert!(q
-            .record_external_event("foo", "", &board_event("blocked"), &live())
-            .is_err());
+        assert!(
+            q.record_external_event("foo", "", &board_event("blocked"), &live())
+                .is_err()
+        );
         let entry = q.find("foo").unwrap();
         assert_eq!(entry.status, "pending");
         assert!(entry.pending_filing.is_some());
@@ -24422,9 +24550,10 @@ third"
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
         add_foo(&mut q);
-        assert!(q
-            .record_external_event("foo", "", &board_event("waiting-user"), &live())
-            .is_err());
+        assert!(
+            q.record_external_event("foo", "", &board_event("waiting-user"), &live())
+                .is_err()
+        );
         q.record_external_event("foo", "", &board_event("updating"), &live())
             .unwrap();
         let mut event = board_event("waiting-user");
@@ -24628,9 +24757,10 @@ third"
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
         add_foo(&mut q);
-        assert!(q
-            .claim_entry_for("bar", "", "worker-1", Some("run-9"), &live())
-            .is_err());
+        assert!(
+            q.claim_entry_for("bar", "", "worker-1", Some("run-9"), &live())
+                .is_err()
+        );
         q.claim_entry_for("foo", "", "worker-1", Some("run-9"), &dry())
             .unwrap();
         assert_eq!(q.find("foo").unwrap().status, "pending");
@@ -24651,9 +24781,10 @@ third"
         q.claim_entry_for("foo", "", "worker-1", Some("run-9"), &live())
             .unwrap();
         assert_eq!(q.find("foo").unwrap().attempts, 1);
-        assert!(q
-            .claim_entry_for("foo", "", "worker-2", Some("run-10"), &live())
-            .is_err());
+        assert!(
+            q.claim_entry_for("foo", "", "worker-2", Some("run-10"), &live())
+                .is_err()
+        );
         let now = now_unix();
         q.entries[0].lock = Some(ItemLock::new("worker-1", now - 7200));
         q.claim_entry_for("foo", "", "worker-2", Some("run-10"), &live())
@@ -24732,9 +24863,10 @@ third"
         .unwrap();
         q.entries[0].spawn_record =
             Some(SpawnRecord::new_muse("run-9", &handover_path, "/tmp/run-9"));
-        assert!(q
-            .claim_entry_for("foo", "", "worker-2", Some("run-10"), &live())
-            .is_err());
+        assert!(
+            q.claim_entry_for("foo", "", "worker-2", Some("run-10"), &live())
+                .is_err()
+        );
         let entry = q.find("foo").unwrap();
         assert_eq!(entry.lock.as_ref().unwrap().locked_by, "worker-1");
         assert!(entry.spawn_record.is_some());
@@ -24742,9 +24874,10 @@ third"
         // and the entry is untouched.
         q.entries[0].spawn_record = None;
         q.entries[0].action_intent = Some("file the held SR".to_string());
-        assert!(q
-            .claim_entry_for("foo", "", "worker-2", Some("run-10"), &live())
-            .is_err());
+        assert!(
+            q.claim_entry_for("foo", "", "worker-2", Some("run-10"), &live())
+                .is_err()
+        );
         let entry = q.find("foo").unwrap();
         assert_eq!(entry.lock.as_ref().unwrap().locked_by, "worker-1");
         assert_eq!(entry.action_intent.as_deref(), Some("file the held SR"));
@@ -24771,12 +24904,14 @@ third"
         add_foo(&mut q);
         q.record_pending_filing("foo", pending_filing(), &live())
             .unwrap();
-        assert!(q
-            .claim_entry_for("foo", "", "worker-1", Some("run-9"), &live())
-            .is_err());
-        assert!(q
-            .record_external_event("foo", "", &board_event("updating"), &live())
-            .is_err());
+        assert!(
+            q.claim_entry_for("foo", "", "worker-1", Some("run-9"), &live())
+                .is_err()
+        );
+        assert!(
+            q.record_external_event("foo", "", &board_event("updating"), &live())
+                .is_err()
+        );
         let entry = q.find("foo").unwrap();
         assert_eq!(entry.status, "pending");
         assert!(entry.pending_filing.is_some());
@@ -24794,12 +24929,14 @@ third"
         add_foo(&mut q);
         q.record_pending_filing("foo", pending_filing(), &live())
             .unwrap();
-        assert!(q
-            .claim_entry_for("foo", "", "worker-1", Some("run-9"), &dry())
-            .is_err());
-        assert!(q
-            .record_external_event("foo", "", &board_event("updating"), &dry())
-            .is_err());
+        assert!(
+            q.claim_entry_for("foo", "", "worker-1", Some("run-9"), &dry())
+                .is_err()
+        );
+        assert!(
+            q.record_external_event("foo", "", &board_event("updating"), &dry())
+                .is_err()
+        );
         let entry = q.find("foo").unwrap();
         assert_eq!(entry.status, "pending");
         assert!(entry.pending_filing.is_some());
@@ -24874,9 +25011,10 @@ third"
         // below must journal nothing more.
         let events_before = q.find("foo").unwrap().events.len();
         let bytes_before = std::fs::read(&handover_path).unwrap();
-        assert!(q
-            .claim_entry_for("foo", "", "worker-2", Some("run-10"), &dry())
-            .is_err());
+        assert!(
+            q.claim_entry_for("foo", "", "worker-2", Some("run-10"), &dry())
+                .is_err()
+        );
         assert_eq!(std::fs::read(&handover_path).unwrap(), bytes_before);
         let entry = q.find("foo").unwrap();
         assert_eq!(entry.lock.as_ref().unwrap().locked_by, "worker-1");
@@ -24885,9 +25023,10 @@ third"
         // An unreconciled action intent refuses the same way.
         q.entries[0].spawn_record = None;
         q.entries[0].action_intent = Some("file the held SR".to_string());
-        assert!(q
-            .claim_entry_for("foo", "", "worker-2", Some("run-10"), &dry())
-            .is_err());
+        assert!(
+            q.claim_entry_for("foo", "", "worker-2", Some("run-10"), &dry())
+                .is_err()
+        );
         let entry = q.find("foo").unwrap();
         assert_eq!(entry.lock.as_ref().unwrap().locked_by, "worker-1");
         assert_eq!(entry.action_intent.as_deref(), Some("file the held SR"));
@@ -24896,9 +25035,10 @@ third"
         // stale lock is takeable, and the lock stays put.
         q.entries[0].action_intent = None;
         q.entries[0].lock = Some(ItemLock::new("worker-1", now_unix()));
-        assert!(q
-            .claim_entry_for("foo", "", "worker-2", Some("run-10"), &dry())
-            .is_err());
+        assert!(
+            q.claim_entry_for("foo", "", "worker-2", Some("run-10"), &dry())
+                .is_err()
+        );
         let entry = q.find("foo").unwrap();
         assert_eq!(entry.lock.as_ref().unwrap().locked_by, "worker-1");
         assert_eq!(entry.events.len(), events_before);
@@ -24908,10 +25048,12 @@ third"
         let dry_run = dry();
         q.claim_entry_for("foo", "", "worker-2", Some("run-10"), &dry_run)
             .unwrap();
-        assert!(dry_run
-            .plan()
-            .iter()
-            .any(|line| line.contains("would: claim foo for worker-2")));
+        assert!(
+            dry_run
+                .plan()
+                .iter()
+                .any(|line| line.contains("would: claim foo for worker-2"))
+        );
         let entry = q.find("foo").unwrap();
         assert_eq!(entry.lock.as_ref().unwrap().locked_by, "worker-1");
         assert_eq!(entry.status, "in_progress");
@@ -24985,14 +25127,16 @@ third"
         let bytes_before = std::fs::read(&handover_path).unwrap();
         let mut updating = board_event("updating");
         updating.agent = "worker-2".to_string();
-        assert!(q
-            .record_external_event("foo", "", &updating, &dry())
-            .is_err());
+        assert!(
+            q.record_external_event("foo", "", &updating, &dry())
+                .is_err()
+        );
         let mut blocked = board_event("blocked");
         blocked.agent = "worker-2".to_string();
-        assert!(q
-            .record_external_event("foo", "", &blocked, &dry())
-            .is_err());
+        assert!(
+            q.record_external_event("foo", "", &blocked, &dry())
+                .is_err()
+        );
         assert_eq!(std::fs::read(&handover_path).unwrap(), bytes_before);
         let entry = q.find("foo").unwrap();
         assert_eq!(entry.lock.as_ref().unwrap().locked_by, "worker-1");
@@ -25093,20 +25237,24 @@ third"
         let mut event = board_event("queued");
         event.factory_version = Some("1.9".to_string());
         event.upstream_version = Some("2.0".to_string());
-        assert!(q
-            .record_external_event("foo", "gitlab", &event, &dry())
-            .is_err());
-        assert!(q
-            .record_external_event("foo", "gitlab", &event, &live())
-            .is_err());
+        assert!(
+            q.record_external_event("foo", "gitlab", &event, &dry())
+                .is_err()
+        );
+        assert!(
+            q.record_external_event("foo", "gitlab", &event, &live())
+                .is_err()
+        );
         assert_eq!(q.entries.len(), 1);
         q.set_status_for("foo", "", "escalated", &live()).unwrap();
-        assert!(q
-            .record_external_event("foo", "gitlab", &event, &dry())
-            .is_err());
-        assert!(q
-            .record_external_event("foo", "gitlab", &event, &live())
-            .is_err());
+        assert!(
+            q.record_external_event("foo", "gitlab", &event, &dry())
+                .is_err()
+        );
+        assert!(
+            q.record_external_event("foo", "gitlab", &event, &live())
+                .is_err()
+        );
         assert_eq!(q.entries.len(), 1);
         let _ = fs::remove_file(&path);
     }
@@ -25124,9 +25272,10 @@ third"
         let mut event = board_event("waiting-user");
         event.ask = Some("which path?".to_string());
         assert!(q.record_external_event("foo", "", &event, &live()).is_err());
-        assert!(q
-            .escalate_with_handoff("foo", "needs judgment", Some(handoff_record()), &live())
-            .is_err());
+        assert!(
+            q.escalate_with_handoff("foo", "needs judgment", Some(handoff_record()), &live())
+                .is_err()
+        );
         assert_eq!(q.find("foo").unwrap().status, "done");
         let _ = fs::remove_file(&path);
     }
@@ -25153,9 +25302,10 @@ third"
         );
         other.instance = "github".to_string();
         q.entries.push(other);
-        assert!(q
-            .record_external_event("foo", "", &board_event("updating"), &live())
-            .is_err());
+        assert!(
+            q.record_external_event("foo", "", &board_event("updating"), &live())
+                .is_err()
+        );
         let line = q
             .record_external_event("foo", "github", &board_event("updating"), &live())
             .unwrap();

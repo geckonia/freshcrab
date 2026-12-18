@@ -1,7 +1,7 @@
 use super::*;
 use crate::api::ocr;
 use crate::queue::VerdictProof;
-use crate::worker::{ocr_no_go_handoff, OcrFinding, OcrGrade, OcrVerdict};
+use crate::worker::{OcrFinding, OcrGrade, OcrVerdict, ocr_no_go_handoff};
 
 fn detail(entry: &QueueEntry) -> (serde_json::Value, String) {
     detail_with_config(entry, &canned_config())
@@ -106,9 +106,11 @@ fn proof_tracks_filing_and_stamp_without_authorizing_the_tree() {
     assert_eq!(html.matches("Line 42").count(), 2);
     assert_eq!(html.matches("a&lt;b&gt;.spec</code>").count(), 1);
     let panel = html.split_once("</article>").unwrap().0;
-    assert!(panel
-        .replace("<wbr>", "")
-        .contains("&lt;script&gt;bad()&lt;/script&gt;"));
+    assert!(
+        panel
+            .replace("<wbr>", "")
+            .contains("&lt;script&gt;bad()&lt;/script&gt;")
+    );
     assert!(!html.contains("<script>"));
     assert_eq!(
         entry.ocr_verdict_proof(entry.pending_filing.as_ref().unwrap()),
@@ -290,9 +292,11 @@ fn crash_log_survives_a_retained_review_without_releasing_findings() {
     let handoff = fallback.handoff.as_mut().unwrap();
     handoff.crash_log_run_id = Some("opencode-123456-42-0".into());
     handoff.evidence = "/tmp/opencode-123456-42-0/agent-log.txt".into();
-    assert!(detail_with_config(&fallback, &config)
-        .1
-        .contains("/tmp/opencode-123456-42-0/agent-log.txt"));
+    assert!(
+        detail_with_config(&fallback, &config)
+            .1
+            .contains("/tmp/opencode-123456-42-0/agent-log.txt")
+    );
 }
 
 #[test]

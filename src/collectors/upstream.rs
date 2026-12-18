@@ -577,12 +577,14 @@ mod tests {
     #[test]
     fn tagged_release_needs_the_stream_prefix() {
         let filter = TagFilter::Prefix("rust-v".to_string());
-        assert!(github_has_tagged_release(
-            r#"[{"tag_name": "rust-v2.0"}, {"tag_name": "rusty-v8-2.0"}]"#,
-            "2.0",
-            &filter
-        )
-        .unwrap());
+        assert!(
+            github_has_tagged_release(
+                r#"[{"tag_name": "rust-v2.0"}, {"tag_name": "rusty-v8-2.0"}]"#,
+                "2.0",
+                &filter
+            )
+            .unwrap()
+        );
         // The sibling tag alone never names the version.
         assert!(
             !github_has_tagged_release(r#"[{"tag_name": "rusty-v8-2.0"}]"#, "2.0", &filter)
@@ -889,8 +891,7 @@ mod tests {
         assert!(checker.confirm("foo", "2.0").unwrap());
         assert_eq!(http.gets(), vec![GITLAB_TAGS_URL.to_string()]);
         // An explicit `:port` is part of the host, not a rewrite.
-        let port_url =
-            "https://gitlab.example.com:8443/api/v4/projects/group%2Ffoo/repository/tags?per_page=100";
+        let port_url = "https://gitlab.example.com:8443/api/v4/projects/group%2Ffoo/repository/tags?per_page=100";
         let http = FakeHttpClient::new().with(port_url, GITLAB_TAGS_FIXTURE);
         let checker = GitlabTagsChecker::new(&http, "gitlab.example.com:8443", "group/foo");
         assert!(checker.confirm("foo", "2.0").unwrap());

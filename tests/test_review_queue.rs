@@ -5,8 +5,8 @@ use freshcrab::config::Config;
 use freshcrab::dry_run::DryRun;
 use freshcrab::queue::{Queue, QueueEntry, UpdateKind};
 use freshcrab::review_queue::{
-    classify_records, comment_on, discover_on, own_filings, request_changes_on, ActionBudget,
-    Instance, OwnFiling, ReviewBinding, ReviewQueue, ReviewRecord, Ruleset,
+    ActionBudget, Instance, OwnFiling, ReviewBinding, ReviewQueue, ReviewRecord, Ruleset,
+    classify_records, comment_on, discover_on, own_filings, request_changes_on,
 };
 use freshcrab::target::Target;
 use freshcrab::test_support::FakeSource;

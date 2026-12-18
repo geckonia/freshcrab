@@ -333,10 +333,12 @@ mod tests {
 
     #[test]
     fn unknown_vocabulary_agrees_across_domains() {
-        assert!(CheckOutcome::Unknown {
-            reason: "no sandbox".to_string()
-        }
-        .is_unknown());
+        assert!(
+            CheckOutcome::Unknown {
+                reason: "no sandbox".to_string()
+            }
+            .is_unknown()
+        );
         assert!(!CheckOutcome::Pass.is_unknown());
         assert!(LegOutcome::Unknown("poll failed".to_string()).is_unknown());
         assert!(!LegOutcome::Known.is_unknown());

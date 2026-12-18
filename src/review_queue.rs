@@ -262,44 +262,44 @@
 
 use crate::config::{Config, Priority};
 use crate::discovery::{
-    expand_maintainer_logins, GroupDirectory, GroupMembershipCache, TeamMembershipCache,
+    GroupDirectory, GroupMembershipCache, TeamMembershipCache, expand_maintainer_logins,
 };
 use crate::dry_run::DryRun;
 use crate::factory::FACTORY_PROJECT;
 use crate::forward::ForwardDecision;
 use crate::handover::{
+    HANDOVER_STATE_COMPLETED, HANDOVER_STATE_FAILED, HandoverReadError, ReviewHandoverFile,
     reap_superseded_review_handovers, retire_unclaimed_review_handovers,
     review_handover_belongs_to_review, review_handover_path, write_review_handover,
-    HandoverReadError, ReviewHandoverFile, HANDOVER_STATE_COMPLETED, HANDOVER_STATE_FAILED,
 };
 use crate::ident::{forge_of_backend, package_of_target, split_repository};
-use crate::notify::{strip_newlines, Notifier, NotifyEvent};
+use crate::notify::{Notifier, NotifyEvent, strip_newlines};
 use crate::queue::{
-    is_today, now_iso, now_unix, unreadable_wait, DedupChecks, GuardedSave, HandoffDecision,
-    HandoffKind, HandoffProgress, HandoffRecord, ItemLock, Queue, QueueEntry, ReclaimReport,
-    ReviewerDiscoveryRecord, UpdateKind, TESTING_REVIEW_STEP,
+    DedupChecks, GuardedSave, HandoffDecision, HandoffKind, HandoffProgress, HandoffRecord,
+    ItemLock, Queue, QueueEntry, ReclaimReport, ReviewerDiscoveryRecord, TESTING_REVIEW_STEP,
+    UpdateKind, is_today, now_iso, now_unix, unreadable_wait,
 };
 use crate::sources::ForgeKind;
 use crate::target::Target;
 use geectl::auth::{
-    gitea_alias_vars, obs_alias_vars, same_api_url, Credentials, EnvGiteaAuth, EnvObsAuth,
-    GITEA_TOKEN_FILE_VAR, GITEA_TOKEN_VAR, OBS_APIKEY_FILE_VAR, OBS_APIKEY_VAR,
-    OBS_PASSWORD_FILE_VAR, OBS_PASSWORD_VAR, OBS_USERNAME_VAR,
+    Credentials, EnvGiteaAuth, EnvObsAuth, GITEA_TOKEN_FILE_VAR, GITEA_TOKEN_VAR,
+    OBS_APIKEY_FILE_VAR, OBS_APIKEY_VAR, OBS_PASSWORD_FILE_VAR, OBS_PASSWORD_VAR, OBS_USERNAME_VAR,
+    gitea_alias_vars, obs_alias_vars, same_api_url,
 };
 use geectl::config as geectl_config;
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::gitea::{GiteaClient, GiteaUser};
 use geectl::obs::{
-    BuildResults, CveId, DevelGuardBypass, DirectoryListing, ExpandedLink, NamedRole, ObsClient,
-    Request, RequestAction, ResultsQuery, RevisionSpec, OBS_API_BASE,
+    BuildResults, CveId, DevelGuardBypass, DirectoryListing, ExpandedLink, NamedRole, OBS_API_BASE,
+    ObsClient, Request, RequestAction, ResultsQuery, RevisionSpec,
 };
 use geectl::pull_request::{
     OpinionState, PullRequest, PullRequestBackend, PullRequestClient, PullRequestRef,
     PullRequestSearch, PullRequestSearchResult, PullRequestStatus, PullRequestSummary,
     ReviewComment, ReviewOpinion,
 };
-use geectl::validators::{target_kind_for, EffectivePackage, ValidationCtx, ValidatorRegistry};
-use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
+use geectl::validators::{EffectivePackage, ValidationCtx, ValidatorRegistry, target_kind_for};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -7621,7 +7621,7 @@ pub(crate) fn discover_bugwarden(
     dry_run: &DryRun,
     api_key: Option<String>,
 ) -> Result<Option<InstanceReport>, ReviewQueueError> {
-    use crate::sources::bugwarden::{is_open_status, BugwardenSource, BUGZILLA_HOST};
+    use crate::sources::bugwarden::{BUGZILLA_HOST, BugwardenSource, is_open_status};
     let mut report = InstanceReport {
         alias: BUGZILLA_HOST.to_string(),
         url: format!("https://{BUGZILLA_HOST}"),
@@ -10469,7 +10469,10 @@ fn reconcile_on(
                     if signal.truncated || signal.tarball_changed || signal.reason.is_some() {
                         eprintln!(
                             "warning: cannot reconcile {} on {instance_alias}: diff not fully inspected (truncated: {}, tarball changed: {}, reason: {:?}); staying parked",
-                            record.reference, signal.truncated, signal.tarball_changed, signal.reason
+                            record.reference,
+                            signal.truncated,
+                            signal.tarball_changed,
+                            signal.reason
                         );
                         report.inconclusive += 1;
                         continue;
@@ -10489,18 +10492,18 @@ fn reconcile_on(
                         ReconcileInputs::Ready(fresh, binding_matches) => (fresh, binding_matches),
                         ReconcileInputs::SkippedDown(e) => {
                             eprintln!(
-                                    "warning: cannot reconcile {} on {instance_alias}: forge unreachable ({e}); skipping until it returns",
-                                    record.reference
-                                );
+                                "warning: cannot reconcile {} on {instance_alias}: forge unreachable ({e}); skipping until it returns",
+                                record.reference
+                            );
                             report.skipped_down += 1;
                             continue;
                         }
                         ReconcileInputs::Inconclusive(e) => {
                             crate::error::note_geectl_auth_rejection(&e);
                             eprintln!(
-                                    "warning: cannot reconcile {} on {instance_alias}: cannot re-read the request state: {e}; staying parked",
-                                    record.reference
-                                );
+                                "warning: cannot reconcile {} on {instance_alias}: cannot re-read the request state: {e}; staying parked",
+                                record.reference
+                            );
                             report.inconclusive += 1;
                             continue;
                         }
@@ -10575,18 +10578,18 @@ fn reconcile_on(
                         ReconcileInputs::Ready(fresh, binding_matches) => (fresh, binding_matches),
                         ReconcileInputs::SkippedDown(e) => {
                             eprintln!(
-                                    "warning: cannot reconcile {} on {instance_alias}: forge unreachable ({e}); skipping until it returns",
-                                    record.reference
-                                );
+                                "warning: cannot reconcile {} on {instance_alias}: forge unreachable ({e}); skipping until it returns",
+                                record.reference
+                            );
                             report.skipped_down += 1;
                             continue;
                         }
                         ReconcileInputs::Inconclusive(e) => {
                             crate::error::note_geectl_auth_rejection(&e);
                             eprintln!(
-                                    "warning: cannot reconcile {} on {instance_alias}: cannot re-read the request: {e}; staying parked",
-                                    record.reference
-                                );
+                                "warning: cannot reconcile {} on {instance_alias}: cannot re-read the request: {e}; staying parked",
+                                record.reference
+                            );
                             report.inconclusive += 1;
                             continue;
                         }
@@ -14819,11 +14822,9 @@ fn check_validator_freshness(
     match fresh.status.as_str() {
         "clean" => match source.diff(reference) {
             Ok(text) if parse_diff(&text).trivial_only => ValidatorFreshness::Fresh,
-            Ok(_) => ValidatorFreshness::Stale(
-                format!(
-                    "validator freshness: {cause} and the fresh run is clean, but the live diff is no longer trivial-only; refusing accept so the next refresh re-grades it"
-                ),
-            ),
+            Ok(_) => ValidatorFreshness::Stale(format!(
+                "validator freshness: {cause} and the fresh run is clean, but the live diff is no longer trivial-only; refusing accept so the next refresh re-grades it"
+            )),
             Err(e) => {
                 crate::error::note_geectl_auth_rejection(&e);
                 ValidatorFreshness::Stale(format!(
@@ -15724,9 +15725,9 @@ pub fn comment_on(
                             // cap-stopped: no cap binds here, the pause is the
                             // verification gate.
                             eprintln!(
-                        "warning: comment canary pending verification; skipping comment on {} on {instance_alias}",
-                        record.reference
-                    );
+                                "warning: comment canary pending verification; skipping comment on {} on {instance_alias}",
+                                record.reference
+                            );
                             report.canary_stopped += 1;
                         }
                     }
@@ -15756,9 +15757,9 @@ pub fn comment_on(
                     }
                     Ok(None) => {
                         eprintln!(
-                    "warning: comment on {} on {instance_alias} returned no comment in live mode; skipping",
-                    record.reference
-                );
+                            "warning: comment on {} on {instance_alias} returned no comment in live mode; skipping",
+                            record.reference
+                        );
                         report.failed += 1;
                         if budget.note_failed() {
                             report.skipped_other += targets.len() - i - 1;
@@ -16309,9 +16310,9 @@ pub fn request_changes_on(
                     match hit {
                         GateHit::Cap(reason) => {
                             eprintln!(
-                        "warning: {reason}; skipping request-changes on {} on {instance_alias}",
-                        record.reference
-                    );
+                                "warning: {reason}; skipping request-changes on {} on {instance_alias}",
+                                record.reference
+                            );
                             report.cap_stopped += 1;
                         }
                         GateHit::CanaryPending => {
@@ -16321,9 +16322,9 @@ pub fn request_changes_on(
                             // cap-stopped: no cap binds here, the pause is the
                             // verification gate.
                             eprintln!(
-                        "warning: request-changes canary pending verification; skipping request-changes on {} on {instance_alias}",
-                        record.reference
-                    );
+                                "warning: request-changes canary pending verification; skipping request-changes on {} on {instance_alias}",
+                                record.reference
+                            );
                             report.canary_stopped += 1;
                         }
                     }
@@ -16382,9 +16383,9 @@ pub fn request_changes_on(
                                     report.requested += 1;
                                 } else {
                                     eprintln!(
-                                "warning: request-changes posted for {} on {instance_alias} but the post-read does not show it on the pinned head; escalating",
-                                record.reference
-                            );
+                                        "warning: request-changes posted for {} on {instance_alias} but the post-read does not show it on the pinned head; escalating",
+                                        record.reference
+                                    );
                                     queue.escalate(
                                 instance_alias,
                                 &record.reference,
@@ -16404,9 +16405,9 @@ pub fn request_changes_on(
                             Err(e) => {
                                 crate::error::note_geectl_auth_rejection(&e);
                                 eprintln!(
-                            "warning: cannot re-read {} on {instance_alias} after requesting changes ({e}); not recording the action",
-                            record.reference
-                        );
+                                    "warning: cannot re-read {} on {instance_alias} after requesting changes ({e}); not recording the action",
+                                    record.reference
+                                );
                                 report.failed += 1;
                                 if budget.note_failed() {
                                     report.skipped_other += targets.len() - i - 1;
@@ -16417,9 +16418,9 @@ pub fn request_changes_on(
                     }
                     Ok(None) => {
                         eprintln!(
-                    "warning: request changes on {} on {instance_alias} returned no review in live mode; skipping",
-                    record.reference
-                );
+                            "warning: request changes on {} on {instance_alias} returned no review in live mode; skipping",
+                            record.reference
+                        );
                         report.failed += 1;
                         if budget.note_failed() {
                             report.skipped_other += targets.len() - i - 1;
@@ -17345,9 +17346,9 @@ pub fn accept_trivial_on(
                         match hit {
                             GateHit::Cap(reason) => {
                                 eprintln!(
-                            "warning: {reason}; skipping accept-trivial on {} on {instance_alias}",
-                            record.reference
-                        );
+                                    "warning: {reason}; skipping accept-trivial on {} on {instance_alias}",
+                                    record.reference
+                                );
                                 report.cap_stopped += 1;
                             }
                             GateHit::CanaryPending => {
@@ -17357,9 +17358,9 @@ pub fn accept_trivial_on(
                                 // cap-stopped: no cap binds here, the pause is the
                                 // verification gate.
                                 eprintln!(
-                            "warning: accept canary pending verification; skipping accept-trivial on {} on {instance_alias}",
-                            record.reference
-                        );
+                                    "warning: accept canary pending verification; skipping accept-trivial on {} on {instance_alias}",
+                                    record.reference
+                                );
                                 report.canary_stopped += 1;
                             }
                         }
@@ -17389,9 +17390,9 @@ pub fn accept_trivial_on(
                         }
                         Ok(None) => {
                             eprintln!(
-                        "warning: comment on {} on {instance_alias} returned no comment in live mode; skipping",
-                        record.reference
-                    );
+                                "warning: comment on {} on {instance_alias} returned no comment in live mode; skipping",
+                                record.reference
+                            );
                             report.failed += 1;
                             if budget.note_failed() {
                                 report.skipped_other += targets.len() - i - 1;
@@ -17776,8 +17777,7 @@ pub fn follow_up_trivial_on(
         // escalates every Gitea record, so a Gitea record with
         // an expired grace needs a human, never a write.
         if !matches!(backend, PullRequestBackend::Obs) {
-            let reason =
-                "cannot apply the follow-up on Gitea: the accept stage escalates every Gitea record, so a Gitea record with an expired grace needs a human";
+            let reason = "cannot apply the follow-up on Gitea: the accept stage escalates every Gitea record, so a Gitea record with an expired grace needs a human";
             queue.escalate(
                 instance_alias,
                 &record.reference,
@@ -17955,9 +17955,9 @@ pub fn follow_up_trivial_on(
                             // cap-stopped: no cap binds here, the pause is the
                             // verification gate.
                             eprintln!(
-                        "warning: follow-up canary pending verification; skipping follow-up on {} on {instance_alias}",
-                        record.reference
-                    );
+                                "warning: follow-up canary pending verification; skipping follow-up on {} on {instance_alias}",
+                                record.reference
+                            );
                             report.canary_stopped += 1;
                         }
                     }
@@ -17984,9 +17984,9 @@ pub fn follow_up_trivial_on(
                 // before that.)
                 if let Some(intent) = queue.action_intent(instance_alias, &record.reference) {
                     eprintln!(
-                "warning: follow-up on {} on {instance_alias} already has an unreconciled action intent ({intent}); escalating instead of re-committing",
-                record.reference
-            );
+                        "warning: follow-up on {} on {instance_alias} already has an unreconciled action intent ({intent}); escalating instead of re-committing",
+                        record.reference
+                    );
                     queue.escalate(
                         instance_alias,
                         &record.reference,
@@ -18032,9 +18032,9 @@ pub fn follow_up_trivial_on(
                 };
                 let Some(approver_again) = approver_again else {
                     eprintln!(
-                "warning: no fresh non-self approval for {} on {instance_alias} on the re-read; skipping (grace expired, approval pending)",
-                record.reference
-            );
+                        "warning: no fresh non-self approval for {} on {instance_alias} on the re-read; skipping (grace expired, approval pending)",
+                        record.reference
+                    );
                     report.awaiting_approval += 1;
                     return LockFlow::Next;
                 };
@@ -18055,9 +18055,9 @@ pub fn follow_up_trivial_on(
                     &fresh_diff.files,
                 ) {
                     eprintln!(
-                "warning: follow-up on {} on {instance_alias} is invalid: {reason}; escalating",
-                record.reference
-            );
+                        "warning: follow-up on {} on {instance_alias} is invalid: {reason}; escalating",
+                        record.reference
+                    );
                     queue.escalate(
                         instance_alias,
                         &record.reference,
@@ -18081,17 +18081,17 @@ pub fn follow_up_trivial_on(
                     dry_run,
                 ) {
                     eprintln!(
-                "warning: cannot record the follow-up intent for {} on {instance_alias}; skipping (no write without a durable intent)",
-                record.reference
-            );
+                        "warning: cannot record the follow-up intent for {} on {instance_alias}; skipping (no write without a durable intent)",
+                        record.reference
+                    );
                     report.skipped_other += 1;
                     return LockFlow::Next;
                 }
                 if queue.save(dry_run).is_err() {
                     eprintln!(
-                "warning: cannot persist the follow-up intent for {} on {instance_alias}; skipping (no write without a durable intent)",
-                record.reference
-            );
+                        "warning: cannot persist the follow-up intent for {} on {instance_alias}; skipping (no write without a durable intent)",
+                        record.reference
+                    );
                     // The intent was recorded in memory and copied into
                     // the store by the failed save: clear it in both, or
                     // a later save would persist an intent for a write
@@ -18125,9 +18125,9 @@ pub fn follow_up_trivial_on(
                             &grace_fingerprint,
                         ) {
                             eprintln!(
-                        "warning: could not record the landed follow-up for {} on {instance_alias} (record gone)",
-                        record.reference
-                    );
+                                "warning: could not record the landed follow-up for {} on {instance_alias} (record gone)",
+                                record.reference
+                            );
                         }
                         queue.clear_grace(instance_alias, &record.reference);
                         // Record the approval evidence for the landed
@@ -18141,26 +18141,26 @@ pub fn follow_up_trivial_on(
                         // reviews carry no id.
                         let review_id = approver.event_id.map(|id| id.to_string());
                         match queue.record_approval(
-                    instance_alias,
-                    &record.reference,
-                    ApprovalEvidence {
-                        approver: &approver.reviewer,
-                        review_id: review_id.as_deref(),
-                        snapshot: &fingerprint,
-                        head: fresh_review.head_commit.as_deref(),
-                        at: approver.when.as_deref(),
-                    },
-                ) {
-                    Ok(true) => {}
-                    Ok(false) => eprintln!(
-                        "warning: could not record the approval evidence for {} on {instance_alias} (record gone)",
-                        record.reference
-                    ),
-                    Err(e) => eprintln!(
-                        "warning: could not record the approval evidence for {} on {instance_alias}: {e}",
-                        record.reference
-                    ),
-                }
+                            instance_alias,
+                            &record.reference,
+                            ApprovalEvidence {
+                                approver: &approver.reviewer,
+                                review_id: review_id.as_deref(),
+                                snapshot: &fingerprint,
+                                head: fresh_review.head_commit.as_deref(),
+                                at: approver.when.as_deref(),
+                            },
+                        ) {
+                            Ok(true) => {}
+                            Ok(false) => eprintln!(
+                                "warning: could not record the approval evidence for {} on {instance_alias} (record gone)",
+                                record.reference
+                            ),
+                            Err(e) => eprintln!(
+                                "warning: could not record the approval evidence for {} on {instance_alias}: {e}",
+                                record.reference
+                            ),
+                        }
                         budget.spend(ReviewActionKind::FollowUp);
                         report.followed_up += 1;
                     }
@@ -18170,9 +18170,9 @@ pub fn follow_up_trivial_on(
                         // for a human to repair instead of warning forever.
                         // The recorded intent is consumed by the escalation.
                         eprintln!(
-                    "warning: follow-up on {} on {instance_alias} is invalid: {reason}; escalating",
-                    record.reference
-                );
+                            "warning: follow-up on {} on {instance_alias} is invalid: {reason}; escalating",
+                            record.reference
+                        );
                         queue.escalate(
                             instance_alias,
                             &record.reference,
@@ -18190,9 +18190,9 @@ pub fn follow_up_trivial_on(
                         // consumed by the escalation.
                         crate::error::note_possible_auth_rejection(&reason);
                         eprintln!(
-                    "warning: cannot apply the follow-up on {} on {instance_alias}: {reason}; escalating",
-                    record.reference
-                );
+                            "warning: cannot apply the follow-up on {} on {instance_alias}: {reason}; escalating",
+                            record.reference
+                        );
                         queue.escalate(
                             instance_alias,
                             &record.reference,
@@ -18695,9 +18695,9 @@ mod tests {
     use crate::live_executor::StubInspector;
     use crate::queue::{QueueEntry, UpdateKind};
     use crate::target::Target;
-    use crate::test_support::{dry, live, tmp_path, FakeSource};
-    use geectl::obs::{parse_request, BuildResult, PackageBuildStatus};
+    use crate::test_support::{FakeSource, dry, live, tmp_path};
     use geectl::obs::{AcceptInfo, ExpandedLinkLevel, SourceFile, SourceUpdate};
+    use geectl::obs::{BuildResult, PackageBuildStatus, parse_request};
     use geectl::pull_request::{PullRequestEndpoint, ReviewOpinion};
     use std::path::Path;
     use std::sync::Arc;
@@ -19477,12 +19477,14 @@ mod tests {
             )
             .with_list_files("devel:foo", "foo", None, Ok(stamp_listing(None)));
         let request = obs_request_single_submit(42);
-        assert!(capture_obs_stamp_inputs(
-            &source.list_files("home:alice", "foo", Some("5")),
-            &source.list_files("devel:foo", "foo", None),
-            &request
-        )
-        .is_none());
+        assert!(
+            capture_obs_stamp_inputs(
+                &source.list_files("home:alice", "foo", Some("5")),
+                &source.list_files("devel:foo", "foo", None),
+                &request
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -19499,12 +19501,14 @@ mod tests {
                 Ok(stamp_listing(Some("no project"))),
             );
         let request = obs_request_single_submit(42);
-        assert!(capture_obs_stamp_inputs(
-            &source.list_files("home:alice", "foo", Some("5")),
-            &source.list_files("devel:foo", "foo", None),
-            &request
-        )
-        .is_none());
+        assert!(
+            capture_obs_stamp_inputs(
+                &source.list_files("home:alice", "foo", Some("5")),
+                &source.list_files("devel:foo", "foo", None),
+                &request
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -19534,27 +19538,31 @@ mod tests {
             "obs:42", "default", "obs", "bump foo", "someone", None,
         ));
         // No such record: false, not an error.
-        assert!(!queue
-            .record_verdict(
-                "default",
-                "obs:999",
-                "contributor",
-                "PASS",
-                "ocr",
-                &"a".repeat(64)
-            )
-            .unwrap());
+        assert!(
+            !queue
+                .record_verdict(
+                    "default",
+                    "obs:999",
+                    "contributor",
+                    "PASS",
+                    "ocr",
+                    &"a".repeat(64)
+                )
+                .unwrap()
+        );
         // A contributor FIXABLE sets the hold.
-        assert!(queue
-            .record_verdict(
-                "default",
-                "obs:42",
-                "contributor",
-                "FIXABLE",
-                "ocr",
-                &"a".repeat(64)
-            )
-            .unwrap());
+        assert!(
+            queue
+                .record_verdict(
+                    "default",
+                    "obs:42",
+                    "contributor",
+                    "FIXABLE",
+                    "ocr",
+                    &"a".repeat(64)
+                )
+                .unwrap()
+        );
         let record = queue.find("default", "obs:42").unwrap();
         assert_eq!(record.verdict.as_deref(), Some("FIXABLE"));
         assert_eq!(record.verdict_role, "contributor");
@@ -19564,67 +19572,77 @@ mod tests {
         assert!(record.hotfix);
         // Recording again under the same key replaces the verdict
         // and clears the hold.
-        assert!(queue
-            .record_verdict(
-                "default",
-                "obs:42",
-                "contributor",
-                "PASS",
-                "ocr",
-                &"a".repeat(64)
-            )
-            .unwrap());
+        assert!(
+            queue
+                .record_verdict(
+                    "default",
+                    "obs:42",
+                    "contributor",
+                    "PASS",
+                    "ocr",
+                    &"a".repeat(64)
+                )
+                .unwrap()
+        );
         let record = queue.find("default", "obs:42").unwrap();
         assert_eq!(record.verdict.as_deref(), Some("PASS"));
         assert!(!record.hold);
         assert!(!record.hotfix);
         // The own-change review is binary: FIXABLE is refused.
-        assert!(queue
-            .record_verdict(
-                "default",
-                "obs:42",
-                "own-change",
-                "FIXABLE",
-                "ocr",
-                &"a".repeat(64)
-            )
-            .is_err());
-        assert!(queue
-            .record_verdict(
-                "default",
-                "obs:42",
-                "own-change",
-                "BLOCK",
-                "ocr",
-                &"a".repeat(64)
-            )
-            .unwrap());
+        assert!(
+            queue
+                .record_verdict(
+                    "default",
+                    "obs:42",
+                    "own-change",
+                    "FIXABLE",
+                    "ocr",
+                    &"a".repeat(64)
+                )
+                .is_err()
+        );
+        assert!(
+            queue
+                .record_verdict(
+                    "default",
+                    "obs:42",
+                    "own-change",
+                    "BLOCK",
+                    "ocr",
+                    &"a".repeat(64)
+                )
+                .unwrap()
+        );
         assert_eq!(
             queue.find("default", "obs:42").unwrap().verdict.as_deref(),
             Some("BLOCK")
         );
         assert!(!queue.find("default", "obs:42").unwrap().hotfix);
         // Unknown roles and verdicts are refused, never stored.
-        assert!(queue
-            .record_verdict(
-                "default",
-                "obs:42",
-                "reviewer",
-                "PASS",
-                "ocr",
-                &"a".repeat(64)
-            )
-            .is_err());
-        assert!(queue
-            .record_verdict(
-                "default",
-                "obs:42",
-                "contributor",
-                "MAYBE",
-                "ocr",
-                &"a".repeat(64)
-            )
-            .is_err());
+        assert!(
+            queue
+                .record_verdict(
+                    "default",
+                    "obs:42",
+                    "reviewer",
+                    "PASS",
+                    "ocr",
+                    &"a".repeat(64)
+                )
+                .is_err()
+        );
+        assert!(
+            queue
+                .record_verdict(
+                    "default",
+                    "obs:42",
+                    "contributor",
+                    "MAYBE",
+                    "ocr",
+                    &"a".repeat(64)
+                )
+                .is_err()
+        );
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -19651,16 +19669,18 @@ mod tests {
         // A contributor FIXABLE for that graded low is accepted:
         // the scope is any OCR/review-graded low or nit, not
         // changelog-wording-only.
-        assert!(queue
-            .record_verdict(
-                "default",
-                "obs:42",
-                "contributor",
-                "FIXABLE",
-                "ocr",
-                &"a".repeat(64)
-            )
-            .unwrap());
+        assert!(
+            queue
+                .record_verdict(
+                    "default",
+                    "obs:42",
+                    "contributor",
+                    "FIXABLE",
+                    "ocr",
+                    &"a".repeat(64)
+                )
+                .unwrap()
+        );
         let record = queue.find("default", "obs:42").unwrap();
         assert_eq!(record.verdict.as_deref(), Some("FIXABLE"));
         assert!(record.hold);
@@ -19684,16 +19704,18 @@ mod tests {
         // The grader is the submission's author: a self-graded
         // FIXABLE is refused, and records nothing — no verdict,
         // no hold, no hotfix membership.
-        assert!(queue
-            .record_verdict(
-                "default",
-                "obs:42",
-                "contributor",
-                "FIXABLE",
-                "someone",
-                &"a".repeat(64)
-            )
-            .is_err());
+        assert!(
+            queue
+                .record_verdict(
+                    "default",
+                    "obs:42",
+                    "contributor",
+                    "FIXABLE",
+                    "someone",
+                    &"a".repeat(64)
+                )
+                .is_err()
+        );
         let record = queue.find("default", "obs:42").unwrap();
         assert_eq!(record.verdict, None);
         assert_eq!(record.verdict_role, "");
@@ -19704,16 +19726,18 @@ mod tests {
         assert_eq!(record.hotfix_arrivals, 0);
         // The refusal left no state behind: an independent
         // FIXABLE under the same key is still accepted.
-        assert!(queue
-            .record_verdict(
-                "default",
-                "obs:42",
-                "contributor",
-                "FIXABLE",
-                "ocr",
-                &"a".repeat(64)
-            )
-            .unwrap());
+        assert!(
+            queue
+                .record_verdict(
+                    "default",
+                    "obs:42",
+                    "contributor",
+                    "FIXABLE",
+                    "ocr",
+                    &"a".repeat(64)
+                )
+                .unwrap()
+        );
         let record = queue.find("default", "obs:42").unwrap();
         assert_eq!(record.verdict.as_deref(), Some("FIXABLE"));
         assert_eq!(record.verdict_grader, "ocr");
@@ -19739,16 +19763,18 @@ mod tests {
         // Gitea logins are case-insensitive: a grader in another
         // casing is the same account, so the FIXABLE is
         // self-graded and refused, recording nothing.
-        assert!(queue
-            .record_verdict(
-                "default",
-                "gitea:openSUSE/geectl#42",
-                "contributor",
-                "FIXABLE",
-                "SOMEONE",
-                &"a".repeat(64)
-            )
-            .is_err());
+        assert!(
+            queue
+                .record_verdict(
+                    "default",
+                    "gitea:openSUSE/geectl#42",
+                    "contributor",
+                    "FIXABLE",
+                    "SOMEONE",
+                    &"a".repeat(64)
+                )
+                .is_err()
+        );
         let record = queue.find("default", "gitea:openSUSE/geectl#42").unwrap();
         assert_eq!(record.verdict, None);
         assert_eq!(record.verdict_role, "");
@@ -19759,16 +19785,18 @@ mod tests {
         assert_eq!(record.hotfix_arrivals, 0);
         // The refusal left no state behind: an independent
         // FIXABLE under the same key is still accepted.
-        assert!(queue
-            .record_verdict(
-                "default",
-                "gitea:openSUSE/geectl#42",
-                "contributor",
-                "FIXABLE",
-                "ocr",
-                &"a".repeat(64)
-            )
-            .unwrap());
+        assert!(
+            queue
+                .record_verdict(
+                    "default",
+                    "gitea:openSUSE/geectl#42",
+                    "contributor",
+                    "FIXABLE",
+                    "ocr",
+                    &"a".repeat(64)
+                )
+                .unwrap()
+        );
         let record = queue.find("default", "gitea:openSUSE/geectl#42").unwrap();
         assert_eq!(record.verdict.as_deref(), Some("FIXABLE"));
         assert_eq!(record.verdict_grader, "ocr");
@@ -19806,9 +19834,10 @@ mod tests {
                 &stale_key,
             )
             .unwrap_err();
-        assert!(err
-            .to_string()
-            .contains("does not match the current OBS inputs"));
+        assert!(
+            err.to_string()
+                .contains("does not match the current OBS inputs")
+        );
         let record = queue.find("default", "obs:42").unwrap();
         assert_eq!(record.verdict, None);
         assert_eq!(record.stamp_key, None);
@@ -19831,9 +19860,11 @@ mod tests {
         snapshot.stamp_inputs = Some(inputs);
         record.signal_snapshot = Some(serde_json::to_value(snapshot).unwrap());
         queue.upsert(record);
-        assert!(queue
-            .record_verdict("default", "obs:42", "contributor", "PASS", "ocr", &key)
-            .unwrap());
+        assert!(
+            queue
+                .record_verdict("default", "obs:42", "contributor", "PASS", "ocr", &key)
+                .unwrap()
+        );
         let record = queue.find("default", "obs:42").unwrap();
         assert_eq!(record.verdict.as_deref(), Some("PASS"));
         assert_eq!(record.stamp_key.as_deref(), Some(key.as_str()));
@@ -19868,9 +19899,10 @@ mod tests {
                 &stored_key,
             )
             .unwrap_err();
-        assert!(err
-            .to_string()
-            .contains("does not match the current OBS inputs"));
+        assert!(
+            err.to_string()
+                .contains("does not match the current OBS inputs")
+        );
         let record = queue.find("default", "obs:42").unwrap();
         assert_eq!(record.verdict, None);
         assert_eq!(record.stamp_key, None);
@@ -19901,9 +19933,10 @@ mod tests {
         let err = queue
             .record_graded_verdict("default", "obs:42", &grade, "fp")
             .unwrap_err();
-        assert!(err
-            .to_string()
-            .contains("does not match the current OBS inputs"));
+        assert!(
+            err.to_string()
+                .contains("does not match the current OBS inputs")
+        );
         let record = queue.find("default", "obs:42").unwrap();
         assert_eq!(record.verdict, None);
         assert_eq!(record.status, "open");
@@ -19928,16 +19961,18 @@ mod tests {
         // GitLab usernames are case-insensitively unique: a grader
         // in another casing is the same account, so the FIXABLE is
         // self-graded and refused, recording nothing.
-        assert!(queue
-            .record_verdict(
-                "default",
-                "gitlab:group/project!7",
-                "contributor",
-                "FIXABLE",
-                "SOMEONE",
-                &"a".repeat(64)
-            )
-            .is_err());
+        assert!(
+            queue
+                .record_verdict(
+                    "default",
+                    "gitlab:group/project!7",
+                    "contributor",
+                    "FIXABLE",
+                    "SOMEONE",
+                    &"a".repeat(64)
+                )
+                .is_err()
+        );
         let record = queue.find("default", "gitlab:group/project!7").unwrap();
         assert_eq!(record.verdict, None);
         assert_eq!(record.verdict_role, "");
@@ -19948,16 +19983,18 @@ mod tests {
         assert_eq!(record.hotfix_arrivals, 0);
         // The refusal left no state behind: an independent
         // FIXABLE under the same key is still accepted.
-        assert!(queue
-            .record_verdict(
-                "default",
-                "gitlab:group/project!7",
-                "contributor",
-                "FIXABLE",
-                "ocr",
-                &"a".repeat(64)
-            )
-            .unwrap());
+        assert!(
+            queue
+                .record_verdict(
+                    "default",
+                    "gitlab:group/project!7",
+                    "contributor",
+                    "FIXABLE",
+                    "ocr",
+                    &"a".repeat(64)
+                )
+                .unwrap()
+        );
         let record = queue.find("default", "gitlab:group/project!7").unwrap();
         assert_eq!(record.verdict.as_deref(), Some("FIXABLE"));
         assert_eq!(record.verdict_grader, "ocr");
@@ -19978,16 +20015,18 @@ mod tests {
         // OBS logins are case-sensitive: a grader in another
         // casing is a different account, so the FIXABLE is not
         // self-graded and records.
-        assert!(queue
-            .record_verdict(
-                "default",
-                "obs:42",
-                "contributor",
-                "FIXABLE",
-                "SOMEONE",
-                &"a".repeat(64)
-            )
-            .unwrap());
+        assert!(
+            queue
+                .record_verdict(
+                    "default",
+                    "obs:42",
+                    "contributor",
+                    "FIXABLE",
+                    "SOMEONE",
+                    &"a".repeat(64)
+                )
+                .unwrap()
+        );
         let record = queue.find("default", "obs:42").unwrap();
         assert_eq!(record.verdict.as_deref(), Some("FIXABLE"));
         assert_eq!(record.verdict_grader, "SOMEONE");
@@ -20741,18 +20780,22 @@ mod tests {
         // refreshing it away.
         let entry = store.find_for("foo", "github:example").unwrap();
         assert_eq!(entry.status, "pending");
-        assert!(entry
-            .handoff
-            .as_ref()
-            .unwrap()
-            .evidence
-            .contains(&"b".repeat(64)));
-        assert!(!entry
-            .handoff
-            .as_ref()
-            .unwrap()
-            .evidence
-            .contains(&"a".repeat(64)));
+        assert!(
+            entry
+                .handoff
+                .as_ref()
+                .unwrap()
+                .evidence
+                .contains(&"b".repeat(64))
+        );
+        assert!(
+            !entry
+                .handoff
+                .as_ref()
+                .unwrap()
+                .evidence
+                .contains(&"a".repeat(64))
+        );
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -21397,16 +21440,18 @@ mod tests {
             .map(|entry| entry.unwrap().path())
             .collect();
         assert_eq!(files.len(), 5);
-        assert!(files
-            .iter()
-            .any(|p| { ReviewHandoverFile::read_from(p.as_path()).unwrap().handle == "obs:43" }));
+        assert!(
+            files.iter().any(|p| {
+                ReviewHandoverFile::read_from(p.as_path()).unwrap().handle == "obs:43"
+            })
+        );
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
 
     #[test]
-    fn dispatch_review_handovers_retires_an_unclaimed_request_when_the_submission_closes_before_discovery(
-    ) {
+    fn dispatch_review_handovers_retires_an_unclaimed_request_when_the_submission_closes_before_discovery()
+     {
         // Area-audit sibling: a closed submission drops out of
         // the discovery buckets (the discovery search lists
         // open requests only), so the record skips at the
@@ -21674,9 +21719,11 @@ mod tests {
         grade.stamp_key = key;
         {
             let mut queue = ReviewQueue::new(&mut store);
-            assert!(queue
-                .stage_pending_grade("default", "obs:42", grade)
-                .unwrap());
+            assert!(
+                queue
+                    .stage_pending_grade("default", "obs:42", grade)
+                    .unwrap()
+            );
             queue.save(&live).unwrap();
         }
         let report = record_pending_verdicts(&mut store, &live, &ruleset_path).unwrap();
@@ -21698,8 +21745,8 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_review_handovers_retires_an_unclaimed_request_when_a_verdict_is_recorded_for_the_key(
-    ) {
+    fn dispatch_review_handovers_retires_an_unclaimed_request_when_a_verdict_is_recorded_for_the_key()
+     {
         // Area-audit sibling: a verdict recorded for the
         // current key while a `requested` file is outstanding
         // — the review is done, and a re-review would
@@ -21843,9 +21890,11 @@ mod tests {
         grade.stamp_key = key;
         {
             let mut queue = ReviewQueue::new(&mut store);
-            assert!(queue
-                .stage_pending_grade("default", "obs:42", grade)
-                .unwrap());
+            assert!(
+                queue
+                    .stage_pending_grade("default", "obs:42", grade)
+                    .unwrap()
+            );
             queue.save(&live).unwrap();
         }
         let report = record_pending_verdicts(&mut store, &live, &ruleset_path).unwrap();
@@ -22242,19 +22291,23 @@ mod tests {
             // The view clones the records: save writes the
             // staged grade back into the store.
             let mut queue = ReviewQueue::new(&mut store);
-            assert!(queue
-                .stage_pending_grade("default", "obs:42", grade)
-                .unwrap());
+            assert!(
+                queue
+                    .stage_pending_grade("default", "obs:42", grade)
+                    .unwrap()
+            );
             queue.save(&live).unwrap();
         }
         assert!(record_pending_verdicts(&mut store, &live, "/nonexistent/ruleset.json").is_err());
         {
             let queue = ReviewQueue::new(&mut store);
-            assert!(queue
-                .find("default", "obs:42")
-                .unwrap()
-                .pending_grade
-                .is_some());
+            assert!(
+                queue
+                    .find("default", "obs:42")
+                    .unwrap()
+                    .pending_grade
+                    .is_some()
+            );
         }
         let report = dispatch(&store, &live, Some(&discovery), &handover_dir);
         assert_eq!(report.dispatched, 0);
@@ -22306,9 +22359,11 @@ mod tests {
             // The view clones the records, so saving the bare
             // queue handle would not carry the staged grade.
             let mut queue = ReviewQueue::new(&mut cli);
-            assert!(queue
-                .stage_pending_grade("default", "obs:42", grade)
-                .unwrap());
+            assert!(
+                queue
+                    .stage_pending_grade("default", "obs:42", grade)
+                    .unwrap()
+            );
             assert!(matches!(
                 queue.save_if_unmodified(&live).unwrap(),
                 GuardedSave::Written
@@ -22316,11 +22371,13 @@ mod tests {
         }
         // The in-memory queue holds no grade: only the stored
         // read can defer the dispatch.
-        assert!(ReviewQueue::new(&mut store)
-            .find("default", "obs:42")
-            .unwrap()
-            .pending_grade
-            .is_none());
+        assert!(
+            ReviewQueue::new(&mut store)
+                .find("default", "obs:42")
+                .unwrap()
+                .pending_grade
+                .is_none()
+        );
         let report =
             dispatch_with_queue_path(&store, &live, Some(&discovery), &handover_dir, &path);
 
@@ -22375,9 +22432,11 @@ mod tests {
         grade.stamp_key = key;
         {
             let mut queue = ReviewQueue::new(&mut store);
-            assert!(queue
-                .stage_pending_grade("default", "obs:42", grade)
-                .unwrap());
+            assert!(
+                queue
+                    .stage_pending_grade("default", "obs:42", grade)
+                    .unwrap()
+            );
             queue.save(&live).unwrap();
         }
         let report = record_pending_verdicts(&mut store, &live, &ruleset_path).unwrap();
@@ -22469,9 +22528,11 @@ mod tests {
         let writer = std::thread::spawn(move || {
             let mut cli = Queue::open_read(&writer_path).unwrap();
             let mut queue = ReviewQueue::new(&mut cli);
-            assert!(queue
-                .stage_pending_grade("default", "obs:42", grade)
-                .unwrap());
+            assert!(
+                queue
+                    .stage_pending_grade("default", "obs:42", grade)
+                    .unwrap()
+            );
             go_rx.recv().unwrap();
             let saved = queue
                 .save_if_unmodified(&crate::test_support::live())
@@ -22596,8 +22657,8 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_review_handovers_defers_a_fileless_record_when_the_stored_grade_cannot_be_rechecked(
-    ) {
+    fn dispatch_review_handovers_defers_a_fileless_record_when_the_stored_grade_cannot_be_rechecked()
+     {
         // Re-OCR #2 low: the no-file branch shares the
         // re-check — a grade staged mid-loop for a file-less
         // record must not write a fresh `requested` file. The
@@ -22665,9 +22726,11 @@ mod tests {
         let mut cli = Queue::open_read(&path).unwrap();
         {
             let mut queue = ReviewQueue::new(&mut cli);
-            assert!(queue
-                .stage_pending_grade("default", "obs:42", grade)
-                .unwrap());
+            assert!(
+                queue
+                    .stage_pending_grade("default", "obs:42", grade)
+                    .unwrap()
+            );
             assert!(matches!(
                 queue.save_if_unmodified(&live).unwrap(),
                 GuardedSave::Written
@@ -22730,9 +22793,11 @@ mod tests {
             // The view clones the records: save writes the
             // staged grade back into the store.
             let mut queue = ReviewQueue::new(&mut store);
-            assert!(queue
-                .stage_pending_grade("default", "obs:42", grade)
-                .unwrap());
+            assert!(
+                queue
+                    .stage_pending_grade("default", "obs:42", grade)
+                    .unwrap()
+            );
             queue.save(&live).unwrap();
         }
         let report = dispatch(&store, &live, Some(&discovery), &handover_dir);
@@ -22885,9 +22950,11 @@ mod tests {
                 "auth" => grade.finding.touches_auth = true,
                 _ => grade.finding.touches_secrecy = true,
             }
-            assert!(queue
-                .record_graded_verdict("default", &reference, &grade, "")
-                .is_err());
+            assert!(
+                queue
+                    .record_graded_verdict("default", &reference, &grade, "")
+                    .is_err()
+            );
             let record = queue.find("default", &reference).unwrap();
             assert_eq!(record.verdict, None);
             assert!(!record.hold);
@@ -22906,13 +22973,17 @@ mod tests {
             "obs:42", "default", "obs", "bump foo", "someone", None,
         ));
         // No grade at all.
-        assert!(queue
-            .record_graded_verdict("default", "obs:42", &pending_grade("FIXABLE", ""), "")
-            .is_err());
+        assert!(
+            queue
+                .record_graded_verdict("default", "obs:42", &pending_grade("FIXABLE", ""), "")
+                .is_err()
+        );
         // A grade outside low/nit.
-        assert!(queue
-            .record_graded_verdict("default", "obs:42", &pending_grade("FIXABLE", "medium"), "")
-            .is_err());
+        assert!(
+            queue
+                .record_graded_verdict("default", "obs:42", &pending_grade("FIXABLE", "medium"), "")
+                .is_err()
+        );
         assert_eq!(queue.find("default", "obs:42").unwrap().verdict, None);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
@@ -22943,11 +23014,13 @@ mod tests {
             record.escalation_reason.as_deref(),
             Some("borderline FIXABLE grade needs a human grade")
         );
-        assert!(record
-            .escalation_question
-            .as_deref()
-            .unwrap()
-            .contains("Grade this nit"));
+        assert!(
+            record
+                .escalation_question
+                .as_deref()
+                .unwrap()
+                .contains("Grade this nit")
+        );
         assert_eq!(record.escalation_fingerprint.as_deref(), Some("fp"));
         // The escalation does not block a later human grade: the
         // same key records once the grade is no longer borderline.
@@ -22984,9 +23057,10 @@ mod tests {
         let err = queue
             .record_graded_verdict("default", "obs:42", &grade, "fp")
             .unwrap_err();
-        assert!(err
-            .to_string()
-            .contains("an own-change verdict is binary PASS/BLOCK"));
+        assert!(
+            err.to_string()
+                .contains("an own-change verdict is binary PASS/BLOCK")
+        );
         let record = queue.find("default", "obs:42").unwrap();
         assert_eq!(record.verdict, None);
         assert_eq!(record.status, "open");
@@ -23049,9 +23123,11 @@ mod tests {
         // role check sits before both branches.
         let mut grade = pending_grade("FIXABLE", "nit");
         grade.role = "admin".to_string();
-        assert!(queue
-            .record_graded_verdict("default", "obs:42", &grade, "fp")
-            .is_err());
+        assert!(
+            queue
+                .record_graded_verdict("default", "obs:42", &grade, "fp")
+                .is_err()
+        );
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -23069,8 +23145,7 @@ mod tests {
             "obs:42", "default", "obs", "bump foo", "someone", None,
         ));
         let key = "a".repeat(64);
-        let expected =
-            "review queue error: invalid verdict role \"admin\" (expected one of own-change, contributor)";
+        let expected = "review queue error: invalid verdict role \"admin\" (expected one of own-change, contributor)";
         let err = queue
             .record_verdict("default", "obs:42", "admin", "PASS", "ocr", &key)
             .unwrap_err();
@@ -23115,9 +23190,11 @@ mod tests {
         let mut moved_key = pending_grade("FIXABLE", "low");
         moved_key.stamp_key = "b".repeat(64);
         moved_key.finding.borderline = true;
-        assert!(queue
-            .record_graded_verdict("default", "obs:42", &moved_key, "fp")
-            .is_err());
+        assert!(
+            queue
+                .record_graded_verdict("default", "obs:42", &moved_key, "fp")
+                .is_err()
+        );
         let record = queue.find("default", "obs:42").unwrap();
         assert_eq!(record.verdict, None);
         assert_eq!(record.stamp_key, None);
@@ -23181,9 +23258,11 @@ mod tests {
         queue.upsert(record);
         let mut grade = pending_grade("FIXABLE", "low");
         grade.finding.borderline = true;
-        assert!(queue
-            .record_graded_verdict("default", "obs:42", &grade, "fp")
-            .is_err());
+        assert!(
+            queue
+                .record_graded_verdict("default", "obs:42", &grade, "fp")
+                .is_err()
+        );
         let record = queue.find("default", "obs:42").unwrap();
         assert_eq!(record.verdict, None);
         assert_eq!(record.stamp_key, None);
@@ -23222,9 +23301,11 @@ mod tests {
         ));
         let mut grade = pending_grade("PASS", "");
         grade.finding.borderline = true;
-        assert!(queue
-            .record_graded_verdict("default", "obs:42", &grade, "")
-            .is_err());
+        assert!(
+            queue
+                .record_graded_verdict("default", "obs:42", &grade, "")
+                .is_err()
+        );
         assert_eq!(queue.find("default", "obs:42").unwrap().verdict, None);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
@@ -23242,9 +23323,11 @@ mod tests {
         // Self-graded: the grader is the submission's author.
         let mut self_grade = grade.clone();
         self_grade.grader = "someone".to_string();
-        assert!(queue
-            .record_graded_verdict("default", "obs:42", &self_grade, "")
-            .is_err());
+        assert!(
+            queue
+                .record_graded_verdict("default", "obs:42", &self_grade, "")
+                .is_err()
+        );
         assert_eq!(queue.find("default", "obs:42").unwrap().verdict, None);
         // An independent FIXABLE records under the key.
         assert_eq!(
@@ -23257,9 +23340,11 @@ mod tests {
         // verdict is dropped with it.
         let mut moved_key = grade.clone();
         moved_key.stamp_key = "b".repeat(64);
-        assert!(queue
-            .record_graded_verdict("default", "obs:42", &moved_key, "")
-            .is_err());
+        assert!(
+            queue
+                .record_graded_verdict("default", "obs:42", &moved_key, "")
+                .is_err()
+        );
         let record = queue.find("default", "obs:42").unwrap();
         assert_eq!(record.verdict, None);
         assert_eq!(record.stamp_key, None);
@@ -23285,16 +23370,18 @@ mod tests {
         record.hold = true;
         record.hotfix = true;
         queue.upsert(record);
-        assert!(queue
-            .record_verdict(
-                "default",
-                "obs:42",
-                "contributor",
-                "FIXABLE",
-                "ocr",
-                &"b".repeat(64)
-            )
-            .is_err());
+        assert!(
+            queue
+                .record_verdict(
+                    "default",
+                    "obs:42",
+                    "contributor",
+                    "FIXABLE",
+                    "ocr",
+                    &"b".repeat(64)
+                )
+                .is_err()
+        );
         let record = queue.find("default", "obs:42").unwrap();
         assert_eq!(record.verdict, None);
         assert_eq!(record.stamp_key, None);
@@ -23302,16 +23389,18 @@ mod tests {
         assert!(!record.hotfix);
         // The drop is self-healing: the next grade records under
         // its own key.
-        assert!(queue
-            .record_verdict(
-                "default",
-                "obs:42",
-                "contributor",
-                "FIXABLE",
-                "ocr",
-                &"b".repeat(64)
-            )
-            .unwrap());
+        assert!(
+            queue
+                .record_verdict(
+                    "default",
+                    "obs:42",
+                    "contributor",
+                    "FIXABLE",
+                    "ocr",
+                    &"b".repeat(64)
+                )
+                .unwrap()
+        );
         assert_eq!(
             queue
                 .find("default", "obs:42")
@@ -23337,19 +23426,25 @@ mod tests {
         ));
         let mut bad = pending_grade("FIXABLE", "low");
         bad.grader = String::new();
-        assert!(queue
-            .record_graded_verdict("default", "obs:42", &bad, "")
-            .is_err());
+        assert!(
+            queue
+                .record_graded_verdict("default", "obs:42", &bad, "")
+                .is_err()
+        );
         let mut bad = pending_grade("FIXABLE", "low");
         bad.stamp_key = "zz".to_string();
-        assert!(queue
-            .record_graded_verdict("default", "obs:42", &bad, "")
-            .is_err());
+        assert!(
+            queue
+                .record_graded_verdict("default", "obs:42", &bad, "")
+                .is_err()
+        );
         let mut bad = pending_grade("FIXABLE", "low");
         bad.stamp_key = "a".repeat(63);
-        assert!(queue
-            .record_graded_verdict("default", "obs:42", &bad, "")
-            .is_err());
+        assert!(
+            queue
+                .record_graded_verdict("default", "obs:42", &bad, "")
+                .is_err()
+        );
         assert_eq!(queue.find("default", "obs:42").unwrap().verdict, None);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
@@ -23365,19 +23460,23 @@ mod tests {
         queue.upsert(ReviewRecord::new(
             "obs:42", "default", "obs", "bump foo", "someone", None,
         ));
-        assert!(queue
-            .record_verdict(
-                "default",
-                "obs:42",
-                "contributor",
-                "FIXABLE",
-                "",
-                &"a".repeat(64)
-            )
-            .is_err());
-        assert!(queue
-            .record_verdict("default", "obs:42", "contributor", "FIXABLE", "ocr", "zz")
-            .is_err());
+        assert!(
+            queue
+                .record_verdict(
+                    "default",
+                    "obs:42",
+                    "contributor",
+                    "FIXABLE",
+                    "",
+                    &"a".repeat(64)
+                )
+                .is_err()
+        );
+        assert!(
+            queue
+                .record_verdict("default", "obs:42", "contributor", "FIXABLE", "ocr", "zz")
+                .is_err()
+        );
         assert_eq!(queue.find("default", "obs:42").unwrap().verdict, None);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
@@ -23410,10 +23509,12 @@ mod tests {
         let record = queue.find("default", "obs:42").unwrap();
         assert_eq!(record.verdict, None);
         assert!(record.pending_grade.is_none());
-        assert!(record
-            .audit_log
-            .iter()
-            .any(|entry| entry.contains("pending grade refused")));
+        assert!(
+            record
+                .audit_log
+                .iter()
+                .any(|entry| entry.contains("pending grade refused"))
+        );
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
         let _ = fs::remove_file(&ruleset_path);
@@ -23462,9 +23563,11 @@ mod tests {
             "obs:42", "default", "obs", "bump foo", "someone", None,
         ));
         // No such record: false, not an error.
-        assert!(!queue
-            .stage_pending_grade("default", "obs:999", pending_grade("FIXABLE", "low"))
-            .unwrap());
+        assert!(
+            !queue
+                .stage_pending_grade("default", "obs:999", pending_grade("FIXABLE", "low"))
+                .unwrap()
+        );
         // Bad role, bad verdict, missing grade, bad grade, bad
         // key, empty grader: all refused, nothing staged.
         let mut bad = pending_grade("FIXABLE", "low");
@@ -23488,15 +23591,19 @@ mod tests {
         let mut bad = pending_grade("PASS", "");
         bad.finding.borderline = true;
         assert!(queue.stage_pending_grade("default", "obs:42", bad).is_err());
-        assert!(queue
-            .find("default", "obs:42")
-            .unwrap()
-            .pending_grade
-            .is_none());
+        assert!(
+            queue
+                .find("default", "obs:42")
+                .unwrap()
+                .pending_grade
+                .is_none()
+        );
         // A good grade stages, and staging again replaces it.
-        assert!(queue
-            .stage_pending_grade("default", "obs:42", pending_grade("FIXABLE", "low"))
-            .unwrap());
+        assert!(
+            queue
+                .stage_pending_grade("default", "obs:42", pending_grade("FIXABLE", "low"))
+                .unwrap()
+        );
         assert_eq!(
             queue
                 .find("default", "obs:42")
@@ -23508,9 +23615,11 @@ mod tests {
                 .grade,
             "low"
         );
-        assert!(queue
-            .stage_pending_grade("default", "obs:42", pending_grade("FIXABLE", "nit"))
-            .unwrap());
+        assert!(
+            queue
+                .stage_pending_grade("default", "obs:42", pending_grade("FIXABLE", "nit"))
+                .unwrap()
+        );
         assert_eq!(
             queue
                 .find("default", "obs:42")
@@ -23534,9 +23643,11 @@ mod tests {
         queue.upsert(ReviewRecord::new(
             "obs:42", "default", "obs", "bump foo", "someone", None,
         ));
-        assert!(queue
-            .stage_pending_grade("default", "obs:42", pending_grade("FIXABLE", "nit"))
-            .unwrap());
+        assert!(
+            queue
+                .stage_pending_grade("default", "obs:42", pending_grade("FIXABLE", "nit"))
+                .unwrap()
+        );
         queue.save(&live()).unwrap();
         drop(queue);
         drop(store);
@@ -23571,9 +23682,11 @@ mod tests {
             "obs:42",
             serde_json::to_value(snapshot).unwrap(),
         ));
-        assert!(queue
-            .stage_pending_grade("default", "obs:42", pending_grade("FIXABLE", "low"))
-            .unwrap());
+        assert!(
+            queue
+                .stage_pending_grade("default", "obs:42", pending_grade("FIXABLE", "low"))
+                .unwrap()
+        );
         queue.save(&live()).unwrap();
         drop(queue);
         drop(store);
@@ -23613,9 +23726,11 @@ mod tests {
         ));
         let mut grade = pending_grade("FIXABLE", "nit");
         grade.finding.borderline = true;
-        assert!(queue
-            .stage_pending_grade("default", "obs:42", grade)
-            .unwrap());
+        assert!(
+            queue
+                .stage_pending_grade("default", "obs:42", grade)
+                .unwrap()
+        );
         queue.save(&live()).unwrap();
         drop(queue);
         drop(store);
@@ -23629,11 +23744,13 @@ mod tests {
         assert_eq!(record.verdict, None);
         assert_eq!(record.status, "escalated");
         assert!(record.pending_grade.is_none());
-        assert!(record
-            .escalation_question
-            .as_deref()
-            .unwrap()
-            .contains("Grade this nit"));
+        assert!(
+            record
+                .escalation_question
+                .as_deref()
+                .unwrap()
+                .contains("Grade this nit")
+        );
         drop(queue);
         drop(store);
         // Without a snapshot the borderline grade stays staged.
@@ -23644,9 +23761,11 @@ mod tests {
         ));
         let mut grade = pending_grade("FIXABLE", "nit");
         grade.finding.borderline = true;
-        assert!(queue
-            .stage_pending_grade("default", "obs:43", grade)
-            .unwrap());
+        assert!(
+            queue
+                .stage_pending_grade("default", "obs:43", grade)
+                .unwrap()
+        );
         queue.save(&live()).unwrap();
         drop(queue);
         drop(store);
@@ -23656,11 +23775,13 @@ mod tests {
         assert_eq!(report.deferred, 1);
         assert_eq!(report.escalated, 0);
         let queue = ReviewQueue::new(&mut store);
-        assert!(queue
-            .find("default", "obs:43")
-            .unwrap()
-            .pending_grade
-            .is_some());
+        assert!(
+            queue
+                .find("default", "obs:43")
+                .unwrap()
+                .pending_grade
+                .is_some()
+        );
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
         let _ = fs::remove_file(&ruleset_path);
@@ -23687,9 +23808,11 @@ mod tests {
         ));
         let mut grade = pending_grade("FIXABLE", "nit");
         grade.finding.borderline = true;
-        assert!(queue
-            .stage_pending_grade("default", "obs:42", grade)
-            .unwrap());
+        assert!(
+            queue
+                .stage_pending_grade("default", "obs:42", grade)
+                .unwrap()
+        );
         queue.save(&live()).unwrap();
         drop(queue);
         drop(store);
@@ -23721,9 +23844,11 @@ mod tests {
         ));
         let mut grade = pending_grade("FIXABLE", "low");
         grade.finding.touches_auth = true;
-        assert!(queue
-            .stage_pending_grade("default", "obs:42", grade)
-            .unwrap());
+        assert!(
+            queue
+                .stage_pending_grade("default", "obs:42", grade)
+                .unwrap()
+        );
         queue.save(&live()).unwrap();
         drop(queue);
         drop(store);
@@ -23760,9 +23885,11 @@ mod tests {
             "someone",
             Some(binding.clone()),
         ));
-        assert!(queue
-            .stage_pending_grade("default", "obs:42", pending_grade("FIXABLE", "low"))
-            .unwrap());
+        assert!(
+            queue
+                .stage_pending_grade("default", "obs:42", pending_grade("FIXABLE", "low"))
+                .unwrap()
+        );
         // A re-discovery with a changed binding clears the grade
         // with the verdict: the grade was for content nobody
         // reviewed.
@@ -23789,32 +23916,36 @@ mod tests {
         ));
         // The grader is recorded with the verdict: an independent
         // FIXABLE carries the OCR run that graded it.
-        assert!(queue
-            .record_verdict(
-                "default",
-                "obs:42",
-                "contributor",
-                "FIXABLE",
-                "ocr",
-                &"a".repeat(64)
-            )
-            .unwrap());
+        assert!(
+            queue
+                .record_verdict(
+                    "default",
+                    "obs:42",
+                    "contributor",
+                    "FIXABLE",
+                    "ocr",
+                    &"a".repeat(64)
+                )
+                .unwrap()
+        );
         let record = queue.find("default", "obs:42").unwrap();
         assert_eq!(record.verdict.as_deref(), Some("FIXABLE"));
         assert_eq!(record.verdict_grader, "ocr");
         assert!(record.hotfix);
         // Re-recording under the same key replaces the verdict
         // and the grader with it.
-        assert!(queue
-            .record_verdict(
-                "default",
-                "obs:42",
-                "contributor",
-                "PASS",
-                "bob",
-                &"a".repeat(64)
-            )
-            .unwrap());
+        assert!(
+            queue
+                .record_verdict(
+                    "default",
+                    "obs:42",
+                    "contributor",
+                    "PASS",
+                    "bob",
+                    &"a".repeat(64)
+                )
+                .unwrap()
+        );
         let record = queue.find("default", "obs:42").unwrap();
         assert_eq!(record.verdict.as_deref(), Some("PASS"));
         assert_eq!(record.verdict_grader, "bob");
@@ -23822,16 +23953,18 @@ mod tests {
         // The refusal is FIXABLE-only: a self-graded PASS is
         // accepted — the grade that carries hotfix membership is
         // the one that must come from an independent grader.
-        assert!(queue
-            .record_verdict(
-                "default",
-                "obs:42",
-                "contributor",
-                "PASS",
-                "someone",
-                &"a".repeat(64)
-            )
-            .unwrap());
+        assert!(
+            queue
+                .record_verdict(
+                    "default",
+                    "obs:42",
+                    "contributor",
+                    "PASS",
+                    "someone",
+                    &"a".repeat(64)
+                )
+                .unwrap()
+        );
         let record = queue.find("default", "obs:42").unwrap();
         assert_eq!(record.verdict.as_deref(), Some("PASS"));
         assert_eq!(record.verdict_grader, "someone");
@@ -23847,30 +23980,34 @@ mod tests {
         queue.upsert(ReviewRecord::new(
             "obs:42", "default", "obs", "bump foo", "someone", None,
         ));
-        assert!(queue
-            .record_verdict(
-                "default",
-                "obs:42",
-                "contributor",
-                "FIXABLE",
-                "ocr",
-                &"a".repeat(64)
-            )
-            .unwrap());
+        assert!(
+            queue
+                .record_verdict(
+                    "default",
+                    "obs:42",
+                    "contributor",
+                    "FIXABLE",
+                    "ocr",
+                    &"a".repeat(64)
+                )
+                .unwrap()
+        );
         assert!(queue.find("default", "obs:42").unwrap().hotfix);
         // A self-graded FIXABLE under the same key is refused,
         // and the earlier verdict stands: the refusal changes
         // nothing, not even the grader.
-        assert!(queue
-            .record_verdict(
-                "default",
-                "obs:42",
-                "contributor",
-                "FIXABLE",
-                "someone",
-                &"a".repeat(64)
-            )
-            .is_err());
+        assert!(
+            queue
+                .record_verdict(
+                    "default",
+                    "obs:42",
+                    "contributor",
+                    "FIXABLE",
+                    "someone",
+                    &"a".repeat(64)
+                )
+                .is_err()
+        );
         let record = queue.find("default", "obs:42").unwrap();
         assert_eq!(record.verdict.as_deref(), Some("FIXABLE"));
         assert_eq!(record.verdict_role, "contributor");
@@ -23979,30 +24116,34 @@ mod tests {
         queue.upsert(ReviewRecord::new(
             "obs:42", "default", "obs", "bump foo", "someone", None,
         ));
-        assert!(queue
-            .record_verdict(
-                "default",
-                "obs:42",
-                "contributor",
-                "FIXABLE",
-                "ocr",
-                &"a".repeat(64)
-            )
-            .unwrap());
+        assert!(
+            queue
+                .record_verdict(
+                    "default",
+                    "obs:42",
+                    "contributor",
+                    "FIXABLE",
+                    "ocr",
+                    &"a".repeat(64)
+                )
+                .unwrap()
+        );
         // The FIXABLE made it a hotfix; the move must drop that too.
         assert!(queue.find("default", "obs:42").unwrap().hotfix);
         // The content moved: the re-derived key differs, so the
         // verdict is refused and the old stamp is dropped.
-        assert!(queue
-            .record_verdict(
-                "default",
-                "obs:42",
-                "contributor",
-                "PASS",
-                "ocr",
-                &"b".repeat(64)
-            )
-            .is_err());
+        assert!(
+            queue
+                .record_verdict(
+                    "default",
+                    "obs:42",
+                    "contributor",
+                    "PASS",
+                    "ocr",
+                    &"b".repeat(64)
+                )
+                .is_err()
+        );
         let record = queue.find("default", "obs:42").unwrap();
         assert_eq!(record.verdict, None);
         assert_eq!(record.verdict_role, "");
@@ -24010,10 +24151,12 @@ mod tests {
         assert_eq!(record.stamp_key, None);
         assert!(!record.hold);
         assert!(!record.hotfix);
-        assert!(record
-            .audit_log
-            .iter()
-            .any(|e| e.contains("stamp key moved")));
+        assert!(
+            record
+                .audit_log
+                .iter()
+                .any(|e| e.contains("stamp key moved"))
+        );
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -24086,16 +24229,18 @@ mod tests {
         ));
         // FIXABLE makes it a hotfix; the binding change must drop
         // the membership with the stamp.
-        assert!(queue
-            .record_verdict(
-                "default",
-                "obs:42",
-                "contributor",
-                "FIXABLE",
-                "ocr",
-                &"a".repeat(64)
-            )
-            .unwrap());
+        assert!(
+            queue
+                .record_verdict(
+                    "default",
+                    "obs:42",
+                    "contributor",
+                    "FIXABLE",
+                    "ocr",
+                    &"a".repeat(64)
+                )
+                .unwrap()
+        );
         assert!(queue.find("default", "obs:42").unwrap().hotfix);
         // A changed binding is a moved key: the stamp goes with
         // the classification.
@@ -24146,16 +24291,18 @@ mod tests {
                 target_commit: None,
             }),
         ));
-        assert!(queue
-            .record_verdict(
-                "default",
-                "obs:42",
-                "contributor",
-                "FIXABLE",
-                "ocr",
-                &"a".repeat(64)
-            )
-            .unwrap());
+        assert!(
+            queue
+                .record_verdict(
+                    "default",
+                    "obs:42",
+                    "contributor",
+                    "FIXABLE",
+                    "ocr",
+                    &"a".repeat(64)
+                )
+                .unwrap()
+        );
         assert!(queue.find("default", "obs:42").unwrap().hotfix);
         queue.upsert(ReviewRecord::new(
             "obs:42",
@@ -24174,10 +24321,12 @@ mod tests {
         assert_eq!(record.verdict.as_deref(), Some("FIXABLE"));
         assert!(record.stamp_key.is_some());
         assert!(record.hotfix);
-        assert!(!record
-            .audit_log
-            .iter()
-            .any(|e| e.contains("binding changed")));
+        assert!(
+            !record
+                .audit_log
+                .iter()
+                .any(|e| e.contains("binding changed"))
+        );
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -24207,16 +24356,18 @@ mod tests {
             "someone",
             Some(binding(Some("targetmd5"))),
         ));
-        assert!(queue
-            .record_verdict(
-                "default",
-                "obs:42",
-                "contributor",
-                "FIXABLE",
-                "ocr",
-                &"a".repeat(64)
-            )
-            .unwrap());
+        assert!(
+            queue
+                .record_verdict(
+                    "default",
+                    "obs:42",
+                    "contributor",
+                    "FIXABLE",
+                    "ocr",
+                    &"a".repeat(64)
+                )
+                .unwrap()
+        );
         assert!(queue.find("default", "obs:42").unwrap().hotfix);
         // A summary upsert carries no pin: the known pin stays,
         // and the classification, verdict, and stamp survive.
@@ -24236,10 +24387,12 @@ mod tests {
         assert_eq!(record.verdict.as_deref(), Some("FIXABLE"));
         assert!(record.stamp_key.is_some());
         assert!(record.hotfix);
-        assert!(!record
-            .audit_log
-            .iter()
-            .any(|e| e.contains("binding changed")));
+        assert!(
+            !record
+                .audit_log
+                .iter()
+                .any(|e| e.contains("binding changed"))
+        );
         // A show read with a different pin is a different
         // request: the verdict graded against the old pin drops.
         queue.upsert(ReviewRecord::new(
@@ -24258,10 +24411,12 @@ mod tests {
         assert_eq!(record.verdict, None);
         assert_eq!(record.stamp_key, None);
         assert!(!record.hotfix);
-        assert!(record
-            .audit_log
-            .iter()
-            .any(|e| e.contains("binding changed")));
+        assert!(
+            record
+                .audit_log
+                .iter()
+                .any(|e| e.contains("binding changed"))
+        );
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -24289,16 +24444,18 @@ mod tests {
                 target_commit: Some("basesha1".to_string()),
             }),
         ));
-        assert!(queue
-            .record_verdict(
-                "default",
-                "gitea:openSUSE/geectl#42",
-                "contributor",
-                "FIXABLE",
-                "ocr",
-                &"a".repeat(64)
-            )
-            .unwrap());
+        assert!(
+            queue
+                .record_verdict(
+                    "default",
+                    "gitea:openSUSE/geectl#42",
+                    "contributor",
+                    "FIXABLE",
+                    "ocr",
+                    &"a".repeat(64)
+                )
+                .unwrap()
+        );
         assert!(
             queue
                 .find("default", "gitea:openSUSE/geectl#42")
@@ -24322,10 +24479,12 @@ mod tests {
         assert_eq!(record.verdict, None);
         assert_eq!(record.stamp_key, None);
         assert!(!record.hotfix);
-        assert!(record
-            .audit_log
-            .iter()
-            .any(|e| e.contains("binding changed")));
+        assert!(
+            record
+                .audit_log
+                .iter()
+                .any(|e| e.contains("binding changed"))
+        );
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -24451,9 +24610,10 @@ mod tests {
         record.review_state = "approved".to_string();
         record.check_state = "success".to_string();
         assert!(q.upsert(record));
-        assert!(q
-            .record_human_decision("default", "github:geckonia/freshcrab#12", "dismissed",)
-            .unwrap());
+        assert!(
+            q.record_human_decision("default", "github:geckonia/freshcrab#12", "dismissed",)
+                .unwrap()
+        );
         let mut fresh = ReviewRecord::new(
             "github:geckonia/freshcrab#12",
             "default",
@@ -24538,9 +24698,10 @@ mod tests {
         record.check_state = "none".to_string();
         record.check_sha = "aaa1111".to_string();
         assert!(q.upsert(record));
-        assert!(q
-            .record_human_decision("default", "github:geckonia/freshcrab#12", "dismissed",)
-            .unwrap());
+        assert!(
+            q.record_human_decision("default", "github:geckonia/freshcrab#12", "dismissed",)
+                .unwrap()
+        );
         let mut fresh = ReviewRecord::new(
             "github:geckonia/freshcrab#12",
             "default",
@@ -24709,8 +24870,8 @@ mod tests {
     }
 
     #[test]
-    fn upsert_demotes_approved_to_asked_pending_when_read_fails_and_listing_reasks_for_human_decided_record(
-    ) {
+    fn upsert_demotes_approved_to_asked_pending_when_read_fails_and_listing_reasks_for_human_decided_record()
+     {
         // The human-decided branch demotes the same way as the
         // normal branch: a team still listed as asked after the
         // approval reads `asked_pending` on a failed read.
@@ -24729,9 +24890,10 @@ mod tests {
         record.review_state = "approved".to_string();
         record.review_sha = "aaa1111".to_string();
         assert!(q.upsert(record));
-        assert!(q
-            .record_human_decision("default", "github:geckonia/freshcrab#12", "dismissed",)
-            .unwrap());
+        assert!(
+            q.record_human_decision("default", "github:geckonia/freshcrab#12", "dismissed",)
+                .unwrap()
+        );
         let mut fresh = ReviewRecord::new(
             "github:geckonia/freshcrab#12",
             "default",
@@ -25297,9 +25459,10 @@ mod tests {
             event_id: Some(1),
         }];
         assert!(q.upsert(record));
-        assert!(q
-            .record_human_decision("default", "github:geckonia/freshcrab#12", "dismissed",)
-            .unwrap());
+        assert!(
+            q.record_human_decision("default", "github:geckonia/freshcrab#12", "dismissed",)
+                .unwrap()
+        );
         let mut fresh = ReviewRecord::new(
             "github:geckonia/freshcrab#12",
             "default",
@@ -25359,9 +25522,11 @@ mod tests {
         record.status = "terminal".to_string();
         queue.upsert(record);
         let key = &"a".repeat(64);
-        assert!(queue
-            .record_verdict("default", "obs:42", "contributor", "FIXABLE", "ocr", key)
-            .unwrap());
+        assert!(
+            queue
+                .record_verdict("default", "obs:42", "contributor", "FIXABLE", "ocr", key)
+                .unwrap()
+        );
         let record = queue.find("default", "obs:42").unwrap();
         assert_eq!(record.verdict.as_deref(), Some("FIXABLE"));
         assert!(record.hotfix);
@@ -25387,9 +25552,11 @@ mod tests {
         queue.upsert(review_record("obs:123"));
         queue.record_self_filed("default", "obs:123", "123", 1000, &live());
         let key = &"a".repeat(64);
-        assert!(queue
-            .record_verdict("default", "obs:123", "contributor", "FIXABLE", "ocr", key)
-            .unwrap());
+        assert!(
+            queue
+                .record_verdict("default", "obs:123", "contributor", "FIXABLE", "ocr", key)
+                .unwrap()
+        );
         assert!(queue.find("default", "obs:123").unwrap().hotfix);
         assert!(
             !queue
@@ -25403,9 +25570,11 @@ mod tests {
         assert_eq!(notify_hotfix_arrivals(&mut store, &live()).unwrap(), 1);
         assert_eq!(client.posted().len(), 2);
         let mut queue = ReviewQueue::new(&mut store);
-        assert!(queue
-            .record_verdict("default", "obs:123", "contributor", "PASS", "ocr", key)
-            .unwrap());
+        assert!(
+            queue
+                .record_verdict("default", "obs:123", "contributor", "PASS", "ocr", key)
+                .unwrap()
+        );
         let record = queue.find("default", "obs:123").unwrap();
         assert!(!record.hotfix);
         assert!(record.cooldown_expired_notified);
@@ -25434,12 +25603,16 @@ mod tests {
         // (plus 24h) is still in the future at verdict time.
         queue.record_self_filed("default", "obs:123", "123", 1_900_000_000, &live());
         let key = &"a".repeat(64);
-        assert!(queue
-            .record_verdict("default", "obs:123", "contributor", "FIXABLE", "ocr", key)
-            .unwrap());
-        assert!(queue
-            .record_verdict("default", "obs:123", "contributor", "PASS", "ocr", key)
-            .unwrap());
+        assert!(
+            queue
+                .record_verdict("default", "obs:123", "contributor", "FIXABLE", "ocr", key)
+                .unwrap()
+        );
+        assert!(
+            queue
+                .record_verdict("default", "obs:123", "contributor", "PASS", "ocr", key)
+                .unwrap()
+        );
         assert!(
             !queue
                 .find("default", "obs:123")
@@ -25478,9 +25651,11 @@ mod tests {
         queue.upsert(review_record("obs:123"));
         queue.record_self_filed("default", "obs:123", "123", 1000, &live());
         let key = &"a".repeat(64);
-        assert!(queue
-            .record_verdict("default", "obs:123", "contributor", "FIXABLE", "ocr", key)
-            .unwrap());
+        assert!(
+            queue
+                .record_verdict("default", "obs:123", "contributor", "FIXABLE", "ocr", key)
+                .unwrap()
+        );
         assert!(queue.find("default", "obs:123").unwrap().hotfix);
         // The sweep takes the store, so save the view first.
         queue.save(&live()).unwrap();
@@ -25489,9 +25664,11 @@ mod tests {
         assert_eq!(client.posted().len(), 2);
         let mut queue = ReviewQueue::new(&mut store);
         let moved = &"b".repeat(64);
-        assert!(queue
-            .record_verdict("default", "obs:123", "contributor", "PASS", "ocr", moved)
-            .is_err());
+        assert!(
+            queue
+                .record_verdict("default", "obs:123", "contributor", "PASS", "ocr", moved)
+                .is_err()
+        );
         let record = queue.find("default", "obs:123").unwrap();
         assert!(!record.hotfix);
         assert!(record.verdict.is_none());
@@ -25519,9 +25696,11 @@ mod tests {
         let key = &"a".repeat(64);
         // The FIXABLE verdict makes the record a hotfix: the
         // sweep notifies once, one post per channel.
-        assert!(queue
-            .record_verdict("default", "obs:42", "contributor", "FIXABLE", "ocr", key)
-            .unwrap());
+        assert!(
+            queue
+                .record_verdict("default", "obs:42", "contributor", "FIXABLE", "ocr", key)
+                .unwrap()
+        );
         // The sweep takes the store, so save the view first.
         queue.save(&live()).unwrap();
         drop(queue);
@@ -25539,9 +25718,11 @@ mod tests {
         }
         // A repeat FIXABLE verdict is not a new arrival: nothing
         // more is posted.
-        assert!(queue
-            .record_verdict("default", "obs:42", "contributor", "FIXABLE", "ocr", key)
-            .unwrap());
+        assert!(
+            queue
+                .record_verdict("default", "obs:42", "contributor", "FIXABLE", "ocr", key)
+                .unwrap()
+        );
         // The sweep takes the store, so save the view first.
         queue.save(&live()).unwrap();
         drop(queue);
@@ -25552,12 +25733,16 @@ mod tests {
         // FIXABLE is a new arrival and notifies again — the
         // arrival count discriminates it even in the same second
         // as the previous arrival.
-        assert!(queue
-            .record_verdict("default", "obs:42", "contributor", "PASS", "ocr", key)
-            .unwrap());
-        assert!(queue
-            .record_verdict("default", "obs:42", "contributor", "FIXABLE", "ocr", key)
-            .unwrap());
+        assert!(
+            queue
+                .record_verdict("default", "obs:42", "contributor", "PASS", "ocr", key)
+                .unwrap()
+        );
+        assert!(
+            queue
+                .record_verdict("default", "obs:42", "contributor", "FIXABLE", "ocr", key)
+                .unwrap()
+        );
         // The sweep takes the store, so save the view first.
         queue.save(&live()).unwrap();
         drop(queue);
@@ -25695,9 +25880,11 @@ mod tests {
         queue.upsert(review_record("obs:123"));
         queue.record_self_filed("default", "obs:123", "123", 1000, &live());
         let key = &"a".repeat(64);
-        assert!(queue
-            .record_verdict("default", "obs:123", "contributor", "FIXABLE", "ocr", key)
-            .unwrap());
+        assert!(
+            queue
+                .record_verdict("default", "obs:123", "contributor", "FIXABLE", "ocr", key)
+                .unwrap()
+        );
         queue.save(&live()).unwrap();
         drop(queue);
         assert_eq!(notify_hotfix_arrivals(&mut store, &live()).unwrap(), 1);
@@ -25942,9 +26129,11 @@ mod tests {
             let mut queue = ReviewQueue::new(&mut store);
             queue.upsert(review_record("obs:123"));
             let key = &"a".repeat(64);
-            assert!(queue
-                .record_verdict("default", "obs:123", "contributor", "FIXABLE", "ocr", key)
-                .unwrap());
+            assert!(
+                queue
+                    .record_verdict("default", "obs:123", "contributor", "FIXABLE", "ocr", key)
+                    .unwrap()
+            );
             queue.save(&live()).unwrap();
         }
         // The sweep notifies once, saves, and posts through the
@@ -25984,9 +26173,11 @@ mod tests {
             let mut queue = ReviewQueue::new(&mut store);
             queue.upsert(review_record("obs:123"));
             let key = &"a".repeat(64);
-            assert!(queue
-                .record_verdict("default", "obs:123", "contributor", "FIXABLE", "ocr", key)
-                .unwrap());
+            assert!(
+                queue
+                    .record_verdict("default", "obs:123", "contributor", "FIXABLE", "ocr", key)
+                    .unwrap()
+            );
             queue.save(&live()).unwrap();
         }
         // No view is held here: the sweep reads the store
@@ -26007,9 +26198,11 @@ mod tests {
             let mut queue = ReviewQueue::new(&mut store);
             queue.upsert(review_record("obs:123"));
             let key = &"a".repeat(64);
-            assert!(queue
-                .record_verdict("default", "obs:123", "contributor", "FIXABLE", "ocr", key)
-                .unwrap());
+            assert!(
+                queue
+                    .record_verdict("default", "obs:123", "contributor", "FIXABLE", "ocr", key)
+                    .unwrap()
+            );
             queue.save(&live()).unwrap();
         }
         // The sweep sees the pending arrival, but dry-run sends
@@ -26040,9 +26233,11 @@ mod tests {
         let mut queue = ReviewQueue::new(&mut store);
         queue.upsert(review_record("obs:123"));
         let key = &"a".repeat(64);
-        assert!(queue
-            .record_verdict("default", "obs:123", "contributor", "FIXABLE", "ocr", key)
-            .unwrap());
+        assert!(
+            queue
+                .record_verdict("default", "obs:123", "contributor", "FIXABLE", "ocr", key)
+                .unwrap()
+        );
         // The sweep takes the store, so save the view first: the
         // disabled sink must see the arrival and still report
         // nothing, not miss it for want of a record.
@@ -26078,9 +26273,11 @@ mod tests {
             let mut queue = ReviewQueue::new(&mut store);
             queue.upsert(review_record("obs:123"));
             let key = &"a".repeat(64);
-            assert!(queue
-                .record_verdict("default", "obs:123", "contributor", "FIXABLE", "ocr", key)
-                .unwrap());
+            assert!(
+                queue
+                    .record_verdict("default", "obs:123", "contributor", "FIXABLE", "ocr", key)
+                    .unwrap()
+            );
             queue.save(&live()).unwrap();
         }
         // Force the save to fail: the queue path becomes a
@@ -26124,9 +26321,11 @@ mod tests {
         let mut queue = ReviewQueue::new(&mut store);
         queue.upsert(review_record("obs:123"));
         let key = &"a".repeat(64);
-        assert!(queue
-            .record_verdict("default", "obs:123", "contributor", "FIXABLE", "ocr", key)
-            .unwrap());
+        assert!(
+            queue
+                .record_verdict("default", "obs:123", "contributor", "FIXABLE", "ocr", key)
+                .unwrap()
+        );
         assert!(queue.mark_terminal("default", "obs:123"));
         queue.save(&live()).unwrap();
         drop(queue);
@@ -26272,9 +26471,11 @@ mod tests {
         assert_eq!(posted.len(), 2);
         assert!(posted[0].1.contains("obs:123 needs human review"));
         assert!(posted[0].1.contains("Update foo by alice"));
-        assert!(posted[0]
-            .1
-            .contains("https://build.opensuse.org/request/show/123"));
+        assert!(
+            posted[0]
+                .1
+                .contains("https://build.opensuse.org/request/show/123")
+        );
         assert!(q.set_classification("default", "obs:123", "mid", "hold", None, "1"));
         q.notifier().flush(&live());
         assert_eq!(client.posted().len(), 2);
@@ -27193,11 +27394,13 @@ mod tests {
         assert!(instance.obs_credentials.is_some());
         assert!(instance.gitea_credentials.is_none());
         assert!(instance.gitea_error.is_some());
-        assert!(instance
-            .gitea_error
-            .as_ref()
-            .unwrap()
-            .contains("unreadable"));
+        assert!(
+            instance
+                .gitea_error
+                .as_ref()
+                .unwrap()
+                .contains("unreadable")
+        );
     }
 
     #[test]
@@ -28318,9 +28521,11 @@ mod tests {
         queue.upsert(bug_record("bugzilla:1234567", "CONFIRMED"));
         let config = test_config();
         let http = FakeHttpClient::new();
-        assert!(discover_bugwarden(&http, &config, &mut queue, &dry(), None)
-            .unwrap()
-            .is_none());
+        assert!(
+            discover_bugwarden(&http, &config, &mut queue, &dry(), None)
+                .unwrap()
+                .is_none()
+        );
         assert!(http.gets().is_empty());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
@@ -29782,24 +29987,28 @@ mod tests {
         pr.reviews = vec![opinion];
         let cache = TeamMembershipCache::new();
         let groups = GroupMembershipCache::new();
-        assert!(holds_asked_review(
-            &source,
-            PullRequestBackend::Gitea,
-            "carol",
-            &cache,
-            &groups,
-            &pr
-        )
-        .unwrap());
-        assert!(holds_asked_review(
-            &source,
-            PullRequestBackend::Gitea,
-            "carol",
-            &cache,
-            &groups,
-            &pr
-        )
-        .unwrap());
+        assert!(
+            holds_asked_review(
+                &source,
+                PullRequestBackend::Gitea,
+                "carol",
+                &cache,
+                &groups,
+                &pr
+            )
+            .unwrap()
+        );
+        assert!(
+            holds_asked_review(
+                &source,
+                PullRequestBackend::Gitea,
+                "carol",
+                &cache,
+                &groups,
+                &pr
+            )
+            .unwrap()
+        );
         assert_eq!(source.team_member_calls(), 1);
     }
 
@@ -29820,24 +30029,28 @@ mod tests {
         pr.reviews = vec![opinion];
         let teams = TeamMembershipCache::new();
         let groups = GroupMembershipCache::new();
-        assert!(holds_asked_review(
-            &source,
-            PullRequestBackend::Obs,
-            "carol",
-            &teams,
-            &groups,
-            &pr
-        )
-        .unwrap());
-        assert!(holds_asked_review(
-            &source,
-            PullRequestBackend::Obs,
-            "carol",
-            &teams,
-            &groups,
-            &pr
-        )
-        .unwrap());
+        assert!(
+            holds_asked_review(
+                &source,
+                PullRequestBackend::Obs,
+                "carol",
+                &teams,
+                &groups,
+                &pr
+            )
+            .unwrap()
+        );
+        assert!(
+            holds_asked_review(
+                &source,
+                PullRequestBackend::Obs,
+                "carol",
+                &teams,
+                &groups,
+                &pr
+            )
+            .unwrap()
+        );
         assert_eq!(source.group_members_calls(), 1);
     }
 
@@ -31832,10 +32045,12 @@ mod tests {
             &GroupMembershipCache::new(),
         );
         assert_eq!(snapshot.author.is_package_maintainer, None);
-        assert!(snapshot
-            .read_errors
-            .iter()
-            .any(|e| e.starts_with("maintainers: ")));
+        assert!(
+            snapshot
+                .read_errors
+                .iter()
+                .any(|e| e.starts_with("maintainers: "))
+        );
         // A group-member author reads as a maintainer: the group
         // grant expands to its members, like discovery proves.
         let group_member = FakeSource::new(vec![])
@@ -31873,10 +32088,12 @@ mod tests {
             &GroupMembershipCache::new(),
         );
         assert_eq!(snapshot.author.is_package_maintainer, None);
-        assert!(snapshot
-            .read_errors
-            .iter()
-            .any(|e| e.starts_with("maintainer group expansion: ")));
+        assert!(
+            snapshot
+                .read_errors
+                .iter()
+                .any(|e| e.starts_with("maintainer group expansion: "))
+        );
     }
 
     #[test]
@@ -32096,10 +32313,12 @@ mod tests {
         assert_eq!(snapshot.build.status, "unknown");
         assert_eq!(snapshot.review.state, "unknown");
         assert_eq!(snapshot.server.status, "unknown");
-        assert!(snapshot
-            .read_errors
-            .iter()
-            .any(|e| e.contains("2 action(s) (submit, add_role)")));
+        assert!(
+            snapshot
+                .read_errors
+                .iter()
+                .any(|e| e.contains("2 action(s) (submit, add_role)"))
+        );
         // The whole snapshot is the early-return unknown for a
         // non-single-submit request, so the validator carries
         // no reason of its own — the action error above is the
@@ -32212,9 +32431,10 @@ mod tests {
             &inputs.target_files,
         );
         assert_eq!(key.len(), 64);
-        assert!(key
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+        assert!(
+            key.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        );
     }
 
     #[test]
@@ -35928,12 +36148,14 @@ mod tests {
         )
         .is_err());
         // Duplicate rule name.
-        assert!(Ruleset::load_text(
-            r#"{"version": "1", "rules": [
+        assert!(
+            Ruleset::load_text(
+                r#"{"version": "1", "rules": [
                 {"name": "x", "when": [], "action": "hold", "message": "m"},
                 {"name": "x", "when": [], "action": "hold", "message": "m"}]}"#
-        )
-        .is_err());
+            )
+            .is_err()
+        );
         // `eq` with an array value.
         assert!(Ruleset::load_text(
             r#"{"version": "1", "rules": [{"name": "x", "when": [{"path": "build.status", "op": "eq", "value": ["green"]}], "action": "hold", "message": "m"}]}"#
@@ -36716,9 +36938,11 @@ mod tests {
             "obs:123", "default", "obs", "bump foo", "someone", None,
         ));
         queue.escalate("default", "obs:123", "No rule covers this.", None, "fp");
-        assert!(queue
-            .record_human_decision("default", "obs:123", "dismissed")
-            .unwrap());
+        assert!(
+            queue
+                .record_human_decision("default", "obs:123", "dismissed")
+                .unwrap()
+        );
         let record = queue.find("default", "obs:123").unwrap();
         assert_eq!(record.status, "terminal");
         assert_eq!(record.human_decision.as_deref(), Some("dismissed"));
@@ -36729,12 +36953,16 @@ mod tests {
             record.escalation_reason.as_deref(),
             Some("No rule covers this.")
         );
-        assert!(!queue
-            .record_human_decision("default", "obs:999", "approved")
-            .unwrap());
-        assert!(queue
-            .record_human_decision("default", "obs:123", "maybe")
-            .is_err());
+        assert!(
+            !queue
+                .record_human_decision("default", "obs:999", "approved")
+                .unwrap()
+        );
+        assert!(
+            queue
+                .record_human_decision("default", "obs:123", "maybe")
+                .is_err()
+        );
         queue.save(&live_run).unwrap();
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
@@ -36772,9 +37000,11 @@ mod tests {
             "obs:123", "default", "obs", "bump foo", "someone", None,
         ));
         assert!(queue.set_grace("default", "obs:123", 606800, "package", "fp1", 2000));
-        assert!(queue
-            .record_human_decision("default", "obs:123", "dismissed")
-            .unwrap());
+        assert!(
+            queue
+                .record_human_decision("default", "obs:123", "dismissed")
+                .unwrap()
+        );
         let record = queue.find("default", "obs:123").unwrap();
         assert_eq!(record.status, "terminal");
         assert!(record.grace_until.is_none());
@@ -36798,19 +37028,21 @@ mod tests {
         queue.upsert(ReviewRecord::new(
             "obs:123", "default", "obs", "bump foo", "someone", None,
         ));
-        assert!(queue
-            .record_approval(
-                "default",
-                "obs:123",
-                ApprovalEvidence {
-                    approver: "alice",
-                    review_id: None,
-                    snapshot: "fp-snapshot",
-                    head: Some("srcmd5"),
-                    at: Some("2026-12-06T10:00:00Z"),
-                },
-            )
-            .unwrap());
+        assert!(
+            queue
+                .record_approval(
+                    "default",
+                    "obs:123",
+                    ApprovalEvidence {
+                        approver: "alice",
+                        review_id: None,
+                        snapshot: "fp-snapshot",
+                        head: Some("srcmd5"),
+                        at: Some("2026-12-06T10:00:00Z"),
+                    },
+                )
+                .unwrap()
+        );
         let record = queue.find("default", "obs:123").unwrap();
         assert_ne!(record.status, "terminal");
         assert_eq!(record.approval_approver.as_deref(), Some("alice"));
@@ -36829,50 +37061,56 @@ mod tests {
         assert!(record.approval_head.is_none());
         assert!(record.approval_at.is_none());
         // A missing head is stored as None, never Some("").
-        assert!(queue
-            .record_approval(
-                "default",
-                "obs:123",
-                ApprovalEvidence {
-                    approver: "alice",
-                    review_id: None,
-                    snapshot: "fp-snapshot",
-                    head: None,
-                    at: None,
-                },
-            )
-            .unwrap());
+        assert!(
+            queue
+                .record_approval(
+                    "default",
+                    "obs:123",
+                    ApprovalEvidence {
+                        approver: "alice",
+                        review_id: None,
+                        snapshot: "fp-snapshot",
+                        head: None,
+                        at: None,
+                    },
+                )
+                .unwrap()
+        );
         let record = queue.find("default", "obs:123").unwrap();
         assert_eq!(record.approval_head, None);
         // A supplied review-event id is recorded.
-        assert!(queue
-            .record_approval(
-                "default",
-                "obs:123",
-                ApprovalEvidence {
-                    approver: "alice",
-                    review_id: Some("987654"),
-                    snapshot: "fp-snapshot",
-                    head: Some("srcmd5"),
-                    at: Some("2026-12-06T10:00:00Z"),
-                },
-            )
-            .unwrap());
+        assert!(
+            queue
+                .record_approval(
+                    "default",
+                    "obs:123",
+                    ApprovalEvidence {
+                        approver: "alice",
+                        review_id: Some("987654"),
+                        snapshot: "fp-snapshot",
+                        head: Some("srcmd5"),
+                        at: Some("2026-12-06T10:00:00Z"),
+                    },
+                )
+                .unwrap()
+        );
         let record = queue.find("default", "obs:123").unwrap();
         assert_eq!(record.approval_review_id.as_deref(), Some("987654"));
-        assert!(!queue
-            .record_approval(
-                "default",
-                "obs:999",
-                ApprovalEvidence {
-                    approver: "alice",
-                    review_id: None,
-                    snapshot: "fp-snapshot",
-                    head: Some("srcmd5"),
-                    at: None,
-                },
-            )
-            .unwrap());
+        assert!(
+            !queue
+                .record_approval(
+                    "default",
+                    "obs:999",
+                    ApprovalEvidence {
+                        approver: "alice",
+                        review_id: None,
+                        snapshot: "fp-snapshot",
+                        head: Some("srcmd5"),
+                        at: None,
+                    },
+                )
+                .unwrap()
+        );
         queue.save(&live_run).unwrap();
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
@@ -37299,14 +37537,16 @@ mod tests {
         );
         moved.target.commit = Some("othertargetmd5".to_string());
         let source = FakeSource::new(vec![]).with_show("obs:123", Ok(moved));
-        assert!(recheck_open_binding(
-            &source,
-            &pinned,
-            &reference,
-            "default",
-            RecheckContext::First,
-        )
-        .is_err());
+        assert!(
+            recheck_open_binding(
+                &source,
+                &pinned,
+                &reference,
+                "default",
+                RecheckContext::First,
+            )
+            .is_err()
+        );
         // A moved source commit is a different request too.
         let mut moved_source = fake_pr(
             PullRequestRef::Obs(123),
@@ -37316,14 +37556,16 @@ mod tests {
         );
         moved_source.source.commit = Some("newsrcmd5".to_string());
         let source = FakeSource::new(vec![]).with_show("obs:123", Ok(moved_source));
-        assert!(recheck_open_binding(
-            &source,
-            &record,
-            &reference,
-            "default",
-            RecheckContext::First,
-        )
-        .is_err());
+        assert!(
+            recheck_open_binding(
+                &source,
+                &record,
+                &reference,
+                "default",
+                RecheckContext::First,
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -37971,9 +38213,11 @@ mod tests {
         {
             let mut store = Queue::open(&path).unwrap();
             let mut queue = ReviewQueue::new(&mut store);
-            assert!(queue
-                .record_human_decision("default", "obs:124", "approved")
-                .unwrap());
+            assert!(
+                queue
+                    .record_human_decision("default", "obs:124", "approved")
+                    .unwrap()
+            );
             queue.save(&live_run).unwrap();
         }
         assert!({
@@ -40038,11 +40282,13 @@ mod tests {
         // accept arm records it -- but the run crashed before
         // `set_grace`, so the record carries no grace at all.
         assert!(queue.record_action("default", "obs:123", "comment", "200", "fp0"));
-        assert!(queue
-            .find("default", "obs:123")
-            .unwrap()
-            .grace_fingerprint
-            .is_none());
+        assert!(
+            queue
+                .find("default", "obs:123")
+                .unwrap()
+                .grace_fingerprint
+                .is_none()
+        );
         let server_comment = ReviewComment {
             id: 200,
             author: "freshcrab".to_string(),
@@ -40341,10 +40587,12 @@ mod tests {
             FOLLOW_UP_GRACE_STARTED
         ));
         let record = queue.find("default", "obs:123").unwrap();
-        assert!(record
-            .audit_log
-            .iter()
-            .any(|line| line.contains(&format!("grace started ({fingerprint},"))));
+        assert!(
+            record
+                .audit_log
+                .iter()
+                .any(|line| line.contains(&format!("grace started ({fingerprint},")))
+        );
         assert_eq!(record.grace_seeds, vec![fingerprint.clone()]);
         queue.save(&live_run).unwrap();
         let _ = fs::remove_file(&path);
@@ -41202,11 +41450,13 @@ mod tests {
         queue.save(&live_run).unwrap();
         // The merge marks the record terminal, as refresh does.
         assert!(queue.mark_terminal("default", "obs:123"));
-        assert!(queue
-            .find("default", "obs:123")
-            .unwrap()
-            .grace_fingerprint
-            .is_none());
+        assert!(
+            queue
+                .find("default", "obs:123")
+                .unwrap()
+                .grace_fingerprint
+                .is_none()
+        );
         let server_comment = ReviewComment {
             id: 200,
             author: "freshcrab".to_string(),
@@ -41778,9 +42028,11 @@ mod tests {
         let mut queue = ReviewQueue::new(&mut store);
         // Another executor holds the record: the stage skips it,
         // never steals the lock, and posts nothing.
-        assert!(queue
-            .lock_record("default", "obs:123", "other", 1000, &live_run)
-            .unwrap());
+        assert!(
+            queue
+                .lock_record("default", "obs:123", "other", 1000, &live_run)
+                .unwrap()
+        );
         let report = comment_on(
             &source,
             PullRequestBackend::Obs,
@@ -41849,9 +42101,11 @@ mod tests {
         // (held over an hour, no progress for over half an hour):
         // the pipeline reclaim drops it before the stages, then
         // the arm acts on the record.
-        assert!(queue
-            .lock_record("default", "obs:123", "other", 100, &live_run)
-            .unwrap());
+        assert!(
+            queue
+                .lock_record("default", "obs:123", "other", 100, &live_run)
+                .unwrap()
+        );
         // The reclaim runs in the pipeline before the stages (see
         // `reclaim_for_cycle`): the stale lock is dropped there,
         // so the arm can take the record.
@@ -42870,14 +43124,16 @@ mod tests {
             )
             .with_group_list(vec!["team".to_string()])
             .with_group_members("team", Ok(vec!["carol".to_string()]));
-        assert!(resolve_grace_tier(
-            ForgeKind::Obs,
-            &source,
-            &snapshot,
-            &GracePeriods::default(),
-            &mut GroupMemberships::new(&source)
-        )
-        .is_err());
+        assert!(
+            resolve_grace_tier(
+                ForgeKind::Obs,
+                &source,
+                &snapshot,
+                &GracePeriods::default(),
+                &mut GroupMemberships::new(&source)
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -42967,14 +43223,16 @@ mod tests {
             .with_group_list(vec!["team".to_string(), "devs".to_string()])
             .with_group_members("team", Ok(vec!["mallory".to_string()]))
             .with_group_members("devs", Ok(vec!["team".to_string(), "carol".to_string()]));
-        assert!(resolve_grace_tier(
-            ForgeKind::Obs,
-            &source,
-            &snapshot,
-            &GracePeriods::default(),
-            &mut GroupMemberships::new(&source)
-        )
-        .is_err());
+        assert!(
+            resolve_grace_tier(
+                ForgeKind::Obs,
+                &source,
+                &snapshot,
+                &GracePeriods::default(),
+                &mut GroupMemberships::new(&source)
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -43662,10 +43920,12 @@ mod tests {
         assert!(record.grace_until.is_none());
         assert!(record.grace_tier.is_none());
         assert!(record.grace_fingerprint.is_none());
-        assert!(record
-            .audit_log
-            .iter()
-            .any(|l| l.contains("binding changed; grace dropped")));
+        assert!(
+            record
+                .audit_log
+                .iter()
+                .any(|l| l.contains("binding changed; grace dropped"))
+        );
         queue.save(&live_run).unwrap();
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
@@ -43694,10 +43954,12 @@ mod tests {
         let record = queue.find("default", "obs:123").unwrap();
         assert_eq!(record.validator_refusal_rule, None);
         assert_eq!(record.validator_refusal_count, 0);
-        assert!(record
-            .audit_log
-            .iter()
-            .any(|l| l.contains("binding changed; validator refusal streak dropped")));
+        assert!(
+            record
+                .audit_log
+                .iter()
+                .any(|l| l.contains("binding changed; validator refusal streak dropped"))
+        );
         queue.save(&live_run).unwrap();
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
@@ -43730,10 +43992,12 @@ mod tests {
         assert!(record.grace_until.is_none());
         assert!(record.grace_tier.is_none());
         assert!(record.grace_fingerprint.is_none());
-        assert!(record
-            .audit_log
-            .iter()
-            .any(|l| l.contains("classification left accept-trivial; grace dropped")));
+        assert!(
+            record
+                .audit_log
+                .iter()
+                .any(|l| l.contains("classification left accept-trivial; grace dropped"))
+        );
         queue.save(&live_run).unwrap();
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
@@ -43924,10 +44188,12 @@ mod tests {
         assert_eq!(report.skipped_adopted, 0);
         assert_eq!(report.graces_started, 1);
         assert_eq!(source.posted().len(), 1);
-        assert!(source.posted()[0]
-            .1
-            .body
-            .contains("grace: the owner has 7 days (package maintainer)"));
+        assert!(
+            source.posted()[0]
+                .1
+                .body
+                .contains("grace: the owner has 7 days (package maintainer)")
+        );
         let record = queue.find("default", "obs:123").unwrap();
         assert_eq!(record.grace_tier.as_deref(), Some("package"));
         queue.save(&live_run).unwrap();
@@ -43962,10 +44228,12 @@ mod tests {
         assert_eq!(report.posted, 1);
         assert_eq!(report.graces_started, 1);
         assert_eq!(source.posted().len(), 1);
-        assert!(source.posted()[0]
-            .1
-            .body
-            .contains("grace: the owner has 7 days (package maintainer)"));
+        assert!(
+            source.posted()[0]
+                .1
+                .body
+                .contains("grace: the owner has 7 days (package maintainer)")
+        );
         let record = queue.find("default", "obs:123").unwrap();
         assert_eq!(record.status, "actioned");
         assert_eq!(record.action_history.len(), 1);
@@ -44202,10 +44470,12 @@ mod tests {
         );
         assert_eq!(report.posted, 1);
         assert_eq!(report.graces_started, 1);
-        assert!(source.posted()[0]
-            .1
-            .body
-            .contains("grace: the owner has 1 day (factory maintainer)"));
+        assert!(
+            source.posted()[0]
+                .1
+                .body
+                .contains("grace: the owner has 1 day (factory maintainer)")
+        );
         let record = queue.find("default", "obs:123").unwrap();
         assert_eq!(record.grace_tier.as_deref(), Some("factory"));
         assert_eq!(record.grace_until.as_deref(), Some("87400"));
@@ -44240,10 +44510,12 @@ mod tests {
         );
         assert_eq!(report.posted, 1);
         assert_eq!(report.graces_started, 1);
-        assert!(source.posted()[0]
-            .1
-            .body
-            .contains("grace: the owner has 3 days (project maintainer)"));
+        assert!(
+            source.posted()[0]
+                .1
+                .body
+                .contains("grace: the owner has 3 days (project maintainer)")
+        );
         let record = queue.find("default", "obs:123").unwrap();
         assert_eq!(record.grace_tier.as_deref(), Some("project"));
         assert_eq!(record.grace_until.as_deref(), Some("260200"));
@@ -44278,10 +44550,12 @@ mod tests {
         );
         assert_eq!(report.posted, 1);
         assert_eq!(report.graces_started, 1);
-        assert!(source.posted()[0]
-            .1
-            .body
-            .contains("grace: the owner has 3 days (project maintainer)"));
+        assert!(
+            source.posted()[0]
+                .1
+                .body
+                .contains("grace: the owner has 3 days (project maintainer)")
+        );
         let record = queue.find("default", "obs:123").unwrap();
         assert_eq!(record.grace_tier.as_deref(), Some("project"));
         assert_eq!(record.grace_until.as_deref(), Some("260200"));
@@ -44320,10 +44594,12 @@ mod tests {
         );
         assert_eq!(report.posted, 1);
         assert_eq!(report.graces_started, 1);
-        assert!(source.posted()[0]
-            .1
-            .body
-            .contains("grace: the owner has 7 days (package maintainer)"));
+        assert!(
+            source.posted()[0]
+                .1
+                .body
+                .contains("grace: the owner has 7 days (package maintainer)")
+        );
         let record = queue.find("default", "obs:123").unwrap();
         assert_eq!(record.grace_tier.as_deref(), Some("package"));
         assert_eq!(record.grace_until.as_deref(), Some("605800"));
@@ -44377,8 +44653,8 @@ mod tests {
     }
 
     #[test]
-    fn accept_trivial_on_starts_project_grace_when_the_package_maintainer_is_a_project_group_member(
-    ) {
+    fn accept_trivial_on_starts_project_grace_when_the_package_maintainer_is_a_project_group_member()
+     {
         // The package maintainer `alice` holds the project role
         // only through the group `team`: the expansion proves the
         // membership, so the tier is project, not package.
@@ -44408,10 +44684,12 @@ mod tests {
         );
         assert_eq!(report.posted, 1);
         assert_eq!(report.graces_started, 1);
-        assert!(source.posted()[0]
-            .1
-            .body
-            .contains("grace: the owner has 3 days (project maintainer)"));
+        assert!(
+            source.posted()[0]
+                .1
+                .body
+                .contains("grace: the owner has 3 days (project maintainer)")
+        );
         let record = queue.find("default", "obs:123").unwrap();
         assert_eq!(record.grace_tier.as_deref(), Some("project"));
         assert_eq!(record.grace_until.as_deref(), Some("260200"));
@@ -44454,10 +44732,12 @@ mod tests {
         assert_eq!(report.posted, 1);
         assert_eq!(report.graces_started, 1);
         assert_eq!(report.skipped_other, 0);
-        assert!(source.posted()[0]
-            .1
-            .body
-            .contains("grace: the owner has 1 day (factory maintainer)"));
+        assert!(
+            source.posted()[0]
+                .1
+                .body
+                .contains("grace: the owner has 1 day (factory maintainer)")
+        );
         let record = queue.find("default", "obs:123").unwrap();
         assert_eq!(record.grace_tier.as_deref(), Some("factory"));
         assert_eq!(record.grace_until.as_deref(), Some("87400"));
@@ -44706,15 +44986,17 @@ mod tests {
         {
             let mut store = Queue::open(&path).unwrap();
             let mut queue = ReviewQueue::new(&mut store);
-            assert!(queue
-                .lock_record(
-                    "default",
-                    "obs:123",
-                    REVIEWER_EXECUTOR,
-                    FOLLOW_UP_NOW,
-                    &live_run
-                )
-                .unwrap());
+            assert!(
+                queue
+                    .lock_record(
+                        "default",
+                        "obs:123",
+                        REVIEWER_EXECUTOR,
+                        FOLLOW_UP_NOW,
+                        &live_run
+                    )
+                    .unwrap()
+            );
             assert!(queue.record_action_intent(
                 "default",
                 "obs:123",
@@ -45197,11 +45479,13 @@ mod tests {
         assert_eq!(report.followed_up, 0);
         let record = queue.find("default", &reference.to_string()).unwrap();
         assert_eq!(record.status, "escalated");
-        assert!(record
-            .escalation_reason
-            .as_deref()
-            .unwrap()
-            .contains("Gitea"));
+        assert!(
+            record
+                .escalation_reason
+                .as_deref()
+                .unwrap()
+                .contains("Gitea")
+        );
         queue.save(&live_run).unwrap();
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
@@ -45698,11 +45982,13 @@ mod tests {
         assert_eq!(report.followed_up, 0);
         let record = queue.find("default", "obs:123").unwrap();
         assert_eq!(record.status, "escalated");
-        assert!(record
-            .escalation_reason
-            .as_deref()
-            .unwrap()
-            .contains("cannot parse the source revision"));
+        assert!(
+            record
+                .escalation_reason
+                .as_deref()
+                .unwrap()
+                .contains("cannot parse the source revision")
+        );
         queue.save(&live_run).unwrap();
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
@@ -45720,9 +46006,11 @@ mod tests {
         {
             let mut store = Queue::open(&path).unwrap();
             let mut queue = ReviewQueue::new(&mut store);
-            assert!(queue
-                .lock_record("default", "obs:123", REVIEWER_EXECUTOR, 1000, &live_run)
-                .unwrap());
+            assert!(
+                queue
+                    .lock_record("default", "obs:123", REVIEWER_EXECUTOR, 1000, &live_run)
+                    .unwrap()
+            );
             assert!(queue.record_action_intent(
                 "default",
                 "obs:123",
@@ -45765,11 +46053,13 @@ mod tests {
         assert_eq!(report.planned, 0);
         let record = queue.find("default", "obs:123").unwrap();
         assert_eq!(record.status, "escalated");
-        assert!(record
-            .escalation_reason
-            .as_deref()
-            .unwrap()
-            .contains("follow-up write on obs:123"));
+        assert!(
+            record
+                .escalation_reason
+                .as_deref()
+                .unwrap()
+                .contains("follow-up write on obs:123")
+        );
         // The escalation consumed the intent: a later run never
         // re-escalates over it.
         assert_eq!(queue.action_intent("default", "obs:123"), None);
@@ -46063,13 +46353,15 @@ mod tests {
             FOLLOW_UP_STALE_AT,
         )]);
         let review = review_state(&pr);
-        assert!(select_fresh_approval(
-            &review,
-            "user freshcrab",
-            Some(FOLLOW_UP_GRACE_STARTED),
-            FOLLOW_UP_NOW,
-        )
-        .is_none());
+        assert!(
+            select_fresh_approval(
+                &review,
+                "user freshcrab",
+                Some(FOLLOW_UP_GRACE_STARTED),
+                FOLLOW_UP_NOW,
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -46228,18 +46520,20 @@ mod tests {
         )
         .unwrap();
         let rev = RevisionSpec::parse("0123456789abcdef0123456789abcdef").unwrap();
-        assert!(check_follow_up_file_sizes(
-            &client,
-            "home:alice",
-            "foo",
-            &rev,
-            &[
-                "foo.changes".to_string(),
-                "bar.changes".to_string(),
-                "missing.changes".to_string(),
-            ],
-        )
-        .is_ok());
+        assert!(
+            check_follow_up_file_sizes(
+                &client,
+                "home:alice",
+                "foo",
+                &rev,
+                &[
+                    "foo.changes".to_string(),
+                    "bar.changes".to_string(),
+                    "missing.changes".to_string(),
+                ],
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -46585,11 +46879,13 @@ mod tests {
         assert!(source.posted().is_empty());
         let record = queue.find("default", &reference.to_string()).unwrap();
         assert_eq!(record.status, "escalated");
-        assert!(record
-            .escalation_reason
-            .as_deref()
-            .unwrap()
-            .contains("Gitea"));
+        assert!(
+            record
+                .escalation_reason
+                .as_deref()
+                .unwrap()
+                .contains("Gitea")
+        );
         assert!(record.grace_until.is_none());
         queue.save(&live_run).unwrap();
         let _ = fs::remove_file(&path);
@@ -47448,9 +47744,11 @@ mod tests {
         let mut queue = ReviewQueue::new(&mut store);
         // Another executor holds the record: the stage skips it,
         // never steals the lock, and requests nothing.
-        assert!(queue
-            .lock_record("default", "obs:123", "other", 1000, &live_run)
-            .unwrap());
+        assert!(
+            queue
+                .lock_record("default", "obs:123", "other", 1000, &live_run)
+                .unwrap()
+        );
         let report = request_changes_on(
             &source,
             PullRequestBackend::Obs,
@@ -48733,11 +49031,13 @@ mod tests {
         let record = queue.find("default", "obs:123").unwrap();
         assert!(record.action_history.is_empty());
         assert_eq!(record.status, "escalated");
-        assert!(record
-            .escalation_reason
-            .as_deref()
-            .unwrap()
-            .contains("post-read"));
+        assert!(
+            record
+                .escalation_reason
+                .as_deref()
+                .unwrap()
+                .contains("post-read")
+        );
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -50301,14 +50601,18 @@ mod tests {
             ));
             fingerprint
         };
-        assert!(queue
-            .find("default", "obs:123")
-            .unwrap()
-            .testing_review_approved());
-        assert!(queue
-            .find("default", "obs:123")
-            .unwrap()
-            .answers_forward_decision("foo", &fingerprint));
+        assert!(
+            queue
+                .find("default", "obs:123")
+                .unwrap()
+                .testing_review_approved()
+        );
+        assert!(
+            queue
+                .find("default", "obs:123")
+                .unwrap()
+                .answers_forward_decision("foo", &fingerprint)
+        );
         // The detail read learns the target pin: the approval
         // still answers the forward — the pin merge means the
         // learn is no reset.
@@ -50320,10 +50624,12 @@ mod tests {
         let record = queue.find("default", "obs:123").unwrap();
         assert!(record.testing_review_approved());
         assert!(record.answers_forward_decision("foo", &fingerprint));
-        assert!(!record
-            .audit_log
-            .iter()
-            .any(|e| e.contains("binding changed")));
+        assert!(
+            !record
+                .audit_log
+                .iter()
+                .any(|e| e.contains("binding changed"))
+        );
         // A refusal recorded under the same fingerprint holds
         // across the pin learn too.
         {
@@ -50336,10 +50642,12 @@ mod tests {
                 None,
             ));
         }
-        assert!(queue
-            .find("default", "obs:123")
-            .unwrap()
-            .testing_review_declined());
+        assert!(
+            queue
+                .find("default", "obs:123")
+                .unwrap()
+                .testing_review_declined()
+        );
         // A moved pin is a different forward: the move goes
         // through the upsert reset, which drops the recorded
         // decision — and the hold stays, so the new forward is
@@ -50350,14 +50658,18 @@ mod tests {
         record.binding = Some(moved);
         queue.upsert(record);
         let record = queue.find("default", "obs:123").unwrap();
-        assert!(record
-            .audit_log
-            .iter()
-            .any(|e| e.contains("binding changed")));
-        assert!(record
-            .audit_log
-            .iter()
-            .any(|e| { e.contains("binding changed; testing-review decision dropped") }));
+        assert!(
+            record
+                .audit_log
+                .iter()
+                .any(|e| e.contains("binding changed"))
+        );
+        assert!(
+            record
+                .audit_log
+                .iter()
+                .any(|e| { e.contains("binding changed; testing-review decision dropped") })
+        );
         assert!(record.testing_review_decision.is_none());
         assert!(!record.testing_review_approved());
         assert!(!record.testing_review_declined());
@@ -50374,10 +50686,12 @@ mod tests {
             record.signal_snapshot = Some(serde_json::to_value(base_snapshot()).unwrap());
             record.ruleset_version = Some("1".to_string());
         }
-        assert!(!queue
-            .find("default", "obs:123")
-            .unwrap()
-            .testing_review_approved());
+        assert!(
+            !queue
+                .find("default", "obs:123")
+                .unwrap()
+                .testing_review_approved()
+        );
         // The twin really does match: re-recording the old
         // decision releases the forward — that is the learn rule,
         // and why the reset's decision drop (not the fingerprint)
@@ -50392,10 +50706,12 @@ mod tests {
                 None,
             ));
         }
-        assert!(queue
-            .find("default", "obs:123")
-            .unwrap()
-            .testing_review_approved());
+        assert!(
+            queue
+                .find("default", "obs:123")
+                .unwrap()
+                .testing_review_approved()
+        );
         // A decline recorded for the new forward is dropped by
         // the next move the same way: the decision slot goes with
         // the binding, whatever its value.
@@ -50414,10 +50730,12 @@ mod tests {
                 None,
             ));
         }
-        assert!(queue
-            .find("default", "obs:123")
-            .unwrap()
-            .testing_review_declined());
+        assert!(
+            queue
+                .find("default", "obs:123")
+                .unwrap()
+                .testing_review_declined()
+        );
         let mut moved_again = pinless.clone();
         moved_again.target_commit = Some("thirdmd5".to_string());
         let mut record = review_record("obs:123");
@@ -50432,10 +50750,12 @@ mod tests {
             record.signal_snapshot = Some(serde_json::to_value(base_snapshot()).unwrap());
             record.ruleset_version = Some("1".to_string());
         }
-        assert!(!queue
-            .find("default", "obs:123")
-            .unwrap()
-            .testing_review_declined());
+        assert!(
+            !queue
+                .find("default", "obs:123")
+                .unwrap()
+                .testing_review_declined()
+        );
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -50680,10 +51000,11 @@ mod tests {
                 None,
             ));
         }
-        assert!(q
-            .find("default", "obs:123")
-            .unwrap()
-            .testing_review_approved());
+        assert!(
+            q.find("default", "obs:123")
+                .unwrap()
+                .testing_review_approved()
+        );
         // The alias rebounds to another URL, and the target pin
         // moved with it: the fresh record carries no snapshot or
         // ruleset version yet.
@@ -50697,14 +51018,18 @@ mod tests {
         assert!(record.testing_held);
         assert!(record.testing_review_decision.is_none());
         assert!(!record.testing_review_approved());
-        assert!(record
-            .audit_log
-            .iter()
-            .any(|e| e.contains("instance alias rebound")));
-        assert!(record
-            .audit_log
-            .iter()
-            .any(|e| { e.contains("instance alias rebound; testing-review decision dropped") }));
+        assert!(
+            record
+                .audit_log
+                .iter()
+                .any(|e| e.contains("instance alias rebound"))
+        );
+        assert!(
+            record
+                .audit_log
+                .iter()
+                .any(|e| { e.contains("instance alias rebound; testing-review decision dropped") })
+        );
         // Classification re-supplies the snapshot and re-derives
         // the ruleset version: a fingerprint exists again, and
         // still nothing answers it, because the decision is gone.
@@ -50731,10 +51056,11 @@ mod tests {
                 None,
             ));
         }
-        assert!(q
-            .find("default", "obs:123")
-            .unwrap()
-            .testing_review_approved());
+        assert!(
+            q.find("default", "obs:123")
+                .unwrap()
+                .testing_review_approved()
+        );
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -50978,10 +51304,12 @@ mod tests {
         // The attempt was earned on the old content: the new
         // binding starts un-attempted.
         assert_eq!(record.attempts, 0);
-        assert!(record
-            .audit_log
-            .iter()
-            .any(|l| l.contains("binding changed; lock dropped")));
+        assert!(
+            record
+                .audit_log
+                .iter()
+                .any(|l| l.contains("binding changed; lock dropped"))
+        );
         // The intent belonged to the old binding's write: it goes
         // with the lock, so it never escalates a follow-up on the
         // new binding.
@@ -51048,9 +51376,10 @@ mod tests {
         let mut q = ReviewQueue::new(&mut store);
         q.upsert(review_record("obs:123"));
         assert!(q.mark_terminal("default", "obs:123"));
-        assert!(q
-            .lock_record("default", "obs:123", "worker-1", 1000, &live())
-            .is_err());
+        assert!(
+            q.lock_record("default", "obs:123", "worker-1", 1000, &live())
+                .is_err()
+        );
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -51077,9 +51406,10 @@ mod tests {
         q.upsert(record.clone());
         q.record_self_filed("default", "obs:123", "123", 1000, &live());
         let key = &"a".repeat(64);
-        assert!(q
-            .record_verdict("default", "obs:123", "contributor", "FIXABLE", "ocr", key)
-            .unwrap());
+        assert!(
+            q.record_verdict("default", "obs:123", "contributor", "FIXABLE", "ocr", key)
+                .unwrap()
+        );
         assert!(q.find("default", "obs:123").unwrap().hotfix);
         // The sweep takes the store, so save the view first.
         q.save(&live()).unwrap();
@@ -51120,9 +51450,10 @@ mod tests {
         q.upsert(record);
         q.record_self_filed("default", "obs:123", "123", 1000, &live());
         let key = &"a".repeat(64);
-        assert!(q
-            .record_verdict("default", "obs:123", "contributor", "FIXABLE", "ocr", key)
-            .unwrap());
+        assert!(
+            q.record_verdict("default", "obs:123", "contributor", "FIXABLE", "ocr", key)
+                .unwrap()
+        );
         assert!(q.find("default", "obs:123").unwrap().hotfix);
         // The sweep takes the store, so save the view first.
         q.save(&live()).unwrap();
@@ -51159,9 +51490,10 @@ mod tests {
         q.upsert(review_record("obs:123"));
         assert!(q.mark_terminal("default", "obs:123"));
         let key = &"a".repeat(64);
-        assert!(q
-            .record_verdict("default", "obs:123", "contributor", "FIXABLE", "ocr", key)
-            .unwrap());
+        assert!(
+            q.record_verdict("default", "obs:123", "contributor", "FIXABLE", "ocr", key)
+                .unwrap()
+        );
         assert!(q.find("default", "obs:123").unwrap().hotfix);
         q.notifier().flush(&live());
         assert!(client.posted().is_empty());
@@ -51171,9 +51503,10 @@ mod tests {
         let record = q.find("default", "obs:123").unwrap();
         assert_eq!(record.status, "open");
         assert!(!record.hotfix);
-        assert!(q
-            .record_verdict("default", "obs:123", "contributor", "FIXABLE", "ocr", key)
-            .unwrap());
+        assert!(
+            q.record_verdict("default", "obs:123", "contributor", "FIXABLE", "ocr", key)
+                .unwrap()
+        );
         // The sweep takes the store, so save the view first.
         q.save(&live()).unwrap();
         drop(q);
@@ -51199,9 +51532,10 @@ mod tests {
         q.record_self_filed("default", "obs:123", "123", 1000, &live());
         assert!(q.mark_terminal("default", "obs:123"));
         let key = &"a".repeat(64);
-        assert!(q
-            .record_verdict("default", "obs:123", "contributor", "FIXABLE", "ocr", key)
-            .unwrap());
+        assert!(
+            q.record_verdict("default", "obs:123", "contributor", "FIXABLE", "ocr", key)
+                .unwrap()
+        );
         assert!(q.find("default", "obs:123").unwrap().hotfix);
         q.notifier().flush(&live());
         assert!(client.posted().is_empty());
@@ -51244,9 +51578,10 @@ mod tests {
         q.upsert(review_record("obs:123"));
         q.record_self_filed("default", "obs:123", "123", 1000, &live());
         let key = &"a".repeat(64);
-        assert!(q
-            .record_verdict("default", "obs:123", "contributor", "FIXABLE", "ocr", key)
-            .unwrap());
+        assert!(
+            q.record_verdict("default", "obs:123", "contributor", "FIXABLE", "ocr", key)
+                .unwrap()
+        );
         let record = q.find("default", "obs:123").unwrap();
         assert!(record.hotfix);
         // The arrival is recorded while the record is open.
@@ -51308,10 +51643,12 @@ mod tests {
         assert_eq!(record.cooldown_until.as_deref(), Some("87400"));
         assert!(record.cooldown_expired_notified);
         assert!(ReviewQueue::cooldown_active(record, 1000));
-        assert!(record
-            .audit_log
-            .iter()
-            .any(|l| l.contains("cooldown carried across the rebind")));
+        assert!(
+            record
+                .audit_log
+                .iter()
+                .any(|l| l.contains("cooldown carried across the rebind"))
+        );
         assert!(record.human_decision.is_none());
         assert_eq!(record.status, "open");
         // The carried marker still suppresses a re-emit for the
@@ -51508,9 +51845,10 @@ mod tests {
             .unwrap();
         q.record_action_intent("default", "obs:123", "file SR 1 for obs:123", &live());
         let dry_run = dry();
-        assert!(!q
-            .lock_record("default", "obs:124", "worker-2", 1000, &dry_run)
-            .unwrap());
+        assert!(
+            !q.lock_record("default", "obs:124", "worker-2", 1000, &dry_run)
+                .unwrap()
+        );
         assert!(!q.heartbeat_record(
             "default",
             "obs:123",
@@ -51936,15 +52274,16 @@ mod tests {
             gate_stamp_tree: None,
             pending_filing: false,
         };
-        assert!(q
-            .heartbeat_by_reference(
+        assert!(
+            q.heartbeat_by_reference(
                 "obs:123",
                 Some("build".to_string()),
                 progress.clone(),
                 2000,
                 &live()
             )
-            .unwrap());
+            .unwrap()
+        );
         let lock = q.find("default", "obs:123").unwrap().lock.clone().unwrap();
         assert_eq!(lock.step.as_deref(), Some("build"));
         assert_eq!(lock.progress, progress);
@@ -51958,9 +52297,10 @@ mod tests {
         let mut store = Queue::open(&path).unwrap();
         let mut q = ReviewQueue::new(&mut store);
         q.upsert(review_record("obs:123"));
-        assert!(!q
-            .heartbeat_by_reference("obs:999", None, HandoffProgress::default(), 2000, &live())
-            .unwrap());
+        assert!(
+            !q.heartbeat_by_reference("obs:999", None, HandoffProgress::default(), 2000, &live())
+                .unwrap()
+        );
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -52010,15 +52350,18 @@ mod tests {
         let mut store = Queue::open(&path).unwrap();
         let mut q = ReviewQueue::new(&mut store);
         q.upsert(review_record("obs:123"));
-        assert!(q
-            .lock_record("default", "obs:123", "worker-1", 1000, &live())
-            .unwrap());
-        assert!(q
-            .lock_record("default", "obs:123", "worker-2", 1001, &live())
-            .is_err());
-        assert!(q
-            .lock_record("default", "obs:123", "worker-1", 2000, &live())
-            .unwrap());
+        assert!(
+            q.lock_record("default", "obs:123", "worker-1", 1000, &live())
+                .unwrap()
+        );
+        assert!(
+            q.lock_record("default", "obs:123", "worker-2", 1001, &live())
+                .is_err()
+        );
+        assert!(
+            q.lock_record("default", "obs:123", "worker-1", 2000, &live())
+                .unwrap()
+        );
         assert_eq!(q.find("default", "obs:123").unwrap().attempts, 1);
         let progress = HandoffProgress {
             branch_project: Some("home:fluff:branches:obs:123".to_string()),
@@ -52047,9 +52390,10 @@ mod tests {
             &live()
         ));
         assert!(!q.record_action_intent("default", "obs:123", "comment", &live()));
-        assert!(!q
-            .lock_record("default", "obs:999", "worker-1", 1000, &live())
-            .unwrap());
+        assert!(
+            !q.lock_record("default", "obs:999", "worker-1", 1000, &live())
+                .unwrap()
+        );
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -52077,11 +52421,13 @@ mod tests {
         );
         let parked = q.find("default", "obs:1").unwrap();
         assert_eq!(parked.status, "escalated");
-        assert!(parked
-            .escalation_reason
-            .as_ref()
-            .unwrap()
-            .contains("request changes on obs:1"));
+        assert!(
+            parked
+                .escalation_reason
+                .as_ref()
+                .unwrap()
+                .contains("request changes on obs:1")
+        );
         assert!(parked.lock.is_none());
         let requeued = q.find("default", "obs:2").unwrap();
         assert_eq!(requeued.status, "open");

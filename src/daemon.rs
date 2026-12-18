@@ -38,14 +38,14 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 
 use crate::api::{
-    lock_observer, lock_queue, spawn_api_server, ApiState, CycleStatus, PublishedState,
+    ApiState, CycleStatus, PublishedState, lock_observer, lock_queue, spawn_api_server,
 };
 use crate::cleanup::{
+    CleanupState, CleanupTrigger, ExecutionFailure, ExecutionReport, HygienePartition,
     execute_cleanup, obsolete_notify_reason, obsolete_repository_key, partition_qualified,
-    plan_cleanup, run_sweeps, should_run, stale_package_key, stale_reason, CleanupState,
-    CleanupTrigger, ExecutionFailure, ExecutionReport, HygienePartition,
+    plan_cleanup, run_sweeps, should_run, stale_package_key, stale_reason,
 };
-use crate::config::{load_config, Config, ForgeScope};
+use crate::config::{Config, ForgeScope, load_config};
 use crate::dry_run::DryRun;
 use crate::factory::FactoryClient;
 use crate::hygiene::resolve_hygiene_projects_for_obs;
@@ -56,13 +56,13 @@ use crate::metrics::{
 use crate::notify::{Notifier, NotifyEvent};
 use crate::observer::{BudgetClient, BudgetDecision, BudgetError, Observer, TokenUsage};
 use crate::pipeline::{reclaim_for_cycle, run_pipeline_once};
-use crate::queue::{now_unix, HygieneFirstSeen, Queue, ReclaimSummary};
+use crate::queue::{HygieneFirstSeen, Queue, ReclaimSummary, now_unix};
 use crate::review_queue::{
-    credential_ref_for, enumerate_instances, CheckEntry, Instance, ReviewEntry, ReviewQueue,
-    ReviewQueueError, ReviewRecord,
+    CheckEntry, Instance, ReviewEntry, ReviewQueue, ReviewQueueError, ReviewRecord,
+    credential_ref_for, enumerate_instances,
 };
-use crate::sources::registry::{build_registry, DownSet, ForgePoll, PollOutcome};
-use crate::sources::{env_token, tokens_for_hosts, ForgeKind, HostTokens, PollScope, SourceItem};
+use crate::sources::registry::{DownSet, ForgePoll, PollOutcome, build_registry};
+use crate::sources::{ForgeKind, HostTokens, PollScope, SourceItem, env_token, tokens_for_hosts};
 use crate::testing::Testing;
 use crate::watcher::Watcher;
 use geectl::gitea::GiteaClient;
@@ -487,7 +487,7 @@ fn credential_fingerprint_of(
     vars: &[(std::ffi::OsString, std::ffi::OsString)],
     files: &[Option<Vec<u8>>],
 ) -> u64 {
-    use crate::atomic::{fnv1a_64_update, FNV1A_64_OFFSET_BASIS};
+    use crate::atomic::{FNV1A_64_OFFSET_BASIS, fnv1a_64_update};
     fn field(hash: u64, bytes: &[u8]) -> u64 {
         let hash = fnv1a_64_update(hash, &(bytes.len() as u64).to_le_bytes());
         fnv1a_64_update(hash, bytes)
@@ -2377,17 +2377,17 @@ fn cycle(
     ) {
         Ok(summary) => {
             eprintln!(
-                    "poll: {} items from {} forges ({} down, {} unconfigured, {} truncated); ingest: {} new, {} updated, {} skipped, {} out of scope",
-                    summary.items,
-                    summary.polled_forges,
-                    summary.skipped_down,
-                    summary.skipped_not_configured,
-                    summary.truncated_forges,
-                    summary.upserted,
-                    summary.updated,
-                    summary.skipped_unknown,
-                    summary.skipped_out_of_scope
-                );
+                "poll: {} items from {} forges ({} down, {} unconfigured, {} truncated); ingest: {} new, {} updated, {} skipped, {} out of scope",
+                summary.items,
+                summary.polled_forges,
+                summary.skipped_down,
+                summary.skipped_not_configured,
+                summary.truncated_forges,
+                summary.upserted,
+                summary.updated,
+                summary.skipped_unknown,
+                summary.skipped_out_of_scope
+            );
             clear_breaker_after_poll(breaker);
             (false, summary.down.clone(), Some(summary))
         }
@@ -2441,21 +2441,21 @@ fn cycle(
         ) {
             Ok(report) => {
                 eprintln!(
-                "pipeline: dispatched {} filed {} planned {} skipped {} cap-stopped {} escalated {} stuck {} held {}",
-                report.dispatched,
-                report.filed,
-                report.planned,
-                report.skipped,
-                report.cap_stopped,
-                report.escalated,
-                report.stuck,
-                report.held
-            );
+                    "pipeline: dispatched {} filed {} planned {} skipped {} cap-stopped {} escalated {} stuck {} held {}",
+                    report.dispatched,
+                    report.filed,
+                    report.planned,
+                    report.skipped,
+                    report.cap_stopped,
+                    report.escalated,
+                    report.stuck,
+                    report.held
+                );
                 eprintln!("{}", pipeline_by_forge_line(&report.dispatch_by_forge));
                 if report.save_failed {
                     eprintln!(
-                    "pipeline: a mid-cycle save failed; the cycle-end save takes the rescue path"
-                );
+                        "pipeline: a mid-cycle save failed; the cycle-end save takes the rescue path"
+                    );
                 }
                 // The last-cycle record is what the status view shows:
                 // record it even when the pass dispatched and skipped
@@ -2939,7 +2939,7 @@ pub fn run_daemon(
 mod tests {
     use super::*;
     use crate::cleanup::CLEANUP_GRACE_SECS;
-    use crate::config::{load_config_text, ModelPrice, ObserverSettings};
+    use crate::config::{ModelPrice, ObserverSettings, load_config_text};
     use crate::http::FakeHttpClient;
     use crate::hygiene::BROKEN_DURATION_SECS;
     use crate::test_support::{live, tmp_queue, token_map};
@@ -3035,11 +3035,11 @@ mod tests {
         let _listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
     }
 
-    use crate::queue::{now_iso, now_unix, DecisionRecord, DedupChecks, QueueEntry, UpdateKind};
+    use crate::queue::{DecisionRecord, DedupChecks, QueueEntry, UpdateKind, now_iso, now_unix};
     use crate::review_queue::ReviewBinding;
     use crate::sources::{
-        bugzilla_handle, gitea_handle, github_handle, gitlab_handle, jira_handle, obs_handle,
-        ItemKind,
+        ItemKind, bugzilla_handle, gitea_handle, github_handle, gitlab_handle, jira_handle,
+        obs_handle,
     };
     use crate::target::Target;
     use std::collections::BTreeMap;
@@ -3932,9 +3932,11 @@ mod tests {
             &HashSet::new(),
         )
         .unwrap();
-        assert!(review
-            .record_human_decision("bugzilla.opensuse.org", "bugzilla:1234567", "dismissed",)
-            .unwrap());
+        assert!(
+            review
+                .record_human_decision("bugzilla.opensuse.org", "bugzilla:1234567", "dismissed",)
+                .unwrap()
+        );
         let stored = review
             .record("bugzilla.opensuse.org", "bugzilla:1234567")
             .unwrap();
@@ -4277,9 +4279,11 @@ mod tests {
             &HashSet::new(),
         )
         .unwrap();
-        assert!(review
-            .record_human_decision("default", "github:geckonia/freshcrab#12", "dismissed",)
-            .unwrap());
+        assert!(
+            review
+                .record_human_decision("default", "github:geckonia/freshcrab#12", "dismissed",)
+                .unwrap()
+        );
         github.head = String::new();
         github.review_state = String::new();
         github.reviews = Vec::new();
@@ -4465,9 +4469,11 @@ mod tests {
             &HashSet::new(),
         )
         .unwrap();
-        assert!(review
-            .record_human_decision("default", "github:geckonia/freshcrab#12", "dismissed",)
-            .unwrap());
+        assert!(
+            review
+                .record_human_decision("default", "github:geckonia/freshcrab#12", "dismissed",)
+                .unwrap()
+        );
         github.head = "bbb2222".to_string();
         github.review_state = String::new();
         github.review_sha = String::new();
@@ -4585,9 +4591,11 @@ mod tests {
             &HashSet::new(),
         )
         .unwrap();
-        assert!(review
-            .record_human_decision("default", "github:geckonia/freshcrab#12", "dismissed",)
-            .unwrap());
+        assert!(
+            review
+                .record_human_decision("default", "github:geckonia/freshcrab#12", "dismissed",)
+                .unwrap()
+        );
         github.head = "aaa1111".to_string();
         github.review_state = String::new();
         github.review_sha = String::new();
@@ -4971,9 +4979,11 @@ mod tests {
             &HashSet::new(),
         )
         .unwrap();
-        assert!(review
-            .record_human_decision("default", "github:geckonia/freshcrab#12", "dismissed",)
-            .unwrap());
+        assert!(
+            review
+                .record_human_decision("default", "github:geckonia/freshcrab#12", "dismissed",)
+                .unwrap()
+        );
         github.head = String::new();
         github.check_state = String::new();
         github.checks = Vec::new();
@@ -5156,9 +5166,11 @@ mod tests {
             &HashSet::new(),
         )
         .unwrap();
-        assert!(review
-            .record_human_decision("default", "github:geckonia/freshcrab#12", "dismissed",)
-            .unwrap());
+        assert!(
+            review
+                .record_human_decision("default", "github:geckonia/freshcrab#12", "dismissed",)
+                .unwrap()
+        );
         github.head = "bbb2222".to_string();
         github.check_state = String::new();
         github.check_sha = String::new();
@@ -5276,9 +5288,11 @@ mod tests {
             &HashSet::new(),
         )
         .unwrap();
-        assert!(review
-            .record_human_decision("default", "github:geckonia/freshcrab#12", "dismissed",)
-            .unwrap());
+        assert!(
+            review
+                .record_human_decision("default", "github:geckonia/freshcrab#12", "dismissed",)
+                .unwrap()
+        );
         github.head = "aaa1111".to_string();
         github.check_state = String::new();
         github.check_sha = String::new();
@@ -5331,9 +5345,11 @@ mod tests {
             &HashSet::new(),
         )
         .unwrap();
-        assert!(review
-            .record_human_decision("default", "github:geckonia/freshcrab#12", "dismissed",)
-            .unwrap());
+        assert!(
+            review
+                .record_human_decision("default", "github:geckonia/freshcrab#12", "dismissed",)
+                .unwrap()
+        );
         github.head = "bbb2222".to_string();
         github.review_state = "approved".to_string();
         let report = ingest_poll_items(
@@ -5889,9 +5905,11 @@ mod tests {
         .unwrap();
         assert_eq!(report.upserted, 2);
         assert!(review.record("obs-prod", "obs:1400001").is_some());
-        assert!(review
-            .record("gitea-prod", "gitea:openSUSE/foo#7")
-            .is_some());
+        assert!(
+            review
+                .record("gitea-prod", "gitea:openSUSE/foo#7")
+                .is_some()
+        );
         assert!(review.record("gitea-prod", "obs:1400001").is_none());
         assert!(review.record("obs-prod", "gitea:openSUSE/foo#7").is_none());
     }
@@ -6906,11 +6924,13 @@ mod tests {
         assert_eq!(summary.review_parked, 0);
         let entry = queue.find("foo").unwrap();
         assert_eq!(entry.status, "escalated");
-        assert!(entry
-            .escalation_reason
-            .as_ref()
-            .unwrap()
-            .contains("frozen at step 'validate'"));
+        assert!(
+            entry
+                .escalation_reason
+                .as_ref()
+                .unwrap()
+                .contains("frozen at step 'validate'")
+        );
         // The escalation persisted: reopen and both items are
         // still escalated.
         drop(queue);
@@ -7520,9 +7540,11 @@ mod tests {
             Some("obs rejected")
         );
         // Probe interval elapsed: one probe cycle allowed.
-        assert!(breaker
-            .blocks(1_000 + AUTH_BREAKER_PROBE_SECONDS, 42)
-            .is_none());
+        assert!(
+            breaker
+                .blocks(1_000 + AUTH_BREAKER_PROBE_SECONDS, 42)
+                .is_none()
+        );
         // Changed credentials probe immediately.
         assert!(breaker.blocks(1_060, 43).is_none());
         // A fresh rejection on the probe re-arms from the probe.
@@ -7580,9 +7602,11 @@ mod tests {
         assert!(restored.is_tripped());
         assert_eq!(restored.tripped_fingerprint(), Some(42));
         assert!(restored.blocks(1000, 42).is_some());
-        assert!(restored
-            .blocks(1000 + AUTH_BREAKER_PROBE_SECONDS, 42)
-            .is_none());
+        assert!(
+            restored
+                .blocks(1000 + AUTH_BREAKER_PROBE_SECONDS, 42)
+                .is_none()
+        );
         // Clearing removes the state file.
         let mut restored = restored;
         restored.clear();
@@ -7750,9 +7774,11 @@ mod tests {
         let breaker = AuthBreaker::load(&path, 5000, 42);
         assert!(breaker.blocks(5000, 42).is_some());
         // One probe interval from now, not from the future stamp.
-        assert!(breaker
-            .blocks(5000 + AUTH_BREAKER_PROBE_SECONDS, 42)
-            .is_none());
+        assert!(
+            breaker
+                .blocks(5000 + AUTH_BREAKER_PROBE_SECONDS, 42)
+                .is_none()
+        );
     }
 
     #[test]
@@ -7866,9 +7892,11 @@ mod tests {
         assert!(err.contains("nothing was ingested"), "{err}");
         // Nothing ingested: the polled PR never became a record.
         let review = ReviewQueue::new(&mut queue);
-        assert!(review
-            .record("github.com", "github:geckonia/freshcrab#12")
-            .is_none());
+        assert!(
+            review
+                .record("github.com", "github:geckonia/freshcrab#12")
+                .is_none()
+        );
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{path}.lock"));
     }
@@ -8321,11 +8349,13 @@ mod tests {
         assert!(!published.cycle.in_progress);
         assert_eq!(published.cycle.started_at, Some(cycle_started));
         assert!(published.cycle.finished_at.is_some());
-        assert!(published
-            .snapshot
-            .entries
-            .iter()
-            .any(|entry| entry.package == "external"));
+        assert!(
+            published
+                .snapshot
+                .entries
+                .iter()
+                .any(|entry| entry.package == "external")
+        );
         assert!(lock_queue(&state.queue).find("external").is_some());
         assert!(breaker_path.exists());
         assert!(AuthBreaker::load(&breaker_path, cycle_started, 42).is_tripped());
@@ -8665,12 +8695,16 @@ mod tests {
         // both channels.
         queue.notifier().flush(&live());
         let posted = client.posted();
-        assert!(posted
-            .iter()
-            .any(|(_, body)| body.contains("home:alice/broken")));
-        assert!(posted
-            .iter()
-            .any(|(_, body)| body.contains("home:alice/openSUSE_Leap_15.6")));
+        assert!(
+            posted
+                .iter()
+                .any(|(_, body)| body.contains("home:alice/broken"))
+        );
+        assert!(
+            posted
+                .iter()
+                .any(|(_, body)| body.contains("home:alice/openSUSE_Leap_15.6"))
+        );
     }
 
     #[test]
@@ -9030,12 +9064,16 @@ mod tests {
         queue.set_hygiene_first_seen("pkg:home:alice/broken".to_string(), 1000, String::new());
         queue.set_hygiene_first_seen("pkg:home:alice/other".to_string(), 1000, String::new());
         rollback_hygiene_first_seen(&mut queue, &[("pkg:home:alice/broken".to_string(), None)]);
-        assert!(!queue
-            .hygiene_first_seen()
-            .contains_key("pkg:home:alice/broken"));
-        assert!(queue
-            .hygiene_first_seen()
-            .contains_key("pkg:home:alice/other"));
+        assert!(
+            !queue
+                .hygiene_first_seen()
+                .contains_key("pkg:home:alice/broken")
+        );
+        assert!(
+            queue
+                .hygiene_first_seen()
+                .contains_key("pkg:home:alice/other")
+        );
     }
 
     #[test]
@@ -9326,9 +9364,11 @@ mod tests {
         // was not — its evidence changed and was never delivered.
         assert_eq!(http.deletes(), vec![DELETE_URL.to_string()]);
         assert!(http.puts().is_empty());
-        assert!(queue
-            .hygiene_first_seen()
-            .contains_key("repo:home:alice/openSUSE_Leap_15.6"));
+        assert!(
+            queue
+                .hygiene_first_seen()
+                .contains_key("repo:home:alice/openSUSE_Leap_15.6")
+        );
     }
 
     #[test]
@@ -9359,9 +9399,11 @@ mod tests {
             Some(1000)
         ));
         assert!(!client.posted().is_empty());
-        assert!(queue
-            .hygiene_first_seen()
-            .contains_key("pkg:home:alice/broken"));
+        assert!(
+            queue
+                .hygiene_first_seen()
+                .contains_key("pkg:home:alice/broken")
+        );
         // The save kept the last-run time the run set.
         assert_eq!(queue.cleanup_last_run(), Some(HYGIENE_NOW));
     }
@@ -9555,12 +9597,16 @@ mod tests {
         // The pending event was discarded, not sent, and only the
         // recorded key was rolled back.
         assert!(client.posted().is_empty());
-        assert!(!queue
-            .hygiene_first_seen()
-            .contains_key("pkg:home:alice/broken"));
-        assert!(queue
-            .hygiene_first_seen()
-            .contains_key("pkg:home:alice/other"));
+        assert!(
+            !queue
+                .hygiene_first_seen()
+                .contains_key("pkg:home:alice/broken")
+        );
+        assert!(
+            queue
+                .hygiene_first_seen()
+                .contains_key("pkg:home:alice/other")
+        );
         // A failed save restores the last-run time the run
         // replaced, so the next cycle's timer is still due.
         assert_eq!(queue.cleanup_last_run(), Some(1000));
@@ -9629,9 +9675,11 @@ mod tests {
                 notified_reason: "old reason".to_string(),
             })
         );
-        assert!(queue
-            .hygiene_first_seen()
-            .contains_key("pkg:home:alice/other"));
+        assert!(
+            queue
+                .hygiene_first_seen()
+                .contains_key("pkg:home:alice/other")
+        );
         // A failed save restores the last-run time the run
         // replaced, so the next cycle's timer is still due.
         assert_eq!(queue.cleanup_last_run(), Some(1000));
@@ -9731,12 +9779,16 @@ mod tests {
         // them, so the next trigger enforces once delivered.
         queue.notifier().flush(&live());
         let posted = client.posted();
-        assert!(posted
-            .iter()
-            .any(|(_, body)| body.contains("home:alice/broken")));
-        assert!(posted
-            .iter()
-            .any(|(_, body)| body.contains("home:alice/openSUSE_Leap_15.6")));
+        assert!(
+            posted
+                .iter()
+                .any(|(_, body)| body.contains("home:alice/broken"))
+        );
+        assert!(
+            posted
+                .iter()
+                .any(|(_, body)| body.contains("home:alice/openSUSE_Leap_15.6"))
+        );
     }
 
     #[test]
@@ -9792,9 +9844,11 @@ mod tests {
         assert_eq!(http.deletes(), vec![DELETE_URL.to_string()]);
         assert!(http.puts().is_empty());
         assert_eq!(queue.hygiene_first_seen().len(), 1);
-        assert!(queue
-            .hygiene_first_seen()
-            .contains_key("repo:home:alice/openSUSE_Leap_15.6"));
+        assert!(
+            queue
+                .hygiene_first_seen()
+                .contains_key("repo:home:alice/openSUSE_Leap_15.6")
+        );
     }
 
     #[test]

@@ -187,7 +187,9 @@ mod tests {
             ),
             ("Sec-Fetch-Site: cross-site", false),
         ] {
-            let wire = format!("POST {PATH} HTTP/1.1\r\nHost: localhost:8080\r\nFreshcrab-Update-Check: v1\r\n{header}\r\n\r\n");
+            let wire = format!(
+                "POST {PATH} HTTP/1.1\r\nHost: localhost:8080\r\nFreshcrab-Update-Check: v1\r\n{header}\r\n\r\n"
+            );
             assert_eq!(parse_request(wire.as_bytes()).is_ok(), allowed);
         }
     }
@@ -207,7 +209,10 @@ mod tests {
         std::fs::write(&config, live).unwrap();
         let resolved = std::cell::Cell::new(INSTANCE);
         let send_with = |body: &str, peer: &str, headers: &str| {
-            let wire = format!("POST {PATH} HTTP/1.1\r\nHost: localhost:8081\r\nConnection: close\r\nContent-Length: {}\r\nContent-Type: application/json\r\n{headers}\r\n{body}",body.len());
+            let wire = format!(
+                "POST {PATH} HTTP/1.1\r\nHost: localhost:8081\r\nConnection: close\r\nContent-Length: {}\r\nContent-Type: application/json\r\n{headers}\r\n{body}",
+                body.len()
+            );
             let request = match read_request(
                 &mut wire.as_bytes(),
                 Instant::now() + Duration::from_secs(5),

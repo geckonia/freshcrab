@@ -42,38 +42,39 @@ pub mod spend;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
 use arc_swap::ArcSwap;
 use geectl::config as geectl_config;
-use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
+use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 
 use crate::api_dto::{
-    BudgetDto, ComparisonViewDto, ConfigViewDto, EntryViewDto, InstancesDto, OcrViewDto,
-    SnapshotDto, StateDto, API_VERSION,
+    API_VERSION, BudgetDto, ComparisonViewDto, ConfigViewDto, EntryViewDto, InstancesDto,
+    OcrViewDto, SnapshotDto, StateDto,
 };
 mod update_check;
-use crate::config::{load_config, set_priority_override, valid_override_handle, Config, Priority};
-use crate::daemon::{effective_dry_run, PollSummary};
+use crate::config::{Config, Priority, load_config, set_priority_override, valid_override_handle};
+use crate::daemon::{PollSummary, effective_dry_run};
 use crate::dry_run::DryRun;
 use crate::forward::ForwardVerdict;
 use crate::notify::submission_url;
 use crate::observer::{BudgetSnapshot, Observer};
 use crate::queue::{
-    day_key, day_of_epoch, day_start, now_unix, parse_day, sr_filed_in_range,
-    testing_graduation_fingerprint_for, ts_in_range, HandoffDecision, LastCycleDispatch, Queue,
-    QueueEntry, UpdateKind, DAY_SECS,
+    DAY_SECS, HandoffDecision, LastCycleDispatch, Queue, QueueEntry, UpdateKind, day_key,
+    day_of_epoch, day_start, now_unix, parse_day, sr_filed_in_range,
+    testing_graduation_fingerprint_for, ts_in_range,
 };
 use crate::review_queue::{
-    action_cap_rows, cap_reached, enumerate_instances, today_action_usage_at, ActionCapRow,
-    InstanceScan, ReviewQueue, ReviewRecord, HUMAN_DECISIONS, TERMINAL_RETENTION_DAYS,
+    ActionCapRow, HUMAN_DECISIONS, InstanceScan, ReviewQueue, ReviewRecord,
+    TERMINAL_RETENTION_DAYS, action_cap_rows, cap_reached, enumerate_instances,
+    today_action_usage_at,
 };
 pub use crate::status::format_cycle_time;
-use crate::status::{present_instance_names, StatusData};
+use crate::status::{StatusData, present_instance_names};
 
 /// The largest request the parser accepts (headers + body): 64 KiB.
 pub const MAX_REQUEST_BYTES: usize = 64 * 1024;
@@ -4816,9 +4817,11 @@ mod tests {
                 <= 1024 * 1024
         );
         assert!(entries.last().unwrap().comparison.is_some());
-        assert!(entries
-            .iter()
-            .any(|e| e.comparison.is_none() && e.comparison_id.is_some()));
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.comparison.is_none() && e.comparison_id.is_some())
+        );
         for entry in &entries {
             assert_eq!(
                 entry.pending_filing.as_ref().unwrap().tree,
@@ -4888,9 +4891,11 @@ mod tests {
         assert!(restarted.find(remove).unwrap().comparison_id.is_none());
         assert!(restarted.find(keep).unwrap().comparison.is_some());
         assert!(stale.find(keep).unwrap().comparison.is_some());
-        assert!(!std::fs::read_to_string(cache)
-            .unwrap()
-            .contains(&format!("+edit {remove}")));
+        assert!(
+            !std::fs::read_to_string(cache)
+                .unwrap()
+                .contains(&format!("+edit {remove}"))
+        );
     }
 
     #[test]
@@ -4914,11 +4919,13 @@ mod tests {
         queue
             .record_pending_filing_for("delta", "other", filing.clone(), &dry)
             .unwrap();
-        assert!(queue
-            .find_for("delta", "other")
-            .unwrap()
-            .comparison_id
-            .is_none());
+        assert!(
+            queue
+                .find_for("delta", "other")
+                .unwrap()
+                .comparison_id
+                .is_none()
+        );
         queue
             .record_pending_filing_for("delta", "obs", filing, &dry)
             .unwrap();
@@ -5003,16 +5010,20 @@ mod tests {
             drop(queue);
             queue = open();
             assert_eq!(queue.find("delta").unwrap().comparison.as_deref(), Some(&b));
-            assert!(!std::fs::read_to_string(&pending)
-                .unwrap()
-                .contains("committed A"));
+            assert!(
+                !std::fs::read_to_string(&pending)
+                    .unwrap()
+                    .contains("committed A")
+            );
             std::fs::remove_dir(&cache).unwrap();
             save(&mut queue).unwrap();
             drop(queue);
             assert!(!pending.exists());
-            assert!(!std::fs::read_to_string(cache)
-                .unwrap()
-                .contains("committed A"));
+            assert!(
+                !std::fs::read_to_string(cache)
+                    .unwrap()
+                    .contains("committed A")
+            );
             assert_eq!(
                 open().find("delta").unwrap().comparison.as_deref(),
                 Some(&b)
@@ -5070,9 +5081,11 @@ mod tests {
                 save(&mut queue);
                 assert_eq!(std::fs::read(&path).unwrap(), bytes);
                 assert!(!pending.exists());
-                assert!(std::fs::read_to_string(&cache)
-                    .unwrap()
-                    .contains("+retry evidence"));
+                assert!(
+                    std::fs::read_to_string(&cache)
+                        .unwrap()
+                        .contains("+retry evidence")
+                );
                 let restored = Queue::open_read(path.to_str().unwrap()).unwrap();
                 assert!(
                     restored.find("delta").unwrap().comparison.is_some(),
@@ -5186,11 +5199,13 @@ mod tests {
             std::os::unix::fs::symlink(&original, &cache).unwrap();
             assert!(load()[0].comparison.is_none());
             std::fs::remove_file(&cache).unwrap();
-            assert!(std::process::Command::new("mkfifo")
-                .arg(&cache)
-                .status()
-                .unwrap()
-                .success());
+            assert!(
+                std::process::Command::new("mkfifo")
+                    .arg(&cache)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
             assert!(load()[0].comparison.is_none());
         }
         std::fs::remove_file(format!("{queue_path}.comparisons")).unwrap();
@@ -5235,14 +5250,18 @@ mod tests {
             }
             snapshot.entries[0] = item;
             assert!(!route_test(&api, &snapshot, &config).body.contains("unsafe"));
-            assert!(!crate::filing_diff::view(&snapshot.entries[0])
-                .html(escape_html)
-                .contains("unsafe"));
+            assert!(
+                !crate::filing_diff::view(&snapshot.entries[0])
+                    .html(escape_html)
+                    .contains("unsafe")
+            );
         }
         snapshot.entries = load();
-        assert!(route_test(&api, &snapshot, &config)
-            .body
-            .contains("missing or evicted"));
+        assert!(
+            route_test(&api, &snapshot, &config)
+                .body
+                .contains("missing or evicted")
+        );
     }
 
     /// Build a decide-mutation request in tests: a POST to the
@@ -6555,11 +6574,13 @@ mod tests {
         );
         assert_eq!(response.status, 200);
         let published = state.read_published().expect("published state");
-        assert!(published
-            .snapshot
-            .entries
-            .iter()
-            .any(|e| e.package == "esc-pkg" && e.handoff_decision.is_some()));
+        assert!(
+            published
+                .snapshot
+                .entries
+                .iter()
+                .any(|e| e.package == "esc-pkg" && e.handoff_decision.is_some())
+        );
         assert_eq!(published.budget.at, 1_797_465_599);
         assert_eq!(published.snapshot.srs_filed_today, 1);
         assert_eq!(published.snapshot.snapshot_at, 1_797_465_630);

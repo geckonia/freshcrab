@@ -29,11 +29,11 @@
 //! not triage by them, and keywords are empty on most bugs.
 
 use crate::collectors::encode_query;
-use crate::error::{map_keyed_error, BUGZILLA_AUTH_MARKER};
+use crate::error::{BUGZILLA_AUTH_MARKER, map_keyed_error};
 use crate::http::{HttpClient, HttpError};
 use crate::sources::{
-    bugzilla_handle, parse_failure_description, ForgeDescription, ForgeKind, ForgeSource, ItemKind,
-    PollPage, PollScope, SourceError, SourceHealth, SourceItem, MAX_POLL_PAGES,
+    ForgeDescription, ForgeKind, ForgeSource, ItemKind, MAX_POLL_PAGES, PollPage, PollScope,
+    SourceError, SourceHealth, SourceItem, bugzilla_handle, parse_failure_description,
 };
 use serde::Deserialize;
 

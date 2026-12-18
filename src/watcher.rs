@@ -30,18 +30,18 @@ use crate::collectors::distrowatch::{DistrowatchCollector, DistrowatchSweep};
 use crate::collectors::npm::NpmCollector;
 use crate::collectors::pypi::PypiCollector;
 use crate::collectors::repology::RepologyCollector;
-use crate::collectors::source0::{is_local_source0, parse_spec_sources, resolve_upstream, Forge};
+use crate::collectors::source0::{Forge, is_local_source0, parse_spec_sources, resolve_upstream};
 use crate::collectors::upstream::{
     GithubReleasesChecker, GitlabTagsChecker, TagFilter, UpstreamChecker,
 };
 use crate::collectors::{
-    confirmed_candidate, probe, pypi_name, summarize, Candidate, Collector, CollectorOutcome,
-    CollectorRead, VersionOutcome,
+    Candidate, Collector, CollectorOutcome, CollectorRead, VersionOutcome, confirmed_candidate,
+    probe, pypi_name, summarize,
 };
 use crate::config::{PackageOverride, Track};
 use crate::discovery::{CoverageVerdict, PackageCoverage};
 use crate::dry_run::DryRun;
-use crate::factory::{parse_spec_version, FactoryClient};
+use crate::factory::{FactoryClient, parse_spec_version};
 use crate::http::{HttpClient, HttpError};
 use crate::queue::{SourceState, UpdateKind};
 use crate::target::{FactoryPolicy, Target, UpdatePolicy};
@@ -1445,7 +1445,7 @@ mod tests {
 
     #[test]
     fn parallel_reads_are_package_bounded_and_keep_priority() {
-        use std::sync::mpsc::{channel, sync_channel, Sender, SyncSender};
+        use std::sync::mpsc::{Sender, SyncSender, channel, sync_channel};
         use std::time::Duration;
 
         struct Controlled(Sender<(String, SyncSender<String>)>);
@@ -1514,9 +1514,11 @@ mod tests {
             watcher.check_packages(&["python-foo", "bar"], &[])
         });
         assert_eq!(entries.len(), 2);
-        assert!(entries
-            .iter()
-            .all(|e| e.source == "repology" && e.upstream_version == "2"));
+        assert!(
+            entries
+                .iter()
+                .all(|e| e.source == "repology" && e.upstream_version == "2")
+        );
         assert!(coverage.warnings.is_empty());
         let sources = |i: usize| {
             coverage.packages[i]
@@ -1535,7 +1537,7 @@ mod tests {
         // `for_parallel_gets`, so the registry probe must work in
         // `collect_parallel` too — the registry occupying the PyPI
         // slot, queried by the URL name, deciding the candidate.
-        use std::sync::mpsc::{channel, sync_channel, Sender, SyncSender};
+        use std::sync::mpsc::{Sender, SyncSender, channel, sync_channel};
         use std::time::Duration;
 
         struct Controlled(Sender<(String, SyncSender<String>)>);
@@ -1612,7 +1614,7 @@ mod tests {
         // URL name, deciding the candidate — a swapped npm arm
         // (probing PyPI for an npm name) must fail here, not
         // silently fall back to forge tags in production.
-        use std::sync::mpsc::{channel, sync_channel, Sender, SyncSender};
+        use std::sync::mpsc::{Sender, SyncSender, channel, sync_channel};
         use std::time::Duration;
 
         struct Controlled(Sender<(String, SyncSender<String>)>);
@@ -1691,7 +1693,7 @@ mod tests {
         // Repology version queues even though Source0 has no stable
         // release to download. The deciding registry answering
         // present-but-no-stable must veto the fallback.
-        use std::sync::mpsc::{channel, sync_channel, Sender, SyncSender};
+        use std::sync::mpsc::{Sender, SyncSender, channel, sync_channel};
         use std::time::Duration;
 
         struct Controlled(Sender<(String, SyncSender<String>)>);
@@ -1851,7 +1853,7 @@ mod tests {
         // Sibling of the npm finding, through PyPI: a prerelease-only
         // release set is present-but-no-stable, so the deciding
         // registry vetoes the newer multi-source Repology candidate.
-        use std::sync::mpsc::{channel, sync_channel, Sender, SyncSender};
+        use std::sync::mpsc::{Sender, SyncSender, channel, sync_channel};
         use std::time::Duration;
 
         struct Controlled(Sender<(String, SyncSender<String>)>);
@@ -1935,7 +1937,7 @@ mod tests {
         // prerelease-only crate is present-but-no-stable, so the
         // deciding registry vetoes the newer multi-source Repology
         // candidate.
-        use std::sync::mpsc::{channel, sync_channel, Sender, SyncSender};
+        use std::sync::mpsc::{Sender, SyncSender, channel, sync_channel};
         use std::time::Duration;
 
         struct Controlled(Sender<(String, SyncSender<String>)>);
@@ -2018,7 +2020,7 @@ mod tests {
         // Same production path as the PyPI arm, through crates.io:
         // the Source0 registry occupies the PyPI slot, queried by
         // the URL name, deciding the candidate.
-        use std::sync::mpsc::{channel, sync_channel, Sender, SyncSender};
+        use std::sync::mpsc::{Sender, SyncSender, channel, sync_channel};
         use std::time::Duration;
 
         struct Controlled(Sender<(String, SyncSender<String>)>);
@@ -2734,10 +2736,12 @@ mod tests {
         assert!(entries.is_empty());
         assert_eq!(coverage.checked, 1);
         assert!(matches!(coverage.verdict, CoverageVerdict::Partial { .. }));
-        assert!(coverage
-            .warnings
-            .iter()
-            .any(|w| w.contains("upstream confirm failed for foo")));
+        assert!(
+            coverage
+                .warnings
+                .iter()
+                .any(|w| w.contains("upstream confirm failed for foo"))
+        );
     }
 
     #[test]
@@ -3429,14 +3433,18 @@ mod tests {
         let (entries, coverage) = watcher.check_packages(&["a", "b", "c"], &overrides);
         assert!(entries.is_empty());
         assert_eq!(coverage.notes.len(), 2);
-        assert!(coverage
-            .notes
-            .iter()
-            .any(|note| note.package == "a" && note.override_applied == OverrideKind::Lockstep));
-        assert!(coverage
-            .notes
-            .iter()
-            .any(|note| note.package == "b" && note.override_applied == OverrideKind::Lockstep));
+        assert!(
+            coverage
+                .notes
+                .iter()
+                .any(|note| note.package == "a" && note.override_applied == OverrideKind::Lockstep)
+        );
+        assert!(
+            coverage
+                .notes
+                .iter()
+                .any(|note| note.package == "b" && note.override_applied == OverrideKind::Lockstep)
+        );
     }
 
     #[test]
@@ -3458,7 +3466,9 @@ mod tests {
         assert_eq!(coverage.notes.len(), 1);
         assert_eq!(
             dry_run.plan(),
-            vec!["[dry-run] would-skip foo: lockstep partner bar has no surviving entry in this sweep"]
+            vec![
+                "[dry-run] would-skip foo: lockstep partner bar has no surviving entry in this sweep"
+            ]
         );
     }
 
@@ -3628,10 +3638,12 @@ mod tests {
         assert_eq!(entries[0].upstream_version, "2.0");
         assert_eq!(entries[0].source, "pypi");
         assert!(coverage.notes.is_empty());
-        assert!(!http
-            .gets()
-            .iter()
-            .any(|u| u.contains("api.github.com/repos/owner/requests/releases")));
+        assert!(
+            !http
+                .gets()
+                .iter()
+                .any(|u| u.contains("api.github.com/repos/owner/requests/releases"))
+        );
     }
 
     #[test]
@@ -3734,10 +3746,12 @@ mod tests {
             }
         );
         assert_eq!(coverage.packages[0].lost, vec!["pypi".to_string()]);
-        assert!(coverage
-            .warnings
-            .iter()
-            .any(|w| w.contains("pypi") && w.contains("foo")));
+        assert!(
+            coverage
+                .warnings
+                .iter()
+                .any(|w| w.contains("pypi") && w.contains("foo"))
+        );
     }
 
     #[test]
@@ -4185,12 +4199,15 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].upstream_version, "2.0");
         let gets = http.gets();
-        assert!(gets
-            .iter()
-            .any(|u| u == "https://api.github.com/repos/ownerA/foo/releases?per_page=100"));
-        assert!(!gets
-            .iter()
-            .any(|u| u == "https://api.github.com/repos/ownerB/foo/releases?per_page=100"));
+        assert!(
+            gets.iter()
+                .any(|u| u == "https://api.github.com/repos/ownerA/foo/releases?per_page=100")
+        );
+        assert!(
+            !gets
+                .iter()
+                .any(|u| u == "https://api.github.com/repos/ownerB/foo/releases?per_page=100")
+        );
     }
 
     #[test]
@@ -4232,12 +4249,15 @@ mod tests {
         let entry = watcher.check_package("foo").unwrap().entry.unwrap();
         assert_eq!(entry.upstream_version, "2.0");
         let gets = http.gets();
-        assert!(gets
-            .iter()
-            .any(|u| u == "https://api.github.com/repos/ownerB/foo/releases?per_page=100"));
-        assert!(!gets
-            .iter()
-            .any(|u| u == "https://api.github.com/repos/ownerC/foo/releases?per_page=100"));
+        assert!(
+            gets.iter()
+                .any(|u| u == "https://api.github.com/repos/ownerB/foo/releases?per_page=100")
+        );
+        assert!(
+            !gets
+                .iter()
+                .any(|u| u == "https://api.github.com/repos/ownerC/foo/releases?per_page=100")
+        );
     }
 
     #[test]
@@ -4271,11 +4291,10 @@ mod tests {
         let watcher = watcher_with_http(http, live());
         let entry = watcher.check_package("foo").unwrap().entry.unwrap();
         assert_eq!(entry.upstream_version, "2.0");
-        assert!(http
-            .gets()
-            .iter()
-            .any(|u| u
-                == "https://gitlab.com/api/v4/projects/group%2Ffoo/repository/tags?per_page=100"));
+        assert!(
+            http.gets().iter().any(|u| u
+                == "https://gitlab.com/api/v4/projects/group%2Ffoo/repository/tags?per_page=100")
+        );
     }
 
     #[test]

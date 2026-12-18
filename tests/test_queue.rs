@@ -88,8 +88,8 @@ fn add_and_deduplicate() {
     let path = tmp_path();
     let mut q = Queue::open(&path).unwrap();
     let live_run = live();
-    assert!(q
-        .add(
+    assert!(
+        q.add(
             QueueEntry::new(
                 "foo",
                 "1.9",
@@ -102,10 +102,11 @@ fn add_and_deduplicate() {
             &live_run
         )
         .unwrap()
-        .is_some());
+        .is_some()
+    );
     // In flight: a second add for the same package is skipped.
-    assert!(q
-        .add(
+    assert!(
+        q.add(
             QueueEntry::new(
                 "foo",
                 "1.9",
@@ -118,11 +119,12 @@ fn add_and_deduplicate() {
             &live_run
         )
         .unwrap()
-        .is_none());
+        .is_none()
+    );
     // Devel already new: skipped.
     let devel = |_pkg: &str| Some("2.0".to_string());
-    assert!(q
-        .add(
+    assert!(
+        q.add(
             QueueEntry::new(
                 "bar",
                 "1.9",
@@ -139,11 +141,12 @@ fn add_and_deduplicate() {
             &live_run
         )
         .unwrap()
-        .is_none());
+        .is_none()
+    );
     // Open SR: skipped.
     let has_sr = |_pkg: &str| Ok(true);
-    assert!(q
-        .add(
+    assert!(
+        q.add(
             QueueEntry::new(
                 "baz",
                 "1.9",
@@ -160,12 +163,13 @@ fn add_and_deduplicate() {
             &live_run
         )
         .unwrap()
-        .is_none());
+        .is_none()
+    );
     // Devel behind and no open SR: queued.
     let devel_behind = |_pkg: &str| Some("1.9".to_string());
     let no_sr = |_pkg: &str| Ok(false);
-    assert!(q
-        .add(
+    assert!(
+        q.add(
             QueueEntry::new(
                 "qux",
                 "1.9",
@@ -182,7 +186,8 @@ fn add_and_deduplicate() {
             &live_run
         )
         .unwrap()
-        .is_some());
+        .is_some()
+    );
     let _ = fs::remove_file(&path);
 }
 
@@ -236,8 +241,8 @@ fn dry_run_add_and_save_write_nothing() {
     let mut q = Queue::open(&path).unwrap();
     let dry_run = DryRun::new(true);
     // The dedup decision is printed, nothing is added, nothing is saved.
-    assert!(q
-        .add(
+    assert!(
+        q.add(
             QueueEntry::new(
                 "foo",
                 "1.9",
@@ -250,7 +255,8 @@ fn dry_run_add_and_save_write_nothing() {
             &dry_run
         )
         .unwrap()
-        .is_none());
+        .is_none()
+    );
     assert!(q.entries().is_empty());
     q.save(&dry_run).unwrap();
     assert!(!Path::new(&path).exists());
@@ -269,8 +275,8 @@ fn live_add_and_save_take_effect() {
     let path = tmp_path();
     let mut q = Queue::open(&path).unwrap();
     let live_run = live();
-    assert!(q
-        .add(
+    assert!(
+        q.add(
             QueueEntry::new(
                 "foo",
                 "1.9",
@@ -283,7 +289,8 @@ fn live_add_and_save_take_effect() {
             &live_run
         )
         .unwrap()
-        .is_some());
+        .is_some()
+    );
     q.save(&live_run).unwrap();
     assert!(Path::new(&path).exists());
     assert!(live_run.plan().is_empty());
