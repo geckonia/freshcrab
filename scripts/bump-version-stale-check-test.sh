@@ -54,8 +54,9 @@
 # uppercase-hex and truncated forms and beside a floating or
 # placeholder tag, on any surface outside source and test trees
 # (benches, examples, fuzz and build.rs included in that
-# exclusion), with backslash-newline continuations joined before
-# either scan. A stale copy at the end of a sentence fails like
+# exclusion) and in the release dirs whole, nested src/, tests/
+# and build.rs included, with backslash-newline continuations
+# joined before either scan. A stale copy at the end of a sentence fails like
 # one mid-sentence, a symlinked surface is scanned through the
 # link under its link path, the same directory reached through
 # two link paths is scanned under both, and WHATS-NEW is a
@@ -1375,6 +1376,41 @@ done
 plant "$dir" "tag fixtures in source trees"
 run_case "tag fixtures in source and test trees pass" pass "$dir"
 assert_bumped "$dir"
+
+# The release dirs are scanned whole in tag mode too: a nested
+# src/, tests/ or build.rs under one is a published surface, so a
+# concrete tag or digest there fails like one at the top of the
+# dir. The stale check reads them whole the same way.
+for release_dir in docs contrib completions man scripts; do
+  for nested in src tests; do
+    dir="${TMP}/release-dir-${release_dir}-${nested}-tag"
+    make_fixture "$dir"
+    mkdir -p "$dir/${release_dir}/${nested}"
+    printf 'podman pull %s\n' "$(image_tag 9.9.7)" > "$dir/${release_dir}/${nested}/install.md"
+    plant "$dir" "tag in ${release_dir}/${nested}"
+    run_case "tag in ${release_dir} ${nested} fails" fail "$dir" "concrete freshcrab image tag still appears in"
+  done
+  dir="${TMP}/release-dir-${release_dir}-build-rs-tag"
+  make_fixture "$dir"
+  mkdir -p "$dir/${release_dir}"
+  printf 'podman pull %s\n' "$(image_tag 9.9.7)" > "$dir/${release_dir}/build.rs"
+  plant "$dir" "tag in ${release_dir}/build.rs"
+  run_case "tag in ${release_dir} build.rs fails" fail "$dir" "concrete freshcrab image tag still appears in"
+done
+
+dir="${TMP}/docs-src-digest"
+make_fixture "$dir"
+mkdir -p "$dir/docs/src"
+printf 'podman pull ghcr.io/geckonia/freshcrab@sha256:%s\n' "$digest64" > "$dir/docs/src/install.md"
+plant "$dir" "digest in docs/src"
+run_case "digest in docs src fails" fail "$dir" "concrete freshcrab image tag still appears in"
+
+dir="${TMP}/docs-src-stale"
+make_fixture "$dir"
+mkdir -p "$dir/docs/src"
+printf 'pinned at 9.9.9\n' > "$dir/docs/src/guide.txt"
+plant "$dir" "stale copy in docs/src"
+run_case "stale copy in docs src fails" fail "$dir"
 
 # A multiline description in [workspace.package] is string
 # content, not keys or headers: one carrying a version line or a
