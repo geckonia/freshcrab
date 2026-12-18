@@ -719,6 +719,12 @@ pub fn execute_cleanup(
     // like obs_gateway.rs does.
     let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
     for stale in &partition.due_packages {
+        // One credential set for every due entry: an auth
+        // rejection stops enforcement instead of presenting
+        // the rejected credential per entry.
+        if crate::error::auth_rejection_noted() {
+            break;
+        }
         let key = stale_package_key(&stale.project, &stale.package);
         let options = DeletePackageOptions {
             force: false,
@@ -739,13 +745,19 @@ pub fn execute_cleanup(
             // is already gone, not a failure: the same
             // already-gone path the repository removal has.
             Err(e) if e.kind() == ErrorKind::NotFound => report.already_gone.push(key),
-            Err(e) => report.failures.push(ExecutionFailure {
-                key,
-                error: e.to_string(),
-            }),
+            Err(e) => {
+                crate::error::note_geectl_auth_rejection(&e);
+                report.failures.push(ExecutionFailure {
+                    key,
+                    error: e.to_string(),
+                });
+            }
         }
     }
     for obsolete in &partition.due_repositories {
+        if crate::error::auth_rejection_noted() {
+            break;
+        }
         let key = obsolete_repository_key(&obsolete.project, &obsolete.repository);
         match obs.remove_repository(&obsolete.project, &obsolete.repository, &geectl_dry) {
             Ok(true) => report.removed_repositories.push(key),
@@ -755,10 +767,13 @@ pub fn execute_cleanup(
             // package delete has — without it the sweep retries
             // the removal as a failure every trigger.
             Err(e) if e.kind() == ErrorKind::NotFound => report.already_gone.push(key),
-            Err(e) => report.failures.push(ExecutionFailure {
-                key,
-                error: e.to_string(),
-            }),
+            Err(e) => {
+                crate::error::note_geectl_auth_rejection(&e);
+                report.failures.push(ExecutionFailure {
+                    key,
+                    error: e.to_string(),
+                });
+            }
         }
     }
     report
@@ -782,6 +797,36 @@ mod tests {
     use super::*;
     use crate::config::load_config_text;
     use crate::hygiene::{HygieneReport, LongBrokenPackage, ProjectHygiene, RepoFailure};
+
+    #[test]
+    fn execute_cleanup_stops_on_noted_auth_rejection() {
+        let _ = crate::error::take_auth_rejection();
+        crate::error::note_auth_rejection("rejected".to_string());
+        let http = crate::http::FakeHttpClient::new();
+        let obs = crate::test_support::test_obs_client(&http);
+        let partition = HygienePartition {
+            due_packages: vec![QualifiedStale {
+                project: "home:test".to_string(),
+                package: "foo".to_string(),
+                in_factory: false,
+                failures: Vec::new(),
+            }],
+            due_repositories: vec![QualifiedObsolete {
+                project: "home:test".to_string(),
+                repository: "openSUSE_Tumbleweed".to_string(),
+                reason: "obsolete".to_string(),
+                has_ambiguous_path: false,
+            }],
+            newly_qualified: Vec::new(),
+            stale_keys: Vec::new(),
+        };
+        let report = execute_cleanup(&obs, &partition, &crate::dry_run::DryRun::new(false));
+        assert!(report.deleted_packages.is_empty());
+        assert!(report.removed_repositories.is_empty());
+        assert!(report.failures.is_empty());
+        assert!(http.gets().is_empty(), "presented after auth rejection");
+        let _ = crate::error::take_auth_rejection();
+    }
 
     fn state(last_run: Option<u64>, now: u64, items: u64, bytes: u64) -> CleanupState {
         CleanupState {

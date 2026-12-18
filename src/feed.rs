@@ -236,8 +236,18 @@ pub fn resolve_maintainer_scope(
     if !geectl::obs_name::valid_obs_login(login) {
         return Err("invalid --maintainer: expected a valid OBS username".to_string());
     }
-    let maintained = crate::hygiene::lookup_maintained_packages(obs, login)
-        .map_err(|_| "maintainer scope lookup failed".to_string())?;
+    let maintained = crate::hygiene::lookup_maintained_packages(obs, login).map_err(|e| {
+        // Static text keeps the login out of the log; the
+        // auth kind rides as the marker phrase.
+        if e.kind() == geectl::error::ErrorKind::AuthFailed {
+            format!(
+                "maintainer scope lookup failed: {}",
+                crate::error::AUTH_REJECTED_MARKER
+            )
+        } else {
+            "maintainer scope lookup failed".to_string()
+        }
+    })?;
     let all = factory
         .list_packages()
         .map_err(|e| format!("cannot list Factory packages: {e}"))?;

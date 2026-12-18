@@ -205,7 +205,7 @@ fn repo_is_tumbleweed_resolved(
             return Ok(false);
         }
         if !cache.contains_key(&path_project) {
-            match obs.project_meta(&path_project) {
+            match crate::error::guarded_geectl(|| obs.project_meta(&path_project)) {
                 Ok(target) => {
                     cache.insert(path_project.clone(), Some(target));
                 }
@@ -408,7 +408,7 @@ pub fn sweep_obsolete_repositories(
     project: &str,
 ) -> Result<Vec<ObsoleteRepository>, GeectlError> {
     require_credentials(obs)?;
-    let meta = obs.project_meta(project)?;
+    let meta = crate::error::guarded_geectl(|| obs.project_meta(project))?;
     sweep_obsolete_repositories_with_meta(obs, project, &meta)
 }
 
@@ -428,7 +428,7 @@ fn sweep_obsolete_repositories_with_meta(
     for repo in &meta.repositories {
         for (path_project, path_repository) in &repo.paths {
             if !target_metas.contains_key(path_project) {
-                match obs.project_meta(path_project) {
+                match crate::error::guarded_geectl(|| obs.project_meta(path_project)) {
                     Ok(target) => {
                         target_metas.insert(path_project.clone(), Some(target));
                     }
@@ -496,7 +496,7 @@ fn ever_integrated(obs: &ObsClient, project: &str, package: &str) -> Result<bool
         .source_packages(vec![package.to_string()])
         .states(vec![RequestState::Accepted])
         .types(vec!["submit".to_string()]);
-    let requests = obs.search_requests(&search)?;
+    let requests = crate::error::guarded_geectl(|| obs.search_requests(&search))?;
     Ok(requests
         .iter()
         .any(|req| request_integrated_package(req, project, package)))
@@ -524,7 +524,7 @@ pub fn sweep_long_broken(
     now_unix: u64,
 ) -> Result<Vec<LongBrokenPackage>, GeectlError> {
     require_credentials(obs)?;
-    let meta = obs.project_meta(project)?;
+    let meta = crate::error::guarded_geectl(|| obs.project_meta(project))?;
     sweep_long_broken_with_meta(obs, project, factory_packages, now_unix, &meta)
 }
 
@@ -538,7 +538,7 @@ fn sweep_long_broken_with_meta(
     now_unix: u64,
     meta: &ProjectMeta,
 ) -> Result<Vec<LongBrokenPackage>, GeectlError> {
-    let packages = obs.list_packages(project)?;
+    let packages = crate::error::guarded_geectl(|| obs.list_packages(project))?;
     // Multibuild flavors are separate entries in the listing
     // (`pkg:flavor`), but the matrix below is keyed by base package:
     // normalize to distinct base packages first, so a flavor entry
@@ -562,14 +562,16 @@ fn sweep_long_broken_with_meta(
     // Multibuild flavors are expanded into their own statuses, so
     // a flavor's failure is visible per flavor (`pkg:flavor`) and
     // its history can be checked like the base package's.
-    let results = obs.results(
-        project,
-        &ResultsQuery {
-            multibuild: true,
-            locallink: true,
-            ..Default::default()
-        },
-    )?;
+    let results = crate::error::guarded_geectl(|| {
+        obs.results(
+            project,
+            &ResultsQuery {
+                multibuild: true,
+                locallink: true,
+                ..Default::default()
+            },
+        )
+    })?;
 
     // Each repository's Tumbleweed status, resolved once: the check
     // follows the first path transitively through the project's own
@@ -715,7 +717,7 @@ pub fn sweep_project(
     now_unix: u64,
 ) -> Result<ProjectHygiene, GeectlError> {
     require_credentials(obs)?;
-    let meta = obs.project_meta(project)?;
+    let meta = crate::error::guarded_geectl(|| obs.project_meta(project))?;
     Ok(ProjectHygiene {
         project: project.to_string(),
         obsolete_repositories: sweep_obsolete_repositories_with_meta(obs, project, &meta)?,
@@ -739,13 +741,18 @@ pub fn run_hygiene(
 ) -> Result<HygieneReport, GeectlError> {
     require_credentials(obs)?;
     let factory_packages: HashSet<String> =
-        obs.list_packages(FACTORY_PROJECT)?.into_iter().collect();
+        crate::error::guarded_geectl(|| obs.list_packages(FACTORY_PROJECT))?
+            .into_iter()
+            .collect();
     let mut seen: HashSet<&str> = HashSet::new();
     let mut report = HygieneReport {
         generated_unix: now_unix,
         projects: Vec::new(),
     };
     for project in projects {
+        if crate::error::auth_rejection_noted() {
+            return Err(crate::error::auth_guard_error());
+        }
         if !seen.insert(project.as_str()) {
             continue;
         }
@@ -756,6 +763,27 @@ pub fn run_hygiene(
     Ok(report)
 }
 
+/// A membership read-back skipped as AuthFailed is a rejected
+/// credential, not a vanished item: the lookup fails with the
+/// kind preserved (and the rejection noted), so the sweep or
+/// scope stops instead of proceeding on a partial list and
+/// presenting the same credential again. The text is static:
+/// it must never carry the login.
+fn reject_skipped_auth(skipped: &[SkippedMembership]) -> Result<(), GeectlError> {
+    if skipped
+        .iter()
+        .any(|item| item.kind == ErrorKind::AuthFailed)
+    {
+        let error = GeectlError::new(
+            ErrorKind::AuthFailed,
+            "membership read-back failed: the forge rejected the credentials",
+        );
+        crate::error::note_geectl_auth_rejection(&error);
+        return Err(error);
+    }
+    Ok(())
+}
+
 /// List the OBS projects where `login` is a project-level
 /// maintainer, through geectl's membership list: the
 /// role filter keeps maintainer rows and the kind filter keeps
@@ -763,15 +791,21 @@ pub fn run_hygiene(
 /// project. Group-held roles resolve inside the list. A search or
 /// meta failure fails the whole list; a 404 skips the item with a
 /// report — the list's own fail-closed shape, which the resolution
-/// below turns into "enforce nothing this cycle".
+/// below turns into "enforce nothing this cycle". A read-back
+/// skipped as AuthFailed fails the lookup with the kind
+/// preserved: a rejected credential is not a vanished project.
 fn lookup_maintained_projects(obs: &ObsClient, login: &str) -> Result<Vec<String>, GeectlError> {
     let client = MembershipClient::new(Some(obs), None);
-    let list = client.list(&MembershipsByPerson {
-        login: login.to_string(),
-        roles: vec!["maintainer".to_string()],
-        kind: Some(MembershipKind::Project),
-        backend: Some(PersonBackend::Obs),
-    })?;
+    let list = client
+        .list(&MembershipsByPerson {
+            login: login.to_string(),
+            roles: vec!["maintainer".to_string()],
+            kind: Some(MembershipKind::Project),
+            backend: Some(PersonBackend::Obs),
+        })
+        .inspect_err(|error| {
+            crate::error::note_geectl_auth_rejection(error);
+        })?;
     // A meta read that 404s skips the project instead of failing
     // the list: the skip is reported, one stderr line each, like
     // the pull-request search reports its skipped items — a
@@ -780,6 +814,7 @@ fn lookup_maintained_projects(obs: &ObsClient, login: &str) -> Result<Vec<String
     for skipped in &list.skipped_items {
         eprintln!("{}", skipped_maintained_project_line(skipped));
     }
+    reject_skipped_auth(&list.skipped_items)?;
     Ok(list
         .rows
         .into_iter()
@@ -827,7 +862,9 @@ fn skipped_maintained_package_line(skipped: &SkippedMembership) -> String {
 /// legs union. A meta read that 404s skips the package instead
 /// of failing the list: the skip is reported, one stderr line
 /// each, like the project lookup — a vanished package must be
-/// visible, never silently missing from the scope. Any other
+/// visible, never silently missing from the scope. A read-back
+/// skipped as AuthFailed fails the lookup with the kind
+/// preserved. Any other
 /// failure fails the whole lookup: an unexpected response is an
 /// error, never a silently partial scope — a failed scope read
 /// must not scope the feed to nothing or to everything.
@@ -836,15 +873,20 @@ pub fn lookup_maintained_packages(
     login: &str,
 ) -> Result<Vec<String>, GeectlError> {
     let client = MembershipClient::new(Some(obs), None);
-    let list = client.list(&MembershipsByPerson {
-        login: login.to_string(),
-        roles: vec!["maintainer".to_string()],
-        kind: Some(MembershipKind::Package),
-        backend: Some(PersonBackend::Obs),
-    })?;
+    let list = client
+        .list(&MembershipsByPerson {
+            login: login.to_string(),
+            roles: vec!["maintainer".to_string()],
+            kind: Some(MembershipKind::Package),
+            backend: Some(PersonBackend::Obs),
+        })
+        .inspect_err(|error| {
+            crate::error::note_geectl_auth_rejection(error);
+        })?;
     for skipped in &list.skipped_items {
         eprintln!("{}", skipped_maintained_package_line(skipped));
     }
+    reject_skipped_auth(&list.skipped_items)?;
     Ok(list
         .rows
         .into_iter()
@@ -989,6 +1031,7 @@ pub fn lookup_git_maintained_packages(
             Ok(Some((project, _))) => by_project.entry(project).or_default().push(package.clone()),
             Ok(None) => {}
             Err(e) => {
+                crate::error::note_geectl_auth_rejection(&e);
                 let failure = GitScopeFailure {
                     project: "devel-packages index".to_string(),
                     packages: Vec::new(),
@@ -1016,6 +1059,26 @@ pub fn lookup_git_maintained_packages(
         devel: HashMap::new(),
     };
     for (project, packages) in &by_project {
+        // A noted rejection stops the leg: the next project's
+        // reads would present the same rejected credential.
+        // The remaining projects are undetermined, recorded
+        // once as a leg failure, never silently absent.
+        if crate::error::auth_rejection_noted() {
+            let remaining: Vec<String> = by_project
+                .iter()
+                .skip_while(|(name, _)| name.as_str() != project.as_str())
+                .flat_map(|(_, packages)| packages.iter().cloned())
+                .collect();
+            record_git_scope_failure(
+                &mut scope,
+                GitScopeFailure {
+                    project: "git maintainership".to_string(),
+                    packages: remaining,
+                    error: crate::error::auth_guard_error().to_string(),
+                },
+            );
+            break;
+        }
         match git_maintained_packages_for_project(obs, gitea, project, packages, login, &mut caches)
         {
             Ok(outcome) => {
@@ -1153,6 +1216,14 @@ fn git_maintained_packages_for_project(
         }
     }
     for group in &resolved.groups {
+        if crate::error::auth_rejection_noted() {
+            outcome.partial_failures.push(GitScopeFailure {
+                project: project.to_string(),
+                packages: group.packages.clone(),
+                error: crate::error::auth_guard_error().to_string(),
+            });
+            break;
+        }
         let mut group_outcome =
             git_maintained_packages_for_group(obs, gitea, project, group, login, caches);
         outcome.packages.append(&mut group_outcome.packages);
@@ -1265,7 +1336,10 @@ fn git_maintained_packages_for_group(
             let read = match gitea.maintainership(&group.owner, &group.repo) {
                 Ok(file) => Ok(Some(file)),
                 Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-                Err(e) => Err(e.to_string()),
+                Err(e) => {
+                    crate::error::note_geectl_auth_rejection(&e);
+                    Err(e.to_string())
+                }
             };
             caches.files.insert(key, read.clone());
             read
@@ -1306,12 +1380,19 @@ fn git_maintained_packages_for_group(
     // contributes its packages.
     let mut groups: Vec<&str> = Vec::new();
     for (name, info) in file.packages.iter() {
+        if crate::error::auth_rejection_noted() {
+            break;
+        }
         let belongs_elsewhere =
             match factory_name_for_devel(obs, project, name, &group_packages, &mut caches.devel) {
                 Ok(mapping) if !mapping.found.is_empty() => false,
                 Ok(_) => match obs.devel_packages_lookup(name) {
                     Ok(Some((other_project, _))) => other_project != project,
-                    _ => false,
+                    Ok(None) => false,
+                    Err(e) => {
+                        crate::error::note_geectl_auth_rejection(&e);
+                        false
+                    }
                 },
                 // A link that cannot be read expands
                 // optimistically: the entry may belong here, and
@@ -1327,13 +1408,23 @@ fn git_maintained_packages_for_group(
     groups.sort();
     groups.dedup();
     for group_name in groups {
+        if crate::error::auth_rejection_noted() {
+            outcome.partial_failures.push(partial(
+                group_packages.clone(),
+                crate::error::auth_guard_error().to_string(),
+            ));
+            break;
+        }
         // A failed read caches its error: the next project
         // expanding this group records its own partial failure
         // from the cached error instead of reading it again.
         let read = match caches.group_members.get(group_name) {
             Some(cached) => cached.clone(),
             None => {
-                let read = obs.group_members(group_name).map_err(|e| e.to_string());
+                let read = obs.group_members(group_name).map_err(|e| {
+                    crate::error::note_geectl_auth_rejection(&e);
+                    e.to_string()
+                });
                 caches
                     .group_members
                     .insert(group_name.to_string(), read.clone());
@@ -1345,7 +1436,16 @@ fn git_maintained_packages_for_group(
             Err(error) => {
                 // A failed group lookup keeps the direct
                 // matches already collected: only the packages
-                // this group carried are reported partial.
+                // this group carried are reported partial. On a
+                // noted rejection the affected computation would
+                // present the credential again, so the whole
+                // group is reported partial instead.
+                if crate::error::auth_rejection_noted() {
+                    outcome
+                        .partial_failures
+                        .push(partial(group_packages.clone(), error));
+                    break;
+                }
                 let affected = affected_factory_packages(
                     obs,
                     project,
@@ -1389,6 +1489,12 @@ fn git_maintained_packages_for_group(
     // Every alias within this group still maps: a devel name
     // can carry several Factory aliases of this repo.
     for devel in matched {
+        if crate::error::auth_rejection_noted() {
+            if mapping_error.is_none() {
+                mapping_error = Some(crate::error::auth_guard_error().to_string());
+            }
+            break;
+        }
         match factory_name_for_devel(obs, project, &devel, &group_packages, &mut caches.devel) {
             Ok(mapping) => {
                 outcome.packages.extend(mapping.found);
@@ -1444,6 +1550,12 @@ fn affected_factory_packages(
     };
     let mut affected: Vec<String> = Vec::new();
     for devel in listed {
+        if crate::error::auth_rejection_noted() {
+            let mut all = group_packages.to_vec();
+            all.sort();
+            all.dedup();
+            return all;
+        }
         match factory_name_for_devel(obs, project, &devel, group_packages, devel_cache) {
             Ok(mapping) => {
                 affected.extend(mapping.found);
@@ -1476,12 +1588,16 @@ fn resolve_devel_link(
     if let Some(cached) = cache.get(factory) {
         return cached.clone();
     }
-    let resolved =
-        match crate::obs_gateway::retry_transient(|| obs.devel_project(FACTORY_PROJECT, factory)) {
-            Ok(Some(record)) => Ok(Some((record.project, record.package))),
-            Ok(None) => Ok(None),
-            Err(e) => Err(e.to_string()),
-        };
+    let resolved = match crate::obs_gateway::retry_transient(|| {
+        crate::error::guarded_geectl(|| obs.devel_project(FACTORY_PROJECT, factory))
+    }) {
+        Ok(Some(record)) => Ok(Some((record.project, record.package))),
+        Ok(None) => Ok(None),
+        Err(e) => {
+            crate::error::note_geectl_auth_rejection(&e);
+            Err(e.to_string())
+        }
+    };
     cache.insert(factory.to_string(), resolved.clone());
     resolved
 }
@@ -1559,6 +1675,13 @@ fn factory_name_for_devel(
     let mut failed: Vec<String> = Vec::new();
     let mut first_error: Option<String> = None;
     for factory in candidates {
+        if crate::error::auth_rejection_noted() {
+            if first_error.is_none() {
+                first_error = Some(crate::error::auth_guard_error().to_string());
+            }
+            failed.push(factory.clone());
+            continue;
+        }
         match resolve_devel_link(obs, factory, cache) {
             Ok(Some((ref other_project, ref other_package)))
                 if other_project == project && other_package == devel =>
@@ -1638,7 +1761,10 @@ fn resolve_git_repo_groups(
                 };
             }
         }
-        Err(e) => return Err(e.to_string()),
+        Err(e) => {
+            crate::error::note_geectl_auth_rejection(&e);
+            return Err(e.to_string());
+        }
     }
     let mut first_error: Option<String> = None;
     let mut unresolved_packages: Vec<String> = Vec::new();
@@ -1650,6 +1776,13 @@ fn resolve_git_repo_groups(
     let mut by_repo: BTreeMap<(crate::obs_gateway::ScmsyncEndpoint, String, String), GitRepoGroup> =
         BTreeMap::new();
     for package in packages {
+        if crate::error::auth_rejection_noted() {
+            if first_error.is_none() {
+                first_error = Some(crate::error::auth_guard_error().to_string());
+            }
+            unresolved_packages.push(package.clone());
+            continue;
+        }
         // The scmsync URL is read under the devel name,
         // resolved through the cached devel link: a renamed
         // package syncs from its devel name, never its Factory
@@ -1693,6 +1826,7 @@ fn resolve_git_repo_groups(
             },
             Ok(None) => {}
             Err(e) => {
+                crate::error::note_geectl_auth_rejection(&e);
                 if first_error.is_none() {
                     first_error = Some(e.to_string());
                 }
@@ -1792,8 +1926,19 @@ pub fn resolve_hygiene_projects_for_obs(
         cli_projects,
         obs.credentials().username(),
         &|login| {
-            lookup_maintained_projects(obs, login)
-                .map_err(|_| MAINTAINED_PROJECTS_LOOKUP_FAILED.to_string())
+            lookup_maintained_projects(obs, login).map_err(|e| {
+                // The static string keeps the login out of the
+                // log; the auth kind rides as the marker phrase
+                // so the daemon's breaker still trips.
+                if e.kind() == geectl::error::ErrorKind::AuthFailed {
+                    format!(
+                        "{MAINTAINED_PROJECTS_LOOKUP_FAILED}: {}",
+                        crate::error::AUTH_REJECTED_MARKER
+                    )
+                } else {
+                    MAINTAINED_PROJECTS_LOOKUP_FAILED.to_string()
+                }
+            })
         },
     )
 }
@@ -2185,6 +2330,31 @@ mod tests {
     }
 
     #[test]
+    fn maintained_projects_lookup_preserves_auth_kind() {
+        let http = crate::http::FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/group",
+                "<directory></directory>",
+            )
+            .with_status(
+            "https://api.opensuse.org/search/project?match=person%2F%40userid%3D%27test%27&limit=1000&offset=0",
+            401,
+            "unauthorized",
+        );
+        let obs = crate::test_support::test_obs_client(&http);
+        let config = crate::config::Config::default();
+        let err = resolve_hygiene_projects_for_obs(&config, &[], &obs).unwrap_err();
+        assert_eq!(
+            err,
+            format!(
+                "{MAINTAINED_PROJECTS_LOOKUP_FAILED}: {}",
+                crate::error::AUTH_REJECTED_MARKER
+            )
+        );
+        assert!(crate::error::auth_rejection_reason(&err).is_some());
+    }
+
+    #[test]
     fn resolve_projects_fails_closed_when_the_lookup_fails() {
         use crate::config::load_config_text;
         let cfg = load_config_text("").unwrap();
@@ -2249,6 +2419,37 @@ mod tests {
     }
 
     #[test]
+    fn lookup_maintained_projects_auth_skipped_item_fails_with_kind() {
+        // A meta read-back skipped as AuthFailed is a rejected
+        // credential, not a vanished project: the lookup fails
+        // with the kind preserved and the rejection noted, so
+        // the sweep stops instead of sweeping the partial list.
+        let _ = crate::error::take_auth_rejection();
+        let http = crate::http::FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/group",
+                "<directory></directory>",
+            )
+            .with(
+                "https://api.opensuse.org/search/project?match=person%2F%40userid%3D%27bob%27&limit=1000&offset=0",
+                "<collection matches=\"2\"><project name=\"home:bob\"><title>home:bob</title></project><project name=\"home:gone\"><title>home:gone</title></project></collection>",
+            )
+            .with(
+                "https://api.opensuse.org/source/home:bob/_meta",
+                "<project name=\"home:bob\"><person userid=\"bob\" role=\"maintainer\"/></project>",
+            )
+            .with_status(
+                "https://api.opensuse.org/source/home:gone/_meta",
+                401,
+                "unauthorized",
+            );
+        let obs = crate::test_support::test_obs_client(&http);
+        let err = lookup_maintained_projects(&obs, "bob").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AuthFailed, "{err}");
+        assert!(crate::error::take_auth_rejection().is_some());
+    }
+
+    #[test]
     fn skipped_maintained_package_line_names_the_reference_and_reason() {
         let line = skipped_maintained_package_line(&SkippedMembership {
             reference: "devel:gone/gone\n".to_string(),
@@ -2301,6 +2502,33 @@ mod tests {
             lookup_maintained_packages(&obs, "bob").unwrap(),
             vec!["foo".to_string()]
         );
+    }
+
+    #[test]
+    fn lookup_maintained_packages_auth_skipped_item_fails_with_kind() {
+        let _ = crate::error::take_auth_rejection();
+        let http = crate::http::FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/group",
+                "<directory></directory>",
+            )
+            .with(
+                "https://api.opensuse.org/search/package?match=person%2F%40userid%3D%27bob%27&limit=1000&offset=0",
+                "<collection matches=\"2\"><package name=\"foo\" project=\"devel:foo\"><title>Foo</title></package><package name=\"gone\" project=\"devel:gone\"><title>Gone</title></package></collection>",
+            )
+            .with(
+                "https://api.opensuse.org/source/devel:foo/foo/_meta",
+                "<package name=\"foo\" project=\"devel:foo\"><person userid=\"bob\" role=\"maintainer\"/></package>",
+            )
+            .with_status(
+                "https://api.opensuse.org/source/devel:gone/gone/_meta",
+                401,
+                "unauthorized",
+            );
+        let obs = crate::test_support::test_obs_client(&http);
+        let err = lookup_maintained_packages(&obs, "bob").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AuthFailed, "{err}");
+        assert!(crate::error::take_auth_rejection().is_some());
     }
 
     #[test]

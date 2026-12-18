@@ -69,6 +69,334 @@ use geectl::http::UreqClient;
 use geectl::obs::ObsClient;
 use geectl::pull_request::PullRequestClient;
 
+/// How long a tripped auth breaker waits before a single probe
+/// cycle re-tests the same credentials. One hour: long enough
+/// that a rejected credential cannot trip a provider lockout by
+/// repetition, short enough that a lockout expiring on its own
+/// recovers without an operator restart.
+pub const AUTH_BREAKER_PROBE_SECONDS: u64 = 3600;
+
+/// A poll failure, classified: an auth rejection trips the
+/// daemon's circuit breaker; anything else retries next cycle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PollError {
+    /// A forge rejected the credentials (401): stop collect for
+    /// this credential set until it changes or the probe interval
+    /// elapses. Re-polling rejected credentials every cycle is
+    /// what tripped the SUSEID account lockout (2026-12-18).
+    AuthRejected(String),
+    /// Any other poll failure: logged, retried next cycle.
+    Other(String),
+}
+
+impl std::fmt::Display for PollError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PollError::AuthRejected(message) | PollError::Other(message) => {
+                write!(f, "{message}")
+            }
+        }
+    }
+}
+
+/// Circuit breaker for rejected credentials. Tripped by an auth
+/// rejection, it blocks every forge-touching stage (poll,
+/// pipeline, cleanup) while the credential fingerprint is
+/// unchanged, until one probe cycle after
+/// [`AUTH_BREAKER_PROBE_SECONDS`]. A changed fingerprint (rotated
+/// token, edited config) probes immediately. The fingerprint is
+/// a hash of credential material; it is never logged.
+#[derive(Debug, Default)]
+pub struct AuthBreaker {
+    tripped: Option<TrippedAuth>,
+}
+
+#[derive(Debug)]
+struct TrippedAuth {
+    fingerprint: u64,
+    tripped_at: u64,
+    reason: String,
+}
+
+impl AuthBreaker {
+    /// Whether forge work is blocked at `now` for this credential
+    /// fingerprint. A changed fingerprint or an elapsed probe
+    /// interval unblocks exactly one probe cycle: the caller runs
+    /// it, and [`AuthBreaker::trip`] re-arms on a fresh rejection
+    /// or [`AuthBreaker::clear`] closes the breaker on success.
+    pub fn blocks(&self, now: u64, fingerprint: u64) -> Option<&str> {
+        let tripped = self.tripped.as_ref()?;
+        if tripped.fingerprint != fingerprint {
+            return None;
+        }
+        if now.saturating_sub(tripped.tripped_at) >= AUTH_BREAKER_PROBE_SECONDS {
+            return None;
+        }
+        Some(&tripped.reason)
+    }
+
+    /// Record an auth rejection for this fingerprint.
+    pub fn trip(&mut self, now: u64, fingerprint: u64, reason: String) {
+        self.tripped = Some(TrippedAuth {
+            fingerprint,
+            tripped_at: now,
+            reason,
+        });
+    }
+
+    /// Whether the breaker is tripped (blocking or probing).
+    pub fn is_tripped(&self) -> bool {
+        self.tripped.is_some()
+    }
+
+    /// Re-arm after a probe cycle that did not clear the
+    /// breaker: the probe is consumed, the next one waits a
+    /// full interval.
+    pub fn retrip(&mut self, now: u64, fingerprint: u64) {
+        if let Some(tripped) = &mut self.tripped {
+            tripped.tripped_at = now;
+            tripped.fingerprint = fingerprint;
+        }
+    }
+
+    /// A poll succeeded: the credentials work, close the breaker.
+    pub fn clear(&mut self) {
+        self.tripped = None;
+    }
+
+    /// Whether a probe cycle failing `Other` (network/5xx,
+    /// never auth-tested) consumes the probe: only when the
+    /// fingerprint is the one that tripped. A changed
+    /// fingerprint keeps probing until a poll succeeds or
+    /// auth-rejects.
+    pub fn probe_consumed_by_other(&self, fingerprint: u64) -> bool {
+        self.tripped_fingerprint() == Some(fingerprint)
+    }
+
+    /// The fingerprint the breaker tripped on, when tripped.
+    pub fn tripped_fingerprint(&self) -> Option<u64> {
+        self.tripped.as_ref().map(|tripped| tripped.fingerprint)
+    }
+
+    /// Persist the tripped state beside the queue store, so a
+    /// restart or crash-loop does not re-present rejected
+    /// credentials: only `tripped_at` + `fingerprint` are
+    /// stored (never credential material, never the reason
+    /// text, which may quote a forge). A cleared breaker
+    /// removes the file.
+    pub fn save(&self, path: &std::path::Path) -> Result<(), String> {
+        match &self.tripped {
+            Some(tripped) => {
+                let text = serde_json::json!({
+                    "tripped_at": tripped.tripped_at,
+                    "fingerprint": tripped.fingerprint,
+                })
+                .to_string();
+                crate::atomic::atomic_write(path, &text)
+            }
+            None => match std::fs::remove_file(path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(format!("cannot remove auth breaker state: {e}")),
+            },
+        }
+    }
+
+    /// Restore a persisted tripped state. A missing file is a
+    /// closed breaker. Anything else unreadable or malformed
+    /// fails safe, never open: the state is quarantined beside
+    /// the original, the breaker starts tripped for the
+    /// current fingerprint, and a valid tripped state is
+    /// written back at once — a crash-loop must not re-present
+    /// rejected credentials on every restart because the state
+    /// file rotted. A future `tripped_at` (clock skew, hand
+    /// edit) clamps to `now`, so it blocks for one probe
+    /// interval from now, never arbitrarily far out.
+    pub fn load(path: &std::path::Path, now: u64, fingerprint: u64) -> Self {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return AuthBreaker::default();
+            }
+            Err(e) => {
+                return Self::fail_safe(
+                    path,
+                    now,
+                    fingerprint,
+                    &format!("cannot read auth breaker state: {e}"),
+                );
+            }
+        };
+        let parsed = serde_json::from_str::<serde_json::Value>(&text)
+            .map_err(|e| format!("malformed auth breaker state: {e}"))
+            .and_then(|value| {
+                let tripped_at = value
+                    .get("tripped_at")
+                    .and_then(serde_json::Value::as_u64)
+                    .ok_or_else(|| "malformed auth breaker state: no tripped_at".to_string())?;
+                let fingerprint = value
+                    .get("fingerprint")
+                    .and_then(serde_json::Value::as_u64)
+                    .ok_or_else(|| "malformed auth breaker state: no fingerprint".to_string())?;
+                Ok((tripped_at, fingerprint))
+            });
+        match parsed {
+            Ok((tripped_at, fingerprint)) => AuthBreaker {
+                tripped: Some(TrippedAuth {
+                    fingerprint,
+                    tripped_at: tripped_at.min(now),
+                    reason: "credentials rejected (restored after restart)".to_string(),
+                }),
+            },
+            Err(e) => Self::fail_safe(path, now, fingerprint, &e),
+        }
+    }
+
+    /// The fail-safe restore for unreadable/malformed state:
+    /// quarantine the file, start tripped for the current
+    /// fingerprint, persist that state immediately. Every step
+    /// is logged; a failed quarantine or write still returns
+    /// the tripped breaker (the cycle-end save retries).
+    fn fail_safe(path: &std::path::Path, now: u64, fingerprint: u64, cause: &str) -> Self {
+        let mut quarantine = path.as_os_str().to_os_string();
+        quarantine.push(".corrupt");
+        let quarantine = std::path::PathBuf::from(quarantine);
+        match std::fs::rename(path, &quarantine) {
+            Ok(()) => eprintln!(
+                "{cause}: quarantined to {}; auth circuit breaker starts tripped (fail safe, not open)",
+                quarantine.display()
+            ),
+            Err(e) => eprintln!(
+                "{cause}: cannot quarantine to {} ({e}); auth circuit breaker starts tripped (fail safe, not open)",
+                quarantine.display()
+            ),
+        }
+        let breaker = AuthBreaker {
+            tripped: Some(TrippedAuth {
+                fingerprint,
+                tripped_at: now,
+                reason: "auth breaker state unreadable; failing safe".to_string(),
+            }),
+        };
+        if let Err(e) = breaker.save(path) {
+            eprintln!(
+                "cannot persist the fail-safe auth circuit breaker ({e}): it blocks this process and the cycle-end save retries; a restart before a successful save re-reads the quarantined state and fails safe again"
+            );
+        }
+        breaker
+    }
+}
+
+/// The auth-breaker state file: beside the queue store, so it
+/// survives restarts with the rest of the daemon state.
+pub fn auth_breaker_state_path(queue_path: &str) -> std::path::PathBuf {
+    let mut path = std::path::PathBuf::from(queue_path);
+    path.as_mut_os_string().push(".auth-breaker.json");
+    path
+}
+
+/// Build the default OBS client from the current credential
+/// resolution (geectl config + environment), the same
+/// resolution the poll's per-instance clients use. The daemon
+/// calls this every cycle, so a rotated credential reaches
+/// the pipeline and cleanup clients too — a startup-captured
+/// client would re-present the old rejected credential and
+/// re-trip under the new fingerprint until restart.
+pub fn build_default_obs_client<'a>(geectl_http: &'a UreqClient) -> Result<ObsClient<'a>, String> {
+    let file_config = geectl::config::load_config().map_err(|e| e.to_string())?;
+    let effective = geectl::config::effective_config(&file_config).map_err(|e| e.to_string())?;
+    let obs_url = effective
+        .config
+        .obs_url
+        .as_deref()
+        .unwrap_or(geectl::obs::OBS_API_BASE);
+    let credentials =
+        geectl::auth::EnvObsAuth::credentials_for_url(obs_url, obs_url, &file_config.instances)
+            .map_err(|e| e.to_string())?;
+    ObsClient::with_base_and_credentials(geectl_http, obs_url, credentials)
+        .map_err(|e| e.to_string())
+}
+
+/// Fingerprint of the credential material the daemon would
+/// present this cycle: every credential-bearing environment
+/// variable plus the config file bytes. Hashed, never logged;
+/// only equality matters (changed credentials probe at once).
+/// The value is persisted in the auth-breaker state, so the
+/// hash is the stable FNV-1a ([`crate::atomic::fnv1a_64`]),
+/// never std's `DefaultHasher`: std does not guarantee its
+/// algorithm across releases, and a toolchain bump flipping
+/// the fingerprint would make a restored breaker read the
+/// same rejected credentials as rotated and probe them at
+/// once.
+fn credential_fingerprint(config_path: &str) -> u64 {
+    // vars_os: a non-Unicode value must not panic the daemon
+    // loop (a crash loop would also reset the breaker).
+    let mut vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
+        .filter(|(name, _)| {
+            let name = name.to_string_lossy();
+            name.starts_with("GEECTL_")
+                || name.starts_with("GITHUB_TOKEN")
+                || name.starts_with("GITLAB_TOKEN")
+                || name.starts_with("JIRA_")
+                || name.starts_with("BUGZILLA_")
+        })
+        .collect();
+    vars.sort();
+    let mut files: Vec<Option<Vec<u8>>> = Vec::new();
+    // Secret files named by *_FILE variables: their contents are
+    // the credential that rotates.
+    for (name, value) in &vars {
+        if name.to_string_lossy().contains("_FILE") {
+            files.push(std::fs::read(value).ok());
+        }
+    }
+    // The geectl config file: instance credentials resolved from
+    // it rotate there, not in the environment.
+    files.push(
+        geectl::config::config_path()
+            .ok()
+            .and_then(|path| std::fs::read(path).ok()),
+    );
+    files.push(std::fs::read(config_path).ok());
+    credential_fingerprint_of(&vars, &files)
+}
+
+/// The pure core of [`credential_fingerprint`]: FNV-1a over a
+/// length-prefixed encoding of the sorted variables and the
+/// file contents in order (`None` for an unreadable file, so a
+/// file appearing or vanishing flips the fingerprint, and an
+/// empty file differs from a missing one). The length prefixes
+/// keep field boundaries unambiguous: no two different
+/// variable sets encode to the same byte stream.
+fn credential_fingerprint_of(
+    vars: &[(std::ffi::OsString, std::ffi::OsString)],
+    files: &[Option<Vec<u8>>],
+) -> u64 {
+    use crate::atomic::{fnv1a_64_update, FNV1A_64_OFFSET_BASIS};
+    fn field(hash: u64, bytes: &[u8]) -> u64 {
+        let hash = fnv1a_64_update(hash, &(bytes.len() as u64).to_le_bytes());
+        fnv1a_64_update(hash, bytes)
+    }
+    let mut hash = fnv1a_64_update(FNV1A_64_OFFSET_BASIS, &(vars.len() as u64).to_le_bytes());
+    for (name, value) in vars {
+        hash = field(hash, name.as_encoded_bytes());
+        hash = field(hash, value.as_encoded_bytes());
+    }
+    hash = fnv1a_64_update(hash, &(files.len() as u64).to_le_bytes());
+    for file in files {
+        match file {
+            Some(bytes) => {
+                hash = fnv1a_64_update(hash, &[1]);
+                hash = field(hash, bytes);
+            }
+            None => {
+                hash = fnv1a_64_update(hash, &[0]);
+            }
+        }
+    }
+    hash
+}
+
 /// What one cycle did: continue with the next cycle, pause (the
 /// kill switch is on — the loop sleeps and re-checks), or stop
 /// (the monthly budget is spent, or the budget gate cannot be
@@ -774,7 +1102,7 @@ pub fn poll_and_ingest(
     queue: &mut Queue,
     dry_run: &DryRun,
     metrics: &Metrics,
-) -> Result<PollSummary, String> {
+) -> Result<PollSummary, PollError> {
     poll_and_ingest_with_tokens(
         geectl_http,
         http,
@@ -837,9 +1165,9 @@ fn poll_and_ingest_with_tokens(
     gitlab_tokens: &HostTokens,
     jira_credentials: Option<(String, String)>,
     metrics: &Metrics,
-) -> Result<PollSummary, String> {
-    let scan =
-        enumerate_instances().map_err(|e| format!("cannot enumerate geectl instances: {e}"))?;
+) -> Result<PollSummary, PollError> {
+    let scan = enumerate_instances()
+        .map_err(|e| PollError::Other(format!("cannot enumerate geectl instances: {e}")))?;
     for (alias, reason) in &scan.unscannable {
         eprintln!(
             "instance {} is unscannable ({}): its forges are not polled",
@@ -989,10 +1317,10 @@ fn poll_and_ingest_with_tokens(
         })
         .collect();
     if !rejected.is_empty() {
-        return Err(format!(
+        return Err(PollError::AuthRejected(format!(
             "{}: refresh the forge token and retry; nothing was ingested from this poll",
             rejected.join("; ")
-        ));
+        )));
     }
     // The GitHub, GitLab, Bugwarden, and Jira polls that ran completely this cycle: a
     // complete poll lists every open item on the instance, so a
@@ -1085,7 +1413,7 @@ fn poll_and_ingest_with_tokens(
         dry_run,
         &configured_aliases,
     )
-    .map_err(|e| e.0)?;
+    .map_err(|e| PollError::Other(e.0))?;
     summary.upserted = ingest.upserted;
     summary.updated = ingest.updated;
     summary.skipped_unknown = ingest.skipped_unknown;
@@ -1243,6 +1571,10 @@ pub struct CleanupRun {
     /// sweep itself failed): the caller must not report the run
     /// as a successful empty sweep.
     pub swept: bool,
+    /// The sweep/resolution presented rejected credentials:
+    /// the daemon trips its auth circuit breaker on it instead
+    /// of retrying the sweep every cycle.
+    pub auth_rejected: Option<String>,
     /// Due entries held on undelivered notification by this run.
     pub held: usize,
     /// Entries newly qualified (notified) by this run.
@@ -1262,6 +1594,7 @@ impl CleanupRun {
             prev_last_run,
             trigger,
             swept: false,
+            auth_rejected: None,
             held: 0,
             newly_qualified: 0,
             due: 0,
@@ -1383,6 +1716,7 @@ fn run_cleanup_triggered(
     // with empty overrides would silently enforce in the config's
     // projects while the log line names the CLI's.
     let prev_last_run = queue.cleanup_last_run();
+    let mut auth_rejected: Option<String> = None;
     let mut newly_recorded = Vec::new();
     let mut swept = false;
     let mut outcome = (0usize, 0usize, 0usize, ExecutionReport::default());
@@ -1454,6 +1788,11 @@ fn run_cleanup_triggered(
                 due_before_hold - (partition.due_packages.len() + partition.due_repositories.len());
             let execution = execute_cleanup(obs, &partition, enforcement_dry_run);
             for failure in &execution.failures {
+                if auth_rejected.is_none() {
+                    auth_rejected = crate::error::auth_rejection_reason(&failure.error);
+                }
+            }
+            for failure in &execution.failures {
                 eprintln!(
                     "cleanup enforcement failed for {}: {}",
                     failure.key, failure.error
@@ -1512,6 +1851,9 @@ fn run_cleanup_triggered(
             queue.set_cleanup_last_run(Some(now));
         }
         Err(e) => {
+            if e.kind() == geectl::error::ErrorKind::AuthFailed {
+                auth_rejected = Some(e.to_string());
+            }
             eprintln!("cleanup sweep failed ({e}): the next cycle retries");
         }
     }
@@ -1520,6 +1862,7 @@ fn run_cleanup_triggered(
         prev_last_run,
         trigger: Some(trigger),
         swept,
+        auth_rejected,
         held: outcome.2,
         newly_qualified: outcome.0,
         due: outcome.1,
@@ -1566,7 +1909,9 @@ pub fn run_cleanup_if_due(
         Ok(projects) => projects,
         Err(e) => {
             eprintln!("cleanup skipped: cannot resolve sweep projects: {e}");
-            return CleanupRun::not_run(Some(trigger), prev_last_run);
+            let mut run = CleanupRun::not_run(Some(trigger), prev_last_run);
+            run.auth_rejected = crate::error::auth_rejection_reason(&e);
+            return run;
         }
     };
     run_cleanup_triggered(obs, queue, now, dry_run, live, trigger, &projects)
@@ -1733,6 +2078,20 @@ fn pipeline_by_forge_line(
 /// the queue is clean after this cycle: true unless the post-cycle
 /// save failed — an early return (kill switch, budget gate) leaves
 /// the flag as it entered.
+/// A poll Ok clears the breaker only when no stage noted a
+/// rejection into it: a swallowed enrichment rejection is not
+/// credentials working. The note stays for the pipeline's
+/// opening auth stop, which trips the breaker.
+fn clear_breaker_after_poll(breaker: &mut AuthBreaker) {
+    if crate::error::auth_rejection_noted() {
+        eprintln!(
+            "poll: a stage noted an auth rejection; the breaker is not cleared and the pipeline stops on it"
+        );
+    } else {
+        breaker.clear();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn cycle(
     geectl_http: &UreqClient,
@@ -1749,12 +2108,17 @@ fn cycle(
     testing: &Testing,
     queue_clean: bool,
     metrics: &Metrics,
+    breaker: &mut AuthBreaker,
+    fingerprint: u64,
 ) -> (CycleOutcome, bool, Option<PollSummary>) {
     // The observer caps reload every cycle: a tightened cap
     // applies from this cycle's budget gate, not from the next
     // restart. The ledger, reservations, and carried remainders
     // are kept (see `Observer::update_settings`).
     observer.update_settings(config.observer.clone());
+    // Drain any stale noted rejection from outside this cycle:
+    // it must not trip this cycle for a previous rejection.
+    let _ = crate::error::take_auth_rejection();
     let now = now_unix();
     if config.kill_switch {
         eprintln!("kill switch is on: daemon paused, nothing polled or filed this cycle");
@@ -1797,6 +2161,19 @@ fn cycle(
             );
         }
     }
+    // The auth circuit breaker: a forge rejected these
+    // credentials, so no forge-touching stage runs until the
+    // credentials change or the probe interval elapses.
+    // Re-polling rejected credentials every cycle trips provider
+    // lockouts (SUSEID, 2026-12-18); the stopped state is logged
+    // every cycle so the dashboard log names it, not silence.
+    if let Some(reason) = breaker.blocks(now, fingerprint) {
+        eprintln!(
+            "auth circuit breaker open ({reason}): poll, pipeline and cleanup stopped until the credentials change or the {}s probe interval elapses",
+            AUTH_BREAKER_PROBE_SECONDS
+        );
+        return (CycleOutcome::Continue, queue_clean, None);
+    }
     // The cycle's stage timings start here: the budget gate
     // and kill switch above are not cycle work, so a throttled
     // or paused cycle records nothing.
@@ -1809,6 +2186,10 @@ fn cycle(
     // inline and report their failure on the pipeline report),
     // so the failure is carried to the cycle-end save: the flush
     // shortcut below is only safe when nothing failed.
+    // A tripped breaker that no longer blocks is probing: this
+    // cycle is the single probe, consumed whatever its outcome
+    // unless the poll succeeds and clears the breaker.
+    let probing = breaker.is_tripped();
     let poll_timer = metrics.timer(STAGE_POLL);
     let (poll_failed, down_set, poll_summary) = match poll_and_ingest(
         geectl_http,
@@ -1831,9 +2212,26 @@ fn cycle(
                     summary.skipped_unknown,
                     summary.skipped_out_of_scope
                 );
+            clear_breaker_after_poll(breaker);
             (false, summary.down.clone(), Some(summary))
         }
-        Err(e) => {
+        Err(PollError::AuthRejected(e)) => {
+            eprintln!(
+                "forge poll failed ({e}): auth circuit breaker tripped; pipeline and cleanup skipped this cycle"
+            );
+            breaker.trip(now_unix(), fingerprint, e);
+            (true, DownSet::default(), None)
+        }
+        Err(PollError::Other(e)) => {
+            // Consume the probe only when the fingerprint is
+            // unchanged: a changed fingerprint was never
+            // auth-tested by an Other failure (network/5xx),
+            // so re-arming against it would lock the new
+            // credentials out for an hour untested. The old
+            // trip stands; the next cycle probes again.
+            if probing && breaker.probe_consumed_by_other(fingerprint) {
+                breaker.retrip(now_unix(), fingerprint);
+            }
             eprintln!("forge poll failed ({e}): continuing with the queue as-is");
             (true, DownSet::default(), None)
         }
@@ -1841,25 +2239,32 @@ fn cycle(
     drop(poll_timer);
     let mut last_cycle_changed = false;
     let pipeline_timer = metrics.timer(STAGE_PIPELINE);
-    let (pipeline_failed, pipeline_save_failed) = match run_pipeline_once(
-        geectl_http,
-        http,
-        obs,
-        factory,
-        watcher,
-        config,
-        queue,
-        None,
-        review_ruleset_path,
-        dry_run,
-        testing,
-        Some(observer),
-        down_set,
-        metrics,
-        &[],
-    ) {
-        Ok(report) => {
-            eprintln!(
+    // A poll auth rejection this cycle stops the pipeline too:
+    // discovery and collect would present the same rejected
+    // credentials again within the cycle.
+    let auth_stopped = breaker.blocks(now_unix(), fingerprint).is_some();
+    let (pipeline_failed, pipeline_save_failed) = if auth_stopped {
+        (true, false)
+    } else {
+        match run_pipeline_once(
+            geectl_http,
+            http,
+            obs,
+            factory,
+            watcher,
+            config,
+            queue,
+            None,
+            review_ruleset_path,
+            dry_run,
+            testing,
+            Some(observer),
+            down_set,
+            metrics,
+            &[],
+        ) {
+            Ok(report) => {
+                eprintln!(
                 "pipeline: dispatched {} filed {} planned {} skipped {} cap-stopped {} escalated {} stuck {} held {}",
                 report.dispatched,
                 report.filed,
@@ -1870,30 +2275,51 @@ fn cycle(
                 report.stuck,
                 report.held
             );
-            eprintln!("{}", pipeline_by_forge_line(&report.dispatch_by_forge));
-            if report.save_failed {
-                eprintln!(
+                eprintln!("{}", pipeline_by_forge_line(&report.dispatch_by_forge));
+                if report.save_failed {
+                    eprintln!(
                     "pipeline: a mid-cycle save failed; the cycle-end save takes the rescue path"
                 );
+                }
+                // The last-cycle record is what the status view shows:
+                // record it even when the pass dispatched and skipped
+                // nothing, so the view never reads the cycle before. A
+                // pass with the same counts as the stored one reports
+                // unchanged and skips the cycle-end save (see
+                // `record_last_cycle_dispatch`).
+                if let Some(reason) = &report.auth_rejected {
+                    breaker.trip(now_unix(), fingerprint, reason.clone());
+                    eprintln!("pipeline stage auth rejection: auth circuit breaker tripped");
+                }
+                last_cycle_changed =
+                    queue.record_last_cycle_dispatch(now_unix(), report.dispatch_by_forge);
+                (false, report.save_failed)
             }
-            // The last-cycle record is what the status view shows:
-            // record it even when the pass dispatched and skipped
-            // nothing, so the view never reads the cycle before. A
-            // pass with the same counts as the stored one reports
-            // unchanged and skips the cycle-end save (see
-            // `record_last_cycle_dispatch`).
-            last_cycle_changed =
-                queue.record_last_cycle_dispatch(now_unix(), report.dispatch_by_forge);
-            (false, report.save_failed)
-        }
-        Err(e) => {
-            eprintln!("pipeline failed ({e}): continuing next cycle");
-            (true, false)
+            Err(e) => {
+                // A pipeline auth rejection (discovery/collect
+                // presenting rejected credentials the poll did not
+                // trip on) opens the breaker the same way.
+                if crate::error::auth_rejection_reason(&e).is_some() {
+                    breaker.trip(now_unix(), fingerprint, e.clone());
+                    eprintln!("pipeline failed ({e}): auth circuit breaker tripped");
+                } else {
+                    eprintln!("pipeline failed ({e}): continuing next cycle");
+                }
+                (true, false)
+            }
         }
     };
     drop(pipeline_timer);
+    if let Some(reason) = crate::error::take_auth_rejection() {
+        breaker.trip(now_unix(), fingerprint, reason);
+        eprintln!("stage auth rejection: auth circuit breaker tripped");
+    }
     let mut cleanup_timer = metrics.timer(STAGE_CLEANUP);
-    let run = run_cleanup_if_due(obs, config, queue, queue_path, now, dry_run, live);
+    let run = if breaker.blocks(now_unix(), fingerprint).is_some() {
+        CleanupRun::not_run(None, queue.cleanup_last_run())
+    } else {
+        run_cleanup_if_due(obs, config, queue, queue_path, now, dry_run, live)
+    };
     // A cleanup that never started (no trigger fired) records
     // nothing: a near-zero observation would deflate the average
     // of the cycles that really swept. An attempted cleanup — a
@@ -1903,6 +2329,14 @@ fn cycle(
         cleanup_timer.cancel();
     }
     drop(cleanup_timer);
+    if let Some(reason) = crate::error::take_auth_rejection() {
+        breaker.trip(now_unix(), fingerprint, reason);
+        eprintln!("stage auth rejection: auth circuit breaker tripped");
+    }
+    if let Some(reason) = &run.auth_rejected {
+        breaker.trip(now_unix(), fingerprint, reason.clone());
+        eprintln!("cleanup auth rejection: auth circuit breaker tripped");
+    }
     let save_timer = metrics.timer(STAGE_SAVE);
     let queue_clean = finish_cycle(
         queue,
@@ -1927,6 +2361,59 @@ fn cycle(
     (CycleOutcome::Continue, queue_clean, poll_summary)
 }
 
+/// Persist the auth breaker at a cycle end, logging a failure:
+/// the in-memory breaker still blocks this process, and the
+/// save retries at the next cycle end — including a cycle
+/// whose OBS client could not be rebuilt.
+fn persist_auth_breaker(auth_breaker: &AuthBreaker, breaker_path: &std::path::Path) {
+    if let Err(e) = auth_breaker.save(breaker_path) {
+        eprintln!(
+            "cannot persist the auth circuit breaker ({e}): the in-memory breaker still blocks this process and the save retries next cycle; a restart before a successful save may re-present rejected credentials once"
+        );
+    }
+}
+
+/// Finish a cycle whose OBS client could not be rebuilt: no
+/// forge work is presented, but the cycle still ends like any
+/// other — the queue reloads, so external edits are not held
+/// hostage to a broken credential resolution; the dashboard
+/// publishes a finished cycle instead of showing one in
+/// progress until the resolution heals; and the auth-breaker
+/// save retries, as its failure log promises. The queue-clean
+/// flag is untouched: no save ran, so a dirty queue stays
+/// dirty and its reload stays skipped.
+fn finish_cycle_without_obs_client(
+    ui_state: &Arc<UiState>,
+    queue_clean: bool,
+    dry_run: &DryRun,
+    ui_base_url: Option<String>,
+    cycle_started: u64,
+    auth_breaker: &AuthBreaker,
+    breaker_path: &std::path::Path,
+) {
+    {
+        let mut queue = lock_queue(&ui_state.queue);
+        let observer = lock_observer(&ui_state.observer);
+        let reloaded = maybe_reload_queue(&mut queue, queue_clean, dry_run);
+        ui_state.watch_cycle(&mut queue, reloaded);
+        // The notification link line follows the reloaded
+        // config, like a cycle that runs.
+        queue.notifier().set_ui_base_url(ui_base_url);
+        queue.on_progress = None;
+        ui_state.publish(
+            &queue,
+            &observer,
+            None,
+            CycleStatus {
+                in_progress: false,
+                started_at: Some(cycle_started),
+                finished_at: Some(now_unix()),
+            },
+        );
+    }
+    persist_auth_breaker(auth_breaker, breaker_path);
+}
+
 /// Run the daemon: reclaim stale locks, check the budget is
 /// finite for a live run, then loop forever (until the monthly
 /// budget is spent). The config is reloaded each cycle; a reload
@@ -1942,14 +2429,14 @@ fn cycle(
 /// failure (an unreadable queue, a corrupt budget ledger, an
 /// unlimited budget on a live run, or an unreclaimable store) or on
 /// a mid-run stop failure (a budget gate or budget check failure,
-/// `CycleOutcome::StopFailed`).
+/// `CycleOutcome::StopFailed`). The OBS/factory/watcher
+/// clients are rebuilt every cycle from the current credential
+/// resolution (see [`build_default_obs_client`]), so credential
+/// rotation reaches every stage without a restart.
 #[allow(clippy::too_many_arguments)]
 pub fn run_daemon(
     geectl_http: &UreqClient,
     http: &crate::http::UreqClient,
-    obs: &ObsClient,
-    factory: &FactoryClient,
-    watcher: &Watcher,
     config: Config,
     config_path: &str,
     queue_path: &str,
@@ -2075,6 +2562,17 @@ pub fn run_daemon(
     };
     // Freshly opened, the in-memory queue matches the file.
     let mut queue_clean = true;
+    // The auth circuit breaker lives across cycles: a rejected
+    // credential stops collect until it changes or the probe
+    // interval elapses (see `AuthBreaker`).
+    // Restore the persisted breaker: a restart must not
+    // re-present rejected credentials (see `AuthBreaker::save`).
+    let breaker_path = auth_breaker_state_path(queue_path);
+    let mut auth_breaker = AuthBreaker::load(
+        &breaker_path,
+        now_unix(),
+        credential_fingerprint(config_path),
+    );
     loop {
         match load_config(config_path) {
             Ok(reloaded) => current = reloaded,
@@ -2119,6 +2617,31 @@ pub fn run_daemon(
         }
         let cycle_started = now_unix();
         ui_state.mark_cycle_started(cycle_started);
+        // Rebuild the OBS client from the current credential
+        // resolution every cycle: rotation recovery must reach
+        // the pipeline and cleanup, not only the poll. A build
+        // failure presents nothing; the cycle still finishes
+        // (queue reload, finished publish, breaker save) instead
+        // of leaving the dashboard showing it in progress.
+        let obs = match build_default_obs_client(geectl_http) {
+            Ok(obs) => obs,
+            Err(e) => {
+                eprintln!(
+                    "cannot build the OBS client ({e}): skipping this cycle, no forge work presented"
+                );
+                finish_cycle_without_obs_client(
+                    &ui_state,
+                    queue_clean,
+                    dry_run,
+                    current.ui_base_url.clone(),
+                    cycle_started,
+                    &auth_breaker,
+                    &breaker_path,
+                );
+                std::thread::sleep(Duration::from_secs(current.planner.poll_interval_seconds));
+                continue;
+            }
+        };
         let (outcome, clean) = {
             let mut queue = lock_queue(&shared_queue);
             let mut observer = lock_observer(&shared_observer);
@@ -2129,12 +2652,17 @@ pub fn run_daemon(
             queue
                 .notifier()
                 .set_ui_base_url(current.ui_base_url.clone());
+            let factory = FactoryClient::new(&obs);
+            let mut watcher = Watcher::new(http, FactoryClient::new(&obs), None, dry_run);
+            if let Some(dir) = crate::watcher::repology_state_dir(queue_path) {
+                watcher = watcher.with_repology_state_dir(dir);
+            }
             let (outcome, clean, poll) = cycle(
                 geectl_http,
                 http,
-                obs,
-                factory,
-                watcher,
+                &obs,
+                &factory,
+                &watcher,
                 &current,
                 &mut queue,
                 &mut observer,
@@ -2144,6 +2672,8 @@ pub fn run_daemon(
                 testing,
                 queue_clean,
                 &metrics,
+                &mut auth_breaker,
+                credential_fingerprint(config_path),
             );
             queue.on_progress = None;
             // Publish the cycle-end state before releasing the
@@ -2163,6 +2693,7 @@ pub fn run_daemon(
             (outcome, clean)
         };
         queue_clean = clean;
+        persist_auth_breaker(&auth_breaker, &breaker_path);
         match outcome {
             CycleOutcome::Continue | CycleOutcome::Paused => {}
             CycleOutcome::Stop(reason) => {
@@ -2592,6 +3123,51 @@ mod tests {
     }
 
     #[test]
+    fn cycle_with_tripped_auth_breaker_skips_forge_work() {
+        // A tripped breaker blocks the whole cycle: no poll, no
+        // pipeline, no cleanup — the cycle continues (daemon
+        // stays up, dashboard serves) and reports no poll.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let queue_path = dir.path().join("queue.json");
+        let queue_path = queue_path.to_str().unwrap();
+        let mut queue = Queue::open(queue_path).unwrap();
+        let mut observer = observer_in(dir.path(), 300_000, 3_000_000_000);
+        let config = load_config_text("report_only: true\n").unwrap();
+        let geectl_http = geectl::http::UreqClient::new(geectl::http::Timeout::default()).unwrap();
+        let http = crate::http::UreqClient::new();
+        let fake = FakeHttpClient::new();
+        let obs = obs_with_creds(&fake);
+        let factory = FactoryClient::new(&obs);
+        let dry_run = DryRun::new(true);
+        let watcher = Watcher::new(&fake, factory, None, &dry_run);
+        let testing = Testing::new(false);
+        let mut breaker = AuthBreaker::default();
+        breaker.trip(now_unix(), 42, "obs rejected".to_string());
+        let (outcome, clean, poll) = cycle(
+            &geectl_http,
+            &http,
+            &obs,
+            &factory,
+            &watcher,
+            &config,
+            &mut queue,
+            &mut observer,
+            queue_path,
+            "review-ruleset.json",
+            &dry_run,
+            &testing,
+            true,
+            &Metrics::new(),
+            &mut breaker,
+            42,
+        );
+        assert!(matches!(outcome, CycleOutcome::Continue), "{outcome:?}");
+        assert!(clean);
+        assert!(poll.is_none());
+        assert!(breaker.is_tripped());
+    }
+
+    #[test]
     fn cycle_stops_when_the_budget_gate_cannot_be_trusted() {
         // A live cycle with an unlimited budget: the gate cannot
         // be trusted, so the cycle stops the daemon instead of
@@ -2626,6 +3202,8 @@ mod tests {
             &testing,
             true,
             &Metrics::new(),
+            &mut AuthBreaker::default(),
+            0,
         );
         assert!(
             matches!(outcome, CycleOutcome::StopFailed(ref reason) if reason.contains("budget gate failed")),
@@ -2673,6 +3251,8 @@ mod tests {
             &testing,
             true,
             &Metrics::new(),
+            &mut AuthBreaker::default(),
+            0,
         );
         assert!(
             matches!(outcome, CycleOutcome::StopFailed(ref reason) if reason.contains("budget check failed")),
@@ -6435,6 +7015,205 @@ mod tests {
     }
 
     #[test]
+    fn auth_breaker_blocks_same_credentials_until_probe_or_change() {
+        let mut breaker = AuthBreaker::default();
+        assert!(breaker.blocks(1_000, 42).is_none());
+        breaker.trip(1_000, 42, "obs rejected".to_string());
+        // Same credentials: blocked, reason surfaced.
+        assert_eq!(breaker.blocks(1_060, 42), Some("obs rejected"));
+        assert_eq!(
+            breaker.blocks(1_000 + AUTH_BREAKER_PROBE_SECONDS - 1, 42),
+            Some("obs rejected")
+        );
+        // Probe interval elapsed: one probe cycle allowed.
+        assert!(breaker
+            .blocks(1_000 + AUTH_BREAKER_PROBE_SECONDS, 42)
+            .is_none());
+        // Changed credentials probe immediately.
+        assert!(breaker.blocks(1_060, 43).is_none());
+        // A fresh rejection on the probe re-arms from the probe.
+        breaker.trip(
+            1_000 + AUTH_BREAKER_PROBE_SECONDS,
+            42,
+            "still bad".to_string(),
+        );
+        assert_eq!(
+            breaker.blocks(1_000 + AUTH_BREAKER_PROBE_SECONDS + 60, 42),
+            Some("still bad")
+        );
+        // Success clears.
+        breaker.clear();
+        assert!(breaker.blocks(2_000, 42).is_none());
+    }
+
+    #[test]
+    fn auth_breaker_probe_is_consumed_by_retrip() {
+        let mut breaker = AuthBreaker::default();
+        breaker.trip(0, 7, "bad".to_string());
+        assert!(breaker.is_tripped());
+        // Probe allowed after the interval, then consumed:
+        assert!(breaker.blocks(AUTH_BREAKER_PROBE_SECONDS, 7).is_none());
+        breaker.retrip(AUTH_BREAKER_PROBE_SECONDS, 7);
+        assert_eq!(
+            breaker.blocks(AUTH_BREAKER_PROBE_SECONDS + 60, 7),
+            Some("bad")
+        );
+    }
+
+    #[test]
+    fn auth_breaker_probe_other_consumes_only_same_fingerprint() {
+        let mut breaker = AuthBreaker::default();
+        assert!(!breaker.probe_consumed_by_other(42));
+        breaker.trip(1000, 42, "rejected".to_string());
+        assert!(breaker.probe_consumed_by_other(42));
+        // Rotated credentials: an Other failure never tested
+        // them, so the probe is not consumed against them.
+        assert!(!breaker.probe_consumed_by_other(43));
+        assert!(breaker.blocks(1000, 42).is_some());
+        assert!(breaker.blocks(1000, 43).is_none());
+    }
+
+    #[test]
+    fn auth_breaker_persists_across_restart() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json.auth-breaker.json");
+        // Missing file: closed breaker.
+        assert!(!AuthBreaker::load(&path, 1000, 42).is_tripped());
+        let mut breaker = AuthBreaker::default();
+        breaker.trip(1000, 42, "rejected".to_string());
+        breaker.save(&path).unwrap();
+        let restored = AuthBreaker::load(&path, 1000, 42);
+        assert!(restored.is_tripped());
+        assert_eq!(restored.tripped_fingerprint(), Some(42));
+        assert!(restored.blocks(1000, 42).is_some());
+        assert!(restored
+            .blocks(1000 + AUTH_BREAKER_PROBE_SECONDS, 42)
+            .is_none());
+        // Clearing removes the state file.
+        let mut restored = restored;
+        restored.clear();
+        restored.save(&path).unwrap();
+        assert!(!path.exists());
+        assert!(!AuthBreaker::load(&path, 1000, 42).is_tripped());
+    }
+
+    #[test]
+    fn poll_ok_with_noted_rejection_does_not_clear_breaker() {
+        let _ = crate::error::take_auth_rejection();
+        let mut breaker = AuthBreaker::default();
+        breaker.trip(1000, 42, "rejected".to_string());
+        crate::error::note_auth_rejection("enrichment rejected".to_string());
+        clear_breaker_after_poll(&mut breaker);
+        assert!(breaker.is_tripped(), "poll Ok cleared a noted rejection");
+        // The note survives for the pipeline auth stop.
+        assert!(crate::error::auth_rejection_noted());
+        let _ = crate::error::take_auth_rejection();
+        clear_breaker_after_poll(&mut breaker);
+        assert!(!breaker.is_tripped());
+    }
+
+    #[test]
+    fn auth_breaker_malformed_state_fails_safe_and_quarantines() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json.auth-breaker.json");
+        std::fs::write(&path, "not json").unwrap();
+        let breaker = AuthBreaker::load(&path, 5000, 42);
+        // Tripped for the current fingerprint, not open.
+        assert!(breaker.blocks(5000, 42).is_some());
+        // The rotten file is quarantined and a valid tripped
+        // state written back: a restart loads tripped, never
+        // closed-and-re-presenting.
+        let quarantine = dir.path().join("queue.json.auth-breaker.json.corrupt");
+        assert_eq!(std::fs::read_to_string(&quarantine).unwrap(), "not json");
+        let restored = AuthBreaker::load(&path, 5000, 42);
+        assert!(restored.blocks(5000, 42).is_some());
+        assert_eq!(restored.tripped_fingerprint(), Some(42));
+    }
+
+    #[test]
+    fn auth_breaker_future_tripped_at_clamps_to_now() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json.auth-breaker.json");
+        std::fs::write(
+            &path,
+            serde_json::json!({"tripped_at": 9_999_999_999u64, "fingerprint": 42}).to_string(),
+        )
+        .unwrap();
+        let breaker = AuthBreaker::load(&path, 5000, 42);
+        assert!(breaker.blocks(5000, 42).is_some());
+        // One probe interval from now, not from the future stamp.
+        assert!(breaker
+            .blocks(5000 + AUTH_BREAKER_PROBE_SECONDS, 42)
+            .is_none());
+    }
+
+    #[test]
+    fn auth_breaker_save_failure_is_an_error() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("missing-dir").join("state.json");
+        let mut breaker = AuthBreaker::default();
+        breaker.trip(1000, 42, "rejected".to_string());
+        assert!(breaker.save(&path).is_err());
+    }
+
+    #[test]
+    fn credential_fingerprint_value_is_pinned() {
+        // The fingerprint is persisted in the auth-breaker
+        // state and compared across restarts and toolchain
+        // upgrades, so its value for fixed inputs is pinned:
+        // an algorithm or encoding change must be a deliberate
+        // edit here, never a silent flip that makes a restored
+        // breaker probe rejected credentials as if rotated.
+        let vars = vec![
+            (
+                std::ffi::OsString::from("GEECTL_OBS_USERNAME"),
+                std::ffi::OsString::from("alice"),
+            ),
+            (
+                std::ffi::OsString::from("GITHUB_TOKEN"),
+                std::ffi::OsString::from("tok-123"),
+            ),
+        ];
+        let files = vec![
+            None,
+            Some(b"instance: obs\n".to_vec()),
+            Some(b"forges:\n  - github\n".to_vec()),
+        ];
+        assert_eq!(
+            credential_fingerprint_of(&vars, &files),
+            0x9f87_61a1_ea12_f6ed
+        );
+        // Field boundaries are unambiguous and a missing file
+        // differs from an empty one.
+        let split_a = vec![(
+            std::ffi::OsString::from("GITHUB_TOKEN"),
+            std::ffi::OsString::from("ab"),
+        )];
+        let split_b = vec![(
+            std::ffi::OsString::from("GITHUB_TOKENa"),
+            std::ffi::OsString::from("b"),
+        )];
+        assert_ne!(
+            credential_fingerprint_of(&split_a, &[]),
+            credential_fingerprint_of(&split_b, &[])
+        );
+        assert_ne!(
+            credential_fingerprint_of(&vars, &[None]),
+            credential_fingerprint_of(&vars, &[Some(Vec::new())])
+        );
+    }
+
+    #[test]
+    fn credential_fingerprint_tracks_config_file_contents() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::write(&path, "a: 1\n").unwrap();
+        let first = credential_fingerprint(path.to_str().unwrap());
+        std::fs::write(&path, "a: 2\n").unwrap();
+        assert_ne!(first, credential_fingerprint(path.to_str().unwrap()));
+    }
+
+    #[test]
     fn poll_and_ingest_with_tokens_auth_rejection_stops_the_poll() {
         // A rotated GitHub token is a loud failure, never a skip:
         // the poll stops, nothing is ingested — not even the
@@ -6469,6 +7248,11 @@ mod tests {
             &Metrics::new(),
         )
         .unwrap_err();
+        assert!(
+            matches!(err, PollError::AuthRejected(_)),
+            "auth rejection must classify for the circuit breaker: {err}"
+        );
+        let err = err.to_string();
         assert!(err.contains("github"), "{err}");
         assert!(err.contains("token rejected"), "{err}");
         assert!(err.contains("nothing was ingested"), "{err}");
@@ -6876,6 +7660,67 @@ mod tests {
         maybe_reload_queue(&mut queue, true, &DryRun::new(true));
         assert!(queue.find("simulated").is_some());
         assert!(queue.find("external").is_none());
+    }
+
+    #[test]
+    fn obs_build_failure_cycle_publishes_finished_reloads_and_saves_breaker() {
+        // A per-cycle OBS rebuild failure presents nothing, but
+        // the cycle still ends: the dashboard publishes it
+        // finished (not in progress until credential resolution
+        // heals), an external queue edit reloads, and a tripped
+        // breaker's save retries instead of waiting for a cycle
+        // that can build a client.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        queued_entry(&mut queue, "foo");
+        queue.save(&live()).unwrap();
+        let ui_state = Arc::new(UiState {
+            queue: Arc::new(Mutex::new(queue)),
+            observer: Arc::new(Mutex::new(observer_in(dir.path(), 1_000_000, 1_000_000))),
+            published: ArcSwap::from_pointee(PublishedState::default()),
+            config_path: "config.yaml".to_string(),
+            dry_run_override: None,
+        });
+        ui_state.publish(
+            &lock_queue(&ui_state.queue),
+            &lock_observer(&ui_state.observer),
+            None,
+            CycleStatus::default(),
+        );
+        let cycle_started = now_unix();
+        ui_state.mark_cycle_started(cycle_started);
+        assert!(ui_state.read_published().unwrap().cycle.in_progress);
+        // An external edit lands behind the daemon's back, and
+        // the tripped breaker has not been persisted yet.
+        write_store(dir.path(), &["foo", "external"]);
+        let breaker_path = auth_breaker_state_path(path.to_str().unwrap());
+        let mut auth_breaker = AuthBreaker::default();
+        auth_breaker.trip(cycle_started, 42, "rejected".to_string());
+        assert!(!breaker_path.exists());
+
+        finish_cycle_without_obs_client(
+            &ui_state,
+            true,
+            &live(),
+            None,
+            cycle_started,
+            &auth_breaker,
+            &breaker_path,
+        );
+
+        let published = ui_state.read_published().unwrap();
+        assert!(!published.cycle.in_progress);
+        assert_eq!(published.cycle.started_at, Some(cycle_started));
+        assert!(published.cycle.finished_at.is_some());
+        assert!(published
+            .snapshot
+            .entries
+            .iter()
+            .any(|entry| entry.package == "external"));
+        assert!(lock_queue(&ui_state.queue).find("external").is_some());
+        assert!(breaker_path.exists());
+        assert!(AuthBreaker::load(&breaker_path, cycle_started, 42).is_tripped());
     }
 
     /// The `now` for the hygiene wiring tests.

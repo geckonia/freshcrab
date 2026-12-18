@@ -13,10 +13,12 @@
 //! (`GET /merge_requests?state=opened&scope=all`), with the list
 //! carrying author, assignees, and reviewers, so the discovery
 //! classifier needs no per-row detail read. The identity read is
-//! best-effort: a failed read never fails the poll — the poll lists
+//! best-effort for a transient failure: the poll lists
 //! without an identity (every item counts foreign) and the discovery
 //! legs read UNKNOWN from the missing identity, so a transient
-//! user-read failure cannot fail an ingest-only poll. GitLab merge request
+//! user-read failure cannot fail an ingest-only poll. A rejected
+//! token is not transient: the poll fails on it there and never
+//! presents the token again. GitLab merge request
 //! reviewers are users; there is no team review-request on this
 //! forge. The identity keys on the numeric project id, stable
 //! across a rename; the target is the project full path, empty
@@ -263,18 +265,24 @@ impl ForgeSource for GitLabSource<'_> {
         // go out over plain http — and a `user@` label would
         // send the token to the host after the `@`.
         reject_non_bare_host(&self.host, ForgeKind::GitLab)?;
-        // The identity read is best-effort, never a precondition
-        // of the poll: a transient user-read failure cannot fail
-        // an ingest-only poll — the poll lists without an identity
-        // (every item counts foreign, and the discovery leg reads
-        // UNKNOWN from the missing identity) instead. A rejected
-        // token still fails the poll, at the list fetch below: the
-        // same token reads the list. The identity is kept when
+        // The identity read is best-effort for a transient
+        // failure, never a precondition of the poll: the poll
+        // lists without an identity (every item counts foreign,
+        // and the discovery leg reads UNKNOWN from the missing
+        // identity) instead. A rejected token fails the poll
+        // here: listing would present the same rejected token
+        // again, and a list that happened to accept it would
+        // read as credentials fine while the identity read keeps
+        // rejecting every cycle. The identity is kept when
         // read: the poll counts only foreign items against the
         // limit, so the acting user's own items never starve the
         // discovery leg of foreign rows.
         let identity = match self.fetch_identity(token) {
             Ok(username) => Some(username),
+            Err(error) if matches!(error, SourceError::AuthRejected(_)) => {
+                crate::error::note_auth_rejection(error.to_string());
+                return Err(error);
+            }
             Err(error) => {
                 eprintln!("gitlab: acting identity read failed ({error}): polling without an identity; own items count against the limit and the discovery leg reads UNKNOWN");
                 None
@@ -724,6 +732,23 @@ mod tests {
         assert!(!page.truncated);
         assert_eq!(page.items.len(), 2);
         assert_eq!(source.identity_username(), None);
+    }
+
+    #[test]
+    fn poll_identity_auth_rejection_stops_before_list() {
+        let _ = crate::error::take_auth_rejection();
+        let http = FakeHttpClient::new()
+            .with_status(&user_url(), 401, "unauthorized")
+            .with(&mrs_url(GITLAB_MAX_PER_PAGE), mrs_json());
+        let source = new_source(&http);
+        let err = source.poll(&PollScope::default()).unwrap_err();
+        assert!(matches!(err, SourceError::AuthRejected(_)), "{err}");
+        assert_eq!(
+            http.bearer_gets(),
+            vec![user_url()],
+            "the rejected token is presented once, not again to the list"
+        );
+        let _ = crate::error::take_auth_rejection();
     }
 
     #[test]

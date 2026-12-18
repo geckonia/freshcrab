@@ -2252,6 +2252,7 @@ fn read_validator_content(
             Ok(text)
         }
         Err(e) => {
+            crate::error::note_geectl_auth_rejection(&e);
             read_errors.push(format!("validator: source file {file}: {e}"));
             Err(format!("validator: source file read failed: {e}"))
         }
@@ -2284,6 +2285,7 @@ fn provider_file_size(
                 cache.insert(key.clone(), listing);
             }
             Err(e) => {
+                crate::error::note_geectl_auth_rejection(&e);
                 let reason =
                     format!("validator: provider listing {project}/{package} at {rev}: {e}");
                 read_errors.push(reason.clone());
@@ -2435,6 +2437,11 @@ fn read_effective_package(
     read_errors: &mut Vec<String>,
     content_bytes: &mut u64,
 ) -> Result<EffectivePackage, String> {
+    if crate::error::auth_rejection_noted() {
+        let reason = format!("validator: {}", crate::error::auth_guard_error());
+        read_errors.push(reason.clone());
+        return Err(reason);
+    }
     if let Some(error) = &listing.link_error {
         return Err(format!("validator: link expansion failed: {error}"));
     }
@@ -2455,6 +2462,7 @@ fn read_effective_package(
                 ));
             }
             Err(e) => {
+                crate::error::note_geectl_auth_rejection(&e);
                 read_errors.push(format!("validator: link expansion: {e}"));
                 return Err(format!("validator: link expansion failed: {e}"));
             }
@@ -6603,7 +6611,11 @@ pub fn enumerate_instances_with(
 
 /// The pull-request reads discovery and the signal readers need, as
 /// a trait so tests inject a fake. Production passes
-/// `PullRequestClient`.
+/// `PullRequestClient`, whose every method runs under the auth
+/// guard: refused without presenting once a rejection is noted
+/// this cycle, and an `AuthFailed` answer noted at the site —
+/// so a refresh snapshot or an acting sequence stops presenting
+/// mid-record, not only at the record head.
 pub trait PullRequestSource {
     /// The open pull requests the search lists, through geectl's
     /// `PullRequestClient::search`. A search that skipped any item
@@ -6768,6 +6780,25 @@ fn search_summaries(
     if result.skipped_items.len() > 3 {
         detail.push_str(&format!(" (and {} more)", result.skipped_items.len() - 3));
     }
+    // A read-back skipped as AuthFailed is a rejected
+    // credential: the kind survives, so classification never
+    // depends on the error text carrying a marker phrase, and
+    // the rejection is noted for the breaker at the site.
+    if result
+        .skipped_items
+        .iter()
+        .any(|item| item.kind == ErrorKind::AuthFailed)
+    {
+        let error = GeectlError::new(
+            ErrorKind::AuthFailed,
+            format!(
+                "pull-request search skipped {} item(s) on a failed read-back ({detail}): the forge rejected the credentials",
+                result.skipped_items.len()
+            ),
+        );
+        crate::error::note_geectl_auth_rejection(&error);
+        return Err(error);
+    }
     Err(GeectlError::new(
         ErrorKind::ServerError,
         format!(
@@ -6779,7 +6810,7 @@ fn search_summaries(
 
 impl<'a> PullRequestSource for PullRequestClient<'a> {
     fn search(&self, query: &PullRequestSearch) -> Result<Vec<PullRequestSummary>, GeectlError> {
-        search_summaries(PullRequestClient::search(self, query)?)
+        crate::error::guarded_geectl(|| search_summaries(PullRequestClient::search(self, query)?))
     }
 
     fn search_with_reviewer_groups(
@@ -6787,55 +6818,63 @@ impl<'a> PullRequestSource for PullRequestClient<'a> {
         query: &PullRequestSearch,
         reviewer_groups: &[String],
     ) -> Result<Vec<PullRequestSummary>, GeectlError> {
-        search_summaries(PullRequestClient::search_with_reviewer_groups(
-            self,
-            query,
-            reviewer_groups,
-        )?)
+        crate::error::guarded_geectl(|| {
+            search_summaries(PullRequestClient::search_with_reviewer_groups(
+                self,
+                query,
+                reviewer_groups,
+            )?)
+        })
     }
 
     fn show(&self, reference: &PullRequestRef) -> Result<PullRequest, GeectlError> {
-        PullRequestClient::show(self, reference)
+        crate::error::guarded_geectl(|| PullRequestClient::show(self, reference))
     }
 
     fn diff(&self, reference: &PullRequestRef) -> Result<String, GeectlError> {
-        PullRequestClient::diff(self, reference, false)
+        crate::error::guarded_geectl(|| PullRequestClient::diff(self, reference, false))
     }
 
     fn build_results(&self, project: &str, package: &str) -> Result<BuildResults, GeectlError> {
-        let obs = self.obs().ok_or_else(|| {
-            GeectlError::new(
-                ErrorKind::InvalidInput,
-                "build results need the OBS arm: this client has no OBS backend",
+        crate::error::guarded_geectl(|| {
+            let obs = self.obs().ok_or_else(|| {
+                GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    "build results need the OBS arm: this client has no OBS backend",
+                )
+            })?;
+            obs.results(
+                project,
+                &ResultsQuery {
+                    package: Some(package.to_string()),
+                    ..ResultsQuery::default()
+                },
             )
-        })?;
-        obs.results(
-            project,
-            &ResultsQuery {
-                package: Some(package.to_string()),
-                ..ResultsQuery::default()
-            },
-        )
+        })
     }
 
     fn maintainers(&self, project: &str, package: &str) -> Result<Vec<NamedRole>, GeectlError> {
-        let obs = self.obs().ok_or_else(|| {
-            GeectlError::new(
-                ErrorKind::InvalidInput,
-                "maintainers need the OBS arm: this client has no OBS backend",
-            )
-        })?;
-        obs.maintainers(project, package)
+        crate::error::guarded_geectl(|| {
+            let obs = self.obs().ok_or_else(|| {
+                GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    "maintainers need the OBS arm: this client has no OBS backend",
+                )
+            })?;
+            obs.maintainers(project, package)
+        })
     }
 
     fn project_maintainers(&self, project: &str) -> Result<Vec<NamedRole>, GeectlError> {
-        let obs = self.obs().ok_or_else(|| {
-            GeectlError::new(
-                ErrorKind::InvalidInput,
-                "project maintainers need the OBS arm: this client has no OBS backend",
-            )
-        })?;
-        obs.project_maintainers(project)
+        crate::error::guarded_geectl(|| {
+            let obs = self.obs().ok_or_else(|| {
+                GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    "project maintainers need the OBS arm: this client has no OBS backend",
+                )
+            })?;
+            obs.project_maintainers(project)
+        })
     }
 
     fn comment(
@@ -6844,11 +6883,13 @@ impl<'a> PullRequestSource for PullRequestClient<'a> {
         body: &str,
         dry_run: &geectl::obs::DryRun,
     ) -> Result<Option<ReviewComment>, GeectlError> {
-        PullRequestClient::comment(self, reference, body, None, dry_run)
+        crate::error::guarded_geectl(|| {
+            PullRequestClient::comment(self, reference, body, None, dry_run)
+        })
     }
 
     fn comments(&self, reference: &PullRequestRef) -> Result<Vec<ReviewComment>, GeectlError> {
-        PullRequestClient::comments(self, reference)
+        crate::error::guarded_geectl(|| PullRequestClient::comments(self, reference))
     }
 
     fn request_changes(
@@ -6858,17 +6899,21 @@ impl<'a> PullRequestSource for PullRequestClient<'a> {
         commit: Option<&str>,
         dry_run: &geectl::obs::DryRun,
     ) -> Result<Option<ReviewOpinion>, GeectlError> {
-        PullRequestClient::request_changes(self, reference, None, message, commit, dry_run)
+        crate::error::guarded_geectl(|| {
+            PullRequestClient::request_changes(self, reference, None, message, commit, dry_run)
+        })
     }
 
     fn obs_request(&self, id: u64) -> Result<Request, GeectlError> {
-        let obs = self.obs().ok_or_else(|| {
-            GeectlError::new(
-                ErrorKind::InvalidInput,
-                "the raw OBS request needs the OBS arm: this client has no OBS backend",
-            )
-        })?;
-        obs.show_request(&id.to_string())
+        crate::error::guarded_geectl(|| {
+            let obs = self.obs().ok_or_else(|| {
+                GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    "the raw OBS request needs the OBS arm: this client has no OBS backend",
+                )
+            })?;
+            obs.show_request(&id.to_string())
+        })
     }
 
     fn list_files(
@@ -6877,14 +6922,16 @@ impl<'a> PullRequestSource for PullRequestClient<'a> {
         package: &str,
         rev: Option<&str>,
     ) -> Result<DirectoryListing, GeectlError> {
-        let obs = self.obs().ok_or_else(|| {
-            GeectlError::new(
-                ErrorKind::InvalidInput,
-                "list files needs the OBS arm: this client has no OBS backend",
-            )
-        })?;
-        let spec = rev.map(RevisionSpec::parse).transpose()?;
-        obs.list_files(project, package, spec.as_ref(), false)
+        crate::error::guarded_geectl(|| {
+            let obs = self.obs().ok_or_else(|| {
+                GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    "list files needs the OBS arm: this client has no OBS backend",
+                )
+            })?;
+            let spec = rev.map(RevisionSpec::parse).transpose()?;
+            obs.list_files(project, package, spec.as_ref(), false)
+        })
     }
 
     fn source_file(
@@ -6894,14 +6941,16 @@ impl<'a> PullRequestSource for PullRequestClient<'a> {
         file: &str,
         rev: Option<&str>,
     ) -> Result<String, GeectlError> {
-        let obs = self.obs().ok_or_else(|| {
-            GeectlError::new(
-                ErrorKind::InvalidInput,
-                "source file needs the OBS arm: this client has no OBS backend",
-            )
-        })?;
-        let spec = rev.map(RevisionSpec::parse).transpose()?;
-        obs.cat(project, package, file, spec)
+        crate::error::guarded_geectl(|| {
+            let obs = self.obs().ok_or_else(|| {
+                GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    "source file needs the OBS arm: this client has no OBS backend",
+                )
+            })?;
+            let spec = rev.map(RevisionSpec::parse).transpose()?;
+            obs.cat(project, package, file, spec)
+        })
     }
 
     fn expand_link(
@@ -6910,58 +6959,68 @@ impl<'a> PullRequestSource for PullRequestClient<'a> {
         package: &str,
         rev: Option<&str>,
     ) -> Result<ExpandedLink, GeectlError> {
-        let obs = self.obs().ok_or_else(|| {
-            GeectlError::new(
-                ErrorKind::InvalidInput,
-                "expand link needs the OBS arm: this client has no OBS backend",
-            )
-        })?;
-        let spec = rev.map(RevisionSpec::parse).transpose()?;
-        obs.expand_link(project, package, spec.as_ref())
+        crate::error::guarded_geectl(|| {
+            let obs = self.obs().ok_or_else(|| {
+                GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    "expand link needs the OBS arm: this client has no OBS backend",
+                )
+            })?;
+            let spec = rev.map(RevisionSpec::parse).transpose()?;
+            obs.expand_link(project, package, spec.as_ref())
+        })
     }
 
     fn whoami(&self) -> Result<GiteaUser, GeectlError> {
-        let gitea = self.gitea().ok_or_else(|| {
-            GeectlError::new(
-                ErrorKind::InvalidInput,
-                "the Gitea token owner needs the Gitea arm: this client has no Gitea backend",
-            )
-        })?;
-        gitea.whoami()
+        crate::error::guarded_geectl(|| {
+            let gitea = self.gitea().ok_or_else(|| {
+                GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    "the Gitea token owner needs the Gitea arm: this client has no Gitea backend",
+                )
+            })?;
+            gitea.whoami()
+        })
     }
 
     fn is_team_member(&self, team_id: i64, login: &str) -> Result<bool, GeectlError> {
-        let gitea = self.gitea().ok_or_else(|| {
-            GeectlError::new(
+        crate::error::guarded_geectl(|| {
+            let gitea = self.gitea().ok_or_else(|| {
+                GeectlError::new(
                 ErrorKind::InvalidInput,
                 "the team membership read needs the Gitea arm: this client has no Gitea backend",
             )
-        })?;
-        match gitea.team_member_get(team_id, login) {
-            Ok(_) => Ok(true),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(e),
-        }
+            })?;
+            match gitea.team_member_get(team_id, login) {
+                Ok(_) => Ok(true),
+                Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+                Err(e) => Err(e),
+            }
+        })
     }
 
     fn group_members(&self, group: &str) -> Result<Vec<String>, GeectlError> {
-        let obs = self.obs().ok_or_else(|| {
-            GeectlError::new(
-                ErrorKind::InvalidInput,
-                "the group membership read needs the OBS arm: this client has no OBS backend",
-            )
-        })?;
-        obs.group_members(group)
+        crate::error::guarded_geectl(|| {
+            let obs = self.obs().ok_or_else(|| {
+                GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    "the group membership read needs the OBS arm: this client has no OBS backend",
+                )
+            })?;
+            obs.group_members(group)
+        })
     }
 
     fn group_list(&self) -> Result<Vec<String>, GeectlError> {
-        let obs = self.obs().ok_or_else(|| {
-            GeectlError::new(
-                ErrorKind::InvalidInput,
-                "the group list read needs the OBS arm: this client has no OBS backend",
-            )
-        })?;
-        obs.group_list()
+        crate::error::guarded_geectl(|| {
+            let obs = self.obs().ok_or_else(|| {
+                GeectlError::new(
+                    ErrorKind::InvalidInput,
+                    "the group list read needs the OBS arm: this client has no OBS backend",
+                )
+            })?;
+            obs.group_list()
+        })
     }
 }
 
@@ -7164,12 +7223,19 @@ fn queued_repositories(
         return (repositories, unresolved);
     };
     for package in &packages {
-        match retry_transient(|| obs.devel_project(FACTORY_PROJECT, package)) {
+        if crate::error::auth_rejection_noted() {
+            unresolved.push(package.clone());
+            continue;
+        }
+        match retry_transient(|| {
+            crate::error::guarded_geectl(|| obs.devel_project(FACTORY_PROJECT, package))
+        }) {
             Ok(Some(record)) => {
                 repositories.insert(format!("{}/{}", record.project, record.package));
             }
             Ok(None) => {}
             Err(error) => {
+                crate::error::note_geectl_auth_rejection(&error);
                 eprintln!(
                     "review queue: devel name for {} could not be resolved: {error}; the gate fails that package closed",
                     strip_newlines(package)
@@ -7309,6 +7375,9 @@ fn discover_on_with_vars(
     // forever because it stopped being in scope.
     let mut out_of_scope_seen: HashSet<String> = HashSet::new();
     for summary in &summaries {
+        if crate::error::auth_rejection_noted() {
+            break;
+        }
         // Resolve the endpoints. The OBS summary carries them; the
         // Gitea global search does not, so read the PR.
         let item = match backend {
@@ -7334,6 +7403,7 @@ fn discover_on_with_vars(
                     target_branch: pr.target.branch.clone(),
                 },
                 Err(e) => {
+                    crate::error::note_geectl_auth_rejection(&e);
                     // The target cannot be read, so scope cannot be
                     // decided: skip the item, fail-closed, and say so.
                     report.unresolved += 1;
@@ -7406,6 +7476,9 @@ fn discover_on_with_vars(
         .map(|r| r.reference.clone())
         .collect();
     for reference in recheck {
+        if crate::error::auth_rejection_noted() {
+            break;
+        }
         let parsed: PullRequestRef = match reference.parse() {
             Ok(parsed) => parsed,
             Err(e) => {
@@ -7474,6 +7547,7 @@ fn discover_on_with_vars(
                 }
             }
             Err(e) => {
+                crate::error::note_geectl_auth_rejection(&e);
                 eprintln!(
                     "warning: cannot re-check {reference} on {instance_alias}: {e}; leaving it as is"
                 );
@@ -7549,6 +7623,9 @@ pub(crate) fn discover_bugwarden(
         .collect();
     report.searched = recheck.len();
     for (instance, reference) in recheck {
+        if crate::error::auth_rejection_noted() {
+            break;
+        }
         let id = match reference
             .strip_prefix("bugzilla:")
             .and_then(|text| text.parse::<u64>().ok())
@@ -7636,6 +7713,7 @@ pub(crate) fn discover_bugwarden(
                 }
             }
             Err(e) => {
+                crate::error::note_possible_auth_rejection(&e.to_string());
                 report.unresolved += 1;
                 eprintln!(
                     "warning: cannot re-check {reference} on {instance}: {e}; leaving it as is"
@@ -7714,6 +7792,8 @@ trait ArmReport: Default {
     /// The API base the arm ran against (set by the driver after
     /// the per-arm work returns, which does not know it).
     fn set_url(&mut self, url: String);
+    /// The arm's error, when it failed or was skipped.
+    fn error(&self) -> Option<&str>;
 }
 
 impl ArmReport for InstanceReport {
@@ -7731,6 +7811,10 @@ impl ArmReport for InstanceReport {
     fn set_url(&mut self, url: String) {
         self.url = url;
     }
+
+    fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
 }
 
 impl ArmReport for SignalInstanceReport {
@@ -7747,6 +7831,10 @@ impl ArmReport for SignalInstanceReport {
 
     fn set_url(&mut self, url: String) {
         self.url = url;
+    }
+
+    fn error(&self) -> Option<&str> {
+        self.error.as_deref()
     }
 }
 
@@ -7824,6 +7912,10 @@ macro_rules! review_stage_reports {
 
             fn set_url(&mut self, url: String) {
                 self.url = url;
+            }
+
+            fn error(&self) -> Option<&str> {
+                self.error.as_deref()
             }
         }
 
@@ -7980,6 +8072,9 @@ where
     summary.set_unscannable(unscannable);
     for instance in &instances {
         for backend in [PullRequestBackend::Obs, PullRequestBackend::Gitea] {
+            if crate::error::auth_rejection_noted() {
+                break;
+            }
             let credential_error = match backend {
                 PullRequestBackend::Obs => instance.obs_error.clone(),
                 PullRequestBackend::Gitea => instance.gitea_error.clone(),
@@ -8035,6 +8130,9 @@ where
                 ),
             };
             instance_report.set_url(instance.url.clone());
+            if let Some(error) = instance_report.error() {
+                crate::error::note_possible_auth_rejection(error);
+            }
             summary.accumulate(&instance_report);
             summary.push_instance(instance_report);
         }
@@ -8160,17 +8258,22 @@ fn maintainer_logins(
     let groups = match directory.get() {
         Ok(groups) => groups,
         Err(reason) => {
+            crate::error::note_possible_auth_rejection(reason);
             read_errors.push(reason.clone());
             return None;
         }
     };
     match expand_maintainer_logins(roles, groups, |group| {
+        if crate::error::auth_rejection_noted() {
+            return Err(crate::error::auth_guard_error());
+        }
         memberships
             .members(source, group)
             .map(|members| members.into_iter().collect())
     }) {
         Ok(logins) => Some(logins),
         Err(e) => {
+            crate::error::note_geectl_auth_rejection(&e);
             read_errors.push(format!("maintainer group expansion: {e}"));
             None
         }
@@ -8200,6 +8303,7 @@ pub fn read_signals(
     let pr = match source.show(&reference) {
         Ok(pr) => pr,
         Err(e) => {
+            crate::error::note_geectl_auth_rejection(&e);
             let mut snapshot = SignalSnapshot::unknown(vec![format!("show: {e}")]);
             snapshot.freshness = freshness.to_string();
             return snapshot;
@@ -8238,7 +8342,10 @@ pub fn read_signals(
                     ))
                 }
             }
-            Err(e) => Some(format!("obs_request: {e}")),
+            Err(e) => {
+                crate::error::note_geectl_auth_rejection(&e);
+                Some(format!("obs_request: {e}"))
+            }
         };
         if let Some(reason) = action_error {
             let mut snapshot = SignalSnapshot::unknown(vec![reason]);
@@ -8257,6 +8364,7 @@ pub fn read_signals(
     let diff = match source.diff(&reference) {
         Ok(text) => parse_diff(&text),
         Err(e) => {
+            crate::error::note_geectl_auth_rejection(&e);
             read_errors.push(format!("diff: {e}"));
             DiffSignal::unknown(Some(e.to_string()))
         }
@@ -8279,7 +8387,14 @@ pub fn read_signals(
     }
     cve_ids.sort();
 
+    // A rejection noted by the diff read stops the snapshot:
+    // build, maintainer, listing and validator reads would
+    // present the same credential again within the record.
+    // Their signals stay unknown with the guard as the reason.
     let build = match record.backend.as_str() {
+        "obs" if crate::error::auth_rejection_noted() => {
+            BuildSignal::unknown(Some(crate::error::auth_guard_error().to_string()))
+        }
         "obs" => build_signal(source, &pr),
         _ => BuildSignal::unknown(Some("Gitea pull requests are not built".to_string())),
     };
@@ -8314,6 +8429,10 @@ pub fn read_signals(
     // proves no maintainer in the package/project ancestry the
     // owner search walks. Gitea has no such read here.
     let is_package_maintainer = match record.backend.as_str() {
+        "obs" if crate::error::auth_rejection_noted() => {
+            read_errors.push(format!("maintainers: {}", crate::error::auth_guard_error()));
+            None
+        }
         "obs" => match split_repository(ForgeKind::Obs, &pr.target.repository) {
             Some((target_project, target_package)) => {
                 match source.maintainers(target_project, target_package) {
@@ -8340,6 +8459,7 @@ pub fn read_signals(
                         }
                     }
                     Err(e) => {
+                        crate::error::note_geectl_auth_rejection(&e);
                         read_errors.push(format!("maintainers: {e}"));
                         None
                     }
@@ -8388,10 +8508,29 @@ pub fn read_signals(
     let submit_listings = submit_endpoints.as_ref().and_then(|endpoints| {
         endpoints.as_ref().ok().map(
             |(source_project, source_package, source_rev, target_project, target_package)| {
-                (
-                    source.list_files(source_project, source_package, source_rev.as_deref()),
-                    source.list_files(target_project, target_package, None),
-                )
+                // Sequential, never a tuple of two presentations:
+                // a rejection on the source listing must not let
+                // the target listing present the same credential.
+                let source_listing = if crate::error::auth_rejection_noted() {
+                    Err(crate::error::auth_guard_error())
+                } else {
+                    let listing =
+                        source.list_files(source_project, source_package, source_rev.as_deref());
+                    if let Err(e) = &listing {
+                        crate::error::note_geectl_auth_rejection(e);
+                    }
+                    listing
+                };
+                let target_listing = if crate::error::auth_rejection_noted() {
+                    Err(crate::error::auth_guard_error())
+                } else {
+                    let listing = source.list_files(target_project, target_package, None);
+                    if let Err(e) = &listing {
+                        crate::error::note_geectl_auth_rejection(e);
+                    }
+                    listing
+                };
+                (source_listing, target_listing)
             },
         )
     });
@@ -8411,6 +8550,9 @@ pub fn read_signals(
     // single-submit check never ran, and stays `unknown` by the
     // default arm.
     let validator = match (&reference, &obs_request, &submit_listings) {
+        (PullRequestRef::Obs(_), Some(_), Some(_)) if crate::error::auth_rejection_noted() => {
+            ValidatorSignal::unknown(Some(crate::error::auth_guard_error().to_string()))
+        }
         (PullRequestRef::Obs(_), Some(request), Some((source_listing, target_listing))) => {
             read_validator_signal(
                 source,
@@ -8601,16 +8743,26 @@ fn build_signal(source: &dyn PullRequestSource, pr: &PullRequest) -> BuildSignal
         };
     let (status, cells, reason) = match build_status_for(source, source_project, source_package) {
         Ok((status, cells)) => (status, cells, None),
-        Err(e) => ("unknown".to_string(), Vec::new(), Some(e.to_string())),
+        Err(e) => {
+            crate::error::note_geectl_auth_rejection(&e);
+            ("unknown".to_string(), Vec::new(), Some(e.to_string()))
+        }
     };
     let (target_status, target_reason) =
         match split_repository(ForgeKind::Obs, &pr.target.repository) {
-            Some((target_project, target_package)) => {
+            Some((target_project, target_package)) if !crate::error::auth_rejection_noted() => {
                 match build_status_for(source, target_project, target_package) {
                     Ok((target_status, _)) => (target_status, None),
-                    Err(e) => ("unknown".to_string(), Some(e.to_string())),
+                    Err(e) => {
+                        crate::error::note_geectl_auth_rejection(&e);
+                        ("unknown".to_string(), Some(e.to_string()))
+                    }
                 }
             }
+            Some(_) => (
+                "unknown".to_string(),
+                Some(crate::error::auth_guard_error().to_string()),
+            ),
             None => (
                 "unknown".to_string(),
                 Some("target names no project/package to build".to_string()),
@@ -9442,6 +9594,9 @@ fn refresh_on(
     // by every signal read on the arm, like the group directory.
     let memberships = GroupMembershipCache::new();
     for mut record in targets {
+        if crate::error::auth_rejection_noted() {
+            break;
+        }
         // A legacy record carries no instance URL: stamp the
         // arm's URL on the owned record so the own-filing check
         // reads it, instead of misclassifying own filings as
@@ -9495,6 +9650,9 @@ fn refresh_on(
                     continue;
                 }
             }
+        }
+        for read_error in &snapshot.read_errors {
+            crate::error::note_possible_auth_rejection(read_error);
         }
         let failed = !snapshot.read_errors.is_empty();
         let json = match serde_json::to_value(&snapshot) {
@@ -10044,6 +10202,10 @@ impl ArmReport for ReconcileInstanceReport {
     fn set_url(&mut self, url: String) {
         self.url = url;
     }
+
+    fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
 }
 
 impl ArmSummary<ReconcileInstanceReport> for ReconcileReport {
@@ -10185,7 +10347,10 @@ fn reconcile_inputs(
         Err(e) if matches!(e.kind(), ErrorKind::NetworkError | ErrorKind::Timeout) => {
             ReconcileInputs::SkippedDown(e)
         }
-        Err(e) => ReconcileInputs::Inconclusive(e),
+        Err(e) => {
+            crate::error::note_geectl_auth_rejection(&e);
+            ReconcileInputs::Inconclusive(e)
+        }
     }
 }
 
@@ -10215,6 +10380,9 @@ fn reconcile_on(
         .cloned()
         .collect();
     for record in targets {
+        if crate::error::auth_rejection_noted() {
+            break;
+        }
         if parked_follow_up_intent(&record).is_none() {
             continue;
         }
@@ -10238,6 +10406,7 @@ fn reconcile_on(
                 report.skipped_down += 1;
             }
             Err(e) => {
+                crate::error::note_geectl_auth_rejection(&e);
                 eprintln!(
                     "warning: cannot reconcile {} on {instance_alias}: cannot re-read the diff: {e}; staying parked",
                     record.reference
@@ -10285,6 +10454,7 @@ fn reconcile_on(
                             continue;
                         }
                         ReconcileInputs::Inconclusive(e) => {
+                            crate::error::note_geectl_auth_rejection(&e);
                             eprintln!(
                                     "warning: cannot reconcile {} on {instance_alias}: cannot re-read the request state: {e}; staying parked",
                                     record.reference
@@ -10370,6 +10540,7 @@ fn reconcile_on(
                             continue;
                         }
                         ReconcileInputs::Inconclusive(e) => {
+                            crate::error::note_geectl_auth_rejection(&e);
                             eprintln!(
                                     "warning: cannot reconcile {} on {instance_alias}: cannot re-read the request: {e}; staying parked",
                                     record.reference
@@ -10958,17 +11129,7 @@ fn hash_fingerprint(
     // persisted, and std does not guarantee its hash algorithm
     // across releases — a toolchain bump must not flip every
     // fingerprint at once.
-    format!("{:016x}", fnv1a_64(text.as_bytes()))
-}
-
-/// FNV-1a 64-bit: a stable hash for persisted fingerprints.
-fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &byte in bytes {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    hash
+    format!("{:016x}", crate::atomic::fnv1a_64(text.as_bytes()))
 }
 
 /// The daemon reviewer stage's per-run counts.
@@ -13726,7 +13887,10 @@ fn verify_canary_action(
     };
     let fresh = match source.show(&reference) {
         Ok(fresh) => fresh,
-        Err(e) => return Some(format!("pull-request read failed: {e}")),
+        Err(e) => {
+            crate::error::note_geectl_auth_rejection(&e);
+            return Some(format!("pull-request read failed: {e}"));
+        }
     };
     if !matches!(
         fresh.status,
@@ -13763,7 +13927,10 @@ fn verify_canary_action(
                     Some("comment not on server".to_string())
                 }
             }
-            Err(e) => Some(format!("comment read failed: {e}")),
+            Err(e) => {
+                crate::error::note_geectl_auth_rejection(&e);
+                Some(format!("comment read failed: {e}"))
+            }
         },
         ReviewActionKind::RequestChanges => {
             // The recorded id is the reviewer's server-side name
@@ -13883,7 +14050,10 @@ fn verify_canary_action(
             }
             let text = match source.diff(&reference) {
                 Ok(text) => text,
-                Err(e) => return Some(format!("diff read failed: {e}")),
+                Err(e) => {
+                    crate::error::note_geectl_auth_rejection(&e);
+                    return Some(format!("diff read failed: {e}"));
+                }
             };
             let signal = parse_diff(&text);
             match follow_up_landed(
@@ -13930,7 +14100,10 @@ fn verify_canary_action(
                         return Some("comment not on server".to_string());
                     }
                 }
-                Err(e) => return Some(format!("comment read failed: {e}")),
+                Err(e) => {
+                    crate::error::note_geectl_auth_rejection(&e);
+                    return Some(format!("comment read failed: {e}"));
+                }
             }
             let live_grace = record.grace_fingerprint.as_deref() == Some(grace_fingerprint);
             let seeded = record
@@ -14112,7 +14285,13 @@ pub(crate) fn acting_login(
             Some(Credentials::Basic { username, .. }) => Some(username.clone()),
             _ => None,
         },
-        PullRequestBackend::Gitea => source.whoami().ok().map(|user| user.login),
+        PullRequestBackend::Gitea => match source.whoami() {
+            Ok(user) => Some(user.login),
+            Err(e) => {
+                crate::error::note_geectl_auth_rejection(&e);
+                None
+            }
+        },
     }
 }
 
@@ -14389,6 +14568,7 @@ pub fn recheck_open_binding<'a>(
     let fresh = match source.show(reference) {
         Ok(pr) => pr,
         Err(e) => {
+            crate::error::note_geectl_auth_rejection(&e);
             eprintln!(
                 "warning: cannot re-read {} on {instance_alias}{when}: {e}; skipping (never act unverified)",
                 record.reference
@@ -14469,6 +14649,7 @@ fn check_validator_freshness(
     let request = match source.obs_request(*id) {
         Ok(request) => request,
         Err(e) => {
+            crate::error::note_geectl_auth_rejection(&e);
             return ValidatorFreshness::Stale(format!(
                 "validator freshness: cannot re-read the OBS request: {e}"
             ));
@@ -14487,10 +14668,17 @@ fn check_validator_freshness(
     // the binding. The srcmd5 is the tree identity — a mismatch
     // refuses for the next refresh, while a side without one
     // cannot be proven at all, so it escalates for a human.
+    if crate::error::auth_rejection_noted() {
+        return ValidatorFreshness::Stale(format!(
+            "validator freshness: cannot re-list the source: {}",
+            crate::error::auth_guard_error()
+        ));
+    }
     let source_listing =
         match source.list_files(&source_project, &source_package, source_rev.as_deref()) {
             Ok(listing) => listing,
             Err(e) => {
+                crate::error::note_geectl_auth_rejection(&e);
                 return ValidatorFreshness::Stale(format!(
                     "validator freshness: cannot re-list the source: {e}"
                 ));
@@ -14533,7 +14721,15 @@ fn check_validator_freshness(
     // re-grades on unchanged stamps, so the recheck — not a
     // blanket refusal — is what keeps a stable link from
     // deferring forever.
-    let target_listing = source.list_files(&target_project, &target_package, None);
+    let target_listing = if crate::error::auth_rejection_noted() {
+        Err(crate::error::auth_guard_error())
+    } else {
+        let listing = source.list_files(&target_project, &target_package, None);
+        if let Err(e) = &listing {
+            crate::error::note_geectl_auth_rejection(e);
+        }
+        listing
+    };
     // A graded run with no target stamp is target-independent:
     // either the target was absent at grade time (base `None`)
     // or the source has no spec (the early return grades
@@ -14586,9 +14782,12 @@ fn check_validator_freshness(
                     "validator freshness: {cause} and the fresh run is clean, but the live diff is no longer trivial-only; refusing accept so the next refresh re-grades it"
                 ),
             ),
-            Err(e) => ValidatorFreshness::Stale(format!(
-                "validator freshness: {cause} and the fresh run is clean, but the live diff cannot be re-read: {e}; refusing accept"
-            )),
+            Err(e) => {
+                crate::error::note_geectl_auth_rejection(&e);
+                ValidatorFreshness::Stale(format!(
+                    "validator freshness: {cause} and the fresh run is clean, but the live diff cannot be re-read: {e}; refusing accept"
+                ))
+            }
         },
         "warnings" => ValidatorFreshness::Stale(format!(
             "validator freshness: {cause} and the fresh run reports warnings ({}); the next refresh re-classifies them to a human comment instead of auto-accepting",
@@ -15368,6 +15567,9 @@ pub fn comment_on(
     };
     let ArmSetup { targets, acting } = setup;
     for (i, record) in targets.iter().enumerate() {
+        if crate::error::auth_rejection_noted() {
+            break;
+        }
         let pre = match pre_act_check(record, ruleset, "comment", freshness, now, instance_alias) {
             Ok(pre) => pre,
             Err(skip) => {
@@ -15410,6 +15612,7 @@ pub fn comment_on(
         let server_comments = match source.comments(&reference) {
             Ok(comments) => comments,
             Err(e) => {
+                crate::error::note_geectl_auth_rejection(&e);
                 eprintln!(
                     "warning: cannot list comments on {} on {instance_alias}: {e}; skipping (never post blind)",
                     record.reference
@@ -15521,6 +15724,7 @@ pub fn comment_on(
                         }
                     }
                     Err(e) => {
+                        crate::error::note_geectl_auth_rejection(&e);
                         eprintln!(
                             "warning: cannot comment on {} on {instance_alias}: {e}",
                             record.reference
@@ -15890,6 +16094,9 @@ pub fn request_changes_on(
     };
     let ArmSetup { targets, acting } = setup;
     for (i, record) in targets.iter().enumerate() {
+        if crate::error::auth_rejection_noted() {
+            break;
+        }
         let pre = match pre_act_check(
             record,
             ruleset,
@@ -16033,6 +16240,7 @@ pub fn request_changes_on(
                 continue;
             }
             Err(e) => {
+                crate::error::note_geectl_auth_rejection(&e);
                 eprintln!(
                     "warning: cannot prove a team or group ask for the acting identity for {} on {instance_alias}: {e}; skipping (authority unverifiable)",
                     record.reference
@@ -16152,6 +16360,7 @@ pub fn request_changes_on(
                                 }
                             }
                             Err(e) => {
+                                crate::error::note_geectl_auth_rejection(&e);
                                 eprintln!(
                             "warning: cannot re-read {} on {instance_alias} after requesting changes ({e}); not recording the action",
                             record.reference
@@ -16176,6 +16385,7 @@ pub fn request_changes_on(
                         }
                     }
                     Err(e) => {
+                        crate::error::note_geectl_auth_rejection(&e);
                         eprintln!(
                             "warning: cannot request changes on {} on {instance_alias}: {e}",
                             record.reference
@@ -16414,7 +16624,10 @@ impl<'a> GroupMemberships<'a> {
             self.source
                 .group_list()
                 .map(|names| names.into_iter().collect())
-                .map_err(|error| format!("group list read failed: {error}"))
+                .map_err(|error| {
+                    crate::error::note_geectl_auth_rejection(&error);
+                    format!("group list read failed: {error}")
+                })
         })
     }
 
@@ -16423,9 +16636,10 @@ impl<'a> GroupMemberships<'a> {
     /// the side that attempted the read.
     fn members(&mut self, group: &str) -> &Result<Vec<String>, String> {
         self.members.entry(group.to_string()).or_insert_with(|| {
-            self.source
-                .group_members(group)
-                .map_err(|error| error.to_string())
+            self.source.group_members(group).map_err(|error| {
+                crate::error::note_geectl_auth_rejection(&error);
+                error.to_string()
+            })
         })
     }
 
@@ -16450,6 +16664,13 @@ impl<'a> GroupMemberships<'a> {
         let mut members_by_group: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (side, roles) in [("package", maintainers), ("project", project_maintainers)] {
             for role in roles.iter() {
+                if crate::error::auth_rejection_noted() {
+                    return Err(format!(
+                        "{side} maintainer group expansion failed for group {}: {}",
+                        role.name,
+                        crate::error::auth_guard_error()
+                    ));
+                }
                 if groups.contains(&role.name) && !members_by_group.contains_key(&role.name) {
                     match self.members(&role.name) {
                         Ok(members) => {
@@ -16511,11 +16732,23 @@ fn resolve_grace_tier(
     };
     let maintainers = match source.maintainers(project, package) {
         Ok(maintainers) => maintainers,
-        Err(e) => return Err(format!("maintainer read failed: {e}")),
+        Err(e) => {
+            crate::error::note_geectl_auth_rejection(&e);
+            return Err(format!("maintainer read failed: {e}"));
+        }
     };
+    if crate::error::auth_rejection_noted() {
+        return Err(format!(
+            "project maintainer read failed: {}",
+            crate::error::auth_guard_error()
+        ));
+    }
     let project_maintainers = match source.project_maintainers(project) {
         Ok(project_maintainers) => project_maintainers,
-        Err(e) => return Err(format!("project maintainer read failed: {e}")),
+        Err(e) => {
+            crate::error::note_geectl_auth_rejection(&e);
+            return Err(format!("project maintainer read failed: {e}"));
+        }
     };
     // Both lists empty is the factory tier regardless of the
     // group directory: no expansion can add a login, so the group
@@ -16827,6 +17060,9 @@ pub fn accept_trivial_on(
     // members are each read at most once per arm.
     let mut memberships = GroupMemberships::new(source);
     for (i, record) in targets.iter().enumerate() {
+        if crate::error::auth_rejection_noted() {
+            break;
+        }
         let pre = match pre_act_check(
             record,
             ruleset,
@@ -17012,6 +17248,7 @@ pub fn accept_trivial_on(
             let server_comments = match source.comments(&reference) {
                 Ok(comments) => comments,
                 Err(e) => {
+                    crate::error::note_geectl_auth_rejection(&e);
                     eprintln!(
                         "warning: cannot list comments on {} on {instance_alias}: {e}; skipping (never post blind)",
                         record.reference
@@ -17120,6 +17357,7 @@ pub fn accept_trivial_on(
                             }
                         }
                         Err(e) => {
+                            crate::error::note_geectl_auth_rejection(&e);
                             eprintln!(
                                 "warning: cannot comment on {} on {instance_alias}: {e}",
                                 record.reference
@@ -17373,6 +17611,9 @@ pub fn follow_up_trivial_on(
     };
     let ArmSetup { targets, acting } = setup;
     for (i, record) in targets.iter().enumerate() {
+        if crate::error::auth_rejection_noted() {
+            break;
+        }
         // A grace deadline that does not parse is a target (see
         // the filter above), never silently dropped: warn and
         // fail closed.
@@ -17610,6 +17851,7 @@ pub fn follow_up_trivial_on(
         let fresh_diff = match source.diff(&reference) {
             Ok(diff) => parse_diff(&diff),
             Err(e) => {
+                crate::error::note_geectl_auth_rejection(&e);
                 eprintln!(
                     "warning: cannot re-read the diff for {} on {instance_alias}: {e}; skipping (never write unverified)",
                     record.reference
@@ -17904,6 +18146,7 @@ pub fn follow_up_trivial_on(
                         // re-commit. It escalates for a human to check
                         // whether the write landed; the recorded intent is
                         // consumed by the escalation.
+                        crate::error::note_possible_auth_rejection(&reason);
                         eprintln!(
                     "warning: cannot apply the follow-up on {} on {instance_alias}: {reason}; escalating",
                     record.reference
@@ -27570,6 +27813,31 @@ mod tests {
     }
 
     #[test]
+    fn search_summaries_preserves_auth_failed_kind() {
+        let _ = crate::error::take_auth_rejection();
+        let result = PullRequestSearchResult {
+            summaries: vec![],
+            searched: vec![PullRequestBackend::Gitea],
+            skipped: vec![],
+            skipped_items: vec![geectl::pull_request::SkippedSearchItem {
+                reference: PullRequestRef::Gitea {
+                    owner: "alice".to_string(),
+                    repo: "foo".to_string(),
+                    number: 1,
+                },
+                kind: ErrorKind::AuthFailed,
+                error: "unauthorized".to_string(),
+            }],
+        };
+        let error = search_summaries(result).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::AuthFailed);
+        assert!(
+            crate::error::take_auth_rejection().is_some(),
+            "the typed rejection is noted for the breaker"
+        );
+    }
+
+    #[test]
     fn search_summaries_counts_many_skipped_items() {
         let items = (1..=5)
             .map(|number| geectl::pull_request::SkippedSearchItem {
@@ -31215,6 +31483,69 @@ mod tests {
         assert_eq!(snapshot.package.is_excluded, Some(false));
         assert_eq!(snapshot.package.is_security, Some(false));
         assert_eq!(snapshot.server.status, "open");
+    }
+
+    #[test]
+    fn read_signals_stops_presenting_after_diff_auth_rejection() {
+        // The diff read rejects the credential mid-snapshot:
+        // build, maintainer, listing and validator reads for
+        // the same record must not present it again.
+        let _ = crate::error::take_auth_rejection();
+        let source = FakeSource::new(vec![])
+            .with_show(
+                "obs:123",
+                Ok(obs_pr_with_reviews(vec![review_opinion(
+                    "alice",
+                    OpinionState::Approved,
+                )])),
+            )
+            .with_obs_request(123, Ok(obs_request_single_submit(123)))
+            .with_diff(
+                "obs:123",
+                Err(GeectlError::new(ErrorKind::AuthFailed, "unauthorized")),
+            )
+            .with_build(
+                "home:alice",
+                "foo",
+                Ok(build_matrix(vec![(
+                    "openSUSE_Tumbleweed",
+                    "x86_64",
+                    "succeeded",
+                )])),
+            )
+            .with_maintainers("devel:foo", "foo", Ok(vec![named_role("someone")]));
+        let record = signal_record("obs:123", "obs");
+        let snapshot = read_signals(
+            &source,
+            &record,
+            &test_config(),
+            &[],
+            "test-token",
+            &mut GroupDirectory::new(&source),
+            &GroupMembershipCache::new(),
+        );
+        assert_eq!(
+            source.build_calls(),
+            0,
+            "build read presented after rejection"
+        );
+        assert_eq!(
+            source.maintainers_calls(),
+            0,
+            "maintainer read presented after rejection"
+        );
+        assert_eq!(source.list_files_calls(), 0);
+        assert_eq!(source.source_file_calls(), 0);
+        assert_eq!(source.group_list_calls(), 0);
+        assert!(
+            snapshot
+                .read_errors
+                .iter()
+                .any(|e| e.contains("authentication rejected")),
+            "{:?}",
+            snapshot.read_errors
+        );
+        assert!(crate::error::take_auth_rejection().is_some());
     }
 
     fn named_role(name: &str) -> NamedRole {

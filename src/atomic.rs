@@ -131,14 +131,38 @@ pub(crate) fn is_symlink_loop(error: &std::io::Error) -> bool {
     }
 }
 
+/// FNV-1a 64-bit offset basis: the starting hash for
+/// [`fnv1a_64`] and [`fnv1a_64_update`].
+pub(crate) const FNV1A_64_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+
+/// Fold `bytes` into a running FNV-1a 64-bit hash. FNV-1a, not
+/// std's `DefaultHasher`: std does not guarantee its hash
+/// algorithm across releases, so a `DefaultHasher` value must
+/// never be persisted — a toolchain bump would flip it and a
+/// restored comparison (the auth breaker's credential
+/// fingerprint, the review-queue classification fingerprint)
+/// would read as changed. FNV-1a is fixed by its constants.
+pub(crate) fn fnv1a_64_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+/// FNV-1a 64-bit of `bytes`: a stable hash for persisted
+/// fingerprints (see [`fnv1a_64_update`]).
+pub(crate) fn fnv1a_64(bytes: &[u8]) -> u64 {
+    fnv1a_64_update(FNV1A_64_OFFSET_BASIS, bytes)
+}
+
 /// Hash the bytes of a loaded file, for the guarded write below: a
 /// change detector that does not depend on the filesystem clock.
+/// The comparisons are in-process, but the hash is the stable
+/// FNV-1a anyway: one hash for the crate, and no value that
+/// silently flips if it is ever persisted.
 pub(crate) fn hash_bytes(bytes: &[u8]) -> u64 {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    let mut hasher = DefaultHasher::new();
-    bytes.hash(&mut hasher);
-    hasher.finish()
+    fnv1a_64(bytes)
 }
 
 /// Read the guarded-write target the way the bounded workdir reader reads:

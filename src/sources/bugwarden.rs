@@ -29,7 +29,7 @@
 //! not triage by them, and keywords are empty on most bugs.
 
 use crate::collectors::encode_query;
-use crate::error::map_keyed_error;
+use crate::error::{map_keyed_error, BUGZILLA_AUTH_MARKER};
 use crate::http::{HttpClient, HttpError};
 use crate::sources::{
     bugzilla_handle, parse_failure_description, ForgeDescription, ForgeKind, ForgeSource, ItemKind,
@@ -187,7 +187,12 @@ impl<'a> BugwardenSource<'a> {
             url.push_str("&Bugzilla_api_key=");
             url.push_str(&encode_query(key));
         }
-        let body = self.http.get(&url).map_err(|e| match e {
+        let fetched = if self.api_key.is_some() {
+            self.http.get_keyed(&url)
+        } else {
+            self.http.get(&url)
+        };
+        let body = fetched.map_err(|e| match e {
             HttpError::NotFound(_) => {
                 SourceError::Down("bugzilla search endpoint not found".to_string())
             }
@@ -200,7 +205,7 @@ impl<'a> BugwardenSource<'a> {
                 // a rate-limit rejection reads the generic failure
                 // string, as before.
                 "bugzilla request failed",
-                "bugzilla rejected the API key",
+                BUGZILLA_AUTH_MARKER,
                 "bugzilla request forbidden",
                 "bugzilla request failed",
             ),
@@ -242,7 +247,12 @@ impl<'a> BugwardenSource<'a> {
             url.push_str("&Bugzilla_api_key=");
             url.push_str(&encode_query(key));
         }
-        let body = match self.http.get(&url) {
+        let fetched = if self.api_key.is_some() {
+            self.http.get_keyed(&url)
+        } else {
+            self.http.get(&url)
+        };
+        let body = match fetched {
             Ok(body) => body,
             Err(HttpError::NotFound(_)) => return Ok(None),
             Err(e) => {
@@ -255,7 +265,7 @@ impl<'a> BugwardenSource<'a> {
                     error => map_keyed_error(
                         error,
                         "bugzilla request failed",
-                        "bugzilla rejected the API key",
+                        BUGZILLA_AUTH_MARKER,
                         "bugzilla request forbidden",
                         "bugzilla request failed",
                     ),
@@ -748,11 +758,11 @@ mod tests {
 
     #[test]
     fn rejected_key_never_reaches_the_error() {
-        // A rejected key arrives as a plain failure: the HTTP
-        // client maps 401/403 on this unauthenticated read to
-        // Other, carrying the request URL — and the key with it.
-        // The poll answers with a fixed string, so no key or URL
-        // text reaches the error (and the logs).
+        // A rejected key is an auth rejection, typed: the keyed
+        // read maps 401 to AuthRejected, and the poll answers
+        // with the fixed marker string, so no key or URL text
+        // reaches the error (and the logs) — and the daemon's
+        // breaker trips instead of re-presenting the key.
         let search = "foo";
         let key = "secret-key-9";
         let url = format!(
@@ -763,7 +773,7 @@ mod tests {
         let http = FakeHttpClient::new().with_status(&url, 401, "unauthorized");
         let source = BugwardenSource::new(&http, search, &assignees(), Some(key.to_string()));
         let err = source.poll(&PollScope::default()).unwrap_err();
-        assert!(matches!(err, SourceError::Down(_)));
+        assert!(matches!(err, SourceError::AuthRejected(_)));
         let text = err.to_string();
         assert!(!text.contains(key), "error leaks the key: {text}");
         assert!(
@@ -774,7 +784,7 @@ mod tests {
             !text.contains("bugzilla.opensuse.org"),
             "error carries the request URL: {text}"
         );
-        assert_eq!(text, "source down: bugzilla request failed");
+        assert_eq!(text, "source auth rejected: bugzilla rejected the API key");
     }
 
     #[test]

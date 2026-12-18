@@ -895,10 +895,12 @@ impl<'a> CollectRouter<'a> {
                 // credentials are fixed.
                 return Err(QueueError(match forge {
                     AuthForge::Obs => format!(
-                        "OBS authentication rejected ({reason}); stopping collect — check {OBS_CREDENTIAL_SOURCES}"
+                        "OBS {} ({reason}); stopping collect — check {OBS_CREDENTIAL_SOURCES}",
+                        crate::error::AUTH_REJECTED_MARKER
                     ),
                     AuthForge::Gitea => format!(
-                        "Gitea authentication rejected ({reason}); stopping collect — check GEECTL_GITEA_TOKEN"
+                        "Gitea {} ({reason}); stopping collect — check GEECTL_GITEA_TOKEN",
+                        crate::error::AUTH_REJECTED_MARKER
                     ),
                 }));
             }
@@ -1315,6 +1317,9 @@ impl<'a> Dispatcher<'a> {
             queue.llm_outage_packages().clone();
         let mut outage_active = queue.llm_backend_outage().is_some();
         for entry in batch.iter() {
+            if crate::error::auth_rejection_noted() {
+                break;
+            }
             if report.dispatched >= batch_size {
                 // Batch full: only entries that reached the worker
                 // count toward `batch_size`, so gated and waiting
@@ -1699,7 +1704,8 @@ impl<'a> Dispatcher<'a> {
                     queue.set_scan_cursor(prev_cursor.clone());
                     self.flush_on_abort(queue);
                     return Err(QueueError(format!(
-                        "OBS authentication rejected ({}); stopping dispatch — check {OBS_CREDENTIAL_SOURCES}",
+                        "OBS {} ({}); stopping dispatch — check {OBS_CREDENTIAL_SOURCES}",
+                        crate::error::AUTH_REJECTED_MARKER,
                         strip_newlines(&e.to_string())
                     )));
                 }
@@ -1839,7 +1845,8 @@ impl<'a> Dispatcher<'a> {
                     queue.set_scan_cursor(prev_cursor.clone());
                     self.flush_on_abort(queue);
                     return Err(QueueError(format!(
-                        "OBS authentication rejected ({}); stopping dispatch — check {OBS_CREDENTIAL_SOURCES}",
+                        "OBS {} ({}); stopping dispatch — check {OBS_CREDENTIAL_SOURCES}",
+                        crate::error::AUTH_REJECTED_MARKER,
                         strip_newlines(&e.to_string())
                     )));
                 }
@@ -2377,10 +2384,12 @@ impl<'a> Dispatcher<'a> {
                         self.flush_on_abort(queue);
                         return Err(QueueError(match forge {
                             AuthForge::Obs => format!(
-                                "OBS authentication rejected ({reason}); stopping dispatch — check {OBS_CREDENTIAL_SOURCES}"
+                                "OBS {} ({reason}); stopping dispatch — check {OBS_CREDENTIAL_SOURCES}",
+                                crate::error::AUTH_REJECTED_MARKER
                             ),
                             AuthForge::Gitea => format!(
-                                "Gitea authentication rejected ({reason}); stopping dispatch — check GEECTL_GITEA_TOKEN"
+                                "Gitea {} ({reason}); stopping dispatch — check GEECTL_GITEA_TOKEN",
+                                crate::error::AUTH_REJECTED_MARKER
                             ),
                         }));
                     }

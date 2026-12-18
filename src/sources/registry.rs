@@ -99,9 +99,12 @@ pub fn forge_instance_labels(config: &Config) -> HashSet<String> {
 /// this cycle instead of reading as a partial list — unless the
 /// read-back failed as NotFound, which is a pull request deleted
 /// between search and read-back: that item is dropped and the poll
-/// stands. (geectl 0.3.0 reports only NotFound read-backs as
-/// skipped items; any other read-back failure aborts the search,
-/// and the OBS arm never produces them.)
+/// stands. A read-back skipped as AuthFailed is a rejected
+/// credential, loud like `map_search_error` reads it: never a
+/// Down skip the other sources poll past. (geectl 0.3.0 reports
+/// only NotFound read-backs as skipped items; any other read-back
+/// failure aborts the search, and the OBS arm never produces
+/// them.)
 fn check_search_result(
     result: &PullRequestSearchResult,
     backend: PullRequestBackend,
@@ -111,6 +114,18 @@ fn check_search_result(
         return Err(SourceError::NotConfigured(format!(
             "{name} credentials are not configured: geectl skipped the {name} arm"
         )));
+    }
+    if result
+        .skipped_items
+        .iter()
+        .any(|item| item.kind == ErrorKind::AuthFailed)
+    {
+        let reason = format!(
+            "geectl search read-back failed ({:?}): the forge rejected the credentials",
+            ErrorKind::AuthFailed
+        );
+        crate::error::note_auth_rejection(reason.clone());
+        return Err(SourceError::AuthRejected(reason));
     }
     let unread: Vec<_> = result
         .skipped_items
@@ -544,6 +559,13 @@ impl<'a> SourceRegistry<'a> {
         let mut items = Vec::new();
         let mut outcomes = Vec::new();
         for source in &self.sources {
+            // An auth rejection stops the poll: the remaining
+            // sources share the credential set (the daemon trips
+            // one breaker for all of them), so presenting to
+            // each in turn only repeats the rejection.
+            if crate::error::auth_rejection_noted() {
+                break;
+            }
             let description = source.describe();
             let _poll_timer = metrics.map(|m| {
                 m.timer_quiet(crate::metrics::poll_stage(
@@ -579,21 +601,27 @@ impl<'a> SourceRegistry<'a> {
                     instance: description.instance,
                     outcome: PollOutcome::SkippedWrongResponse { reason: trace },
                 }),
-                Err(SourceError::AuthRejected(reason)) => outcomes.push(ForgePoll {
-                    forge: description.kind,
-                    instance: description.instance,
-                    outcome: PollOutcome::AuthRejected { reason },
-                }),
+                Err(SourceError::AuthRejected(reason)) => {
+                    crate::error::note_auth_rejection(reason.clone());
+                    outcomes.push(ForgePoll {
+                        forge: description.kind,
+                        instance: description.instance,
+                        outcome: PollOutcome::AuthRejected { reason },
+                    });
+                }
                 // A forbidden that escapes the poll is loud too:
                 // the token may not do this at all, which is a
                 // configuration problem like a rejected token, not
                 // a skip. (Inside the poll the GitHub enrichment
                 // loop already scoped 403s per repository.)
-                Err(SourceError::Forbidden(reason)) => outcomes.push(ForgePoll {
-                    forge: description.kind,
-                    instance: description.instance,
-                    outcome: PollOutcome::AuthRejected { reason },
-                }),
+                Err(SourceError::Forbidden(reason)) => {
+                    crate::error::note_auth_rejection(reason.clone());
+                    outcomes.push(ForgePoll {
+                        forge: description.kind,
+                        instance: description.instance,
+                        outcome: PollOutcome::AuthRejected { reason },
+                    });
+                }
             }
         }
         PollReport { items, outcomes }
@@ -873,6 +901,70 @@ mod tests {
                 PollOutcome::SkippedNotConfigured { .. }
             ));
         }
+    }
+
+    #[test]
+    fn poll_all_stops_after_auth_rejection() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        struct Counting {
+            calls: Rc<Cell<usize>>,
+            reject: bool,
+        }
+        impl ForgeSource for Counting {
+            fn kind(&self) -> ForgeKind {
+                ForgeKind::Obs
+            }
+            fn describe(&self) -> ForgeDescription {
+                ForgeDescription {
+                    kind: ForgeKind::Obs,
+                    instance: "counting".to_string(),
+                    label: "counting".to_string(),
+                }
+            }
+            fn health(&self) -> SourceHealth {
+                SourceHealth::Up
+            }
+            fn poll(&self, _scope: &PollScope) -> Result<PollPage, SourceError> {
+                self.calls.set(self.calls.get() + 1);
+                if self.reject {
+                    Err(SourceError::AuthRejected("rejected".to_string()))
+                } else {
+                    Ok(PollPage {
+                        items: Vec::new(),
+                        truncated: false,
+                    })
+                }
+            }
+        }
+        let _ = crate::error::take_auth_rejection();
+        let first = Rc::new(Cell::new(0));
+        let second = Rc::new(Cell::new(0));
+        let registry = SourceRegistry {
+            sources: vec![
+                Box::new(Counting {
+                    calls: first.clone(),
+                    reject: true,
+                }),
+                Box::new(Counting {
+                    calls: second.clone(),
+                    reject: false,
+                }),
+            ],
+        };
+        let report = registry.poll_all(&PollScope::default());
+        assert_eq!(first.get(), 1);
+        assert_eq!(
+            second.get(),
+            0,
+            "second source presented after auth rejection"
+        );
+        assert_eq!(report.outcomes.len(), 1);
+        assert!(matches!(
+            report.outcomes[0].outcome,
+            PollOutcome::AuthRejected { .. }
+        ));
+        assert!(crate::error::take_auth_rejection().is_some());
     }
 
     #[test]
@@ -1448,6 +1540,24 @@ mod tests {
             check_search_result(&result, PullRequestBackend::Obs, "OBS"),
             Err(SourceError::Down(_))
         ));
+        // An AuthFailed skipped item is a rejected credential:
+        // loud AuthRejected, never a Down skip other sources
+        // poll past.
+        let result = PullRequestSearchResult {
+            summaries: vec![],
+            searched: vec![PullRequestBackend::Gitea],
+            skipped: vec![],
+            skipped_items: vec![SkippedSearchItem {
+                reference: PullRequestRef::Obs(140328),
+                kind: ErrorKind::AuthFailed,
+                error: "unauthorized".to_string(),
+            }],
+        };
+        assert!(matches!(
+            check_search_result(&result, PullRequestBackend::Gitea, "Gitea"),
+            Err(SourceError::AuthRejected(_))
+        ));
+        let _ = crate::error::take_auth_rejection();
         // Neither: the poll stands.
         let result = PullRequestSearchResult {
             summaries: vec![],

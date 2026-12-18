@@ -122,6 +122,11 @@ pub struct PipelineReport {
     /// lacks, so the cycle-end flush shortcut is unsafe and the
     /// cycle takes the rescue save instead (see `finish_cycle`).
     pub save_failed: bool,
+    /// A swallowed stage presented rejected credentials this
+    /// run (discovery/refresh/handover instance errors): the
+    /// daemon trips its auth circuit breaker on it, so the
+    /// credential is not re-presented every cycle.
+    pub auth_rejected: Option<String>,
     /// The stdout JSON: the dispatch report, or the watcher
     /// entries in report-only mode.
     pub stdout_json: String,
@@ -2745,6 +2750,24 @@ fn filing_alias_for(instances: &[Instance], filing_url: &str) -> Option<String> 
         .map(|instance| instance.alias.clone())
 }
 
+/// The stage-boundary auth check: a noted/local rejection
+/// stops the pipeline before the next credential-presenting
+/// stage, as the marker error the daemon trips on. Drains the
+/// note into the local so it is never lost on an Err path.
+fn auth_stop(auth_rejected: &mut Option<String>) -> Result<(), String> {
+    if auth_rejected.is_none() {
+        *auth_rejected = crate::error::take_auth_rejection();
+    } else {
+        // Drain anyway: a stale note must not leak past the
+        // stop into the next cycle.
+        let _ = crate::error::take_auth_rejection();
+    }
+    match auth_rejected {
+        Some(reason) => Err(crate::error::auth_rejected_error(reason)),
+        None => Ok(()),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run_pipeline_once(
     geectl_http: &geectl::http::UreqClient,
@@ -2776,6 +2799,16 @@ pub fn run_pipeline_once(
     // computed. "" when no client is configured — the Gitea arm
     // then stays unavailable, and an own Gitea filing keyed to
     // "" matches nothing.
+    // Auth rejections swallowed by the review stages below,
+    // propagated to the daemon's circuit breaker via the report.
+    let mut auth_rejected: Option<String> = None;
+    // A rejection noted before this run — the daemon's poll
+    // stage swallowing one into an Ok page, or the one-shot
+    // scope resolution — stops the pipeline before it presents
+    // the same credentials again. The note is this cycle's,
+    // never drained away as stale: every stage that notes one
+    // either stops on it or hands it here.
+    auth_stop(&mut auth_rejected)?;
     let pool_host = (!config.maintenance_gitea_host.is_empty())
         .then_some(config.maintenance_gitea_host.as_str());
     let MaintenanceGiteaSelection {
@@ -2794,15 +2827,32 @@ pub fn run_pipeline_once(
     // any candidate list is built: one membership list, never one
     // read per package. `None` keeps the explicit scopes and the
     // broad default exactly as they were.
-    let scope = resolve_poll_maintained_packages_for_obs(
+    let scope = match resolve_poll_maintained_packages_for_obs(
         factory,
         obs,
         gitea_client.as_ref(),
         gitea_error.as_deref(),
         config,
         packages,
-    )?;
+    ) {
+        Ok(scope) => scope,
+        Err(e) => {
+            // Carry a noted/local rejection out on the Err:
+            // the scope error itself may be the static
+            // maintained-scope string with the marker appended.
+            if let Some(reason) =
+                crate::error::auth_rejection_reason(&e).or_else(crate::error::take_auth_rejection)
+            {
+                return Err(crate::error::auth_rejected_error(&reason));
+            }
+            return Err(e);
+        }
+    };
     let maintained = scope.maintained.as_ref();
+    // The scope resolution can note a rejection into a partial
+    // Ok (a git-maintainership leg failing auth): the watcher
+    // sweep must not present the same credentials next.
+    auth_stop(&mut auth_rejected)?;
 
     let (entries, mut coverage) = match packages {
         Some(list) => {
@@ -2840,6 +2890,10 @@ pub fn run_pipeline_once(
                         fetched = match factory.list_packages() {
                             Ok(all) => all,
                             Err(e) => {
+                                crate::error::note_geectl_auth_rejection(&e);
+                                if let Some(reason) = crate::error::take_auth_rejection() {
+                                    return Err(crate::error::auth_rejected_error(&reason));
+                                }
                                 return Err(format!("cannot list Factory packages: {e}"));
                             }
                         };
@@ -2880,6 +2934,9 @@ pub fn run_pipeline_once(
     // an auth rejection, which returns before `save`; the next run
     // re-derives the entries that were dropped.
     for entry in &entries {
+        if crate::error::auth_rejection_noted() {
+            break;
+        }
         let package = entry.package.as_str();
         // The devel-version check is a public-API read: on error, log
         // loudly and skip that check (fail-open for this check only —
@@ -2887,6 +2944,7 @@ pub fn run_pipeline_once(
         let devel_version = |pkg: &str| match obs.devel_version(pkg) {
             Ok(version) => version,
             Err(e) => {
+                crate::error::note_geectl_auth_rejection(&e);
                 eprintln!("warning: devel version check failed for {pkg}: {e}");
                 None
             }
@@ -2919,6 +2977,7 @@ pub fn run_pipeline_once(
             Ok(Some(record)) => Some(record.package),
             Ok(None) => None,
             Err(e) => {
+                crate::error::note_geectl_auth_rejection(&e);
                 eprintln!("warning: devel package lookup failed for {pkg}: {e}");
                 None
             }
@@ -2942,11 +3001,17 @@ pub fn run_pipeline_once(
             // `Queue::add` only propagates auth rejections (every other
             // check failure is a fail-closed skip inside `add`).
             return Err(format!(
-                "OBS authentication rejected ({e}); stopping — check {OBS_CREDENTIAL_SOURCES}"
+                "OBS {} ({e}); stopping — check {OBS_CREDENTIAL_SOURCES}",
+                crate::error::AUTH_REJECTED_MARKER
             ));
         }
     }
     if let Err(e) = queue.save(dry_run) {
+        // Local save error, but a noted forge rejection from
+        // the sweep above must still ride out on this Err.
+        if let Some(reason) = crate::error::take_auth_rejection() {
+            return Err(crate::error::auth_rejected_error(&reason));
+        }
         return Err(e.to_string());
     }
 
@@ -2955,6 +3020,7 @@ pub fn run_pipeline_once(
     // degrades with warnings and the verdict, never a silent exit 0.
     record_coverage_states(queue, &coverage, dry_run);
     for warning in &coverage.warnings {
+        crate::error::note_possible_auth_rejection(warning);
         eprintln!("updater discovery: {warning}");
     }
     // Override notes are stderr-visible in every mode, not only in
@@ -2989,6 +3055,9 @@ pub fn run_pipeline_once(
         }
     }
 
+    // Scope/watcher/devel/coverage auth stops here, before
+    // discovery presents the same credentials again.
+    auth_stop(&mut auth_rejected)?;
     // The review queue discovers submissions across all configured
     // instances on every run (report-only: it reads and records,
     // posts nothing). It runs after the update queue is saved, so
@@ -3062,6 +3131,8 @@ pub fn run_pipeline_once(
             }
             for instance in &report.instances {
                 if let Some(error) = &instance.error {
+                    auth_rejected =
+                        auth_rejected.or_else(|| crate::error::auth_rejection_reason(error));
                     if instance.skipped {
                         eprintln!(
                             "review queue: {} {} skipped: {error}",
@@ -3077,10 +3148,13 @@ pub fn run_pipeline_once(
             }
         }
         Err(e) => {
+            auth_rejected =
+                auth_rejected.or_else(|| crate::error::auth_rejection_reason(&e.to_string()));
             eprintln!("review queue discovery failed: {e}");
         }
     }
     drop(discovery_timer);
+    auth_stop(&mut auth_rejected)?;
 
     // Reviewer discovery: the OBS and
     // Gitea legs over the same instances the review queue just
@@ -3122,11 +3196,14 @@ pub fn run_pipeline_once(
             &queue_unresolved_devel_packages,
         ),
         Err(e) => {
+            auth_rejected =
+                auth_rejected.or_else(|| crate::error::auth_rejection_reason(&e.to_string()));
             eprintln!("reviewer discovery: cannot enumerate instances: {e}");
             ReviewerDiscoveryRun::empty()
         }
     };
     drop(reviewer_discovery_timer);
+    auth_stop(&mut auth_rejected)?;
 
     // The review queue reads the signal snapshot for every
     // non-terminal record on every run (step 2, report-only: it
@@ -3186,6 +3263,8 @@ pub fn run_pipeline_once(
             }
             for instance in &report.instances {
                 if let Some(error) = &instance.error {
+                    auth_rejected =
+                        auth_rejected.or_else(|| crate::error::auth_rejection_reason(error));
                     if instance.skipped {
                         eprintln!(
                             "review queue: {} {} skipped: {error}",
@@ -3201,10 +3280,13 @@ pub fn run_pipeline_once(
             }
         }
         Err(e) => {
+            auth_rejected =
+                auth_rejected.or_else(|| crate::error::auth_rejection_reason(&e.to_string()));
             eprintln!("review queue signal refresh failed: {e}");
         }
     }
     drop(signals_timer);
+    auth_stop(&mut auth_rejected)?;
 
     // Delta watch: diff the review
     // records against the stored submission baseline and log NEW,
@@ -3243,6 +3325,8 @@ pub fn run_pipeline_once(
             }
         }
         Err(e) => {
+            auth_rejected =
+                auth_rejected.or_else(|| crate::error::auth_rejection_reason(&e.to_string()));
             eprintln!("delta watch: cannot enumerate instances for final-state reads: {e}");
         }
     }
@@ -3256,6 +3340,7 @@ pub fn run_pipeline_once(
         dry_run,
     );
     drop(delta_watch_timer);
+    auth_stop(&mut auth_rejected)?;
     // A failed reviewer-discovery or delta-watch save leaves an
     // in-memory mutation the file lacks: the cycle-end flush
     // shortcut would report clean and the next cycle's reload
@@ -3294,10 +3379,13 @@ pub fn run_pipeline_once(
             );
         }
         Err(e) => {
+            auth_rejected =
+                auth_rejected.or_else(|| crate::error::auth_rejection_reason(&e.to_string()));
             eprintln!("review queue classification failed: {e}");
         }
     }
     drop(classify_timer);
+    auth_stop(&mut auth_rejected)?;
 
     // The daemon reviewer stage: once per run,
     // after classification, record the verdict grades staged on
@@ -3325,10 +3413,13 @@ pub fn run_pipeline_once(
             }
         }
         Err(e) => {
+            auth_rejected =
+                auth_rejected.or_else(|| crate::error::auth_rejection_reason(&e.to_string()));
             eprintln!("review queue verdict recording failed: {e}");
         }
     }
     drop(reviewer_verdict_timer);
+    auth_stop(&mut auth_rejected)?;
 
     // The review-handover dispatch: once per run, after the
     // verdict stage, write a review handover for every
@@ -3371,6 +3462,8 @@ pub fn run_pipeline_once(
                 }
             }
             Err(e) => {
+                auth_rejected =
+                    auth_rejected.or_else(|| crate::error::auth_rejection_reason(&e.to_string()));
                 eprintln!("review queue review handover dispatch skipped: {e}");
             }
         }
@@ -3385,6 +3478,8 @@ pub fn run_pipeline_once(
     // other review stages: the record stays FIXABLE for the next
     // cycle.
     if let Err(e) = route_hotfix_fix_work(&mut *queue, dry_run) {
+        auth_rejected =
+            auth_rejected.or_else(|| crate::error::auth_rejection_reason(&e.to_string()));
         eprintln!("review queue fix-work routing failed: {e}");
     }
 
@@ -3407,6 +3502,8 @@ pub fn run_pipeline_once(
             }
         }
         Err(e) => {
+            auth_rejected =
+                auth_rejected.or_else(|| crate::error::auth_rejection_reason(&e.to_string()));
             eprintln!("review queue cooldown notification failed: {e}");
         }
     }
@@ -3426,6 +3523,8 @@ pub fn run_pipeline_once(
             }
         }
         Err(e) => {
+            auth_rejected =
+                auth_rejected.or_else(|| crate::error::auth_rejection_reason(&e.to_string()));
             eprintln!("review queue hotfix notification failed: {e}");
         }
     }
@@ -3455,10 +3554,15 @@ pub fn run_pipeline_once(
             }
         }
         Err(e) => {
+            auth_rejected =
+                auth_rejected.or_else(|| crate::error::auth_rejection_reason(&e.to_string()));
             eprintln!("review queue handoff report failed: {e}");
         }
     }
 
+    // Handover/fix-work/notify auth stops here, before
+    // collect files/escalates presenting credentials.
+    auth_stop(&mut auth_rejected)?;
     // Lock recovery, once per pipeline run: stale locks in both
     // stores are reclaimed here, before the acting stages and
     // before the dispatcher's `in_progress` reset — the four
@@ -3532,7 +3636,16 @@ pub fn run_pipeline_once(
                 &PodmanInspector,
                 now,
             )
-            .map_err(|e| format!("error: collect failed: {e}"))?
+            .map_err(|e| {
+                if let Some(reason) = crate::error::auth_rejection_reason(&e.to_string())
+                    .or_else(crate::error::take_auth_rejection)
+                    .or_else(|| auth_rejected.clone())
+                {
+                    crate::error::auth_rejected_error(&reason)
+                } else {
+                    format!("error: collect failed: {e}")
+                }
+            })?
         };
         let ready = collect
             .outcomes
@@ -3565,8 +3678,20 @@ pub fn run_pipeline_once(
             .unwrap_or(crate::config::DEFAULT_CLAIM_WINDOW_SECS)
     };
     let reclaim_timer = metrics.timer(STAGE_RECLAIM);
-    let reclaim = reclaim_for_cycle(queue, now, dry_run, &PodmanInspector, &claim_window)?;
+    let reclaim = match reclaim_for_cycle(queue, now, dry_run, &PodmanInspector, &claim_window) {
+        Ok(reclaim) => reclaim,
+        Err(e) => {
+            if let Some(reason) = crate::error::auth_rejection_reason(&e)
+                .or_else(crate::error::take_auth_rejection)
+                .or_else(|| auth_rejected.clone())
+            {
+                return Err(crate::error::auth_rejected_error(&reason));
+            }
+            return Err(e);
+        }
+    };
     drop(reclaim_timer);
+    auth_stop(&mut auth_rejected)?;
     if dry_run.live() && (reclaim.queue_requeued > 0 || reclaim.queue_parked > 0) {
         eprintln!(
             "reclaimed {} stale locks ({} requeued, {} parked with unreconciled intent)",
@@ -3642,6 +3767,8 @@ pub fn run_pipeline_once(
             );
             for instance in &report.instances {
                 if let Some(error) = &instance.error {
+                    auth_rejected =
+                        auth_rejected.or_else(|| crate::error::auth_rejection_reason(error));
                     if instance.skipped {
                         eprintln!(
                             "review queue: {} {} skipped: {error}",
@@ -3657,10 +3784,13 @@ pub fn run_pipeline_once(
             }
         }
         Err(e) => {
+            auth_rejected =
+                auth_rejected.or_else(|| crate::error::auth_rejection_reason(&e.to_string()));
             eprintln!("review queue comment stage failed: {e}");
         }
     }
     drop(comment_timer);
+    auth_stop(&mut auth_rejected)?;
 
     // The review queue requests changes (step 6, reject stage):
     // records whose decided action is `request-changes`, through
@@ -3718,6 +3848,8 @@ pub fn run_pipeline_once(
             );
             for instance in &report.instances {
                 if let Some(error) = &instance.error {
+                    auth_rejected =
+                        auth_rejected.or_else(|| crate::error::auth_rejection_reason(error));
                     if instance.skipped {
                         eprintln!(
                             "review queue: {} {} skipped: {error}",
@@ -3733,10 +3865,13 @@ pub fn run_pipeline_once(
             }
         }
         Err(e) => {
+            auth_rejected =
+                auth_rejected.or_else(|| crate::error::auth_rejection_reason(&e.to_string()));
             eprintln!("review queue request-changes stage failed: {e}");
         }
     }
     drop(request_changes_timer);
+    auth_stop(&mut auth_rejected)?;
 
     // The review queue starts trivial-fix grace periods (step 7,
     // accept stage): records whose decided action is
@@ -3792,6 +3927,8 @@ pub fn run_pipeline_once(
             );
             for instance in &report.instances {
                 if let Some(error) = &instance.error {
+                    auth_rejected =
+                        auth_rejected.or_else(|| crate::error::auth_rejection_reason(error));
                     if instance.skipped {
                         eprintln!(
                             "review queue: {} {} skipped: {error}",
@@ -3807,10 +3944,13 @@ pub fn run_pipeline_once(
             }
         }
         Err(e) => {
+            auth_rejected =
+                auth_rejected.or_else(|| crate::error::auth_rejection_reason(&e.to_string()));
             eprintln!("review queue accept stage failed: {e}");
         }
     }
     drop(trivial_timer);
+    auth_stop(&mut auth_rejected)?;
 
     // The follow-up stage (stage 7b): acts on records whose
     // trivial-fix grace expired, after a human approved the exact
@@ -3861,6 +4001,8 @@ pub fn run_pipeline_once(
             );
             for instance in &report.instances {
                 if let Some(error) = &instance.error {
+                    auth_rejected =
+                        auth_rejected.or_else(|| crate::error::auth_rejection_reason(error));
                     if instance.skipped {
                         eprintln!(
                             "review queue: {} {} skipped: {error}",
@@ -3876,10 +4018,13 @@ pub fn run_pipeline_once(
             }
         }
         Err(e) => {
+            auth_rejected =
+                auth_rejected.or_else(|| crate::error::auth_rejection_reason(&e.to_string()));
             eprintln!("review queue follow-up stage failed: {e}");
         }
     }
     drop(followup_timer);
+    auth_stop(&mut auth_rejected)?;
 
     // The reconcile pass: parked records whose
     // follow-up intent is unreconciled get a server re-read before
@@ -3908,6 +4053,8 @@ pub fn run_pipeline_once(
             );
             for instance in &report.instances {
                 if let Some(error) = &instance.error {
+                    auth_rejected =
+                        auth_rejected.or_else(|| crate::error::auth_rejection_reason(error));
                     if instance.skipped {
                         eprintln!(
                             "review queue: {} {} skipped: {error}",
@@ -3923,10 +4070,13 @@ pub fn run_pipeline_once(
             }
         }
         Err(e) => {
+            auth_rejected =
+                auth_rejected.or_else(|| crate::error::auth_rejection_reason(&e.to_string()));
             eprintln!("review queue reconcile stage failed: {e}");
         }
     }
     drop(reconcile_timer);
+    auth_stop(&mut auth_rejected)?;
 
     // Report-only gates the dispatcher and the acting review
     // stages: the watcher above has already enqueued, and in live
@@ -3954,6 +4104,7 @@ pub fn run_pipeline_once(
             held: 0,
             dispatch_by_forge: std::collections::BTreeMap::new(),
             save_failed,
+            auth_rejected,
             stdout_json: json,
         });
     }
@@ -3968,7 +4119,15 @@ pub fn run_pipeline_once(
     // mode without an `agent:` section, or with both backends down,
     // the entries refuse and escalate instead of filing (see
     // `executor_for_dispatch`).
-    let executor = executor_for_dispatch(config, queue, now)?;
+    let executor = match executor_for_dispatch(config, queue, now) {
+        Ok(executor) => executor,
+        Err(e) => {
+            if let Some(reason) = crate::error::take_auth_rejection() {
+                return Err(crate::error::auth_rejected_error(&reason));
+            }
+            return Err(e);
+        }
+    };
     // The worker drives OBS through the gateway (geectl behind it);
     // the Factory collector keeps the raw ObsClient (its public
     // reads are geectl calls, not freshcrab OBS logic). The gateway
@@ -4107,6 +4266,7 @@ pub fn run_pipeline_once(
         held: report.held,
         dispatch_by_forge: report.dispatch_by_forge,
         save_failed: report.save_failed,
+        auth_rejected,
         stdout_json: json,
     })
 }
@@ -4440,6 +4600,10 @@ fn queued_package_set(
         };
     };
     for package in packages.clone() {
+        if crate::error::auth_rejection_noted() {
+            unresolved.push(package);
+            continue;
+        }
         // A single flaky devel read must not discard the whole
         // scope set: retry transient errors first. A package whose
         // devel name still cannot be resolved contributes only
@@ -4458,7 +4622,10 @@ fn queued_package_set(
             Ok(None) => {
                 devel.insert(package.clone(), None);
             }
-            Err(_) => unresolved.push(package),
+            Err(e) => {
+                crate::error::note_geectl_auth_rejection(&e);
+                unresolved.push(package);
+            }
         }
     }
     QueuedPackageScope {
@@ -4494,7 +4661,10 @@ fn devel_project_with_retry_with_sleeper(
     package: &str,
     sleep: &mut dyn FnMut(std::time::Duration),
 ) -> Result<Option<DevelRecord>, GeectlError> {
-    crate::obs_gateway::retry_transient_with_sleeper(|| obs.devel_project(project, package), sleep)
+    crate::obs_gateway::retry_transient_with_sleeper(
+        || crate::error::guarded_geectl(|| obs.devel_project(project, package)),
+        sleep,
+    )
 }
 
 /// The discovery budgets for a scoped run over `set_len` queued
@@ -4555,6 +4725,7 @@ fn poll_forge_rows<S: ForgeSource>(
         },
     };
     if let Err(reason) = &polled.rows {
+        crate::error::note_possible_auth_rejection(reason);
         eprintln!(
             "reviewer discovery: {} poll failed: {reason}",
             source.kind().as_str()
@@ -4708,15 +4879,17 @@ fn poll_direct_forge_hosts<S: ForgeSource>(
     if groups_empty {
         return Vec::new();
     }
-    sources
-        .iter()
-        .map(|source| {
-            (
-                host(source).to_string(),
-                poll_forge_rows(Some(source), scope(source)).expect("a built source always polls"),
-            )
-        })
-        .collect()
+    let mut polls = Vec::new();
+    for source in sources {
+        if crate::error::auth_rejection_noted() {
+            break;
+        }
+        polls.push((
+            host(source).to_string(),
+            poll_forge_rows(Some(source), scope(source)).expect("a built source always polls"),
+        ));
+    }
+    polls
 }
 
 /// The primary host, whose legs stay the run's single leg fields:
@@ -4766,6 +4939,9 @@ fn run_direct_forge_legs<S, H, I, C>(
     C: FnMut(&S, &str, &ReviewRow, &mut ReviewerDiscovery),
 {
     for (host, polled) in polls {
+        if crate::error::auth_rejection_noted() {
+            break;
+        }
         let Some(source) = sources.iter().find(|source| host_of(source) == host) else {
             continue;
         };
@@ -4975,6 +5151,9 @@ fn run_reviewer_discovery_with(
             source.host()
         });
     for (alias, members) in &groups {
+        if crate::error::auth_rejection_noted() {
+            break;
+        }
         // One client per arm, and one acting login per arm: the
         // OBS leg drops the OBS identity's own items, the Gitea
         // leg the Gitea identity's — a single login for both legs
@@ -5196,11 +5375,22 @@ fn run_reviewer_discovery_with(
                 .map(|warning| strip_newlines(warning))
                 .collect(),
         };
+        for leg in [
+            &discovery.obs_leg,
+            &discovery.gitea_leg,
+            &discovery.github_leg,
+            &discovery.gitlab_leg,
+        ] {
+            if let crate::discovery::LegOutcome::Unknown(reason) = leg {
+                crate::error::note_possible_auth_rejection(reason);
+            }
+        }
         let complete = record.is_complete();
         // The warnings already carry their own `WARNING: `
         // prefix — no second one — and the leg reasons are
         // forge-influenced, so every line is stripped.
         for warning in &discovery.warnings {
+            crate::error::note_possible_auth_rejection(warning);
             eprintln!(
                 "reviewer discovery: {} {}",
                 strip_newlines(alias),
@@ -5208,6 +5398,7 @@ fn run_reviewer_discovery_with(
             );
         }
         for item in &discovery.unknown_items {
+            crate::error::note_possible_auth_rejection(&item.reason);
             eprintln!(
                 "reviewer discovery: {} unknown item {}: {}",
                 strip_newlines(alias),
@@ -5238,6 +5429,7 @@ fn run_reviewer_discovery_with(
         instances.push(record);
     }
     for (alias, reason) in &scan.unscannable {
+        crate::error::note_possible_auth_rejection(reason);
         eprintln!(
             "reviewer discovery: instance {} unscannable: {}",
             strip_newlines(alias),
@@ -5366,6 +5558,8 @@ fn run_reviewer_discovery_with(
     if let Some(record) = &fresh {
         queue.record_reviewer_discovery(record.clone(), dry_run);
         if let Err(e) = queue.save(dry_run) {
+            // Local store error: never noted as a forge auth
+            // rejection (it presented no credential).
             eprintln!("reviewer discovery: cannot save queue: {e}");
             save_failed = true;
         }
@@ -6075,6 +6269,12 @@ fn run_delta_watch(
             }
         }
         for (instance, ids) in by_instance {
+            if crate::error::auth_rejection_noted() {
+                for (_, leg, handle) in &ids {
+                    failed_final.push((leg, handle.clone()));
+                }
+                continue;
+            }
             let Some((_, client_obs)) = instance_obs.get(&instance) else {
                 eprintln!(
                     "delta watch: no OBS client for instance {}; final states unread",
@@ -6154,6 +6354,7 @@ fn run_delta_watch(
                         }
                     }
                     Err(error) => {
+                        crate::error::note_geectl_auth_rejection(&error);
                         if !silent {
                             eprintln!(
                                 "delta watch: RESOLVE {leg} obs:{id}: final state unknown: {}",
@@ -6496,6 +6697,13 @@ fn resolve_poll_maintained_packages_for_obs(
             |e| {
                 if e == "maintainer scope lookup failed" {
                     MAINTAINED_PACKAGES_LOOKUP_FAILED.to_string()
+                } else if e.starts_with("maintainer scope lookup failed:") {
+                    // Auth kind preserved by the marker suffix;
+                    // the login stays out of the static text.
+                    format!(
+                        "{MAINTAINED_PACKAGES_LOOKUP_FAILED}: {}",
+                        crate::error::AUTH_REJECTED_MARKER
+                    )
                 } else {
                     e
                 }
@@ -6609,9 +6817,9 @@ impl<'h, 'o> PipelineGateSource<'h, 'o> {
         {
             return Ok(cached.clone());
         }
-        let resolved = obs
-            .devel_project(FACTORY_PROJECT, package)
-            .map(|record| record.map(|r| (r.project, r.package)))?;
+        let resolved =
+            crate::error::guarded_geectl(|| obs.devel_project(FACTORY_PROJECT, package))?
+                .map(|record| (record.project, record.package));
         self.devel_cache
             .borrow_mut()
             .insert((alias, package.to_string()), resolved.clone());
@@ -6779,7 +6987,9 @@ impl GateSource for PipelineGateSource<'_, '_> {
         // reference — the expanded version is the one the gate
         // judges landed on.
         let spec_file = format!("{devel_package}.spec");
-        let spec = match obs.cat(&devel_project, &devel_package, &spec_file, None) {
+        let spec = match crate::error::guarded_geectl(|| {
+            obs.cat(&devel_project, &devel_package, &spec_file, None)
+        }) {
             Ok(spec) => Some(spec),
             // A 404 is a fact (the package is not in devel yet),
             // never an error — like the .changes read below: a
@@ -6804,7 +7014,9 @@ impl GateSource for PipelineGateSource<'_, '_> {
         // fails the gate closed; a 404 is a fact (the package is
         // not in devel yet), never an error.
         let changes_file = format!("{devel_package}.changes");
-        match obs.cat(&devel_project, &devel_package, &changes_file, None) {
+        match crate::error::guarded_geectl(|| {
+            obs.cat(&devel_project, &devel_package, &changes_file, None)
+        }) {
             Ok(_) => {}
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => {
@@ -6819,16 +7031,18 @@ impl GateSource for PipelineGateSource<'_, '_> {
             }
         }
         // Scmsync + reviewer role (preflight checks 4-5).
-        let devel_scmsync = match obs.project_has_scmsync(&devel_project) {
-            Ok(has) => Some(has),
-            Err(e) => {
-                if e.kind() == ErrorKind::AuthFailed {
-                    return Err(GateError::Auth(format!("scmsync lookup failed: {e}")));
+        let devel_scmsync =
+            match crate::error::guarded_geectl(|| obs.project_has_scmsync(&devel_project)) {
+                Ok(has) => Some(has),
+                Err(e) => {
+                    if e.kind() == ErrorKind::AuthFailed {
+                        crate::error::note_geectl_auth_rejection(&e);
+                        return Err(GateError::Auth(format!("scmsync lookup failed: {e}")));
+                    }
+                    input_errors.push(format!("scmsync lookup failed: {e}"));
+                    None
                 }
-                input_errors.push(format!("scmsync lookup failed: {e}"));
-                None
-            }
-        };
+            };
         // The reviewer role is read on the entry's instance
         // (`obs`, the per-entry client resolved above via
         // `obs_for_entry`), so only the entry instance's acting
@@ -24335,6 +24549,23 @@ pub(crate) mod tests {
             poll_maintained_login(&config, None, Some("  alice  ")).unwrap(),
             Some("alice".to_string())
         );
+    }
+
+    #[test]
+    fn auth_stop_stops_next_stage_and_drains_note() {
+        let _ = crate::error::take_auth_rejection();
+        let mut local: Option<String> = None;
+        assert!(auth_stop(&mut local).is_ok());
+        // A noted rejection stops the next stage, marker-shaped.
+        crate::error::note_auth_rejection("obs rejected".to_string());
+        let err = auth_stop(&mut local).unwrap_err();
+        assert_eq!(err, "authentication rejected: obs rejected");
+        assert_eq!(local.as_deref(), Some("obs rejected"));
+        assert!(!crate::error::auth_rejection_noted());
+        // Local rejection also stops, and drains a stale note.
+        crate::error::note_auth_rejection("stale".to_string());
+        assert!(auth_stop(&mut local).is_err());
+        assert!(!crate::error::auth_rejection_noted());
     }
 
     #[test]
