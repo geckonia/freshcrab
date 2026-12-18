@@ -1,0 +1,1663 @@
+use super::*;
+use crate::queue::DedupChecks;
+use crate::target::Target;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+
+struct Fixture {
+    queue: Mutex<Queue>,
+    path: String,
+    _dir: crate::test_support::TestTempDir,
+}
+
+impl Fixture {
+    fn new(text: &str) -> Self {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("config.yaml").to_str().unwrap().to_string();
+        fs::write(&path, text).unwrap();
+        let queue = Queue::open(dir.path().join("queue").to_str().unwrap()).unwrap();
+        Self {
+            queue: Mutex::new(queue),
+            path,
+            _dir: dir,
+        }
+    }
+
+    fn call(&self, action: &str, body: Value, status: u16) -> Value {
+        let request = HttpRequest {
+            update_check_v1: false,
+            path: format!("/api/scope{action}"),
+            method: if action.is_empty() { "GET" } else { "POST" }.into(),
+            query: vec![],
+            content_type: Some("application/json".into()),
+            body: serde_json::to_vec(&body).unwrap(),
+        };
+        let mut replaced = false;
+        let response = handle(
+            &request,
+            &self.path,
+            &self.queue,
+            Some("127.0.0.1:1234".parse().unwrap()),
+            &mut replaced,
+        );
+        assert_eq!(response.status, status, "{}", response.body);
+        assert_eq!(replaced, action == "/apply" && status == 200);
+        assert!(!response.body.contains("secret"));
+        serde_json::from_str(&response.body).unwrap()
+    }
+
+    fn propose(&self, edit: Value) -> (Value, Value) {
+        let current = self.call("", Value::Null, 200);
+        let proposal = json!({"revision":current["revision"], "edit":edit});
+        let preview = self.call("/preview", proposal.clone(), 200);
+        assert_eq!(preview["before"], current);
+        (
+            json!({"proposal":proposal, "confirmation":preview["confirmation"], "confirm_expansion":true}),
+            preview,
+        )
+    }
+
+    fn defer_forward(&self) {
+        let mut record = ReviewRecord::new(
+            "obs:42",
+            "default",
+            "obs",
+            "secret",
+            "secret",
+            Some(crate::review_queue::ReviewBinding {
+                target_repository: "devel:tools/bar".into(),
+                ..Default::default()
+            }),
+        );
+        record.verdict_role = "own-change".into();
+        record.submitter_retry_after = Some("2099-01-01T00:00:00Z".into());
+        self.queue.lock().unwrap().reviews_mut().push(record);
+    }
+
+    fn enqueue(&self, name: &str, status: &str) {
+        let mut entry = QueueEntry::new(
+            name,
+            "1",
+            "2",
+            "fixture",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        entry.status = status.into();
+        self.queue
+            .lock()
+            .unwrap()
+            .add(entry, DedupChecks::none(), &DryRun::new(false))
+            .unwrap();
+    }
+}
+
+const OVERRIDES: &str = r#"home_project: home:secret
+packages:
+  - foo
+  - bar
+  - baz
+package_overrides:
+  foo:
+    skip: 'Wait for <em>QA</em> & "release"'
+    pin: 9.9
+  bar:
+    track:
+      forge: github
+      repo: secret/private
+      tag_prefix: secret-tag
+    pin: "2.0"
+    lockstep_with: baz
+"#;
+
+fn api_fixture(f: Fixture) -> (Arc<ApiState>, Config, crate::test_support::TestTempDir) {
+    let config = load_config(&f.path).unwrap();
+    let observer = Observer::initialize(&config.observer, &f.path, &DryRun::new(true)).unwrap();
+    let state = Arc::new(ApiState {
+        queue: Arc::new(f.queue),
+        metrics: Arc::new(Metrics::new()),
+        observer: Arc::new(Mutex::new(observer)),
+        config_path: f.path.clone(),
+        dry_run_override: None,
+        published: ArcSwap::from_pointee(PublishedState::default()),
+    });
+    state.publish(
+        &state.queue.lock().unwrap(),
+        &state.observer.lock().unwrap(),
+        None,
+        CycleStatus::default(),
+    );
+    (state, config, f._dir)
+}
+
+fn browser_fixture(f: Fixture) -> (String, crate::test_support::TestTempDir) {
+    let (state, config, dir) = api_fixture(f);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    thread::spawn(move || serve(listener, state, config));
+    (format!("http://{addr}"), dir)
+}
+
+#[test]
+#[ignore = "uv run --with playwright cargo test --lib scope_browser -- --ignored"]
+fn scope_browser() {
+    let f =
+        Fixture::new("home_project: home:secret\npackages:\n  - foo\nwatch_all_packages: true\n");
+    f.enqueue("bar", "pending");
+    f.defer_forward();
+    f.queue.lock().unwrap().reviews_mut()[0].testing_factory_package = Some("cached".into());
+    let path = f.path.clone();
+    let (url, _dir) = browser_fixture(f);
+    let (overrides, _overrides_dir) = browser_fixture(Fixture::new(OVERRIDES));
+    let repo = Fixture::new("packages:\n  - devel:tools/bar\n  - alias-a\n  - shared-other\n");
+    repo.defer_forward();
+    repo.queue.lock().unwrap().reviews_mut()[0].forward_factory_package = Some("old-alias".into());
+    repo.queue.lock().unwrap().reviews_mut()[0].testing_factory_package = Some("alias-a".into());
+    let (repository, _repository_dir) = browser_fixture(repo);
+    assert!(
+        std::process::Command::new("python3")
+            .arg("tests/scope_browser.py")
+            .arg(url)
+            .arg(overrides)
+            .arg(repository)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let saved = load_config(&path).unwrap();
+    assert!(saved.packages.is_empty());
+    assert_eq!(saved.exclusions, ["bar"]);
+    assert_eq!(saved.home_project, "home:secret");
+}
+
+#[test]
+fn indexed_destinations_match_bound_repository_scope() {
+    let other = Config {
+        packages: vec!["alias".into(), "foo".into()],
+        exclusions: vec!["renamed".into(), "skip".into()],
+        ..Config::default()
+    };
+    for selectors in [
+        "",
+        "foo",
+        "devel/foo",
+        "devel/foo alias alias skip",
+        "other/foo alias",
+    ] {
+        for excluded in ["", "foo", "alias skip", "renamed"] {
+            let config = Config {
+                packages: selectors.split_whitespace().map(String::from).collect(),
+                exclusions: excluded.split_whitespace().map(String::from).collect(),
+                ..Config::default()
+            };
+            let mut index = ForwardScope::new(&config, &other);
+            let shared = index.split_shared(&mut ForwardScope::new(&other, &config));
+            for target in ["devel/foo", "other/foo", "group/sub/foo", "bad//foo", "foo"] {
+                for destinations in [
+                    ["foo", "foo"],
+                    ["alias", "renamed"],
+                    ["", "other/foo"],
+                    ["new", "skip"],
+                ] {
+                    let allowed = |name: &&str| config.repository_in_scope(target, Some(name));
+                    let expected: BTreeSet<_> = config
+                        .packages
+                        .iter()
+                        .chain(&config.exclusions)
+                        .chain(&other.exclusions)
+                        .map(String::as_str)
+                        .chain(destinations)
+                        .filter(allowed)
+                        .collect();
+                    let known = destinations.iter().any(allowed);
+                    let (mut candidates, in_scope, repository) =
+                        index.candidates(target, destinations.into_iter(), &shared);
+                    if candidates.shared {
+                        candidates.names.extend(&shared);
+                    }
+                    assert_eq!(
+                        (candidates.names, in_scope, repository),
+                        (expected, known, config.watched_repository(target)),
+                        "{selectors:?} {excluded:?} {target} {destinations:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn refused_scope_posts_are_audited_once() {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "api::scope::tests::legacy_proxy_cannot_preview_or_apply_even_with_valid_json",
+            "--nocapture",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let expected: Vec<_> = stdout
+        .lines()
+        .filter_map(|line| line.split_once("expected: ").map(|(_, audit)| audit))
+        .collect();
+    let audits: Vec<_> = stderr
+        .lines()
+        .filter(|line| line.starts_with("freshcrab-api: /api/scope"))
+        .collect();
+    assert_eq!(expected.len(), 36);
+    assert_eq!(audits, expected);
+    assert!(!stderr.contains("secret"));
+}
+
+#[test]
+fn legacy_proxy_cannot_preview_or_apply_even_with_valid_json() {
+    let text = "packages:\n  - foo\n";
+    let f = Fixture::new(text);
+    let (apply, _) = f.propose(json!({"add_exclusion":"foo"}));
+    let path = f.path.clone();
+    let (state, mut config, _dir) = api_fixture(f);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut post = |action: &str, headers: &[u8], body: &Value, status: u16| {
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let endpoint = format!("/api/scope{action}");
+        let body = body.to_string();
+        println!(
+            "expected: freshcrab-api: {endpoint} from {}: {status}",
+            client.local_addr().unwrap()
+        );
+        let truncated = status == 400 && headers == b"X-Freshcrab-Scope: 1\r\n";
+        let length = if status == 413 && headers.len() < MAX_REQUEST_BYTES {
+            MAX_BODY_BYTES + 1
+        } else {
+            body.len() + usize::from(truncated)
+        };
+        let partial_head = !headers.is_empty() && !headers.ends_with(b"\r\n");
+        let mut wire = format!("POST {endpoint}?opaque=secret HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {length}\r\nContent-Type: application/json\r\n").into_bytes();
+        wire.extend_from_slice(headers);
+        if !partial_head {
+            write!(wire, "\r\n{body}").unwrap();
+        }
+        client.write_all(&wire).unwrap();
+        if truncated || partial_head {
+            client.shutdown(std::net::Shutdown::Write).unwrap();
+        }
+        handle_connection(
+            &mut listener.accept().unwrap().0,
+            &state,
+            &mut FallbackCache::default(),
+            &mut config,
+            &mut ConfigCache::default(),
+            &mut ScanCache::default(),
+        );
+        let response = std::io::read_to_string(client).unwrap();
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{response}"
+        );
+    };
+    for (action, body) in [
+        ("", &apply),
+        ("/preview", &apply["proposal"]),
+        ("/apply", &apply),
+    ] {
+        post(action, b"", body, 403);
+        post(action, b"X-Freshcrab-Scope: 0\r\n", body, 403);
+        post(
+            action,
+            b"X-Freshcrab-Scope: 1\r\nOrigin: http://secret.invalid\r\n",
+            body,
+            400,
+        );
+        post(
+            action,
+            b"X-Freshcrab-Scope: 1\r\nX-Freshcrab-Scope: 1\r\n",
+            body,
+            400,
+        );
+        post(action, b"X-Freshcrab-Scope: 1\r\n", body, 413);
+        post(action, b"X-Freshcrab-Scope: 1\r\nSec-Fetch-Site: same-origin\r\nsEc-FeTcH-SiTe: same-origin\r\n", body, 400);
+        post(action, b"X-Freshcrab-Scope: 1\r\n", body, 400);
+        post(action, b"X-Partial: secret", body, 400);
+        post(
+            action,
+            b"X-Freshcrab-Scope: 1\r\nX-Bad: secret\xff\r\n",
+            body,
+            400,
+        );
+        let mut oversized = b"X-Freshcrab-Scope: 1\r\nX-Pad: secret".to_vec();
+        oversized.resize(MAX_REQUEST_BYTES, b'a');
+        oversized.extend_from_slice(b"\r\n");
+        post(action, &oversized, body, 413);
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        post(
+            action,
+            b"X-Freshcrab-Scope: 1\r\nSec-Fetch-Site: same-origin\r\n",
+            body,
+            if action.is_empty() { 405 } else { 200 },
+        );
+    }
+    assert_eq!(load_config(&path).unwrap().exclusions, ["foo"]);
+    for (endpoint, status) in [
+        ("/api/scope", 200),
+        ("/api/scope/preview", 405),
+        ("/api/scope/apply", 405),
+        ("/api/scope", 503),
+    ] {
+        if status == 503 {
+            fs::remove_file(&path).unwrap();
+        }
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        if status != 200 {
+            println!(
+                "expected: freshcrab-api: {endpoint} from {}: {status}",
+                client.local_addr().unwrap()
+            );
+        }
+        write!(
+            client,
+            "GET {endpoint}?opaque=secret HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        )
+        .unwrap();
+        handle_connection(
+            &mut listener.accept().unwrap().0,
+            &state,
+            &mut FallbackCache::default(),
+            &mut config,
+            &mut ConfigCache::default(),
+            &mut ScanCache::default(),
+        );
+        let response = std::io::read_to_string(client).unwrap();
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{response}"
+        );
+    }
+}
+
+type Readback = fn(&Path) -> Result<String, Response>;
+thread_local! {
+    pub(super) static READBACK: std::cell::Cell<Option<Readback>> = const { std::cell::Cell::new(None) };
+}
+
+#[test]
+fn readback_failure_audits_the_replacement_and_status_once() {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "api::scope::tests::apply_cache_follows_rename_even_if_readback_fails",
+            "--nocapture",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output);
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(!stderr.contains("secret"));
+    let changes: Vec<_> = stderr
+        .lines()
+        .filter(|line| line.starts_with("freshcrab-api: scope "))
+        .collect();
+    assert_eq!(changes.len(), 1, "{stderr}");
+    let expected = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        expected.lines().any(|line| line.ends_with(changes[0])),
+        "{stderr}"
+    );
+    let statuses: Vec<_> = stderr
+        .lines()
+        .filter(|line| line.starts_with("freshcrab-api: /api/scope/apply from "))
+        .collect();
+    assert_eq!(statuses.len(), 1);
+    assert!(statuses[0].ends_with(": 503"));
+    assert!(stderr.find(changes[0]) < stderr.find(statuses[0]));
+}
+
+#[test]
+fn apply_cache_follows_rename_even_if_readback_fails() {
+    let f = Fixture::new("home_project: home:secret\npackages:\n  - foo\n");
+    let (apply, preview) = f.propose(json!({"add_exclusion":"foo"}));
+    let mut cache = ConfigCache::default();
+    let mut config = Config::default();
+    cache.reload_if_stale(&f.path, &mut config);
+    let (state, _, _dir) = api_fixture(f);
+    READBACK.set(Some(|_| Err(unavailable())));
+    let (status, error) = post_apply(&state, &mut config, &mut cache, &apply);
+    assert_eq!(status, 503);
+    assert_eq!(
+        error,
+        "The config file was replaced, but the current scope could not be verified."
+    );
+    assert_eq!(load_config(&state.config_path).unwrap().exclusions, ["foo"]);
+    assert_eq!(config.exclusions, ["foo"]);
+    println!(
+        "freshcrab-api: scope {} -> {}: {}",
+        apply["proposal"]["revision"].as_str().unwrap(),
+        preview["after"]["revision"],
+        preview["edit"]
+    );
+}
+
+#[test]
+fn readback_mismatch_reports_replacement_and_reloads_the_external_change() {
+    let f = Fixture::new("packages:\n  - foo\n");
+    let (apply, _) = f.propose(json!({"add_exclusion":"foo"}));
+    let (state, mut config, _dir) = api_fixture(f);
+    READBACK.set(Some(|path| {
+        assert!(read(path)?.contains("exclusions:"));
+        fs::write(path, "home_project: home:secret\npackages:\n  - bar\n").unwrap();
+        read(path)
+    }));
+    let (status, error) = post_apply(&state, &mut config, &mut ConfigCache::default(), &apply);
+    assert_eq!(status, 409);
+    assert_eq!(
+        error,
+        "The config file was replaced, but its contents changed before verification."
+    );
+    assert_eq!(config.packages, ["bar"]);
+    assert!(config.exclusions.is_empty());
+}
+
+#[test]
+fn rejected_apply_does_not_force_cache_reload() {
+    let f = Fixture::new("packages:\n  - foo\n");
+    let (apply, _) = f.propose(json!({"add_exclusion":"foo"}));
+    let mut config = Config::default();
+    let mut cache = ConfigCache::default();
+    cache.reload_if_stale(&f.path, &mut config);
+    let stamp = fs::metadata(&f.path).unwrap().modified().unwrap();
+    fs::write(&f.path, "packages:\n  - bar\n").unwrap();
+    fs::File::open(&f.path)
+        .unwrap()
+        .set_modified(stamp)
+        .unwrap();
+    let (state, _, _dir) = api_fixture(f);
+    let (status, error) = post_apply(&state, &mut config, &mut cache, &apply);
+    assert_eq!(status, 409);
+    assert_eq!(error, "Config or queue changed. Reload and preview again.");
+    assert_eq!(config.packages, ["foo"]);
+    fs::remove_file(&state.config_path).unwrap();
+    for (body, status) in [(json!({}), 400), (apply, 503)] {
+        let (actual, error) = post_apply(&state, &mut config, &mut cache, &body);
+        assert_eq!(actual, status);
+        assert!(!error.contains("replaced"));
+        assert_eq!(config.packages, ["foo"]);
+        assert!(cache.config_error().is_none());
+    }
+}
+
+fn post_apply(
+    state: &ApiState,
+    config: &mut Config,
+    cache: &mut ConfigCache,
+    apply: &Value,
+) -> (u16, String) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let body = apply.to_string();
+    write!(client, "POST /api/scope/apply HTTP/1.1\r\nX-Freshcrab-Scope: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+    handle_connection(
+        &mut listener.accept().unwrap().0,
+        state,
+        &mut FallbackCache::default(),
+        config,
+        cache,
+        &mut ScanCache::default(),
+    );
+    let response = std::io::read_to_string(client).unwrap();
+    let (head, body) = response.split_once("\r\n\r\n").unwrap();
+    let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+    let body: Value = serde_json::from_str(body).unwrap();
+    (status, body["error"].as_str().unwrap().to_owned())
+}
+
+#[test]
+fn last_package_requires_exact_confirmation_and_reloads() {
+    let original = "home_project: home:secret\npackages: # keep\n  - foo # owner\nexclusions:\n  - bar\nwatch_all_packages: true\n";
+    let f = Fixture::new(original);
+    fs::set_permissions(&f.path, fs::Permissions::from_mode(0o640)).unwrap();
+    let mut cache = ConfigCache::default();
+    let mut config = Config::default();
+    cache.reload_if_stale(&f.path, &mut config);
+    assert!(!config.watched("other"));
+    let (mut apply, preview) = f.propose(json!({"remove_package":"foo"}));
+    assert_eq!(preview["after"]["mode"], "All Factory");
+    assert_eq!(preview["expands"], true);
+    assert!(!Path::new(&format!("{}.guard.lock", f.path)).exists());
+    apply["confirm_expansion"] = json!(false);
+    f.call("/apply", apply.clone(), 409);
+    apply["confirm_expansion"] = json!(true);
+    let mut changed = apply.clone();
+    changed["proposal"]["edit"] = json!({"remove_exclusion":"bar"});
+    f.call("/apply", changed, 409);
+    assert_eq!(fs::read_to_string(&f.path).unwrap(), original);
+    let saved = f.call("/apply", apply.clone(), 200);
+    assert_eq!(saved, preview["after"]);
+    f.call("/apply", apply, 409);
+    let stored = fs::read_to_string(&f.path).unwrap();
+    assert!(stored.contains("home_project: home:secret\npackages: # keep\n # owner\n"));
+    assert_eq!(
+        fs::metadata(&f.path).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    let restarted = load_config(&f.path).unwrap();
+    assert!(restarted.watched("other"));
+    assert!(!restarted.watched("bar"));
+    ConfigCache::default().reload_if_stale(&f.path, &mut config);
+    assert_eq!(config, restarted);
+}
+
+#[test]
+fn override_reasons_are_read_only_and_limited_to_effective_rules() {
+    let empty = Fixture::new("# secret\n");
+    assert_eq!(
+        empty.call("", Value::Null, 200)["override_reasons"],
+        json!([])
+    );
+    let f = Fixture::new(OVERRIDES);
+    let expected = json!([
+        {"package":"foo", "reasons":["Skipped: Wait for <em>QA</em> & \"release\""]},
+        {"package":"bar", "reasons":["Tracks a selected upstream stream", "Maximum version: 2.0", "Updates only with baz"]}
+    ]);
+    let (apply, preview) = f.propose(json!({"add_package":"extra"}));
+    assert_eq!(preview["before"]["override_reasons"], expected);
+    assert_eq!(preview["after"]["override_reasons"], expected);
+    let mut invalid = apply.clone();
+    invalid["proposal"]["edit"] = json!({"package_overrides":{"foo":{"skip":"changed"}}});
+    f.call("/preview", invalid["proposal"].clone(), 400);
+    f.call("/apply", invalid, 400);
+    let mut injected = apply.clone();
+    injected["proposal"]["override_reasons"] = json!([]);
+    f.call("/apply", injected, 400);
+    assert_eq!(fs::read_to_string(&f.path).unwrap(), OVERRIDES);
+    assert_eq!(f.call("/apply", apply, 200)["override_reasons"], expected);
+    assert_eq!(f.call("", Value::Null, 200)["override_reasons"], expected);
+    assert_eq!(
+        fs::read_to_string(&f.path).unwrap(),
+        OVERRIDES.replace("package_overrides:", "  - 'extra'\npackage_overrides:")
+    );
+}
+
+#[test]
+fn scope_edits_preserve_overrides_and_reject_orphaning_them() {
+    let text =
+        "packages:\n  - foo\n  - bar\npackage_overrides:\n  foo:\n    skip: waiting for review\n";
+    let f = Fixture::new(text);
+    let current = f.call("", Value::Null, 200);
+    for edit in [
+        json!({"remove_package":"foo"}),
+        json!({"add_exclusion":"foo"}),
+    ] {
+        f.call(
+            "/preview",
+            json!({"revision":current["revision"], "edit":edit}),
+            400,
+        );
+        assert_eq!(fs::read_to_string(&f.path).unwrap(), text);
+    }
+    let (apply, _) = f.propose(json!({"remove_package":"bar"}));
+    f.call("/apply", apply, 200);
+    assert_eq!(
+        fs::read_to_string(&f.path).unwrap(),
+        text.replace("  - bar\n", "")
+    );
+}
+
+#[test]
+fn repository_selectors_remain_explicit_and_immutable() {
+    let f = Fixture::new("packages:\n  - devel:tools/foo\n  - bar\n");
+    let (apply, preview) = f.propose(json!({"remove_package":"bar"}));
+    assert_eq!(preview["after"]["packages"], json!(["devel:tools/foo"]));
+    assert_eq!(preview["after"]["mode"], "Explicit list");
+    f.call("/apply", apply, 200);
+    let current = f.call("", Value::Null, 200);
+    f.call(
+        "/preview",
+        json!({"revision":current["revision"],"edit":{"remove_package":"devel:tools/foo"}}),
+        400,
+    );
+    let (apply, _) = f.propose(json!({"add_package":"baz"}));
+    f.call("/apply", apply, 200);
+    assert!(
+        load_config(&f.path)
+            .unwrap()
+            .watched_repository("devel:tools/foo")
+    );
+}
+
+#[test]
+fn unresolved_alias_exclusions_follow_repository_and_work_selectors() {
+    for (selectors, expected) in [
+        ("devel:tools/bar", Some(vec!["bar", "foo"])),
+        ("devel:tools/bar\n  - baz", Some(vec!["bar", "baz", "foo"])),
+        ("other/bar\n  - foo", Some(vec!["foo"])),
+        ("foo", Some(vec!["foo"])),
+        ("bar", None),
+        ("other/bar", None),
+        ("other/foo\n  - baz", None),
+    ] {
+        for removing in [false, true] {
+            let exclusions = if removing {
+                "exclusions:\n  - foo\n"
+            } else {
+                ""
+            };
+            let f = Fixture::new(&format!("packages:\n  - {selectors}\n{exclusions}"));
+            let edit = if removing {
+                json!({"remove_exclusion":"foo"})
+            } else {
+                json!({"add_exclusion":"foo"})
+            };
+            let (stale, _) = f.propose(edit.clone());
+            f.defer_forward();
+            let (_, preview) = f.propose(edit);
+            let Some(names) = &expected else {
+                assert_eq!(preview["impact"], json!([]), "{selectors}");
+                continue;
+            };
+            f.call("/apply", stale, 409);
+            let row = &preview["impact"][0];
+            assert_eq!(row["package"], "bar");
+            let (included, excluded) = if removing {
+                ("after_candidates", "before_candidates")
+            } else {
+                ("before_candidates", "after_candidates")
+            };
+            for (field, expected) in [
+                (included, names.clone()),
+                (
+                    excluded,
+                    names.iter().copied().filter(|n| *n != "foo").collect(),
+                ),
+            ] {
+                let mut actual = row[field].as_array().unwrap().clone();
+                if row[field.replace("candidates", "shared")] == true {
+                    actual.extend_from_slice(preview["shared_candidates"].as_array().unwrap());
+                }
+                actual.sort_by_key(|v| v.as_str().unwrap().to_owned());
+                assert_eq!(actual, expected, "{selectors}");
+            }
+        }
+    }
+}
+
+#[test]
+fn routed_fix_preview_does_not_assume_a_factory_name() {
+    let f = Fixture::new("packages:\n  - foo\n");
+    let edit = json!({"add_exclusion":"foo"});
+    let (stale, _) = f.propose(edit.clone());
+    crate::review_queue::route_obs_fix(&mut f.queue.lock().unwrap(), "bar");
+    let (_, preview) = f.propose(edit);
+    let row = &preview["impact"][0];
+    assert_eq!(row["package"], "bar");
+    assert_eq!(row["before"], "requires OBS mapping check");
+    assert_eq!(row["after"], "out of scope");
+    f.call("/apply", stale, 409);
+}
+
+#[test]
+fn unresolved_alias_exclusions_change_open_scope_preview() {
+    for watch_all in [false, true] {
+        for removing in [false, true] {
+            let exclusions = if removing {
+                "exclusions:\n  - foo\n"
+            } else {
+                ""
+            };
+            let f = Fixture::new(&format!("watch_all_packages: {watch_all}\n{exclusions}"));
+            let edit = if removing {
+                json!({"remove_exclusion":"foo"})
+            } else {
+                json!({"add_exclusion":"foo"})
+            };
+            let (stale, _) = f.propose(edit.clone());
+            f.defer_forward();
+            let (_, preview) = f.propose(edit);
+            let row = &preview["impact"][0];
+            assert_eq!(row["package"], "bar");
+            assert_eq!(row["before"], row["after"]);
+            let (included, excluded) = if removing {
+                ("after_candidates", "before_candidates")
+            } else {
+                ("before_candidates", "after_candidates")
+            };
+            assert_eq!(row[included], json!(["bar", "foo"]));
+            assert_eq!(row[excluded], json!(["bar"]));
+            f.call("/apply", stale, 409);
+        }
+    }
+}
+
+#[test]
+fn historical_destination_does_not_hide_a_possible_new_alias() {
+    for removing in [false, true] {
+        let exclusions = if removing {
+            "exclusions:\n  - alias-b\n"
+        } else {
+            ""
+        };
+        let f = Fixture::new(&format!("watch_all_packages: true\n{exclusions}"));
+        let edit = if removing {
+            json!({"remove_exclusion":"alias-b"})
+        } else {
+            json!({"add_exclusion":"alias-b"})
+        };
+        let (stale, _) = f.propose(edit.clone());
+        f.defer_forward();
+        f.queue.lock().unwrap().reviews_mut()[0].testing_factory_package = Some("alias-a".into());
+        let (_, preview) = f.propose(edit);
+        let row = &preview["impact"][0];
+        assert_eq!(row["last_destination"], "alias-a");
+        assert_eq!(row["impact_kind"], "potential");
+        assert_eq!(row["before"], row["after"]);
+        let included = if removing {
+            "after_candidates"
+        } else {
+            "before_candidates"
+        };
+        assert_eq!(row[included], json!(["alias-a", "alias-b"]));
+        f.call("/apply", stale, 409);
+    }
+}
+
+#[test]
+fn testing_destination_drift_invalidates_confirmation_beside_a_verdict() {
+    let f = Fixture::new("watch_all_packages: true\n");
+    f.defer_forward();
+    {
+        let mut queue = f.queue.lock().unwrap();
+        let record = &mut queue.reviews_mut()[0];
+        record.forward_factory_package = Some("alias-a".into());
+        record.testing_factory_package = Some("alias-b".into());
+    }
+    let edit = json!({"add_exclusion":"alias-c"});
+    let (stale, before) = f.propose(edit.clone());
+    assert_eq!(before["impact"][0]["impact_kind"], "potential");
+    f.queue.lock().unwrap().reviews_mut()[0].testing_factory_package = Some("alias-c".into());
+    f.call("/apply", stale, 409);
+    let (stale, preview) = f.propose(edit);
+    let row = &preview["impact"][0];
+    assert_eq!(row["impact_kind"], "known");
+    assert_eq!(row["verdict_destination"], "alias-a");
+    assert_eq!(row["testing_destination"], "alias-c");
+    assert_eq!(row["before_candidates"], json!(["alias-a", "alias-c"]));
+    assert_eq!(row["after_candidates"], json!(["alias-a"]));
+    {
+        let mut queue = f.queue.lock().unwrap();
+        let record = &mut queue.reviews_mut()[0];
+        std::mem::swap(
+            &mut record.forward_factory_package,
+            &mut record.testing_factory_package,
+        );
+    }
+    f.call("/apply", stale, 409);
+}
+
+#[test]
+fn excluded_last_selector_changes_maintained_scope_in_both_directions() {
+    for expanding in [true, false] {
+        let (packages, edit) = if expanding {
+            (
+                "packages:\n  - alias-a\n",
+                json!({"remove_package":"alias-a"}),
+            )
+        } else {
+            ("", json!({"add_package":"alias-a"}))
+        };
+        let f = Fixture::new(&format!(
+            "watch_all_packages: false\n{packages}exclusions:\n  - alias-a\n"
+        ));
+        let (stale, _) = f.propose(edit.clone());
+        f.defer_forward();
+        f.queue.lock().unwrap().reviews_mut()[0].testing_factory_package = Some("alias-a".into());
+        let (_, preview) = f.propose(edit);
+        f.call("/apply", stale, 409);
+        let row = &preview["impact"][0];
+        assert_eq!(row["impact_kind"], "potential");
+        assert_eq!(row["before_candidates"], json!([]));
+        assert_eq!(row["after_candidates"], json!([]));
+        let (explicit, maintained) = if expanding {
+            ("before_mode", "after_mode")
+        } else {
+            ("after_mode", "before_mode")
+        };
+        assert_eq!(row[explicit], "Explicit list");
+        assert_eq!(row[maintained], "Maintained only");
+    }
+}
+
+#[test]
+fn last_selector_changes_possible_forward_destinations_in_both_directions() {
+    for expanding in [true, false] {
+        let (packages, edit) = if expanding {
+            (
+                "packages:\n  - alias-a\n",
+                json!({"remove_package":"alias-a"}),
+            )
+        } else {
+            ("", json!({"add_package":"alias-a"}))
+        };
+        let f = Fixture::new(&format!("watch_all_packages: true\n{packages}"));
+        let (stale, _) = f.propose(edit.clone());
+        f.defer_forward();
+        f.queue.lock().unwrap().reviews_mut()[0].testing_factory_package = Some("alias-a".into());
+        let (_, preview) = f.propose(edit);
+        f.call("/apply", stale, 409);
+        let row = &preview["impact"][0];
+        assert_eq!(row["impact_kind"], "potential");
+        assert_eq!(row["before"], row["after"]);
+        assert_eq!(row["before_candidates"], json!(["alias-a"]));
+        assert_eq!(row["after_candidates"], row["before_candidates"]);
+        assert_eq!(row["before_unrestricted"], !expanding);
+        assert_eq!(row["after_unrestricted"], expanding);
+    }
+}
+
+#[test]
+fn cached_destination_exclusion_distinguishes_unresolved_from_excluded() {
+    for (text, expected) in [
+        (
+            "watch_all_packages: true\n",
+            "requires renamed package check",
+        ),
+        (
+            "watch_all_packages: false\n",
+            "requires maintainer and OBS checks",
+        ),
+        (
+            "packages:\n  - devel:tools/bar\n",
+            "requires renamed package check",
+        ),
+        ("packages:\n  - foo\n", "out of scope"),
+    ] {
+        let f = Fixture::new(text);
+        f.defer_forward();
+        let edit = json!({"add_exclusion":"foo"});
+        let (stale, _) = f.propose(edit.clone());
+        f.queue.lock().unwrap().reviews_mut()[0].testing_factory_package = Some("foo".into());
+        let (_, preview) = f.propose(edit);
+        let row = &preview["impact"][0];
+        assert_eq!(row["package"], "bar");
+        assert_eq!(row["before_candidates"], json!(["foo"]));
+        assert_eq!(row["impact_kind"], "known");
+        assert_eq!(row["after_candidates"], json!([]));
+        assert_eq!(row["after"], expected, "{text}");
+        assert_eq!(row["after_unrestricted"], expected != "out of scope");
+        f.call("/apply", stale, 409);
+    }
+}
+
+#[test]
+fn renamed_candidates_change_even_when_the_check_stays_the_same() {
+    let f = Fixture::new("packages:\n  - foo\n  - baz\n");
+    let edit = json!({"remove_package":"foo"});
+    let (stale, _) = f.propose(edit.clone());
+    f.defer_forward();
+    let (_, preview) = f.propose(edit);
+    let row = &preview["impact"][0];
+    assert_eq!(row["before"], "requires renamed package check");
+    assert_eq!(row["after"], row["before"]);
+    assert_eq!(preview["shared_candidates"], json!(["baz"]));
+    assert_eq!(row["before_shared"], true);
+    assert_eq!(row["after_shared"], true);
+    assert_eq!(row["before_candidates"], json!(["foo"]));
+    assert_eq!(row["after_candidates"], json!([]));
+    f.call("/apply", stale, 409);
+}
+
+#[test]
+fn preview_includes_deferred_forward_without_matching_queue_entry() {
+    let f = Fixture::new("packages:\n  - devel:tools/bar\n");
+    f.enqueue("foo", "pending");
+    let edit = json!({"add_exclusion":"bar"});
+    let (stale, _) = f.propose(edit.clone());
+    f.defer_forward();
+    let (_, preview) = f.propose(edit);
+    assert_eq!(preview["impact"].as_array().unwrap().len(), 1);
+    let row = &preview["impact"][0];
+    assert_eq!(row["package"], "bar");
+    assert_eq!(row["status"], "Factory forward");
+    assert_eq!(row["after"], "out of scope");
+    f.call("/apply", stale, 409);
+}
+
+#[test]
+fn coordinated_queue_write_invalidates_apply_without_losing_local_work() {
+    let text = "packages:\n  - foo\n";
+    let f = Fixture::new(text);
+    f.enqueue("foo", "pending");
+    let dry = DryRun::new(false);
+    let path = {
+        let mut queue = f.queue.lock().unwrap();
+        queue.save(&dry).unwrap();
+        queue.path().to_owned()
+    };
+    f.enqueue("local", "pending");
+    let edit = json!({"add_exclusion":"foo"});
+    let (stale, preview) = f.propose(edit.clone());
+    assert_eq!(preview["impact"][0]["status"], "pending");
+    let mut cli = Queue::open_read(&path).unwrap();
+    cli.claim_entry_for("foo", "", "secret-worker", Some("secret-run"), &dry)
+        .unwrap();
+    assert!(matches!(
+        cli.save_if_unmodified(&dry).unwrap(),
+        crate::queue::GuardedSave::Written
+    ));
+    assert_eq!(
+        f.queue.lock().unwrap().find("foo").unwrap().status,
+        "pending"
+    );
+    let persisted = fs::read(&path).unwrap();
+    f.call("/apply", stale, 409);
+    assert_eq!(fs::read_to_string(&f.path).unwrap(), text);
+    assert_eq!(fs::read(&path).unwrap(), persisted);
+    let original = f.queue.lock().unwrap().entries().to_vec();
+    let (_, abandoned) = f.propose(edit.clone());
+    assert_eq!(abandoned["impact"][0]["status"], "in_progress");
+    {
+        let mut queue = f.queue.lock().unwrap();
+        assert_eq!(queue.entries(), original);
+        assert!(matches!(
+            queue.save_if_unmodified(&dry).unwrap(),
+            crate::queue::GuardedSave::Changed
+        ));
+    }
+    assert_eq!(fs::read(&path).unwrap(), persisted);
+    let (fresh, preview) = f.propose(edit);
+    assert_eq!(preview["impact"][0]["status"], "in_progress");
+    assert_eq!(preview, abandoned);
+    cli.heartbeat_entry(
+        "foo",
+        Some("building".into()),
+        Default::default(),
+        crate::queue::now_unix(),
+        &dry,
+    )
+    .unwrap();
+    assert!(matches!(
+        cli.save_if_unmodified(&dry).unwrap(),
+        crate::queue::GuardedSave::Written
+    ));
+    let persisted = fs::read(&path).unwrap();
+    f.call("/apply", fresh, 200);
+    assert_eq!(f.queue.lock().unwrap().entries(), original);
+    assert_eq!(fs::read(&path).unwrap(), persisted);
+}
+
+#[test]
+fn fresh_queue_preview_creates_no_files() {
+    let text = "packages:\n  - foo\n";
+    let f = Fixture::new(text);
+    f.enqueue("foo", "pending");
+    let files = || {
+        fs::read_dir(f._dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let before = files();
+    let (apply, preview) = f.propose(json!({"add_exclusion":"foo"}));
+    assert_eq!(preview["impact"][0]["package"], "foo");
+    assert_eq!(files(), before);
+    assert_eq!(fs::read_to_string(&f.path).unwrap(), text);
+    f.call("/apply", apply, 200);
+}
+
+#[test]
+fn scope_apply_requires_the_queue_writer_guard() {
+    let text = "packages:\n  - foo\n";
+    let f = Fixture::new(text);
+    f.enqueue("foo", "pending");
+    let (apply, _) = f.propose(json!({"add_exclusion":"foo"}));
+    let guard = crate::atomic::guard_lock(Path::new(f.queue.lock().unwrap().path())).unwrap();
+    f.call("/apply", apply.clone(), 503);
+    assert_eq!(fs::read_to_string(&f.path).unwrap(), text);
+    drop(guard);
+    f.call("/apply", apply, 200);
+}
+
+#[test]
+fn confirmation_rechecks_active_run_with_identical_impact() {
+    let text = "packages:\n  - foo\n";
+    let f = Fixture::new(text);
+    f.enqueue("foo", "in_progress");
+    let dry = DryRun::new(false);
+    let spawn = |run| crate::queue::SpawnRecord::new(run, "container", "worker", "workdir");
+    let edit = json!({"add_exclusion":"foo"});
+    f.queue
+        .lock()
+        .unwrap()
+        .record_spawn_for("foo", "", spawn("secret-a"), &dry)
+        .unwrap();
+    let (stale, before) = f.propose(edit.clone());
+    {
+        let mut queue = f.queue.lock().unwrap();
+        queue.clear_spawn_for("foo", "", &dry).unwrap();
+        queue
+            .record_spawn_for("foo", "", spawn("secret-b"), &dry)
+            .unwrap();
+    }
+    let (fresh, after) = f.propose(edit);
+    assert_eq!(before["impact"], after["impact"]);
+    f.call("/apply", stale, 409);
+    assert_eq!(fs::read_to_string(&f.path).unwrap(), text);
+    f.call("/apply", fresh, 200);
+}
+
+#[test]
+fn confirmation_rechecks_external_claim_with_identical_impact() {
+    let text = "packages:\n  - foo\n";
+    let f = Fixture::new(text);
+    f.enqueue("foo", "pending");
+    let dry = DryRun::new(false);
+    let edit = json!({"add_exclusion":"foo"});
+    f.queue
+        .lock()
+        .unwrap()
+        .claim_entry_for("foo", "", "secret-a", Some("run-a"), &dry)
+        .unwrap();
+    let (stale, before) = f.propose(edit.clone());
+    {
+        let mut queue = f.queue.lock().unwrap();
+        queue.unlock_entry_for("foo", "", &dry).unwrap();
+        queue
+            .claim_entry_for("foo", "", "secret-b", Some("run-b"), &dry)
+            .unwrap();
+    }
+    let (fresh, after) = f.propose(edit);
+    assert_eq!(before["impact"], after["impact"]);
+    f.call("/apply", stale, 409);
+    assert_eq!(fs::read_to_string(&f.path).unwrap(), text);
+    f.call("/apply", fresh, 200);
+}
+
+#[test]
+fn cleared_confirmation_cannot_apply_a_previous_proposal() {
+    let text = "packages:\n  - foo\n";
+    let f = Fixture::new(text);
+    let (mut apply, _) = f.propose(json!({"add_exclusion":"foo"}));
+    apply["confirmation"] = Value::Null;
+    f.call("/apply", apply, 400);
+    assert_eq!(fs::read_to_string(&f.path).unwrap(), text);
+}
+
+#[test]
+fn confirmation_binds_entries_awaiting_a_decision() {
+    for status in ["blocked", "escalated"] {
+        let text = "packages:\n  - foo\n";
+        let f = Fixture::new(text);
+        let edit = json!({"add_exclusion":"foo"});
+        let (stale, _) = f.propose(edit.clone());
+        f.enqueue("foo", status);
+        f.call("/apply", stale, 409);
+        assert_eq!(fs::read_to_string(&f.path).unwrap(), text);
+        let (_, preview) = f.propose(edit);
+        let row = &preview["impact"][0];
+        assert_eq!(row["package"], "foo");
+        assert_eq!(row["status"], status);
+        assert_eq!(row["after"], "out of scope");
+    }
+}
+
+#[test]
+fn confirmation_rechecks_pending_version_without_exposing_it() {
+    let text = "packages:\n  - foo\n";
+    let f = Fixture::new(text);
+    f.enqueue("foo", "pending");
+    let edit = json!({"add_exclusion":"foo"});
+    let (stale, before) = f.propose(edit.clone());
+    {
+        let dry = DryRun::new(false);
+        let mut queue = f.queue.lock().unwrap();
+        queue.set_status("foo", "done", &dry).unwrap();
+        let next = QueueEntry::new(
+            "foo",
+            "1",
+            "3-secret",
+            "fixture",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        queue.add(next, DedupChecks::none(), &dry).unwrap();
+        assert_eq!(queue.find("foo").unwrap().upstream_version, "3-secret");
+    }
+    let (fresh, after) = f.propose(edit);
+    assert_eq!(before["impact"], after["impact"]);
+    f.call("/apply", stale, 409);
+    assert_eq!(fs::read_to_string(&f.path).unwrap(), text);
+    f.enqueue("unrelated", "pending");
+    f.call("/apply", fresh, 200);
+}
+
+#[test]
+fn confirmation_rechecks_the_pending_filing_tree() {
+    let text = "packages:\n  - foo\n";
+    let f = Fixture::new(text);
+    f.enqueue("foo", "pending");
+    let preview = |tree: &str| {
+        let filing = serde_json::from_value(json!({
+            "kind":"submit", "source_project":"home:secret", "source_packages":["foo"],
+            "target_project":"devel:tools", "description":"secret", "tree":tree
+        }))
+        .unwrap();
+        f.queue
+            .lock()
+            .unwrap()
+            .record_pending_filing("foo", filing, &DryRun::new(false))
+            .unwrap();
+        f.propose(json!({"add_exclusion":"foo"}))
+    };
+    let (stale, before) = preview("secret-tree-a");
+    let (fresh, after) = preview("secret-tree-b");
+    assert_eq!(before["impact"], after["impact"]);
+    f.call("/apply", stale, 409);
+    let dry = DryRun::new(false);
+    f.queue
+        .lock()
+        .unwrap()
+        .mark_testing_for("foo", "", &dry)
+        .unwrap();
+    f.call("/apply", fresh, 409);
+    let (held, _) = f.propose(json!({"add_exclusion":"foo"}));
+    {
+        let mut queue = f.queue.lock().unwrap();
+        let key = queue
+            .find("foo")
+            .unwrap()
+            .testing_review_fingerprint()
+            .unwrap();
+        queue
+            .record_handoff_decision(
+                "foo",
+                HandoffDecision::new(&key, "approve", "secret-reviewer", None, None),
+                &dry,
+            )
+            .unwrap();
+    }
+    f.call("/apply", held, 409);
+    assert_eq!(fs::read_to_string(&f.path).unwrap(), text);
+    let (fresh, _) = f.propose(json!({"add_exclusion":"foo"}));
+    f.call("/apply", fresh, 200);
+}
+
+#[test]
+fn unrestricted_forward_binds_unlisted_graduation_only_for_eligible_instances() {
+    let all = "watch_all_packages: true\nexclusions:\n  - bar\n";
+    let admit = json!({"remove_exclusion":"bar"});
+    let remove = json!({"remove_package":"foo"});
+    for (text, edit, instance, unrestricted, stale) in [
+        (
+            "watch_all_packages: false\npackages:\n  - foo\n",
+            &remove,
+            "default",
+            true,
+            true,
+        ),
+        (
+            "packages:\n  - foo\n  - baz\n",
+            &remove,
+            "default",
+            false,
+            false,
+        ),
+        (
+            "packages:\n  - devel:tools/bar\nexclusions:\n  - bar\n",
+            &admit,
+            "default",
+            true,
+            true,
+        ),
+        (all, &admit, "default", true, true),
+        (all, &admit, "", true, true),
+        (all, &admit, "other", true, false),
+        (
+            "watch_all_packages: true\nexclusions:\n  - bar\n  - alias\n",
+            &admit,
+            "default",
+            true,
+            false,
+        ),
+    ] {
+        let f = Fixture::new(text);
+        f.defer_forward();
+        let dry = DryRun::new(false);
+        let path = {
+            let mut queue = f.queue.lock().unwrap();
+            let mut entry = QueueEntry::new(
+                "alias",
+                "1",
+                "2",
+                "fixture",
+                &Target::Factory,
+                UpdateKind::Routine,
+            );
+            entry.instance = instance.into();
+            entry.status = "done".into();
+            entry.testing_graduation_streak = 1;
+            entry.testing = true;
+            queue.add(entry, DedupChecks::none(), &dry).unwrap();
+            queue.reviews_mut()[0].submitter_retry_after = None;
+            queue.save(&dry).unwrap();
+            queue.path().to_owned()
+        };
+        let (apply, before) = f.propose(edit.clone());
+        let row = &before["impact"][0];
+        assert!(!row.to_string().contains("alias"));
+        let key = testing_graduation_fingerprint_for("alias");
+        let decision = HandoffDecision::new(&key, "approve", "secret-reviewer", None, None);
+        assert!(
+            f.queue
+                .lock()
+                .unwrap()
+                .record_graduation_decision("alias", decision, None, &dry)
+                .unwrap()
+        );
+        let disk = fs::read(&path).unwrap();
+        f.call("/apply", apply, if stale { 409 } else { 200 });
+        assert_eq!(row["after_unrestricted"], unrestricted);
+        assert_eq!(fs::read(&path).unwrap(), disk);
+        if stale {
+            assert_eq!(fs::read_to_string(&f.path).unwrap(), text);
+            let (fresh, after) = f.propose(edit.clone());
+            assert_eq!(before["impact"], after["impact"]);
+            f.call("/apply", fresh, 200);
+        }
+    }
+}
+
+#[test]
+fn graduation_without_a_filing_invalidates_forward_confirmation() {
+    for source in ["api", "disk", "local", "decline"] {
+        let text = "watch_all_packages: true\n";
+        let f = Fixture::new(text);
+        f.defer_forward();
+        let dry = DryRun::new(false);
+        let path = {
+            let mut queue = f.queue.lock().unwrap();
+            let mut entry = QueueEntry::new(
+                "alias",
+                "1",
+                "2",
+                "fixture",
+                &Target::Factory,
+                UpdateKind::Routine,
+            );
+            entry.testing = true;
+            entry.testing_graduation_streak = 1;
+            queue.add(entry, DedupChecks::none(), &dry).unwrap();
+            let record = &mut queue.reviews_mut()[0];
+            record.testing_held = true;
+            record.bind_testing_destination("alias");
+            record.signal_snapshot = Some(json!({}));
+            record.submitter_retry_after = None;
+            queue.save(&dry).unwrap();
+            if source == "disk" {
+                queue.set_status("alias", "done", &dry).unwrap();
+            }
+            queue.path().to_owned()
+        };
+        let edit = json!({"add_exclusion":"other"});
+        let (stale, before) = f.propose(edit.clone());
+        assert_eq!(before["impact"].as_array().unwrap().len(), 1);
+        assert_eq!(before["impact"][0]["testing_destination"], "alias");
+        let key = testing_graduation_fingerprint_for("alias");
+        let decision = HandoffDecision::new(
+            &key,
+            if source == "decline" {
+                "wait"
+            } else {
+                "approve"
+            },
+            "secret-reviewer",
+            None,
+            None,
+        );
+        match source {
+            "api" => {
+                let request = HttpRequest {
+                    update_check_v1: false,
+                    method: "POST".into(), path: "/api/decide".into(), query: vec![],
+                    content_type: Some("application/json".into()),
+                    body: serde_json::to_vec(&json!({"package":"alias", "fingerprint":key, "decision":"approve", "decided_by":"secret-reviewer"})).unwrap(),
+                };
+                let response = handle_decide(
+                    &request,
+                    &f.queue,
+                    &ArcSwap::from_pointee(PublishedState::default()),
+                    &Config::default(),
+                    Some(false),
+                    Some("127.0.0.1:1234".parse().unwrap()),
+                );
+                assert_eq!(response.status, 200, "{}", response.body);
+                assert_eq!(
+                    serde_json::from_str::<Value>(&response.body).unwrap()["outcome"],
+                    "graduated"
+                );
+            }
+            "disk" => {
+                let mut cli = Queue::open_read(&path).unwrap();
+                assert!(
+                    cli.record_graduation_decision("alias", decision, None, &dry)
+                        .unwrap()
+                );
+                assert!(matches!(
+                    cli.save_if_unmodified(&dry).unwrap(),
+                    crate::queue::GuardedSave::Written
+                ));
+            }
+            _ => {
+                f.queue
+                    .lock()
+                    .unwrap()
+                    .record_graduation_decision("alias", decision, None, &dry)
+                    .unwrap();
+            }
+        }
+        let persisted = fs::read(&path).unwrap();
+        assert_eq!(
+            Queue::open_read(&path)
+                .unwrap()
+                .find("alias")
+                .unwrap()
+                .testing_graduated,
+            matches!(source, "api" | "disk")
+        );
+        {
+            let queue = f.queue.lock().unwrap();
+            let entry = queue.find("alias").unwrap();
+            assert!(entry.pending_filing.is_none());
+            assert_eq!(
+                crate::queue::graduation_releases(
+                    entry.testing_graduated,
+                    queue.reviews()[0].testing_review_declined()
+                ),
+                matches!(source, "api" | "local")
+            );
+        }
+        f.call("/apply", stale, 409);
+        assert_eq!(fs::read_to_string(&f.path).unwrap(), text);
+        assert_eq!(fs::read(&path).unwrap(), persisted);
+        let (fresh, after) = f.propose(edit);
+        assert_eq!(before["impact"], after["impact"]);
+        f.call("/apply", fresh, 200);
+    }
+}
+
+#[test]
+fn testing_approval_invalidates_forward_confirmation() {
+    for disk_only in [true, false] {
+        let text = "packages:\n  - devel:tools/bar\n";
+        let f = Fixture::new(text);
+        f.defer_forward();
+        let dry = DryRun::new(false);
+        let (path, key) = {
+            let mut queue = f.queue.lock().unwrap();
+            let record = &mut queue.reviews_mut()[0];
+            record.signal_snapshot = Some(json!({}));
+            record.testing_held = true;
+            record.bind_testing_destination("bar");
+            let key = record.testing_review_fingerprint().unwrap();
+            queue.save(&dry).unwrap();
+            // Keep the daemon copy dirty so only the persisted identity sees the CLI decision.
+            queue.reviews_mut()[0].submitter_retry_after = None;
+            (queue.path().to_owned(), key)
+        };
+        let edit = json!({"add_exclusion":"bar"});
+        let (stale, before) = f.propose(edit.clone());
+        let approval = HandoffDecision::new(&key, "approve", "secret-reviewer", None, None);
+        if disk_only {
+            let mut cli = Queue::open_read(&path).unwrap();
+            cli.record_handoff_decision("bar", approval, &dry).unwrap();
+            assert!(matches!(
+                cli.save_if_unmodified(&dry).unwrap(),
+                crate::queue::GuardedSave::Written
+            ));
+            assert!(Queue::open_read(&path).unwrap().reviews()[0].testing_review_approved());
+            assert!(!f.queue.lock().unwrap().reviews()[0].testing_review_approved());
+        } else {
+            let mut queue = f.queue.lock().unwrap();
+            queue
+                .record_handoff_decision("bar", approval, &dry)
+                .unwrap();
+            assert!(queue.reviews()[0].testing_review_approved());
+        }
+        f.call("/apply", stale, 409);
+        assert_eq!(fs::read_to_string(&f.path).unwrap(), text);
+        let (fresh, after) = f.propose(edit);
+        assert_eq!(before["impact"], after["impact"]);
+        f.call("/apply", fresh, 200);
+    }
+}
+
+#[test]
+fn testing_hold_invalidates_forward_confirmation() {
+    let f = Fixture::new("packages:\n  - devel:tools/bar\n");
+    f.defer_forward();
+    let (stale, _) = f.propose(json!({"add_exclusion":"bar"}));
+    f.queue.lock().unwrap().reviews_mut()[0].testing_mapping_hold = true;
+    f.call("/apply", stale, 409);
+}
+
+#[test]
+fn large_scope_preview_shares_forward_candidates() {
+    use std::fmt::Write as _;
+    let mut text = String::from("packages:\n");
+    for i in 0..2000 {
+        writeln!(text, "  - representative-package-name-{i:05}").unwrap();
+    }
+    let f = Fixture::new(&text);
+    f.defer_forward();
+    let dry = DryRun::new(false);
+    {
+        let mut queue = f.queue.lock().unwrap();
+        for i in 1..512 {
+            let mut record = queue.reviews()[0].clone();
+            record.reference = format!("obs:{}", 1000 + i);
+            queue.reviews_mut().push(record);
+        }
+        queue.save(&dry).unwrap();
+    }
+    let proposal = json!({
+        "revision":fingerprint(text.as_bytes()),
+        "edit":{"add_exclusion":"representative-package-name-00001"}
+    });
+    let request = HttpRequest {
+        update_check_v1: false,
+        method: "POST".into(),
+        path: "/api/scope/preview".into(),
+        query: vec![],
+        content_type: Some("application/json".into()),
+        body: serde_json::to_vec(&proposal).unwrap(),
+    };
+    let start = Instant::now();
+    let response = handle(
+        &request,
+        &f.path,
+        &f.queue,
+        Some("127.0.0.1:1234".parse().unwrap()),
+        &mut false,
+    );
+    assert_eq!(response.status, 200);
+    eprintln!("{} bytes in {:?}", response.body.len(), start.elapsed());
+    assert!(response.body.len() < 1024 * 1024);
+    let preview: Value = serde_json::from_str(&response.body).unwrap();
+    assert_eq!(preview["impact"].as_array().unwrap().len(), 512);
+    assert_eq!(preview["shared_candidates"].as_array().unwrap().len(), 1999);
+}
+
+#[test]
+fn confirmation_rechecks_forward_reference_and_binding_with_identical_impact() {
+    let text = "packages:\n  - devel:tools/bar\n";
+    let f = Fixture::new(text);
+    f.defer_forward();
+    f.queue.lock().unwrap().reviews_mut()[0].forward_factory_package = Some("bar".into());
+    let edit = json!({"add_exclusion":"bar"});
+    let (original, before) = f.propose(edit.clone());
+    assert_eq!(before["impact"][0]["verdict_destination"], "bar");
+    f.queue.lock().unwrap().reviews_mut()[0].reference = "obs:43".into();
+    let (replacement, after) = f.propose(edit.clone());
+    assert_eq!(before["impact"], after["impact"]);
+    f.call("/apply", original, 409);
+    assert_eq!(fs::read_to_string(&f.path).unwrap(), text);
+    f.queue.lock().unwrap().reviews_mut()[0]
+        .binding
+        .as_mut()
+        .unwrap()
+        .source_commit = Some("secret-head".into());
+    let (fresh, rebound) = f.propose(edit);
+    assert_eq!(after["impact"], rebound["impact"]);
+    f.call("/apply", replacement, 409);
+    assert_eq!(fs::read_to_string(&f.path).unwrap(), text);
+    f.queue.lock().unwrap().reviews_mut()[0].submitter_retry_after = None;
+    f.call("/apply", fresh, 200);
+}
+
+#[test]
+fn maintained_and_explicit_transitions_both_require_expansion_confirmation() {
+    for (text, edit) in [
+        ("watch_all_packages: false\n", json!({"add_package":"foo"})),
+        ("packages:\n  - foo\n", json!({"remove_package":"foo"})),
+    ] {
+        let f = Fixture::new(text);
+        let (mut apply, preview) = f.propose(edit);
+        assert_eq!(preview["expands"], true);
+        apply["confirm_expansion"] = json!(false);
+        f.call("/apply", apply.clone(), 409);
+        assert_eq!(fs::read_to_string(&f.path).unwrap(), text);
+        apply["confirm_expansion"] = json!(true);
+        f.call("/apply", apply, 200);
+    }
+}
+
+#[test]
+fn maintained_transition_and_impact_are_rechecked() {
+    let f = Fixture::new("packages:\n  - foo\n");
+    f.enqueue("bar", "in_progress");
+    let (apply, preview) = f.propose(json!({"remove_package":"foo"}));
+    assert_eq!(preview["after"]["mode"], "Maintained only");
+    assert_eq!(preview["impact"][0]["status"], "in_progress");
+    assert_eq!(preview["impact"][0]["after"], "requires maintainer check");
+    f.enqueue("foo", "pending");
+    f.call("/apply", apply, 409);
+    let (apply, preview) = f.propose(json!({"add_exclusion":"foo"}));
+    assert_eq!(preview["impact"][0]["after"], "out of scope");
+    f.call("/apply", apply, 200);
+    let queue = f.queue.lock().unwrap();
+    assert_eq!(queue.find("foo").unwrap().status, "pending");
+    assert_eq!(queue.find("bar").unwrap().status, "in_progress");
+}
+
+#[test]
+fn priority_writer_external_drift_and_read_only_fail_closed() {
+    let f = Fixture::new("# secret\n");
+    let (apply, _) = f.propose(json!({"watch_all_packages":true}));
+    let path = Path::new(&f.path);
+    let lock = crate::atomic::guard_lock(path).unwrap();
+    assert!(set_priority_override(path, "foo", Priority::Security).is_err());
+    f.call("/apply", apply.clone(), 503);
+    drop(lock);
+    set_priority_override(path, "foo", Priority::Security).unwrap();
+    f.call("/apply", apply, 409);
+    assert_eq!(
+        load_config(&f.path).unwrap().priority_override("foo"),
+        Some(Priority::Security)
+    );
+    let (apply, _) = f.propose(json!({"watch_all_packages":true}));
+    let old = fs::read_to_string(path).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o444)).unwrap();
+    f.call("/apply", apply.clone(), 503);
+    assert_eq!(fs::read_to_string(path).unwrap(), old);
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    let external = "packages:\npackages:\n  - secret\n";
+    fs::write(path, external).unwrap();
+    f.call("/apply", apply, 409);
+    f.call("", Value::Null, 503);
+    assert!(replace_config(path, &old, "").is_err());
+    assert_eq!(fs::read_to_string(path).unwrap(), external);
+}
+
+#[test]
+fn scope_get_requires_a_loopback_peer() {
+    let f = Fixture::new("packages:\n  - foo\n");
+    let request = parse_request(b"GET /api/scope HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+    for peer in [None, Some("192.0.2.1:1234".parse().unwrap())] {
+        let response = handle(&request, &f.path, &f.queue, peer, &mut false);
+        assert_eq!(response.status, 403);
+        assert!(!response.body.contains("foo"));
+    }
+    f.call("", Value::Null, 200);
+}
+
+#[test]
+fn scope_posts_require_local_browser_origins() {
+    for path in ["/api/scope", "/api/scope/preview", "/api/scope/apply"] {
+        for (host, allowed) in [
+            ("localhost:8080", true),
+            ("127.0.0.1:8080", true),
+            ("[::1]:8080", true),
+            ("other.example:8080", false),
+            ("192.0.2.1:8080", false),
+        ] {
+            let raw = format!(
+                "POST {path}?q HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\nSec-Fetch-Site: same-origin\r\n\r\n"
+            );
+            assert_eq!(
+                parse_request(raw.as_bytes()).is_ok(),
+                allowed,
+                "{path} {host}"
+            );
+        }
+    }
+}
+
+#[test]
+fn strict_browser_posts_only() {
+    for header in [
+        "Origin: https://elsewhere",
+        "Origin: null",
+        "Sec-Fetch-Site: cross-site",
+        "Origin: http://localhost\r\nOrigin: http://localhost",
+    ] {
+        let raw = format!("POST /api/scope/apply HTTP/1.1\r\nHost: localhost\r\n{header}\r\n\r\n");
+        assert!(parse_request(raw.as_bytes()).is_err());
+    }
+    let f = Fixture::new("");
+    let mut request = parse_request(
+        b"POST /api/scope/preview HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost\r\n\r\n",
+    )
+    .unwrap();
+    let remote = Some("127.0.0.1:1234".parse().unwrap());
+    let mut replaced = false;
+    assert_eq!(
+        handle(&request, &f.path, &f.queue, None, &mut replaced).status,
+        403
+    );
+    let peer = Some("192.0.2.1:1234".parse().unwrap());
+    for action in ["", "/preview", "/apply"] {
+        request.path = format!("/api/scope{action}");
+        assert_eq!(
+            handle(&request, &f.path, &f.queue, peer, &mut replaced).status,
+            403
+        );
+    }
+    assert_eq!(
+        handle(&request, &f.path, &f.queue, remote, &mut replaced).status,
+        415
+    );
+    request.method = "GET".into();
+    assert_eq!(
+        handle(&request, &f.path, &f.queue, remote, &mut replaced).status,
+        405
+    );
+    assert!(!replaced);
+    f.call(
+        "/preview",
+        json!({"revision":"bad","edit":{"add_package":"foo"},"other":"secret"}),
+        400,
+    );
+    let (apply, _) = f.propose(json!({"watch_all_packages":true}));
+    let _busy = f.queue.lock().unwrap();
+    f.call("/apply", apply, 503);
+    assert_eq!(fs::read_to_string(&f.path).unwrap(), "");
+}

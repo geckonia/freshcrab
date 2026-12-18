@@ -3228,8 +3228,8 @@ pub(crate) fn reconcile_cancellations_only(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn poll_or_reconcile(
-    poll: impl FnOnce(&mut Queue) -> Result<(Vec<crate::watcher::QueueEntry>, WatchCoverage), String>,
+fn poll_or_reconcile<T>(
+    poll: impl FnOnce(&mut Queue) -> Result<T, String>,
     queue: &mut Queue,
     observer: &mut Option<&mut Observer>,
     config: &Config,
@@ -3238,7 +3238,7 @@ fn poll_or_reconcile(
     worker: &Worker<'_>,
     inspector: &dyn ContainerInspector,
     now: u64,
-) -> Result<(Vec<crate::watcher::QueueEntry>, WatchCoverage), String> {
+) -> Result<T, String> {
     let active = dry_run.live() && !config.kill_switch && !config.report_only;
     if active {
         queue.confirm_run_sync().map_err(|e| e.to_string())?;
@@ -3359,7 +3359,11 @@ pub fn run_pipeline_once(
     } else {
         Sweep::OneShot
     };
-    let (entries, coverage) = poll_or_reconcile(
+    let UpdateDiscovery {
+        entries,
+        coverage,
+        maintained,
+    } = poll_or_reconcile(
         |queue| {
             auth_stop(&mut auth_rejected)?;
             discover_updates(
@@ -3385,6 +3389,7 @@ pub fn run_pipeline_once(
         &PodmanInspector,
         now_unix(),
     )?;
+    let maintained = maintained.as_ref();
     if packages.is_none() && config.packages.is_empty() && !config.watch_all_packages {
         queue
             .retry_scope
@@ -3641,7 +3646,13 @@ pub fn run_pipeline_once(
     // and refresh, a classification failure must not break the
     // update pipeline or its stdout JSON.
     let classify_timer = metrics.timer(STAGE_REVIEW_CLASSIFY);
-    match classify_records(review_ruleset_path, &mut *queue, dry_run, Some(&freshness)) {
+    match classify_records(
+        config,
+        review_ruleset_path,
+        &mut *queue,
+        dry_run,
+        Some(&freshness),
+    ) {
         Ok(report) => {
             eprintln!(
                 "review queue: classified {} records ({} auto, {} mid, {} human; {} skipped: {} terminal, {} escalated, {} without snapshot, {} no longer open, {} not refreshed this run)",
@@ -3653,7 +3664,8 @@ pub fn run_pipeline_once(
                     + report.skipped_escalated
                     + report.skipped_no_snapshot
                     + report.skipped_not_open
-                    + report.skipped_not_refreshed,
+                    + report.skipped_not_refreshed
+                    + report.skipped_out_of_scope,
                 report.skipped_terminal,
                 report.skipped_escalated,
                 report.skipped_no_snapshot,
@@ -3681,7 +3693,7 @@ pub fn run_pipeline_once(
     // stay staged, and the run continues, like the other review
     // stages.
     let reviewer_verdict_timer = metrics.timer(STAGE_REVIEWER_VERDICT);
-    match record_pending_verdicts(&mut *queue, dry_run, review_ruleset_path) {
+    match record_pending_verdicts(config, &mut *queue, dry_run, review_ruleset_path) {
         Ok(report) => {
             if report.pending > 0 {
                 eprintln!(
@@ -3725,6 +3737,7 @@ pub fn run_pipeline_once(
         match handover_data_dir(queue) {
             Ok(data_dir) => {
                 let report = dispatch_review_handovers(
+                    &Config::default(),
                     queue,
                     dry_run,
                     fresh_discovery.as_ref(),
@@ -3762,7 +3775,7 @@ pub fn run_pipeline_once(
     // failure is logged loudly and the run continues, like the
     // other review stages: the record stays FIXABLE for the next
     // cycle.
-    if let Err(e) = route_hotfix_fix_work(&mut *queue, dry_run) {
+    if let Err(e) = route_hotfix_fix_work(config, &mut *queue, dry_run) {
         auth_rejected =
             auth_rejected.or_else(|| crate::error::auth_rejection_reason(&e.to_string()));
         eprintln!("review queue fix-work routing failed: {e}");
@@ -4407,6 +4420,7 @@ pub fn run_pipeline_once(
     .with_listed_unknowns(listed_before)
     .with_devel_resolutions(devel_resolutions);
     let dispatcher = Dispatcher::new(&worker, config, dry_run, testing.enabled(), &gate_source)
+        .with_membership(maintained, &gateway)
         .with_down_set(down_set)
         .with_maintenance_gitea_alias(maintenance_gitea_alias)
         .with_filing_alias(filing_alias);
@@ -4430,13 +4444,14 @@ pub fn run_pipeline_once(
     // The submitter fails the run loudly on an auth failure or
     // a failed queue save: a partial report must not fold into an
     // Ok pipeline report with a green exit.
-    let submitter_report = crate::submitter::run_submitter(
+    let submitter_report = crate::submitter::run_submitter_in_scope(
         &mut *queue,
         &gateway,
         config,
         submitter_filing_instance.as_deref(),
         dry_run,
         testing.enabled(),
+        maintained,
     )
     .map_err(|e| format!("error: submitter failed: {e}"))?;
     fold_submitter_report(
@@ -6923,7 +6938,8 @@ fn resolve_poll_maintained_packages_for_obs(
         poll_maintained_login(config, packages, username_of_obs_client(obs).as_deref())?
     else {
         return Ok(PollMaintainedScope {
-            maintained: None,
+            // A CLI list bounds dispatch and submission even when empty.
+            maintained: packages.map(|list| list.iter().cloned().collect()),
             git_failures: vec![],
             factory_packages: None,
         });
@@ -6988,6 +7004,13 @@ pub(crate) enum Sweep {
     Requested,
 }
 
+#[derive(Debug)]
+pub(crate) struct UpdateDiscovery {
+    entries: Vec<crate::watcher::QueueEntry>,
+    coverage: WatchCoverage,
+    maintained: Option<BTreeSet<String>>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn discover_updates(
     obs: &geectl::obs::ObsClient,
@@ -7001,7 +7024,7 @@ pub(crate) fn discover_updates(
     gitea: Option<&geectl::gitea::GiteaClient<'_>>,
     gitea_error: Option<&str>,
     scope_git_failures: &[crate::hygiene::GitScopeFailure],
-) -> Result<(Vec<crate::watcher::QueueEntry>, WatchCoverage), String> {
+) -> Result<UpdateDiscovery, String> {
     let consume = sweep != Sweep::OneShot
         && queue.check_instance.is_some()
         && packages.is_none()
@@ -7027,7 +7050,12 @@ pub(crate) fn discover_updates(
             .map_err(|e| e.to_string())?;
     }
     if sweep == Sweep::Requested && pending.is_empty() {
-        return Ok(watcher.check_packages(&[], &config.package_overrides));
+        let (entries, coverage) = watcher.check_packages(&[], &config.package_overrides);
+        return Ok(UpdateDiscovery {
+            entries,
+            coverage,
+            maintained: Some(BTreeSet::new()),
+        });
     }
     let stop_discovery = |queue: &mut Queue, message: String, results: Vec<(u64, Outcome)>| {
         let noted = crate::error::take_auth_rejection();
@@ -7369,7 +7397,11 @@ pub(crate) fn discover_updates(
     }
     saved.map_err(|e| e.to_string())?;
 
-    Ok((entries, coverage))
+    Ok(UpdateDiscovery {
+        entries,
+        coverage,
+        maintained: scope.maintained,
+    })
 }
 
 fn log_discovery_coverage(coverage: &WatchCoverage) {
@@ -7974,7 +8006,7 @@ impl GateSource for PipelineGateSource<'_, '_> {
             // it fails the gate closed instead of being silently
             // skipped — filing over a record the gate cannot read
             // would submit on top of an unknown in-flight update.
-            let Some((_, target)) = split_repository(
+            let Some((project, target)) = split_repository(
                 forge_of_backend(&record.backend),
                 &binding.target_repository,
             ) else {
@@ -7997,6 +8029,18 @@ impl GateSource for PipelineGateSource<'_, '_> {
                 .and_then(ForwardVerdict::parse)
                 .is_some_and(|v| v.is_due())
             {
+                // Legacy verdicts have only the devel binding. A different
+                // forward must not reappear below as an incoming submission.
+                if record.backend != "obs"
+                    || project != devel_project
+                    || target != devel_package
+                    || record
+                        .forward_factory_package
+                        .as_deref()
+                        .is_some_and(|name| name != package)
+                {
+                    continue;
+                }
                 stranded_forward = true;
             }
             match record.backend.as_str() {
@@ -11321,6 +11365,53 @@ mod delta_watch_tests {
         }
     }
 
+    #[test]
+    fn scoped_dispatch_routes_a_verified_renamed_obs_fix() {
+        let http = crate::http::FakeHttpClient::new()
+            .with("https://api.opensuse.org/group", "<directory/>")
+            .with("https://api.opensuse.org/search/package?match=person%2F%40userid%3D%27test%27&limit=1000&offset=0",
+                r#"<collection matches="1"><package project="openSUSE:Factory" name="foo"/></collection>"#)
+            .with("https://api.opensuse.org/source/openSUSE:Factory", r#"<directory><entry name="foo"/></directory>"#)
+            .with("https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                r#"<package project="openSUSE:Factory" name="foo"><person userid="test" role="maintainer"/><devel project="devel:tools" package="bar"/></package>"#)
+            .with_status("https://api.opensuse.org/source/openSUSE:Factory/bar/_meta", 404, "absent")
+            .with("https://src.opensuse.org/api/v1/repos/openSUSE/Factory/raw/pkgs/_meta/devel_packages", "foo devel:tools\n")
+            .with("https://api.opensuse.org/search/package?match=devel%2F%40project%3D%27devel%3Atools%27%20and%20devel%2F%40package%3D%27bar%27",
+                r#"<collection matches="1"><package project="openSUSE:Factory" name="foo"/></collection>"#);
+        let obs = crate::test_support::test_obs_client(&http);
+        let factory = FactoryClient::new(&obs);
+        let gateway = crate::obs_gateway::GeectlObsGateway::new(&obs)
+            .with_obs_url(geectl::obs::OBS_API_BASE.into());
+        let cfg = dispatch_config();
+        let live = DryRun::new(false);
+        let worker = Worker::new(&gateway, &DryRunExecutor, "home:test", &live);
+        let cli = ["foo".to_string()];
+        for packages in [None, Some(cli.as_slice())] {
+            let membership = resolve_poll_maintained_packages_for_obs(
+                &factory, &obs, None, None, &cfg, packages,
+            )
+            .unwrap()
+            .maintained
+            .unwrap();
+            assert_eq!(membership, BTreeSet::from(["foo".to_string()]));
+            let dir = crate::test_support::test_tempdir().unwrap();
+            let mut queue = crate::test_support::tmp_queue(dir.path());
+            crate::review_queue::route_obs_fix(&mut queue, "bar");
+            let entry = queue.find_for("bar", "default").unwrap();
+            assert_eq!(entry.kind, crate::queue::UpdateKind::Hotfix);
+            assert_eq!(
+                queue.reviews()[0].routed_fix_target(entry),
+                Some("devel:tools/bar")
+            );
+            let report = Dispatcher::new(&worker, &cfg, &live, false, &AllowGate)
+                .with_membership(Some(&membership), &gateway)
+                .dispatch(&mut queue, None)
+                .unwrap();
+            assert_eq!(report.stuck, 1, "{report:?}");
+            assert_eq!(report.outcomes[0].package, "bar");
+        }
+    }
+
     /// Drive one filing through the dispatcher and the submitter
     /// end-to-end: the dispatcher runs its real skip, gate and cap
     /// decisions and hands the worker's filing to the submitter,
@@ -12355,6 +12446,47 @@ mod discovery_tests {
     }
 
     #[test]
+    fn empty_cli_membership_neither_broadens_dispatch_nor_consumes_immediate_checks() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let instance = checks::instance_key(geectl::obs::OBS_API_BASE).unwrap();
+        queue.request_check(&instance, "foo".into(), 1).unwrap();
+        queue.check_instance = Some(instance);
+        let config = Config {
+            watch_all_packages: true,
+            report_only: false,
+            dry_run: false,
+            ..Config::default()
+        };
+        let fake = FakeHttpClient::new();
+        let obs = crate::test_support::test_obs_client(&fake);
+        let factory = FactoryClient::new(&obs);
+        let live = DryRun::new(false);
+        let watcher = Watcher::new(&fake, factory, None, &live);
+        for sweep in [Sweep::OneShot, Sweep::Scheduled, Sweep::Requested] {
+            let discovery = discover_updates(
+                &obs,
+                &factory,
+                &watcher,
+                &config,
+                &mut queue,
+                Some(&[]),
+                &live,
+                sweep,
+                None,
+                None,
+                &[],
+            )
+            .unwrap();
+            assert_eq!(discovery.maintained, Some(BTreeSet::new()));
+            assert!(discovery.entries.is_empty());
+            assert_eq!(queue.update_checks[0].outcome, Outcome::Pending);
+        }
+        assert!(fake.gets().is_empty() && fake.authed_gets().is_empty());
+    }
+
+    #[test]
     fn update_check_waits_through_scheduled_last_good_config_fallback() {
         let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json");
@@ -12975,7 +13107,7 @@ mod discovery_tests {
         } else {
             1
         } {
-            let (_, coverage) = discover_updates(
+            let UpdateDiscovery { coverage, .. } = discover_updates(
                 &obs,
                 &factory,
                 &watcher,
@@ -13748,8 +13880,11 @@ mod discovery_tests {
                 "{case}: {:?}",
                 result.err()
             );
+            if case == "no-gitea-client" {
+                assert_eq!(result.as_ref().unwrap().maintained, Some(BTreeSet::new()));
+            }
             if case == "no-stable" {
-                let (_, coverage) = result.unwrap();
+                let coverage = result.unwrap().coverage;
                 assert!(coverage.notes.iter().any(|note| {
                     note.package == "foo"
                         && note.override_applied == crate::watcher::OverrideKind::Registry
@@ -19714,6 +19849,53 @@ mod gate_tests {
         assert_eq!(dispatch_gate(input).unwrap().kind, GateKind::Incoming);
     }
 
+    #[test]
+    fn cached_due_only_gates_the_matching_factory_work() {
+        let request = single_submit_request(123, "alice", "home:alice", "devel:foo");
+        for (instance, target, destination, hold) in [
+            ("api", "devel:foo/foo", Some("alias"), false),
+            ("api", "devel:foo/foo", Some("foo"), true),
+            ("api", "devel:foo/foo-renamed", Some("foo"), true),
+            ("other", "devel:foo/foo", Some("foo"), false),
+            ("api", "old:project/foo", Some("foo"), false),
+            ("api", "devel:foo/foo", None, true),
+            ("api", "old:project/foo", None, false),
+        ] {
+            let mut queue = Queue::open(&tmp_path()).unwrap();
+            let mut record = obs_record("obs:123", instance, "alice", target);
+            record.verdict_role = "own-change".into();
+            record.forward_verdict = Some("DUE".into());
+            let mut value = serde_json::to_value(record).unwrap();
+            if let Some(name) = destination {
+                value["forward_factory_package"] = name.into();
+            }
+            queue
+                .reviews_mut()
+                .push(serde_json::from_value(value).unwrap());
+            let requests = [("123", request.as_str())];
+            let obs = if target.ends_with("/foo-renamed") {
+                renamed_gate_obs_full(&requests)
+            } else {
+                gate_obs_with_requests(&requests)
+            };
+            let source = PipelineGateSource::new(
+                obs,
+                InstanceIdentities::new(),
+                Some(empty_discovery_record()),
+                std::collections::HashMap::from([("api".into(), obs)]),
+                Some("api".into()),
+            );
+            let input = source
+                .gate_input(&queue, "foo", &gate_entry("1.9", "2.0"))
+                .unwrap();
+            assert_eq!(input.stranded_forward, hold, "{target} {destination:?}");
+            assert_eq!(
+                dispatch_gate(input).unwrap().kind == GateKind::Proceed,
+                !hold
+            );
+        }
+    }
+
     /// A review record targeting the renamed devel package still
     /// gates: filtering on the Factory name only drops it before
     /// any branch, and a duplicate could file over it.
@@ -24040,7 +24222,7 @@ pub(crate) mod tests {
             let evidence = std::fs::read(&handover).unwrap();
             for _ in 0..2 {
                 if auth_stop {
-                    let err = poll_or_reconcile(
+                    let err = poll_or_reconcile::<()>(
                         |_| {
                             crate::error::note_auth_rejection("rejected".into());
                             super::auth_stop(&mut None)?;
@@ -24195,8 +24377,8 @@ pub(crate) mod tests {
                     }
                     return;
                 }
-                let err = poll_or_reconcile(
-                    |_| Err(MAINTAINED_PACKAGES_LOOKUP_FAILED.into()),
+                let err = poll_or_reconcile::<()>(
+                    |_| Err::<(), String>(MAINTAINED_PACKAGES_LOOKUP_FAILED.into()),
                     queue,
                     &mut Some(observer),
                     &config,
@@ -30447,12 +30629,82 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn poll_maintained_scope_explicit_cli_list_needs_no_lookup() {
+    fn poll_maintained_scope_cli_exception_does_not_admit_unrelated_work() {
         let config = Config::default();
         assert_eq!(
             poll_maintained_login(&config, Some(&["foo".to_string()]), Some("alice")).unwrap(),
             None
         );
+        let http = crate::http::FakeHttpClient::new();
+        let obs = crate::test_support::test_obs_client(&http);
+        let factory = crate::factory::FactoryClient::new(&obs);
+        let scope = resolve_poll_maintained_packages_for_obs(
+            &factory,
+            &obs,
+            None,
+            None,
+            &config,
+            Some(&["foo".to_string()]),
+        )
+        .unwrap()
+        .maintained;
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let mut queue = Queue::open(dir.path().join("queue").to_str().unwrap()).unwrap();
+        for package in ["bar", "foo"] {
+            let entry = QueueEntry::new(
+                package,
+                "1",
+                "2",
+                "fixture",
+                &crate::target::Target::Factory,
+                crate::queue::UpdateKind::Routine,
+            );
+            queue
+                .add(
+                    entry,
+                    crate::queue::DedupChecks::none(),
+                    &DryRun::new(false),
+                )
+                .unwrap();
+        }
+        let pending = queue.pending_in_scope(&config, 0, 1, scope.as_ref());
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].package, "foo");
+        assert_eq!(queue.find("bar").unwrap().status, "pending");
+    }
+
+    #[test]
+    fn cli_scope_narrows_explicit_and_watch_all_passes_even_when_empty() {
+        let http = crate::http::FakeHttpClient::new();
+        let obs = crate::test_support::test_obs_client(&http);
+        let factory = crate::factory::FactoryClient::new(&obs);
+        for config in [
+            Config {
+                packages: vec!["foo".into(), "bar".into()],
+                ..Default::default()
+            },
+            Config {
+                watch_all_packages: true,
+                ..Default::default()
+            },
+        ] {
+            for requested in [vec!["foo".to_string()], vec![]] {
+                let scope = resolve_poll_maintained_packages_for_obs(
+                    &factory,
+                    &obs,
+                    None,
+                    None,
+                    &config,
+                    Some(&requested),
+                )
+                .unwrap()
+                .maintained;
+                assert_eq!(
+                    poll_in_scope(&["foo", "bar"], &config, scope.as_ref()),
+                    requested
+                );
+            }
+        }
     }
 
     #[test]

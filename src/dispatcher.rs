@@ -93,6 +93,7 @@ use crate::dry_run::DryRun;
 use crate::handover::remove_orphan_handover_file;
 use crate::notify::{NotifyEvent, strip_newlines};
 use crate::obs_gateway::OBS_CREDENTIAL_SOURCES;
+use crate::obs_gateway::ObsGateway;
 use crate::observer::{BudgetDecision, Observer, Reservation};
 use crate::queue::{
     DecisionRecord, HandoffKind, HandoffRecord, OCR_REVIEW_STEP, PendingFiling, Queue, QueueEntry,
@@ -105,6 +106,7 @@ use crate::worker::{AuthForge, OcrVerdict, UpdatePlan, Worker, WorkerOutcome};
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::obs::BuildResults;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 /// The forge reads the dispatch gate needs and the bounded wait
 /// needs: the gate inputs
@@ -425,6 +427,8 @@ fn gate_kind_name(kind: GateKind) -> &'static str {
 }
 
 pub struct Dispatcher<'a> {
+    membership: Option<&'a BTreeSet<String>>,
+    scope_gateway: Option<&'a dyn ObsGateway>,
     worker: &'a dyn WorkerRunner,
     config: &'a Config,
     dry_run: &'a DryRun,
@@ -1004,6 +1008,8 @@ impl<'a> Dispatcher<'a> {
         gate_source: &'a dyn GateSource,
     ) -> Self {
         Dispatcher {
+            membership: None,
+            scope_gateway: None,
             worker,
             config,
             dry_run,
@@ -1013,6 +1019,32 @@ impl<'a> Dispatcher<'a> {
             maintenance_gitea_alias: None,
             filing_alias: None,
         }
+    }
+
+    pub(crate) fn with_membership(
+        mut self,
+        packages: Option<&'a BTreeSet<String>>,
+        gateway: &'a dyn ObsGateway,
+    ) -> Self {
+        self.membership = packages;
+        self.scope_gateway = Some(gateway);
+        self
+    }
+
+    fn in_scope(&self, queue: &Queue, entry: &QueueEntry) -> bool {
+        if entry.fix_work_origin.is_some()
+            && self
+                .down_set
+                .matching_for_entry(
+                    entry,
+                    self.filing_alias.as_deref(),
+                    self.maintenance_gitea_alias.as_deref(),
+                )
+                .is_some()
+        {
+            return false;
+        }
+        queue.watches_entry_with_gateway(self.config, entry, self.membership, self.scope_gateway)
     }
 
     /// Set the down-forges for this run: the
@@ -1326,7 +1358,9 @@ impl<'a> Dispatcher<'a> {
         // gated/waiting/lock-skipped prefix cannot starve the tail
         // forever: each run resumes where the last scan stopped.
         let batch: Vec<_> = queue
-            .pending_prioritized_rotated(self.config, now, batch_size)
+            .pending_matching(self.config, now, batch_size, |entry| {
+                self.in_scope(queue, entry)
+            })
             .into_iter()
             .filter(|entry| {
                 !self.dry_run.live()
@@ -3377,6 +3411,115 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn renamed_fix_requires_a_current_unique_mapping_on_the_review_instance() {
+        let mut queue = Queue::open(&tmp_path()).unwrap();
+        let live = DryRun::new(false);
+        crate::review_queue::route_obs_fix(&mut queue, "bar");
+        let worker = RecordingWorker {
+            called: Mutex::new(Vec::new()),
+        };
+        let gate = allow_gate();
+        let eligible = |queue: &Queue, gateway: &FakeObsGateway, cfg: &Config, names: &[&str]| {
+            let members = names.iter().map(|name| name.to_string()).collect();
+            Dispatcher::new(&worker, cfg, &live, false, &gate)
+                .with_membership(Some(&members), gateway)
+                .in_scope(queue, queue.find_for("bar", "default").unwrap())
+        };
+        let mut gateway = FakeObsGateway::new();
+        gateway.obs_url = geectl::obs::OBS_API_BASE.into();
+        gateway.devel_project = Ok(None);
+        let pair = ("devel:tools".to_string(), "bar".to_string());
+        gateway
+            .devel_project_by_key
+            .insert("foo".into(), pair.clone());
+        let mut cfg = Config::default();
+        let foo = &["foo"];
+        gateway.devel_project = Ok(Some(("unrelated".into(), "bar".into())));
+        assert!(eligible(&queue, &gateway, &cfg, foo));
+        assert!(!eligible(&queue, &gateway, &cfg, &["bar"]));
+        cfg.packages = vec!["foo".into()];
+        assert!(eligible(&queue, &gateway, &cfg, foo));
+        cfg.packages = vec!["bar".into()];
+        assert!(!eligible(&queue, &gateway, &cfg, &["bar"]));
+        cfg.packages.clear();
+        assert!(!eligible(&queue, &gateway, &cfg, &[]));
+        assert!(!eligible(&queue, &gateway, &cfg, &["other"]));
+        for excluded in ["foo", "bar"] {
+            cfg.exclusions = vec![excluded.into()];
+            assert!(!eligible(&queue, &gateway, &cfg, foo));
+        }
+        cfg.exclusions.clear();
+        cfg.packages = vec!["other/bar".into()];
+        assert!(!eligible(&queue, &gateway, &cfg, foo));
+        cfg.packages.clear();
+        gateway.obs_url = "https://other.example".into();
+        assert!(!eligible(&queue, &gateway, &cfg, foo));
+        gateway.obs_url = geectl::obs::OBS_API_BASE.into();
+        gateway.devel_project = Ok(Some(pair.clone()));
+        assert!(!eligible(&queue, &gateway, &cfg, foo));
+        assert!(!eligible(&queue, &gateway, &cfg, &["bar", "foo"]));
+        gateway.devel_project_by_key.clear();
+        assert!(eligible(&queue, &gateway, &cfg, &["bar"]));
+        gateway
+            .devel_project_by_key
+            .insert("foo".into(), pair.clone());
+        gateway.devel_project = Ok(None);
+        gateway
+            .devel_project_by_key
+            .insert("other".into(), pair.clone());
+        assert!(!eligible(&queue, &gateway, &cfg, foo));
+        gateway.devel_project_by_key.clear();
+        gateway.factory_packages_for_devel = Ok(vec!["foo".into()]);
+        gateway
+            .devel_project_by_key
+            .insert("foo".into(), ("moved".into(), "bar".into()));
+        assert!(!eligible(&queue, &gateway, &cfg, foo));
+        gateway.devel_project_by_key.insert("foo".into(), pair);
+        gateway.factory_packages_for_devel =
+            Err(GeectlError::new(ErrorKind::NetworkError, "offline"));
+        assert!(!eligible(&queue, &gateway, &cfg, foo));
+        gateway.factory_packages_for_devel = Ok(Vec::new());
+        assert!(eligible(&queue, &gateway, &cfg, foo));
+        queue.reviews_mut()[0].status = "terminal".into();
+        assert!(!eligible(&queue, &gateway, &cfg, foo));
+    }
+
+    #[test]
+    fn dispatch_rechecks_scope_without_dropping_queued_work() {
+        let mut queue = Queue::open(&tmp_path()).unwrap();
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &DryRun::new(false),
+            )
+            .unwrap();
+        let dry = DryRun::new(true);
+        let gateway = gateway_for_foo("1.9", false);
+        let worker = Worker::new(&gateway, &DryRunExecutor, "home:alice", &dry);
+        let gate = allow_gate();
+        let mut cfg = config(4, Some(20));
+        cfg.exclusions.push("foo".into());
+        assert_eq!(
+            Dispatcher::new(&worker, &cfg, &dry, false, &gate)
+                .dispatch(&mut queue, None)
+                .unwrap()
+                .dispatched,
+            0
+        );
+        cfg.exclusions.clear();
+        assert_eq!(
+            Dispatcher::new(&worker, &cfg, &dry, false, &gate)
+                .with_membership(Some(&Default::default()), &gateway)
+                .dispatch(&mut queue, None)
+                .unwrap()
+                .dispatched,
+            0
+        );
+        assert_eq!(queue.find("foo").unwrap().status, "pending");
+    }
+
+    #[test]
     fn dispatch_dry_run_plans_and_changes_nothing() {
         let path = tmp_path();
         let mut queue = Queue::open(&path).unwrap();
@@ -4224,6 +4367,31 @@ pub(crate) mod tests {
         assert_eq!(queue.scan_cursor(), Some("a-pkg"));
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn excluded_security_work_does_not_consume_the_urgent_prefix() {
+        let mut queue = Queue::open(&tmp_path()).unwrap();
+        for (name, kind) in [
+            ("excluded", UpdateKind::Security),
+            ("eligible", UpdateKind::Security),
+            ("routine-a", UpdateKind::Routine),
+            ("routine-b", UpdateKind::Routine),
+        ] {
+            queue
+                .add(entry(name, kind), DedupChecks::none(), &DryRun::new(false))
+                .unwrap();
+        }
+        let dry = DryRun::new(true);
+        let gateway = gateway_for_foo("1.9", false);
+        let worker = Worker::new(&gateway, &DryRunExecutor, "home:alice", &dry);
+        let mut cfg = config(1, Some(20));
+        cfg.exclusions.push("excluded".into());
+        let report = Dispatcher::new(&worker, &cfg, &dry, false, &allow_gate())
+            .dispatch(&mut queue, None)
+            .unwrap();
+        assert_eq!(report.dispatched, 1);
+        assert_eq!(report.outcomes[0].package, "eligible");
     }
 
     #[test]

@@ -110,7 +110,7 @@ pub fn route_html(
     let snapshot = &dashboard.snapshot;
     if !matches!(
         request.path.as_str(),
-        "/" | "/budget" | "/item" | "/activity"
+        "/" | "/budget" | "/item" | "/activity" | "/scope"
     ) {
         return Response::not_found_route(false);
     }
@@ -118,6 +118,10 @@ pub fn route_html(
         return Response::method_not_allowed(false);
     }
     match request.path.as_str() {
+        "/scope" => Response::ok(
+            "text/html; charset=utf-8",
+            include_str!("scope.html").into(),
+        ),
         "/" => {
             let present = state
                 .instances
@@ -270,6 +274,7 @@ fn status_summary(rows: &[QueueRow], query: &ListQuery) -> String {
         ));
     }
     out.push_str("</ol></nav>");
+    out.push_str("<p><a href=\"/scope\">Updater Scope</a></p>\n");
     out
 }
 

@@ -255,6 +255,26 @@ pub fn run_submitter(
     dry_run: &DryRun,
     testing: bool,
 ) -> Result<SubmitterReport, GeectlError> {
+    run_submitter_in_scope(
+        queue,
+        gateway,
+        config,
+        filing_instance,
+        dry_run,
+        testing,
+        None,
+    )
+}
+
+pub(crate) fn run_submitter_in_scope(
+    queue: &mut Queue,
+    gateway: &dyn ObsGateway,
+    config: &Config,
+    filing_instance: Option<&str>,
+    dry_run: &DryRun,
+    testing: bool,
+    membership: Option<&std::collections::BTreeSet<String>>,
+) -> Result<SubmitterReport, GeectlError> {
     let mut report = SubmitterReport::default();
     run_direct_filings(
         queue,
@@ -263,6 +283,7 @@ pub fn run_submitter(
         filing_instance,
         dry_run,
         testing,
+        membership,
         &mut report,
     )?;
     run_forward_evaluations(
@@ -272,6 +293,7 @@ pub fn run_submitter(
         filing_instance,
         dry_run,
         testing,
+        membership,
         &mut report,
     )?;
     Ok(report)
@@ -330,6 +352,7 @@ fn run_direct_filings(
     filing_instance: Option<&str>,
     dry_run: &DryRun,
     testing: bool,
+    membership: Option<&std::collections::BTreeSet<String>>,
     report: &mut SubmitterReport,
 ) -> Result<(), GeectlError> {
     // Collect the pending filings first: filing mutates the queue,
@@ -363,6 +386,21 @@ fn run_direct_filings(
             report.count_direct_skipped(ForgeKind::Obs.as_str(), &instance);
             continue;
         };
+        // A deferred filing can outlive the scope that admitted its worker.
+        if !queue.watches_entry_with_gateway(config, &entry, membership, Some(gateway)) {
+            queue.release_sr_slot(&entry);
+            report.count_direct_skipped(ForgeKind::Obs.as_str(), &instance);
+            report.outcomes.push(SubmitterEntryOutcome {
+                package,
+                forge: ForgeKind::Obs.as_str().to_string(),
+                instance,
+                outcome: "skipped".into(),
+                reason: "outside updater scope".into(),
+                sr_id: None,
+                forward: false,
+            });
+            continue;
+        }
         // The retry backoff: a filing the server refused transiently
         // waits an hour before the submitter touches it again. An
         // unreadable backoff waits too (see `still_waiting`).
@@ -825,10 +863,24 @@ fn run_direct_filings(
                 // are saved first — but a failed save must not
                 // swallow the auth signal: it is logged, and the
                 // run still fails with the auth error.
+                let error = auth_error(forge);
+                crate::error::note_geectl_auth_rejection(&error);
+                // The forward pass won't run, and rejected credentials cannot resolve aliases.
+                if testing && dry_run.live() {
+                    for candidate in all_forward_candidates(queue) {
+                        if let Some(record) =
+                            queue.find_review_mut(&candidate.instance, &candidate.reference)
+                        {
+                            let target =
+                                format!("{}/{}", candidate.devel_project, candidate.package);
+                            hold_unresolved_forward(record, config, &target, membership);
+                        }
+                    }
+                }
                 if let Err(err) = save_direct_outcomes(queue, dry_run) {
                     eprintln!("submitter: cannot save the direct outcomes: {err}");
                 }
-                return Err(auth_error(forge));
+                return Err(error);
             }
         }
     }
@@ -1798,6 +1850,8 @@ struct ForwardCandidate {
     instance: String,
     reference: String,
     package: String,
+    factory_package: String,
+    mapping: MappingCheck,
     devel_project: String,
     binding_head: Option<String>,
     fingerprint: String,
@@ -1806,6 +1860,80 @@ struct ForwardCandidate {
     review_id: Option<String>,
     snapshot: Option<String>,
     head: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MappingCheck {
+    Unconfirmed,
+    Confirmed,
+    WrongDevel,
+}
+
+enum ForwardMapping {
+    WrongDevel,
+    Resolved,
+    Ambiguous,
+    Unresolved,
+}
+
+impl ForwardCandidate {
+    // Scope may veto a destination, never choose one or hide ambiguity.
+    fn resolve_destination(
+        &mut self,
+        queue: &Queue,
+        gateway: &dyn ObsGateway,
+    ) -> Result<ForwardMapping, GeectlError> {
+        let names = gateway.factory_packages_for_devel(&self.devel_project, &self.package)?;
+        if names.len() > 1 {
+            return Ok(ForwardMapping::Ambiguous);
+        }
+        let alias = names.first().filter(|name| **name != self.package);
+        let primary = match gateway.devel_project(FACTORY_PROJECT, &self.package) {
+            Err(err) if err.kind() == ErrorKind::NotFound && alias.is_some() => None,
+            result => result?,
+        };
+        if let Some(name) = alias {
+            if primary.is_some() && self.matches_devel(&self.package, primary.as_ref()) {
+                return Ok(ForwardMapping::Ambiguous);
+            }
+            let mapping = gateway.devel_project(FACTORY_PROJECT, name)?;
+            if !self.matches_devel(name, mapping.as_ref()) {
+                return Ok(ForwardMapping::Unresolved);
+            }
+            self.factory_package.clone_from(name);
+            self.mapping = MappingCheck::Confirmed;
+        } else {
+            let previously_renamed = queue
+                .find_review(&self.instance, &self.reference)
+                .is_some_and(|r| {
+                    r.testing_factory_package
+                        .iter()
+                        .chain(&r.forward_factory_package)
+                        .any(|name| name != &self.package)
+                });
+            if !self.matches_devel(&self.package, primary.as_ref()) {
+                if !names.is_empty() || previously_renamed {
+                    return Ok(ForwardMapping::Unresolved);
+                }
+                self.mapping = MappingCheck::WrongDevel;
+                return Ok(ForwardMapping::WrongDevel);
+            }
+            if primary.is_none() && (!names.is_empty() || previously_renamed) {
+                return Ok(ForwardMapping::Unresolved);
+            }
+            if primary.is_some() {
+                self.mapping = MappingCheck::Confirmed;
+            }
+        }
+        Ok(ForwardMapping::Resolved)
+    }
+
+    fn matches_devel(&self, factory: &str, mapping: Option<&(String, String)>) -> bool {
+        match mapping {
+            Some((project, package)) => project == &self.devel_project && package == &self.package,
+            None => self.mapping == MappingCheck::Unconfirmed && factory == self.package,
+        }
+    }
 }
 
 /// The outcome of evaluating one forward candidate.
@@ -1887,25 +2015,34 @@ fn forward_candidate_instances(queue: &Queue, now: u64) -> Vec<String> {
     instances
 }
 
+// Scope previews include deferred forwards even while their retry clocks run.
+pub(crate) fn forward_source(record: &ReviewRecord) -> Option<(&str, &str)> {
+    if record.backend != "obs"
+        || !matches!(record.status.as_str(), "open" | "triaged" | "actioned")
+        || record.verdict_role != "own-change"
+    {
+        return None;
+    }
+    split_repository(ForgeKind::Obs, &record.binding.as_ref()?.target_repository)
+}
+
 fn forward_candidates(queue: &Queue, instance: &str, now: u64) -> Vec<ForwardCandidate> {
     queue
         .reviews()
         .iter()
-        .filter(|record| {
-            record.instance == instance
-                && record.backend == "obs"
-                && matches!(record.status.as_str(), "open" | "triaged" | "actioned")
-                && record.verdict_role == "own-change"
-                && forward_waits_ready(record, now)
-        })
+        .filter(|record| record.instance == instance)
         .filter_map(|record| {
+            let (devel_project, devel_package) = forward_source(record)?;
+            if !forward_waits_ready(record, now) {
+                return None;
+            }
             let binding = record.binding.as_ref()?;
-            let (devel_project, devel_package) =
-                split_repository(ForgeKind::Obs, &binding.target_repository)?;
             Some(ForwardCandidate {
                 instance: record.instance.clone(),
                 reference: record.reference.clone(),
                 package: devel_package.to_string(),
+                factory_package: devel_package.to_string(),
+                mapping: MappingCheck::Unconfirmed,
                 devel_project: devel_project.to_string(),
                 binding_head: binding.source_commit.clone(),
                 fingerprint: record.forward_fingerprint(),
@@ -2019,31 +2156,23 @@ fn stranded_or_landed(
     if !forward_target_supported(gateway, &entry.instance) {
         return Ok(None);
     }
-    // The entry's devel package: a renamed devel package strands
-    // under its own name. The lookup always runs when candidates
-    // exist, so a renamed-devel forward is judged alongside a
-    // Factory-name candidate — the gate matches either name.
-    let mut matching: Vec<&ForwardCandidate> = candidates
-        .iter()
-        .filter(|candidate| candidate.package == entry.package)
-        .collect();
-    let devel_package = match gateway.devel_project(FACTORY_PROJECT, &entry.package) {
-        Ok(Some((_, package))) => Some(package),
-        Ok(None) => None,
-        Err(err) => return Err(err),
-    };
-    if let Some(devel_package) = devel_package.filter(|package| package != &entry.package) {
-        matching.extend(
-            candidates
-                .iter()
-                .filter(|candidate| candidate.package == devel_package),
-        );
-    }
-    for candidate in matching {
+    // An explicit devel mapping supersedes a same-named candidate.
+    let devel = gateway.devel_project(FACTORY_PROJECT, &entry.package)?;
+    for mut candidate in candidates {
+        if !candidate.matches_devel(&entry.package, devel.as_ref()) {
+            continue;
+        }
+        if !matches!(
+            candidate.resolve_destination(queue, gateway)?,
+            ForwardMapping::Resolved
+        ) || candidate.factory_package != entry.package
+        {
+            continue;
+        }
         // Undecidable this cycle: the forward evaluation defers
         // it and re-evaluates next cycle; the direct filing is not
         // held on a state nobody can judge.
-        if let Some((decision, _, _)) = decide_forward_live(gateway, candidate, &acting_login)?
+        if let Some((decision, _, _)) = decide_forward_live(gateway, &candidate, &acting_login)?
             && decision.verdict == ForwardVerdict::Due
         {
             return Ok(Some(format!("a forward for {} is due", entry.package)));
@@ -2081,6 +2210,9 @@ fn forward_released_by_graduation(
     record: &ReviewRecord,
     filing_instance: Option<&str>,
 ) -> bool {
+    if record.testing_mapping_hold {
+        return false;
+    }
     let Some(package) = record.forward_package() else {
         return false;
     };
@@ -2107,6 +2239,29 @@ fn forward_released_by_graduation(
     graduation_releases(entry.testing_graduated, record.testing_review_declined())
 }
 
+fn all_forward_candidates(queue: &Queue) -> Vec<ForwardCandidate> {
+    let now = now_unix();
+    forward_candidate_instances(queue, now)
+        .into_iter()
+        .flat_map(|instance| forward_candidates(queue, &instance, now))
+        .collect()
+}
+
+fn hold_unresolved_forward(
+    record: &mut ReviewRecord,
+    config: &Config,
+    target: &str,
+    membership: Option<&std::collections::BTreeSet<String>>,
+) {
+    let eligible = |name: &String| config.repository_in_scope(target, Some(name));
+    if membership.map_or_else(
+        || config.watched_repository(target) || config.packages.iter().any(eligible),
+        |names| names.iter().any(eligible),
+    ) {
+        record.testing_mapping_hold = true;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_forward_evaluations(
     queue: &mut Queue,
@@ -2115,6 +2270,7 @@ fn run_forward_evaluations(
     filing_instance: Option<&str>,
     dry_run: &DryRun,
     testing: bool,
+    membership: Option<&std::collections::BTreeSet<String>>,
     report: &mut SubmitterReport,
 ) -> Result<(), GeectlError> {
     // No top-level login guard: each candidate judges through
@@ -2129,35 +2285,188 @@ fn run_forward_evaluations(
     // through its own gateway in the loop below, and the filing
     // instance is only the fallback for a candidate with no
     // instance label.
-    let now = now_unix();
-    let mut candidates = Vec::new();
-    for instance in forward_candidate_instances(queue, now) {
-        candidates.extend(forward_candidates(queue, &instance, now));
-    }
-    // Factory-only forwarding: a forward files to
-    // openSUSE:Factory, which exists only on the openSUSE
-    // instance. A candidate on another instance's URL has no
-    // Factory target to file to — its devel lookup would error
-    // and defer forever — so it is not evaluated here at all.
-    // The skip is reported, not silent: the forward stays
-    // pending, and each cycle names the target it cannot file
-    // to.
-    let (supported, unsupported): (Vec<_>, Vec<_>) = candidates
-        .into_iter()
-        .partition(|candidate| forward_target_supported(gateway, &candidate.instance));
-    candidates = supported;
-    for candidate in unsupported {
-        report.escalated += 1;
+    let candidates = all_forward_candidates(queue);
+    // A deferred forward can outlive its watch scope. Leave its verdict untouched.
+    let mut scoped = Vec::new();
+    let mut mapping_auth_failed = false;
+    for mut candidate in candidates {
+        let target = format!("{}/{}", candidate.devel_project, candidate.package);
+        let eligible = |name: &str| {
+            membership.is_none_or(|names| names.contains(name))
+                && config.repository_in_scope(&target, Some(name))
+        };
+        // A missing client or failed lookup cannot rule out an in-scope alias.
+        let hold_unresolved = |record: &mut ReviewRecord| {
+            if testing && dry_run.live() {
+                hold_unresolved_forward(record, config, &target, membership);
+            }
+        };
+        if crate::error::auth_rejection_noted() {
+            if let Some(record) = queue.find_review_mut(&candidate.instance, &candidate.reference) {
+                hold_unresolved(record);
+            }
+            continue;
+        }
+        let instance = if candidate.instance.is_empty() {
+            filing_instance.unwrap_or("")
+        } else {
+            &candidate.instance
+        };
+        // The initial basename is not a resolved destination. Never let a
+        // missing client or unsupported instance rebind a testing decision.
+        let resolution = match gateway.for_instance(instance) {
+            Ok(view) if forward_target_supported(gateway, instance) => {
+                candidate.resolve_destination(queue, view)
+            }
+            Err(err) if is_auth_error(&err) => Err(err),
+            unavailable => {
+                let Some(record) = queue.find_review_mut(&candidate.instance, &candidate.reference)
+                else {
+                    continue;
+                };
+                // Only a bound hold supersedes the last evaluated destination.
+                let held = if record.forward_withheld() {
+                    record.forward_package()
+                } else {
+                    None
+                };
+                let destination = held
+                    .or(record.forward_factory_package.as_deref())
+                    .or(record.testing_factory_package.as_deref())
+                    .unwrap_or(&candidate.package);
+                // Cached scope controls escalation, not what a fresh mapping could admit.
+                let in_scope = eligible(destination);
+                hold_unresolved(record);
+                if !in_scope {
+                    continue;
+                }
+                let (outcome, reason) = match unavailable {
+                    Ok(_) => {
+                        report.escalated += 1;
+                        (
+                            "escalated",
+                            "forward targets openSUSE:Factory, which this instance does not serve"
+                                .to_string(),
+                        )
+                    }
+                    // Keep a held review retryable when its client returns.
+                    Err(err) if record.forward_withheld() => {
+                        report.count_forward_skipped(ForgeKind::Obs.as_str(), &candidate.instance);
+                        ("skipped", err.to_string())
+                    }
+                    Err(err) => {
+                        let reason = err.to_string();
+                        report.forwards_evaluated += 1;
+                        escalate_forward(queue, &candidate, reason.clone(), dry_run)?;
+                        report.escalated += 1;
+                        ("escalated", reason)
+                    }
+                };
+                report.outcomes.push(SubmitterEntryOutcome {
+                    package: candidate.package,
+                    forge: ForgeKind::Obs.as_str().into(),
+                    instance: candidate.instance,
+                    outcome: outcome.into(),
+                    reason,
+                    sr_id: None,
+                    forward: true,
+                });
+                continue;
+            }
+        };
+        let reason = match resolution {
+            // An unrestricted pass can diagnose a stale source, never file it.
+            Ok(ForwardMapping::WrongDevel)
+                if !testing
+                    && membership.is_none()
+                    && config.packages.is_empty()
+                    && config.exclusions.is_empty()
+                    && eligible(&candidate.package)
+                    && queue
+                        .find_review(&candidate.instance, &candidate.reference)
+                        .is_some_and(|r| {
+                            !r.forward_withheld()
+                                || (r.has_forward_fingerprint()
+                                    && (r.testing_mapping_hold
+                                        || r.forward_package() == Some(&candidate.factory_package)))
+                        }) =>
+            {
+                scoped.push(candidate);
+                continue;
+            }
+            Ok(ForwardMapping::Resolved) if eligible(&candidate.factory_package) => {
+                scoped.push(candidate);
+                continue;
+            }
+            Ok(ForwardMapping::Resolved) => "outside updater scope".to_string(),
+            unresolved => {
+                if let Some(record) =
+                    queue.find_review_mut(&candidate.instance, &candidate.reference)
+                {
+                    hold_unresolved(record);
+                }
+                if let Err(err) = &unresolved
+                    && is_auth_error(err)
+                {
+                    crate::error::note_geectl_auth_rejection(err);
+                    if !testing || !dry_run.live() {
+                        return Err(auth_error("OBS"));
+                    }
+                    // Stop lookups now, but commit testing holds before returning.
+                    mapping_auth_failed = true;
+                    continue;
+                }
+                match unresolved {
+                    Err(err) => {
+                        let reason = format!(
+                            "Factory package mapping lookup failed ({:?}); will retry",
+                            err.kind()
+                        );
+                        log_deferring_forward(&candidate.package, &reason);
+                        reason
+                    }
+                    Ok(ForwardMapping::Ambiguous) => {
+                        "ambiguous Factory package mapping".to_string()
+                    }
+                    Ok(_) => "unresolved Factory package mapping".to_string(),
+                }
+            }
+        };
+        report.count_forward_skipped(ForgeKind::Obs.as_str(), &candidate.instance);
         report.outcomes.push(SubmitterEntryOutcome {
             package: candidate.package.clone(),
-            forge: ForgeKind::Obs.as_str().to_string(),
+            forge: ForgeKind::Obs.as_str().into(),
             instance: candidate.instance.clone(),
-            outcome: "escalated".to_string(),
-            reason: "forward targets openSUSE:Factory, which this instance does not serve"
-                .to_string(),
+            outcome: "skipped".into(),
+            reason,
             sr_id: None,
             forward: true,
         });
+    }
+    let mut candidates = scoped;
+    if dry_run.live() {
+        let mut changed = false;
+        for candidate in &candidates {
+            let Some(record) = queue
+                .reviews_mut()
+                .iter_mut()
+                .find(|r| r.instance == candidate.instance && r.reference == candidate.reference)
+            else {
+                continue;
+            };
+            if testing
+                || record.forward_withheld()
+                || record.has_saved_refusal(&candidate.factory_package)
+            {
+                changed |= record.bind_testing_destination(&candidate.factory_package);
+            }
+        }
+        // Testing commits the destination and its hold together in save_reviews below.
+        if changed && !testing {
+            queue
+                .save(dry_run)
+                .map_err(|e| store_error(&format!("cannot save the forward destination: {e}")))?;
+        }
     }
     // Testing mode holds the forwards too: a testing run files
     // nothing, and a forward is a filing. The hold is recorded
@@ -2222,6 +2531,9 @@ fn run_forward_evaluations(
             save_reviews(&mut reviews, dry_run)?;
             held
         };
+        if mapping_auth_failed {
+            return Err(auth_error("OBS"));
+        }
         for (candidate, (held, released)) in candidates.iter().zip(held.iter().zip(&released)) {
             if *released {
                 continue;
@@ -2290,11 +2602,14 @@ fn run_forward_evaluations(
         let held = queue
             .find_review(&candidate.instance, &candidate.reference)
             .is_some_and(|record| {
-                testing_hold_withholds(
-                    record.forward_withheld(),
-                    record.testing_review_approved(),
-                    forward_released_by_graduation(queue, record, filing_instance),
-                )
+                record.has_saved_refusal(&candidate.factory_package)
+                    || testing_hold_withholds(
+                        record.forward_withheld(),
+                        record.forward_package() == Some(&candidate.factory_package)
+                            && record.testing_review_approved(),
+                        record.forward_package() == Some(&candidate.factory_package)
+                            && forward_released_by_graduation(queue, record, filing_instance),
+                    )
             });
         if held {
             report.forwards_held += 1;
@@ -2486,7 +2801,12 @@ fn evaluate_forward_for_record(
         };
     {
         let mut reviews = ReviewQueue::new(queue);
-        reviews.record_forward_verdict(&candidate.instance, &candidate.reference, &decision);
+        reviews.record_forward_verdict(
+            &candidate.instance,
+            &candidate.reference,
+            &candidate.factory_package,
+            &decision,
+        );
         save_reviews(&mut reviews, dry_run)?;
     }
     let outcome = match decision.filing {
@@ -2597,33 +2917,12 @@ fn build_forward_input(
     let landed = original.state.name == RequestState::Accepted;
     let devel_declined = original.state.name == RequestState::Declined;
     let submitted_not_landed = !landed && !devel_declined;
-    // The Factory name: the forward's submit action names the
-    // target package when it names one — a renamed devel package
-    // submits under the Factory name, and the Factory-side reads
-    // must use it. An action naming no target package falls back
-    // to the devel name, the pre-existing behaviour for
-    // whole-project or unnamed targets. Two actions forwarding
-    // this package under different Factory names bind no single
-    // alias: the state is undecidable, so the caller defers the
-    // candidate instead of filing under a name the verdict never
-    // judged. A branch-to-devel original names no Factory target
-    // at all — the common case — so its alias resolves from the
-    // mapping instead (see `resolve_factory_alias`): the devel
-    // name stands unless the mapping is silent over a Factory
-    // package that exists, where the alias is unestablished and
-    // the candidate defers.
-    let factory_targets =
-        forward_target_packages(&original, &candidate.devel_project, &candidate.package);
-    if factory_targets.len() > 1 {
+    // Request evidence must agree with the destination admitted by scope.
+    let factory_package = candidate.factory_package.clone();
+    let targets = forward_target_packages(&original, &candidate.devel_project, &candidate.package);
+    if targets.iter().any(|target| target != &factory_package) {
         return Ok(None);
     }
-    let factory_package = match factory_targets.into_iter().next() {
-        Some(target) => target,
-        None => match resolve_factory_alias(gateway, candidate)? {
-            Some(alias) => alias,
-            None => return Ok(None),
-        },
-    };
     let inputs = forward_input_for_project(
         gateway,
         &candidate.devel_project,
@@ -2634,11 +2933,23 @@ fn build_forward_input(
         devel_declined,
         candidate.hold,
     )?;
-    Ok(inputs.map(|inputs| ForwardRead {
-        input: inputs.forward,
-        original,
-        factory_package,
-    }))
+    Ok(inputs
+        .filter(|inputs| match inputs.gate.devel {
+            DevelRelation::FactoryDevel => candidate.mapping != MappingCheck::WrongDevel,
+            DevelRelation::NoContradiction => {
+                candidate.mapping == MappingCheck::Unconfirmed
+                    && (!targets.is_empty() || !inputs.forward.in_factory)
+            }
+            DevelRelation::NotFactoryDevel => {
+                candidate.mapping == MappingCheck::WrongDevel
+                    && inputs.forward.gate == crate::forward::AutoforwardVerdict::WrongDevel
+            }
+        })
+        .map(|inputs| ForwardRead {
+            input: inputs.forward,
+            original,
+            factory_package,
+        }))
 }
 
 /// The Factory packages a forward submits as: the effective
@@ -2677,53 +2988,6 @@ fn forward_target_packages(
         }
     }
     targets
-}
-
-/// The Factory name for a candidate whose original carries no
-/// Factory-targeting action — the normal branch-to-devel original:
-/// the alias cannot come from the request, so it resolves from
-/// the authoritative mapping, `devel_project` on the Factory
-/// package. A recorded mapping leaves the name to the full-pair
-/// check below: a match confirms the devel name is Factory's
-/// name for this package, and a mismatch refuses WRONG-DEVEL —
-/// the definitive verdict for a stale candidate, never a
-/// deferral. Only a silent mapping is ambiguous: over a Factory
-/// package that exists it leaves the alias unestablished, so the
-/// caller defers instead of judging a name the verdict never
-/// confirmed; over a name Factory does not hold at all the devel
-/// name stands — a new package has no other name to file under,
-/// and there is no same-name Factory package to misjudge.
-/// `Ok(None)` when the alias is unestablished, `Err` when a read
-/// failed.
-///
-/// Known limit: a renamed package whose Factory name exists but
-/// whose devel name is silent and unheld still resolves to the
-/// devel name — the mapping answers Factory-to-devel, never the
-/// reverse, so no read here can name the Factory package. The held
-/// leg catches the rename below (`factory_held_under_other_name`
-/// confirms the other name through the mapping, and the current
-/// reverse mapping names it even when the forward came from a
-/// previous devel name), so such a candidate reads NEW-IN-FACTORY
-/// (or UNKNOWN when the first revision cannot be read) instead of
-/// filing under the devel name; only a Factory package with no live
-/// mapping to this pair and no accepted forward from this source
-/// leaves no evidence at all, and that candidate still waits for
-/// proof under the devel name instead of filing.
-fn resolve_factory_alias(
-    gateway: &dyn ObsGateway,
-    candidate: &ForwardCandidate,
-) -> Result<Option<String>, GeectlError> {
-    if gateway
-        .devel_project(FACTORY_PROJECT, &candidate.package)?
-        .is_some()
-    {
-        return Ok(Some(candidate.package.clone()));
-    }
-    match gateway.source_files(FACTORY_PROJECT, &candidate.package) {
-        Ok(_) => Ok(None),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(Some(candidate.package.clone())),
-        Err(err) => Err(err),
-    }
 }
 
 /// The forward inputs for one package, built fresh from live
@@ -4151,6 +4415,94 @@ mod tests {
     }
 
     #[test]
+    fn deferred_routed_fix_checks_factory_scope_before_retry() {
+        let mut queue = test_queue();
+        crate::review_queue::route_obs_fix(&mut queue, "bar");
+        let mut filing = submit_filing_for("bar", "tree".into());
+        filing.target_project = "devel:tools".into();
+        filing.retry_after = Some("9999999999".into());
+        queue
+            .record_pending_filing_for("bar", "default", filing, &live())
+            .unwrap();
+        let mut gateway = FakeObsGateway::new();
+        gateway.obs_url = geectl::obs::OBS_API_BASE.into();
+        gateway.devel_project = Ok(None);
+        gateway
+            .devel_project_by_key
+            .insert("foo".into(), ("devel:tools".into(), "bar".into()));
+        let mut retry = |cfg: &Config, name: Option<&str>| {
+            let names = name.map(|n| std::collections::BTreeSet::from([n.to_string()]));
+            let mut report = SubmitterReport::default();
+            run_direct_filings(
+                &mut queue,
+                &gateway,
+                cfg,
+                Some("default"),
+                &live(),
+                false,
+                names.as_ref(),
+                &mut report,
+            )
+            .unwrap();
+            report.outcomes[0].reason.starts_with("retry backoff")
+        };
+        let mut cfg = Config::default();
+        assert!(retry(&cfg, Some("foo")));
+        assert!(!retry(&cfg, Some("bar")));
+        cfg.packages = vec!["foo".into()];
+        assert!(retry(&cfg, None));
+        cfg.packages = vec!["bar".into()];
+        assert!(!retry(&cfg, None));
+        cfg.packages = vec!["devel:tools/bar".into()];
+        assert!(retry(&cfg, None));
+        cfg.exclusions.push("foo".into());
+        assert!(!retry(&cfg, None));
+    }
+
+    #[test]
+    fn excluded_direct_filing_waits_without_holding_a_slot() {
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .unwrap();
+        let entry = queue.find("foo").unwrap().clone();
+        assert!(queue.reserve_sr_slot(Some(10), &entry));
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        let mut cfg = config(Some(10));
+        cfg.exclusions.push("foo".into());
+        let report = run_submitter(&mut queue, &gateway, &cfg, None, &dry, false).unwrap();
+        assert_eq!(report.direct_filed, 0);
+        assert_eq!(report.direct_skipped, 1);
+        assert_eq!(queue.sr_slots_remaining(Some(10)), Some(10));
+        assert_eq!(
+            queue.find("foo").unwrap().pending_filing,
+            entry.pending_filing
+        );
+        cfg.exclusions.clear();
+        let report = run_submitter_in_scope(
+            &mut queue,
+            &gateway,
+            &cfg,
+            None,
+            &dry,
+            false,
+            Some(&Default::default()),
+        )
+        .unwrap();
+        assert_eq!(report.direct_skipped, 1);
+        assert_eq!(
+            queue.find("foo").unwrap().pending_filing,
+            entry.pending_filing
+        );
+        let report = run_submitter(&mut queue, &gateway, &cfg, None, &dry, false).unwrap();
+        assert_eq!(report.direct_filed, 1);
+    }
+
+    #[test]
     fn direct_submit_files_and_marks_done() {
         let dry = live();
         let mut queue = test_queue();
@@ -5151,6 +5503,8 @@ mod tests {
         ));
         gateway.file_forward_refusal_rule = Some("version-downgrade".to_string());
         let candidate = ForwardCandidate {
+            factory_package: "foo".into(),
+            mapping: MappingCheck::Unconfirmed,
             instance: "default".to_string(),
             reference: "obs:1001".to_string(),
             package: "foo".to_string(),
@@ -5269,6 +5623,22 @@ mod tests {
         assert_eq!(
             forward_submit_source_rev(&unpinned, "devel:languages:python", "foo", "foo"),
             None
+        );
+        assert!(!is_forward_to_factory(
+            &request,
+            "devel:languages:python",
+            "foo",
+            "factory-name"
+        ));
+        let renamed = parse_request(&declined_request_xml().replace(
+            "Factory\" package=\"foo\"",
+            "Factory\" package=\"factory-name\"",
+        ))
+        .unwrap();
+        assert_eq!(
+            forward_submit_source_rev(&renamed, "devel:languages:python", "foo", "factory-name")
+                .as_deref(),
+            Some("abc123")
         );
     }
 
@@ -6131,15 +6501,8 @@ mod tests {
 </request>"#
     }
 
-    /// A renamed package already in Factory under another name
-    /// files nothing under the devel name: Factory/foo maps to
-    /// P/bar, Factory/bar is absent, and the first P/bar revision
-    /// came from an accepted request of yours — but an accepted
-    /// forward of bar to Factory/foo proves Factory held the
-    /// package, so the candidate reads NEW-IN-FACTORY (ask) instead
-    /// of DUE, and nothing is submitted against Factory/bar.
     #[test]
-    fn forward_rename_already_in_factory_under_other_name_asks() {
+    fn forward_rename_already_in_factory_under_other_name_judges_factory_name() {
         let dry = live();
         let (mut queue, mut gateway) = bar_forward_setup();
         gateway.devel_project = Ok(None);
@@ -6173,6 +6536,18 @@ mod tests {
             "foo".to_string(),
             ("devel:languages:python".to_string(), "bar".to_string()),
         );
+        let stale =
+            forward_input_for_package(&gateway, "devel:languages:python", "bar", "bar", "alice")
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            crate::forward::decide_forward(&stale.forward),
+            ForwardVerdict::NewInFactory
+        );
+        gateway.source_file_by_key.insert(
+            (FACTORY_PROJECT.into(), "foo".into(), "foo.spec".into()),
+            "Name: foo\nVersion: 2.0\n".into(),
+        );
         gateway.file_forward = Ok(Some(("1400001".to_string(), Vec::new())));
         let report = run_submitter(
             &mut queue,
@@ -6184,33 +6559,15 @@ mod tests {
         )
         .expect("submitter run");
         assert_eq!(report.forwards_filed, 0);
-        assert_eq!(report.escalated, 1);
-        assert_eq!(report.outcomes.len(), 1);
-        let outcome = &report.outcomes[0];
-        assert_eq!(outcome.package, "bar");
-        assert_eq!(outcome.outcome, "escalated");
-        assert!(
-            gateway.file_forward_payloads().is_empty(),
-            "nothing files under the devel name"
-        );
-        let record = queue
-            .reviews()
-            .iter()
-            .find(|record| record.reference == "obs:1001")
-            .expect("record");
-        assert_eq!(record.forward_verdict.as_deref(), Some("NEW-IN-FACTORY"));
+        assert_eq!(report.escalated, 0);
+        assert!(gateway.file_forward_payloads().is_empty());
+        let record = &queue.reviews()[0];
+        assert_eq!(record.forward_factory_package.as_deref(), Some("foo"));
+        assert_eq!(record.forward_verdict.as_deref(), Some("FORWARDED"));
     }
 
-    /// A renamed package already in Factory under another name
-    /// files nothing under the devel name even with no accepted
-    /// forward to find: Factory/foo's devel link was changed to
-    /// P/bar after its last forward from Q/foo, so the
-    /// source-package search cannot return that forward — but the
-    /// current reverse mapping still names bar's Factory package
-    /// as foo, so the candidate reads NEW-IN-FACTORY (ask) instead
-    /// of DUE, and nothing is submitted against Factory/bar.
     #[test]
-    fn forward_rename_current_mapping_without_forward_asks() {
+    fn forward_rename_current_mapping_without_forward_judges_factory_name() {
         let dry = live();
         let (mut queue, mut gateway) = bar_forward_setup();
         gateway.devel_project = Ok(None);
@@ -6244,6 +6601,18 @@ mod tests {
             ("devel:languages:python".to_string(), "bar".to_string()),
         );
         gateway.factory_packages_for_devel = Ok(vec!["foo".to_string()]);
+        let stale =
+            forward_input_for_package(&gateway, "devel:languages:python", "bar", "bar", "alice")
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            crate::forward::decide_forward(&stale.forward),
+            ForwardVerdict::NewInFactory
+        );
+        gateway.source_file_by_key.insert(
+            (FACTORY_PROJECT.into(), "foo".into(), "foo.spec".into()),
+            "Name: foo\nVersion: 2.0\n".into(),
+        );
         gateway.file_forward = Ok(Some(("1400001".to_string(), Vec::new())));
         let report = run_submitter(
             &mut queue,
@@ -6255,21 +6624,11 @@ mod tests {
         )
         .expect("submitter run");
         assert_eq!(report.forwards_filed, 0);
-        assert_eq!(report.escalated, 1);
-        assert_eq!(report.outcomes.len(), 1);
-        let outcome = &report.outcomes[0];
-        assert_eq!(outcome.package, "bar");
-        assert_eq!(outcome.outcome, "escalated");
-        assert!(
-            gateway.file_forward_payloads().is_empty(),
-            "nothing files under the devel name"
-        );
-        let record = queue
-            .reviews()
-            .iter()
-            .find(|record| record.reference == "obs:1001")
-            .expect("record");
-        assert_eq!(record.forward_verdict.as_deref(), Some("NEW-IN-FACTORY"));
+        assert_eq!(report.escalated, 0);
+        assert!(gateway.file_forward_payloads().is_empty());
+        let record = &queue.reviews()[0];
+        assert_eq!(record.forward_factory_package.as_deref(), Some("foo"));
+        assert_eq!(record.forward_verdict.as_deref(), Some("IN-FACTORY"));
     }
 
     /// A stale accepted forward under another name does not block
@@ -6348,6 +6707,7 @@ mod tests {
         });
         queue.reviews_mut().push(record);
         let mut gateway = forward_gateway();
+        gateway.devel_project = Ok(Some(("devel:languages:python".into(), "bar".into())));
         gateway.show_request =
             Ok(parse_request(forward_to_factory_ambiguous_request_xml()).expect("parse request"));
         // The full DUE setup, like the alias test: without the
@@ -6771,6 +7131,8 @@ mod tests {
     /// A forward candidate for `foo`, as in the #563 refusal test.
     fn refusal_candidate() -> ForwardCandidate {
         ForwardCandidate {
+            factory_package: "foo".into(),
+            mapping: MappingCheck::Unconfirmed,
             instance: "default".to_string(),
             reference: "obs:1001".to_string(),
             package: "foo".to_string(),
@@ -8838,6 +9200,1002 @@ mod tests {
     }
 
     #[test]
+    fn deferred_forward_waits_for_repository_and_pass_membership() {
+        let mut queue = test_queue();
+        let mut record = forward_record();
+        record.forward_verdict = Some("DUE".into());
+        queue.reviews_mut().push(record.clone());
+        let mut gateway = forward_filing_gateway();
+        gateway.devel_project = Ok(Some(("other".into(), "foo".into())));
+        let mut cfg = config(Some(10));
+        let repository = "devel:languages:python/foo";
+        let names = std::collections::BTreeSet::from(["bar".to_string()]);
+        let empty = std::collections::BTreeSet::new();
+        for (selector, excluded, membership) in [
+            ("other/foo", false, None),
+            ("foo", true, None),
+            (repository, true, None),
+            (repository, false, Some(&names)),
+            (repository, false, Some(&empty)),
+        ] {
+            cfg.packages = vec![selector.into()];
+            cfg.exclusions = if excluded { vec!["foo".into()] } else { vec![] };
+            let report = run_submitter_in_scope(
+                &mut queue,
+                &gateway,
+                &cfg,
+                Some("default"),
+                &live(),
+                false,
+                membership,
+            )
+            .unwrap();
+            assert_eq!(report.forwards_filed, 0);
+            assert_eq!(report.forwards_evaluated, 0);
+            assert_eq!(report.forwards_skipped, 1);
+            assert_eq!(queue.reviews(), std::slice::from_ref(&record));
+        }
+        let names = std::collections::BTreeSet::from(["foo".to_string()]);
+        gateway.devel_project = Ok(Some(("devel:languages:python".into(), "foo".into())));
+        let report = run_submitter_in_scope(
+            &mut queue,
+            &gateway,
+            &cfg,
+            Some("default"),
+            &live(),
+            false,
+            Some(&names),
+        )
+        .unwrap();
+        assert_eq!(report.forwards_filed, 1);
+    }
+
+    #[test]
+    fn same_name_forward_rejects_another_package_in_the_same_project() {
+        let mut queue = test_queue();
+        let record = forward_record();
+        queue.reviews_mut().push(record.clone());
+        let mut cfg = config(Some(10));
+        cfg.packages = vec!["foo".into()];
+        let mut gateway = forward_filing_gateway();
+        gateway.devel_project = Ok(Some(("devel:languages:python".into(), "bar".into())));
+        let report =
+            run_submitter(&mut queue, &gateway, &cfg, Some("default"), &live(), false).unwrap();
+        assert!(gateway.file_forward_payloads.borrow().is_empty());
+        assert_eq!(report.forwards_evaluated, 0);
+        assert_eq!(queue.reviews(), &[record]);
+    }
+
+    #[test]
+    fn same_name_forward_rechecks_mapping_after_selection() {
+        for mapping in [
+            Some(("devel:languages:python".into(), "bar".into())),
+            Some(("other".into(), "foo".into())),
+            None,
+        ] {
+            let mut queue = test_queue();
+            let mut record = forward_record();
+            record.forward_verdict = Some("DUE".into());
+            queue.reviews_mut().push(record);
+            let mut gateway = forward_filing_gateway();
+            gateway
+                .devel_project_staged
+                .borrow_mut()
+                .push_back(Some(("devel:languages:python".into(), "foo".into())));
+            gateway.devel_project = Ok(mapping);
+            let report = run_submitter(
+                &mut queue,
+                &gateway,
+                &config(Some(10)),
+                Some("default"),
+                &live(),
+                false,
+            )
+            .unwrap();
+            assert!(gateway.file_forward_payloads.borrow().is_empty());
+            assert_eq!(report.forwards_evaluated, 1);
+            assert_eq!(queue.reviews()[0].forward_verdict.as_deref(), Some("DUE"));
+            assert!(!queue.reviews()[0].self_filed);
+        }
+    }
+
+    #[test]
+    fn renamed_forward_without_queue_entry_requires_exact_devel_mapping() {
+        let mut queue = test_queue();
+        queue.reviews_mut().push(forward_record());
+        let mut cfg = config(Some(10));
+        cfg.packages = vec!["factory-name".into()];
+        let names = std::collections::BTreeSet::from(["factory-name".to_string()]);
+        let mut gateway = forward_filing_gateway();
+        gateway.devel_project = Ok(None);
+        gateway.source_file_by_key.remove(&(
+            FACTORY_PROJECT.into(),
+            "foo".into(),
+            "foo.spec".into(),
+        ));
+        gateway.source_file_by_key.insert(
+            (
+                FACTORY_PROJECT.into(),
+                "factory-name".into(),
+                "factory-name.spec".into(),
+            ),
+            "Name: factory-name\nVersion: 1.9\n".into(),
+        );
+        for (project, package, filed) in [
+            ("other", "foo", 0),
+            ("devel:languages:python", "other", 0),
+            ("devel:languages:python", "foo", 1),
+        ] {
+            gateway
+                .devel_project_by_key
+                .insert("factory-name".into(), (project.into(), package.into()));
+            let report = run_submitter_in_scope(
+                &mut queue,
+                &gateway,
+                &cfg,
+                Some("default"),
+                &live(),
+                false,
+                Some(&names),
+            )
+            .unwrap();
+            assert_eq!(report.forwards_filed, filed);
+        }
+        let payloads = gateway.file_forward_payloads.borrow();
+        assert_eq!(payloads.len(), 1);
+        let payload = &payloads[0];
+        assert_eq!(
+            (payload.source_project(), payload.source_package()),
+            ("devel:languages:python", "foo")
+        );
+        assert_eq!(
+            (payload.target_project(), payload.target_package()),
+            ("openSUSE:Factory", "factory-name")
+        );
+    }
+
+    #[test]
+    fn missing_client_preserves_renamed_forward_refusal_across_graduation() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let path = path.to_str().unwrap();
+        let mut queue = Queue::open(path).unwrap();
+        let mut record = forward_record();
+        record.instance = "production".into();
+        record.forward_factory_package = Some("old-alias".into());
+        record.forward_verdict = Some("DUE".into());
+        record.signal_snapshot = Some(serde_json::json!({}));
+        queue.reviews_mut().push(record);
+        let mut client = forward_filing_gateway();
+        client.devel_project = Ok(None);
+        client.devel_project_by_key.insert(
+            "factory-alias".into(),
+            ("devel:languages:python".into(), "foo".into()),
+        );
+        client.source_file_by_key.insert(
+            (
+                FACTORY_PROJECT.into(),
+                "factory-alias".into(),
+                "factory-alias.spec".into(),
+            ),
+            "Name: factory-alias\nVersion: 1.9\n".into(),
+        );
+        let mut gateway = FakeObsGateway::new();
+        gateway.by_instance.insert("production".into(), client);
+        let mut cfg = config(Some(10));
+        let report =
+            run_submitter(&mut queue, &gateway, &cfg, Some("default"), &live(), true).unwrap();
+        assert_eq!(report.forwards_held, 1);
+        let fingerprint = queue.reviews()[0].testing_review_fingerprint().unwrap();
+        let refusal = HandoffDecision::new(&fingerprint, "rework", "tom", None, None);
+        queue
+            .record_handoff_decision("factory-alias", refusal.clone(), &live())
+            .unwrap();
+        queue.save(&live()).unwrap();
+        drop(queue);
+
+        let client = gateway.by_instance.remove("production").unwrap();
+        let mut queue = Queue::open(path).unwrap();
+        assert!(queue.reviews()[0].testing_review_declined());
+        assert_eq!(
+            queue.reviews()[0].forward_factory_package.as_deref(),
+            Some("old-alias")
+        );
+        cfg.exclusions.push("factory-alias".into());
+        let excluded =
+            run_submitter(&mut queue, &gateway, &cfg, Some("default"), &live(), false).unwrap();
+        assert_eq!(excluded.escalated, 0);
+        cfg.exclusions.clear();
+        for testing in [false, true] {
+            let missing = run_submitter(
+                &mut queue,
+                &gateway,
+                &cfg,
+                Some("default"),
+                &live(),
+                testing,
+            )
+            .unwrap();
+            assert_eq!(missing.escalated, 0);
+            assert_eq!(missing.forwards_evaluated, 0);
+            assert_eq!(missing.forwards_skipped, 1);
+            assert_eq!(missing.skipped_by_forge.get("obs/production"), Some(&1));
+            assert_eq!(missing.outcomes.len(), 1);
+            assert_eq!(missing.outcomes[0].outcome, "skipped");
+            assert!(missing.outcomes[0].reason.contains("no OBS client"));
+            assert!(queue.reviews()[0].escalation_reason.is_none());
+            assert!(queue.reviews()[0].forward_withheld());
+        }
+        queue.save(&live()).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(path).unwrap();
+        let record = &queue.reviews()[0];
+        assert_eq!(
+            record.testing_factory_package.as_deref(),
+            Some("factory-alias")
+        );
+        assert_eq!(record.testing_review_decision.as_ref(), Some(&refusal));
+        assert!(gateway.file_forward_payloads.borrow().is_empty());
+        gateway.by_instance.insert("production".into(), client);
+        let mut entry = stamped_entry_for("factory-alias");
+        entry.instance = "production".into();
+        entry.testing_graduated = true;
+        queue.add(entry, DedupChecks::none(), &live()).unwrap();
+        for testing in [true, false] {
+            let report = run_submitter(
+                &mut queue,
+                &gateway,
+                &cfg,
+                Some("default"),
+                &live(),
+                testing,
+            )
+            .unwrap();
+            assert_eq!(report.forwards_held, 1);
+            assert_eq!(report.forwards_filed, 0);
+            assert!(queue.reviews()[0].testing_review_declined());
+            assert_eq!(
+                queue.reviews()[0].testing_review_decision.as_ref(),
+                Some(&refusal)
+            );
+            assert!(
+                gateway.by_instance["production"]
+                    .file_forward_payloads
+                    .borrow()
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn filing_another_alias_preserves_a_decline_until_the_binding_changes() {
+        for (testing, new_binding) in [(false, false), (true, false), (false, true)] {
+            let dir = crate::test_support::test_tempdir().unwrap();
+            let path = dir.path().join("queue.json");
+            let path = path.to_str().unwrap();
+            let mut queue = Queue::open(path).unwrap();
+            let mut record = forward_record();
+            record.signal_snapshot = Some(serde_json::json!({}));
+            queue.reviews_mut().push(record);
+            let mut cfg = config(Some(10));
+            cfg.watch_all_packages = true;
+            let mut gateway = forward_filing_gateway();
+            gateway.devel_project = Ok(None);
+            let select = |gateway: &mut FakeObsGateway, alias: &str| {
+                gateway.devel_project_by_key.clear();
+                gateway.devel_project_by_key.insert(
+                    alias.into(),
+                    ("devel:languages:python".into(), "foo".into()),
+                );
+                gateway.source_file_by_key.insert(
+                    (
+                        FACTORY_PROJECT.into(),
+                        alias.into(),
+                        format!("{alias}.spec"),
+                    ),
+                    format!("Name: {alias}\nVersion: 1.9\n"),
+                );
+            };
+            select(&mut gateway, "alias-a");
+            let report =
+                run_submitter(&mut queue, &gateway, &cfg, Some("default"), &live(), true).unwrap();
+            assert_eq!(report.forwards_held, 1);
+            let fingerprint = queue.reviews()[0].testing_review_fingerprint().unwrap();
+            let refusal = HandoffDecision::new(&fingerprint, "rework", "tom", None, None);
+            queue
+                .record_handoff_decision("alias-a", refusal.clone(), &live())
+                .unwrap();
+            for alias in ["alias-a", "alias-b"] {
+                let mut entry = stamped_entry_for(alias);
+                entry.testing_graduated = true;
+                queue.add(entry, DedupChecks::none(), &live()).unwrap();
+            }
+            select(&mut gateway, "alias-b");
+            let report =
+                run_submitter(&mut queue, &gateway, &cfg, Some("default"), &live(), false).unwrap();
+            assert_eq!(report.forwards_filed, 1);
+            assert_eq!(
+                gateway.file_forward_payloads()[0].target_package(),
+                "alias-b"
+            );
+            drop(queue);
+
+            let mut queue = Queue::open(path).unwrap();
+            assert!(!queue.reviews()[0].forward_withheld());
+            select(&mut gateway, "alias-a");
+            let report = run_submitter(
+                &mut queue,
+                &gateway,
+                &cfg,
+                Some("default"),
+                &live(),
+                testing,
+            )
+            .unwrap();
+            assert_eq!(report.forwards_evaluated, 0);
+            assert_eq!(report.forwards_held, 0);
+            queue.reviews_mut()[0].cooldown_until = Some(past_timestamp());
+            if new_binding {
+                let mut next = forward_record();
+                next.binding.as_mut().unwrap().source_commit = Some("2".into());
+                let mut reviews = ReviewQueue::new(&mut queue);
+                reviews.upsert(next);
+                save_reviews(&mut reviews, &live()).unwrap();
+                let record = &mut queue.reviews_mut()[0];
+                assert_eq!(
+                    record.binding.as_ref().unwrap().source_commit.as_deref(),
+                    Some("2")
+                );
+                record.verdict_role = "own-change".into();
+                record.signal_snapshot = Some(serde_json::json!({}));
+            }
+            queue.save(&live()).unwrap();
+            drop(queue);
+            let mut queue = Queue::open(path).unwrap();
+            if !new_binding {
+                let before = queue.reviews()[0].clone();
+                let plan = run_submitter(
+                    &mut queue,
+                    &gateway,
+                    &cfg,
+                    Some("default"),
+                    &DryRun::new(true),
+                    testing,
+                )
+                .unwrap();
+                assert_eq!(plan.forwards_held, 1);
+                assert_eq!(queue.reviews()[0], before);
+            }
+            let report = run_submitter(
+                &mut queue,
+                &gateway,
+                &cfg,
+                Some("default"),
+                &live(),
+                testing,
+            )
+            .unwrap();
+            if new_binding {
+                assert_eq!(report.forwards_filed, 1, "{:?}", report.outcomes);
+                assert_eq!(
+                    gateway.file_forward_payloads()[1].target_package(),
+                    "alias-a"
+                );
+            } else {
+                assert_eq!(report.forwards_held, 1, "{:?}", report.outcomes);
+                assert_eq!(gateway.file_forward_payloads().len(), 1);
+                drop(queue);
+                let queue = Queue::open(path).unwrap();
+                let record = &queue.reviews()[0];
+                assert!(record.testing_review_declined());
+                assert_eq!(record.testing_review_decision.as_ref(), Some(&refusal));
+                assert!(record.answers_forward_decision("alias-a", &fingerprint));
+            }
+        }
+    }
+
+    #[test]
+    fn restored_destination_keeps_its_refusal_after_another_alias_was_held() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let path = path.to_str().unwrap();
+        let mut queue = Queue::open(path).unwrap();
+        let mut record = forward_record();
+        record.signal_snapshot = Some(serde_json::json!({}));
+        queue.reviews_mut().push(record);
+        let mut gateway = forward_filing_gateway();
+        gateway.devel_project = Ok(None);
+        let mut cfg = config(Some(10));
+        cfg.watch_all_packages = true;
+        let mut refusals = BTreeMap::new();
+        for (alias, decline) in [
+            ("alias-a", true),
+            ("alias-b", false),
+            ("alias-a", false),
+            ("alias-b", true),
+            ("alias-a", false),
+            ("alias-b", false),
+        ] {
+            gateway.devel_project_by_key.clear();
+            gateway.devel_project_by_key.insert(
+                alias.into(),
+                ("devel:languages:python".into(), "foo".into()),
+            );
+            gateway.source_file_by_key.insert(
+                (
+                    FACTORY_PROJECT.into(),
+                    alias.into(),
+                    format!("{alias}.spec"),
+                ),
+                format!("Name: {alias}\nVersion: 1.9\n"),
+            );
+            let report = run_submitter(
+                &mut queue,
+                &gateway,
+                &cfg,
+                Some("default"),
+                &live(),
+                refusals.is_empty(),
+            )
+            .unwrap();
+            assert_eq!(report.forwards_held, 1, "{alias}: {:?}", report.outcomes);
+            assert!(gateway.file_forward_payloads().is_empty());
+            let record = &queue.reviews()[0];
+            assert_eq!(record.forward_package(), Some(alias));
+            assert_eq!(
+                record.testing_review_declined(),
+                refusals.contains_key(alias)
+            );
+            assert_eq!(record.testing_review_decision.as_ref(), refusals.get(alias));
+            if decline {
+                let fingerprint = record.testing_review_fingerprint().unwrap();
+                let refusal = HandoffDecision::new(&fingerprint, "rework", "tom", None, None);
+                queue
+                    .record_handoff_decision(alias, refusal.clone(), &live())
+                    .unwrap();
+                refusals.insert(alias, refusal);
+                let mut entry = stamped_entry_for(alias);
+                entry.testing_graduated = true;
+                queue.add(entry, DedupChecks::none(), &live()).unwrap();
+            }
+            queue.save(&live()).unwrap();
+            drop(queue);
+            queue = Queue::open(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn renamed_forward_hold_follows_factory_identity_and_invalidates_drift() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let path = path.to_str().unwrap();
+        let mut queue = Queue::open(path).unwrap();
+        let mut entry = stamped_entry();
+        entry.testing_graduated = true;
+        queue.add(entry, DedupChecks::none(), &live()).unwrap();
+        let mut record = forward_record();
+        record.signal_snapshot = Some(serde_json::json!({}));
+        queue.reviews_mut().push(record);
+        let mut cfg = config(Some(10));
+        cfg.packages = vec!["alias-a".into()];
+        let mut gateway = forward_filing_gateway();
+        gateway.devel_project = Ok(None);
+        let source = ("devel:languages:python".into(), "foo".into());
+        gateway
+            .devel_project_by_key
+            .insert("alias-a".into(), source.clone());
+        let report =
+            run_submitter(&mut queue, &gateway, &cfg, Some("default"), &live(), true).unwrap();
+        assert_eq!(report.forwards_held, 1);
+        let record = &mut queue.reviews_mut()[0];
+        assert_eq!(record.forward_package(), Some("alias-a"));
+        let fingerprint = record.testing_review_fingerprint().unwrap();
+        record.testing_review_decision = Some(HandoffDecision::new(
+            &fingerprint,
+            "approve",
+            "tom",
+            None,
+            None,
+        ));
+        assert!(record.testing_review_approved());
+        queue.save(&live()).unwrap();
+        drop(queue);
+        let mut queue = Queue::open(path).unwrap();
+        assert!(queue.reviews()[0].testing_review_approved());
+        gateway.devel_project_by_key.clear();
+        gateway
+            .devel_project_by_key
+            .insert("alias-b".into(), source);
+        cfg.packages = vec!["alias-b".into()];
+        let report =
+            run_submitter(&mut queue, &gateway, &cfg, Some("default"), &live(), false).unwrap();
+        assert_eq!(report.forwards_held, 1);
+        assert_eq!(report.forwards_evaluated, 0);
+        drop(queue);
+        let queue = Queue::open(path).unwrap();
+        let record = &queue.reviews()[0];
+        assert_eq!(record.forward_package(), Some("alias-b"));
+        assert!(!record.testing_review_approved());
+        assert!(!record.answers_forward_decision("alias-b", &fingerprint));
+        assert!(gateway.file_forward_payloads.borrow().is_empty());
+    }
+
+    #[test]
+    fn large_membership_does_not_probe_unrelated_factory_packages() {
+        let mut queue = test_queue();
+        queue.reviews_mut().push(forward_record());
+        let mut gateway = forward_filing_gateway();
+        gateway.devel_project = Err(GeectlError::new(ErrorKind::ServerError, "unrelated"));
+        gateway.devel_project_by_key.insert(
+            "foo".into(),
+            ("devel:languages:python".into(), "foo".into()),
+        );
+        let mut names: std::collections::BTreeSet<_> =
+            (0..10000).map(|i| format!("other-{i}")).collect();
+        names.insert("foo".into());
+        let report = run_submitter_in_scope(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            Some("default"),
+            &live(),
+            false,
+            Some(&names),
+        )
+        .unwrap();
+        assert_eq!(report.forwards_filed, 1);
+        let probes = gateway.devel_project_calls.borrow();
+        assert!(probes.len() <= 3);
+        assert!(probes.iter().all(|name| name == "foo"));
+    }
+
+    #[test]
+    fn filtered_factory_destination_never_redirects_to_the_devel_name() {
+        let restricted = std::collections::BTreeSet::from(["foo".to_string()]);
+        for (exclude, explicit, membership) in [
+            (true, false, None),
+            (false, false, Some(&restricted)),
+            (false, true, None),
+        ] {
+            for primary in [
+                Ok(None),
+                Err(GeectlError::new(ErrorKind::NotFound, "404")),
+                Ok(Some(("devel:languages:python".into(), "foo".into()))),
+            ] {
+                let mut queue = test_queue();
+                let record = forward_record();
+                queue.reviews_mut().push(record.clone());
+                let mut cfg = config(Some(10));
+                cfg.watch_all_packages = true;
+                if exclude {
+                    cfg.exclusions = vec!["factory-name".into()];
+                }
+                if explicit {
+                    cfg.packages = vec!["foo".into()];
+                }
+                let mut gateway = forward_filing_gateway();
+                gateway.devel_project = primary;
+                gateway.devel_project_by_key.insert(
+                    "factory-name".into(),
+                    ("devel:languages:python".into(), "foo".into()),
+                );
+                let report = run_submitter_in_scope(
+                    &mut queue,
+                    &gateway,
+                    &cfg,
+                    Some("default"),
+                    &live(),
+                    false,
+                    membership,
+                )
+                .unwrap();
+                assert!(gateway.file_forward_payloads.borrow().is_empty());
+                assert_eq!(report.forwards_evaluated, 0);
+                assert_eq!(report.forwards_skipped, 1);
+                assert_eq!(queue.reviews(), std::slice::from_ref(&record));
+            }
+        }
+    }
+
+    #[test]
+    fn original_cannot_redirect_a_scoped_forward_to_an_excluded_target() {
+        let mut queue = test_queue();
+        queue.reviews_mut().push(forward_record());
+        let mut gateway = forward_filing_gateway();
+        let mut cfg = config(Some(10));
+        cfg.exclusions.push("alias".into());
+        let xml = accepted_request_xml().replace(
+            "target project=\"devel:languages:python\" package=\"foo\"",
+            "target project=\"openSUSE:Factory\" package=\"alias\"",
+        );
+        gateway.show_request = Ok(parse_request(&xml).unwrap());
+        let report =
+            run_submitter(&mut queue, &gateway, &cfg, Some("default"), &live(), false).unwrap();
+        assert_eq!(report.forwards_skipped, 1);
+        assert!(gateway.file_forward_payloads().is_empty());
+        assert!(queue.reviews()[0].forward_verdict.is_none());
+    }
+
+    #[test]
+    fn explicit_forward_mapping_beats_unmapped_same_name() {
+        for configured in [true, false] {
+            let mut queue = test_queue();
+            queue.reviews_mut().push(forward_record());
+            let mut cfg = config(Some(10));
+            let names =
+                std::collections::BTreeSet::from(["foo".to_string(), "factory-name".to_string()]);
+            if configured {
+                cfg.packages = names.iter().cloned().collect();
+            }
+            let mut gateway = forward_filing_gateway();
+            gateway.devel_project = Ok(None);
+            gateway.devel_project_by_key.insert(
+                "factory-name".into(),
+                ("devel:languages:python".into(), "foo".into()),
+            );
+            gateway.source_file_by_key.insert(
+                (
+                    FACTORY_PROJECT.into(),
+                    "factory-name".into(),
+                    "factory-name.spec".into(),
+                ),
+                "Name: factory-name\nVersion: 1.9\n".into(),
+            );
+            run_submitter_in_scope(
+                &mut queue,
+                &gateway,
+                &cfg,
+                Some("default"),
+                &live(),
+                false,
+                (!configured).then_some(&names),
+            )
+            .unwrap();
+            let payloads = gateway.file_forward_payloads.borrow();
+            assert_eq!(payloads.len(), 1);
+            assert_eq!(payloads[0].source_package(), "foo");
+            assert_eq!(payloads[0].target_package(), "factory-name");
+        }
+    }
+
+    #[test]
+    fn later_mapping_auth_failure_preserves_testing_holds_across_restart() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let path = path.to_str().unwrap();
+        let mut queue = Queue::open(path).unwrap();
+        for instance in ["default", "second"] {
+            let mut record = forward_record();
+            record.instance = instance.into();
+            record.signal_snapshot = Some(serde_json::json!({}));
+            queue.reviews_mut().push(record);
+        }
+        queue.save(&live()).unwrap();
+        let mut gateway = FakeObsGateway::new();
+        gateway
+            .by_instance
+            .insert("default".into(), forward_filing_gateway());
+        let mut rejected = forward_filing_gateway();
+        rejected.devel_project = Err(GeectlError::new(ErrorKind::AuthFailed, "401"));
+        gateway.by_instance.insert("second".into(), rejected);
+        let cfg = config(Some(10));
+        let err =
+            run_submitter(&mut queue, &gateway, &cfg, Some("default"), &live(), true).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        assert!(crate::error::auth_rejection_noted());
+        assert!(
+            !gateway.by_instance["default"]
+                .devel_project_calls
+                .borrow()
+                .is_empty()
+        );
+        assert!(
+            gateway
+                .by_instance
+                .values()
+                .all(|g| g.file_forward_payloads().is_empty())
+        );
+        drop(queue);
+
+        let _ = crate::error::take_auth_rejection();
+        gateway
+            .by_instance
+            .insert("second".into(), forward_filing_gateway());
+        let mut queue = Queue::open(path).unwrap();
+        let saved = queue.reviews().to_vec();
+        let report =
+            run_submitter(&mut queue, &gateway, &cfg, Some("default"), &live(), false).unwrap();
+        assert_eq!(report.forwards_filed, 0, "{:?}", report.outcomes);
+        assert_eq!(report.forwards_held, 2);
+        assert_eq!(saved[0].testing_factory_package.as_deref(), Some("foo"));
+        assert!(saved[0].testing_review_fingerprint().is_some());
+        assert!(saved[1].testing_mapping_hold);
+        assert!(saved[1].testing_factory_package.is_none());
+        assert!(
+            gateway
+                .by_instance
+                .values()
+                .all(|g| g.file_forward_payloads().is_empty())
+        );
+    }
+
+    #[test]
+    fn forward_mapping_auth_failure_stops_the_run() {
+        let mut queue = test_queue();
+        let record = forward_record();
+        queue.reviews_mut().push(record.clone());
+        let mut gateway = forward_filing_gateway();
+        gateway.devel_project = Err(GeectlError::new(ErrorKind::AuthFailed, "401"));
+        let err = run_submitter(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            Some("default"),
+            &live(),
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        assert_eq!(queue.reviews(), &[record]);
+        assert!(gateway.file_forward_payloads.borrow().is_empty());
+    }
+
+    #[test]
+    fn testing_destination_and_hold_share_the_first_durable_save() {
+        for fingerprint in [true, false] {
+            let dir = crate::test_support::test_tempdir().unwrap();
+            let path = dir.path().join("queue.json");
+            let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+            let mut record = forward_record();
+            record.signal_snapshot = fingerprint.then(|| serde_json::json!({}));
+            queue.reviews_mut().push(record);
+            queue.save(&live()).unwrap();
+            queue.on_progress = Some(Box::new(move |queue| {
+                let saved = Queue::open_read(queue.path()).unwrap();
+                let record = &saved.reviews()[0];
+                if record.testing_factory_package.is_some() {
+                    assert_eq!(record.testing_held, fingerprint);
+                    assert_eq!(record.testing_hold_refused, !fingerprint);
+                }
+            }));
+            let gateway = forward_filing_gateway();
+            let cfg = config(Some(10));
+            run_submitter(&mut queue, &gateway, &cfg, Some("default"), &live(), true).unwrap();
+            drop(queue);
+            let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+            assert_eq!(
+                queue.reviews()[0].testing_factory_package.as_deref(),
+                Some("foo")
+            );
+            let report =
+                run_submitter(&mut queue, &gateway, &cfg, Some("default"), &live(), false).unwrap();
+            assert_eq!(report.forwards_held, 1);
+            assert!(gateway.file_forward_payloads().is_empty());
+        }
+    }
+
+    #[test]
+    fn failed_testing_save_cannot_leave_a_destination_without_its_hold() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let mut record = forward_record();
+        record.signal_snapshot = Some(serde_json::json!({}));
+        queue.reviews_mut().push(record);
+        queue.save(&live()).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let gateway = forward_filing_gateway();
+        let cfg = config(Some(10));
+        crate::atomic::FAIL_RENAME.set(Some(path.clone()));
+        run_submitter(&mut queue, &gateway, &cfg, Some("default"), &live(), true).unwrap_err();
+        assert!(crate::atomic::FAIL_RENAME.take().is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        // A later daemon save can publish the in-memory state left by a failed write.
+        queue.save(&live()).unwrap();
+        drop(queue);
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let report =
+            run_submitter(&mut queue, &gateway, &cfg, Some("default"), &live(), false).unwrap();
+        assert_eq!(report.forwards_held, 1, "{:?}", report.outcomes);
+        assert!(gateway.file_forward_payloads().is_empty());
+    }
+
+    #[test]
+    fn mapping_read_error_reports_only_the_kind_and_retries_next_pass() {
+        let mut queue = test_queue();
+        let record = forward_record();
+        queue.reviews_mut().push(record.clone());
+        let mut gateway = forward_filing_gateway();
+        gateway.factory_packages_for_devel = Err(GeectlError::new(
+            ErrorKind::NetworkError,
+            "secret upstream detail",
+        ));
+        let run = |queue: &mut Queue, gateway: &FakeObsGateway| {
+            run_submitter(
+                queue,
+                gateway,
+                &config(Some(10)),
+                Some("default"),
+                &live(),
+                false,
+            )
+            .unwrap()
+        };
+        let report = run(&mut queue, &gateway);
+        assert_eq!(report.forwards_skipped, 1);
+        assert_eq!(report.escalated, 0);
+        assert_eq!(
+            report.outcomes[0].reason,
+            "Factory package mapping lookup failed (NetworkError); will retry"
+        );
+        assert_eq!(queue.reviews(), std::slice::from_ref(&record));
+        gateway.factory_packages_for_devel = Ok(Vec::new());
+        assert_eq!(run(&mut queue, &gateway).forwards_filed, 1);
+    }
+
+    #[test]
+    fn testing_mapping_failure_requires_review_after_live_recovery() {
+        for failure in ["missing client", "ambiguous", "lookup error"] {
+            let dir = crate::test_support::test_tempdir().unwrap();
+            let path = dir.path().join("queue.json");
+            let path = path.to_str().unwrap();
+            let mut queue = Queue::open(path).unwrap();
+            let mut record = forward_record();
+            record.signal_snapshot = Some(serde_json::json!({}));
+            queue.reviews_mut().push(record);
+            let mut cfg = config(Some(10));
+            cfg.packages = vec!["alias".into()];
+            let mut gateway = forward_filing_gateway();
+            gateway.devel_project = Ok(None);
+            gateway.devel_project_by_key.insert(
+                "alias".into(),
+                ("devel:languages:python".into(), "foo".into()),
+            );
+            gateway.source_file_by_key.insert(
+                (FACTORY_PROJECT.into(), "alias".into(), "alias.spec".into()),
+                "Name: alias\nVersion: 1.9\n".into(),
+            );
+            gateway.factory_packages_for_devel = match failure {
+                "missing client" => {
+                    gateway
+                        .by_instance
+                        .insert("other".into(), FakeObsGateway::new());
+                    Ok(Vec::new())
+                }
+                "ambiguous" => Ok(vec!["other".into()]),
+                _ => Err(GeectlError::new(
+                    ErrorKind::ServerError,
+                    "temporary lookup error",
+                )),
+            };
+            queue.save(&live()).unwrap();
+            let original = queue.reviews()[0].clone();
+            for (dry, membership) in [
+                (DryRun::new(true), None),
+                (live(), Some(std::collections::BTreeSet::new())),
+            ] {
+                run_submitter_in_scope(
+                    &mut queue,
+                    &gateway,
+                    &cfg,
+                    Some("default"),
+                    &dry,
+                    true,
+                    membership.as_ref(),
+                )
+                .unwrap();
+                assert_eq!(queue.reviews()[0], original);
+            }
+            let run = |queue: &mut Queue, gateway: &FakeObsGateway, testing| {
+                run_submitter(queue, gateway, &cfg, Some("default"), &live(), testing).unwrap()
+            };
+            let report = run(&mut queue, &gateway, true);
+            assert_eq!(report.forwards_evaluated, 0);
+            if failure == "lookup error" {
+                assert_eq!(
+                    report.outcomes[0].reason,
+                    "Factory package mapping lookup failed (ServerError); will retry"
+                );
+            }
+            drop(queue);
+            let mut queue = Queue::open(path).unwrap();
+            let unresolved = queue.reviews()[0].clone();
+            let mut entry = stamped_entry_for("alias");
+            entry.testing_graduated = true;
+            queue.add(entry, DedupChecks::none(), &live()).unwrap();
+            gateway.by_instance.clear();
+            gateway.factory_packages_for_devel = Ok(Vec::new());
+            let report = run(&mut queue, &gateway, false);
+            assert_eq!(report.forwards_held, 1, "{:?}", report.outcomes);
+            assert!(gateway.file_forward_payloads().is_empty());
+            assert!(unresolved.forward_withheld());
+            assert!(unresolved.testing_factory_package.is_none());
+            assert!(unresolved.forward_package().is_none());
+            assert!(unresolved.testing_review_fingerprint().is_none());
+            assert_eq!(run(&mut queue, &gateway, true).forwards_held, 1);
+            drop(queue);
+            let mut queue = Queue::open(path).unwrap();
+            let record = &queue.reviews()[0];
+            assert_eq!(record.forward_package(), Some("alias"));
+            let key = record.testing_review_fingerprint().unwrap();
+            assert!(!record.answers_forward_decision("foo", &key));
+            queue
+                .record_handoff_decision(
+                    "alias",
+                    HandoffDecision::new(&key, "approve", "tom", None, None),
+                    &live(),
+                )
+                .unwrap();
+            assert_eq!(run(&mut queue, &gateway, false).forwards_filed, 1);
+            assert_eq!(gateway.file_forward_payloads()[0].target_package(), "alias");
+            assert!(!queue.reviews()[0].forward_withheld());
+        }
+    }
+
+    #[test]
+    fn ambiguous_forward_mapping_leaves_the_review_untouched() {
+        let mut queue = test_queue();
+        let record = forward_record();
+        queue.reviews_mut().push(record.clone());
+        let mut cfg = config(Some(10));
+        let mut gateway = forward_filing_gateway();
+        for name in ["alias-a", "alias-b"] {
+            gateway
+                .devel_project_by_key
+                .insert(name.into(), ("devel:languages:python".into(), "foo".into()));
+        }
+        for first in ["alias-a", "foo"] {
+            cfg.packages = vec![first.into(), "alias-b".into()];
+            let report =
+                run_submitter(&mut queue, &gateway, &cfg, Some("default"), &live(), false).unwrap();
+            assert!(gateway.file_forward_payloads.borrow().is_empty());
+            assert_eq!(report.forwards_evaluated, 0);
+            assert_eq!(report.forwards_skipped, 1);
+            assert_eq!(
+                report.outcomes[0].reason,
+                "ambiguous Factory package mapping"
+            );
+            assert_eq!(queue.reviews(), std::slice::from_ref(&record));
+        }
+    }
+
+    #[test]
+    fn bare_package_requires_confirmation_over_existing_factory_name() {
+        for (mapped, named) in [(false, false), (true, false), (false, true)] {
+            let mut queue = test_queue();
+            let mut record = forward_record();
+            record.forward_verdict = Some("DUE".into());
+            queue.reviews_mut().push(record);
+            let mut cfg = config(Some(10));
+            cfg.packages = vec!["foo".into()];
+            let mut gateway = forward_filing_gateway();
+            gateway.devel_project =
+                Ok(mapped.then(|| ("devel:languages:python".into(), "foo".into())));
+            if named {
+                let xml = accepted_request_xml().replace(
+                    "target project=\"devel:languages:python\"",
+                    "target project=\"openSUSE:Factory\"",
+                );
+                gateway.show_request = Ok(parse_request(&xml).unwrap());
+            }
+            let report =
+                run_submitter(&mut queue, &gateway, &cfg, Some("default"), &live(), false).unwrap();
+            if !mapped && !named {
+                assert_eq!(report.forwards_filed, 0);
+                assert!(gateway.file_forward_payloads().is_empty());
+                assert_eq!(queue.reviews()[0].forward_verdict.as_deref(), Some("DUE"));
+                continue;
+            }
+            assert_eq!(report.forwards_filed, 1);
+            let payloads = gateway.file_forward_payloads.borrow();
+            assert_eq!(payloads.len(), 1);
+            assert_eq!(payloads[0].source_package(), "foo");
+            assert_eq!(payloads[0].target_package(), "foo");
+        }
+    }
+
+    #[test]
     fn testing_graduated_forward_files_in_testing_mode() {
         // The graduation exemption releases the forward
         // hold like the direct hold — a graduated package's
@@ -8868,6 +10226,70 @@ mod tests {
         assert_eq!(report.outcomes.len(), 1);
         assert_eq!(report.outcomes[0].outcome, "filed");
         assert!(report.outcomes[0].forward);
+    }
+
+    #[test]
+    fn legacy_forward_refusal_survives_reload_and_graduation_until_reviewed() {
+        for destination in ["foo", "alias"] {
+            let dir = crate::test_support::test_tempdir().unwrap();
+            let path = dir.path().join("queue.json");
+            let path = path.to_str().unwrap();
+            let mut queue = Queue::open(path).unwrap();
+            let mut entry = stamped_entry_for(destination);
+            entry.testing_graduated = true;
+            queue.add(entry, DedupChecks::none(), &live()).unwrap();
+            let mut record = forward_record();
+            record.signal_snapshot = Some(serde_json::json!({}));
+            record.testing_held = true;
+            let old = format!("testing-review:{}", record.forward_fingerprint());
+            record.testing_review_decision =
+                Some(HandoffDecision::new(&old, "approve", "tom", None, None));
+            assert!(!record.testing_review_approved());
+            record.testing_review_decision =
+                Some(HandoffDecision::new(&old, "rework", "tom", None, None));
+            queue.reviews_mut().push(record);
+            queue.save(&live()).unwrap();
+            drop(queue);
+            let saved = std::fs::read_to_string(path).unwrap();
+            assert!(saved.contains(&old));
+            assert!(!saved.contains("testing_factory_package"));
+            let mut queue = Queue::open(path).unwrap();
+            let mut gateway = forward_filing_gateway();
+            gateway.devel_project = Ok(None);
+            gateway.devel_project_by_key.insert(
+                destination.into(),
+                ("devel:languages:python".into(), "foo".into()),
+            );
+            gateway.source_file_by_key.insert(
+                (
+                    FACTORY_PROJECT.into(),
+                    destination.into(),
+                    format!("{destination}.spec"),
+                ),
+                format!("Name: {destination}\nVersion: 1.9\n"),
+            );
+            let cfg = config(Some(10));
+            let report =
+                run_submitter(&mut queue, &gateway, &cfg, Some("default"), &live(), true).unwrap();
+            assert_eq!(report.forwards_held, 1);
+            assert!(gateway.file_forward_payloads.borrow().is_empty());
+            drop(queue);
+            let mut queue = Queue::open(path).unwrap();
+            assert!(queue.reviews()[0].testing_review_declined());
+            let current = queue.reviews()[0].testing_review_fingerprint().unwrap();
+            assert_ne!(old, current);
+            queue
+                .record_handoff_decision(
+                    destination,
+                    HandoffDecision::new(&current, "approve", "tom", None, None),
+                    &live(),
+                )
+                .unwrap();
+            assert!(queue.reviews()[0].testing_review_approved());
+            let report =
+                run_submitter(&mut queue, &gateway, &cfg, Some("default"), &live(), false).unwrap();
+            assert_eq!(report.forwards_filed, 1);
+        }
     }
 
     #[test]
@@ -9056,6 +10478,62 @@ mod tests {
             .expect("entry");
         assert!(entry.pending_filing.is_none());
         assert_eq!(entry.status, "escalated");
+    }
+
+    #[test]
+    fn direct_mapping_auth_failure_holds_forwards_across_restart() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let path = path.to_str().unwrap();
+        let mut queue = Queue::open(path).unwrap();
+        let mut entry = stamped_entry();
+        entry.testing_graduated = true;
+        let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
+        queue.add(entry, DedupChecks::none(), &live()).unwrap();
+        record_go_verdict(&mut queue, "foo", &tree, &live());
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &live())
+            .unwrap();
+        let mut record = forward_record();
+        record.signal_snapshot = Some(serde_json::json!({}));
+        let mut refused = record.clone();
+        refused.reference = "obs:1002".into();
+        refused.testing_held = true;
+        refused.bind_testing_destination("foo");
+        let key = refused.testing_review_fingerprint().unwrap();
+        let decision = HandoffDecision::new(&key, "rework", "tom", None, None);
+        refused.testing_review_decision = Some(decision.clone());
+        queue.reviews_mut().push(record);
+        queue.reviews_mut().push(refused);
+        queue.save(&live()).unwrap();
+        let cfg = config(Some(10));
+        let mut gateway = forward_filing_gateway();
+        gateway.factory_packages_for_devel = Err(GeectlError::new(ErrorKind::AuthFailed, "401"));
+        let err =
+            run_submitter(&mut queue, &gateway, &cfg, Some("default"), &live(), true).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        assert_eq!(gateway.devel_project_calls.borrow().as_slice(), ["foo"]);
+        assert_eq!(gateway.factory_packages_for_devel_calls.get(), 1);
+        assert!(gateway.file_forward_payloads().is_empty());
+        drop(queue);
+        let noted = crate::error::take_auth_rejection();
+        let mut queue = Queue::open(path).unwrap();
+        let saved = queue.reviews()[0].clone();
+        let gateway = forward_filing_gateway();
+        let report =
+            run_submitter(&mut queue, &gateway, &cfg, Some("default"), &live(), false).unwrap();
+        assert_eq!(report.forwards_held, 2, "{:?}", report.outcomes);
+        assert!(gateway.file_forward_payloads().is_empty());
+        assert!(noted.is_some());
+        assert!(saved.testing_mapping_hold);
+        assert!(saved.testing_factory_package.is_none());
+        assert!(saved.testing_review_fingerprint().is_none());
+        assert!(queue.reviews()[0].testing_review_fingerprint().is_some());
+        assert_eq!(
+            queue.reviews()[1].testing_review_decision.as_ref(),
+            Some(&decision)
+        );
+        assert!(queue.reviews()[1].testing_review_declined());
     }
 
     #[test]
@@ -10311,6 +11789,10 @@ mod tests {
         assert_eq!(report.escalated, 1);
         assert_eq!(report.outcomes.len(), 1);
         assert_eq!(report.outcomes[0].outcome, "escalated");
+        assert_eq!(
+            queue.reviews()[0].escalation_reason.as_deref(),
+            Some(report.outcomes[0].reason.as_str())
+        );
         assert!(
             report.outcomes[0].forward,
             "the escalation carries the forward marker"
@@ -10509,6 +11991,7 @@ mod tests {
             None,
             &dry,
             false,
+            None,
             &mut report,
         )
         .unwrap();
@@ -10535,6 +12018,7 @@ mod tests {
             None,
             &dry,
             false,
+            None,
             &mut report,
         )
         .unwrap();
@@ -10563,10 +12047,12 @@ mod tests {
             None,
             &dry,
             false,
+            None,
             &mut report,
         )
         .unwrap();
         assert_eq!(report.forwards_evaluated, 0);
+        assert!(gateway.devel_project_calls.borrow().is_empty());
         assert!(
             crate::error::auth_rejection_noted(),
             "the note survives for the pipeline/daemon to trip on"
@@ -10821,6 +12307,152 @@ mod tests {
             .find(|record| record.reference == "obs:1001")
             .expect("record");
         assert_eq!(record.forward_verdict.as_deref(), Some("GONE"));
+    }
+
+    #[test]
+    fn released_testing_hold_diagnoses_moved_devel_without_filing() {
+        for graduated in [false, true] {
+            let mut queue = test_queue();
+            let mut record = forward_record();
+            record.signal_snapshot = Some(serde_json::json!({}));
+            queue.reviews_mut().push(record);
+            let mut gateway = forward_filing_gateway();
+            let run = |queue: &mut Queue, gateway: &FakeObsGateway, testing| {
+                run_submitter(
+                    queue,
+                    gateway,
+                    &config(Some(10)),
+                    Some("default"),
+                    &live(),
+                    testing,
+                )
+                .unwrap()
+            };
+            assert_eq!(run(&mut queue, &gateway, true).forwards_held, 1);
+            assert!(!queue.reviews()[0].testing_mapping_hold);
+            gateway.devel_project = Ok(Some(("other".into(), "foo".into())));
+            assert_eq!(run(&mut queue, &gateway, false).forwards_held, 1);
+            if graduated {
+                let mut entry = stamped_entry();
+                entry.testing_graduated = true;
+                queue.add(entry, DedupChecks::none(), &live()).unwrap();
+            } else {
+                let key = queue.reviews()[0].testing_review_fingerprint().unwrap();
+                queue
+                    .record_handoff_decision(
+                        "foo",
+                        HandoffDecision::new(&key, "approve", "tom", None, None),
+                        &live(),
+                    )
+                    .unwrap();
+            }
+            assert_eq!(run(&mut queue, &gateway, false).forwards_evaluated, 1);
+            assert_eq!(
+                queue.reviews()[0].forward_verdict.as_deref(),
+                Some("WRONG-DEVEL")
+            );
+            assert!(gateway.file_forward_payloads().is_empty());
+        }
+    }
+
+    #[test]
+    fn testing_wrong_devel_becomes_reviewable_but_cannot_file() {
+        let mut queue = test_queue();
+        let mut record = forward_record();
+        record.signal_snapshot = Some(serde_json::json!({}));
+        queue.reviews_mut().push(record);
+        let mut gateway = forward_filing_gateway();
+        gateway.devel_project = Ok(Some(("devel:languages:python".into(), "bar".into())));
+        let run = |queue: &mut Queue, testing| {
+            run_submitter(
+                queue,
+                &gateway,
+                &config(Some(10)),
+                Some("default"),
+                &live(),
+                testing,
+            )
+            .unwrap()
+        };
+        assert_eq!(run(&mut queue, true).forwards_skipped, 1);
+        assert!(queue.reviews()[0].testing_mapping_hold);
+        assert!(queue.reviews()[0].testing_review_fingerprint().is_none());
+        assert_eq!(run(&mut queue, false).forwards_held, 1);
+        let key = queue.reviews()[0].testing_review_fingerprint().unwrap();
+        queue
+            .record_handoff_decision(
+                "foo",
+                HandoffDecision::new(&key, "decline", "tom", None, None),
+                &live(),
+            )
+            .unwrap();
+        assert_eq!(run(&mut queue, false).forwards_held, 1);
+        assert!(queue.reviews()[0].testing_review_declined());
+        queue
+            .record_handoff_decision(
+                "foo",
+                HandoffDecision::new(&key, "approve", "tom", None, None),
+                &live(),
+            )
+            .unwrap();
+        assert_eq!(run(&mut queue, false).forwards_evaluated, 1);
+        assert_eq!(
+            queue.reviews()[0].forward_verdict.as_deref(),
+            Some("WRONG-DEVEL")
+        );
+        assert!(gateway.file_forward_payloads().is_empty());
+    }
+
+    #[test]
+    fn filed_approval_survives_mapping_retry_only_for_the_same_work() {
+        let mut queue = test_queue();
+        let mut record = forward_record();
+        record.signal_snapshot = Some(serde_json::json!({}));
+        queue.reviews_mut().push(record);
+        let mut gateway = forward_filing_gateway();
+        let run = |queue: &mut Queue, gateway: &FakeObsGateway, testing| {
+            run_submitter(
+                queue,
+                gateway,
+                &config(Some(10)),
+                Some("default"),
+                &live(),
+                testing,
+            )
+            .unwrap()
+        };
+        assert_eq!(run(&mut queue, &gateway, true).forwards_held, 1);
+        let key = queue.reviews()[0].testing_review_fingerprint().unwrap();
+        queue
+            .record_handoff_decision(
+                "foo",
+                HandoffDecision::new(&key, "approve", "tom", None, None),
+                &live(),
+            )
+            .unwrap();
+        assert_eq!(run(&mut queue, &gateway, false).forwards_filed, 1);
+        assert!(!queue.reviews()[0].forward_withheld());
+        assert!(queue.reviews()[0].cooldown_until.is_some());
+        queue.reviews_mut()[0].cooldown_until = Some("1".into());
+        gateway.factory_packages_for_devel =
+            Err(GeectlError::new(ErrorKind::NetworkError, "offline"));
+        assert_eq!(run(&mut queue, &gateway, true).forwards_skipped, 1);
+        assert!(queue.reviews()[0].testing_mapping_hold);
+        assert!(queue.reviews()[0].forward_package().is_none());
+        assert!(!queue.reviews()[0].testing_review_approved());
+        gateway.factory_packages_for_devel = Ok(Vec::new());
+        assert_eq!(run(&mut queue, &gateway, true).forwards_held, 1);
+        let record = &queue.reviews()[0];
+        assert_eq!(record.testing_review_fingerprint().as_ref(), Some(&key));
+        assert!(record.testing_review_approved());
+        queue.reviews_mut()[0]
+            .binding
+            .as_mut()
+            .unwrap()
+            .source_commit = Some("2".into());
+        assert!(!queue.reviews()[0].testing_review_approved());
+        assert_eq!(run(&mut queue, &gateway, false).forwards_held, 1);
+        assert_eq!(gateway.file_forward_payloads().len(), 1);
     }
 
     #[test]
@@ -11270,6 +12902,8 @@ mod tests {
         let mut queue = test_queue();
         queue.reviews_mut().push(forward_record());
         let candidate = ForwardCandidate {
+            factory_package: "foo".into(),
+            mapping: MappingCheck::Unconfirmed,
             instance: "default".to_string(),
             reference: "obs:1001".to_string(),
             package: "foo".to_string(),
@@ -11520,6 +13154,342 @@ mod tests {
         assert!(report.outcomes[0].forward);
     }
 
+    fn cap_stopped_alias(queue: &mut Queue) -> (FakeObsGateway, Config) {
+        let mut record = forward_record();
+        record.instance = "production".into();
+        record.signal_snapshot = Some(serde_json::json!({}));
+        queue.reviews_mut().push(record);
+        let mut client = forward_filing_gateway();
+        client.devel_project = Ok(None);
+        client.devel_project_by_key.insert(
+            "alias".into(),
+            ("devel:languages:python".into(), "foo".into()),
+        );
+        client.source_file_by_key.insert(
+            (FACTORY_PROJECT.into(), "alias".into(), "alias.spec".into()),
+            "Name: alias\nVersion: 1.9\n".into(),
+        );
+        let mut gateway = FakeObsGateway::new();
+        gateway.by_instance.insert("production".into(), client);
+        let mut cfg = config(Some(0));
+        cfg.watch_all_packages = true;
+        let report = run_submitter(queue, &gateway, &cfg, Some("default"), &live(), false).unwrap();
+        assert_eq!(report.forwards_cap_stopped, 1);
+        cfg.daily_sr_cap = Some(10);
+        (gateway, cfg)
+    }
+
+    #[test]
+    fn excluded_cap_stopped_alias_cannot_hide_a_new_destination_during_client_loss() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let path = path.to_str().unwrap();
+        let mut queue = Queue::open(path).unwrap();
+        let (mut gateway, mut cfg) = cap_stopped_alias(&mut queue);
+        let mut client = gateway.by_instance.remove("production").unwrap();
+        cfg.exclusions.push("alias".into());
+        let cached = queue.reviews()[0].clone();
+        assert_eq!(cached.forward_factory_package.as_deref(), Some("alias"));
+        assert_eq!(cached.forward_verdict.as_deref(), Some("DUE"));
+        let excluded = std::collections::BTreeSet::from(["alias".to_string()]);
+        run_submitter_in_scope(
+            &mut queue,
+            &gateway,
+            &cfg,
+            Some("default"),
+            &live(),
+            true,
+            Some(&excluded),
+        )
+        .unwrap();
+        assert_eq!(queue.reviews()[0], cached);
+
+        for testing in [true, false] {
+            let report = run_submitter(
+                &mut queue,
+                &gateway,
+                &cfg,
+                Some("default"),
+                &live(),
+                testing,
+            )
+            .unwrap();
+            assert_eq!(report.escalated, 0);
+            assert_eq!(report.forwards_evaluated, 0);
+            drop(queue);
+            queue = Queue::open(path).unwrap();
+        }
+        let unresolved = queue.reviews()[0].clone();
+        let mapping = client.devel_project_by_key.remove("alias").unwrap();
+        client
+            .devel_project_by_key
+            .insert("replacement".into(), mapping);
+        client.source_file_by_key.insert(
+            (
+                FACTORY_PROJECT.into(),
+                "replacement".into(),
+                "replacement.spec".into(),
+            ),
+            "Name: replacement\nVersion: 1.9\n".into(),
+        );
+        gateway.by_instance.insert("production".into(), client);
+        let report =
+            run_submitter(&mut queue, &gateway, &cfg, Some("default"), &live(), false).unwrap();
+        assert_eq!(report.forwards_held, 1, "{:?}", report.outcomes);
+        assert!(
+            gateway.by_instance["production"]
+                .file_forward_payloads()
+                .is_empty()
+        );
+        assert!(unresolved.testing_mapping_hold);
+        assert_eq!(
+            unresolved.forward_factory_package,
+            cached.forward_factory_package
+        );
+        assert!(unresolved.testing_factory_package.is_none());
+        assert!(unresolved.testing_review_fingerprint().is_none());
+        let record = &queue.reviews()[0];
+        let key = record.testing_review_fingerprint().unwrap();
+        assert!(!record.answers_forward_decision("alias", &key));
+        queue
+            .record_handoff_decision(
+                "replacement",
+                HandoffDecision::new(&key, "approve", "tom", None, None),
+                &live(),
+            )
+            .unwrap();
+        let report =
+            run_submitter(&mut queue, &gateway, &cfg, Some("default"), &live(), false).unwrap();
+        assert_eq!(report.forwards_filed, 1);
+        assert_eq!(
+            gateway.by_instance["production"].file_forward_payloads()[0].target_package(),
+            "replacement"
+        );
+    }
+
+    #[test]
+    fn testing_basename_supersedes_cap_held_alias_when_client_is_missing() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let path = path.to_str().unwrap();
+        let mut queue = Queue::open(path).unwrap();
+        let (mut gateway, mut cfg) = cap_stopped_alias(&mut queue);
+        let client = gateway.by_instance.get_mut("production").unwrap();
+        let mapping = client.devel_project_by_key.remove("alias").unwrap();
+        client.devel_project_by_key.insert("foo".into(), mapping);
+        let report =
+            run_submitter(&mut queue, &gateway, &cfg, Some("default"), &live(), true).unwrap();
+        assert_eq!(report.forwards_held, 1);
+        drop(queue);
+        let client = gateway.by_instance.remove("production").unwrap();
+        let mut queue = Queue::open(path).unwrap();
+        let held = queue.reviews()[0].clone();
+        assert_eq!(held.forward_factory_package.as_deref(), Some("alias"));
+        cfg.exclusions.push("alias".into());
+        let report =
+            run_submitter(&mut queue, &gateway, &cfg, Some("default"), &live(), false).unwrap();
+        assert_eq!(report.escalated, 0);
+        assert_eq!(report.forwards_skipped, 1);
+        assert_eq!(held.testing_factory_package.as_deref(), Some("foo"));
+        cfg.exclusions.clear();
+        for (name, skipped) in [("alias", 0), ("foo", 1)] {
+            let names = std::collections::BTreeSet::from([name.to_string()]);
+            let report = run_submitter_in_scope(
+                &mut queue,
+                &gateway,
+                &cfg,
+                Some("default"),
+                &live(),
+                false,
+                Some(&names),
+            )
+            .unwrap();
+            assert_eq!(report.escalated, 0);
+            assert_eq!(report.forwards_skipped, skipped);
+            assert_eq!(queue.reviews()[0], held);
+        }
+        gateway.by_instance.insert("production".into(), client);
+        let report =
+            run_submitter(&mut queue, &gateway, &cfg, Some("default"), &live(), false).unwrap();
+        assert_eq!(report.forwards_held, 1);
+        assert!(
+            gateway.by_instance["production"]
+                .file_forward_payloads()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn excluded_cap_held_alias_waits_for_client_and_scope_without_escalating() {
+        check_excluded_cap_held_alias(false);
+    }
+
+    #[test]
+    fn graduated_forward_defers_on_the_later_cap_held_alias_without_a_client() {
+        check_excluded_cap_held_alias(true);
+    }
+
+    fn check_excluded_cap_held_alias(graduated: bool) {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let path = path.to_str().unwrap();
+        let mut queue = Queue::open(path).unwrap();
+        let mut record = forward_record();
+        record.instance = "production".into();
+        queue.reviews_mut().push(record);
+        let mut client = forward_filing_gateway();
+        client.devel_project = Ok(None);
+        let initial = if graduated { "old-alias" } else { "alias" };
+        client.devel_project_by_key.insert(
+            initial.into(),
+            ("devel:languages:python".into(), "foo".into()),
+        );
+        client.source_file_by_key.insert(
+            (FACTORY_PROJECT.into(), "alias".into(), "alias.spec".into()),
+            "Name: alias\nVersion: 1.9\n".into(),
+        );
+        let mut gateway = FakeObsGateway::new();
+        gateway.by_instance.insert("production".into(), client);
+        let mut cfg = config(Some(0));
+        cfg.watch_all_packages = true;
+        if graduated {
+            let mut entry = stamped_entry_for("old-alias");
+            entry.instance = "production".into();
+            entry.testing_graduated = true;
+            queue.add(entry, DedupChecks::none(), &live()).unwrap();
+            let client = gateway.by_instance.get_mut("production").unwrap();
+            client.source_file_by_key.insert(
+                (
+                    FACTORY_PROJECT.into(),
+                    "old-alias".into(),
+                    "old-alias.spec".into(),
+                ),
+                "Name: old-alias\nVersion: 1.9\n".into(),
+            );
+            let report =
+                run_submitter(&mut queue, &gateway, &cfg, Some("default"), &live(), true).unwrap();
+            assert_eq!(report.forwards_cap_stopped, 1);
+            assert!(!queue.reviews()[0].forward_withheld());
+            let client = gateway.by_instance.get_mut("production").unwrap();
+            let mapping = client.devel_project_by_key.remove(initial).unwrap();
+            client.devel_project_by_key.insert("alias".into(), mapping);
+        }
+        let report =
+            run_submitter(&mut queue, &gateway, &cfg, Some("default"), &live(), false).unwrap();
+        assert_eq!(report.forwards_cap_stopped, 1);
+        drop(queue);
+
+        cfg.daily_sr_cap = Some(10);
+        cfg.exclusions.push("alias".into());
+        let client = gateway.by_instance.remove("production").unwrap();
+        let mut queue = Queue::open(path).unwrap();
+        let deferred = queue.reviews()[0].clone();
+        assert_eq!(deferred.forward_verdict.as_deref(), Some("DUE"));
+        assert_eq!(deferred.forward_factory_package.as_deref(), Some("alias"));
+        assert_eq!(
+            deferred.testing_factory_package.as_deref(),
+            graduated.then_some("old-alias")
+        );
+        assert!(!deferred.forward_withheld());
+        queue.set_notifier(crate::notify::Notifier::with_urls(
+            Some("https://discord.example/hook".into()),
+            None,
+            std::sync::Arc::new(crate::http::FakeHttpClient::new()),
+        ));
+        let report =
+            run_submitter(&mut queue, &gateway, &cfg, Some("default"), &live(), false).unwrap();
+        assert_eq!(report.escalated, 0);
+        assert_eq!(report.forwards_evaluated, 0);
+        assert_eq!(queue.notifier().pending_len(), 0);
+        assert_eq!(queue.reviews()[0], deferred);
+        drop(queue);
+
+        gateway.by_instance.insert("production".into(), client);
+        let mut queue = Queue::open(path).unwrap();
+        assert_eq!(queue.reviews()[0], deferred);
+        cfg.exclusions.clear();
+        let report =
+            run_submitter(&mut queue, &gateway, &cfg, Some("default"), &live(), false).unwrap();
+        assert_eq!(report.forwards_filed, 1);
+        let payloads = gateway.by_instance["production"]
+            .file_forward_payloads
+            .borrow();
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0].target_package(), "alias");
+    }
+
+    #[test]
+    fn cap_held_forward_keeps_its_factory_destination_after_exclusion() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let path = path.to_str().unwrap();
+        let mut queue = Queue::open(path).unwrap();
+        queue.reviews_mut().push(forward_record());
+        let mut gateway = forward_filing_gateway();
+        gateway.devel_project = Ok(None);
+        gateway.devel_project_by_key.insert(
+            "alias".into(),
+            ("devel:languages:python".into(), "foo".into()),
+        );
+        gateway.source_file_by_key.insert(
+            (FACTORY_PROJECT.into(), "alias".into(), "alias.spec".into()),
+            "Name: alias\nVersion: 1.9\n".into(),
+        );
+        let mut cfg = config(Some(0));
+        cfg.watch_all_packages = true;
+        let report =
+            run_submitter(&mut queue, &gateway, &cfg, Some("default"), &live(), false).unwrap();
+        assert_eq!(report.forwards_cap_stopped, 1);
+        drop(queue);
+        let mut queue = Queue::open(path).unwrap();
+        cfg.exclusions.push("alias".into());
+        let report =
+            run_submitter(&mut queue, &gateway, &cfg, Some("default"), &live(), false).unwrap();
+        assert_eq!(report.forwards_evaluated, 0);
+        let record = &queue.reviews()[0];
+        assert_eq!(record.forward_verdict.as_deref(), Some("DUE"));
+        assert_eq!(record.forward_factory_package.as_deref(), Some("alias"));
+        assert!(record.testing_factory_package.is_none());
+        drop(queue);
+
+        cfg.daily_sr_cap = Some(10);
+        gateway.devel_project_by_key.clear();
+        for _ in 0..3 {
+            let mut queue = Queue::open(path).unwrap();
+            let report =
+                run_submitter(&mut queue, &gateway, &cfg, Some("default"), &live(), false).unwrap();
+            assert!(gateway.file_forward_payloads.borrow().is_empty());
+            assert_eq!(report.forwards_evaluated, 0);
+            assert_eq!(report.forwards_skipped, 1);
+            assert_eq!(
+                queue.reviews()[0].forward_factory_package.as_deref(),
+                Some("alias")
+            );
+            queue.save(&live()).unwrap();
+        }
+
+        // A fresh mapping can prove either a rename or a return to the devel name.
+        for name in ["replacement", "foo"] {
+            let copy = dir.path().join(format!("{name}.json"));
+            std::fs::copy(path, &copy).unwrap();
+            let mut queue = Queue::open(copy.to_str().unwrap()).unwrap();
+            gateway.devel_project_by_key.clear();
+            gateway
+                .devel_project_by_key
+                .insert(name.into(), ("devel:languages:python".into(), "foo".into()));
+            gateway.source_file_by_key.insert(
+                (FACTORY_PROJECT.into(), name.into(), format!("{name}.spec")),
+                format!("Name: {name}\nVersion: 1.9\n"),
+            );
+            let report =
+                run_submitter(&mut queue, &gateway, &cfg, Some("default"), &live(), false).unwrap();
+            assert_eq!(report.forwards_filed, 1);
+            let payloads = gateway.file_forward_payloads.take();
+            assert_eq!(payloads.len(), 1);
+            assert_eq!(payloads[0].target_package(), name);
+        }
+    }
+
     #[test]
     fn forward_filings_count_toward_the_daily_cap() {
         let _clock = crate::observer::PinnedToday::pin();
@@ -11670,6 +13640,8 @@ mod tests {
         assert!(queue.reserve_sr_slot(Some(1), &entry));
         let gateway = forward_gateway();
         let candidate = ForwardCandidate {
+            factory_package: "foo".into(),
+            mapping: MappingCheck::Unconfirmed,
             instance: "default".to_string(),
             reference: "obs:1001".to_string(),
             package: "foo".to_string(),
@@ -11736,6 +13708,8 @@ mod tests {
         );
         gateway.source_file_failures = std::cell::RefCell::new(1);
         let candidate = ForwardCandidate {
+            factory_package: "foo".into(),
+            mapping: MappingCheck::Unconfirmed,
             instance: "default".to_string(),
             reference: "obs:1001".to_string(),
             package: "foo".to_string(),
@@ -11953,6 +13927,42 @@ mod tests {
     }
 
     #[test]
+    fn unrelated_alias_forward_never_strands_a_direct_filing() {
+        for (excluded, ambiguous) in [(false, false), (true, false), (false, true)] {
+            let mut queue = test_queue();
+            let tree = add_stamped_entry(&mut queue);
+            queue
+                .record_pending_filing("foo", submit_filing(tree), &live())
+                .unwrap();
+            queue.reviews_mut().push(forward_record());
+            let mut gateway = forward_filing_gateway();
+            gateway.file_submit = Ok(Some(("1400002".into(), Vec::new())));
+            gateway.devel_project = Ok(None);
+            let source = ("devel:languages:python".into(), "foo".into());
+            gateway
+                .devel_project_by_key
+                .insert("alias".into(), source.clone());
+            if ambiguous {
+                gateway
+                    .devel_project_by_key
+                    .insert("another".into(), source);
+            }
+            gateway.source_file_by_key.insert(
+                (FACTORY_PROJECT.into(), "alias".into(), "alias.spec".into()),
+                "Name: alias\nVersion: 1.9\n".into(),
+            );
+            let mut cfg = config(Some(10));
+            if excluded {
+                cfg.exclusions.push("alias".into());
+            }
+            let report =
+                run_submitter(&mut queue, &gateway, &cfg, Some("default"), &live(), false).unwrap();
+            assert_eq!(report.direct_filed, 1, "{:?}", report.outcomes);
+            assert_eq!(report.forwards_filed, usize::from(!excluded && !ambiguous));
+        }
+    }
+
+    #[test]
     fn direct_blocked_when_forward_becomes_due_in_the_same_run() {
         // The stranded-forward gate reads the recorded verdict, and
         // DUE verdicts are recorded only by the forward evaluation
@@ -12063,10 +14073,11 @@ mod tests {
             queue.reviews_mut().push(record);
         }
         let mut gateway = forward_gateway();
-        gateway.devel_project = Ok(Some((
-            "devel:languages:python".to_string(),
-            "bar".to_string(),
-        )));
+        gateway.devel_project = Ok(None);
+        gateway.devel_project_by_key.insert(
+            "foo".into(),
+            ("devel:languages:python".into(), "bar".into()),
+        );
         gateway.owners = Ok(vec![Owner {
             root_project: "devel:languages:python".to_string(),
             project: "devel:languages:python".to_string(),
@@ -12082,10 +14093,10 @@ mod tests {
         gateway.source_file_by_key.insert(
             (
                 "openSUSE:Factory".to_string(),
-                "bar".to_string(),
-                "bar.spec".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
             ),
-            "Name: bar\nVersion: 1.9\n".to_string(),
+            "Name: foo\nVersion: 1.9\n".to_string(),
         );
         gateway.source_file_by_key.insert(
             (
@@ -12106,19 +14117,27 @@ mod tests {
         );
         gateway.file_submit = Ok(Some(("1400002".to_string(), Vec::new())));
         gateway.file_forward = Ok(Some(("1400001".to_string(), Vec::new())));
-        let report = run_submitter(
+        let mut cfg = config(Some(10));
+        cfg.packages = vec!["foo".into()];
+        let names = std::collections::BTreeSet::from(["foo".to_string()]);
+        let report = run_submitter_in_scope(
             &mut queue,
             &gateway,
-            &config(Some(10)),
+            &cfg,
             Some("default"),
             &dry,
             false,
+            Some(&names),
         )
         .expect("submitter run");
         assert_eq!(report.direct_filed, 0);
         assert_eq!(report.direct_skipped, 1);
         assert_eq!(report.forwards_evaluated, 1);
         assert_eq!(report.forwards_filed, 1);
+        assert_eq!(
+            gateway.file_forward_payloads.borrow()[0].target_package(),
+            "foo"
+        );
         let entry = queue
             .entries()
             .iter()
@@ -12162,10 +14181,11 @@ mod tests {
             queue.reviews_mut().push(record);
         }
         let mut gateway = forward_gateway();
-        gateway.devel_project = Ok(Some((
-            "devel:languages:python".to_string(),
-            "bar".to_string(),
-        )));
+        gateway.devel_project = Err(GeectlError::new(ErrorKind::NotFound, "404"));
+        gateway.devel_project_by_key.insert(
+            "foo".into(),
+            ("devel:languages:python".into(), "bar".into()),
+        );
         gateway.owners = Ok(vec![
             Owner {
                 root_project: "devel:languages:python".to_string(),
@@ -12222,7 +14242,7 @@ mod tests {
                 "bar".to_string(),
                 "bar.spec".to_string(),
             ),
-            "Name: bar\nVersion: 2.0\n".to_string(),
+            "Name: bar\nVersion: 2.1\n".to_string(),
         );
         gateway.source_file_by_key.insert(
             (
@@ -12235,19 +14255,19 @@ mod tests {
         );
         gateway.file_submit = Ok(Some(("1400002".to_string(), Vec::new())));
         gateway.file_forward = Ok(Some(("1400001".to_string(), Vec::new())));
-        let report = run_submitter(
-            &mut queue,
-            &gateway,
-            &config(Some(10)),
-            Some("default"),
-            &dry,
-            false,
-        )
-        .expect("submitter run");
+        let mut cfg = config(Some(10));
+        cfg.packages = vec!["foo".into()];
+        let report = run_submitter(&mut queue, &gateway, &cfg, Some("default"), &dry, false)
+            .expect("submitter run");
         assert_eq!(report.direct_filed, 0);
         assert_eq!(report.direct_skipped, 1);
-        assert_eq!(report.forwards_evaluated, 2);
+        assert_eq!(report.forwards_evaluated, 1);
+        assert_eq!(report.forwards_skipped, 1);
         assert_eq!(report.forwards_filed, 1);
+        let payloads = gateway.file_forward_payloads.borrow();
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0].source_package(), "bar");
+        assert_eq!(payloads[0].target_package(), "foo");
         let entry = queue
             .entries()
             .iter()
@@ -12266,7 +14286,7 @@ mod tests {
             .iter()
             .find(|record| record.reference == "obs:1001")
             .expect("record");
-        assert_eq!(record.forward_verdict.as_deref(), Some("WRONG-DEVEL"));
+        assert_eq!(record.forward_verdict, None);
     }
 
     #[test]
