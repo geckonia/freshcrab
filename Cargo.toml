@@ -119,10 +119,9 @@ regex = "1"
 # tree, so this adds no new crate to the lock.
 arc-swap = "1"
 # The OBS library: the Factory reads, the devel lookup, the open-SR
-# check, and SR filing all come from geectl.
-# Tracks geectl main, not a release: the changelog expected-refs API
-# (validate_with_expected_refs) the daemon wires here is unreleased
-geectl = { git = "https://github.com/geckonia/geectl", branch = "main" }
+# check, and SR filing all come from geectl, including the changelog
+# expected-refs API (validate_with_expected_refs).
+geectl = "0.4.1"
 # CLI parsing (derive): the flags, --help and --version.
 clap = { version = "4", features = ["derive"] }
 # Generator-only: man pages and shell completions (feature gen).
