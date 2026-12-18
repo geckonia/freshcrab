@@ -1095,8 +1095,20 @@ human, the refused accept does not.
 
 ## Tools in the container
 
-All worker tools are the distro versions, installed with zypper from
-the openSUSE repos — nothing is built from source. The agent invokes
+geectl, rpmcrab and spec-cleaner are pinned to defined versions in
+the Dockerfile (geectl from crates.io, spec-cleaner from PyPI,
+rpmcrab built `--locked` from its pinned release commit as an
+interim mechanism — crates.io still carries only 0.1.0, so this is
+not yet a crates.io pin), so distro rebuilds cannot silently change
+the validator tool versions. The image as a whole is not frozen: its
+Tumbleweed base and distro runtime libraries still float, and
+spec-cleaner's rpm-matching dependencies (python-rpm-spec and the
+rpm Python bindings) are deliberately distro-sourced so they match
+the image's rpm. Upgrading one is a deliberate
+pin bump in a PR (rpmcrab version + SHA until it is on crates.io);
+the image build asserts the exact pinned versions. The remaining tools
+(bugwarden, opencode, open-code-review) are distro versions,
+installed with zypper from the openSUSE repos. The agent invokes
 them by name:
 
 | Tool | What it is | How the agent invokes it |
@@ -1114,7 +1126,8 @@ time from tag v4.7.1 of openSUSE/openSUSE-packaging-skill (see the
 `ARG PACKAGING_SKILL_TAG` / `ARG PACKAGING_SKILL_SHA` in the Dockerfile —
 the build verifies the clone matches the pinned SHA, so a tag that moves
 fails the build) and copied into the image.
-They are the only thing in the image that is not a distro package.
+Apart from the pinned validator tools, they are the only thing in
+the image that is not a distro package.
 The tag is bumped by the weekly skill-tag-bump workflow
 (`.github/workflows/skill-tag-bump.yml`), which opens a PR when a new
 tag is released — Dependabot's docker ecosystem tracks FROM image
@@ -1132,28 +1145,37 @@ podman build -t localhost/freshcrab-worker:latest -f Dockerfile .
 
 That is the tag the `agent: container_image` config points at. The
 image carries every tool in the table above, and the build verifies
-the inventory: each of the seven tools must be present (smoke tests
-only), and six of them — `opencode`, `ocr`, `freshcrab`, `rpmcrab`,
-`spec-cleaner`, `geectl` — must answer `--version`, or the build fails. No tool is pinned
-to a version: the image installs whatever Tumbleweed currently carries,
-because a pinned version that leaves Tumbleweed fails the build.
-The resolved `opencode` and `ocr` versions are recorded in the image
+the executable inventory separately from that table: `rpmcrab`,
+`spec-cleaner`, `geectl`, `bugwarden`, `ocr`, `opencode`, `freshcrab`
+and `git` must be present; six of them — `opencode`, `ocr`,
+`freshcrab`, `rpmcrab`, `spec-cleaner`, `geectl` — must answer
+`--version`; the pinned three must answer with exactly the pinned
+version; `geectl --help` and `rpmcrab --help` must succeed; and
+spec-cleaner must clean a real smoke spec in full mode
+(`-i --remove-groups --suse-copyright`) using the distro
+python-rpm-spec and rpm Python bindings from system site-packages,
+with the bindings version equal to the distro rpm version, or the
+build fails. The unpinned
+distro tools install whatever Tumbleweed currently carries, because
+a pinned distro version that leaves Tumbleweed fails the build.
+The resolved tool versions are recorded in the image
 at `/usr/share/doc/freshcrab/worker-tool-versions.txt` (written by
 the build's smoke-test step), so a later regression is traceable
 without rebuilding to inspect.
 
-`opencode` and `ocr` are distro packages, like the rest of the worker
-tooling; only the packaging-skill docs are fetched from outside the
-distro.
+`opencode`, `ocr` and `bugwarden` are distro packages, as are
+spec-cleaner's rpm-matching dependencies; the pinned validator tool
+code and the packaging-skill docs come from outside the distro.
 
 The opencode provider credential is NOT in the image: it is
 injected at run time via environment, like the OBS credentials
 (see Credentials below); the image never carries key material.
 
-To re-check the inventory of a built image without rebuilding:
+To re-check the inventory of a built image without rebuilding
+(compare the three pinned versions against the Dockerfile pins):
 
 ```sh
-podman run --rm --entrypoint sh localhost/freshcrab-worker:latest -c 'for tool in rpmcrab spec-cleaner geectl bugwarden ocr opencode freshcrab; do command -v "$tool" >/dev/null || { echo "$tool missing" >&2; exit 1; }; done; opencode --version || { echo "opencode --version failed" >&2; exit 1; }; ocr --version || { echo "ocr --version failed" >&2; exit 1; }; freshcrab --version || { echo "freshcrab --version failed" >&2; exit 1; }; cat /usr/share/doc/freshcrab/worker-tool-versions.txt'
+podman run --rm --entrypoint sh localhost/freshcrab-worker:latest -c 'for tool in rpmcrab spec-cleaner geectl bugwarden ocr opencode freshcrab git; do command -v "$tool" >/dev/null || { echo "$tool missing" >&2; exit 1; }; done; geectl --version; rpmcrab --version; spec-cleaner --version; cat /usr/share/doc/freshcrab/worker-tool-versions.txt'
 ```
 
 ## Credentials

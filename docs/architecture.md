@@ -1205,8 +1205,9 @@ every value is labelled store-read.
 
 ```
 config.yaml            broad defaults; exclusions; package overrides; concurrency; SR cap; kill switch; planner schedule; observer budgets
-Dockerfile             multi-stage: build the static binary, then a minimal
-                       image with the binary + distro worker tools
+Dockerfile             multi-stage: build the static binary and the pinned
+                       validator tools, then a minimal image with them
+                       plus the distro worker tools
 .github/workflows/
   test.yml             cargo test on every PR
 src/

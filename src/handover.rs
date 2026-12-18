@@ -6665,7 +6665,7 @@ always `null`
         // heading, leaving the container Tools section behind.
         // (The mention line itself is base-brief prose before
         // the section, so it survives — only the section goes.)
-        assert!(!rendered.contains("All tools are the distro versions"));
+        assert!(!rendered.contains("pinned to defined versions"));
         assert!(rendered.contains("Hand the filing over — you never file in this run"));
     }
 
@@ -6699,7 +6699,7 @@ always `null`
         // heading, leaving the container Tools section behind.
         // (The mention line itself is base-brief prose before
         // the section, so it survives — only the section goes.)
-        assert!(!rendered.contains("All tools are the distro versions"));
+        assert!(!rendered.contains("pinned to defined versions"));
         assert!(rendered.contains("Hand the filing over — you never file in this run"));
     }
 

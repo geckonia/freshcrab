@@ -7,8 +7,9 @@ submitter agent run — you never file in this run. A human reviews only on exce
 
 ## Tools in the container
 
-All tools are the distro versions, installed with zypper from the
-openSUSE repos. Invoke them by name; do not build them from source.
+geectl, rpmcrab and spec-cleaner are pinned to defined versions
+(see the Dockerfile pins); the other tools are distro versions.
+Invoke them by name; do not build them from source.
 
 - `rpmcrab` — the linter. Run it over the built RPMs: `rpmcrab <rpm>`.
   Target: 0 errors / 0 warnings.
@@ -85,8 +86,8 @@ step in that record, with its decision applied, instead of starting cold.
    version, set `Version:` to it, and add exactly ONE new `.changes`
    entry describing the version update (author: the operator's configured packager identity). If the upstream tarball moved or the source
    URL changed, update `Source:` / `URL:` to match.
-3. **Clean the spec.** Run spec-cleaner in full mode (the distro
-   version) as the final step. If its output is wrong, fix spec-cleaner
+3. **Clean the spec.** Run spec-cleaner in full mode as the final
+   step. If its output is wrong, fix spec-cleaner
    — never hand-pick parts of its diff.
 4. **Build in OBS.** Build with `geectl local-build build`, commit with
    `geectl commit`, and wait for the server build.

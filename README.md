@@ -134,8 +134,16 @@ them too (the OBS API accepts HTTP Basic auth).
 
 ## Tools in the container
 
-All worker tools are the distro versions, installed with zypper from the
-openSUSE repos — nothing is built from source:
+geectl, rpmcrab and spec-cleaner are pinned to defined versions in
+the Dockerfile (crates.io / interim release commit / PyPI — see the pins and
+rationale there and in `docs/runbook.md`), so distro rebuilds cannot
+silently change the validator tool versions. The image as a whole is
+not frozen: its Tumbleweed base and distro runtime libraries still
+float, and spec-cleaner's rpm-matching dependencies
+(python-rpm-spec and the rpm Python bindings) are deliberately
+distro-sourced so they match the image's rpm. The remaining worker
+tools are
+distro versions, installed with zypper from the openSUSE repos:
 
 - `rpmcrab` — the linter (`rpmcrab <rpm>`).
 - `spec-cleaner` — the spec cleaner
@@ -252,8 +260,9 @@ See `docs/runbook.md` for the full reference.
 
 ```
 config.yaml            broad defaults; exclusions; concurrency; SR cap; kill switch
-Dockerfile             multi-stage: build the static binary, then a minimal
-                       image with the binary + distro worker tools
+Dockerfile             multi-stage: build the static binary and the pinned
+                       validator tools, then a minimal image with them
+                       plus the distro worker tools
 deny.toml              cargo-deny policy: allowed licenses, advisories, sources
 .github/
   dependabot.yml       Dependabot: cargo + github-actions + docker, weekly,
