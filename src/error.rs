@@ -189,22 +189,19 @@ impl From<QueueError> for ReviewQueueError {
 // an auth rejection, a local store failure stays a local failure
 // (it is never rendered as a geectl kind — see `store_error`).
 //
-// The one deliberate approximation is documented on the function
-// that carries it (`http_to_geectl`): geectl 0.3.7 has no
-// rate-limit kind, so the 429 distinction crosses that hop on the
-// error's recorded HTTP status instead of its kind — the same
-// shape geectl's own transport uses.
+// The 429 distinction crosses the `http_to_geectl` hop on the
+// `RateLimited` kind, with the status recorded alongside — the
+// same shape geectl's own transport produces.
 
 /// Map a freshcrab [`HttpError`] to a geectl `GeectlError`, the way
 /// geectl's own transport maps a non-2xx response: an auth
 /// rejection is an auth failure; a 404 is a not-found, so geectl's
 /// devel-project lookup can read it as "no devel project" the way
-/// its own client does; a 429 is transient — geectl maps 429 to
-/// `ServerError`, never `NetworkError` — with the status recorded
-/// on the error (`with_status(429)`) so the 429 distinction
-/// survives the hop as structured data instead of text: a caller
-/// that needs it reads [`is_rate_limited_geectl`], never the
-/// message. A timeout is geectl's `Timeout` kind, so the timeout
+/// its own client does; a 429 maps to geectl's `RateLimited`
+/// kind, never `NetworkError`, with the status recorded on the
+/// error (`with_status(429)`) so the distinction survives the
+/// hop as structured data instead of text: a caller that needs
+/// it reads [`is_rate_limited_geectl`], never the message. A timeout is geectl's `Timeout` kind, so the timeout
 /// distinction survives the hop the same way. Any other failure is
 /// a network error, with the original message kept. The mapping
 /// keys on the variant, never on the error text.
@@ -219,7 +216,7 @@ pub(crate) fn http_to_geectl(e: &HttpError) -> geectl::error::GeectlError {
         HttpError::BadRequest(msg) => GeectlError::new(ErrorKind::NetworkError, msg.clone()),
         HttpError::NotFound(msg) => GeectlError::new(ErrorKind::NotFound, msg.clone()),
         HttpError::RateLimited(msg) => {
-            GeectlError::new(ErrorKind::ServerError, msg.clone()).with_status(429)
+            GeectlError::new(ErrorKind::RateLimited, msg.clone()).with_status(429)
         }
         HttpError::Timeout(msg) => GeectlError::new(ErrorKind::Timeout, msg.clone()),
         HttpError::Other(msg) => GeectlError::new(ErrorKind::NetworkError, msg.clone()),
@@ -227,11 +224,9 @@ pub(crate) fn http_to_geectl(e: &HttpError) -> geectl::error::GeectlError {
 }
 
 /// True when a geectl error is a rate-limit rejection: the
-/// `RateLimited` kind, or the status recorded by [`http_to_geectl`]
-/// for a 429 that crossed the `HttpError` → `GeectlError` hop as a
-/// `ServerError` — the shape geectl's own transport uses
-/// (`with_status`), so a caller can tell a 429 from any other
-/// `ServerError` without parsing the context string.
+/// `RateLimited` kind, or a recorded 429 status on an error
+/// from a path that maps by status — so a caller can tell a
+/// 429 from any other failure without parsing the context.
 pub(crate) fn is_rate_limited_geectl(e: &geectl::error::GeectlError) -> bool {
     e.kind() == GeectlErrorKind::RateLimited || e.status() == Some(429)
 }
@@ -361,13 +356,13 @@ mod tests {
         assert!(!leg.is_known());
     }
     #[test]
-    fn http_to_geectl_preserves_rate_limit_as_server_error_with_status() {
-        // Geectl's own transport maps 429 to ServerError (transient,
-        // retryable), never NetworkError — the fake client must agree
-        // with it, and the 429 distinction survives on the recorded
+    fn http_to_geectl_preserves_rate_limit_kind_with_status() {
+        // Geectl's own transport maps 429 to the RateLimited kind,
+        // never NetworkError — the fake client must agree with it,
+        // and the 429 distinction survives on kind and recorded
         // status, not in the message text.
         let mapped = http_to_geectl(&HttpError::RateLimited("http status: 429".to_string()));
-        assert_eq!(mapped.kind(), GeectlErrorKind::ServerError);
+        assert_eq!(mapped.kind(), GeectlErrorKind::RateLimited);
         assert_eq!(mapped.status(), Some(429));
         assert!(is_rate_limited_geectl(&mapped));
         let other = http_to_geectl(&HttpError::Other("timeout".to_string()));

@@ -1596,16 +1596,15 @@ fn resolve_devel_link(
     if let Some(cached) = cache.get(factory) {
         return cached.clone();
     }
-    let resolved = match crate::obs_gateway::retry_transient(|| {
-        crate::error::guarded_geectl(|| obs.devel_project(FACTORY_PROJECT, factory))
-    }) {
-        Ok(Some(record)) => Ok(Some((record.project, record.package))),
-        Ok(None) => Ok(None),
-        Err(e) => {
-            crate::error::note_geectl_auth_rejection(&e);
-            Err(e.to_string())
-        }
-    };
+    let resolved =
+        match crate::error::guarded_geectl(|| obs.devel_project(FACTORY_PROJECT, factory)) {
+            Ok(Some(record)) => Ok(Some((record.project, record.package))),
+            Ok(None) => Ok(None),
+            Err(e) => {
+                crate::error::note_geectl_auth_rejection(&e);
+                Err(e.to_string())
+            }
+        };
     cache.insert(factory.to_string(), resolved.clone());
     resolved
 }
