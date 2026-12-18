@@ -490,6 +490,13 @@ fn dashboard_pages_keep_escaped_details_and_empty_states() {
         assert!(html.contains(&"&lt;a&amp;".repeat(150)));
         assert!(html.contains("href=\"#main\""));
         assert!(html.contains("width=device-width"));
+        // Pico CSS comes from the CDN, integrity-pinned, never
+        // vendored inline.
+        assert!(html.contains(
+            "href=\"https://cdn.jsdelivr.net/npm/@picocss/pico@2.1.1/css/pico.jade.min.css\""
+        ));
+        assert!(html.contains("integrity=\"sha384-"));
+        assert!(!html.contains("<style>"));
     }
     assert!(item.contains("<summary>Full record (store-read)</summary>"));
     assert!(queue.contains("aria-label=\"Filter by status\""));

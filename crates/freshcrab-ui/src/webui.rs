@@ -158,8 +158,13 @@ pub fn route_html(
     }
 }
 
-// Unmodified css/pico.jade.min.css from npm @picocss/pico@2.1.1 (MIT).
-const PAGE_STYLE: &str = include_str!("vendor/pico-2.1.1/pico.jade.min.css");
+// Pico CSS (MIT) is loaded from the jsDelivr CDN at the exact npm
+// version below, integrity-pinned with SRI; it is not vendored.
+// Bump procedure: update the version in the stylesheet URL and the
+// integrity hash together (sha384 of css/pico.jade.min.css from
+// that @picocss/pico release). The weekly freshness workflow fails
+// when the pinned version is no longer the npm latest, so the pin
+// cannot go stale unnoticed.
 
 fn page_start(title: &str) -> String {
     format!(
@@ -169,7 +174,8 @@ fn page_start(title: &str) -> String {
 <meta name="color-scheme" content="light dark">
 <meta name="theme-color" media="(prefers-color-scheme: light)" content="#ffffff">
 <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#13171f">
-<title>freshcrab {title}</title><style>{PAGE_STYLE}</style></head>
+<title>freshcrab {title}</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@picocss/pico@2.1.1/css/pico.jade.min.css" integrity="sha384-9eWBRFENYDQF0oSd2bdDvnE6+jPkxkGjSXpeEJVzODxNnyhyd3wh5T+/3KJ+NHOo" crossorigin="anonymous"></head>
 <body class="container"><header id="top"><nav aria-label="Site"><div>
 <a href="#main">Skip to Content</a> · <a href="/" aria-label="freshcrab dashboard"><strong translate="no">
 <svg width="32" height="26" viewBox="0 0 48 38" aria-hidden="true" fill="currentColor">
