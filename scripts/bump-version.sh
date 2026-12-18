@@ -30,8 +30,9 @@
 # it, or runs ahead. Both checks scan tracked and untracked
 # non-ignored files with backslash-newline continuations joined,
 # so a reference split across a shell continuation line is seen
-# whole; other shell spellings (quote concatenation and the like)
-# are outside the bound.
+# whole, and a symlinked surface is scanned through the link
+# under its link path; other shell spellings (quote
+# concatenation and the like) are outside the bound.
 # The script rewrites the workspace line
 # and regenerates the pages, then verifies the result, so a
 # half-applied bump fails here rather than riding along in a
@@ -473,8 +474,12 @@ done
 # scanned too) — with backslash-newline continuations joined
 # first, indentation included: a shell reference split across a
 # continuation line executes as the joined reference, so the scan
-# must see it joined. A binary hit cannot be exonerated by
-# reading its line, so it fails closed with its own diagnostic.
+# must see it joined. A symlinked surface is scanned through the
+# link under its link path, a symlinked directory file by file
+# the same way, so linking a source-tree file from the docs does
+# not move its content off the surface. A binary hit cannot be
+# exonerated by reading its line, so it fails closed with its own
+# diagnostic.
 # The scanner prints one hit path per line, binary hits as
 # `Binary file <path> matches`; exit 0 is clean, 1 is a hit, and
 # anything else is a scanner failure the caller refuses on.
@@ -495,29 +500,36 @@ if mode == "stale":
     # The old version must match as a whole token, not a
     # substring: a plain search also matches longer versions that
     # merely contain it (a 10.x release contains the 0.x string).
-    # There is no image-tag exception: the docs carry the
-    # placeholder tag, so an exact reference to the old version
-    # on a release surface is a stale copy like any other. That
-    # exception is what let the docs pin lag two releases
-    # unnoticed.
+    # A dot only extends the token when a digit follows it, so a
+    # stale copy at the end of a sentence still matches while a
+    # longer version carrying it as a component does not. There
+    # is no image-tag exception: the docs carry the placeholder
+    # tag, so an exact reference to the old version on a release
+    # surface is a stale copy like any other. That exception is
+    # what let the docs pin lag two releases unnoticed.
     pattern = re.compile(
-        rb"(?<![0-9.])" + re.escape(sys.argv[2].encode()) + rb"(?![0-9.])"
+        rb"(?<![0-9])(?<![0-9]\.)"
+        + re.escape(sys.argv[2].encode())
+        + rb"(?![0-9]|\.[0-9])"
     )
 else:
     # A concrete tag on any freshcrab-prefixed image name: a tag
-    # carrying a number, with an optional alpha prefix
-    # (release-, version-, ci- dated forms) and an optional v/V,
-    # at any precision — vX and vX.Y pin a release line just as
-    # surely as vX.Y.Z. Floating tags name no number (latest,
-    # ci, main, stable, edge) and the placeholder vX.Y.Z stay
-    # allowed. A digest pin (the OCI sha256/sha384/sha512 set,
-    # any algorithm or hex case or length) pins the exact image
-    # beside any tag or none, floating and placeholder included.
-    # The tag must start with a tag character, so volume lines
-    # (freshcrab-state:/var/...) never match.
+    # carrying a digit anywhere in it, with or without a
+    # separator before the digit (release9 and rc1 pin a build
+    # like release-9 does), at any precision — vX and vX.Y pin a
+    # release line just as surely as vX.Y.Z. The name carries the
+    # repository separator spellings, dot and double separators
+    # included, like the hyphenated ones. Floating tags name no
+    # digit (latest, ci, main, stable, edge) and the placeholder
+    # vX.Y.Z stay allowed. A digest pin (the OCI
+    # sha256/sha384/sha512 set, any algorithm or hex case or
+    # length) pins the exact image beside any tag or none,
+    # floating and placeholder included. The tag must start with
+    # a tag character, so volume lines (freshcrab-state:/var/...)
+    # never match.
     pattern = re.compile(
-        rb"freshcrab[a-z0-9]*(?:[-_][a-z0-9]+)*"
-        rb"(?::(?:[A-Za-z][A-Za-z0-9]*[-_.])*[vV]?[0-9]+(?:\.[0-9]+)*"
+        rb"freshcrab[a-z0-9]*(?:(?:\.|__?|-+)[a-z0-9]+)*"
+        rb"(?::(?=[A-Za-z0-9_.-]*[0-9])[A-Za-z0-9_][A-Za-z0-9_.-]*"
         rb"|(?::[A-Za-z0-9_][A-Za-z0-9_.-]*)?"
         rb"@[Ss][Hh][Aa](?:256|384|512):[0-9a-fA-F]+)"
     )
@@ -539,9 +551,11 @@ DOC_EXTS = {
     "htm", "sh",
 }
 DOC_NAMES = {
-    "changelog", "changes", "history", "news", "readme",
+    "changelog", "change-log", "change_log", "changes",
+    "history", "news", "readme", "read-me", "read_me",
     "contributing", "install", "version", "notes", "todo",
-    "authors", "notice", "release", "whatsnew",
+    "authors", "notice", "release", "whatsnew", "whats-new",
+    "whats_new",
 }
 DOC_SUFFIXES = MARKDOWN_EXTS | DOC_EXTS
 
@@ -594,31 +608,82 @@ listing = subprocess.run(
 if listing.returncode != 0:
     sys.stderr.write(listing.stderr.decode(errors="replace"))
     raise SystemExit(2)
+
+
+def expand(path):
+    # A symlinked directory is listed as the link alone, so its
+    # files are enumerated here under the link path; the inode
+    # set keeps a link cycle from recursing forever. Anything
+    # else is its own single entry.
+    if not (os.path.islink(path) and os.path.isdir(path)):
+        yield path, path
+        return
+    seen = set()
+    stack = [(path, path)]
+    while stack:
+        display, fs_path = stack.pop()
+        try:
+            stat = os.stat(fs_path)
+        except OSError:
+            continue
+        key = (stat.st_dev, stat.st_ino)
+        if key in seen:
+            continue
+        seen.add(key)
+        yield display, fs_path
+        try:
+            names = sorted(os.listdir(fs_path))
+        except OSError as exc:
+            sys.stderr.write("%s: %s\n" % (fs_path, exc))
+            raise SystemExit(2)
+        for name in names:
+            child = os.path.join(fs_path, name)
+            if os.path.isdir(child):
+                stack.append((display + "/" + name, child))
+            else:
+                yield display + "/" + name, child
+
+
+def read_content(fs_path):
+    # A symlink is scanned through the link: the target content
+    # is what the link path publishes, and the link text itself
+    # is scanned beside it. A broken link carries only its text.
+    chunks = []
+    if os.path.islink(fs_path):
+        chunks.append(
+            os.readlink(fs_path).encode(errors="surrogateescape")
+        )
+    if os.path.isfile(fs_path):
+        try:
+            with open(fs_path, "rb") as fh:
+                chunks.append(fh.read())
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            sys.stderr.write("%s: %s\n" % (fs_path, exc))
+            raise SystemExit(2)
+    return b"\n".join(chunks)
+
+
 hits = []
 for raw in listing.stdout.split(b"\0"):
     if not raw:
         continue
     path = raw.decode(errors="surrogateescape")
-    parts = path.split("/")
-    if mode == "stale":
-        if not stale_surface(path):
+    for display, fs_path in expand(path):
+        parts = display.split("/")
+        if mode == "stale":
+            if not stale_surface(display):
+                continue
+        elif in_source_or_test(parts):
             continue
-    elif in_source_or_test(parts):
-        continue
-    try:
-        if os.path.islink(path):
-            content = os.readlink(path).encode(errors="surrogateescape")
-        else:
-            with open(path, "rb") as fh:
-                content = fh.read()
-    except (FileNotFoundError, IsADirectoryError):
-        continue
-    joined = re.sub(rb"\\(?:\r\n|\n)[ \t]*", b"", content)
-    if pattern.search(joined):
-        if b"\0" in content:
-            hits.append("Binary file %s matches" % path)
-        else:
-            hits.append(path)
+        content = read_content(fs_path)
+        joined = re.sub(rb"\\(?:\r\n|\n)[ \t]*", b"", content)
+        if pattern.search(joined):
+            if b"\0" in content:
+                hits.append("Binary file %s matches" % display)
+            else:
+                hits.append(display)
 for hit in sorted(set(hits)):
     print(hit)
 raise SystemExit(1 if hits else 0)

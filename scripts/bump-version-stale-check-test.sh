@@ -47,13 +47,19 @@
 # markup and shell doc files outside source, test and CI trees,
 # while config/data files and source/test/CI strings pass. A
 # concrete tag on any freshcrab-prefixed image fails in its
-# bare, partial-precision, uppercase-V and alpha-prefixed forms
-# and a digest pin fails in its sha512, uppercase-hex and
-# truncated forms and beside a floating or placeholder tag, on
-# any surface outside source and test trees (benches, examples,
-# fuzz and build.rs included in that exclusion), with
-# backslash-newline continuations joined before either scan. An
-# extra bump argument is a usage error that edits nothing.
+# bare, partial-precision, uppercase-V and alpha-prefixed forms,
+# a digit-carrying tag fails with or without a separator before
+# the digit, dot and double-separator image names fail like the
+# hyphenated ones, and a digest pin fails in its sha512,
+# uppercase-hex and truncated forms and beside a floating or
+# placeholder tag, on any surface outside source and test trees
+# (benches, examples, fuzz and build.rs included in that
+# exclusion), with backslash-newline continuations joined before
+# either scan. A stale copy at the end of a sentence fails like
+# one mid-sentence, a symlinked surface is scanned through the
+# link under its link path, and WHATS-NEW is a changelog-style
+# doc name like WHATSNEW. An extra bump argument is a usage
+# error that edits nothing.
 #
 # The fixtures use the synthetic version 9.9.9, not the repo's own:
 # this file lives in the tree the real bump greps, so fixture literals
@@ -1057,6 +1063,7 @@ make_fixture "$dir"
   printf 'podman pull ghcr.io/geckonia/freshcrab:stable\n'
   printf 'podman pull ghcr.io/geckonia/freshcrab:edge\n'
   printf 'Volume=freshcrab-state:/var/lib/freshcrab:U\n'
+  printf 'the floating tag is freshcrab:latest.\n'
 } >> "$dir/README.md"
 plant "$dir" "floating tags"
 run_case "floating image tags pass" pass "$dir"
@@ -1218,7 +1225,7 @@ run_case "continuation-split stale version fails" fail "$dir"
 # stale copy does not escape by naming the file VERSION, adding
 # .html to CHANGELOG, or using a plain-text, markup or shell
 # file outside the release dirs.
-for stale_file in VERSION VERSION.txt NOTES NOTES.txt TODO AUTHORS NOTICE RELEASE WHATSNEW CHANGELOG.html CHANGELOG.org CHANGELOG.text CHANGELOG.md.txt worker/README.html worker/README.asciidoc worker/README.md.txt worker/release-notes.txt worker/release-notes worker/notes.txt worker/notes.rst worker/notes.adoc worker/notes.asciidoc worker/notes.org worker/notes.html worker/notes.htm worker/guide.txt worker/guide.rst worker/guide.html install.sh worker/run.sh; do
+for stale_file in VERSION VERSION.txt NOTES NOTES.txt TODO AUTHORS NOTICE RELEASE WHATSNEW WHATS-NEW WHATS_NEW worker/CHANGE-LOG worker/READ-ME CHANGELOG.html CHANGELOG.org CHANGELOG.text CHANGELOG.md.txt worker/README.html worker/README.asciidoc worker/README.md.txt worker/release-notes.txt worker/release-notes worker/notes.txt worker/notes.rst worker/notes.adoc worker/notes.asciidoc worker/notes.org worker/notes.html worker/notes.htm worker/guide.txt worker/guide.rst worker/guide.html install.sh worker/run.sh; do
   stale_label=$(printf '%s' "$stale_file" | tr '/.' '__')
   dir="${TMP}/stale-shape-${stale_label}"
   make_fixture "$dir"
@@ -1227,6 +1234,98 @@ for stale_file in VERSION VERSION.txt NOTES NOTES.txt TODO AUTHORS NOTICE RELEAS
   plant "$dir" "stale version in ${stale_file}"
   run_case "stale version in ${stale_label} fails" fail "$dir"
 done
+
+# A digit-carrying tag fails even with no separator before the
+# digit: release9, rc1 and a dated ci tag pin a build like the
+# separated forms do. Assembled, never written out (see
+# image_tag).
+for digit_tag in release9 rc1 ci20261218 beta2 version9 alpha1; do
+  dir="${TMP}/digit-tag-${digit_tag}"
+  make_fixture "$dir"
+  printf 'podman pull ghcr.io/geckonia/freshcrab:%s\n' "$digit_tag" >> "$dir/README.md"
+  plant "$dir" "digit tag ${digit_tag}"
+  run_case "digit tag ${digit_tag} fails" fail "$dir" "concrete freshcrab image tag still appears in"
+done
+
+# Dot and double-separator image names are the same surface as
+# the hyphenated ones, for a concrete tag and for a digest pin
+# beside a floating tag.
+for image_name in freshcrab.ui freshcrab--ui freshcrab__ui freshcrab2.ui freshcrab-ui--worker; do
+  dir="${TMP}/image-name-${image_name}"
+  make_fixture "$dir"
+  printf 'podman pull ghcr.io/geckonia/%s:v%s\n' "$image_name" "9.9.7" >> "$dir/README.md"
+  plant "$dir" "sibling image ${image_name}"
+  run_case "concrete ${image_name} image tag fails" fail "$dir" "concrete freshcrab image tag still appears in"
+done
+
+dir="${TMP}/dot-name-digest-pin"
+make_fixture "$dir"
+printf 'podman pull ghcr.io/geckonia/%s:latest@sha256:%s\n' "freshcrab.ui" "$digest64" >> "$dir/README.md"
+plant "$dir" "dot-name digest pin"
+run_case "dot-name digest pin fails" fail "$dir" "concrete freshcrab image tag still appears in"
+
+# A stale copy at the end of a sentence is a stale copy: the
+# sentence period after it does not hide it, alone or before the
+# next sentence.
+dir="${TMP}/sentence-end-stale"
+make_fixture "$dir"
+printf 'Pinned at 9.9.9.\n' >> "$dir/README.md"
+plant "$dir" "sentence-end stale version"
+run_case "sentence-end stale version fails" fail "$dir"
+
+dir="${TMP}/sentence-end-stale-next"
+make_fixture "$dir"
+printf 'Pinned at 9.9.9. Upgrade soon.\n' >> "$dir/README.md"
+plant "$dir" "sentence-end stale version before next sentence"
+run_case "sentence-end stale version before next sentence fails" fail "$dir"
+
+# A longer version that merely contains the old one is not the
+# old version, on either side.
+dir="${TMP}/longer-version-contains-old"
+make_fixture "$dir"
+printf 'Tool versions 19.9.9, 9.9.9.1 and 1.9.9.9 are unrelated.\n' >> "$dir/README.md"
+plant "$dir" "longer versions containing the old one"
+run_case "longer versions containing the old one pass" pass "$dir"
+assert_bumped "$dir"
+
+# A symlinked surface is scanned through the link under its
+# link path: a docs page linking a source-tree file carries
+# that file's stale copy and concrete tag onto the surface.
+dir="${TMP}/symlinked-stale-surface"
+make_fixture "$dir"
+mkdir -p "$dir/src"
+printf 'pinned at 9.9.9\n' > "$dir/src/fixture-data.txt"
+ln -s ../src/fixture-data.txt "$dir/docs/linked.md"
+plant "$dir" "symlinked stale surface"
+run_case "symlinked stale surface fails" fail "$dir"
+
+dir="${TMP}/symlinked-tag-surface"
+make_fixture "$dir"
+mkdir -p "$dir/src"
+printf 'podman pull %s\n' "$(image_tag 9.9.7)" > "$dir/src/image-fixture.txt"
+ln -s ../src/image-fixture.txt "$dir/docs/linked-image.md"
+plant "$dir" "symlinked tag surface"
+run_case "symlinked tag surface fails" fail "$dir" "concrete freshcrab image tag still appears in"
+
+# A symlinked directory is scanned the same way, file by file
+# under the link path; a link cycle inside it does not hang the
+# scan.
+dir="${TMP}/symlinked-dir-surface"
+make_fixture "$dir"
+mkdir -p "$dir/src/shared"
+printf 'pinned at 9.9.9\n' > "$dir/src/shared/guide.txt"
+ln -s . "$dir/src/shared/self"
+ln -s ../src/shared "$dir/docs/linked-dir"
+plant "$dir" "symlinked directory surface"
+run_case "symlinked directory surface fails" fail "$dir"
+
+# A broken symlink carries no content to scan and passes.
+dir="${TMP}/broken-symlink-surface"
+make_fixture "$dir"
+ln -s no-such-target.md "$dir/docs/broken.md"
+plant "$dir" "broken symlink surface"
+run_case "broken symlink surface passes" pass "$dir"
+assert_bumped "$dir"
 
 # A concrete tag string in a cargo source/test tree is a
 # fixture, not a published surface: benches, examples, fuzz,
