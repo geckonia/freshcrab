@@ -2,8 +2,8 @@
 # Release: build binaries, sign them, create the GitHub release, publish the crate to crates.io.
 #
 # Triggered by a bare `v`-prefixed tag (vX.Y.Z only). The version is the tag minus the `v` and must
-# equal the lockstep [package] versions in Cargo.toml and
-# crates/freshcrab-api/Cargo.toml and crates/freshcrab-ui/Cargo.toml,
+# equal the [workspace.package] version in Cargo.toml, which the root
+# package, crates/freshcrab-api and crates/freshcrab-ui all inherit,
 # or the run fails before
 # building anything. A manual workflow_dispatch run only builds
 # (dry-run): artifacts land on the run, no release is created. After a
@@ -93,9 +93,10 @@ jobs:
             # Strip the leading `v`: vX.Y.Z -> X.Y.Z.
             version="${GITHUB_REF_NAME#v}"
           fi
-          # The shared check reads both [package] versions and
-          # refuses a lockstep divergence, so a member left behind
-          # by integration order cannot ship beside the root.
+          # The shared check reads the [workspace.package] version
+          # and refuses a manifest that carries a literal instead of
+          # inheriting it, so no member can ship beside a root it
+          # does not match.
           manifest=$(bash scripts/check-workspace-version.sh)
           if [ "$version" != "$manifest" ]; then
             echo "version $version != manifest version $manifest" >&2
@@ -549,13 +550,14 @@ jobs:
           # Stage only the version surfaces: the bump script ran
           # third-party build code (cargo), and anything else it touched
           # must fail the job rather than ride along in a version-bump PR.
-          git add Cargo.toml crates/freshcrab-api/Cargo.toml crates/freshcrab-ui/Cargo.toml Cargo.lock man/*.1
-          # Exactly the version surfaces (the three manifests plus every man page), staged as modifications,
+          git add Cargo.toml Cargo.lock man/*.1
+          # Exactly the version surfaces (Cargo.toml, Cargo.lock and every man page; the member
+          # manifests inherit the workspace version and do not move), staged as modifications,
           # may be present — nothing else. The old `^[AMD] ` filter let
           # staged adds/deletes through; renames (`R` lines) fell
           # outside its vocabulary too (failing closed, noisily). An
           # exact allowlist fails closed on any of those.
-          stray=$(git status --porcelain=v1 | grep -v '^M  Cargo\.toml$' | grep -v '^M  crates/freshcrab-api/Cargo\.toml$' | grep -v '^M  crates/freshcrab-ui/Cargo\.toml$' | grep -v '^M  Cargo\.lock$' | grep -v '^M  man/[^/]*\.1$' || true)
+          stray=$(git status --porcelain=v1 | grep -v '^M  Cargo\.toml$' | grep -v '^M  Cargo\.lock$' | grep -v '^M  man/[^/]*\.1$' || true)
           if [ -n "$stray" ]; then
             echo "::error::the bump changed files outside the version surfaces:" >&2
             echo "$stray" >&2

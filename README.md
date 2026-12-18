@@ -64,10 +64,14 @@ it, or when it is the `Source0:` registry's latest version. See
 ### Container image
 
 Every release publishes the image to `ghcr.io/geckonia/freshcrab`,
-tagged with the release version (no `:main`, no `:latest`):
+tagged with the release version (no `:main`, no `:latest`).
+Substitute `X.Y.Z` below with the version you want to run — the
+[latest release](https://github.com/geckonia/freshcrab/releases) —
+the tag is a placeholder here, never a pinned copy that can lag a
+release:
 
 ```sh
-podman pull ghcr.io/geckonia/freshcrab:v0.1.3
+podman pull ghcr.io/geckonia/freshcrab:vX.Y.Z
 ```
 
 Run the daemon from it. Export the credentials first — the run
@@ -84,7 +88,7 @@ podman run --rm \
   -v "$PWD/review_ruleset.json:/app/review_ruleset.json:ro,z" \
   -v "$PWD/state:/app/state:z" \
   --network host \
-  ghcr.io/geckonia/freshcrab:v0.1.3 \
+  ghcr.io/geckonia/freshcrab:vX.Y.Z \
   --live --testing --config /app/config.yaml --queue /app/state/queue.json daemon
 ```
 

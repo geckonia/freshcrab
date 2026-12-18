@@ -3,24 +3,25 @@
 #
 # Usage: scripts/bump-version.sh X.Y.Z
 #
-# The version surfaces are exactly five: the [package] version in
-# Cargo.toml, the freshcrab-api and freshcrab-ui [package] versions
-# in crates/freshcrab-api/Cargo.toml and crates/freshcrab-ui/Cargo.toml
-# (lockstep workspace version), the freshcrab, freshcrab-api and
-# freshcrab-ui entries in Cargo.lock, and the man
-# pages under man/, which stamp the version in
-# their `.TH` header. A repo-wide grep for the current version confirms
-# nothing else carries it (README.md and docs/ hold no version string
-# except the published image tag `ghcr.io/geckonia/freshcrab:vX.Y.Z`,
-# which points at the current release and is excluded from the check
-# below; the check also excludes the bumped manifests, `:!Cargo.lock`,
-# `:!Cargo.toml`, `:!crates/freshcrab-api/Cargo.toml`, and
-# `:!crates/freshcrab-ui/Cargo.toml`, whose other
-# version strings are dependency
-# versions, not this repo's), so there are no doc sentences to rewrite
-# — the script rewrites the three manifest surfaces and regenerates the
-# pages, then verifies the result, so a half-applied bump fails here
-# rather than riding along in a version-bump PR.
+# [workspace.package] in Cargo.toml is the single source of the
+# release version; the root package, freshcrab-api and freshcrab-ui
+# inherit it with `version.workspace = true`, so the version surfaces
+# are exactly three: that one workspace line, the freshcrab,
+# freshcrab-api and freshcrab-ui entries in Cargo.lock, and the man
+# pages under man/, which stamp the version in their `.TH` header.
+# README.md and docs/ carry no version copy: the published image is
+# named with the placeholder tag `ghcr.io/geckonia/freshcrab:vX.Y.Z`
+# and the reader substitutes the latest release, so there is no doc
+# sentence to rewrite and no doc tag that can lag a release. A
+# repo-wide grep for the current version confirms nothing else
+# carries it (the check excludes the bumped surfaces, `:!Cargo.lock`
+# and `:!Cargo.toml`, whose other version strings are dependency
+# versions, not this repo's). The script rewrites the workspace line
+# and regenerates the pages, then verifies the result, so a
+# half-applied bump fails here rather than riding along in a
+# version-bump PR. A manifest that stops inheriting the workspace
+# version fails closed before anything is edited: a literal version
+# beside the workspace one is a second copy this script does not own.
 set -euo pipefail
 
 # No leading zeros: Cargo rejects them, and only after the tree is edited.
@@ -80,28 +81,36 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Tolerant [package] version read: spaces around `=` and a trailing
-# comment are allowed. A workspace-inherited version
-# (`version.workspace = true`) yields nothing and fails closed below.
-manifest_version() {
-  sed -n '/^\[package\]/,/^\[/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$1" | head -1
+# Tolerant [workspace.package] version read: spaces around `=` and a
+# trailing comment are allowed. Every match is printed, not just the
+# first: a duplicated version line is a second copy, and the caller
+# refuses anything but exactly one. A version only in [package]
+# yields nothing and fails closed below.
+workspace_version() {
+  sed -n '/^\[workspace\.package\]/,/^\[/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.toml
 }
 
-old=$(manifest_version Cargo.toml)
-if ! [[ "$old" =~ $semver ]]; then
-  echo "no X.Y.Z [package] version found in Cargo.toml (got '$old')" >&2
+# A manifest inherits exactly when its [package] table carries one
+# `version.workspace = true` and no literal `version = "..."` beside
+# it (same rule as scripts/check-workspace-version.sh).
+inherits_workspace_version() {
+  local file="$1" inherit literal
+  inherit=$(sed -n '/^\[package\]/,/^\[/s/^[[:space:]]*version\.workspace[[:space:]]*=[[:space:]]*true[[:space:]]*\(#.*\)\{0,1\}$/yes/p' "$file" | grep -c . || true)
+  literal=$(sed -n '/^\[package\]/,/^\[/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$file" | grep -c . || true)
+  [ "$inherit" -eq 1 ] && [ "$literal" -eq 0 ]
+}
+
+old=$(workspace_version)
+if [ "$(printf '%s' "$old" | grep -c . || true)" -ne 1 ] || ! [[ "$old" =~ $semver ]]; then
+  echo "no single X.Y.Z [workspace.package] version found in Cargo.toml (got '$old')" >&2
   exit 1
 fi
-api_old=$(manifest_version crates/freshcrab-api/Cargo.toml)
-if ! [[ "$api_old" =~ $semver ]]; then
-  echo "no X.Y.Z [package] version found in crates/freshcrab-api/Cargo.toml (got '$api_old')" >&2
-  exit 1
-fi
-ui_old=$(manifest_version crates/freshcrab-ui/Cargo.toml)
-if ! [[ "$ui_old" =~ $semver ]]; then
-  echo "no X.Y.Z [package] version found in crates/freshcrab-ui/Cargo.toml (got '$ui_old')" >&2
-  exit 1
-fi
+for manifest in Cargo.toml crates/freshcrab-api/Cargo.toml crates/freshcrab-ui/Cargo.toml; do
+  if ! inherits_workspace_version "$manifest"; then
+    echo "$manifest does not inherit the workspace version (expected version.workspace = true in [package], no literal version)" >&2
+    exit 1
+  fi
+done
 
 # Lock-entry version read, scoped to the exact package name so the
 # freshcrab entry can never satisfy the freshcrab-api read or the
@@ -135,12 +144,12 @@ if ! version_gt "$new" "$old"; then
   echo "refusing to move $old to $new: the version only moves forward" >&2
   exit 1
 fi
-# The member and the lock entries move in lockstep with the root, but
-# they can lag it when a root bump and the member land in either
-# order. Synchronize each surface from its own current version; a
-# surface already past the target would be a downgrade, so refuse
+# The lock entries move with the workspace version, but they can lag
+# it when a workspace bump lands beside a lockfile that has not moved
+# yet. Synchronize each lock entry from its own current version; an
+# entry already past the target would be a downgrade, so refuse
 # before editing anything.
-for surface in "crates/freshcrab-api/Cargo.toml:$api_old" "crates/freshcrab-ui/Cargo.toml:$ui_old" "Cargo.lock freshcrab:$locked_old" "Cargo.lock freshcrab-api:$api_locked_old" "Cargo.lock freshcrab-ui:$ui_locked_old"; do
+for surface in "Cargo.lock freshcrab:$locked_old" "Cargo.lock freshcrab-api:$api_locked_old" "Cargo.lock freshcrab-ui:$ui_locked_old"; do
   if version_gt "${surface##*:}" "$new"; then
     echo "refusing to downgrade ${surface%:*} from ${surface##*:} to $new" >&2
     exit 1
@@ -162,12 +171,8 @@ subst() { # sed-script file
 }
 
 old_re=${old//./\\.}
-api_old_re=${api_old//./\\.}
-ui_old_re=${ui_old//./\\.}
 
-subst "/^\[package\]/,/^\[/s/^\([[:space:]]*version[[:space:]]*=[[:space:]]*\)\"$old_re\"\(.*\)/\1\"$new\"\2/" Cargo.toml
-subst "/^\[package\]/,/^\[/s/^\([[:space:]]*version[[:space:]]*=[[:space:]]*\)\"$api_old_re\"\(.*\)/\1\"$new\"\2/" crates/freshcrab-api/Cargo.toml
-subst "/^\[package\]/,/^\[/s/^\([[:space:]]*version[[:space:]]*=[[:space:]]*\)\"$ui_old_re\"\(.*\)/\1\"$new\"\2/" crates/freshcrab-ui/Cargo.toml
+subst "/^\[workspace\.package\]/,/^\[/s/^\([[:space:]]*version[[:space:]]*=[[:space:]]*\)\"$old_re\"\(.*\)/\1\"$new\"\2/" Cargo.toml
 
 # -p freshcrab -p freshcrab-api -p freshcrab-ui updates only the
 # workspace crates'
@@ -183,10 +188,6 @@ diff_lines() {
   lines=$(git diff HEAD --numstat -- "$1" | cut -f1-2)
   printf '%s' "${lines:-$(printf '0\t0')}"
 }
-expected_api=1
-[ "$api_old" = "$new" ] && expected_api=0
-expected_ui=1
-[ "$ui_old" = "$new" ] && expected_ui=0
 expected_lock=0
 [ "$locked_old" != "$new" ] && expected_lock=$((expected_lock + 1))
 [ "$api_locked_old" != "$new" ] && expected_lock=$((expected_lock + 1))
@@ -195,7 +196,9 @@ toml_diff=$(diff_lines Cargo.toml)
 api_toml_diff=$(diff_lines crates/freshcrab-api/Cargo.toml)
 ui_toml_diff=$(diff_lines crates/freshcrab-ui/Cargo.toml)
 lock_diff=$(diff_lines Cargo.lock)
-if [ "$toml_diff" != "$(printf '1\t1')" ] || [ "$api_toml_diff" != "$(printf '%s\t%s' "$expected_api" "$expected_api")" ] || [ "$ui_toml_diff" != "$(printf '%s\t%s' "$expected_ui" "$expected_ui")" ] || [ "$lock_diff" != "$(printf '%s\t%s' "$expected_lock" "$expected_lock")" ]; then
+# The member manifests carry no version copy, so they must not move
+# at all; anything more is out of scope for a bump.
+if [ "$toml_diff" != "$(printf '1\t1')" ] || [ "$api_toml_diff" != "$(printf '0\t0')" ] || [ "$ui_toml_diff" != "$(printf '0\t0')" ] || [ "$lock_diff" != "$(printf '%s\t%s' "$expected_lock" "$expected_lock")" ]; then
   echo "version surfaces changed beyond the version lines (Cargo.toml=$toml_diff crates/freshcrab-api/Cargo.toml=$api_toml_diff crates/freshcrab-ui/Cargo.toml=$ui_toml_diff Cargo.lock=$lock_diff):" >&2
   git diff HEAD -- Cargo.toml crates/freshcrab-api/Cargo.toml crates/freshcrab-ui/Cargo.toml Cargo.lock >&2
   exit 1
@@ -219,24 +222,29 @@ for page in man/*.1; do
   [ -f "$gen_tmp/man/$(basename "$page")" ] || rm -f "$page"
 done
 
-# Verify the three manifest surfaces carry the new version, and that no
-# other tracked file still carries any surface's old version. The
-# man pages are
-# covered by the stale-version grep below, not by this check.
-manifest=$(manifest_version Cargo.toml)
-api_manifest=$(manifest_version crates/freshcrab-api/Cargo.toml)
-ui_manifest=$(manifest_version crates/freshcrab-ui/Cargo.toml)
+# Verify the workspace line carries the new version, every manifest
+# still inherits it, and the lock entries moved with it. The man
+# pages are covered by the stale-version grep below, not by this
+# check.
+manifest=$(workspace_version)
 locked=$(lock_version freshcrab)
 api_locked=$(lock_version freshcrab-api)
 ui_locked=$(lock_version freshcrab-ui)
-if [ "$manifest" != "$new" ] || [ "$api_manifest" != "$new" ] || [ "$ui_manifest" != "$new" ] || [ "$locked" != "$new" ] || [ "$api_locked" != "$new" ] || [ "$ui_locked" != "$new" ]; then
-  echo "version mismatch after bump: Cargo.toml=$manifest crates/freshcrab-api/Cargo.toml=$api_manifest crates/freshcrab-ui/Cargo.toml=$ui_manifest Cargo.lock=$locked/$api_locked/$ui_locked (expected $new)" >&2
+if [ "$manifest" != "$new" ] || [ "$locked" != "$new" ] || [ "$api_locked" != "$new" ] || [ "$ui_locked" != "$new" ]; then
+  echo "version mismatch after bump: Cargo.toml=$manifest Cargo.lock=$locked/$api_locked/$ui_locked (expected $new)" >&2
   exit 1
 fi
-# Surfaces can start diverged, so there is no single old version:
-# run the stale check for each distinct surface old (skipping a
-# surface already at the target, whose version is the new one), with
-# the docs image-tag exception applied per old.
+for manifest_file in Cargo.toml crates/freshcrab-api/Cargo.toml crates/freshcrab-ui/Cargo.toml; do
+  if ! inherits_workspace_version "$manifest_file"; then
+    echo "$manifest_file does not inherit the workspace version after the bump" >&2
+    exit 1
+  fi
+done
+# Lock entries can start diverged from the workspace version, so
+# there is no single old version: run the stale check for each
+# distinct surface old (skipping a surface already at the target,
+# whose version is the new one), with the docs image-tag exception
+# applied per old.
 check_stale_version() {
   local check_old="$1"
   local check_old_re=${check_old//./\\.}
@@ -250,7 +258,7 @@ check_stale_version() {
   # it (a 10.x release contains the 0.x string). The ERE requires a
   # non-digit, non-dot (or a line edge) on both sides, so a v-prefixed
   # or quoted occurrence still matches while the longer one does not.
-  git grep -E -n "(^|[^0-9.])$check_old_re([^0-9.]|$)" -- ':!Cargo.lock' ':!Cargo.toml' ':!crates/freshcrab-api/Cargo.toml' ':!crates/freshcrab-ui/Cargo.toml' >"$stale_tmp" || stale_rc=$?
+  git grep -E -n "(^|[^0-9.])$check_old_re([^0-9.]|$)" -- ':!Cargo.lock' ':!Cargo.toml' >"$stale_tmp" || stale_rc=$?
   if [ "$stale_rc" -gt 1 ]; then
     echo "stale-version check failed (git grep exit $stale_rc)" >&2
     exit 1
@@ -339,7 +347,7 @@ check_stale_version() {
   stale_tmp="" docs_tmp="" other_tmp="" stale_filtered_tmp=""
 }
 seen_olds=" "
-for check_old in "$old" "$api_old" "$ui_old" "$locked_old" "$api_locked_old" "$ui_locked_old"; do
+for check_old in "$old" "$locked_old" "$api_locked_old" "$ui_locked_old"; do
   [ "$check_old" = "$new" ] && continue
   case "$seen_olds" in
     *" $check_old "*) continue ;;

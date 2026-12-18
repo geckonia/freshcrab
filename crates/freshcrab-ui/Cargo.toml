@@ -1,6 +1,6 @@
 [package]
 name = "freshcrab-ui"
-version = "0.1.5"
+version.workspace = true
 edition = "2021"
 rust-version = "1.99.1"
 description = "Web dashboard for the freshcrab daemon, served from its JSON API"

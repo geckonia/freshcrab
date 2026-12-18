@@ -3,9 +3,15 @@ members = ["crates/freshcrab-api", "crates/freshcrab-ui"]
 default-members = ["."]
 resolver = "2"
 
+# The single source of the release version: every package in the
+# workspace inherits it with `version.workspace = true`, and
+# scripts/bump-version.sh moves this one line.
+[workspace.package]
+version = "0.1.5"
+
 [package]
 name = "freshcrab"
-version = "0.1.5"
+version.workspace = true
 edition = "2021"
 # Inherited from the geectl dependency: cargo enforces a dependency's
 # rust-version, so the MSRV job would fail on anything below geectl's
