@@ -1083,47 +1083,56 @@ never logged.
 
 ## Web UI
 
-The daemon serves a read-first dashboard of its own queue store
-(`src/webui.rs`): the same view `freshcrab status` renders, over
-HTTP, plus the priority and decision mutations. It is a
-view, not a second system — every value comes from the daemon's
-in-memory queue and observer, never from a fresh forge read, and
-every value is labelled store-read.
+The dashboard is a separate process, `freshcrab-ui`
+(`crates/freshcrab-ui`), rendering the daemon's queue store over
+HTTP: the same view `freshcrab status` renders, plus the priority
+and decision mutations. It is a view, not a second system — every
+value comes from the daemon's published state, never from a fresh
+forge read, and every value is labelled store-read. The UI holds
+no credentials and no state: forge secrets and the queue store
+live in the daemon alone, so the dashboard unit is secret-less.
 
-- Hosting: inside the daemon binary, same container. The daemon
-  spawns one server thread at startup on `ui_bind:ui_port`
-  (defaults `127.0.0.1:8080`); a thread that fails to bind is fatal
-  to the daemon. The daemon seeds a snapshot at startup and
-  re-publishes one at the end of every cycle (snapshot + budget
-  take + cycle status + poll summary), so every request renders
-  the daemon's state as-is — an empty queue is a state to display,
-  not a 503 — with the snapshot time shown on the page; a request
-  before any snapshot was ever published still gets 503. Reads
-  load the latest publication lock-free, so a seeded dashboard
-  never 503s mid-publish — not even the first GET. A handler panic
-  drops that connection; a server-thread panic ends the dashboard,
-  not the daemon. One request per connection, no keep-alive. The
-  Dockerfile exposes no port, and the image alone chooses no
-  network: the operator runs the container on the host network
-  (`--network host`, or `Network=host` in the shipped Quadlet
-  unit), so the host's loopback reaches the daemon's
-  loopback-bound server — with the default loopback `ui_bind`;
-  a configured `ui_bind` moves the server: a specific address is
-  reachable at that address, while a wildcard (`0.0.0.0` or `::`)
-  listens on all interfaces and is reached at a host address with
-  the configured `ui_port`. A published port (`-p`) cannot reach a
-  loopback-bound server: the forward lands on the container's own
-  address, where nothing listens. On a bridge network instead, a
-  wildcard bind listens on the container interface and needs the
-  published port for host access.
-- Routes: `GET /` (the dashboard page), `GET /api/queue` (the same
-  list as JSON), `GET /item?...` and `GET /api/item?...` (one item
-  as HTML or JSON), `GET /api/budget` (the budget panel as JSON),
-  `GET /activity` and `GET /api/activity` (the activity view),
-  `POST /api/priority` (the priority mutation), `POST /api/decide`
-  and `POST /api/review-decide` (the human decisions). Unknown paths 404,
-  wrong method 405, malformed JSON 400, oversized body 413
-  (64 KiB cap). Item URLs are query params:
+- Hosting: two processes, one image. The daemon serves JSON only
+  on `api_bind:api_port` (defaults `127.0.0.1:8081`; `api_port: 0`
+  is a headless daemon with no API listener). A bind failure is
+  fatal to the daemon when the API is enabled. The daemon seeds a
+  snapshot at startup and re-publishes one at the end of every
+  cycle (snapshot + budget take + cycle status + poll summary),
+  so `GET /api/state` answers the daemon's state as-is — an empty
+  queue is a state to display, not a 503 — with the snapshot time
+  shown on the page; before any snapshot was ever published it
+  still answers 503. Reads load the latest publication lock-free,
+  so a seeded state never 503s mid-publish. `freshcrab-ui`
+  (`--daemon-url`, default `http://127.0.0.1:8081`; `--bind` /
+  `--port`, defaults `127.0.0.1` / `8080`) fetches `/api/state`
+  per page (plus `/api/worker-log` on the item page) and proxies
+  `/api/*` to the daemon. Daemon down, it serves the last fetched
+  snapshot under a stale banner, or a 503 unreachable page naming
+  the daemon URL when nothing was ever fetched; proxied `/api/*`
+  answers 503 JSON. An `api_version` mismatch is an unreachable
+  page naming the mismatch — the wire contract is
+  `crates/freshcrab-api`, versioned, with no compatibility shim.
+  One request per connection, no keep-alive, at both hops. The
+  image exposes no port and chooses no network: the shipped
+  Quadlet units run on the host network, so the dashboard binds
+  the host loopback and reaches the daemon API at its loopback
+  address. A published port cannot reach a loopback-bound server;
+  on a bridge network instead, bind the daemon API and the UI to
+  the container interface (`api_bind: 0.0.0.0`, `--bind 0.0.0.0`)
+  and publish the dashboard port. `ui_bind`/`ui_port` in the
+  daemon config are deprecated and ignored for one release (one
+  startup warning when non-default); the dashboard bind is the
+  UI process's own flags now.
+- Routes: the UI serves `GET /` (the dashboard page), `GET
+  /item?...`, `GET /budget`, and `GET /activity` as HTML, and
+  proxies `/api/*` verbatim. The daemon serves `GET /api/state`,
+  `GET /api/worker-log`, `GET /api/queue` (the list as JSON),
+  `GET /api/item?...`, `GET /api/budget` (the budget panel as
+  JSON), `GET /api/activity`, `POST /api/priority` (the priority
+  mutation), and `POST /api/decide` / `POST /api/review-decide`
+  (the human decisions). Unknown paths 404, wrong method 405,
+  malformed JSON 400, oversized body 413 (64 KiB cap). Item URLs
+  are query params:
   `?kind=updater&package=<package>&instance=<instance>` or
   `?kind=review&ref=<reference>&instance=<instance>`.
 - The list: updater entries and review records together, with
@@ -1183,12 +1192,14 @@ every value is labelled store-read.
   validates without calling it. Each decision is logged to stderr
   (package, decision, outcome, remote address). The item page
   shows the recorded decision afterwards.
-- Auth: reads are open to anyone who can reach the dashboard —
-  the same trust boundary as the container's shell. Mutations are
-  loopback-only; there is no token. Anything else is refused
-  with 403 and logged. A non-loopback bind logs a warning at
-  startup: the dashboard has no authentication, so anyone who can
-  reach it can read the queue.
+- Auth: reads are open to anyone who can reach the dashboard or
+  the daemon API — the same trust boundary as the container's
+  shell. Mutations are loopback-only at both hops (the UI edge
+  and the daemon re-checks its own peer; no forwarded-for header
+  is trusted anywhere); there is no token. Anything else is
+  refused with 403 and logged. A non-loopback bind logs a warning
+  at startup: neither surface has authentication, so anyone who
+  can reach it can read the queue.
 - The notification link: with `ui_base_url` configured,
   notifications carry a second link line to the item's dashboard
   page after the forge link; unset means no UI line. The UI link
@@ -1215,9 +1226,13 @@ src/
   config.rs            load + validate config.yaml (noyalib + strict subset validation)
   version.rs           rpmvercmp core (sandogasa-rpmvercmp) + EVR comparison
   http.rs              HTTP client trait (ureq) + fake for tests
-  webui.rs             web UI dashboard: in-daemon HTTP
-                       server, dashboard + item + activity pages,
-                       JSON API, the one priority mutation
+  api.rs               daemon JSON/mutation API server
+                       (api_bind:api_port), published-state reads
+  api_dto.rs           wire DTOs, re-exported by crates/freshcrab-api
+crates/
+  freshcrab-api/       the daemon/UI wire contract (DTO re-exports)
+  freshcrab-ui/        standalone dashboard binary: HTML rendering
+                       fed by /api/state, /api/* proxy to the daemon
   sources/             ForgeSource trait + registry (one boxed source per
                        configured forge, rebuilt each poll cycle):
                        github.rs + gitlab.rs (direct REST over the

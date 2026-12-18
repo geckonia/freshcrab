@@ -47,9 +47,9 @@ fails (the cycle still runs, but nothing classifies). `--live` turns live
 mode on and `--testing` holds every filing for human review, so the
 run does the real work and files nothing. `--network host` shares the
 host's loopback with the container, which is what makes the
-loopback-bound dashboard reachable (see the web UI below). The image
+loopback-bound daemon API reachable (see the web UI below). The image
 alone does not choose the network: without `--network host` the
-dashboard stays on the container's own loopback. A live
+API stays on the container's own loopback. A live
 run needs a finite
 observer budget (`token_cap` and/or `money_cap_micros` in the
 `observer:` section of the config) or the daemon refuses to start;
@@ -68,29 +68,44 @@ podman build -t freshcrab -f Dockerfile .
 podman run --rm -v "$PWD/config.yaml:/app/config.yaml:ro" freshcrab
 ```
 
-The daemon also serves its web UI dashboard on loopback
-(`http://127.0.0.1:8080` by default). The dashboard binds the
-container's loopback, so a published port cannot reach it: the
-forward lands on the container's own address, where nothing
-listens. Run the container on the host network instead, and the
-dashboard is at `http://127.0.0.1:8080` on the host, host-local
-only — with the default loopback `ui_bind`; a configured `ui_bind`
-moves the dashboard: a specific address is reachable at that
-address, while a wildcard (`0.0.0.0` or `::`) listens on all
-interfaces and is reached at a host address with the configured
-`ui_port`. The host's configured `ui_port` must be free: a bind
-failure is fatal to the daemon.
+The dashboard is a separate process, `freshcrab-ui`, in the same
+image. The daemon serves JSON only on `api_bind:api_port`
+(default `127.0.0.1:8081`; `api_port: 0` is headless); the UI
+renders HTML from `GET /api/state` and proxies `/api/*` to the
+daemon. Both bind loopback by default, so a published port
+cannot reach either: the forward lands on the container's own
+address, where nothing listens. Run both containers on the host
+network instead, and the dashboard is at `http://127.0.0.1:8080`
+on the host, host-local only. The UI container needs no secrets,
+no config, and no volumes — forge credentials stay in the daemon
+container alone:
 
 ```sh
 podman run --rm --network host -v "$PWD/config.yaml:/app/config.yaml:ro" freshcrab
+podman run --rm --network host --entrypoint freshcrab-ui freshcrab \
+  --bind 127.0.0.1 --port 8080 --daemon-url http://127.0.0.1:8081
 ```
+
+On a bridge network instead, set `api_bind: 0.0.0.0` in the
+daemon config, run the UI with `--bind 0.0.0.0` and a
+`--daemon-url` naming the daemon container, and publish only the
+dashboard port (`-p 127.0.0.1:8080:8080`). Mutations stay
+loopback-only at both hops either way. Daemon down, the UI
+serves its last snapshot under a stale banner (or a 503
+unreachable page when it never fetched one) and proxied `/api/*`
+answers 503 JSON. `ui_bind`/`ui_port` in an existing daemon
+config are accepted and ignored for one release, with one
+startup warning when non-default — remove them; the dashboard
+bind is the UI's `--bind`/`--port` now. A bind failure on
+`api_port` is fatal to the daemon when the API is enabled.
 
 The dashboard is a read-first view of the queue
 (docs/architecture.md); the writes it offers are the priority
 override and the human decisions (`POST /api/decide` and `POST
 /api/review-decide`, the same decisions as the `freshcrab decide`
-CLI), both loopback-only. In dry-run the decisions validate and
-report would-do instead of writing.
+CLI), both loopback-only at the UI edge and again daemon-side. In
+dry-run the decisions validate and report would-do instead of
+writing.
 
 Open **Package Spend** at `/budget` and select **Today** or **This Month**.
 Choose a package to see its steps, models and backends, or follow the
@@ -316,16 +331,17 @@ kill_switch: false
 report_only: true
 dry_run: true
 
-# The web UI dashboard (docs/architecture.md): bound at daemon
-# startup, so changing the bind or the port needs a restart.
-# Host-local reachability assumes the loopback bind below: the
-# image alone does not choose the network, so the container
-# reaches the host's loopback only on the host network
-# (--network host, or Network=host in the shipped Quadlet unit).
+# The daemon API (docs/architecture.md): JSON/mutations for the
+# standalone freshcrab-ui dashboard, bound at daemon startup, so
+# changing the bind or the port needs a restart. api_port: 0 is
+# a headless daemon. The dashboard itself is configured by the
+# freshcrab-ui flags (--bind/--port/--daemon-url), not here;
+# ui_bind/ui_port from older configs are accepted and ignored
+# for one release, with a startup warning when non-default.
 # The base URL is reloaded each cycle; empty means notifications
 # carry no dashboard link.
-ui_bind: 127.0.0.1
-ui_port: 8080
+api_bind: 127.0.0.1
+api_port: 8081
 ui_base_url: ""
 
 # The OBS home project the worker branches under (empty = derive it
