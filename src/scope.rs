@@ -17,6 +17,9 @@
 //!   patterns are searches, not full matches.
 //! * `OFF` is `{"disabled"}` only: an `excluded` repo/arch still counts
 //!   as judged, because exclusion follows the spec the change may edit.
+//!   Separately, a repository cell whose own state is `broken` or
+//!   `excluded` is OBS-side state and carries no build evidence in any
+//!   settle judge (`repository_carries_no_evidence`).
 
 use regex::Regex;
 use std::sync::LazyLock;
@@ -65,6 +68,15 @@ pub fn is_default_arch(arch: &str) -> bool {
 /// only. `excluded` still counts as judged.
 pub fn is_off(code: &str) -> bool {
     OFF.contains(&code)
+}
+
+/// Whether a repository cell state carries no build evidence: a
+/// `broken` repository (e.g. unresolvable preinstalls in the
+/// repository itself) or an `excluded` one is OBS-side state, not
+/// the package's build. Every settle judge skips such cells —
+/// neither green credit nor a failure, and never a wait.
+pub fn repository_carries_no_evidence(code: &str) -> bool {
+    matches!(code, "broken" | "excluded")
 }
 
 /// Whether repo/arch of a build in `project` counts under the default
@@ -275,5 +287,15 @@ mod tests {
         assert!(!is_off("excluded"));
         assert!(!is_off("succeeded"));
         assert!(!is_off(""));
+    }
+
+    #[test]
+    fn broken_and_excluded_repositories_carry_no_evidence() {
+        assert!(repository_carries_no_evidence("broken"));
+        assert!(repository_carries_no_evidence("excluded"));
+        assert!(!repository_carries_no_evidence("published"));
+        assert!(!repository_carries_no_evidence("building"));
+        assert!(!repository_carries_no_evidence("disabled"));
+        assert!(!repository_carries_no_evidence(""));
     }
 }

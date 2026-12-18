@@ -3104,9 +3104,9 @@ pub struct BuildCell {
     #[serde(default)]
     pub dirty: bool,
     /// The repository's own state (`published`, `broken`, ...):
-    /// a `broken` repository is not green evidence either, even
-    /// when the package code still reads `succeeded`. Empty for
-    /// cells written before the field existed.
+    /// a `broken` or `excluded` repository is OBS-side state and
+    /// carries no build evidence either way. Empty for cells
+    /// written before the field existed.
     #[serde(default)]
     pub repository_code: String,
 }
@@ -8666,10 +8666,13 @@ fn build_status_for(
 /// any failure dominates, then any in-progress build, then all
 /// green; no evidence at all is `unknown`. All green needs a
 /// settled clean cell on Tumbleweed and on Leap 16, on BOTH
-/// required arches (x86_64 and aarch64): a dirty cell or a cell
-/// in a broken repository is stale evidence, not green, so a
-/// matrix missing a settled clean cell for any of the four
-/// combos is unknown, not green.
+/// required arches (x86_64 and aarch64): a dirty cell is stale
+/// evidence, not green, so a matrix missing a settled clean
+/// cell for any of the four combos is unknown, not green. A
+/// broken or excluded repository cell is OBS-side state, not
+/// this package's build: it carries no evidence either way —
+/// neither green credit nor a failure — mirroring the bounded
+/// wait judge in `crate::waits`.
 fn classify_build(cells: &[BuildCell]) -> String {
     let mut tw_x86 = false;
     let mut tw_aarch64 = false;
@@ -8677,14 +8680,16 @@ fn classify_build(cells: &[BuildCell]) -> String {
     let mut leap_aarch64 = false;
     let mut any_building = false;
     for cell in cells {
+        if crate::scope::repository_carries_no_evidence(&cell.repository_code) {
+            continue;
+        }
         match build_code_kind(&cell.code) {
             BuildCodeKind::Failed => return "any_failed".to_string(),
             BuildCodeKind::Building => any_building = true,
             BuildCodeKind::Green => {
-                // A green code in a dirty cell or a broken
-                // repository is stale, not settled: it earns no
-                // green credit.
-                if cell.dirty || cell.repository_code == "broken" {
+                // A green code in a dirty cell is stale, not
+                // settled: it earns no green credit.
+                if cell.dirty {
                     continue;
                 }
                 if is_tumbleweed_repo(&cell.repository) {
@@ -31109,22 +31114,29 @@ mod tests {
             ]),
             "unknown"
         );
-        // A broken repository earns no green credit either.
-        assert_eq!(
-            classify_build(&[
-                cell("openSUSE_Tumbleweed", "x86_64", "succeeded"),
-                cell("openSUSE_Tumbleweed", "aarch64", "succeeded"),
-                cell("openSUSE_Leap_16.0", "x86_64", "succeeded"),
-                BuildCell {
-                    repository: "openSUSE_Leap_16.0".to_string(),
-                    arch: "aarch64".to_string(),
-                    code: "succeeded".to_string(),
-                    dirty: false,
-                    repository_code: "broken".to_string(),
-                },
-            ]),
-            "unknown"
-        );
+        // A broken or excluded repository cell is OBS-side state:
+        // it earns no green credit, but it is not a failure
+        // either — the healthy combos alone cannot make all_green
+        // without the fourth, and a failed package code inside
+        // the broken cell does not dominate.
+        for repository_code in ["broken", "excluded"] {
+            assert_eq!(
+                classify_build(&[
+                    cell("openSUSE_Tumbleweed", "x86_64", "succeeded"),
+                    cell("openSUSE_Tumbleweed", "aarch64", "succeeded"),
+                    cell("openSUSE_Leap_16.0", "x86_64", "succeeded"),
+                    BuildCell {
+                        repository: "openSUSE_Leap_16.0".to_string(),
+                        arch: "aarch64".to_string(),
+                        code: "failed".to_string(),
+                        dirty: false,
+                        repository_code: repository_code.to_string(),
+                    },
+                ]),
+                "unknown",
+                "{repository_code} cell must not read any_failed"
+            );
+        }
     }
 
     #[test]

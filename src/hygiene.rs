@@ -92,9 +92,13 @@ fn base_package(name: &str) -> &str {
 /// A results cell is settled evidence for one package when the cell
 /// belongs to the swept project, is not marked dirty, and its state
 /// is not a waiting state. A cell from another project is not
-/// evidence about this project at all.
+/// evidence about this project at all, and a broken or excluded
+/// repository cell is OBS-side state carrying no build evidence.
 fn cell_is_settled(cell: &BuildResult, project: &str) -> bool {
-    cell.project == project && !cell.dirty && !geectl::obs::is_pending_code(&cell.code)
+    cell.project == project
+        && !cell.dirty
+        && !geectl::obs::is_pending_code(&cell.code)
+        && !crate::scope::repository_carries_no_evidence(&cell.code)
 }
 
 /// One build-matrix entry: the architecture, whether the cell
@@ -589,12 +593,16 @@ fn sweep_long_broken_with_meta(
     // The build matrix, keyed by (repository, base package): the
     // statuses with the architecture each came from and whether the
     // cell carrying them is settled. Cells from another project are
-    // not evidence about this project and are skipped. Multibuild
+    // not evidence about this project and are skipped, as are
+    // broken/excluded repository cells (OBS-side state, no build
+    // evidence either way — skipping, not unsettled, so a healthy
+    // cell in the same repository still judges alone, while a
+    // repository with only such cells stays unproven). Multibuild
     // flavors travel as `pkg:flavor` and belong to `pkg`; the full
     // flavor name stays on the status for the history lookup.
     let mut by_repo_package: BuildMatrix = HashMap::new();
     for cell in &results.results {
-        if cell.project != project {
+        if cell.project != project || crate::scope::repository_carries_no_evidence(&cell.code) {
             continue;
         }
         let settled = cell_is_settled(cell, project);
@@ -1939,6 +1947,10 @@ mod tests {
             &cell("other:project", "published", false),
             project
         ));
+        // A broken or excluded repository cell is OBS-side state:
+        // never settled failure evidence, however clean.
+        assert!(!cell_is_settled(&cell(project, "broken", false), project));
+        assert!(!cell_is_settled(&cell(project, "excluded", false), project));
     }
 
     #[test]
