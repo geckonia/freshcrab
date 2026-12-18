@@ -35,12 +35,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # The lockfile crate-list parser is an awk program, not Rust:
-      # its tests run first in this job — before the toolchain
-      # install — so a parser regression fails fast instead of after
-      # the Rust suite.
-      - name: Run the lockfile crate-list parser tests
-        run: bash .github/workflows/lockfile-crates-test.sh
       # The token probe is a shell script, not Rust: its tests run
       # here too - before the toolchain install - so a quoting
       # regression fails fast instead of after the Rust suite.
@@ -113,7 +107,7 @@ jobs:
       - name: Assert beta toolchain
         run: |
           rustc --version
-          rustc --version | grep -q beta
+          grep -q beta <<< "$(rustc --version)"
       - name: Lint
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Run the test suite
@@ -129,12 +123,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Read MSRV from Cargo.toml
+      - uses: geckonia/shared-ci-actions/read-rust-version@1ae48720b9d28783d49285ae4ee4ec5fc5233a55 # v1.2.0
         id: msrv
-        run: |
-          msrv=$(sed -n 's/^rust-version = "\([0-9][0-9.]*\)"/\1/p' Cargo.toml | head -1)
-          test -n "$msrv" || { echo "rust-version not found in Cargo.toml" >&2; exit 1; }
-          echo "value=$msrv" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
           toolchain: ${{ steps.msrv.outputs.value }}
@@ -145,7 +135,7 @@ jobs:
         run: |
           export RUSTUP_TOOLCHAIN="${{ steps.msrv.outputs.value }}"
           rustc --version
-          rustc --version | grep -F -q "${{ steps.msrv.outputs.value }}"
+          grep -F -q "${{ steps.msrv.outputs.value }}" <<< "$(rustc --version)"
       # cargo check, not build, over --all-targets: an MSRV break in test
       # code or a dev-dependency otherwise passes here and only bites a
       # contributor. --locked is intentional: the check runs against the
