@@ -1173,7 +1173,7 @@ them by name:
 
 | Tool | What it is | How the agent invokes it |
 |---|---|---|
-| `rpmcrab` | the linter | `rpmcrab <rpm>` — target 0 errors / 0 warnings |
+| `rpmcrab` | the linter | `rpmcrab --format json <rpm>` — target 0 errors / 0 warnings; the `summary.metrics` object rides the completion file |
 | `spec-cleaner` | the spec cleaner | `spec-cleaner -i --remove-groups --suse-copyright <spec>` (full mode, final step) |
 | `geectl` | the OBS client | `geectl branch branch-package`, `geectl local-build build`, `geectl commit`, `geectl request file` |
 | `bugwarden` | the Bugzilla helper | read bugs, post comments |

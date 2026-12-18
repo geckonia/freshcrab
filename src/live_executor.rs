@@ -517,6 +517,11 @@ impl CompletionFile {
                     .to_string(),
             );
         }
+        if self.rpmcrab_metrics.is_some() && !self.steps.rpmcrab {
+            return Err(
+                "completion reports rpmcrab metrics without attesting the rpmcrab step".to_string(),
+            );
+        }
         Ok(())
     }
 }
@@ -2837,6 +2842,29 @@ mod tests {
         let entry = test_entry("foo");
         let err = completion.validate_for(&spawn, &entry).unwrap_err();
         assert!(err.contains("without a model"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn completion_validate_for_rejects_rpmcrab_metrics_without_the_step() {
+        // Counters from a validate run the completion does not
+        // attest are contradictory: the daemon sums what a
+        // completion reports, so an unattested report must fail
+        // here instead of entering the retained sum. The same
+        // counters with the step attested validate.
+        let mut completion = valid_completion();
+        completion.rpmcrab_metrics = Some(crate::api_dto::RpmcrabMetricsDto {
+            checks_run: 10,
+            ..Default::default()
+        });
+        let spawn = SpawnRecord::new("run-1", "cid", "freshcrab-worker-run-1", "/tmp/run-1");
+        let entry = test_entry("foo");
+        completion.validate_for(&spawn, &entry).unwrap();
+        completion.steps.rpmcrab = false;
+        let err = completion.validate_for(&spawn, &entry).unwrap_err();
+        assert!(
+            err.contains("without attesting the rpmcrab step"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

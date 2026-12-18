@@ -220,8 +220,21 @@ mod tests {
             "security"
         );
         assert!(json["snapshot"].get("entry_views").is_none());
-        assert_eq!(json["tool_metrics"]["geectl"]["http_requests"], 100);
-        assert_eq!(json["tool_metrics"]["rpmcrab"]["checks_run"], 10);
+        assert_eq!(
+            json["tool_metrics"]["geectl"],
+            serde_json::json!({
+                "http_requests": 100, "http_retries": 3, "http_errors": 2,
+                "cache_hits": 40, "cache_misses": 9
+            })
+        );
+        assert_eq!(
+            json["tool_metrics"]["rpmcrab"],
+            serde_json::json!({
+                "checks_run": 10, "checks_skipped": 1, "packages_parsed": 2,
+                "specfiles_parsed": 3, "parse_failures": 0, "findings_error": 4,
+                "findings_warning": 5, "findings_info": 6, "findings_filtered": 7
+            })
+        );
         let view = entry_view();
         let view_json = serde_json::to_value(&view).unwrap();
         assert_eq!(view_json["ocr"]["truncated"], true);
