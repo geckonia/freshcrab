@@ -53,14 +53,15 @@ use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode
 use serde::{Deserialize, Serialize};
 
 use crate::api_dto::{
-    API_VERSION, BudgetDto, ComparisonViewDto, ConfigViewDto, EntryViewDto, InstancesDto,
-    OcrViewDto, SnapshotDto, StateDto,
+    API_VERSION, BudgetDto, ComparisonViewDto, ConfigViewDto, EntryViewDto, GeectlMetricsDto,
+    InstancesDto, OcrViewDto, SnapshotDto, StateDto, ToolMetricsDto,
 };
 mod update_check;
 use crate::config::{Config, Priority, load_config, set_priority_override, valid_override_handle};
 use crate::daemon::{PollSummary, effective_dry_run};
 use crate::dry_run::DryRun;
 use crate::forward::ForwardVerdict;
+use crate::metrics::Metrics;
 use crate::notify::submission_url;
 use crate::observer::{BudgetSnapshot, Observer};
 use crate::queue::{
@@ -198,6 +199,7 @@ pub struct PublishedState {
     pub(crate) budget: Option<Arc<BudgetTake>>,
     pub cycle: CycleStatus,
     pub poll: Option<PollSummary>,
+    pub tool_metrics: ToolMetricsDto,
 }
 
 /// The read half of a published state: the snapshot and budget
@@ -209,6 +211,7 @@ pub struct PublishedRead {
     pub budget: Arc<BudgetTake>,
     pub cycle: CycleStatus,
     pub poll: Option<PollSummary>,
+    pub tool_metrics: ToolMetricsDto,
 }
 
 /// The state the server thread shares with the daemon: the
@@ -237,6 +240,9 @@ pub struct ApiState {
     /// daemon loop's formula), so a decide in dry-run validates
     /// and reports would-do like the CLI instead of writing.
     pub dry_run_override: Option<bool>,
+    /// The daemon's metrics store, shared with the cycle: the
+    /// publish path reads the retained rpmcrab sum from it.
+    pub metrics: Arc<Metrics>,
 }
 
 impl ApiState {
@@ -292,6 +298,7 @@ impl ApiState {
         let now = now_unix();
         let snapshot = Arc::new(QueueSnapshot::from_queue_at(queue, now));
         let budget = Arc::new(take_budget_at(observer, now));
+        let tool_metrics = tool_metrics(&self.metrics);
         self.published.rcu(|current| {
             let mut next = (**current).clone();
             next.snapshot = Some(Arc::clone(&snapshot));
@@ -304,6 +311,7 @@ impl ApiState {
                 next.poll = Some(poll.clone());
             }
             next.cycle = cycle.clone();
+            next.tool_metrics = tool_metrics.clone();
             Arc::new(next)
         });
     }
@@ -341,6 +349,7 @@ impl ApiState {
             budget,
             cycle: published.cycle.clone(),
             poll: published.poll.clone(),
+            tool_metrics: published.tool_metrics.clone(),
         })
     }
 }
@@ -604,6 +613,7 @@ impl FallbackCache {
             budget,
             cycle: CycleStatus::default(),
             poll: None,
+            tool_metrics: tool_metrics(&state.metrics),
         })
     }
 }
@@ -707,6 +717,24 @@ pub struct DashboardSnapshot {
     pub budget: Arc<BudgetTake>,
     pub cycle: CycleStatus,
     pub poll: Option<PollSummary>,
+    pub tool_metrics: ToolMetricsDto,
+}
+
+/// The tool counters as of now: geectl's process-wide snapshot
+/// converted to the wire shape, plus the rpmcrab sum the
+/// metrics store retained from collected completions.
+fn tool_metrics(metrics: &Metrics) -> ToolMetricsDto {
+    let snapshot = geectl::metrics::snapshot();
+    ToolMetricsDto {
+        geectl: GeectlMetricsDto {
+            http_requests: snapshot.http_requests,
+            http_retries: snapshot.http_retries,
+            http_errors: snapshot.http_errors,
+            cache_hits: snapshot.cache_hits,
+            cache_misses: snapshot.cache_misses,
+        },
+        rpmcrab: metrics.rpmcrab_metrics(),
+    }
 }
 
 /// One parsed HTTP request: the method, the path, the query
@@ -3415,6 +3443,7 @@ fn handle_connection(
                     budget: published.budget,
                     cycle: published.cycle,
                     poll: published.poll,
+                    tool_metrics: published.tool_metrics,
                 },
                 None => match fallback.take(state, now_unix()) {
                     Ok(dashboard) => dashboard,
@@ -3600,6 +3629,7 @@ pub fn state_dto(
             dry_run: effective_dry_run(dry_run_override, config.dry_run),
         },
         instances,
+        tool_metrics: dashboard.tool_metrics.clone(),
     }
 }
 
@@ -4171,6 +4201,7 @@ mod tests {
             budget: Arc::new(budget.clone()),
             cycle: CycleStatus::default(),
             poll: None,
+            tool_metrics: ToolMetricsDto::default(),
         }
     }
 
@@ -5813,6 +5844,7 @@ mod tests {
                 budget: published.budget,
                 cycle: published.cycle,
                 poll: published.poll,
+                tool_metrics: published.tool_metrics,
             })
             .unwrap_or_else(|| dashboard_for(&canned_snapshot(), &canned_budget()));
         let panel = BudgetPanel::from_snapshots(&dashboard, config, None);
@@ -5850,6 +5882,7 @@ mod tests {
             published: ArcSwap::from_pointee(PublishedState::default()),
             config_path: "config.yaml".to_string(),
             dry_run_override: None,
+            metrics: Arc::new(crate::metrics::Metrics::new()),
         });
         {
             let queue_guard = state.queue.lock().unwrap();
@@ -7659,6 +7692,7 @@ mod tests {
             published: ArcSwap::from_pointee(PublishedState::default()),
             config_path: "config.yaml".to_string(),
             dry_run_override: None,
+            metrics: Arc::new(crate::metrics::Metrics::new()),
         };
         assert!(state.read_published().is_none());
         let poll = PollSummary {
@@ -7708,6 +7742,58 @@ mod tests {
         assert_eq!(published.cycle.finished_at, Some(1_700_001_200));
     }
 
+    /// Publish fills the tool metrics: the retained rpmcrab sum
+    /// as recorded, and geectl's counters as of the publish.
+    /// The counters are process-wide and monotonic, so each
+    /// published count sits between the baseline plus the
+    /// increments recorded here and a later snapshot.
+    #[test]
+    fn publish_fills_tool_metrics() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let observer = test_observer(path.to_str().unwrap());
+        let state = ApiState {
+            queue: Arc::new(Mutex::new(queue)),
+            observer: Arc::clone(&observer),
+            published: ArcSwap::from_pointee(PublishedState::default()),
+            config_path: "config.yaml".to_string(),
+            dry_run_override: None,
+            metrics: Arc::new(crate::metrics::Metrics::new()),
+        };
+        let reported = crate::api_dto::RpmcrabMetricsDto {
+            checks_run: 10,
+            findings_error: 2,
+            ..Default::default()
+        };
+        state.metrics.record_rpmcrab(&reported);
+        let baseline = geectl::metrics::snapshot();
+        geectl::metrics::global().record_http_request(true);
+        geectl::metrics::global().record_http_error();
+        geectl::metrics::global().record_cache_hit();
+        geectl::metrics::global().record_cache_miss();
+        state.publish(
+            &state.queue.lock().unwrap(),
+            &observer.lock().unwrap(),
+            None,
+            CycleStatus::default(),
+        );
+        let published = state.read_published().expect("published state");
+        assert_eq!(published.tool_metrics.rpmcrab, Some(reported));
+        let snapshot = geectl::metrics::snapshot();
+        let geectl = published.tool_metrics.geectl;
+        assert!(geectl.http_requests >= baseline.http_requests.saturating_add(1));
+        assert!(geectl.http_retries >= baseline.http_retries.saturating_add(1));
+        assert!(geectl.http_errors >= baseline.http_errors.saturating_add(1));
+        assert!(geectl.cache_hits >= baseline.cache_hits.saturating_add(1));
+        assert!(geectl.cache_misses >= baseline.cache_misses.saturating_add(1));
+        assert!(geectl.http_requests <= snapshot.http_requests);
+        assert!(geectl.http_retries <= snapshot.http_retries);
+        assert!(geectl.http_errors <= snapshot.http_errors);
+        assert!(geectl.cache_hits <= snapshot.cache_hits);
+        assert!(geectl.cache_misses <= snapshot.cache_misses);
+    }
+
     /// One HTTP GET over a fresh connection, read to close: the
     /// socket tests' request/response round-trip, shared by the
     /// tests that need two reads in a row.
@@ -7755,6 +7841,7 @@ mod tests {
             config_path: path.to_str().unwrap().to_string() + ".missing-config.yaml",
             dry_run_override: None,
             published: ArcSwap::from_pointee(PublishedState::default()),
+            metrics: Arc::new(crate::metrics::Metrics::new()),
         });
         {
             let queue_guard = state.queue.lock().unwrap();
@@ -7816,6 +7903,7 @@ mod tests {
             published: ArcSwap::from_pointee(PublishedState::default()),
             config_path: path.to_str().unwrap().to_string() + ".missing-config.yaml",
             dry_run_override: None,
+            metrics: Arc::new(crate::metrics::Metrics::new()),
         });
         {
             let queue_guard = state.queue.lock().unwrap();
@@ -7889,6 +7977,7 @@ mod tests {
             published: ArcSwap::from_pointee(PublishedState::default()),
             config_path: path.to_str().unwrap().to_string() + ".missing-config.yaml",
             dry_run_override: None,
+            metrics: Arc::new(crate::metrics::Metrics::new()),
         });
         let (_server, port) = spawn_api_on_free_port(Arc::clone(&state), "127.0.0.1");
         let _held = state.queue.lock().unwrap();
@@ -8290,6 +8379,7 @@ mod tests {
             config_path: path.to_string_lossy().into_owned(),
             dry_run_override: None,
             published: ArcSwap::from_pointee(PublishedState::default()),
+            metrics: Arc::new(crate::metrics::Metrics::new()),
         };
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -8371,6 +8461,7 @@ mod tests {
             config_path: path.to_str().unwrap().to_string() + ".missing-config.yaml",
             dry_run_override: None,
             published: ArcSwap::from_pointee(PublishedState::default()),
+            metrics: Arc::new(crate::metrics::Metrics::new()),
         });
         let (_server, port) = spawn_api_on_free_port(Arc::clone(&state), "127.0.0.1");
         let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
@@ -8445,6 +8536,7 @@ mod tests {
             config_path: path.to_str().unwrap().to_string() + ".missing-config.yaml",
             dry_run_override: None,
             published: ArcSwap::from_pointee(PublishedState::default()),
+            metrics: Arc::new(crate::metrics::Metrics::new()),
         });
         let port = {
             let listener = TcpListener::bind("0.0.0.0:0").unwrap();
@@ -8497,6 +8589,7 @@ mod tests {
             config_path: path.to_str().unwrap().to_string() + ".missing-config.yaml",
             dry_run_override: None,
             published: ArcSwap::from_pointee(PublishedState::default()),
+            metrics: Arc::new(crate::metrics::Metrics::new()),
         });
         let (_server, port) = spawn_api_on_free_port(Arc::clone(&state), "::1");
         let mut stream = TcpStream::connect((std::net::Ipv6Addr::LOCALHOST, port)).unwrap();
@@ -8540,6 +8633,7 @@ mod tests {
             config_path: path.to_str().unwrap().to_string() + ".missing-config.yaml",
             dry_run_override: None,
             published: ArcSwap::from_pointee(PublishedState::default()),
+            metrics: Arc::new(crate::metrics::Metrics::new()),
         });
         let (_server, port) = spawn_api_on_free_port(Arc::clone(&state), "127.0.0.1");
         let request = |raw: &[u8]| -> String {

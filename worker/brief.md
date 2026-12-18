@@ -91,9 +91,10 @@ step in that record, with its decision applied, instead of starting cold.
    — never hand-pick parts of its diff.
 4. **Build in OBS.** Build with `geectl local-build build`, commit with
    `geectl commit`, and wait for the server build.
-5. **Validate.** Run rpmcrab over the built RPMs. Target: 0 errors /
-   0 warnings. Fix findings; never add a filter. Info-severity findings
-   are not fix targets.
+5. **Validate.** Run rpmcrab over the built RPMs with
+   `--format json`; keep its `summary.metrics` object for the
+   completion file. Target: 0 errors / 0 warnings. Fix findings;
+   never add a filter. Info-severity findings are not fix targets.
 6. **Adversarial audit.** Before filing, re-read every hunk against the
    pristine spec; re-verify every claim in the SR text and the `.changes`
    entry against the change itself; verify every touched name live.
@@ -195,6 +196,10 @@ contract; the daemon validates them, it does not guess:
   as epoch seconds, for duration accounting.
 - `model` — your own model (the agent model, not the grading
   model).
+- `rpmcrab_metrics` — the `summary.metrics` object from the
+  validate run's `rpmcrab --format json` output, copied verbatim
+  (all nine counters), or `null` when rpmcrab reported no
+  metrics. Never invent or recompute the counters.
 - `log_tail` — the last 100 lines of your log, as an array of
   strings.
 
@@ -382,6 +387,7 @@ Write `completion.json` in the per-run workdir — the directory holding this br
 - `tokens_input`, `tokens_cache_read`, `tokens_cache_write`, `tokens_out` — always `null`. A Muse worker cannot meter its own Hatch usage; the daemon commits the observer's estimate instead. Never invent numbers.
 - `started_at`, `finished_at` — when this run started and finished, as epoch seconds, for duration accounting.
 - `model` — always `null`. The Muse worker's model is not metered or priced.
+- `rpmcrab_metrics` — the `summary.metrics` object from the validate run's `rpmcrab --format json` output, copied verbatim (all nine counters), or `null` when rpmcrab reported no metrics. Never invent or recompute the counters.
 - `log_tail` — the last 100 lines of your log, as an array of strings.
 
 ## External variant (external backend only)
@@ -429,4 +435,5 @@ Write `completion.json` in the per-run workdir — the directory holding this br
 - `tokens_input`, `tokens_cache_read`, `tokens_cache_write`, `tokens_out` — your metered token counts for this run, or `null` when your backend does not report them. Uncached means NOT including cached tokens: providers disagree on whether input includes cached tokens, so the uncached meaning is pinned here — never fold cache reads or writes into this number. Never invent numbers: report what your backend metered, nothing else.
 - `started_at`, `finished_at` — when this run started and finished, as epoch seconds, for duration accounting.
 - `model` — your own model (the agent model, not the grading model), or `null` when your backend does not report one.
+- `rpmcrab_metrics` — the `summary.metrics` object from the validate run's `rpmcrab --format json` output, copied verbatim (all nine counters), or `null` when rpmcrab reported no metrics. Never invent or recompute the counters.
 - `log_tail` — the last 100 lines of your log, as an array of strings.

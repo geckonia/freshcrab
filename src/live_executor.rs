@@ -17,6 +17,7 @@
 //! own environment at spawn time — a name absent from the daemon
 //! env is skipped, never passed empty.
 
+use crate::api_dto::RpmcrabMetricsDto;
 use crate::atomic::atomic_write;
 use crate::config::{AgentBackend, AgentSettings};
 use crate::dry_run::DryRun;
@@ -187,6 +188,10 @@ pub struct CompletionFile {
     /// stands).
     #[serde(default)]
     pub model: Option<String>,
+    /// The rpmcrab `summary.metrics` object from the validate
+    /// run, verbatim, or `null` when rpmcrab reported none.
+    #[serde(default)]
+    pub rpmcrab_metrics: Option<RpmcrabMetricsDto>,
     /// The last 100 lines of the agent's log, as an array of
     /// strings. Longer tails violate the contract.
     pub log_tail: Vec<String>,
@@ -2684,11 +2689,61 @@ mod tests {
             started_at: 1000,
             finished_at: 2000,
             model: Some("anthropic/claude-sonnet".to_string()),
+            rpmcrab_metrics: None,
             log_tail: vec!["done".to_string()],
         };
         let text = serde_json::to_string(&completion).unwrap();
         let parsed: CompletionFile = serde_json::from_str(&text).unwrap();
         assert_eq!(parsed, completion);
+    }
+
+    #[test]
+    fn completion_file_rpmcrab_metrics_parse_strictly() {
+        let mut value = serde_json::to_value(valid_completion()).unwrap();
+        // Absent and null both read as not reported.
+        value.as_object_mut().unwrap().remove("rpmcrab_metrics");
+        let parsed: CompletionFile = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(parsed.rpmcrab_metrics, None);
+        value["rpmcrab_metrics"] = serde_json::Value::Null;
+        let parsed: CompletionFile = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(parsed.rpmcrab_metrics, None);
+
+        let metrics = serde_json::json!({
+            "checks_run": 10, "checks_skipped": 1, "packages_parsed": 2,
+            "specfiles_parsed": 3, "parse_failures": 0, "findings_error": 4,
+            "findings_warning": 5, "findings_info": 6, "findings_filtered": 7
+        });
+        value["rpmcrab_metrics"] = metrics.clone();
+        let parsed: CompletionFile = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(
+            parsed.rpmcrab_metrics,
+            Some(RpmcrabMetricsDto {
+                checks_run: 10,
+                checks_skipped: 1,
+                packages_parsed: 2,
+                specfiles_parsed: 3,
+                parse_failures: 0,
+                findings_error: 4,
+                findings_warning: 5,
+                findings_info: 6,
+                findings_filtered: 7,
+            })
+        );
+
+        // Unknown, missing, and mistyped counters fail the read,
+        // like the other nested completion shapes.
+        let mut unknown = metrics.clone();
+        unknown["checks_ran"] = serde_json::json!(10);
+        value["rpmcrab_metrics"] = unknown;
+        assert!(serde_json::from_value::<CompletionFile>(value.clone()).is_err());
+        let mut missing = metrics.clone();
+        missing.as_object_mut().unwrap().remove("checks_run");
+        value["rpmcrab_metrics"] = missing;
+        assert!(serde_json::from_value::<CompletionFile>(value.clone()).is_err());
+        let mut mistyped = metrics;
+        mistyped["checks_run"] = serde_json::json!("10");
+        value["rpmcrab_metrics"] = mistyped;
+        assert!(serde_json::from_value::<CompletionFile>(value).is_err());
     }
 
     #[test]
@@ -3088,6 +3143,7 @@ mod tests {
             started_at: 1000,
             finished_at: 2000,
             model: None,
+            rpmcrab_metrics: None,
             log_tail: vec![],
         }
     }

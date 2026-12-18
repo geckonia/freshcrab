@@ -8364,6 +8364,7 @@ mod tests {
             started_at: 1000,
             finished_at: 2000,
             model: None,
+            rpmcrab_metrics: None,
             log_tail: vec![],
         }
     }
@@ -9044,6 +9045,7 @@ mod tests {
             started_at: 1_797_069_509,
             finished_at: 1_797_069_600,
             model: None,
+            rpmcrab_metrics: None,
             log_tail: vec!["done".to_string()],
         }
     }
@@ -9064,6 +9066,7 @@ mod tests {
             "started_at": 1797069509,
             "finished_at": 1797069600,
             "model": null,
+            "rpmcrab_metrics": null,
             "log_tail": ["done"]
         })
     }

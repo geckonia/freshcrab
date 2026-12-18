@@ -2,7 +2,7 @@
 name = "freshcrab-api"
 version.workspace = true
 edition = "2024"
-rust-version = "1.99.1"
+rust-version = "1.100.1"
 description = "Wire contract between the freshcrab daemon and the freshcrab-ui process"
 license = "Apache-2.0"
 repository = "https://github.com/geckonia/freshcrab"
