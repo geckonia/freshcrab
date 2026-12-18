@@ -173,30 +173,30 @@ pub struct CycleStatus {
 /// the end of every cycle; the server thread reads it under a
 /// `try_lock` and never blocks on a cycle for it.
 #[derive(Clone, Default)]
-pub(crate) struct PublishedState {
+pub struct PublishedState {
     pub(crate) snapshot: Option<Arc<QueueSnapshot>>,
     pub(crate) budget: Option<Arc<BudgetTake>>,
-    pub(crate) cycle: CycleStatus,
-    pub(crate) poll: Option<PollSummary>,
+    pub cycle: CycleStatus,
+    pub poll: Option<PollSummary>,
 }
 
 /// The read half of a published state: the snapshot and budget
 /// take unwrapped, so a handler never has to guess whether a
 /// published state is complete.
 #[derive(Clone)]
-pub(crate) struct PublishedRead {
-    pub(crate) snapshot: Arc<QueueSnapshot>,
-    pub(crate) budget: Arc<BudgetTake>,
-    pub(crate) cycle: CycleStatus,
-    pub(crate) poll: Option<PollSummary>,
+pub struct PublishedRead {
+    pub snapshot: Arc<QueueSnapshot>,
+    pub budget: Arc<BudgetTake>,
+    pub cycle: CycleStatus,
+    pub poll: Option<PollSummary>,
 }
 
 /// The state the server thread shares with the daemon: the
 /// in-memory queue and the in-memory observer behind mutexes,
 /// and the config path the thread reloads per request (last-good
 /// on a bad reload).
-pub(crate) struct ApiState {
-    pub(crate) queue: Arc<Mutex<Queue>>,
+pub struct ApiState {
+    pub queue: Arc<Mutex<Queue>>,
     /// The last state the daemon published (seeded at startup,
     /// re-published at each cycle end): the server thread loads
     /// this instead of taking the queue lock per request, so a
@@ -205,22 +205,22 @@ pub(crate) struct ApiState {
     /// the latest publication lock-free, and a write swaps it
     /// in with an RCU update — neither can be defeated by a
     /// live lock held elsewhere.
-    pub(crate) published: ArcSwap<PublishedState>,
+    pub published: ArcSwap<PublishedState>,
     /// The daemon's observer: the budget snapshot is taken from
     /// here per request, never from the ledger file, so the panel
     /// shows live reservations.
-    pub(crate) observer: Arc<Mutex<Observer>>,
-    pub(crate) config_path: String,
+    pub observer: Arc<Mutex<Observer>>,
+    pub config_path: String,
     /// The daemon's startup dry-run override (CLI flag > env
     /// var), fixed for the run: the decide endpoints resolve the
     /// effective dry-run per request as override-or-config (the
     /// daemon loop's formula), so a decide in dry-run validates
     /// and reports would-do like the CLI instead of writing.
-    pub(crate) dry_run_override: Option<bool>,
+    pub dry_run_override: Option<bool>,
 }
 
 impl ApiState {
-    pub(crate) fn watch_cycle(self: &Arc<Self>, queue: &mut Queue, reloaded: bool) {
+    pub fn watch_cycle(self: &Arc<Self>, queue: &mut Queue, reloaded: bool) {
         // Only a successful reload can displace an unpublished failed decision.
         let current = self.published.load();
         if !current.snapshot.as_ref().is_some_and(|snapshot| {
@@ -251,7 +251,7 @@ impl ApiState {
     /// captured instant, so the queue half's SR count and the
     /// budget half's spend are keyed to the same day even across
     /// a midnight UTC boundary.
-    pub(crate) fn publish(
+    pub fn publish(
         &self,
         queue: &Queue,
         observer: &Observer,
@@ -295,7 +295,7 @@ impl ApiState {
     /// only, and takes no lock — marking a cycle started can
     /// never hold a decision refresh (or a read) off, and the
     /// snapshot, budget and poll halves survive it untouched.
-    pub(crate) fn mark_cycle_started(&self, at: u64) {
+    pub fn mark_cycle_started(&self, at: u64) {
         self.published.rcu(|current| {
             let mut next = (**current).clone();
             next.cycle = CycleStatus {
@@ -312,7 +312,7 @@ impl ApiState {
     /// blocks on a publish — or 503s because one is in flight.
     /// `None` only when nothing was ever published: the caller
     /// falls back to the per-request take, and only then to 503.
-    pub(crate) fn read_published(&self) -> Option<PublishedRead> {
+    pub fn read_published(&self) -> Option<PublishedRead> {
         let published = self.published.load_full();
         let snapshot = published.snapshot.clone()?;
         let budget = published.budget.clone()?;
@@ -453,7 +453,7 @@ impl ConfigCache {
 /// which does not change mid-process; the file mtime is what the
 /// cache keys on.
 #[derive(Default)]
-pub(crate) struct ScanCache {
+pub struct ScanCache {
     gate: ReloadGate,
     scan: Option<Arc<InstanceScan>>,
 }
@@ -462,7 +462,7 @@ impl ScanCache {
     /// The scan for this request: the cached scan when the geectl
     /// config file is unchanged since the last scan, a fresh scan
     /// otherwise.
-    pub(crate) fn current(&mut self) -> Option<Arc<InstanceScan>> {
+    pub fn current(&mut self) -> Option<Arc<InstanceScan>> {
         let mtime = geectl_config::config_path()
             .ok()
             .and_then(|path| std::fs::metadata(path).and_then(|m| m.modified()).ok());
@@ -817,7 +817,7 @@ fn read_chunk<R: Read>(
 /// and the response write run after the read, the write under
 /// its own CONNECTION_TIMEOUT_SECS socket timeout. Generic over
 /// `Read` so tests feed byte slices instead of binding a socket.
-fn read_request<R: Read>(reader: &mut R, deadline: Instant) -> Result<HttpRequest, ParseError> {
+pub fn read_request<R: Read>(reader: &mut R, deadline: Instant) -> Result<HttpRequest, ParseError> {
     let mut head: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 4096];
     let head_end = loop {
@@ -2260,7 +2260,7 @@ fn entry_row(entry: &QueueEntry, snapshot: &QueueSnapshot, config: &Config, now:
 /// One review record as a dashboard row. A record's default
 /// priority is hotfix when flagged hotfix, routine otherwise —
 /// records carry no update kind to derive one from.
-fn record_row(record: &ReviewRecord, config: &Config, now: u64) -> QueueRow {
+pub fn record_row(record: &ReviewRecord, config: &Config, now: u64) -> QueueRow {
     let default = if record.hotfix {
         Priority::Hotfix
     } else {
@@ -3185,42 +3185,21 @@ pub fn activity_stats(snapshot: &QueueSnapshot, from: u64, to: u64, now: u64) ->
     }
 }
 
-/// Which listener a connection arrived on: the daemon API
-/// (JSON only) or the embedded dashboard (HTML plus the same
-/// `/api/*` surface, served until the standalone UI replaces
-/// it).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ServeMode {
-    Api,
-    EmbeddedUi,
-}
-
 /// Spawn the daemon API server thread, bound once at startup to
 /// `bind:port`. A bind failure is fatal: the daemon exits 1,
 /// since an enabled API is not optional (disable it explicitly
 /// with `api_port: 0`).
+/// Spawn the daemon API server thread on `bind:port`, starting
+/// from the daemon's already-loaded config and reloading it
+/// per request. The bind is parsed as an IP literal (config
+/// load already rejects non-IP binds; this parse is the
+/// defence for any other caller), and a non-loopback bind
+/// warns loudly: the API has no authentication for reads.
 pub(crate) fn spawn_api_server(
     state: Arc<ApiState>,
     bind: &str,
     port: u16,
     initial: Config,
-) -> std::io::Result<JoinHandle<()>> {
-    spawn_server(state, bind, port, initial, ServeMode::Api)
-}
-
-/// Spawn one server thread (API or embedded dashboard) on
-/// `bind:port`, starting from the daemon's already-loaded
-/// config and reloading it per request. The bind is parsed as
-/// an IP literal (config load already rejects non-IP binds;
-/// this parse is the defence for any other caller), and a
-/// non-loopback bind warns loudly: neither surface has
-/// authentication for reads.
-pub(crate) fn spawn_server(
-    state: Arc<ApiState>,
-    bind: &str,
-    port: u16,
-    initial: Config,
-    mode: ServeMode,
 ) -> std::io::Result<JoinHandle<()>> {
     let ip: IpAddr = bind
         .parse()
@@ -3233,14 +3212,10 @@ pub(crate) fn spawn_server(
         );
     }
     eprintln!("freshcrab-ui: listening on {addr}");
-    let name = match mode {
-        ServeMode::Api => "freshcrab-api",
-        ServeMode::EmbeddedUi => "freshcrab-ui",
-    };
     let handle = thread::Builder::new()
-        .name(name.to_string())
+        .name("freshcrab-api".to_string())
         .spawn(move || {
-            let result = catch_unwind(AssertUnwindSafe(|| serve(listener, state, initial, mode)));
+            let result = catch_unwind(AssertUnwindSafe(|| serve(listener, state, initial)));
             if result.is_err() {
                 eprintln!("freshcrab-ui: server thread panicked, listener down (daemon continues)");
             }
@@ -3256,7 +3231,7 @@ fn accept_log_due(last: Option<Instant>) -> bool {
 
 /// The accept loop: one connection at a time, each behind
 /// socket timeouts and a panic boundary.
-fn serve(listener: TcpListener, state: Arc<ApiState>, initial: Config, mode: ServeMode) {
+fn serve(listener: TcpListener, state: Arc<ApiState>, initial: Config) {
     let mut fallback = FallbackCache::default();
     let mut config = initial;
     let mut last_accept_log: Option<Instant> = None;
@@ -3287,7 +3262,6 @@ fn serve(listener: TcpListener, state: Arc<ApiState>, initial: Config, mode: Ser
                 &mut config,
                 &mut config_cache,
                 &mut scan_cache,
-                mode,
             )
         }));
         if result.is_err() {
@@ -3306,7 +3280,6 @@ fn handle_connection(
     config: &mut Config,
     config_cache: &mut ConfigCache,
     scan_cache: &mut ScanCache,
-    mode: ServeMode,
 ) {
     let deadline = Instant::now() + Duration::from_secs(CONNECTION_TIMEOUT_SECS);
     let response = match read_request(
@@ -3335,10 +3308,7 @@ fn handle_connection(
                 respond(stream, &response);
                 return;
             }
-            if mode == ServeMode::Api
-                && request.path == "/api/state"
-                && state.read_published().is_none()
-            {
+            if request.path == "/api/state" && state.read_published().is_none() {
                 // No per-request take for the state DTO: before
                 // the first publish there is no state to serve.
                 respond(
@@ -3360,13 +3330,7 @@ fn handle_connection(
                 None => match fallback.take(state, now_unix()) {
                     Ok(dashboard) => dashboard,
                     Err(message) => {
-                        respond(
-                            stream,
-                            &Response::service_unavailable(
-                                is_api_target(Some(&request.path)) || mode == ServeMode::Api,
-                                message,
-                            ),
-                        );
+                        respond(stream, &Response::service_unavailable(true, message));
                         return;
                     }
                 },
@@ -3374,42 +3338,23 @@ fn handle_connection(
             config_cache.reload_if_stale(&state.config_path, config);
             let panel =
                 BudgetPanel::from_snapshots(&dashboard, config, config_cache.config_error());
-            match mode {
-                ServeMode::Api => route_api(
-                    &request,
-                    &dashboard,
-                    &panel,
-                    config,
-                    config_cache.config_error(),
-                    scan_cache,
-                    &state.config_path,
-                    &state.queue,
-                    &state.published,
-                    state.dry_run_override,
-                    stream.peer_addr().ok(),
-                ),
-                ServeMode::EmbeddedUi => crate::webui::route_embedded(
-                    &request,
-                    &dashboard,
-                    &panel,
-                    config,
-                    config_cache.config_error(),
-                    scan_cache,
-                    &state.config_path,
-                    &state.queue,
-                    &state.published,
-                    state.dry_run_override,
-                    stream.peer_addr().ok(),
-                ),
-            }
+            route_api(
+                &request,
+                &dashboard,
+                &panel,
+                config,
+                config_cache.config_error(),
+                scan_cache,
+                &state.config_path,
+                &state.queue,
+                &state.published,
+                state.dry_run_override,
+                stream.peer_addr().ok(),
+            )
         }
-        Err(ParseError::Oversized(target)) => {
-            Response::payload_too_large(is_api_target(target.as_deref()) || mode == ServeMode::Api)
-        }
-        Err(ParseError::Malformed(target)) => {
-            Response::bad_request(is_api_target(target.as_deref()) || mode == ServeMode::Api)
-        }
-        Err(ParseError::Incomplete) => Response::bad_request(mode == ServeMode::Api),
+        Err(ParseError::Oversized(_target)) => Response::payload_too_large(true),
+        Err(ParseError::Malformed(_target)) => Response::bad_request(true),
+        Err(ParseError::Incomplete) => Response::bad_request(true),
     };
     respond(stream, &response);
 }
@@ -3477,7 +3422,7 @@ fn entry_views(snapshot: &QueueSnapshot) -> Vec<EntryViewDto> {
 /// plus the config values rendering reads and the scan result,
 /// resolved daemon-side where the geectl config and the
 /// credential environment live.
-pub(crate) fn state_dto(
+pub fn state_dto(
     dashboard: &DashboardSnapshot,
     config: &Config,
     config_error: Option<&str>,
@@ -3545,7 +3490,7 @@ pub(crate) fn state_dto(
 /// unknown path is a 404 JSON error whatever the method; a
 /// known path with the wrong method is 405.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn route_api(
+pub fn route_api(
     request: &HttpRequest,
     dashboard: &DashboardSnapshot,
     panel: &BudgetPanel,
@@ -3678,18 +3623,11 @@ mod tests {
     use crate::queue::{
         DedupChecks, HandoffKind, HandoffProgress, HandoffRecord, ItemLock, PendingFiling,
     };
-    use crate::review_queue::format_cap;
     use crate::review_queue::ReviewAction;
     use crate::target::Target;
-    use crate::webui::{
-        cooldown_text, render_activity, render_activity_graph, render_budget_panel,
-        render_dashboard, render_dispatch, render_item, spawn_ui_server,
-    };
     use std::collections::BTreeMap;
 
-    /// Route one request in tests the way the embedded dashboard
-    /// listener does: `/api/*` to the daemon API route, pages to
-    /// the HTML route.
+    /// Route one request in tests through the daemon API route.
     #[allow(clippy::too_many_arguments)]
     fn route_dispatch(
         request: &HttpRequest,
@@ -3703,7 +3641,7 @@ mod tests {
         dry_run_override: Option<bool>,
         remote: Option<SocketAddr>,
     ) -> Response {
-        crate::webui::route_embedded(
+        route_api(
             request,
             dashboard,
             panel,
@@ -4368,74 +4306,6 @@ mod tests {
     }
 
     #[test]
-
-    fn cooldown_expired_requires_self_filed_and_excludes_hotfix() {
-        let config = canned_config();
-        let now = now_unix();
-        // Self-filed, lapsed cooldown: expired, as before.
-        let mut self_filed = test_record("obs:10", "default");
-        self_filed.self_filed = true;
-        self_filed.cooldown_until = Some((now - 60).to_string());
-        assert!(record_row(&self_filed, &config, now).cooldown_expired);
-        // Self-filed hotfix, lapsed cooldown: the cooldown never
-        // held it back, so the row is not expired and the cell
-        // reads like no cooldown, not "expired".
-        let mut hotfix = test_record("obs:11", "default");
-        hotfix.self_filed = true;
-        hotfix.hotfix = true;
-        hotfix.cooldown_until = Some((now - 60).to_string());
-        let hotfix_row = record_row(&hotfix, &config, now);
-        assert!(!hotfix_row.cooldown_expired);
-        assert_eq!(cooldown_text(&hotfix_row), "—");
-        // Never self-filed, lapsed cooldown: no cooldown to expire.
-        let mut never_filed = test_record("obs:12", "default");
-        never_filed.cooldown_until = Some((now - 60).to_string());
-        assert!(!record_row(&never_filed, &config, now).cooldown_expired);
-        // Neither gated-out row matches the needs-human filter
-        // through its cooldown.
-        let mut snapshot = canned_snapshot();
-        snapshot.reviews.push(hotfix);
-        snapshot.reviews.push(never_filed);
-        let query = ListQuery {
-            needs_human: true,
-            ..ListQuery::default()
-        };
-        let rows = filtered_sorted_rows(&snapshot, &config, &query);
-        let found = handles(&rows);
-        assert!(!found.contains(&"obs:11"));
-        assert!(!found.contains(&"obs:12"));
-    }
-
-    #[test]
-    fn cooldown_countdown_requires_self_filed_and_excludes_hotfix() {
-        let config = canned_config();
-        let now = now_unix();
-        // Self-filed, running cooldown: the countdown shows.
-        let mut self_filed = test_record("obs:13", "default");
-        self_filed.self_filed = true;
-        self_filed.cooldown_until = Some((now + 3600).to_string());
-        assert_eq!(
-            record_row(&self_filed, &config, now).cooldown_remaining_secs,
-            Some(3600)
-        );
-        // Self-filed hotfix, future cooldown: the cooldown never
-        // applies, so no countdown — the cell reads like no cooldown.
-        let mut hotfix = test_record("obs:14", "default");
-        hotfix.self_filed = true;
-        hotfix.hotfix = true;
-        hotfix.cooldown_until = Some((now + 3600).to_string());
-        let hotfix_row = record_row(&hotfix, &config, now);
-        assert_eq!(hotfix_row.cooldown_remaining_secs, None);
-        assert_eq!(cooldown_text(&hotfix_row), "—");
-        // Never self-filed, future cooldown: likewise no countdown.
-        let mut never_filed = test_record("obs:15", "default");
-        never_filed.cooldown_until = Some((now + 3600).to_string());
-        let never_row = record_row(&never_filed, &config, now);
-        assert_eq!(never_row.cooldown_remaining_secs, None);
-        assert_eq!(cooldown_text(&never_row), "—");
-    }
-
-    #[test]
     fn pending_action_intent_alone_does_not_put_a_record_in_the_submitter_queue() {
         // The only production writer of the intent is the reviewer
         // follow-up path: an intent-bearing record is still the
@@ -4480,116 +4350,6 @@ mod tests {
     }
 
     #[test]
-    fn huge_page_number_does_not_panic_and_renders_empty() {
-        let snapshot = canned_snapshot();
-        let config = canned_config();
-        let response = route_test(
-            &get("/api/queue?page=18446744073709551615"),
-            &snapshot,
-            &config,
-        );
-        assert_eq!(response.status, 200);
-        let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
-        assert_eq!(json["shown"], 0);
-        assert_eq!(json["total"], 15);
-        let html = render_dashboard(
-            &snapshot,
-            &canned_panel(&snapshot, &config),
-            &config,
-            &ListQuery::from_query(&parse_query("page=99")),
-            Some(&HashSet::new()),
-            &CycleStatus::default(),
-            None,
-        );
-        assert!(
-            html.contains("Page 99 is past the end of the list"),
-            "got: {html}"
-        );
-    }
-
-    #[test]
-    fn dashboard_uses_relative_ages_until_a_month_and_groups_token_counts() {
-        let now = 1_700_000_000;
-        assert_eq!(age_text("1699999940", now), "1m ago");
-        assert_eq!(age_text("300", now), "1970-01-01");
-        assert_eq!(utc_time("<bad>"), "&lt;bad&gt;");
-        assert_eq!(grouped_tokens(1_234_567), "1,234,567");
-    }
-
-    #[test]
-    fn summary_counts_before_pagination_and_keeps_non_status_filters() {
-        let mut snapshot = canned_snapshot();
-        for i in 0..101 {
-            snapshot
-                .entries
-                .push(test_entry(&format!("pkg-{i}"), UpdateKind::Routine));
-        }
-        let config = canned_config();
-        let html = route_test(&get("/?q=pkg-&state=pending"), &snapshot, &config).body;
-        assert!(html.contains("Pending</span> <strong>101</strong>"));
-        assert!(html.contains("100 of 101 shown (page 1)"));
-        assert_eq!(html.matches("<tr data-row-key=").count(), 100);
-        assert!(html.contains("q=pkg%2D&amp;progress=1&amp;page=1"));
-        assert!(html.contains("state=pending&amp;q=pkg%2D&amp;page=2"));
-        let locked = route_test(&get("/?progress=1"), &snapshot, &config).body;
-        assert!(locked.contains("Has Lock</span> <strong>1</strong>"));
-        assert!(locked.contains("<br><small>Has lock</small>"));
-        assert!(locked.contains("1 of 1 shown (page 1)"));
-        assert!(locked.contains("time and queue details for obs:5"));
-        assert!(locked.contains("name=\"progress\" value=\"1\" checked"));
-        let filters = route_test(
-            &get("/?queue=reviewer&kind=hotfix&activity=human&human=1"),
-            &snapshot,
-            &config,
-        )
-        .body;
-        for value in ["reviewer", "hotfix", "human"] {
-            assert!(filters.contains(&format!("<option value=\"{value}\" selected>")));
-        }
-        assert!(filters.contains("name=\"human\" value=\"1\" checked"));
-        assert!(filters.contains("<details open>"));
-        let api = route_test(&get("/api/queue?progress=1"), &snapshot, &config);
-        let data: serde_json::Value = serde_json::from_str(&api.body).unwrap();
-        assert_eq!(data["total"], 116);
-        assert!(data["rows"][0].get("entry_index").is_none());
-    }
-
-    #[test]
-    fn dashboard_pages_keep_escaped_details_and_empty_states() {
-        let mut snapshot = canned_snapshot();
-        snapshot.entries[0].package = "<a&".repeat(150);
-        let config = canned_config();
-        let item = render_item(&snapshot, &config, Item::Updater(&snapshot.entries[0]));
-        let queue = route_test(&get("/"), &snapshot, &config).body;
-        for html in [&item, &queue] {
-            assert!(html.contains(&"&lt;a&amp;".repeat(150)));
-            assert!(html.contains("href=\"#main\""));
-            assert!(html.contains("width=device-width"));
-        }
-        assert!(item.contains("<summary>Full record (store-read)</summary>"));
-        assert!(queue.contains("aria-label=\"Filter by status\""));
-        assert!(queue.contains("Updated (UTC)"));
-        snapshot.entries.clear();
-        snapshot.reviews.clear();
-        let empty = route_test(&get("/"), &snapshot, &config).body;
-        assert!(empty.contains("All Updates</span> <strong>0</strong>"));
-        assert!(empty.contains("No items match these filters."));
-        let activity = route_test(&get("/activity?range=90"), &snapshot, &config).body;
-        assert!(activity.contains("aria-label=\"Daily activity and percentages\""));
-        assert!(activity.contains("Rejected by us unavailable"));
-        assert!(activity.contains("Rejected to us unavailable"));
-        assert!(!activity.contains("(0 of 0)"));
-        let api = route_test(&get("/api/activity?range=90"), &snapshot, &config);
-        let data: serde_json::Value = serde_json::from_str(&api.body).unwrap();
-        assert_eq!(data["rejected_by_us_pct"], 0.0);
-        assert_eq!(data["rejected_to_us_pct"], 0.0);
-        assert_eq!(
-            activity.matches("<td>—</td><td>—</td><td>—</td>").count(),
-            90
-        );
-    }
-
-    #[test]
     fn pagination_discloses_the_cut_at_100_rows() {
         let mut snapshot = canned_snapshot();
         for i in 0..150 {
@@ -4604,179 +4364,6 @@ mod tests {
         assert_eq!(page_one.len(), 100);
         let (page_two, _) = paginate(rows, 2);
         assert_eq!(page_two.len(), 65);
-    }
-
-    #[test]
-    fn expired_cooldown_renders_expired_not_a_dash() {
-        // The canned snapshot's obs:4 record has a cooldown that
-        // lapsed a minute ago: its cooldown cell must say so, not
-        // render the same "—" as a row with no cooldown at all.
-        let snapshot = canned_snapshot();
-        let config = canned_config();
-        let html = render_dashboard(
-            &snapshot,
-            &canned_panel(&snapshot, &config),
-            &config,
-            &ListQuery::default(),
-            None,
-            &CycleStatus::default(),
-            None,
-        );
-        assert!(
-            html.contains("<dt>Cooldown</dt><dd>expired</dd>"),
-            "got: {html}"
-        );
-    }
-
-    #[test]
-    fn queue_identity_survives_filtering_and_distinguishes_instances() {
-        let mut snapshot = canned_snapshot();
-        let mut other = snapshot.entries[0].clone();
-        other.instance = "other&host".into();
-        snapshot.entries.push(other);
-        let config = canned_config();
-        let key = "data-row-key=\"/item?kind=updater&amp;package=alpha&amp;instance=other%26host\"";
-        for path in ["/", "/?instance=other%26host"] {
-            let html = route_test(&get(path), &snapshot, &config).body;
-            assert_eq!(html.matches(key).count(), 1);
-            let row = html
-                .split_once(key)
-                .unwrap()
-                .1
-                .split_once("</tr>")
-                .unwrap()
-                .0;
-            assert_eq!(row.matches("<td").count(), 5);
-            assert!(row.contains("<details data-disclosure=\"queue-details\"><summary"));
-        }
-    }
-
-    #[test]
-    fn dashboard_tabs_are_shareable_and_only_render_the_selected_section() {
-        let snapshot = canned_snapshot();
-        let config = canned_config();
-        for (tab, text) in [
-            ("queue", "15 of 15 shown (page 1)"),
-            ("budget", "Budget — 2026-12"),
-            (
-                "cycle",
-                "obs/default: 2 dispatched, 1 skipped, 0 cap-stopped",
-            ),
-            ("held", "Held filings (store-read): 1"),
-            ("escalated", "Escalated (store-read): 2"),
-            ("in-progress", "In progress (store-read): 1"),
-            ("parked", "Parked (store-read): 1"),
-            (
-                "orphaned",
-                "Orphaned (store-read): 1 orphaned on 1 missing instance(s)",
-            ),
-        ] {
-            let query = ListQuery::from_dashboard(&[("tab".into(), tab.into())]);
-            let html = render_dashboard(
-                &snapshot,
-                &canned_panel(&snapshot, &config),
-                &config,
-                &query,
-                Some(&HashSet::from(["default".into()])),
-                &CycleStatus::default(),
-                None,
-            );
-            assert!(html.contains(text), "missing {text}");
-            assert!(html.contains("Store-read snapshot:"));
-            assert!(html.contains("values reflect the last poll"));
-            assert_eq!(html.matches("aria-current=\"page\"").count(), 1);
-            assert!(html.contains(&format!("tab={tab}\" aria-current=\"page\"")));
-            assert!(html.contains(&format!("<section id=\"{tab}\"")));
-            for hook in ["queue-time", "queue-count", "queue-empty", "queue-pages"] {
-                assert_eq!(
-                    html.matches(&format!("id=\"{hook}\"")).count(),
-                    usize::from(tab == "queue")
-                );
-            }
-            for hook in ["cycle", "cycle-state", "poll-state"] {
-                assert_eq!(
-                    html.matches(&format!("id=\"{hook}\"")).count(),
-                    usize::from(tab == "cycle")
-                );
-            }
-            if tab == "cycle" {
-                assert!(html.contains("<div id=\"cycle-state\"><p>"));
-                assert!(html.contains("</div><div id=\"poll-state\"><p>"));
-                assert!(html.contains("</div><h2>Last cycle dispatch"));
-            }
-            assert_eq!(html.contains("Filter queue"), tab == "queue");
-            assert_eq!(
-                html.contains("Last cycle dispatch (store-read)"),
-                tab == "cycle"
-            );
-        }
-        let html = route_test(
-            &get("/?tab=budget&q=a%26b&progress=1&page=3"),
-            &snapshot,
-            &config,
-        )
-        .body;
-        assert!(html.contains("/?q=a%26b&amp;progress=1&amp;page=3&amp;tab=queue"));
-        let html = route_test(&get("/?tab=unknown"), &snapshot, &config).body;
-        assert!(html.contains("<section id=\"queue\" aria-label=\"Queue\" data-page-size=\"100\">"));
-        assert!(html.contains("/item?kind=updater&amp;package=alpha&amp;instance="));
-    }
-
-    #[test]
-    fn dashboard_rows_with_the_same_updated_at_render_the_same_age() {
-        // The rows carry their ages from the row builders' one
-        // `now`, and the render loop prints the stored age — it
-        // reads no clock, so two rows with the same updated_at
-        // can never render different ages across a minute
-        // boundary mid-page. The epoch tick arms the pinned
-        // clock to advance 2s on every `now_unix()` read, so a
-        // render loop that re-read the clock per row would see
-        // 61s and 63s ("1m ago") instead of the captured 59s:
-        // the test fails on the pre-fix loop, not just on a
-        // builder that re-reads. The tick is armed only for the
-        // render, after the snapshot is built, so no setup read
-        // moves the pin. The clock is pinned, so the expected
-        // age is exact, not just equal between rows.
-        let _clock = crate::observer::PinnedToday::pin_at_instant(1_700_000_000);
-        let mut one = test_entry("one", UpdateKind::Routine);
-        one.updated_at = "1699999941".to_string();
-        let mut two = test_entry("two", UpdateKind::Routine);
-        two.updated_at = "1699999941".to_string();
-        let snapshot = QueueSnapshot {
-            entries: vec![one, two],
-            reviews: vec![],
-            last_cycle_dispatch: None,
-            srs_filed_today: 0,
-            reserved_sr_slots: 0,
-            hygiene_watched: HashSet::new(),
-            snapshot_at: 1_700_000_000,
-        };
-        let config = canned_config();
-        let present = HashSet::from(["default".to_string()]);
-        let panel = canned_panel(&snapshot, &config);
-        let _tick = crate::observer::PinnedEpochTick::arm(2);
-        let html = render_dashboard(
-            &snapshot,
-            &panel,
-            &config,
-            &ListQuery::default(),
-            Some(&present),
-            &CycleStatus::default(),
-            None,
-        );
-        let age_of = |handle: &str| -> String {
-            let row = html
-                .split("<tr data-row-key=")
-                .find(|row| row.contains(&format!(">{handle}</a>")))
-                .unwrap_or_else(|| panic!("no row for {handle}"));
-            row.split("</summary>")
-                .next()
-                .and_then(|before| before.rsplit('>').next())
-                .map(String::from)
-                .unwrap_or_else(|| panic!("no age in row for {handle}"))
-        };
-        assert_eq!(age_of("one"), "59s ago");
-        assert_eq!(age_of("two"), "59s ago");
     }
 
     #[test]
@@ -4809,61 +4396,6 @@ mod tests {
     }
 
     #[test]
-    fn budget_panel_pins_rendered_values() {
-        let snapshot = canned_snapshot();
-        let config = canned_config();
-        let panel = canned_panel(&snapshot, &config);
-        let html = render_budget_panel(&panel);
-        assert!(html.contains("<h2>Budget — 2026-12</h2>"), "got: {html}");
-        assert!(
-            html.contains("month 1,000/100,000 tokens, $2.00/$50.00"),
-            "got: {html}"
-        );
-        assert!(
-            html.contains("today 100/5,000 tokens, $0.20/$2.50"),
-            "got: {html}"
-        );
-        assert!(
-            html.contains("pacing 99,000 tokens ($48.00) over 20 days remaining"),
-            "got: {html}"
-        );
-        assert!(html.contains("live reservations: none"), "got: {html}");
-        let kinds = format!(
-            "comment 0/{}, request-changes 0/{}, follow-up 0/{}, accept 0/{}",
-            format_cap(config.max_comment_actions_per_day.map(|cap| cap as usize)),
-            format_cap(
-                config
-                    .max_request_changes_actions_per_day
-                    .map(|cap| cap as usize)
-            ),
-            format_cap(config.max_follow_up_actions_per_day.map(|cap| cap as usize)),
-            format_cap(config.max_accept_actions_per_day.map(|cap| cap as usize)),
-        );
-        assert!(html.contains(&kinds), "got: {html}");
-        assert!(
-            html.contains(&format!(
-                "total 0/{}",
-                format_cap(config.max_review_actions_per_day.map(|cap| cap as usize))
-            )),
-            "got: {html}"
-        );
-        assert!(
-            html.contains("Daily SR cap: 0 filed today / 10"),
-            "got: {html}"
-        );
-        assert!(!html.contains("budget ledger degraded"), "got: {html}");
-        let html = render_dispatch(&panel);
-        assert!(
-            html.contains("Last cycle dispatch (store-read)"),
-            "got: {html}"
-        );
-        assert!(
-            html.contains("obs/default: 2 dispatched, 1 skipped, 0 cap-stopped"),
-            "got: {html}"
-        );
-    }
-
-    #[test]
     fn budget_panel_counts_reserved_slots_toward_the_sr_cap() {
         // Reservations spend the cap like filings: nine filed plus
         // one reserved reaches a cap of ten, while nine filed alone
@@ -4882,250 +4414,6 @@ mod tests {
     }
 
     #[test]
-    fn budget_panel_unlimited_sr_cap_never_reached() {
-        // A 0 daily SR cap is unlimited (None): the panel never
-        // marks it reached and renders "unlimited".
-        let mut snapshot = canned_snapshot();
-        snapshot.srs_filed_today = 10;
-        let config = Config {
-            daily_sr_cap: None,
-            ..Config::default()
-        };
-        let panel = canned_panel(&snapshot, &config);
-        assert!(!panel.daily_sr_cap_reached);
-        let html = render_budget_panel(&panel);
-        assert!(
-            html.contains("Daily SR cap: 10 filed today / unlimited"),
-            "got: {html}"
-        );
-        let response = route_test(&get("/api/budget"), &snapshot, &config);
-        assert_eq!(response.status, 200);
-        let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
-        assert_eq!(json["daily_sr_cap"]["cap"], serde_json::Value::Null);
-        assert_eq!(json["daily_sr_cap"]["cap_reached"], false);
-    }
-
-    #[test]
-    fn budget_panel_marks_daily_sr_cap_reached() {
-        let mut snapshot = canned_snapshot();
-        snapshot.srs_filed_today = 10;
-        let config = canned_config();
-        assert_eq!(config.daily_sr_cap, Some(10));
-        let panel = canned_panel(&snapshot, &config);
-        assert!(panel.daily_sr_cap_reached);
-        let html = render_budget_panel(&panel);
-        assert!(
-            html.contains("Daily SR cap: 10 filed today / 10 (cap reached)"),
-            "got: {html}"
-        );
-        let response = route_test(&get("/api/budget"), &snapshot, &config);
-        assert_eq!(response.status, 200);
-        let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
-        assert_eq!(json["daily_sr_cap"]["filed_today"], 10);
-        assert_eq!(json["daily_sr_cap"]["cap"], 10);
-        assert_eq!(json["daily_sr_cap"]["cap_reached"], true);
-    }
-
-    #[test]
-    fn budget_panel_shows_cap_stopped() {
-        let mut snapshot = canned_snapshot();
-        let config = canned_config();
-        if let Some(dispatch) = &mut snapshot.last_cycle_dispatch {
-            dispatch.cap_stopped = 3;
-            if let Some(counts) = dispatch.by_forge.get_mut("obs/default") {
-                counts.cap_stopped = 3;
-            }
-        }
-        let html = render_dispatch(&canned_panel(&snapshot, &config));
-        assert!(
-            html.contains("obs/default: 2 dispatched, 1 skipped, 3 cap-stopped"),
-            "got: {html}"
-        );
-        let response = route_test(&get("/api/budget"), &snapshot, &config);
-        let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
-        assert_eq!(
-            json["last_cycle"]["by_forge"]["obs/default"]["cap_stopped"],
-            3
-        );
-        assert_eq!(json["last_cycle"]["cap_stopped"], 3);
-    }
-
-    #[test]
-    fn budget_panel_marks_cap_reached() {
-        let mut snapshot = canned_snapshot();
-        // Two comment actions today against a day cap of two:
-        // the kind and the total both read cap reached.
-        let mut one = test_record("obs:9", "default");
-        one.action_history = vec![
-            crate::review_queue::ReviewAction {
-                action: "comment".to_string(),
-                id: "1".to_string(),
-                at: now_unix().to_string(),
-                fingerprint: String::new(),
-            },
-            crate::review_queue::ReviewAction {
-                action: "comment".to_string(),
-                id: "2".to_string(),
-                at: now_unix().to_string(),
-                fingerprint: String::new(),
-            },
-        ];
-        snapshot.reviews.push(one);
-        let mut config = canned_config();
-        config.max_comment_actions_per_day = Some(2);
-        config.max_review_actions_per_day = Some(2);
-        let html = render_budget_panel(&canned_panel(&snapshot, &config));
-        assert!(html.contains("comment 2/2 (cap reached)"), "got: {html}");
-        assert!(html.contains("total 2/2 (cap reached)"), "got: {html}");
-    }
-
-    #[test]
-    fn budget_panel_warns_when_degraded() {
-        let snapshot = canned_snapshot();
-        let config = canned_config();
-        let mut budget = canned_budget();
-        budget.degraded = Some("cannot save budget ledger /tmp/budget.json: disk full".to_string());
-        let panel = BudgetPanel::from_snapshots(&dashboard_for(&snapshot, &budget), &config, None);
-        let html = render_budget_panel(&panel);
-        assert!(
-            html.contains(
-                "warning: budget ledger degraded: cannot save budget ledger /tmp/budget.json"
-            ),
-            "got: {html}"
-        );
-    }
-
-    #[test]
-    fn budget_panel_shows_the_config_warning() {
-        let snapshot = canned_snapshot();
-        let config = canned_config();
-        let panel = BudgetPanel::from_snapshots(
-            &dashboard_for(&snapshot, &canned_budget()),
-            &config,
-            Some("no such file"),
-        );
-        let html = render_budget_panel(&panel);
-        assert!(
-            html.contains("warning: config unreadable: no such file (showing defaults)"),
-            "got: {html}"
-        );
-        let json = budget_json(&panel, &[]);
-        assert_eq!(
-            json["config_warning"],
-            "config unreadable: no such file (showing defaults)"
-        );
-    }
-
-    #[test]
-    fn budget_panel_unlimited_reads_unlimited() {
-        let snapshot = canned_snapshot();
-        let config = canned_config();
-        let mut budget = canned_budget();
-        budget.snapshot.month_caps = (None, None);
-        budget.snapshot.daily_allowances = (None, None);
-        budget.snapshot.pacing = (None, None, 20);
-        let panel = BudgetPanel::from_snapshots(&dashboard_for(&snapshot, &budget), &config, None);
-        let html = render_budget_panel(&panel);
-        assert!(
-            html.contains("month 1,000/unlimited tokens, $2.00/unlimited"),
-            "got: {html}"
-        );
-        assert!(
-            html.contains("today 100/unlimited tokens, $0.20/unlimited"),
-            "got: {html}"
-        );
-        assert!(!html.contains("pacing"), "got: {html}");
-    }
-
-    #[test]
-    fn budget_panel_records_both_stamps() {
-        // The torn-read fix, pinned: the panel records the budget
-        // take's stamp and the queue snapshot's stamp separately,
-        // the API carries both, and the dashboard labels each half
-        // with its own — a pair straddling generations is visible,
-        // never silently one instant.
-        let mut snapshot = canned_snapshot();
-        snapshot.snapshot_at = 1_700_000_100;
-        let mut budget = canned_budget();
-        budget.at = 1_700_000_000;
-        let panel =
-            BudgetPanel::from_snapshots(&dashboard_for(&snapshot, &budget), &canned_config(), None);
-        assert_eq!(panel.snapshot_at, 1_700_000_000);
-        assert_eq!(panel.queue_snapshot_at, 1_700_000_100);
-        let json = budget_json(&panel, &[]);
-        assert_eq!(json["snapshot_at"], 1_700_000_000);
-        assert_eq!(json["queue_snapshot_at"], 1_700_000_100);
-        let response = route_test_with_budget(&get("/"), &snapshot, &budget, &canned_config());
-        assert_eq!(response.status, 200);
-        assert!(
-            response
-                .body
-                .contains("Queue: <time datetime=\"2023-11-14T22:15:00Z\">"),
-            "got: {}",
-            response.body
-        );
-        assert!(
-            response
-                .body
-                .contains("Budget: <time datetime=\"2023-11-14T22:13:20Z\">"),
-            "got: {}",
-            response.body
-        );
-    }
-
-    #[test]
-    fn api_budget_returns_the_panel_as_json() {
-        let snapshot = canned_snapshot();
-        let config = canned_config();
-        let response = route_test(&get("/api/budget"), &snapshot, &config);
-        assert_eq!(response.status, 200);
-        let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
-        assert_eq!(json["snapshot_at"], 1_700_000_000);
-        assert_eq!(json["month"], "2026-12");
-        assert_eq!(json["spent_month"]["tokens"], 1000);
-        assert_eq!(json["month_caps"]["tokens"], 100_000);
-        assert_eq!(json["pacing"]["remaining_tokens"], 99_000);
-        assert_eq!(json["pacing"]["days_remaining"], 20);
-        assert_eq!(json["review_action_caps"][0]["kind"], "comment");
-        assert_eq!(json["review_action_caps"][0]["used"], 0);
-        assert_eq!(json["review_action_caps"][0]["cap_reached"], false);
-        assert_eq!(json["daily_sr_cap"]["filed_today"], 0);
-        assert_eq!(json["daily_sr_cap"]["cap"], 10);
-        assert_eq!(json["daily_sr_cap"]["cap_reached"], false);
-        assert_eq!(
-            json["last_cycle"]["by_forge"]["obs/default"]["dispatched"],
-            2
-        );
-        assert_eq!(
-            json["last_cycle"]["by_forge"]["obs/default"]["cap_stopped"],
-            0
-        );
-        assert_eq!(json["last_cycle"]["cap_stopped"], 0);
-        assert!(json["warning"].is_null());
-        assert!(json["config_warning"].is_null());
-    }
-
-    #[test]
-    fn dashboard_shows_the_budget_panel() {
-        let snapshot = canned_snapshot();
-        let config = canned_config();
-        let response = route_test(&get("/?tab=budget"), &snapshot, &config);
-        assert_eq!(response.status, 200);
-        assert!(
-            response.body.contains("<h2>Budget — 2026-12</h2>"),
-            "got: {}",
-            response.body
-        );
-        assert!(
-            response
-                .body
-                .contains("pacing 99,000 tokens ($48.00) over 20 days remaining"),
-            "got: {}",
-            response.body
-        );
-    }
-
-    #[test]
     fn api_budget_refuses_a_post() {
         let snapshot = canned_snapshot();
         let config = canned_config();
@@ -5133,178 +4421,6 @@ mod tests {
         post.method = "POST".to_string();
         let response = route_test(&post, &snapshot, &config);
         assert_eq!(response.status, 405);
-    }
-
-    #[test]
-    fn dashboard_suppresses_orphaned_section_on_unreadable_config() {
-        let mut snapshot = canned_snapshot();
-        let mut gone = test_record("obs:301", "gone");
-        gone.updated_at = "100".to_string();
-        snapshot.reviews.push(gone);
-        let config = canned_config();
-        let present: HashSet<String> = HashSet::from(["default".to_string()]);
-        // Config unreadable: the present set is partial, so the
-        // section says unknown instead of listing the record
-        // on the missing instance as orphaned.
-        let panel = BudgetPanel::from_snapshots(
-            &dashboard_for(&snapshot, &canned_budget()),
-            &config,
-            Some("config unreadable: no such file"),
-        );
-        let html = render_dashboard(
-            &snapshot,
-            &panel,
-            &config,
-            &ListQuery {
-                tab: Some("orphaned"),
-                ..Default::default()
-            },
-            Some(&present),
-            &CycleStatus::default(),
-            None,
-        );
-        assert!(
-            html.contains("instance scan unavailable, orphaned state unknown"),
-            "got: {html}"
-        );
-        assert!(!html.contains("orphaned instance gone"), "got: {html}");
-        // Config fine: the same present set lists the orphans
-        // (the canned snapshot already holds one on "gone").
-        let panel = canned_panel(&snapshot, &config);
-        let html = render_dashboard(
-            &snapshot,
-            &panel,
-            &config,
-            &ListQuery {
-                tab: Some("orphaned"),
-                ..Default::default()
-            },
-            Some(&present),
-            &CycleStatus::default(),
-            None,
-        );
-        assert!(
-            html.contains("orphaned instance gone: 2 record(s)"),
-            "got: {html}"
-        );
-    }
-
-    #[test]
-    fn dashboard_shows_kill_switch_unknown_on_unreadable_config() {
-        let snapshot = canned_snapshot();
-        let config = canned_config();
-        assert!(!config.kill_switch);
-        let panel = BudgetPanel::from_snapshots(
-            &dashboard_for(&snapshot, &canned_budget()),
-            &config,
-            Some("config unreadable: no such file"),
-        );
-        let html = render_dashboard(
-            &snapshot,
-            &panel,
-            &config,
-            &ListQuery::default(),
-            None,
-            &CycleStatus::default(),
-            None,
-        );
-        assert!(html.contains("Kill switch state unknown"), "got: {html}");
-        // Config fine and switch off: no note at all.
-        let panel = canned_panel(&snapshot, &config);
-        let html = render_dashboard(
-            &snapshot,
-            &panel,
-            &config,
-            &ListQuery::default(),
-            None,
-            &CycleStatus::default(),
-            None,
-        );
-        assert!(!html.contains("Kill switch"), "got: {html}");
-    }
-
-    #[test]
-    fn dashboard_shows_kill_switch_banner() {
-        let snapshot = canned_snapshot();
-        let mut config = canned_config();
-        config.kill_switch = true;
-        let html = render_dashboard(
-            &snapshot,
-            &canned_panel(&snapshot, &config),
-            &config,
-            &ListQuery {
-                tab: Some("orphaned"),
-                ..Default::default()
-            },
-            None,
-            &CycleStatus::default(),
-            None,
-        );
-        assert!(html.contains("Kill switch is ON"), "got: {html}");
-        assert!(
-            html.contains("instance scan unavailable, orphaned state unknown"),
-            "got: {html}"
-        );
-    }
-
-    #[test]
-    fn dashboard_escapes_store_values() {
-        let mut snapshot = canned_snapshot();
-        let mut evil = test_entry("<b>evil</b>", UpdateKind::Routine);
-        evil.updated_at = "50".to_string();
-        snapshot.entries.push(evil);
-        let html = render_dashboard(
-            &snapshot,
-            &canned_panel(&snapshot, &canned_config()),
-            &canned_config(),
-            &ListQuery::default(),
-            Some(&HashSet::new()),
-            &CycleStatus::default(),
-            None,
-        );
-        assert!(html.contains("&lt;b&gt;evil&lt;/b&gt;"), "got: {html}");
-        assert!(!html.contains("<b>evil</b>"), "got: {html}");
-    }
-
-    #[test]
-    #[ignore = "requires Playwright and Chromium"]
-    fn worker_log_browser() {
-        let dir = crate::test_support::test_tempdir().unwrap();
-        let mut snapshot = canned_snapshot();
-        let config = canned_config();
-        let entry = snapshot
-            .entries
-            .iter_mut()
-            .find(|e| e.package == "alpha")
-            .unwrap();
-        entry.instance.clear();
-        entry.spawn_record = Some(crate::queue::SpawnRecord::new(
-            "browser-run",
-            "removed",
-            "worker",
-            "/missing",
-        ));
-        assert!(crate::worker_log::listen(dir.path(), "browser-run"));
-        let html = route_test(&get("/item?kind=updater&package=alpha"), &snapshot, &config);
-        std::fs::write(dir.path().join("item.html"), html.body).unwrap();
-        crate::worker_log::send(dir.path(), Some("branch"));
-        crate::worker_log::send(dir.path(), Some("build"));
-        std::fs::remove_file(dir.path().join(".steps")).unwrap();
-        crate::worker_log::send(dir.path(), Some("validate"));
-        crate::worker_log::stopped("browser-run");
-        let log = route_test(
-            &get("/api/item/log?kind=updater&package=alpha&instance=&run_id=browser-run&after=0"),
-            &snapshot,
-            &config,
-        );
-        std::fs::write(dir.path().join("log.json"), log.body).unwrap();
-        crate::worker_log::abandon("browser-run");
-        assert!(std::process::Command::new("python3")
-            .arg("tests/worker_log_browser.py")
-            .arg(dir.path())
-            .status()
-            .unwrap()
-            .success());
     }
 
     #[test]
@@ -5334,7 +4450,7 @@ mod tests {
             .unwrap();
         worker_log::finish(entry, id);
         let config = canned_config();
-        for path in ["/item", "/api/item", "/api/item/log"] {
+        for path in ["/api/item", "/api/item/log"] {
             let response = route_test(
                 &get(&format!("{path}?kind=updater&package=alpha&run_id={id}")),
                 &snapshot,
@@ -5374,8 +4490,14 @@ mod tests {
             .unwrap();
         entry.lock = Some(crate::queue::ItemLock::new("worker", 123));
         let config = canned_config();
-        let html = route_test(&get("/item?kind=updater&package=alpha"), &snapshot, &config).body;
-        assert!(html.contains("Heartbeat only: 123"));
+        // No spawn yet: the initial page is the no-page
+        // fallback (the UI renders the lock heartbeat line).
+        let entry = snapshot
+            .entries
+            .iter()
+            .find(|e| e.package == "alpha")
+            .unwrap();
+        assert!(item_log::initial_page(&snapshot, entry).is_none());
         let mut spawn = crate::queue::SpawnRecord::new("muse-run", "id", "name", "/missing");
         spawn.backend = crate::config::AgentBackend::Muse;
         snapshot
@@ -5460,10 +4582,14 @@ mod tests {
         for suffix in ["&limit=0", "&after=-1", "&after=1&after=2", "&run_id=run-b"] {
             assert_eq!(log(&snapshot, suffix).status, 400);
         }
-        let html = route_test(&get("/item?kind=updater&package=alpha"), &snapshot, &config).body;
-        assert!(html.contains("data-next=\"204\""));
-        assert!(html.contains("Pause Updates"));
-        assert!(html.contains("visibilitychange"));
+        let entry = snapshot
+            .entries
+            .iter()
+            .find(|e| e.package == "alpha")
+            .unwrap();
+        let initial = item_log::initial_page(&snapshot, entry).unwrap();
+        assert_eq!(initial.next, 204);
+        assert_eq!(initial.events.len(), 200);
         let entry = snapshot
             .entries
             .iter_mut()
@@ -5496,44 +4622,15 @@ mod tests {
             .status,
             409
         );
-        assert!(html.contains("data-instance=\"\""));
         let mut other = test_entry("alpha", UpdateKind::Routine);
         other.instance = "other".into();
         snapshot.entries.push(other);
         assert_eq!(body(&snapshot, "&instance=&after=204"), last);
         assert_eq!(log(&snapshot, "&instance=other").status, 409);
         crate::worker_log::abandon("run-a");
-        assert_eq!(route_test(&get("/"), &snapshot, &config).status, 200);
-    }
-
-    #[test]
-    fn item_page_shows_every_field_and_the_forge_link() {
-        let snapshot = canned_snapshot();
-        let config = canned_config();
-        let item = item_from_query(&snapshot, &parse_query("kind=review&ref=obs:123"))
-            .unwrap()
-            .unwrap();
-        let html = render_item(&snapshot, &config, item);
-        assert!(html.contains("Store-read snapshot as of"), "got: {html}");
-        assert!(
-            html.contains("https://build.opensuse.org/request/show/123"),
-            "got: {html}"
-        );
-        assert!(
-            html.contains("&quot;reference&quot;: &quot;obs:123&quot;"),
-            "got: {html}"
-        );
-        let item = item_from_query(&snapshot, &parse_query("kind=updater&package=theta"))
-            .unwrap()
-            .unwrap();
-        let html = render_item(&snapshot, &config, item);
-        assert!(
-            html.contains("https://build.opensuse.org/request/show/456"),
-            "got: {html}"
-        );
-        assert!(
-            html.contains("&quot;package&quot;: &quot;theta&quot;"),
-            "got: {html}"
+        assert_eq!(
+            route_test(&get("/api/queue"), &snapshot, &config).status,
+            200
         );
     }
 
@@ -5951,13 +5048,12 @@ mod tests {
         }
         std::fs::remove_file(format!("{queue_path}.comparisons")).unwrap();
         let api = get("/api/item?kind=updater&package=delta&instance=obs");
-        let html = get("/item?kind=updater&package=delta&instance=obs");
         for _ in 0..2 {
             let body = route_test(&api, &snapshot, &config).body;
             let json: serde_json::Value = serde_json::from_str(&body).unwrap();
             assert_eq!(json["comparison"]["patch"], "+<script>unsafe&</script>\n");
             assert!(!json["item"].to_string().contains("unsafe"));
-            let page = route_test(&html, &snapshot, &config).body;
+            let page = crate::filing_diff::view(&snapshot.entries[0]).html(escape_html);
             assert!(page.contains("+&lt;script&gt;unsafe&amp;&lt;/script&gt;"));
             assert!(!page.contains("<script>unsafe"));
         }
@@ -5991,83 +5087,15 @@ mod tests {
                 continue;
             }
             snapshot.entries[0] = item;
-            for request in [&html, &api] {
-                assert!(!route_test(request, &snapshot, &config)
-                    .body
-                    .contains("unsafe"));
-            }
+            assert!(!route_test(&api, &snapshot, &config).body.contains("unsafe"));
+            assert!(!crate::filing_diff::view(&snapshot.entries[0])
+                .html(escape_html)
+                .contains("unsafe"));
         }
         snapshot.entries = load();
         assert!(route_test(&api, &snapshot, &config)
             .body
             .contains("missing or evicted"));
-    }
-
-    #[test]
-    fn item_lookup_needs_kind_and_names_nothing_unknown() {
-        let snapshot = canned_snapshot();
-        assert!(item_from_query(&snapshot, &parse_query("package=alpha")).is_err());
-        assert!(item_from_query(&snapshot, &parse_query("kind=other&package=alpha")).is_err());
-        assert!(item_from_query(&snapshot, &parse_query("kind=updater")).is_err());
-        assert!(
-            item_from_query(&snapshot, &parse_query("kind=updater&package=nope"))
-                .unwrap()
-                .is_none()
-        );
-        assert!(item_from_query(
-            &snapshot,
-            &parse_query("kind=review&ref=obs:1&instance=default")
-        )
-        .unwrap()
-        .is_some());
-        assert!(item_from_query(
-            &snapshot,
-            &parse_query("kind=review&ref=obs:1&instance=other")
-        )
-        .unwrap()
-        .is_none());
-        // A query matching more than one item is ambiguous (400),
-        // not the first match: a package in two instances, or a
-        // reference in two instances, with no instance given.
-        let mut ambiguous = canned_snapshot();
-        let mut second_theta = test_entry("theta", UpdateKind::Routine);
-        second_theta.instance = "other".to_string();
-        ambiguous.entries.push(second_theta);
-        ambiguous.reviews.push(test_record("obs:1", "other"));
-        assert!(matches!(
-            item_from_query(&ambiguous, &parse_query("kind=updater&package=theta")),
-            Err(ItemLookupError::Ambiguous)
-        ));
-        assert!(matches!(
-            item_from_query(&ambiguous, &parse_query("kind=review&ref=obs:1")),
-            Err(ItemLookupError::Ambiguous)
-        ));
-        // Naming the instance disambiguates.
-        assert!(item_from_query(
-            &ambiguous,
-            &parse_query("kind=updater&package=theta&instance=other")
-        )
-        .unwrap()
-        .is_some());
-        assert!(item_from_query(
-            &ambiguous,
-            &parse_query("kind=review&ref=obs:1&instance=other")
-        )
-        .unwrap()
-        .is_some());
-        // And the route answers 400 with the ambiguous wording.
-        let config = canned_config();
-        let response = route_test(
-            &get("/api/item?kind=updater&package=theta"),
-            &ambiguous,
-            &config,
-        );
-        assert_eq!(response.status, 400);
-        let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
-        assert_eq!(json["error"], "ambiguous item");
-        let response = route_test(&get("/item?kind=review&ref=obs:1"), &ambiguous, &config);
-        assert_eq!(response.status, 400);
-        assert_eq!(response.body, "ambiguous item\n");
     }
 
     /// Build a decide-mutation request in tests: a POST to the
@@ -6232,7 +5260,8 @@ mod tests {
         let locked = lock_queue(&queue);
         let snapshot = QueueSnapshot::from_queue_at(&locked, now_unix());
         let entry = locked.find("esc-pkg").unwrap();
-        let page = render_item(&snapshot, &live_config(), Item::Updater(entry));
+        let _ = &snapshot;
+        let page = Response::pretty_json(&served_entry(entry, &live_config()));
         assert!(page.contains("retry"), "page was: {page}");
         assert!(page.contains("build:why?"), "page was: {page}");
     }
@@ -6743,122 +5772,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "uv run --with playwright cargo test --lib dashboard_browser -- --ignored"]
-    fn dashboard_browser() {
-        let (state, dir, _) = decide_test_state();
-        let config = live_config();
-        let request = HttpRequest {
-            method: "GET".into(),
-            path: "/api/queue".into(),
-            query: parse_query("q=pkg&page=1"),
-            body: Vec::new(),
-            content_type: None,
-        };
-        let snapshot = state.read_published().unwrap().snapshot;
-        let html = render_dashboard(
-            &snapshot,
-            &canned_panel(&snapshot, &config),
-            &config,
-            &ListQuery::from_query(&request.query),
-            Some(&HashSet::new()),
-            &CycleStatus::default(),
-            None,
-        );
-        std::fs::write(dir.path().join("index.html"), html).unwrap();
-        let mut paged = canned_snapshot();
-        paged.reviews.clear();
-        paged.entries = (0..240)
-            .map(|i| test_entry(&format!("pkg-{i:03}"), UpdateKind::Routine))
-            .collect();
-        for (name, query) in [
-            ("encoded", "state=pending&q=pkg%2D&page=2"),
-            ("reordered", "q=pkg&state=pending&page=2"),
-            ("explicit", "state=pending&q=pkg&page=2&tab=queue"),
-            (
-                "duplicate",
-                "q=zzz&q=pkg&state=pending&page=2&tab=queue&tab=cycle",
-            ),
-        ] {
-            for (endpoint, ext) in [("/", "html"), ("/api/queue", "json")] {
-                let response = route_test(&get(&format!("{endpoint}?{query}")), &paged, &config);
-                assert_eq!(response.status, 200);
-                std::fs::write(dir.path().join(format!("{name}.{ext}")), response.body).unwrap();
-            }
-            std::fs::write(dir.path().join(format!("{name}.query")), query).unwrap();
-        }
-        for (name, query) in [
-            ("queue", "tab=queue"),
-            ("filtered", "tab=queue&progress=1"),
-            ("cycle", "tab=cycle"),
-            ("budget", "tab=budget"),
-            ("held", "tab=held"),
-            ("escalated", "tab=escalated"),
-            ("in-progress", "tab=in-progress"),
-            ("parked", "tab=parked"),
-            ("orphaned", "tab=orphaned"),
-        ] {
-            let html = route_test(&get(&format!("/?{query}")), &snapshot, &config).body;
-            std::fs::write(dir.path().join(format!("{name}.html")), html).unwrap();
-        }
-        let capture = |name| {
-            let response =
-                route_decide_published_test(&request, &state, &config, None, Some(loopback_addr()));
-            assert_eq!(response.status, 200);
-            std::fs::write(dir.path().join(format!("{name}.json")), response.body).unwrap();
-        };
-        state.publish(
-            &state.queue.lock().unwrap(),
-            &state.observer.lock().unwrap(),
-            Some(PollSummary {
-                items: 17,
-                polled_forges: 1,
-                ..Default::default()
-            }),
-            CycleStatus::default(),
-        );
-        let live = DryRun::new(false);
-        state.mark_cycle_started(123);
-        {
-            let mut queue = state.queue.lock().unwrap();
-            state.watch_cycle(&mut queue, false);
-            queue.lock_entry("grad-pkg", "worker", 123, &live).unwrap();
-            queue
-                .set_status_for("grad-pkg", "", "in_progress", &live)
-                .unwrap();
-            queue.save(&live).unwrap();
-            capture("start");
-            queue.set_status_for("grad-pkg", "", "done", &live).unwrap();
-            queue.save(&live).unwrap();
-            capture("done");
-            queue.on_progress = None;
-            state.publish(
-                &queue,
-                &state.observer.lock().unwrap(),
-                None,
-                CycleStatus::default(),
-            );
-        }
-        let response = route_decide_published_test(
-            &post_decide(
-                "/api/decide",
-                r#"{"package":"esc-pkg","fingerprint":"build:why?","decision":"retry","decided_by":"tom"}"#,
-            ),
-            &state,
-            &config,
-            None,
-            Some(loopback_addr()),
-        );
-        assert_eq!(response.status, 200);
-        capture("decision");
-        assert!(std::process::Command::new("python3")
-            .arg("tests/dashboard_browser.py")
-            .arg(dir.path())
-            .status()
-            .unwrap()
-            .success());
-    }
-
-    #[test]
     fn worker_progress_preserves_cycle_budget_and_poll() {
         let (state, _dir, _path) = decide_test_state();
         let mut queue = state.queue.lock().unwrap();
@@ -7208,7 +6121,6 @@ mod tests {
             &mut config,
             &mut ConfigCache::default(),
             &mut ScanCache::default(),
-            ServeMode::EmbeddedUi,
         );
         drop(server_stream);
         drop(_queue_held);
@@ -8085,72 +6997,6 @@ mod tests {
     }
 
     #[test]
-    fn priority_get_is_405_naming_post() {
-        let response = route_test(&get("/api/priority"), &canned_snapshot(), &canned_config());
-        assert_eq!(response.status, 405);
-        assert!(
-            response.body.contains("use POST"),
-            "body was: {}",
-            response.body
-        );
-    }
-
-    #[test]
-    fn router_serves_pages_json_and_errors() {
-        let snapshot = canned_snapshot();
-        let config = canned_config();
-        let response = route_test(&get("/"), &snapshot, &config);
-        assert_eq!(response.status, 200);
-        assert!(response.body.contains("freshcrab queue"));
-        let response = route_test(&get("/api/queue"), &snapshot, &config);
-        assert_eq!(response.status, 200);
-        let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
-        assert_eq!(json["total"], 15);
-        assert_eq!(json["shown"], 15);
-        assert_eq!(json["rows"][0]["handle"], "beta");
-        // Priority serializes as the lowercase word, as before.
-        assert_eq!(json["rows"][0]["priority"], "security");
-        let response = route_test(&get("/api/queue?queue=hotfix"), &snapshot, &config);
-        let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
-        assert_eq!(json["total"], 2);
-        let response = route_test(&get("/api/item?kind=review&ref=obs:1"), &snapshot, &config);
-        assert_eq!(response.status, 200);
-        assert!(response.body.contains("\"kind\": \"review\""));
-        let response = route_test(&get("/item?kind=updater&package=nope"), &snapshot, &config);
-        assert_eq!(response.status, 404);
-        assert!(response.body.contains("no such item"));
-        let response = route_test(
-            &get("/api/item?kind=updater&package=nope"),
-            &snapshot,
-            &config,
-        );
-        assert_eq!(response.status, 404);
-        assert!(response.body.contains("\"error\""));
-        let response = route_test(&get("/item"), &snapshot, &config);
-        assert_eq!(response.status, 400);
-        let response = route_test(&get("/nope"), &snapshot, &config);
-        assert_eq!(response.status, 404);
-        assert!(response.body.contains("no such route"));
-        let mut post = get("/");
-        post.method = "POST".to_string();
-        let response = route_test(&post, &snapshot, &config);
-        assert_eq!(response.status, 405);
-        // An unknown path is a 404 whatever the method; a known
-        // path with a wrong method stays a 405.
-        let mut post = get("/nope");
-        post.method = "POST".to_string();
-        let response = route_test(&post, &snapshot, &config);
-        assert_eq!(response.status, 404);
-        assert!(response.body.contains("no such route"));
-        let mut post = get("/api/nope");
-        post.method = "POST".to_string();
-        let response = route_test(&post, &snapshot, &config);
-        assert_eq!(response.status, 404);
-        let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
-        assert_eq!(json["error"], "no such route");
-    }
-
-    #[test]
     fn queue_rows_carry_board_phase_stale_and_ask() {
         // The board fields on the row: a working entry reads its
         // lock step as the phase, a stale lock marks stale, an
@@ -8228,37 +7074,6 @@ mod tests {
         assert_eq!(row.ask, None);
     }
 
-    #[test]
-    fn dashboard_table_renders_the_open_ask() {
-        // The ask is a dashboard column, not JSON-only: a human
-        // reading the queue view sees the open question.
-        let mut snapshot = canned_snapshot();
-        let waiting = snapshot
-            .entries
-            .iter_mut()
-            .find(|entry| entry.package == "epsilon")
-            .unwrap();
-        waiting.handoff = Some(
-            HandoffRecord::new(
-                HandoffKind::Human,
-                "updating",
-                HandoffProgress::default(),
-                Vec::new(),
-                "which path?",
-                "no devel project",
-                1,
-                "worker-1",
-                None,
-            )
-            .with_options(vec!["drop it".to_string(), "ship it".to_string()]),
-        );
-        let config = canned_config();
-        let response = route_test(&get("/"), &snapshot, &config);
-        assert_eq!(response.status, 200);
-        assert!(response.body.contains(">Phase / Ask</th>"));
-        assert!(response.body.contains("which path?"));
-    }
-
     fn spend_row(package: &str, cost_micros: u64) -> TokenAttribution {
         TokenAttribution {
             package: package.into(),
@@ -8273,55 +7088,6 @@ mod tests {
             overflow: Some(false),
             overflow_unknown: false,
         }
-    }
-
-    #[test]
-    fn spend_links_combine_instances_and_escape_exact_names() {
-        let mut snapshot = canned_snapshot();
-        let name = "a+<&";
-        for (entry, instance) in snapshot.entries.iter_mut().zip(["one", "two"]) {
-            entry.package = name.into();
-            entry.instance = instance.into();
-        }
-        let config = canned_config();
-        let mut budget = canned_budget();
-        let mut second = spend_row(name, 2);
-        budget.snapshot.reserved = (10, 7);
-        second.model = "<model>".into();
-        second.step = "test".into();
-        budget.snapshot.attribution_today = vec![spend_row(name, 1)];
-        budget.snapshot.attribution_month = vec![
-            spend_row("z", 3),
-            spend_row(name, 1),
-            second,
-            spend_row("A+<&", 0),
-        ];
-        let render =
-            |url: &str| route_test_with_budget(&get(url), &snapshot, &budget, &config).body;
-        let link = "/budget?period=month&amp;package=a%2B%3C%26";
-        for instance in ["one", "two"] {
-            assert!(render(&format!(
-                "/item?kind=updater&package=a%2B%3C%26&instance={instance}"
-            ))
-            .contains(link));
-        }
-        let table = render("/budget");
-        assert!(table.contains(link), "{table}");
-        assert!(table.find("a+&lt;&amp;").unwrap() < table.find(">z</a>").unwrap());
-        assert!(table.contains("$0.000000"));
-        assert!(table.contains("10 tokens ($0.000007)"));
-        let detail = render(&link.replace("&amp;", "&"));
-        assert!(detail.contains("$0.000003"));
-        assert!(detail.contains("&lt;model&gt;"));
-        assert!(!detail.contains("<model>"));
-        assert!(!detail.contains("A+&lt;"));
-        let json: serde_json::Value = serde_json::from_str(&render("/api/budget")).unwrap();
-        let totals = &json["package_totals"];
-        assert_eq!(totals["today"][0]["cost_micros"], 1);
-        assert_eq!(totals["month"][0]["package"], name);
-        assert_eq!(totals["month"][0]["cost_micros"], 3);
-        assert_eq!(totals["month"][1]["package"], "z");
-        assert_eq!(totals["month"][2]["cost_micros"], 0);
     }
 
     #[test]
@@ -8371,33 +7137,6 @@ mod tests {
             );
             assert_eq!(second["package_coverage"][period]["rows"], rows.len());
         }
-    }
-
-    #[test]
-    fn oversized_budget_pages_do_not_repeat_page_one() {
-        let snapshot = canned_snapshot();
-        let config = canned_config();
-        let mut budget = canned_budget();
-        budget.snapshot.attribution_month.push(spend_row("foo", 1));
-        let page = format!("page={}", usize::MAX as u128 + 1);
-        let html = route_test_with_budget(
-            &get(&format!("/budget?{page}")),
-            &snapshot,
-            &budget,
-            &config,
-        );
-        assert!(html.body.contains("Page unavailable"));
-        assert!(!html.body.contains(">foo</a>"));
-        let response = route_test_with_budget(
-            &get(&format!("/api/budget?{page}")),
-            &snapshot,
-            &budget,
-            &config,
-        );
-        let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
-        assert_eq!(json["package_coverage"]["month"]["page"], usize::MAX);
-        assert_eq!(json["package_totals"]["month"], serde_json::json!([]));
-        assert_eq!(json["attribution_month"], serde_json::json!([]));
     }
 
     #[test]
@@ -8688,51 +7427,14 @@ mod tests {
         let mut published = (**state.published.load()).clone();
         published.budget = Some(Arc::new(budget));
         state.published.store(Arc::new(published));
-        let (_server, port) = spawn_ui_on_free_port(Arc::clone(&state), "127.0.0.1");
+        let (_server, port) = spawn_api_on_free_port(Arc::clone(&state), "127.0.0.1");
         let _queue = state.queue.lock().unwrap();
         let _observer = state.observer.lock().unwrap();
-        let dashboard = http_get(port, "/?tab=budget");
-        assert!(dashboard.contains("/budget?period=month"));
-        assert_eq!(dashboard.matches("id=\"budget-spend\"").count(), 1);
-        assert!(!dashboard.contains("published0 build"));
-        let detail = http_get(port, "/budget?period=month&package=published0");
-        assert!(detail.contains("href=\"/?tab=budget#budget-spend\""));
-        assert!(detail.contains("$0.000321"));
-        assert!(detail.contains("2023-11-14T22:13:20Z"));
         let api = http_get(port, "/api/budget?package=published0");
         let json: serde_json::Value =
             serde_json::from_str(api.split_once("\r\n\r\n").unwrap().1).unwrap();
         assert_eq!(json["snapshot_at"], 1_700_000_000);
         assert_eq!(json["package_totals"]["month"][0]["cost_micros"], 321);
-    }
-
-    #[test]
-    fn budget_json_and_panel_carry_attribution() {
-        let row = spend_row("foo", 225);
-        let mut budget = canned_budget();
-        budget.snapshot.attribution_today = vec![row.clone()];
-        budget.snapshot.attribution_month = vec![row];
-        let snapshot = canned_snapshot();
-        let config = canned_config();
-        let panel = BudgetPanel::from_snapshots(&dashboard_for(&snapshot, &budget), &config, None);
-        let json = budget_json(&panel, &[]);
-        assert_eq!(json["attribution_today"][0]["package"], "foo");
-        assert_eq!(json["attribution_today"][0]["cache_read"], 20);
-        assert_eq!(json["attribution_month"][0]["step"], "build");
-        let html = render_budget_panel(&panel);
-        assert!(html.contains("foo build test-model/opencode: 150 fresh + 25 cached tokens"));
-        assert!(html.contains("/budget?period=today"));
-        assert!(html.contains("/budget?period=month"));
-        for period in ["today", "month"] {
-            assert_eq!(json["package_totals"][period][0]["cost_micros"], 225);
-            let html = spend::render(
-                &panel,
-                &parse_query(&format!("period={period}&package=foo")),
-            );
-            for value in ["build", "test-model", "opencode", "$0.000225"] {
-                assert!(html.contains(value));
-            }
-        }
     }
 
     #[test]
@@ -8744,10 +7446,6 @@ mod tests {
         assert_eq!(response.content_type, "application/json");
         let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
         assert_eq!(json["error"], "bad request");
-        let response = route_test(&get("/item"), &snapshot, &config);
-        assert_eq!(response.status, 400);
-        assert_eq!(response.content_type, "text/plain; charset=utf-8");
-        assert_eq!(response.body, "bad request\n");
         let response = Response::service_unavailable(
             true,
             "no queue snapshot yet, try again after the first cycle",
@@ -8906,13 +7604,13 @@ mod tests {
             let observer_guard = state.observer.lock().unwrap();
             state.publish(&queue_guard, &observer_guard, None, CycleStatus::default());
         }
-        let (_server, port) = spawn_ui_on_free_port(Arc::clone(&state), "127.0.0.1");
+        let (_server, port) = spawn_api_on_free_port(Arc::clone(&state), "127.0.0.1");
         // Both GETs land with the cycle's locks held: the first
         // proves the first GET serves the seeded state under
         // contention, the second that a later GET does too.
         let _queue_held = state.queue.lock().unwrap();
         let _observer_held = state.observer.lock().unwrap();
-        let first = http_get(port, "/");
+        let first = http_get(port, "/api/queue");
         assert!(
             first.starts_with("HTTP/1.1 200 OK\r\n"),
             "got: {}",
@@ -8923,7 +7621,7 @@ mod tests {
             "got: {}",
             sanitize_for_log(&first)
         );
-        let second = http_get(port, "/");
+        let second = http_get(port, "/api/state");
         assert!(
             second.starts_with("HTTP/1.1 200 OK\r\n"),
             "got: {}",
@@ -8939,105 +7637,6 @@ mod tests {
         drop(state);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}.lock", path.display()));
-    }
-
-    /// The dashboard renders the daemon status as-is: a cycle in
-    /// progress with its poll line, and the no-cycle-yet state
-    /// when nothing ran.
-    #[test]
-    fn dashboard_shows_cycle_and_poll_status() {
-        let snapshot = canned_snapshot();
-        let config = canned_config();
-        let poll = PollSummary {
-            items: 7,
-            polled_forges: 1,
-            skipped_wrong_response: 1,
-            skipped_out_of_scope: 7,
-            ..Default::default()
-        };
-        let html = render_dashboard(
-            &snapshot,
-            &canned_panel(&snapshot, &config),
-            &config,
-            &ListQuery {
-                tab: Some("cycle"),
-                ..Default::default()
-            },
-            None,
-            &CycleStatus {
-                in_progress: true,
-                started_at: Some(1_700_000_000),
-                finished_at: Some(1_700_000_300),
-            },
-            Some(&poll),
-        );
-        let html = html.split("<script>").next().unwrap();
-        assert!(html.contains("Cycle in progress since"), "got: {html}");
-        assert!(html.contains("last cycle finished at"), "got: {html}");
-        assert!(
-            html.contains("Last poll: 7 items from 1 forge"),
-            "got: {html}"
-        );
-        // Running after the first cycle, without a start stamp:
-        // the in-progress line still carries the last finish.
-        let html = render_dashboard(
-            &snapshot,
-            &canned_panel(&snapshot, &config),
-            &config,
-            &ListQuery {
-                tab: Some("cycle"),
-                ..Default::default()
-            },
-            None,
-            &CycleStatus {
-                in_progress: true,
-                started_at: None,
-                finished_at: Some(1_700_000_300),
-            },
-            Some(&poll),
-        );
-        let html = html.split("<script>").next().unwrap();
-        assert!(html.contains("Cycle in progress"), "got: {html}");
-        assert!(html.contains("last cycle finished at"), "got: {html}");
-        // Running with no previous cycle: no finish line at all.
-        let html = render_dashboard(
-            &snapshot,
-            &canned_panel(&snapshot, &config),
-            &config,
-            &ListQuery {
-                tab: Some("cycle"),
-                ..Default::default()
-            },
-            None,
-            &CycleStatus {
-                in_progress: true,
-                started_at: Some(1_700_000_600),
-                finished_at: None,
-            },
-            Some(&poll),
-        );
-        let html = html.split("<script>").next().unwrap();
-        assert!(html.contains("Cycle in progress since"), "got: {html}");
-        assert!(!html.contains("cycle finished at"), "got: {html}");
-        assert!(html.contains("1 malformed"), "got: {html}");
-        let html = render_dashboard(
-            &snapshot,
-            &canned_panel(&snapshot, &config),
-            &config,
-            &ListQuery {
-                tab: Some("cycle"),
-                ..Default::default()
-            },
-            None,
-            &CycleStatus::default(),
-            None,
-        );
-        let html = html.split("<script>").next().unwrap();
-        assert!(html.contains("No cycle completed yet."), "got: {html}");
-        assert!(
-            html.contains("No poll recorded for the last cycle."),
-            "got: {html}"
-        );
     }
 
     /// The regression test for the empty dashboard: a seeded
@@ -9081,7 +7680,7 @@ mod tests {
                 },
             );
         }
-        let (_server, port) = spawn_ui_on_free_port(Arc::clone(&state), "127.0.0.1");
+        let (_server, port) = spawn_api_on_free_port(Arc::clone(&state), "127.0.0.1");
         let http_get = |raw: &str| -> String {
             let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
             stream
@@ -9095,33 +7694,13 @@ mod tests {
         // Hold the queue lock for the whole request, like a cycle
         // does: the published state must serve anyway.
         let _held = state.queue.lock().unwrap();
-        let response = http_get("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let response = http_get("GET /api/queue HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert!(
             response.starts_with("HTTP/1.1 200 OK\r\n"),
             "got: {}",
             sanitize_for_log(&response)
         );
-        assert!(
-            response.contains("freshcrab queue"),
-            "got: {}",
-            sanitize_for_log(&response)
-        );
-        let cycle = http_get("GET /?tab=cycle HTTP/1.1\r\nHost: localhost\r\n\r\n");
-        assert!(
-            cycle.contains("Cycle in progress since"),
-            "got: {}",
-            sanitize_for_log(&response)
-        );
-        assert!(
-            cycle.contains("Last poll: 7 items from 1 forge"),
-            "got: {}",
-            sanitize_for_log(&response)
-        );
-        assert!(
-            response.contains("No items match these filters"),
-            "got: {}",
-            sanitize_for_log(&response)
-        );
+
         let api = http_get("GET /api/queue HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert!(
             api.starts_with("HTTP/1.1 200 OK\r\n"),
@@ -9154,14 +7733,14 @@ mod tests {
             config_path: path.to_str().unwrap().to_string() + ".missing-config.yaml",
             dry_run_override: None,
         });
-        let (_server, port) = spawn_ui_on_free_port(Arc::clone(&state), "127.0.0.1");
+        let (_server, port) = spawn_api_on_free_port(Arc::clone(&state), "127.0.0.1");
         let _held = state.queue.lock().unwrap();
         let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
         stream
-            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .write_all(b"GET /api/queue HTTP/1.1\r\nHost: localhost\r\n\r\n")
             .unwrap();
         let mut response = String::new();
         stream.read_to_string(&mut response).unwrap();
@@ -9175,40 +7754,6 @@ mod tests {
             "got: {}",
             sanitize_for_log(&response)
         );
-    }
-
-    #[test]
-    fn dashboard_pagination_hrefs_escape_ampersands() {
-        let snapshot = canned_snapshot();
-        let config = canned_config();
-        let response = route_test(
-            &get("/?page=2&queue=hotfix&kind=security"),
-            &snapshot,
-            &config,
-        );
-        assert_eq!(response.status, 200);
-        assert!(
-            response
-                .body
-                .contains("href=\"/?queue=hotfix&amp;kind=security&amp;page=1\""),
-            "got: {}",
-            response.body
-        );
-    }
-
-    #[test]
-    fn list_query_ignores_unknown_filter_values() {
-        let query = ListQuery::from_query(&parse_query("kind=bogus&queue=bogus"));
-        assert_eq!(query.kind, None);
-        assert_eq!(query.queue, None);
-        let query = ListQuery::from_query(&parse_query("kind=security&queue=hotfix"));
-        assert_eq!(query.kind.as_deref(), Some("security"));
-        assert_eq!(query.queue.as_deref(), Some("hotfix"));
-        let snapshot = canned_snapshot();
-        let config = canned_config();
-        let response = route_test(&get("/api/queue?kind=bogus"), &snapshot, &config);
-        let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
-        assert_eq!(json["total"], 15);
     }
 
     #[test]
@@ -9521,7 +8066,7 @@ mod tests {
     /// An ephemeral loopback port for the socket tests: bind :0
     /// and read the port back. The probe listener is dropped
     /// before the server re-binds, so another process can steal
-    /// the port in between (TOCTOU) — `spawn_ui_on_free_port`
+    /// the port in between (TOCTOU) — `spawn_api_on_free_port`
     /// retries on AddrInUse instead of failing the test.
     fn ephemeral_port(bind: &str) -> u16 {
         let ip: IpAddr = bind.parse().unwrap();
@@ -9531,13 +8076,13 @@ mod tests {
 
     /// Spawn the dashboard on a free loopback port, retrying
     /// when the probed port is stolen before the bind.
-    fn spawn_ui_on_free_port(state: Arc<ApiState>, bind: &str) -> (JoinHandle<()>, u16) {
+    fn spawn_api_on_free_port(state: Arc<ApiState>, bind: &str) -> (JoinHandle<()>, u16) {
         for _ in 0..16 {
             let port = ephemeral_port(bind);
-            match spawn_ui_server(Arc::clone(&state), bind, port, Config::default()) {
+            match spawn_api_server(Arc::clone(&state), bind, port, Config::default()) {
                 Ok(handle) => return (handle, port),
                 Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => continue,
-                Err(e) => panic!("spawn_ui_server failed: {e}"),
+                Err(e) => panic!("spawn_api_server failed: {e}"),
             }
         }
         panic!("could not bind a free loopback port after 16 attempts");
@@ -9585,7 +8130,7 @@ mod tests {
             .unwrap();
         let mut dashboard = TcpStream::connect(addr).unwrap();
         dashboard
-            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .write_all(b"GET /api/queue HTTP/1.1\r\nHost: localhost\r\n\r\n")
             .unwrap();
         dashboard
             .set_read_timeout(Some(Duration::from_secs(3)))
@@ -9602,7 +8147,6 @@ mod tests {
                 &mut config,
                 &mut cache,
                 &mut scan,
-                ServeMode::EmbeddedUi,
             );
             assert!(fallback.budget.is_none());
             // A delayed ACK can briefly free space even though the peer never reads.
@@ -9615,7 +8159,6 @@ mod tests {
                 &mut config,
                 &mut cache,
                 &mut scan,
-                ServeMode::EmbeddedUi,
             );
         });
         let mut response = String::new();
@@ -9626,7 +8169,7 @@ mod tests {
     }
 
     #[test]
-    fn server_serves_the_dashboard_over_loopback() {
+    fn server_serves_the_api_over_loopback() {
         // Pin the socket path
         // (spawn, accept, handle, respond) the port-free handler
         // tests cannot reach. Loopback only, ephemeral port.
@@ -9656,13 +8199,13 @@ mod tests {
             dry_run_override: None,
             published: ArcSwap::from_pointee(PublishedState::default()),
         });
-        let (_server, port) = spawn_ui_on_free_port(Arc::clone(&state), "127.0.0.1");
+        let (_server, port) = spawn_api_on_free_port(Arc::clone(&state), "127.0.0.1");
         let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
         stream
-            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .write_all(b"GET /api/queue HTTP/1.1\r\nHost: localhost\r\n\r\n")
             .unwrap();
         let mut response = String::new();
         stream.read_to_string(&mut response).unwrap();
@@ -9672,17 +8215,7 @@ mod tests {
             sanitize_for_log(&response)
         );
         assert!(
-            response.contains("freshcrab queue"),
-            "got: {}",
-            sanitize_for_log(&response)
-        );
-        assert!(
-            response.contains("smoke"),
-            "got: {}",
-            sanitize_for_log(&response)
-        );
-        assert!(
-            response.contains("Store-read snapshot:"),
+            response.contains("\"smoke\""),
             "got: {}",
             sanitize_for_log(&response)
         );
@@ -9745,13 +8278,13 @@ mod tests {
             listener.local_addr().unwrap().port()
         };
         let _server =
-            spawn_ui_server(Arc::clone(&state), "0.0.0.0", port, Config::default()).unwrap();
+            spawn_api_server(Arc::clone(&state), "0.0.0.0", port, Config::default()).unwrap();
         let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
         stream
-            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .write_all(b"GET /api/queue HTTP/1.1\r\nHost: localhost\r\n\r\n")
             .unwrap();
         let mut response = String::new();
         stream.read_to_string(&mut response).unwrap();
@@ -9760,11 +8293,7 @@ mod tests {
             "got: {}",
             sanitize_for_log(&response)
         );
-        assert!(
-            response.contains("freshcrab queue"),
-            "got: {}",
-            sanitize_for_log(&response)
-        );
+
         drop(state);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}.lock", path.display()));
@@ -9796,13 +8325,13 @@ mod tests {
             dry_run_override: None,
             published: ArcSwap::from_pointee(PublishedState::default()),
         });
-        let (_server, port) = spawn_ui_on_free_port(Arc::clone(&state), "::1");
+        let (_server, port) = spawn_api_on_free_port(Arc::clone(&state), "::1");
         let mut stream = TcpStream::connect((std::net::Ipv6Addr::LOCALHOST, port)).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
         stream
-            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .write_all(b"GET /api/queue HTTP/1.1\r\nHost: localhost\r\n\r\n")
             .unwrap();
         let mut response = String::new();
         stream.read_to_string(&mut response).unwrap();
@@ -9839,7 +8368,7 @@ mod tests {
             dry_run_override: None,
             published: ArcSwap::from_pointee(PublishedState::default()),
         });
-        let (_server, port) = spawn_ui_on_free_port(Arc::clone(&state), "127.0.0.1");
+        let (_server, port) = spawn_api_on_free_port(Arc::clone(&state), "127.0.0.1");
         let request = |raw: &[u8]| -> String {
             let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
             stream
@@ -10582,55 +9111,6 @@ mod tests {
     }
 
     #[test]
-    fn activity_empty_range_link_and_form_round_trip() {
-        let now = 1_800_000_000;
-        let snapshot = canned_activity_snapshot(now);
-        // Entirely before retention: the page shows 0 days, and
-        // the JSON link and the From/To form carry the original
-        // custom query — not the resolved (from, from), which
-        // would re-resolve as a 1-day range.
-        let query = ActivityQuery {
-            from: parse_day("2020-01-01"),
-            to: parse_day("2020-01-31"),
-            ..Default::default()
-        };
-        let html = render_activity(&snapshot, &query, now);
-        assert!(html.contains("0 days"));
-        assert!(html.contains("name=\"from\" value=\"2020-01-01\""));
-        assert!(html.contains("name=\"to\" value=\"2020-01-31\""));
-        assert!(html.contains("/api/activity?from=2020-01-01&to=2020-01-31"));
-        // Following the JSON link re-resolves to the same empty range.
-        let href = html
-            .split("/api/activity?")
-            .nth(1)
-            .expect("JSON link")
-            .split('"')
-            .next()
-            .expect("link end");
-        let params: Vec<(String, String)> = href
-            .split('&')
-            .filter_map(|pair| {
-                let (k, v) = pair.split_once('=')?;
-                Some((k.to_string(), v.to_string()))
-            })
-            .collect();
-        let relinked = ActivityQuery::from_query(&params);
-        let (from, to) = resolve_activity_range(&relinked, now);
-        assert_eq!(from, to);
-        assert_eq!(activity_stats(&snapshot, from, to, now).days, 0);
-        // A lone `from` in the future round-trips the same way:
-        // the form leaves To blank and the link carries `from` only.
-        let query = ActivityQuery {
-            from: parse_day("2028-01-01"),
-            ..Default::default()
-        };
-        let html = render_activity(&snapshot, &query, now);
-        assert!(html.contains("name=\"from\" value=\"2028-01-01\""));
-        assert!(html.contains("name=\"to\" value=\"\""));
-        assert!(html.contains("/api/activity?from=2028-01-01\""));
-    }
-
-    #[test]
     fn bump_day_drops_timestamps_outside_the_table() {
         let from = 1_800_000_000;
         let mut per_day = vec![DayActivity {
@@ -10657,25 +9137,6 @@ mod tests {
     }
 
     #[test]
-    fn activity_page_rejected_to_us_table_shows_declined_verdicts_only() {
-        let now = now_unix();
-        let snapshot = canned_activity_snapshot(now);
-        let config = canned_config();
-        let page = route_test(&get("/activity"), &snapshot, &config);
-        assert_eq!(page.status, 200);
-        assert!(
-            page.body.contains("<td>MINE-DECLINED</td>"),
-            "got: {}",
-            page.body
-        );
-        assert!(
-            !page.body.contains("<td>FORWARDED</td>"),
-            "got: {}",
-            page.body
-        );
-    }
-
-    #[test]
     fn activity_stats_empty_range_is_zero() {
         let snapshot = QueueSnapshot {
             entries: vec![],
@@ -10693,76 +9154,6 @@ mod tests {
         assert_eq!(stats.per_day.len(), 7);
         assert!(stats.per_day.iter().all(|d| d.accepted_pct.is_none()));
         assert!(stats.per_day.iter().all(|d| d.reviewed == 0));
-    }
-
-    #[test]
-    fn activity_graph_breaks_on_undefined_days() {
-        let now = 1_800_000_000;
-        let snapshot = canned_activity_snapshot(now);
-        let day0 = day_start(now);
-        let stats = activity_stats(&snapshot, day0 - 2 * DAY_SECS, day0 + DAY_SECS, now);
-        let svg = render_activity_graph(&stats.per_day);
-        assert!(svg.contains("<svg"));
-        assert_eq!(svg.matches("role=\"img\"").count(), 3);
-        assert_eq!(svg.matches("<svg width=\"100%\"").count(), 3);
-        assert!(svg.contains("stroke-dasharray=\"none\""));
-        assert!(svg.contains("stroke-dasharray=\"10 5\""));
-        // % rejected to us is undefined on day 1 (no forward
-        // decided), so its line breaks into two isolated diamonds.
-        assert_eq!(svg.matches("<polyline").count(), 2);
-        assert_eq!(
-            svg.matches("fill=\"var(--pico-contrast)\"><path").count(),
-            2
-        );
-    }
-
-    #[test]
-    fn activity_page_rounds_daily_percentages() {
-        let now = now_unix();
-        let mut snapshot = canned_activity_snapshot(now);
-        let mut record = test_record("obs:105", "default");
-        record.action_history = vec![
-            activity_action("accept", now),
-            activity_action("accept", now),
-            activity_action("request-changes", now),
-        ];
-        snapshot.reviews = vec![record];
-        let html = route_test(&get("/activity"), &snapshot, &canned_config()).body;
-        assert!(html.contains("<td>66.7%</td><td>33.3%</td>"));
-    }
-
-    #[test]
-    fn activity_routes_render_stats_graph_and_dashboard_link() {
-        let now = now_unix();
-        let snapshot = canned_activity_snapshot(now);
-        let config = canned_config();
-        let page = route_test(&get("/activity"), &snapshot, &config);
-        assert_eq!(page.status, 200);
-        assert!(page.body.contains("Activity"));
-        // The heading labels the 30-day lookback, which the
-        // range covers exactly.
-        assert!(page.body.contains("last 30 days ("));
-        assert!(!page.body.contains("last 31 days"));
-        // The default 30-day range also catches the old record's
-        // request-changes (6 days back), so the route totals are
-        // 5 reviewed / 3 rejected, not the 3-day totals.
-        assert!(page.body.contains("Rejected by us 60.0% (3 of 5)"));
-        assert!(page.body.contains("Rejected to us 50.0% (1 of 2)"));
-        assert!(page
-            .body
-            .contains("<td>100.0%</td><td>0.0%</td><td>0.0%</td>"));
-        assert!(page.body.contains("<td>50.0%</td><td>50.0%</td><td>—</td>"));
-        assert!(page.body.contains("<svg"));
-        assert!(page.body.contains("Per-day %"));
-        let api = route_test(&get("/api/activity"), &snapshot, &config);
-        assert_eq!(api.status, 200);
-        let value: serde_json::Value = serde_json::from_str(&api.body).unwrap();
-        assert_eq!(value["reviewed"], 5);
-        assert_eq!(value["rejected_by_us"], 3);
-        // 30 days: 29 days back plus today.
-        assert_eq!(value["per_day"].as_array().unwrap().len(), 30);
-        let dash = route_test(&get("/"), &snapshot, &config);
-        assert!(dash.body.contains("href=\"/activity\""));
     }
 
     #[test]
@@ -10919,7 +9310,7 @@ mod tests {
     }
 
     #[test]
-    fn api_and_embedded_listeners_answer_api_routes_identically() {
+    fn api_listener_serves_json_only() {
         let snapshot = canned_snapshot();
         let config = canned_config();
         let dashboard = dashboard_for(&snapshot, &canned_budget());
@@ -10928,10 +9319,9 @@ mod tests {
         let queue =
             Mutex::new(Queue::open(dir.path().join("queue.json").to_str().unwrap()).unwrap());
         let published = ArcSwap::from_pointee(PublishedState::default());
-        for path in ["/api/queue", "/api/budget", "/api/activity", "/api/nope"] {
-            let request = get(path);
-            let api = route_api(
-                &request,
+        for path in ["/api/queue", "/api/budget", "/api/activity"] {
+            let response = route_api(
+                &get(path),
                 &dashboard,
                 &panel,
                 &config,
@@ -10943,38 +9333,27 @@ mod tests {
                 None,
                 None,
             );
-            let embedded = crate::webui::route_embedded(
-                &request,
-                &dashboard,
-                &panel,
-                &config,
-                None,
-                &mut ScanCache::default(),
-                "config.yaml",
-                &queue,
-                &published,
-                None,
-                None,
-            );
-            assert_eq!(api.status, embedded.status, "{path}");
-            assert_eq!(api.body, embedded.body, "{path}");
+            assert_eq!(response.status, 200, "{path}");
+            assert_eq!(response.content_type, "application/json", "{path}");
         }
         // The API listener serves no HTML.
-        let response = route_api(
-            &get("/"),
-            &dashboard,
-            &panel,
-            &config,
-            None,
-            &mut ScanCache::default(),
-            "config.yaml",
-            &queue,
-            &published,
-            None,
-            None,
-        );
-        assert_eq!(response.status, 404);
-        assert_eq!(response.content_type, "application/json");
+        for path in ["/", "/item", "/budget", "/activity", "/api/nope"] {
+            let response = route_api(
+                &get(path),
+                &dashboard,
+                &panel,
+                &config,
+                None,
+                &mut ScanCache::default(),
+                "config.yaml",
+                &queue,
+                &published,
+                None,
+                None,
+            );
+            assert_eq!(response.status, 404, "{path}");
+            assert_eq!(response.content_type, "application/json", "{path}");
+        }
     }
 
     #[test]

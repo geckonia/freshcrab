@@ -658,7 +658,7 @@ pub fn days_in_month(year: u32, month: u32) -> u32 {
 // clock, so the test's reads and the code under test's reads
 // cannot straddle a midnight boundary. Test-only: production
 // always reads the clock.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-clock"))]
 thread_local! {
     static PINNED_NOW: std::cell::Cell<Option<u64>> =
         const { std::cell::Cell::new(None) };
@@ -667,7 +667,7 @@ thread_local! {
 // Test-only: seconds the pinned clock advances on every
 // `today_utc()` read while armed. Zero (the default) pins the
 // clock still, as before.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-clock"))]
 thread_local! {
     static PINNED_TICK_SECS: std::cell::Cell<u64> =
         const { std::cell::Cell::new(0) };
@@ -682,7 +682,7 @@ thread_local! {
 // arm would move the lease arithmetic. A test arms this only
 // when it wants a boundary between two epoch reads inside one
 // call.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-clock"))]
 thread_local! {
     static PINNED_EPOCH_TICK_SECS: std::cell::Cell<u64> =
         const { std::cell::Cell::new(0) };
@@ -690,7 +690,7 @@ thread_local! {
 
 /// The pinned test-clock instant (epoch seconds), if a test
 /// pinned the clock on this thread.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-clock"))]
 pub(crate) fn pinned_now() -> Option<u64> {
     PINNED_NOW.with(|pinned| pinned.get())
 }
@@ -698,7 +698,7 @@ pub(crate) fn pinned_now() -> Option<u64> {
 /// Advance the pinned instant by the armed epoch tick, if any:
 /// a `now_unix()` read returns the pre-advance instant, like
 /// `today_utc()` returns the pre-advance date.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-clock"))]
 pub(crate) fn advance_pinned_epoch_tick() {
     let tick = PINNED_EPOCH_TICK_SECS.with(|tick| tick.get());
     if tick > 0 {
@@ -715,16 +715,18 @@ pub(crate) fn advance_pinned_epoch_tick() {
 /// test's own reads and the code under test's — return it, so no
 /// midnight boundary can fall between them. The pin lifts when the
 /// guard drops at the end of the test.
-#[cfg(test)]
-pub(crate) struct PinnedToday {
+#[cfg(any(test, feature = "test-clock"))]
+#[allow(dead_code)]
+pub struct PinnedToday {
     prev: Option<u64>,
     today: (u32, u32, u32),
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-clock"))]
+#[allow(dead_code)]
 impl PinnedToday {
     /// Pin the current instant for this test.
-    pub(crate) fn pin() -> Self {
+    pub fn pin() -> Self {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -740,7 +742,7 @@ impl PinnedToday {
     /// clock: the regression test for the injection itself. The
     /// pinned instant is that date at noon UTC, so the epoch
     /// readers agree with the date.
-    pub(crate) fn pin_at(today: (u32, u32, u32)) -> Self {
+    pub fn pin_at(today: (u32, u32, u32)) -> Self {
         let date = time::Date::from_calendar_date(
             today.0 as i32,
             time::Month::try_from(today.1 as u8).expect("valid pinned month"),
@@ -755,7 +757,7 @@ impl PinnedToday {
 
     /// Pin one fixed instant for this test, as epoch seconds: a
     /// boundary that falls at a chosen time of day, not noon.
-    pub(crate) fn pin_at_instant(now: u64) -> Self {
+    pub fn pin_at_instant(now: u64) -> Self {
         let prev = PINNED_NOW.with(|pinned| pinned.replace(Some(now)));
         Self {
             prev,
@@ -782,7 +784,7 @@ impl PinnedToday {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-clock"))]
 impl Drop for PinnedToday {
     fn drop(&mut self) {
         PINNED_NOW.with(|pinned| pinned.set(self.prev));
@@ -794,20 +796,22 @@ impl Drop for PinnedToday {
 /// between the capture and a later read inside one call, so the
 /// test discriminates a fix that captures today once from code
 /// that re-reads it. The step lifts when the guard drops.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-clock"))]
+#[allow(dead_code)]
 pub(crate) struct PinnedTick {
     prev: u64,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-clock"))]
+#[allow(dead_code)]
 impl PinnedTick {
-    pub(crate) fn arm(step: u64) -> Self {
+    pub fn arm(step: u64) -> Self {
         let prev = PINNED_TICK_SECS.with(|tick| tick.replace(step));
         Self { prev }
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-clock"))]
 impl Drop for PinnedTick {
     fn drop(&mut self) {
         PINNED_TICK_SECS.with(|tick| tick.set(self.prev));
@@ -821,20 +825,22 @@ impl Drop for PinnedTick {
 /// from code that re-reads it. The step lifts when the guard
 /// drops. The today-tick (`PinnedTick`) is untouched — see the
 /// `PINNED_EPOCH_TICK_SECS` note above.
-#[cfg(test)]
-pub(crate) struct PinnedEpochTick {
+#[cfg(any(test, feature = "test-clock"))]
+#[allow(dead_code)]
+pub struct PinnedEpochTick {
     prev: u64,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-clock"))]
+#[allow(dead_code)]
 impl PinnedEpochTick {
-    pub(crate) fn arm(step: u64) -> Self {
+    pub fn arm(step: u64) -> Self {
         let prev = PINNED_EPOCH_TICK_SECS.with(|tick| tick.replace(step));
         Self { prev }
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-clock"))]
 impl Drop for PinnedEpochTick {
     fn drop(&mut self) {
         PINNED_EPOCH_TICK_SECS.with(|tick| tick.set(self.prev));
@@ -843,7 +849,7 @@ impl Drop for PinnedEpochTick {
 
 /// The current UTC date as (year, month, day).
 pub fn today_utc() -> (u32, u32, u32) {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-clock"))]
     if let Some(now) = PINNED_NOW.with(|pinned| pinned.get()) {
         // A ticking pin advances after each read, so a test can
         // put a midnight boundary between two reads inside one

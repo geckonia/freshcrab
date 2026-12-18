@@ -57,7 +57,6 @@ pub mod validate;
 pub mod version;
 pub mod waits;
 pub mod watcher;
-pub mod webui;
 pub mod worker;
 pub mod worker_log;
 

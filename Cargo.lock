@@ -488,6 +488,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "freshcrab-ui"
+version = "0.1.5"
+dependencies = [
+ "arc-swap",
+ "clap",
+ "freshcrab",
+ "freshcrab-api",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "fs2"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

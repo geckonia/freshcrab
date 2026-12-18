@@ -1535,7 +1535,7 @@ impl ReviewRecord {
     /// the record; every human-facing rendering of a record uses
     /// this form. The `::`-separated baseline key is a different
     /// format for machine matching, not this one.
-    pub(crate) fn location(&self) -> String {
+    pub fn location(&self) -> String {
         format!("{} {}", self.instance, self.reference)
     }
 
@@ -10638,7 +10638,7 @@ fn follow_up_intent(reference: &str) -> String {
 /// marker: it would fail identically on retry. The status
 /// surface reads it too, to show the reconciliation state of
 /// a parked record.
-pub(crate) fn parked_follow_up_intent(record: &ReviewRecord) -> Option<String> {
+pub fn parked_follow_up_intent(record: &ReviewRecord) -> Option<String> {
     let reason = record.escalation_reason.as_deref()?;
     for prefix in [RECLAIMED_INTENT_PREFIX, UNRECONCILED_INTENT_PREFIX] {
         if let Some(intent) = reason.strip_prefix(prefix) {
@@ -13120,14 +13120,14 @@ pub struct ActionCapSummary {
 /// fallback: the review-action caps, the budget month/today/
 /// pacing lines in both surfaces, and the money lines all read
 /// it, so the wording changes once.
-pub(crate) fn format_cap_with<T>(cap: Option<T>, format: impl FnOnce(T) -> String) -> String {
+pub fn format_cap_with<T>(cap: Option<T>, format: impl FnOnce(T) -> String) -> String {
     cap.map_or("unlimited".to_string(), format)
 }
 
 /// Render a review-action cap for display: the number, or
 /// `unlimited` when the cap is unset — the same wording the
 /// budget section uses for the month caps.
-pub(crate) fn format_cap(cap: Option<usize>) -> String {
+pub fn format_cap(cap: Option<usize>) -> String {
     format_cap_with(cap, |cap| cap.to_string())
 }
 
@@ -13135,7 +13135,7 @@ pub(crate) fn format_cap(cap: Option<usize>) -> String {
 /// cap is unset and never binds. The one cap-reached rule: the
 /// cap table, the cap-hit reason, and the SR-slot predicate all
 /// read it, so a boundary change lands once.
-pub(crate) fn cap_reached(cap: Option<usize>, used: usize) -> bool {
+pub fn cap_reached(cap: Option<usize>, used: usize) -> bool {
     cap.is_some_and(|cap| used >= cap)
 }
 

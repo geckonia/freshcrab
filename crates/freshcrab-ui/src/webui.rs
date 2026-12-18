@@ -1,97 +1,102 @@
 //! The dashboard HTML rendering: server-rendered pages over
-//! the daemon's published snapshot.
+//! the daemon's published state.
 //!
-//! Rendering reads the same snapshot, budget panel, and config
-//! the daemon API serves as JSON, so the page and the API can
-//! never disagree. The standalone `freshcrab-ui` process
-//! renders these pages from `GET /api/state`; the embedded
-//! listener serves them in-process until that binary replaces
-//! it.
+//! Rendering reads the `StateDto` the daemon serves at
+//! `GET /api/state` — the same snapshot, budget, cycle, poll,
+//! config view, and instance scan the daemon API serves as
+//! JSON — so the page and the API can never disagree. This
+//! process holds no credentials, queue file, or config file:
+//! mutations proxy to the daemon, which is the only writer.
+
+pub mod item_log;
 
 use std::collections::{BTreeMap, HashSet};
-use std::net::SocketAddr;
-use std::sync::Mutex;
+use std::sync::Arc;
 
-use arc_swap::ArcSwap;
-
-use crate::api::spend;
-use crate::api::{
+use freshcrab::api::spend;
+use freshcrab::api::{
     activity_stats, apply_status_and_sort, dashboard_rows, duration_text, encode_query_value,
-    escape_html, forge_link_entry, format_cycle_time, grouped_tokens, is_api_target,
-    item_from_query, item_href_reviewer, item_href_updater, item_log, matches_status, ocr,
-    paginate, pct_or_none, queue_of_entry, queue_of_record, resolve_activity_range, route_api,
-    update_kind_str, utc_time, ActivityQuery, ActivityStats, ApiState, BudgetPanel, CycleStatus,
-    DashboardSnapshot, DayActivity, HttpRequest, Item, ItemLookupError, ListQuery, PublishedState,
-    QueueRow, QueueSnapshot, Response, ScanCache, ServeMode, ACTIVITY_VALUES, DASHBOARD_TABS,
-    KIND_FILTER_VALUES, PAGE_SIZE, QUEUE_FILTER_VALUES,
+    escape_html, forge_link_entry, format_cycle_time, grouped_tokens, item_from_query,
+    item_href_reviewer, item_href_updater, matches_status, ocr, paginate, pct_or_none,
+    queue_of_entry, queue_of_record, resolve_activity_range, update_kind_str, utc_time,
+    ActivityQuery, ActivityStats, BudgetPanel, BudgetTake, CycleStatus, DashboardSnapshot,
+    DayActivity, HttpRequest, Item, ItemLookupError, ListQuery, QueueRow, QueueSnapshot, Response,
+    ACTIVITY_VALUES, DASHBOARD_TABS, KIND_FILTER_VALUES, PAGE_SIZE, QUEUE_FILTER_VALUES,
 };
-use crate::config::{Config, Priority};
-use crate::daemon::PollSummary;
-use crate::forward::ForwardVerdict;
-use crate::notify::submission_url;
-use crate::queue::{day_key, now_unix, Queue};
-use crate::review_queue::{format_cap, format_cap_with};
-use crate::status::{
+use freshcrab::config::{Config, Priority};
+use freshcrab::daemon::PollSummary;
+use freshcrab::forward::ForwardVerdict;
+use freshcrab::notify::submission_url;
+use freshcrab::queue::{day_key, now_unix};
+use freshcrab::review_queue::{format_cap, format_cap_with};
+use freshcrab::status::{
     credential_sources, escalated_entries, escalated_records, format_micros, held_filings,
     in_progress_entries, in_progress_records, orphaned_records, parked_records,
-    present_instance_names,
 };
+use freshcrab_api::{ConfigViewDto, EntryViewDto, StateDto, WorkerLogPageDto};
 
-/// Spawn the embedded dashboard server thread on `bind:port`.
-pub(crate) fn spawn_ui_server(
-    state: std::sync::Arc<ApiState>,
-    bind: &str,
-    port: u16,
-    initial: Config,
-) -> std::io::Result<std::thread::JoinHandle<()>> {
-    crate::api::spawn_server(state, bind, port, initial, ServeMode::EmbeddedUi)
+/// The config rendering reads, rebuilt from the daemon's
+/// config view: defaults everywhere the view does not name a
+/// value, because the UI holds no config file.
+pub fn config_from_view(view: &ConfigViewDto) -> Config {
+    let mut config = Config {
+        kill_switch: view.kill_switch,
+        daily_sr_cap: view.daily_sr_cap,
+        max_review_actions_per_day: view.max_review_actions_per_day,
+        max_comment_actions_per_day: view.max_comment_actions_per_day,
+        max_request_changes_actions_per_day: view.max_request_changes_actions_per_day,
+        max_follow_up_actions_per_day: view.max_follow_up_actions_per_day,
+        max_accept_actions_per_day: view.max_accept_actions_per_day,
+        testing_graduate_after: view.testing_graduate_after,
+        priority_overrides: view.priority_overrides.clone(),
+        dry_run: view.dry_run,
+        ..Config::default()
+    };
+    config.planner.poll_interval_seconds = view.poll_interval_seconds;
+    config
 }
 
-/// Route one embedded-dashboard request: pages render HTML,
-/// `/api/*` goes to the daemon API route unchanged (dual-serve
-/// parity with the API listener).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn route_embedded(
-    request: &HttpRequest,
-    dashboard: &DashboardSnapshot,
-    panel: &BudgetPanel,
-    config: &Config,
-    config_error: Option<&str>,
-    scan_cache: &mut ScanCache,
-    config_path: &str,
-    queue: &Mutex<Queue>,
-    published: &ArcSwap<PublishedState>,
-    dry_run_override: Option<bool>,
-    remote: Option<SocketAddr>,
-) -> Response {
-    if is_api_target(Some(&request.path)) {
-        return route_api(
-            request,
-            dashboard,
-            panel,
-            config,
-            config_error,
-            scan_cache,
-            config_path,
-            queue,
-            published,
-            dry_run_override,
-            remote,
-        );
+/// One dashboard take rebuilt from the state DTO: the snapshot
+/// and budget halves keep their own stamps, as published.
+pub fn dashboard_from_state(state: &StateDto) -> DashboardSnapshot {
+    DashboardSnapshot {
+        snapshot: Arc::new(QueueSnapshot {
+            entries: state.snapshot.entries.clone(),
+            reviews: state.snapshot.reviews.clone(),
+            last_cycle_dispatch: state.snapshot.last_cycle_dispatch.clone(),
+            srs_filed_today: state.snapshot.srs_filed_today,
+            reserved_sr_slots: state.snapshot.reserved_sr_slots,
+            hygiene_watched: state.snapshot.hygiene_watched.iter().cloned().collect(),
+            snapshot_at: state.snapshot.snapshot_at,
+        }),
+        budget: Arc::new(BudgetTake {
+            snapshot: state.budget.snapshot.clone(),
+            degraded: state.budget.degraded.clone(),
+            at: state.budget.at,
+        }),
+        cycle: state.cycle.clone(),
+        poll: state.poll.clone(),
     }
-    route_html(request, dashboard, panel, config, scan_cache)
 }
 
-/// Route one HTML page request: `GET /`, `/budget`, `/item`,
-/// `/activity`. An unknown path is 404 whatever the method; a
-/// known path with the wrong method is 405.
-pub(crate) fn route_html(
+/// Route one HTML page request from the daemon state:
+/// `GET /`, `/budget`, `/item`, `/activity`. An unknown path
+/// is 404 whatever the method; a known path with the wrong
+/// method is 405. `worker_log` is the item page's initial
+/// worker-activity page, fetched from the daemon for updater
+/// items.
+pub fn route_html(
     request: &HttpRequest,
-    dashboard: &DashboardSnapshot,
-    panel: &BudgetPanel,
-    config: &Config,
-    scan_cache: &mut ScanCache,
+    state: &StateDto,
+    worker_log: Option<&WorkerLogPageDto>,
 ) -> Response {
+    let dashboard = dashboard_from_state(state);
+    let config = config_from_view(&state.config_view);
+    let panel = BudgetPanel::from_snapshots(
+        &dashboard,
+        &config,
+        state.config_view.config_error.as_deref(),
+    );
     let snapshot = &dashboard.snapshot;
     if !matches!(
         request.path.as_str(),
@@ -104,15 +109,17 @@ pub(crate) fn route_html(
     }
     match request.path.as_str() {
         "/" => {
-            let present = scan_cache
-                .current()
-                .map(|scan| present_instance_names(&scan, config));
+            let present = state
+                .instances
+                .present
+                .as_ref()
+                .map(|names| names.iter().cloned().collect::<HashSet<String>>());
             Response::ok(
                 "text/html; charset=utf-8",
                 render_dashboard(
                     snapshot,
-                    panel,
-                    config,
+                    &panel,
+                    &config,
                     &ListQuery::from_dashboard(&request.query),
                     present.as_ref(),
                     &dashboard.cycle,
@@ -122,7 +129,7 @@ pub(crate) fn route_html(
         }
         "/budget" => Response::ok(
             "text/html; charset=utf-8",
-            spend::render(panel, &request.query),
+            spend::render(&panel, &request.query),
         ),
         "/activity" => {
             let now = now_unix();
@@ -132,10 +139,18 @@ pub(crate) fn route_html(
             )
         }
         "/item" => match item_from_query(snapshot, &request.query) {
-            Ok(Some(item)) => Response::ok(
-                "text/html; charset=utf-8",
-                render_item(snapshot, config, item),
-            ),
+            Ok(Some(item)) => {
+                let entry_view = match &item {
+                    Item::Updater(entry) => state.snapshot.entry_views.iter().find(|view| {
+                        view.package == entry.package && view.instance == entry.instance
+                    }),
+                    Item::Reviewer(_) => None,
+                };
+                Response::ok(
+                    "text/html; charset=utf-8",
+                    render_item(snapshot, &config, item, entry_view, worker_log),
+                )
+            }
             Ok(None) => Response::not_found(false),
             Err(ItemLookupError::Ambiguous) => Response::ambiguous_item(false),
             Err(ItemLookupError::BadRequest) => Response::bad_request(false),
@@ -243,7 +258,7 @@ fn status_summary(rows: &[QueueRow], query: &ListQuery) -> String {
 /// the warning): the present set is partial then — hosts known
 /// only via config are missing — and a wrong section is worse
 /// than none, the same suppression the status view applies.
-pub(crate) fn render_dashboard(
+pub fn render_dashboard(
     snapshot: &QueueSnapshot,
     panel: &BudgetPanel,
     config: &Config,
@@ -610,7 +625,7 @@ fn remaining_text(remaining: Option<u64>) -> String {
 /// when the row carries no cooldown at all. An expired cooldown
 /// must not render like no cooldown — the two states need
 /// opposite actions.
-pub(crate) fn cooldown_text(row: &QueueRow) -> String {
+pub fn cooldown_text(row: &QueueRow) -> String {
     if row.cooldown_expired {
         "expired".to_string()
     } else {
@@ -736,7 +751,7 @@ fn render_parked_section(snapshot: &QueueSnapshot) -> String {
     }
     out.push_str("<ul>\n");
     for record in parked {
-        let state = match crate::review_queue::parked_follow_up_intent(record) {
+        let state = match freshcrab::review_queue::parked_follow_up_intent(record) {
             Some(intent) => format!("intent {intent} (reconcile candidate)"),
             None => {
                 let reason = record
@@ -809,7 +824,7 @@ fn render_orphaned_section(snapshot: &QueueSnapshot, present: Option<&HashSet<St
 /// lines, the pacing line, live reservations, the
 /// review-action caps with cap-reached marking, the daily SR
 /// cap, the degraded warning when the observer is degraded.
-pub(crate) fn render_budget_panel(panel: &BudgetPanel) -> String {
+pub fn render_budget_panel(panel: &BudgetPanel) -> String {
     let snapshot = &panel.snapshot;
     let mut out = String::new();
     out.push_str(&format!(
@@ -958,7 +973,7 @@ pub(crate) fn render_budget_panel(panel: &BudgetPanel) -> String {
     out
 }
 
-pub(crate) fn render_dispatch(panel: &BudgetPanel) -> String {
+pub fn render_dispatch(panel: &BudgetPanel) -> String {
     let mut out = String::new();
     match &panel.last_cycle {
         Some(dispatch) => {
@@ -967,7 +982,7 @@ pub(crate) fn render_dispatch(panel: &BudgetPanel) -> String {
                 escape_html(&format_cycle_time(&dispatch.at))
             ));
             for (key, counts) in &dispatch.by_forge {
-                let legs = crate::dispatcher::dispatch_legs(counts)
+                let legs = freshcrab::dispatcher::dispatch_legs(counts)
                     .iter()
                     .map(|(label, n)| format!("{n} {label}"))
                     .collect::<Vec<_>>()
@@ -983,10 +998,37 @@ pub(crate) fn render_dispatch(panel: &BudgetPanel) -> String {
     out
 }
 
+/// The filing-comparison section from the daemon-computed
+/// view: the pinned record rendered as the daemon's own view
+/// renders it, or the unavailable reason.
+fn comparison_html(view: &EntryViewDto) -> String {
+    match &view.comparison {
+        freshcrab_api::ComparisonViewDto::Current(record) => {
+            freshcrab::filing_diff::View::Current(record).html(escape_html)
+        }
+        freshcrab_api::ComparisonViewDto::Missing { status, reason } => {
+            // The status word is the daemon's ("unavailable");
+            // the reason is the page text, as served today.
+            let _ = status;
+            format!(
+                "<section aria-labelledby=\"filing-diff\"><h2 id=\"filing-diff\">Spec and changelog</h2><p>Unavailable: {}.</p></section>
+",
+                escape_html(reason)
+            )
+        }
+    }
+}
+
 /// The item page: the key fields as a readable list, the
 /// forge link, and the full record as JSON, so every field is
 /// present. Values are store-read, labelled as such.
-pub(crate) fn render_item(snapshot: &QueueSnapshot, config: &Config, item: Item<'_>) -> String {
+pub fn render_item(
+    snapshot: &QueueSnapshot,
+    config: &Config,
+    item: Item<'_>,
+    entry_view: Option<&EntryViewDto>,
+    worker_log: Option<&WorkerLogPageDto>,
+) -> String {
     let mut out = page_start("item");
     out.push_str(&format!(
         "<p>Store-read snapshot as of {} &mdash; {}.</p>\n",
@@ -1033,7 +1075,7 @@ pub(crate) fn render_item(snapshot: &QueueSnapshot, config: &Config, item: Item<
             item_field(
                 &mut out,
                 "Escalation reason",
-                ocr::reason(entry).unwrap_or("—"),
+                entry.escalation_reason.as_deref().unwrap_or("—"),
             );
             item_field(&mut out, "Created", &format_cycle_time(&entry.created_at));
             item_field(&mut out, "Updated", &format_cycle_time(&entry.updated_at));
@@ -1046,9 +1088,10 @@ pub(crate) fn render_item(snapshot: &QueueSnapshot, config: &Config, item: Item<
                 );
             }
             out.push_str("</dl>\n");
-            ocr::View::new(entry).render(&mut out);
-            let entry = &ocr::safe_record(entry, config);
-            item_log::render(&mut out, &item);
+            if let Some(view) = entry_view {
+                ocr::View::render_dto(&mut out, &view.ocr);
+            }
+            item_log::render(&mut out, &item, worker_log);
             if let Some(link) = forge_link_entry(entry) {
                 out.push_str(&format!(
                     "<p>Forge: <a href=\"{}\">{}</a></p>\n",
@@ -1060,7 +1103,9 @@ pub(crate) fn render_item(snapshot: &QueueSnapshot, config: &Config, item: Item<
                 "<p><a href=\"{}\">Package spend this month (all runs and instances)</a></p>\n",
                 spend::href("month", Some(&entry.package), 1)
             ));
-            out.push_str(&crate::filing_diff::view(entry).html(escape_html));
+            if let Some(view) = entry_view {
+                out.push_str(&comparison_html(view));
+            }
             let json = Response::pretty_json(entry);
             out.push_str("<details><summary>Full record (store-read)</summary>\n<pre tabindex=\"0\" role=\"region\" aria-label=\"Full record\" translate=\"no\">");
             out.push_str(&escape_html(&json));
@@ -1139,7 +1184,7 @@ pub(crate) fn render_item(snapshot: &QueueSnapshot, config: &Config, item: Item<
                 );
             }
             out.push_str("</dl>\n");
-            item_log::render(&mut out, &item);
+            item_log::render(&mut out, &item, worker_log);
             if let Some(link) =
                 submission_url(&record.reference, &record.instance, &record.instance_url)
             {
@@ -1229,7 +1274,7 @@ type ActivitySeries = fn(&DayActivity) -> Option<f64>;
 /// like the rest of the page. A day with no denominator leaves a
 /// gap in that line instead of plotting a false 0; the table
 /// stays as the exact numbers.
-pub(crate) fn render_activity_graph(per_day: &[DayActivity]) -> String {
+pub fn render_activity_graph(per_day: &[DayActivity]) -> String {
     if per_day.is_empty() {
         return "<p>No days in range.</p>\n".to_string();
     }
@@ -1377,7 +1422,7 @@ fn activity_link_range(
 /// per-day % graph — all from `activity_stats` over the
 /// requested range. Store-read, like the dashboard: every value
 /// comes from the queue store as of the last poll.
-pub(crate) fn render_activity(snapshot: &QueueSnapshot, query: &ActivityQuery, now: u64) -> String {
+pub fn render_activity(snapshot: &QueueSnapshot, query: &ActivityQuery, now: u64) -> String {
     let (from, to) = resolve_activity_range(query, now);
     let stats = activity_stats(snapshot, from, to, now);
     let preset = query.from.is_none() && query.to.is_none();

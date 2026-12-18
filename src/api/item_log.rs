@@ -1,9 +1,8 @@
-use super::{escape_html, item_from_query, Item, ItemLookupError, QueueSnapshot, Response};
+use super::{item_from_query, Item, ItemLookupError, QueueSnapshot, Response};
 use crate::api_dto::{WorkerLogEventDto, WorkerLogPageDto};
 use crate::config::AgentBackend;
 use crate::worker_log::{self, Event, Sample, Samples};
 use serde::Serialize;
-use std::fmt::Write;
 
 const LIMIT: usize = 200;
 
@@ -161,86 +160,8 @@ pub(crate) fn handle(snapshot: &QueueSnapshot, request: &super::HttpRequest) -> 
     }
 }
 
-pub fn render(out: &mut String, item: &Item<'_>) {
-    let samples = worker_log::samples();
-    let Some(p) = page(&samples, None, item, 0, LIMIT) else {
-        let lock = match item {
-            Item::Updater(e) => e.lock.as_ref(),
-            Item::Reviewer(r) => r.lock.as_ref(),
-        };
-        if let Some(lock) = lock {
-            let time = lock
-                .last_progress_at
-                .parse::<u64>()
-                .map_or_else(|_| "unknown".into(), |n| n.to_string());
-            let _ = write!(out, "<h2>Worker Activity</h2><p>Step stream unsupported or unavailable. Heartbeat only: {time} (Unix time).</p>");
-        }
-        return;
-    };
-    let Item::Updater(entry) = item else { return };
-    let _ = write!(
-        out,
-        r#"<section id="worker-log" data-package="{}" data-instance="{}" data-run="{}" data-next="{}" data-ended="{}">
-<h2>Worker Activity</h2><p>{} · <code translate="no">{}</code></p>"#,
-        escape_html(&entry.package),
-        escape_html(&entry.instance),
-        escape_html(p.run_id),
-        p.next,
-        p.terminal && !p.more,
-        p.source,
-        escape_html(p.run_id)
-    );
-    if p.source != "OpenCode" {
-        let _ = write!(
-            out,
-            "<p>Step stream unsupported. Last heartbeat (Unix time): {}</p></section>",
-            p.heartbeat
-                .map_or_else(|| "unknown".into(), |v| v.to_string())
-        );
-        return;
-    }
-    const GAP: &str = "Some reports are unavailable (overload, restart, expiry or eviction).";
-    let _ = write!(
-        out,
-        r#"<p class="gap" aria-live="polite" data-message="{GAP}">{}</p>
-<ol tabindex="0" aria-label="Recent worker reports">"#,
-        if p.gap { GAP } else { "" }
-    );
-    for event in &p.events {
-        let _ = write!(
-            out,
-            r#"<li><time data-time="{}">{}</time> · {} · <strong>{}</strong> — {}</li>"#,
-            event.time,
-            event.time,
-            event.severity,
-            escape_html(event.step),
-            escape_html(event.message)
-        );
-    }
-    let status = if p.terminal && !p.more {
-        "Run ended"
-    } else if p.events.is_empty() {
-        "No reports yet"
-    } else {
-        "Worker reports"
-    };
-    let _ = write!(
-        out,
-        r#"</ol><p role="status" aria-live="polite">{status}</p><button hidden type="button">Pause Updates</button></section>"#
-    );
-    out.push_str(include_str!("item_log.html"));
-}
-
-/// `GET /api/worker-log?package=&instance=&created_at=`: the
-/// item page's initial worker-activity page as a DTO (200 with
-/// `null` when there is no page). The entry is resolved by its
-/// generation identity `(package, instance, created_at)` from
-/// the published snapshot: no match answers `null`, never 404,
-/// so a snapshot that advanced between the UI's state fetch and
-/// this fetch yields the no-page fallback instead of a
-/// different run's page. A missing package or created_at, or a
 /// duplicated query key, is a 400.
-pub(crate) fn handle_initial(snapshot: &QueueSnapshot, request: &super::HttpRequest) -> Response {
+pub fn handle_initial(snapshot: &QueueSnapshot, request: &super::HttpRequest) -> Response {
     let query = &request.query;
     let get = |key: &str| {
         query
@@ -261,7 +182,18 @@ pub(crate) fn handle_initial(snapshot: &QueueSnapshot, request: &super::HttpRequ
     }) else {
         return Response::json(&Option::<WorkerLogPageDto>::None);
     };
-    let page = page(
+    Response::json(&initial_page(snapshot, entry))
+}
+
+/// The initial worker-activity page for one entry as a DTO:
+/// the page the item page renders first, or `None` for every
+/// no-page case (invalid run id, a lock with no spawn, or no
+/// finished sample for the entry).
+pub fn initial_page(
+    _snapshot: &QueueSnapshot,
+    entry: &crate::queue::QueueEntry,
+) -> Option<WorkerLogPageDto> {
+    page(
         &worker_log::samples(),
         None,
         &Item::Updater(entry),
@@ -287,6 +219,5 @@ pub(crate) fn handle_initial(snapshot: &QueueSnapshot, request: &super::HttpRequ
         terminal: p.terminal,
         more: p.more,
         heartbeat: p.heartbeat,
-    });
-    Response::json(&page)
+    })
 }

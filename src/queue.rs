@@ -2539,7 +2539,7 @@ fn now_epoch() -> u64 {
     // Under a pinned test clock the epoch readers return the
     // pinned instant, so a test's stamps and the day-window
     // reads agree even across midnight (see `observer`).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-clock"))]
     if let Some(now) = crate::observer::pinned_now() {
         crate::observer::advance_pinned_epoch_tick();
         return now;
@@ -2928,7 +2928,7 @@ pub struct LastCycleDispatch {
 /// different generations; the review queue (`ReviewQueue`) is a view
 /// over the records in this store, not a second file.
 pub struct Queue {
-    pub(crate) on_progress: Option<ProgressHook>,
+    pub on_progress: Option<ProgressHook>,
     path: String,
     pub(crate) staged_comparison: Option<crate::filing_diff::Record>,
     // Queue snapshots advance even when their display sidecar could not be written.
