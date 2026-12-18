@@ -442,6 +442,7 @@ forges:
   - bugwarden
   - github
   - gitlab
+  - redmine
 
 # The Gitea instance the maintenance Gitea arm files to: the
 # geectl alias of the pool host. Empty (the default) names no
@@ -507,6 +508,20 @@ jira_projects:
 # URL. Empty (the default) leaves the instance unnamed.
 jira_base_url: https://example.atlassian.net
 
+# The Redmine user ids the Redmine source polls for: only open
+# issues assigned to one of these enter the queue; unassigned
+# issues never enter. Ids are quoted decimal strings — a login
+# or email can never match an assigned_to_id, so it fails at
+# load. Empty (the default) leaves the source unconfigured.
+redmine_assignees:
+  - '1234'
+
+# The Redmine instance base URL, e.g.
+# `https://progress.opensuse.org`, validated at load as an
+# `https` URL. Empty (the default) leaves the source
+# unconfigured.
+redmine_base_url: https://progress.opensuse.org
+
 # The GitHub repos the GitHub source polls (`owner/repo`
 # spellings). Required for the GitHub source: a GitHub entry with
 # no repos polls nothing. Each entry is validated at load; an
@@ -567,6 +582,11 @@ The Jira credential is the same shape: `JIRA_USER` + `JIRA_TOKEN`
 in the environment or a mounted secret, read once per cycle; a
 half-configured pair reads as no credential, so the Jira source
 reports NotConfigured instead of polling with a missing half.
+The Redmine API key is `REDMINE_API_KEY` (the variable
+ruprogress-mcp reads) in the environment or a mounted secret,
+read once per cycle; it travels in the `X-Redmine-API-Key`
+header, never in a URL, and without it the Redmine source
+reports NotConfigured — there is no anonymous Redmine read.
 The tokens are never logged, never stored in the queue, and never
 appear in an error.
 
@@ -639,6 +659,48 @@ the credential are configured — a config check only, not a
 reachability probe, so a down instance still reads `configured`
 — otherwise `health: not configured` with the first missing
 piece (search, projects, assignees, base URL, credential, in
+that order).
+
+## Redmine tasks
+
+The daemon polls Redmine (progress.opensuse.org, the instance
+ruprogress-mcp exposes to MCP clients) through the Redmine
+source once per poll cycle (`planner.poll_interval_seconds`,
+600 seconds by default), over the same REST API that server
+wraps (`GET /issues.json`). A task becomes a review record like
+any other bug: backend `redmine`, reference
+`redmine:<id>`, instance the configured Redmine
+entry. The record is binding-less and triage-only: the acting
+stages refuse binding-less records, so a Redmine record is
+visible for overview and triage and never acted on. Redmine
+writes stay human-authorized, through ruprogress-mcp; the
+daemon never writes to Redmine.
+
+Scope: the assignee list is the task scope. The poll selects
+open issues assigned to one of the configured user ids
+(`redmine_assignees`), one request leg per id — Redmine filters
+on one assignee per request — and deduplicates by issue id.
+Unassigned issues never enter. The OBS package list never
+filters tasks — a task's target is its project name, which the
+package list never names — and the only scope filter is the
+exclusions predicate on the project name
+(`Config::watched_redmine_project`).
+
+Status: the query asks the server for open issues
+(`status_id=open`), and the client-side backstop drops any
+issue carrying `closed_on` — the status name is
+workflow-defined per instance, so it never decides openness.
+A task absent from a complete Redmine poll is swept terminal;
+a truncated, down, or unconfigured poll never sweeps, and
+human-decided records are never swept. No project, tracker,
+priority, or severity selection: the queue does not triage by
+them.
+
+`freshcrab status` shows the Redmine source health and the
+configured assignee ids: `health: configured` when the
+selection and the key are configured — a config check only,
+not a reachability probe — otherwise `health: not configured`
+with the first missing piece (assignees, base URL, key, in
 that order).
 
 ## GitHub and GitLab discovery

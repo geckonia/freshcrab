@@ -107,6 +107,8 @@ const KNOWN_KEYS: &[&str] = &[
     "jira_assignees",
     "jira_projects",
     "jira_base_url",
+    "redmine_assignees",
+    "redmine_base_url",
     "github_repos",
     "cleanup_interval_hours",
     "cleanup_usage_items_threshold",
@@ -696,6 +698,18 @@ pub struct Config {
     /// an `https` URL. Empty (the default) leaves the
     /// instance unnamed.
     pub jira_base_url: String,
+    /// The Redmine user ids the Redmine source polls for: the
+    /// poll selects open issues assigned to one of these ids
+    /// (`assigned_to_id`), one leg per id. Assignee-only:
+    /// unassigned issues do not enter, and an empty list (the
+    /// default) leaves the source unconfigured, so a base URL
+    /// without assignees polls nothing.
+    pub redmine_assignees: Vec<u64>,
+    /// The Redmine instance base URL, e.g.
+    /// `https://progress.opensuse.org`, validated at load as an
+    /// `https` URL. Empty (the default) leaves the instance
+    /// unnamed and the source unconfigured.
+    pub redmine_base_url: String,
     /// The GitHub repos the GitHub source polls (`owner/repo`
     /// spellings). Empty (the default) leaves the GitHub source
     /// unconfigured: a GitHub entry with no repos polls nothing.
@@ -818,6 +832,8 @@ impl Default for Config {
             jira_assignees: Vec::new(),
             jira_projects: Vec::new(),
             jira_base_url: String::new(),
+            redmine_assignees: Vec::new(),
+            redmine_base_url: String::new(),
             github_repos: Vec::new(),
             github_repos_by_host: BTreeMap::new(),
             cleanup_interval_hours: 168,
@@ -993,6 +1009,16 @@ impl Config {
         self.admits_target(ForgeKind::Jira, target)
     }
 
+    /// True when a Redmine project target is in scope: Redmine
+    /// issues carry a bare project name target, never an OBS
+    /// `project/package`, so the package list cannot name them —
+    /// only the exclusions list applies, on the whole project
+    /// name. The assignee list is the issue
+    /// scope.
+    pub fn watched_redmine_project(&self, target: &str) -> bool {
+        self.admits_target(ForgeKind::Redmine, target)
+    }
+
     /// The per-forge scope rule: the single place that says which
     /// scope governs a forge. The poll scope and the ingest filter
     /// both read it — `scope_for_forge` derives the poll scope
@@ -1002,6 +1028,7 @@ impl Config {
     pub(crate) fn forge_scope(&self, forge: ForgeKind) -> ForgeScope<'_> {
         match forge {
             ForgeKind::Bugwarden => ForgeScope::ExclusionsOnly,
+            ForgeKind::Redmine => ForgeScope::ExclusionsOnlyWholeName,
             ForgeKind::Jira => ForgeScope::Listed(&self.jira_projects),
             _ => ForgeScope::Shared,
         }
@@ -1016,6 +1043,9 @@ impl Config {
     pub fn admits_target(&self, forge: ForgeKind, target: &str) -> bool {
         match self.forge_scope(forge) {
             ForgeScope::ExclusionsOnly => self.watched_bug(target),
+            ForgeScope::ExclusionsOnlyWholeName => {
+                !target.trim().is_empty() && !self.exclusions.iter().any(|e| e == target)
+            }
             ForgeScope::Listed(projects) => listed_admits(projects, target),
             ForgeScope::Shared => self.watched_repository(target),
         }
@@ -1063,8 +1093,14 @@ pub(crate) fn listed_admits(projects: &[String], target: &str) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ForgeScope<'a> {
     /// Exclusions only (Bugwarden): the poll is broad, the
-    /// ingest filter is `watched_bug`.
+    /// ingest filter is `watched_bug`, on the component (last
+    /// segment) of a `product/component` target.
     ExclusionsOnly,
+    /// Exclusions only on the whole target name (Redmine): the
+    /// target is a project name, which may itself contain `/`,
+    /// so the last-segment reading would exclude and admit the
+    /// wrong projects.
+    ExclusionsOnlyWholeName,
     /// Only the listed keys are in scope (Jira): the poll scope
     /// is just this list, the ingest filter is membership in it.
     Listed(&'a [String]),
@@ -1422,6 +1458,7 @@ fn is_list_or_section_key(key: &str, in_section: bool) -> bool {
                 | "bugzilla_assignees"
                 | "jira_assignees"
                 | "jira_projects"
+                | "redmine_assignees"
                 | "github_repos"
                 | "priority_overrides"
                 | "package_overrides"
@@ -1448,7 +1485,12 @@ fn is_list_or_section_key(key: &str, in_section: bool) -> bool {
 fn list_item_colon_is_typo(key: &str, item: &str) -> bool {
     if !matches!(
         key,
-        "packages" | "exclusions" | "bugzilla_assignees" | "targets" | "jira_projects"
+        "packages"
+            | "exclusions"
+            | "bugzilla_assignees"
+            | "targets"
+            | "jira_projects"
+            | "redmine_assignees"
     ) {
         return false;
     }
@@ -1852,6 +1894,8 @@ fn validate(map: &serde_yaml::Mapping) -> Result<Config, ConfigError> {
     let jira_assignees = validate_jira_assignees(require_list(map, "jira_assignees")?)?;
     let jira_projects = validate_jira_projects(require_list(map, "jira_projects")?)?;
     let jira_base_url = validate_jira_base_url(require_string(map, "jira_base_url")?)?;
+    let redmine_assignees = validate_redmine_assignees(require_list(map, "redmine_assignees")?)?;
+    let redmine_base_url = validate_redmine_base_url(require_string(map, "redmine_base_url")?)?;
     let ui_base_url = validate_ui_base_url(require_string(map, "ui_base_url")?)?;
     validate_jira_built_jql_len(&jira_search, &jira_projects, &jira_assignees)?;
     let observer = require_observer(map)?;
@@ -1949,6 +1993,8 @@ fn validate(map: &serde_yaml::Mapping) -> Result<Config, ConfigError> {
         jira_assignees,
         jira_projects,
         jira_base_url,
+        redmine_assignees,
+        redmine_base_url,
         github_repos: validate_github_repos("github_repos", require_list(map, "github_repos")?)?,
         github_repos_by_host,
         cleanup_interval_hours: require_int(map, "cleanup_interval_hours", 0, u32::MAX as i64)?
@@ -3371,6 +3417,63 @@ fn validate_jira_base_url(raw: String) -> Result<String, ConfigError> {
     Ok(base)
 }
 
+/// Validate the `redmine_assignees` value at config load: every
+/// entry is a Redmine user id the Redmine poll selects for, as a
+/// quoted decimal string (the list loader takes strings only).
+/// An entry that is not a positive integer — a login, an email,
+/// zero — can never match an `assigned_to_id`, so it fails here,
+/// not as a poll that silently selects nothing. Entries are
+/// trimmed and duplicates dropped, first-seen wins: a doubled id
+/// would poll the same leg twice.
+pub(crate) fn validate_redmine_assignees(assignees: Vec<String>) -> Result<Vec<u64>, ConfigError> {
+    let mut entries: Vec<u64> = Vec::new();
+    for assignee in &assignees {
+        let trimmed = assignee.trim();
+        let parsed = trimmed.parse::<u64>().ok().filter(|id| *id > 0);
+        let Some(id) = parsed else {
+            return Err(ConfigError(format!(
+                "invalid redmine_assignees entry {assignee:?}: expected a Redmine user id (a quoted positive integer)"
+            )));
+        };
+        if !entries.contains(&id) {
+            entries.push(id);
+        }
+    }
+    Ok(entries)
+}
+
+/// Validate the `redmine_base_url` value at config load: the
+/// Redmine instance base URL, or empty (unset). A non-empty
+/// value must be an `https` URL with a bare host — no path,
+/// query, fragment, userinfo, port, backslash, %-encoding, or
+/// whitespace — so the stored value is always join-ready for
+/// the issue-list path appended to it. The scheme check is
+/// case-insensitive (RFC 3986); `http://` is rejected
+/// explicitly with its own message — the loader never upgrades
+/// it to https, and the API key never travels over plain http.
+/// A trailing slash is stripped.
+fn validate_redmine_base_url(raw: String) -> Result<String, ConfigError> {
+    let base = validate_https_base(&raw).map_err(|error| {
+        let detail = match error {
+            HttpsBaseError::HttpRejected => "expected an https:// URL (http:// is not accepted)",
+            HttpsBaseError::NotHttps => {
+                "expected an https:// URL (or empty to leave the Redmine instance unnamed)"
+            }
+            HttpsBaseError::NotBareHost => {
+                "expected an https:// URL with a bare host (no path, query, fragment, userinfo, port, backslash, %-encoding, or whitespace)"
+            }
+        };
+        ConfigError(format!("invalid redmine_base_url {raw:?}: {detail}"))
+    })?;
+    let host = base.strip_prefix("https://").unwrap_or(&base);
+    if host.chars().any(|c| matches!(c, '@' | ':' | '\\' | '%')) {
+        return Err(ConfigError(format!(
+            "invalid redmine_base_url {raw:?}: expected an https:// URL with a bare host (no path, query, fragment, userinfo, port, backslash, %-encoding, or whitespace)"
+        )));
+    }
+    Ok(base)
+}
+
 /// Check the built Jira JQL against `MAX_JIRA_BUILT_JQL_BYTES`
 /// at config load (gap-4 design §2.2): the executed query stays
 /// short — base plus the short invariant clauses — and a bound breach is
@@ -3484,7 +3587,8 @@ fn validate_github_repos_by_host(
 
 /// Validate the `forges` value at config load: every entry must
 /// name a forge the source registry knows (`src/sources/`):
-/// `obs`, `gitea`, `bugwarden`, `github`, `gitlab`, `jira`, with
+/// `obs`, `gitea`, `bugwarden`, `github`, `gitlab`, `jira`,
+/// `redmine`, with
 /// an optional `:instance` label after the name. Only `obs`,
 /// `gitea`, `github`, and `gitlab` take an instance; the label must
 /// be non-empty with no colon or whitespace, and a bare host (no
@@ -3513,10 +3617,10 @@ fn validate_forges(forges: Vec<String>) -> Result<Vec<ForgeEntry>, ConfigError> 
         }
         if !matches!(
             name,
-            "obs" | "gitea" | "bugwarden" | "github" | "gitlab" | "jira"
+            "obs" | "gitea" | "bugwarden" | "github" | "gitlab" | "jira" | "redmine"
         ) {
             return Err(ConfigError(format!(
-                "invalid forges entry {forge:?}: expected one of obs, gitea, bugwarden, github, gitlab, jira"
+                "invalid forges entry {forge:?}: expected one of obs, gitea, bugwarden, github, gitlab, jira, redmine"
             )));
         }
         let instance = match instance {
@@ -3542,7 +3646,7 @@ fn validate_forges(forges: Vec<String>) -> Result<Vec<ForgeEntry>, ConfigError> 
                 // label.
                 let kind: ForgeKind = name.parse().map_err(|_| {
                     ConfigError(format!(
-                        "invalid forges entry {forge:?}: expected one of obs, gitea, bugwarden, github, gitlab, jira"
+                        "invalid forges entry {forge:?}: expected one of obs, gitea, bugwarden, github, gitlab, jira, redmine"
                     ))
                 })?;
                 let normalized = kind.normalize_host(label);
@@ -4335,6 +4439,14 @@ mod tests {
         assert!(cfg.admits_target(ForgeKind::Jira, "FACTORY"));
         assert!(!cfg.admits_target(ForgeKind::Jira, "OTHER"));
         assert!(!cfg.admits_target(ForgeKind::Jira, ""));
+        assert!(cfg.admits_target(ForgeKind::Redmine, "openSUSE Factory"));
+        assert!(!cfg.admits_target(ForgeKind::Redmine, "gcc"));
+        assert!(!cfg.admits_target(ForgeKind::Redmine, ""));
+        // The whole project name decides, never the last
+        // segment: a project named with a slash is excluded
+        // only by its full name.
+        assert!(cfg.admits_target(ForgeKind::Redmine, "Foo/gcc"));
+        assert!(cfg.admits_target(ForgeKind::Redmine, "Foo/"));
         assert!(cfg.admits_target(ForgeKind::Bugwarden, "openSUSE Tumbleweed/foo"));
         assert!(!cfg.admits_target(ForgeKind::Bugwarden, "openSUSE Tumbleweed/gcc"));
         assert!(cfg.admits_target(ForgeKind::Obs, "devel:foo/foo"));
@@ -4543,6 +4655,53 @@ mod tests {
         assert_eq!(cfg.jira_assignees, Vec::<String>::new());
         assert_eq!(cfg.jira_projects, Vec::<String>::new());
         assert_eq!(cfg.jira_base_url, "");
+    }
+
+    #[test]
+    fn redmine_keys_default_off() {
+        let cfg = load_config_text("").unwrap();
+        assert_eq!(cfg.redmine_assignees, Vec::<u64>::new());
+        assert_eq!(cfg.redmine_base_url, "");
+    }
+
+    #[test]
+    fn redmine_keys_parse() {
+        let cfg = load_config_text(
+            "forges:\n  - redmine\nredmine_assignees:\n  - '7'\n  - ' 9 '\n  - '7'\nredmine_base_url: https://progress.example.org/\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.forges,
+            vec![ForgeEntry {
+                forge: "redmine".to_string(),
+                instance: "redmine".to_string(),
+            }]
+        );
+        // Trimmed, parsed to ids, duplicates dropped first-seen.
+        assert_eq!(cfg.redmine_assignees, vec![7, 9]);
+        assert_eq!(cfg.redmine_base_url, "https://progress.example.org");
+    }
+
+    #[test]
+    fn redmine_keys_rejected() {
+        // A login or email can never match an assigned_to_id.
+        assert!(load_config_text("redmine_assignees:\n  - alice\n").is_err());
+        assert!(load_config_text("redmine_assignees:\n  - 'alice@example.com'\n").is_err());
+        assert!(load_config_text("redmine_assignees:\n  - '0'\n").is_err());
+        assert!(load_config_text("redmine_assignees:\n  - '-1'\n").is_err());
+        assert!(load_config_text("redmine_assignees:\n  - '7.5'\n").is_err());
+        // An unquoted integer is not a string list entry.
+        assert!(load_config_text("redmine_assignees:\n  - 7\n").is_err());
+        // The API key never travels over plain http, and the base
+        // is a bare host so the issue-list path joins cleanly.
+        assert!(load_config_text("redmine_base_url: http://progress.example.org\n").is_err());
+        assert!(
+            load_config_text("redmine_base_url: https://progress.example.org/redmine\n").is_err()
+        );
+        assert!(load_config_text("redmine_base_url: https://user@progress.example.org\n").is_err());
+        // Redmine takes no instance label, like Jira.
+        assert!(load_config_text("forges:\n  - redmine:progress.example.org\n").is_err());
+        assert!(load_config_text("redmine_base_url: https://progress_example.org\n").is_err());
     }
 
     #[test]

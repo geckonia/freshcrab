@@ -102,6 +102,7 @@ pub fn validate_https_base(raw: &str) -> Result<String, HttpsBaseError> {
     }
     let host = &normalized["https://".len()..];
     if host.is_empty()
+        || host.contains('_')
         || host.contains('@')
         || host.contains(char::is_whitespace)
         || host.chars().any(|c| matches!(c, '/' | '\\' | '?' | '#'))
