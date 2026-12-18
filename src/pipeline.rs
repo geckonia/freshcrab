@@ -1988,21 +1988,24 @@ fn collected_run_timing(started_at: u64, finished_at: u64) -> CollectedRunTiming
     }
 }
 
-/// Record one collected run's worker-run timing and its
-/// reported rpmcrab counters (spawn to
-/// completion, from the completion file's timestamps). Called only
-/// once the spawn cleared, so a cap-stopped collect that
-/// re-collects the same run next cycle never records it twice:
-/// on the success path from the caller, after the routing save
-/// lands, and on a routing failure after mutation from
-/// `route_and_clear_spawn`, where the retained clear makes the run
-/// uncollectable — either way exactly once per run.
-/// The seconds-to-ms conversion is checked: a completion's
+/// Record one collected run's worker-run timing (spawn to
+/// completion, from the completion file's timestamps) and its
+/// reported rpmcrab counters. Called only once the spawn
+/// cleared, so a cap-stopped collect that re-collects the same
+/// run next cycle never records either twice: on the success
+/// path from the caller, after the routing save lands, and on
+/// a routing failure after mutation from
+/// `route_and_clear_spawn`, where the retained clear makes the
+/// run uncollectable — either way exactly once per run.
+/// The counters record first, before the timing decision, so
+/// they count even when the timing is skipped below. The
+/// timing's seconds-to-ms conversion is checked: a completion's
 /// timestamps are only validated nonzero and ordered, so a
-/// far-future `finished_at` would otherwise wrap the product past
-/// `u64::MAX`. An unrepresentable duration skips the recording and
-/// logs once; an out-of-order or zero-start completion is skipped
-/// silently; the filing stands.
+/// far-future `finished_at` would otherwise wrap the product
+/// past `u64::MAX`. An unrepresentable duration skips the
+/// worker-run observation and logs once; an out-of-order or
+/// zero-start completion skips that observation silently; the
+/// filing stands.
 fn record_collected_run(
     metrics: Option<&Metrics>,
     completion: &CompletionFile,
@@ -2039,17 +2042,18 @@ fn record_collected_run(
 /// opencode completion, or the converted Muse one; `None` when
 /// the outcome carries no completion to meter (a merge-Escalated
 /// Muse outcome without a converted completion) — the metered
-/// block is skipped, the routing stands. The run timings record
-/// once per run, after the routing save landed: a cap-stopped
-/// collect re-collects the same run next cycle, so recording in
-/// `Worker::collect` would count one execution once per capped
-/// cycle. The worker run records here, from the completion, once
+/// block is skipped, the routing stands. The run timings and
+/// the reported rpmcrab counters record once per run, after
+/// the routing save landed: a cap-stopped collect re-collects
+/// the same run next cycle, so recording in `Worker::collect`
+/// would count one execution once per capped cycle. The worker
+/// run and the counters record here, from the completion, once
 /// the routing save lands — except on a routing failure after
-/// mutation, where the retained clear records it inside
-/// `route_and_clear_spawn` instead (the caller exits on the error
-/// before reaching here); the spawn-to-collect dwell records in
-/// `route_and_clear_spawn` on the clear, so the None-completion
-/// path records it too.
+/// mutation, where the retained clear records both inside
+/// `route_and_clear_spawn` instead (the caller exits on the
+/// error before reaching here); the spawn-to-collect dwell
+/// records in `route_and_clear_spawn` on the clear, so the
+/// None-completion path records it too.
 #[allow(clippy::too_many_arguments)]
 fn route_collected_outcome(
     queue: &mut Queue,
@@ -2157,10 +2161,11 @@ fn route_collected_outcome(
     let Some(completion) = completion else {
         return Ok(true);
     };
-    // The worker run, recorded once the routing save landed the
-    // routed + cleared entry: the spawn is gone, so no later
-    // cycle re-collects this run and re-records it — the same
-    // once-per-run rule as the metered spend below. (The
+    // The worker run and its reported rpmcrab counters, recorded
+    // once the routing save landed the routed + cleared entry:
+    // the spawn is gone, so no later cycle re-collects this run
+    // and re-records them — the same once-per-run rule as the
+    // metered spend below. (The
     // spawn-to-collect dwell already recorded in
     // `route_and_clear_spawn`, on the clear.)
     // The worker-run observation is stamped at collection, like the
@@ -2248,19 +2253,27 @@ fn route_collected_outcome(
 /// `revoked_at` (see `Queue::restore_spawn_for`):
 /// `record_spawn_for` alone clears it, which would restart the
 /// attestation window instead of keeping its deadline.
-/// Both available timing samples record
-/// here, once per retained clear: the spawn-to-collect dwell, and
-/// the worker run when the collect carries a completion (the crash
-/// handoff has none, and a merge-Escalated outcome without a
-/// converted completion likewise carries no run to time). Every
-/// collect path that clears a spawn flows through this function,
-/// so each sample records once per run on the normal route, the
-/// None-completion route, and the crash handoff alike — including
-/// a routing failure after mutation, which keeps the spawn cleared
-/// for the rescue to persist — and never on a cap-stopped collect
-/// (which returns before this function runs) or a rolled-back one
-/// (the spawn is restored, so the next cycle re-collects the run
-/// and records then). The metered spend never records here: it
+/// The available timing samples and the reported rpmcrab
+/// counters record once per retained clear: the
+/// spawn-to-collect dwell records here on the clear, and the
+/// worker run and the counters record from the completion when
+/// the collect carries one (the crash handoff has none, and a
+/// merge-Escalated outcome without a converted completion
+/// likewise carries no run to time and no counters to count) —
+/// in the caller after the routing save lands on the normal
+/// route, and here on a routing failure after mutation, where
+/// the retained clear makes the run uncollectable and the
+/// caller exits on the error. Every collect path that clears a
+/// spawn flows through this function, so the dwell records
+/// once per run on the normal route, the None-completion
+/// route, and the crash handoff alike, and the worker run and
+/// counters once per run whenever a completion is carried —
+/// including that routing failure, which keeps the spawn
+/// cleared for the rescue to persist — and never on a
+/// cap-stopped collect (which returns before this function
+/// runs) or a rolled-back one (the spawn is restored, so the
+/// next cycle re-collects the run and records then). The
+/// metered spend never records here: it
 /// commits only in the caller, after the routing save lands. The
 /// samples end at collection: the dwell reads a fresh timestamp
 /// at the recording point, not the pipeline-start clock the caller
@@ -2310,8 +2323,9 @@ fn route_and_clear_spawn(
             );
             // The clear is retained, so this run is collected and
             // never re-collected: count both available samples
-            // once, like the success path below — the caller exits
-            // on this error before its own worker-run recording,
+            // and the reported rpmcrab counters once, like the
+            // success path — the caller exits on this error
+            // before its own worker-run and counter recording,
             // and the cleared spawn cannot be collected again.
             // (The rollback arm restores the spawn instead, so it
             // records nothing — the next cycle re-collects the run
