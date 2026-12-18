@@ -105,6 +105,7 @@ mod tests {
             },
         );
         StateDto {
+            activity: None,
             api_version: API_VERSION,
             daemon_version: env!("CARGO_PKG_VERSION").to_string(),
             snapshot: SnapshotDto {
