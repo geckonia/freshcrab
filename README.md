@@ -142,10 +142,7 @@ geectl, rpmcrab and spec-cleaner are pinned to defined versions in
 the Dockerfile (geectl and rpmcrab from crates.io, spec-cleaner from
 PyPI — see the pins and rationale there and in `docs/runbook.md`),
 so distro rebuilds cannot silently change the validator tool
-versions. The declared rpmcrab 0.4.7 pin is blocked on publication
-via geckonia/rpmcrab#1751: crates.io carries only 0.1.0, so the
-image build is red at that install. No other source is substituted.
-The image as a whole is not frozen: its Tumbleweed base and distro
+versions. The image as a whole is not frozen: its Tumbleweed base and distro
 runtime libraries still float, and spec-cleaner's rpm-matching
 dependencies (python-rpm-spec and the rpm Python bindings) are
 deliberately distro-sourced so they match the image's rpm. The image

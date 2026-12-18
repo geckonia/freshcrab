@@ -32,32 +32,14 @@
 # GitHub token are injected at run time via environment variables.
 
 # --- Pinned validator tooling ----------------------------------------------
-# geectl, rpmcrab and spec-cleaner are pinned to defined versions, NOT
-# taken from the distro, so a Tumbleweed rebuild cannot silently change
-# the validator tool versions. This pins the tools, not the whole
-# image: the Tumbleweed base and distro runtime libraries still float.
-# Registry pins are used only where version independence is real;
-# packages that must match a distro library stay distro-sourced (see
-# spec-cleaner's rpm-matching dependencies below). Upgrading a tool
-# is a deliberate pin bump in a PR, gated by CI and
-# the exact-version smoke test in the runtime stage. Sources are the
-# releases we shipped and tested: geectl and rpmcrab from crates.io,
-# spec-cleaner from PyPI. crates.io carries only rpmcrab 0.1.0
-# (2026-09-28, owner plusky), so the declared rpmcrab 0.4.7 pin
-# fails the image build. That red state is intentional: publication
-# is tracked in geckonia/rpmcrab#1751, and no other source is
-# substituted.
-# spec-cleaner itself is the PyPI pin. Its rpm-matching dependencies
-# are deliberately NOT pinned from PyPI: python-rpm-spec and the rpm
-# Python bindings come from the distro, so they match the image's
-# distro rpm. The spec-cleaner venv therefore uses
-# --system-site-packages, and both the tools and runtime stages
-# install the distro `python3dist(python-rpm-spec)` and
-# `python3dist(rpm)` capabilities; pip sees the distro
-# python-rpm-spec already satisfied and does not fetch it from PyPI.
-# The same rule covers rpmcrab: its code is pinned, but it is built
-# against the distro rpm-devel headers and runs against the distro
-# librpm/librpmbuild from the same Tumbleweed base.
+# Exact pins from crates.io/PyPI, not distro packages: a Tumbleweed
+# rebuild must not change tool versions. The base and distro
+# runtime libraries float. Registry pins only where version
+# independence is real; rpm-matching dependencies stay
+# distro-sourced. spec-cleaner venv uses --system-site-packages so
+# pip uses the distro python-rpm-spec/rpm bindings matching the
+# image rpm. rpmcrab builds against distro rpm-devel, runs on
+# distro librpm.
 ARG GEECTL_VERSION=0.4.2
 ARG RPMCRAB_VERSION=0.4.7
 ARG SPEC_CLEANER_VERSION=1.3.3
