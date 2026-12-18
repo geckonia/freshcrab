@@ -18,7 +18,7 @@
 //! origin block — the distinction only changes the recheck delay.
 
 use crate::notify::strip_newlines;
-use crate::scope::{is_off, Scope};
+use crate::scope::{is_off, repository_carries_no_evidence, Scope};
 use geectl::obs::{BuildResult, BuildResults};
 use serde::{Deserialize, Serialize};
 
@@ -104,14 +104,17 @@ pub fn judge_build(
     let display_package = strip_newlines(package);
     let scope = Scope::default();
     // The package's statuses in scope cells only: a disabled
-    // repo/arch is off, and an excluded/disabled package status
-    // carries no build.
+    // repo/arch is off, an excluded/disabled package status
+    // carries no build, and a broken or excluded repository
+    // cell is OBS-side state (e.g. unresolvable preinstalls in
+    // the repository itself), not this package's build: it
+    // carries no evidence either way and never blocks filing.
     let mut cells: Vec<(&BuildResult, &str, Option<&String>)> = Vec::new();
     for cell in &results.results {
         if !scope.judged(&cell.project, &cell.repository, &cell.arch) {
             continue;
         }
-        if is_off(&cell.code) {
+        if is_off(&cell.code) || repository_carries_no_evidence(&cell.code) {
             continue;
         }
         for status in &cell.statuses {
@@ -151,13 +154,11 @@ pub fn judge_build(
     }
     // Green needs every package code succeeded and no dirty cell:
     // a dirty cell still carries the previous build's statuses, so
-    // the build has not settled. A broken cell is the same: a
-    // `succeeded` code in a broken repository is the previous
-    // build's statuses, not this one's — mirror `classify_build`,
-    // which earns no green credit from a broken cell.
+    // the build has not settled. Broken/excluded repository cells
+    // were filtered out above: OBS-side repository state is not
+    // this package's build evidence, mirroring `classify_build`.
     if cells.iter().all(|(_, code, _)| *code == "succeeded")
         && cells.iter().all(|(cell, _, _)| !cell.dirty)
-        && cells.iter().all(|(cell, _, _)| cell.code != "broken")
     {
         return (
             BuildWaitVerdict::Green,
@@ -166,29 +167,11 @@ pub fn judge_build(
     }
     // Still in flight: classify the waiting cells (a succeeded
     // code in a dirty cell still waits — the cell has not settled).
-    // A succeeded code in a broken cell waits too: the cell's
-    // statuses are the previous build's, so the cell earns no
-    // green credit and must not fall through to the generic
-    // Pending with an empty code list.
     let waiting: Vec<(&BuildResult, &str)> = cells
         .iter()
-        .filter(|(cell, code, _)| *code != "succeeded" || cell.dirty || cell.code == "broken")
+        .filter(|(cell, code, _)| *code != "succeeded" || cell.dirty)
         .map(|(cell, code, _)| (*cell, *code))
         .collect();
-    // A broken repository means the matrix is unreliable: a
-    // `scheduled` or `blocked` package code in a broken cell is
-    // the previous build's status, not a queue state — so the
-    // broken verdict fires before the scheduled/blocked checks,
-    // and the recheck stays ten minutes, not an hour.
-    if let Some((cell, _)) = waiting.iter().find(|(cell, _)| cell.code == "broken") {
-        return (
-            BuildWaitVerdict::Pending,
-            format!(
-                "repository {} is broken for {display_package}",
-                strip_newlines(&cell.repository)
-            ),
-        );
-    }
     if !waiting.is_empty() && waiting.iter().all(|(_, code)| *code == "scheduled") {
         if let Some(previous) = previous {
             // QUEUED-STUCK is sticky: a build still only-scheduled
@@ -584,25 +567,67 @@ mod tests {
     }
 
     #[test]
-    fn succeeded_in_broken_cell_waits_not_green() {
-        // A `succeeded` code in a broken repository is the
-        // previous build's status, not this one's: the build waits
-        // instead of filing, and the reason names the broken
-        // repository instead of falling through to a Pending with
-        // an empty code list.
+    fn broken_and_excluded_cells_never_block() {
+        // A broken or excluded repository cell is OBS-side state
+        // (e.g. unresolvable preinstalls in the repository), not
+        // this package's build: it carries no evidence either way
+        // and never blocks filing — whatever package code it
+        // reports, succeeded, failed, or scheduled. The healthy
+        // cells judge the build alone.
+        for cell_code in ["broken", "excluded"] {
+            for package_code in ["succeeded", "failed", "scheduled", "blocked"] {
+                let matrix = results(vec![
+                    cell(
+                        "devel:foo",
+                        "openSUSE_Factory",
+                        "x86_64",
+                        "published",
+                        false,
+                        vec![status("foo", "succeeded")],
+                    ),
+                    cell(
+                        "devel:foo",
+                        "openSUSE_Factory_ARM",
+                        "aarch64",
+                        cell_code,
+                        true,
+                        vec![status("foo", package_code)],
+                    ),
+                ]);
+                assert_eq!(
+                    judge_build(&matrix, "foo", None, 1000).0,
+                    BuildWaitVerdict::Green,
+                    "{cell_code} cell with {package_code} package must not block"
+                );
+            }
+        }
+        // A matrix of only broken/excluded cells has no cells to
+        // judge: NoAnswer, never Pending or Failed.
         let matrix = results(vec![cell(
             "devel:foo",
             "openSUSE_Factory",
             "x86_64",
             "broken",
             false,
-            vec![status("foo", "succeeded")],
+            vec![status("foo", "failed")],
         )]);
-        let (verdict, reason) = judge_build(&matrix, "foo", None, 1000);
-        assert_eq!(verdict, BuildWaitVerdict::Pending);
-        assert!(
-            reason.contains("broken"),
-            "broken cell reason names the break: {reason}"
+        assert_eq!(
+            judge_build(&matrix, "foo", None, 1000).0,
+            BuildWaitVerdict::NoAnswer
+        );
+        // A broken package code in a healthy repository is the
+        // package's own failure and still settles Failed.
+        let matrix = results(vec![cell(
+            "devel:foo",
+            "openSUSE_Factory",
+            "x86_64",
+            "published",
+            false,
+            vec![status("foo", "broken")],
+        )]);
+        assert_eq!(
+            judge_build(&matrix, "foo", None, 1000).0,
+            BuildWaitVerdict::Failed
         );
     }
 
