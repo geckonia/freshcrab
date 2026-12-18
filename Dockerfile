@@ -66,7 +66,7 @@
 # The same rule covers rpmcrab: its code is pinned, but it is built
 # against the distro rpm-devel headers and runs against the distro
 # librpm/librpmbuild from the same Tumbleweed base.
-ARG GEECTL_VERSION=0.4.1
+ARG GEECTL_VERSION=0.4.2
 ARG RPMCRAB_VERSION=0.4.6
 ARG RPMCRAB_SHA=7e4f30eababb2a127aa6937fb4e221fdef44003c
 ARG SPEC_CLEANER_VERSION=1.3.3

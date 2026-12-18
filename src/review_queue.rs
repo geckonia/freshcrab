@@ -2834,6 +2834,7 @@ fn read_validator_signal(
         target_kind: Some(target_kind_for(target_project)),
         downloader: None,
         committed: None,
+        ..ValidationCtx::default()
     };
     // Validators are pure over small inputs, but a panic must
     // not kill the daemon run: step-2 failures are per-record
