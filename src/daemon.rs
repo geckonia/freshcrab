@@ -190,7 +190,11 @@ impl AuthBreaker {
     /// would read as an interrupted fail-safe and revive after
     /// a legitimate clear. A quarantine that cannot be removed
     /// keeps the state in place and errors, so the clear
-    /// retries instead of stranding the orphan.
+    /// retries instead of stranding the orphan. Each removal
+    /// fsyncs the parent directory before the next step, so
+    /// the quarantine removal is durable before the state
+    /// removal can land: a crash cannot resurrect the
+    /// quarantine alone beside a durably removed state.
     pub fn save(&self, path: &std::path::Path) -> Result<(), String> {
         match &self.tripped {
             Some(tripped) => {
@@ -208,9 +212,11 @@ impl AuthBreaker {
         }
     }
 
-    /// Restore a persisted tripped state. A missing file with
-    /// no quarantine beside it is a closed breaker. Anything
-    /// else unreadable or malformed — and a quarantine orphaned
+    /// Restore a persisted tripped state. A verified-absent
+    /// state file with no quarantine beside it is a closed
+    /// breaker. Anything else — a dangling symlink at the state
+    /// path (NotFound through the link, present on recheck),
+    /// unreadable or malformed state, and a quarantine orphaned
     /// by a fail-safe interrupted before its replacement
     /// landed — fails safe, never open: the breaker starts
     /// tripped for the current fingerprint and a valid tripped
@@ -224,13 +230,31 @@ impl AuthBreaker {
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if quarantine_path(path).symlink_metadata().is_ok() {
+                // NotFound through a dangling symlink is not
+                // absence: recheck without following links, and
+                // fail safe on anything present or unverifiable
+                // at either path. Only verified absence of both
+                // the state and its quarantine is a closed
+                // breaker.
+                // Quarantine first, as before: an existing
+                // quarantine is preserved, never replaced by a
+                // copy attempt of a dangling symlink.
+                if present_or_unverifiable(&quarantine_path(path)) {
                     return Self::fail_safe(
                         path,
                         now,
                         fingerprint,
                         "auth breaker state missing beside its quarantine",
                         false,
+                    );
+                }
+                if present_or_unverifiable(path) {
+                    return Self::fail_safe(
+                        path,
+                        now,
+                        fingerprint,
+                        "auth breaker state missing on read but present or unverifiable on recheck",
+                        true,
                     );
                 }
                 return AuthBreaker::default();
@@ -344,10 +368,29 @@ fn quarantine_path(path: &std::path::Path) -> std::path::PathBuf {
     std::path::PathBuf::from(quarantine)
 }
 
+/// Whether `path` is present, or its absence cannot be
+/// verified: `symlink_metadata` does not follow links, so a
+/// dangling symlink counts as present, and any error other
+/// than NotFound leaves absence unproven. The auth-breaker
+/// restore fails safe on either, never open.
+fn present_or_unverifiable(path: &std::path::Path) -> bool {
+    match path.symlink_metadata() {
+        Ok(_) => true,
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
 /// Remove one auth-breaker state file; already-gone is success.
+/// A removal fsyncs the parent directory before returning, so
+/// the clear's quarantine removal is durable before the state
+/// removal starts (see [`AuthBreaker::save`]); the fsync
+/// failure policy is [`crate::atomic::sync_parent_dir`]'s.
 fn remove_state_file(path: &std::path::Path, what: &str) -> Result<(), String> {
     match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            crate::atomic::sync_parent_dir(path, "removing", "file removed", "the removal");
+            Ok(())
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(format!("cannot remove {what}: {e}")),
     }
@@ -7240,6 +7283,42 @@ mod tests {
         let restored = AuthBreaker::load(&path, 5000, 42);
         assert!(restored.blocks(5000, 42).is_some());
         assert_eq!(restored.tripped_fingerprint(), Some(42));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn auth_breaker_dangling_symlink_state_fails_safe_on_restart() {
+        // A dangling symlink at the state path reads as NotFound
+        // through the link, but something is there: it must fail
+        // safe like malformed state, never open the breaker and
+        // re-present rejected credentials.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json.auth-breaker.json");
+        std::os::unix::fs::symlink(dir.path().join("missing-target"), &path).unwrap();
+        let breaker = AuthBreaker::load(&path, 5000, 42);
+        assert!(breaker.blocks(5000, 42).is_some());
+        assert_eq!(breaker.tripped_fingerprint(), Some(42));
+        // The valid tripped state replaces the symlink itself, so
+        // a restart loads it directly and stays blocked.
+        assert!(!path.symlink_metadata().unwrap().file_type().is_symlink());
+        let restored = AuthBreaker::load(&path, 5000, 42);
+        assert!(restored.blocks(5000, 42).is_some());
+        assert_eq!(restored.tripped_fingerprint(), Some(42));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn auth_breaker_dangling_symlink_quarantine_fails_safe_on_restart() {
+        // The quarantine sibling of the dangling-symlink state:
+        // a dangling symlink at the quarantine path is still a
+        // quarantine, so a missing state beside it fails safe.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json.auth-breaker.json");
+        let quarantine = dir.path().join("queue.json.auth-breaker.json.corrupt");
+        std::os::unix::fs::symlink(dir.path().join("missing-target"), &quarantine).unwrap();
+        let breaker = AuthBreaker::load(&path, 5000, 42);
+        assert!(breaker.blocks(5000, 42).is_some());
+        assert_eq!(breaker.tripped_fingerprint(), Some(42));
     }
 
     #[test]

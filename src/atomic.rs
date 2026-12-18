@@ -4,7 +4,9 @@
 //! rename over the target, fsync the parent directory. The three
 //! saves had the sequence written out three times with divergent
 //! failure semantics; now there is one sequence, one tmp-name
-//! construction, and one dir-fsync policy.
+//! construction, and one dir-fsync policy. The parent-directory
+//! fsync is shared with the auth breaker's state removals, under
+//! the same logged-not-error policy.
 
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -64,12 +66,29 @@ thread_local! {
     pub(crate) static FAIL_RENAME: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Rename a tmp file over `path` and fsync the parent directory. A
-/// parent-directory fsync failure is logged, not an error: the rename already
-/// landed and the file itself is fsynced, so the write succeeded, only the
-/// rename's durability is unconfirmed. Reporting failure after the write
-/// landed made the config writer exit 1 on a written config and the queue
-/// save discard notifications for a landed save.
+/// Fsync the parent directory of `path` after `action` it
+/// ("replacing", "removing"), so the directory-entry change is
+/// durable. A failure is logged, not an error: the change
+/// already landed (`landed`: "file written", "file removed"),
+/// only the durability of `durability` ("the rename", "the
+/// removal") is unconfirmed. Reporting failure after the change
+/// landed made the config writer exit 1 on a written config
+/// and the queue save discard notifications for a landed save;
+/// a removal caller likewise has nothing left to retry.
+pub(crate) fn sync_parent_dir(path: &Path, action: &str, landed: &str, durability: &str) {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    if let Err(e) = std::fs::File::open(parent).and_then(|dir| dir.sync_all()) {
+        eprintln!(
+            "cannot fsync directory {parent:?} after {action} {path:?}: {e} ({landed}, durability of {durability} not confirmed)"
+        );
+    }
+}
+
+/// Rename a tmp file over `path` and fsync the parent directory
+/// under the [`sync_parent_dir`] policy.
 fn rename_tmp_file(tmp: &Path, path: &Path) -> Result<(), String> {
     #[cfg(test)]
     FAIL_RENAME.with_borrow_mut(|target| {
@@ -82,15 +101,7 @@ fn rename_tmp_file(tmp: &Path, path: &Path) -> Result<(), String> {
         let _ = std::fs::remove_file(tmp);
         return Err(format!("cannot replace file {path:?}: {e}"));
     }
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    if let Err(e) = std::fs::File::open(parent).and_then(|dir| dir.sync_all()) {
-        eprintln!(
-            "cannot fsync directory {parent:?} after replacing {path:?}: {e} (file written, durability of the rename not confirmed)"
-        );
-    }
+    sync_parent_dir(path, "replacing", "file written", "the rename");
     Ok(())
 }
 
