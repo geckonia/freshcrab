@@ -6,7 +6,9 @@ process stories belong in the pull-request body, so added comment
 lines matching the narration patterns below fail the check. Only
 added lines count, and only the comment part of a line: string
 literals are blanked by the lexer before the comment is located,
-so pattern words inside strings pass. Consecutive comment lines
+so pattern words inside strings pass. Hyphenated naming
+compounds and URL tokens are names, like underscore
+identifiers, and pass; the bare words in prose fail. Consecutive comment lines
 are also checked joined (a blank line between comment lines does
 not break the join; a code line does, as does code after a
 comment or code before a comment that follows a full-line
@@ -51,7 +53,16 @@ subshell parentheses, and comment markers inside regex
 literals that the previous-token heuristic reads as division.
 Heredoc bodies are literal text in shell, Ruby, Dockerfile
 RUN/COPY, spec shell sections, and make recipes under
-.ONESHELL or a backslash continuation; a Ruby heredoc after a
+.ONESHELL or a backslash continuation. In shell, a shift in
+an assignment subscript, a compound-assignment subscript, or
+a ${ } expansion queues no heredoc, and a heredoc in a
+command substitution inside an expansion queues its body.
+YAML anchor and tag properties before a block scalar
+indicator read as part of the header. Swift raw strings and
+regex literals, Ruby percent literals with nested paired
+delimiters, XML CDATA sections and processing instructions,
+and HTML textarea/title RCDATA and script/style raw text are
+literal text. A Ruby heredoc after a
 method name outside the common output, raise, and return
 forms, and a make heredoc in a plain recipe, are read as host
 syntax. Dockerfile, systemd unit, gitignore, ini, and spec
@@ -119,7 +130,7 @@ PATTERNS = [
      re.compile(r"\bworkaround\b|\bwork-around\b"
                 r"|\b(?:a|the|this) work around\b", re.I)),
     ("temporary fix",
-     re.compile(r"\b(?:temporary|short[ -]term) (?:fix|hack"
+     re.compile(r"\b(?:temporary|short[ -]term)[ -](?:fix|hack"
                 r"|workaround|work-around|solution|measure|pin"
                 r"|dependency|dep|shim|stub|branch|patch|change"
                 r"|version|release|code|path|flag|gate|check|skip"
@@ -311,7 +322,7 @@ SLASH_EXTS = {
     "rs": "rust", "c": "c", "h": "c", "cc": "c", "cpp": "c",
     "cxx": "c", "hpp": "c", "js": "js", "mjs": "js", "ts": "js",
     "go": "go", "java": "java", "kt": "kotlin", "kts": "kotlin",
-    "scala": "kotlin", "swift": "kotlin", "proto": "slash",
+    "scala": "kotlin", "swift": "swift", "proto": "slash",
     "jsonc": "slash", "scss": "scss", "less": "scss",
 }
 HASH_EXTS = {
@@ -328,7 +339,8 @@ SYSTEMD_EXTS = {
 }
 INI_EXTS = {"conf", "cfg", "ini"}
 BLOCK_ONLY_EXTS = {"css"}
-HTML_EXTS = {"html", "xml", "svg", "xhtml"}
+HTML_EXTS = {"html": "html", "xml": "xml",
+             "svg": "xml", "xhtml": "xml"}
 SKIP_EXTS = {"md", "txt", "lock", "json", "rst", "adoc", "jsx",
              "tsx"}
 SKIP_PREFIXES = ("man/", "completions/")
@@ -365,7 +377,7 @@ def comment_kind(path):
     if ext in BLOCK_ONLY_EXTS:
         return "css"
     if ext in HTML_EXTS:
-        return "html"
+        return HTML_EXTS[ext]
     if ext == "mk":
         return "make"
     return None
@@ -568,8 +580,9 @@ def _slash_string(kind, line, i):
         match = _RUST_RAW.match(rest)
         if match and not _ident_before(line, i, _RUST_KEYWORDS):
             terminator = '"' + match.group(1)
-            return _open_string(line, i + match.end() - 1,
-                                terminator, False, multiline=True)
+            return _open_string(
+                line, i + match.end() - len(terminator),
+                terminator, False, multiline=True)
         match = _RUST_STRING.match(rest)
         if match and not _ident_before(line, i, _RUST_KEYWORDS):
             return _open_string(line, i + match.end() - 1, '"',
@@ -583,8 +596,9 @@ def _slash_string(kind, line, i):
         match = _C_RAW.match(rest)
         if match and not _IDENT_BEFORE.search(line[:i]):
             terminator = ")" + match.group(1) + '"'
-            return _open_string(line, i + match.end() - 1,
-                                terminator, False, multiline=True)
+            return _open_string(
+                line, i + match.end() - len(terminator),
+                terminator, False, multiline=True)
         if rest.startswith(('"', "'")):
             if rest[0] == "'" and re.search(r"\d$", line[:i]):
                 return None  # digit separator
@@ -603,6 +617,33 @@ def _slash_string(kind, line, i):
                                 multiline=True)
         if rest.startswith(('"', "'")):
             return _open_string(line, i, rest[0], True)
+        return None
+    if kind == "swift":
+        # Raw strings carry their hash count in the
+        # terminator: #"..."#, ##"..."##, #"""..."""#.
+        # Extended regex literals do the same: #/.../#.
+        match = re.match(r'(#+)("""|")', rest)
+        if match:
+            terminator = match.group(2) + match.group(1)
+            return _open_string(
+                line, i, terminator, False,
+                multiline=match.group(2) == '"""')
+        match = re.match(r"(#+)/", rest)
+        if match:
+            terminator = "/" + match.group(1)
+            return _open_string(line, i, terminator, True,
+                                multiline=True)
+        if rest.startswith('"""'):
+            return _open_string(line, i, '"""', True,
+                                multiline=True)
+        if rest.startswith('"'):
+            return _open_string(line, i, '"', True)
+        if rest.startswith("/") and not rest.startswith(
+                ("//", "/*")) and _regex_allowed(
+                    line, i, extra=("guard", "where")):
+            end = _regex_end(line, i)
+            if end is not None:
+                return end, None
         return None
     if kind == "kotlin":
         if rest.startswith('"""'):
@@ -719,7 +760,7 @@ def _scan_template(line, i, stack, comment=False, string=None):
 
 
 def _scan_slash(kind, line, state, context_free=False):
-    nested = kind in ("rust", "kotlin")
+    nested = kind in ("rust", "kotlin", "swift")
     comments = []
     i = 0
     comment_line = False
@@ -820,10 +861,23 @@ def _html_comment_end(line, i):
     return min(ends) if ends else None
 
 
-def _scan_html(line, state):
+_HTML_RCDATA = {"textarea", "title"}
+_HTML_RAWTEXT = {"script", "style", "xmp", "iframe",
+                 "noembed", "noframes"}
+
+
+def _scan_html(line, state, kind="html"):
+    # XML and SVG read CDATA sections and processing
+    # instructions as literal text. HTML reads textarea and
+    # title content as RCDATA and script/style content as
+    # raw text: a comment marker there is text, and only
+    # the matching end tag closes the section. Inside SVG
+    # or MathML foreign content in HTML, CDATA is literal
+    # again and title/script are ordinary elements.
     comments = []
     i = 0
     comment_line = False
+    foreign = state.get("foreign", 0) if state else 0
     if state and state.get("mode") == "html":
         end = _html_comment_end(line, 0)
         if end is None:
@@ -832,8 +886,35 @@ def _scan_html(line, state):
         comment_line = True
         i = end
         state = None
+    if state and state.get("mode") == "bogus":
+        end = line.find(">")
+        if end == -1:
+            return comments, state, comment_line
+        i = end + 1
+        state = None
+    if state and state.get("mode") in ("cdata", "pi"):
+        marker = "]]>" if state["mode"] == "cdata" else "?>"
+        end = line.find(marker)
+        if end == -1:
+            return comments, state, comment_line
+        i = end + len(marker)
+        state = None
+    if state and state.get("mode") in ("rcdata", "rawtext"):
+        name = state.get("name")
+        if not name:
+            return comments, state, comment_line
+        match = re.search(
+            r"</" + re.escape(name) + r"(?=[\s/>]|$)",
+            line, re.I)
+        if not match:
+            return comments, state, comment_line
+        i = match.start()
+        state = None
     in_tag = bool(state and state.get("mode") == "tag")
     quote = state.get("quote") if in_tag else None
+    tag_name = state.get("name") if in_tag else None
+    tag_closing = state.get("closing") if in_tag else False
+    tag_slash = state.get("slash", False) if in_tag else False
     while i < len(line):
         if in_tag:
             if quote:
@@ -841,8 +922,42 @@ def _scan_html(line, state):
                     quote = None
             elif line[i] in "\"'":
                 quote = line[i]
+                tag_slash = False
             elif line[i] == ">":
                 in_tag = False
+                i += 1
+                if kind == "html" and tag_name in (
+                        "svg", "math"):
+                    if tag_closing:
+                        foreign = max(0, foreign - 1)
+                    elif not tag_slash:
+                        foreign += 1
+                if kind == "html" and not foreign \
+                        and not tag_closing and tag_name in (
+                            _HTML_RCDATA | _HTML_RAWTEXT
+                            | {"plaintext"}):
+                    mode = ("rcdata" if tag_name in _HTML_RCDATA
+                            else "rawtext")
+                    name = None if tag_name == "plaintext" \
+                        else tag_name
+                    if name:
+                        match = re.search(
+                            r"</" + re.escape(name)
+                            + r"(?=[\s/>]|$)", line[i:], re.I)
+                        if not match:
+                            return comments, {
+                                "mode": mode, "name": name,
+                                "foreign": foreign}, \
+                                comment_line
+                        i += match.start()
+                    else:
+                        return comments, {
+                            "mode": mode, "name": None,
+                            "foreign": foreign}, comment_line
+                tag_name = None
+                continue
+            elif line[i] not in " \t\r":
+                tag_slash = line[i] == "/"
             i += 1
             continue
         if line.startswith("<!--", i):
@@ -857,16 +972,69 @@ def _scan_html(line, state):
             end = _html_comment_end(line, i + 4)
             if end is None:
                 comments.append((line[i:], i, len(line)))
-                return comments, {"mode": "html"}, comment_line
+                return comments, {"mode": "html",
+                                  "foreign": foreign}, \
+                    comment_line
             comments.append((line[i:end], i, end))
             i = end
             continue
-        if line[i] == "<" and re.match(r"<[A-Za-z/!?]", line[i:]):
+        if line.startswith("<![CDATA[", i) and (
+                kind == "xml" or foreign):
+            end = line.find("]]>", i + 9)
+            if end == -1:
+                return comments, {"mode": "cdata",
+                                  "foreign": foreign}, \
+                    comment_line
+            i = end + 3
+            continue
+        if kind == "xml" and line.startswith("<?", i):
+            end = line.find("?>", i + 2)
+            if end == -1:
+                return comments, {"mode": "pi",
+                                  "foreign": foreign}, \
+                    comment_line
+            i = end + 2
+            continue
+        if kind == "html" and (
+                line.startswith(("<?", "<!"), i)
+                or (line.startswith("</", i)
+                    and not re.match(r"</[A-Za-z]", line[i:]))):
+            # A bogus comment ends at the first >.
+            end = line.find(">", i)
+            if end == -1:
+                return comments, {"mode": "bogus",
+                                  "foreign": foreign}, \
+                    comment_line
+            i = end + 1
+            continue
+        match = re.match(r"<(/?)([A-Za-z][\w:-]*)", line[i:])
+        if match:
             in_tag = True
             quote = None
+            tag_closing = bool(match.group(1))
+            tag_name = match.group(2).lower()
+            tag_slash = False
+            i += match.end()
+            continue
+        if line.startswith("<!", i):
+            in_tag = True
+            quote = None
+            tag_closing = False
+            tag_name = None
+            tag_slash = False
+            i += 2
+            continue
         i += 1
-    state = {"mode": "tag", "quote": quote} if in_tag else None
-    return comments, state, comment_line
+    if in_tag:
+        return comments, {"mode": "tag", "quote": quote,
+                          "name": tag_name,
+                          "closing": tag_closing,
+                          "slash": tag_slash,
+                          "foreign": foreign}, comment_line
+    if foreign:
+        return comments, {"mode": "html-text",
+                          "foreign": foreign}, comment_line
+    return comments, None, comment_line
 
 
 _PY_STRING = re.compile(r"(?i)([rubf]{0,2})('''|\"\"\"|'|\")")
@@ -1063,6 +1231,13 @@ def _shell_heredoc_at(line, i):
     return "".join(parts), strip, j
 
 
+_SHELL_DECLARE = {"declare", "local", "typeset", "export",
+                  "readonly"}
+_SHELL_RESET = {"then", "do", "else", "elif", "while",
+                "until", "if", "time"}
+_SHELL_IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
 def _scan_shell(kind, line, state):
     fish = kind == "shell-fish"
     body = _heredoc_body(line, state)
@@ -1075,10 +1250,111 @@ def _scan_shell(kind, line, state):
     # where a << is expansion text and queues no heredoc;
     # "cmd" for $( ), <( ), >( ), and subshell parentheses,
     # and "backtick" for `...`, where the text is shell
-    # again and a heredoc queues. The second element counts
-    # nested parentheses inside a cmd frame.
+    # again and a heredoc queues. "subscript" is an
+    # assignment or compound-element subscript and
+    # "compound" a compound assignment value; a << in a
+    # subscript is a shift or literal key and queues no
+    # heredoc. The second frame element counts nesting;
+    # the third saves the word context around the frame.
+    # Assignment-shaped words count only where the shell
+    # reads assignments: at a command start, or as a
+    # declare-family argument for the compound form.
     frames = []
     tail = ""
+    assign_ok = True
+    declare_ok = False
+    in_word = False
+    word_role = None
+    subscript_pending = False
+    compound_pending = False
+    redirect_pending = False
+    redirect_restore = (True, False)
+
+    def context():
+        return (assign_ok, declare_ok, in_word, word_role,
+                subscript_pending, compound_pending,
+                redirect_pending, redirect_restore)
+
+    def restore_context(saved):
+        nonlocal assign_ok, declare_ok, in_word, word_role
+        nonlocal subscript_pending, compound_pending
+        nonlocal redirect_pending, redirect_restore
+        (assign_ok, declare_ok, in_word, word_role,
+         subscript_pending, compound_pending,
+         redirect_pending, redirect_restore) = saved
+
+    def top():
+        return frames[-1][0] if frames else None
+
+    def command_context():
+        return top() in (None, "cmd", "backtick")
+
+    def word_end():
+        nonlocal assign_ok, declare_ok, in_word, word_role
+        nonlocal subscript_pending, compound_pending
+        if not in_word:
+            return
+        if word_role == "assign":
+            assign_ok, declare_ok = True, False
+        elif word_role in ("declare", "declare-arg"):
+            assign_ok, declare_ok = False, True
+        elif word_role == "reset":
+            assign_ok, declare_ok = True, False
+        elif word_role == "redirect":
+            assign_ok, declare_ok = redirect_restore
+        elif word_role == "element":
+            pass
+        else:
+            assign_ok, declare_ok = False, False
+        in_word = False
+        word_role = None
+        subscript_pending = False
+        compound_pending = False
+
+    def word_start(pos):
+        nonlocal in_word, word_role
+        nonlocal subscript_pending, compound_pending
+        nonlocal redirect_pending
+        if in_word or fish:
+            return
+        if not (command_context() or top() == "compound"):
+            return
+        in_word = True
+        if redirect_pending:
+            word_role = "redirect"
+            redirect_pending = False
+            return
+        if top() == "compound":
+            word_role = "element"
+            return
+        match = _SHELL_IDENT.match(line, pos)
+        if not match:
+            word_role = "declare-arg" if declare_ok else "other"
+            return
+        word = match.group(0)
+        rest = line[match.end():]
+        if assign_ok and rest.startswith("["):
+            word_role = "assign"
+            subscript_pending = True
+        elif (assign_ok or declare_ok) and re.match(
+                r"\+?=\(", rest):
+            word_role = "assign" if assign_ok else "declare-arg"
+            compound_pending = True
+        elif assign_ok and re.match(r"\+?=", rest):
+            word_role = "assign"
+        elif declare_ok and re.match(r"\+?=", rest):
+            word_role = "declare-arg"
+        elif assign_ok and word in _SHELL_DECLARE and (
+                not rest or rest[0] in " \t;|&()<>"):
+            word_role = "declare"
+        elif assign_ok and word in _SHELL_RESET and (
+                not rest or rest[0] in " \t;|&()<>"):
+            word_role = "reset"
+        elif declare_ok:
+            word_role = "declare-arg"
+        else:
+            word_role = "other"
+
     if state and state.get("mode") in ("shell-depth",
                                        "shell-cont"):
         arith, cond, old, bracket = state.get(
@@ -1090,6 +1366,8 @@ def _scan_shell(kind, line, state):
         frames = [list(frame)
                   for frame in state.get("frames", [])]
         tail = state.get("tail", "")
+        if state.get("context"):
+            restore_context(state["context"])
     if state and state.get("mode") == "string":
         # A quote opened on the heredoc line carries the
         # queue, the operator depth, and the expansion
@@ -1105,6 +1383,9 @@ def _scan_shell(kind, line, state):
             "depths", (0, 0, 0, 0))
         frames = [list(frame)
                   for frame in state.get("frames", [])]
+        if state.get("context"):
+            restore_context(state["context"])
+        in_word = True
     if tail:
         # The previous physical line ended inside a token
         # the continuation joins to this line (an opener, a
@@ -1116,10 +1397,12 @@ def _scan_shell(kind, line, state):
     backslashes = len(stripped) - len(stripped.rstrip("\\"))
     continuation = backslashes % 2 == 1
 
-    def deferred(queue=True):
+    def deferred(queue=True, carry_context=False):
         # State for a logical line that is still open: a
         # continuation, an operator depth, or an expansion
         # frame. A queued heredoc body starts after it ends.
+        # The word context carries only while the logical
+        # line is open; a fresh line is a fresh command.
         new_state = {"mode": "shell-cont"}
         if queue and pending:
             new_state["queue"] = pending
@@ -1127,6 +1410,8 @@ def _scan_shell(kind, line, state):
             new_state["depths"] = (arith, cond, old, bracket)
         if frames:
             new_state["frames"] = frames
+        if carry_context or frames or arith or cond or old:
+            new_state["context"] = context()
         if len(new_state) == 1:
             return None
         return new_state
@@ -1140,7 +1425,7 @@ def _scan_shell(kind, line, state):
         # body; it resumes after the terminator.
         if continuation or arith or cond or old or (
                 frames and frames[-1][0] == "param"):
-            return deferred()
+            return deferred(carry_context=True)
         if pending:
             return _queue_state(pending, deferred(queue=False))
         return deferred()
@@ -1153,7 +1438,7 @@ def _scan_shell(kind, line, state):
                          "depths": (arith, cond, old, bracket)}
         if frames:
             new_state = {**new_state, "frames": frames}
-        return new_state
+        return {**new_state, "context": context()}
 
     def comment_state():
         if pending:
@@ -1177,6 +1462,8 @@ def _scan_shell(kind, line, state):
                 arith += 1
             elif char == ")":
                 arith -= 1
+                if not arith:
+                    in_word = True
             i += 1
             continue
         if continuation and i == len(stripped) - 2 \
@@ -1186,10 +1473,12 @@ def _scan_shell(kind, line, state):
             # A token split by the continuation: the next
             # line joins to this character before either is
             # read (<<, <<<, ${, $(, [[, ((, <().
-            new_state = deferred() or {"mode": "shell-cont"}
+            new_state = deferred(carry_context=True) or \
+                {"mode": "shell-cont", "context": context()}
             new_state["tail"] = char
             return [], new_state, False
         if not fish and line.startswith("$((", i):
+            word_start(i)
             arith = 2
             i += 3
             continue
@@ -1198,19 +1487,30 @@ def _scan_shell(kind, line, state):
             # expansion text. A nested ${ } stays text; a
             # nested $( ) or `...` is shell again.
             if line.startswith("${", i):
-                frames.append(["param", 0])
+                frames.append(["param", 0, context()])
                 i += 2
                 continue
-            if line.startswith("$(", i):
-                frames.append(["cmd", 1])
+            if line.startswith(("$(", "<(", ">("), i):
+                frames.append(["cmd", 1, context()])
+                assign_ok, declare_ok = True, False
+                in_word = False
+                word_role = None
+                redirect_pending = False
                 i += 2
                 continue
             if char == "}":
-                frames.pop()
+                saved = frames.pop()
+                if len(saved) > 2:
+                    restore_context(saved[2])
+                in_word = True
                 i += 1
                 continue
             if char == "`":
-                frames.append(["backtick", 0])
+                frames.append(["backtick", 0, context()])
+                assign_ok, declare_ok = True, False
+                in_word = False
+                word_role = None
+                redirect_pending = False
                 i += 1
                 continue
             if line.startswith("$'", i):
@@ -1237,31 +1537,44 @@ def _scan_shell(kind, line, state):
             i += 1
             continue
         if not fish and line.startswith("((", i):
+            word_start(i)
             arith = 2
             i += 2
             continue
-        if char == "#" and (i == 0 or line[i - 1] in " \t;|&()<>"):
+        if char == "#" and top() != "subscript" and (
+                i == 0 or line[i - 1] in " \t;|&()<>"):
             start = max(i - offset, 0)
             return [(line[i:], start, len(line) - offset)], \
                 comment_state(), True
         if line.startswith("<<<", i):
             # A here-string is one operator: consuming only
             # part of it leaves << to queue a heredoc that
-            # hides every following comment.
+            # hides every following comment. Its word is a
+            # redirection target.
+            word_end()
+            redirect_restore = (assign_ok, declare_ok)
+            redirect_pending = True
+            assign_ok = declare_ok = False
             i += 3
             continue
         if not fish and not (cond or old) \
+                and top() != "subscript" \
                 and line.startswith("<<", i):
             opener = _shell_heredoc_at(line, i)
             if opener is not None:
+                word_end()
+                saved = (assign_ok, declare_ok)
                 delimiter, strip, i = opener
                 pending.append((delimiter, strip))
+                assign_ok, declare_ok = saved
                 continue
             fragment = stripped[i:]
             if continuation and fragment.endswith("\\"):
                 # The opener or its delimiter is split by
                 # the continuation; join before reading it.
-                new_state = deferred() or {"mode": "shell-cont"}
+                new_state = deferred(carry_context=True) or \
+                    {"mode": "shell-cont",
+                     "context": context()}
                 new_state["tail"] = fragment[:-1]
                 return [], new_state, False
             if fragment.count("'") % 2 or \
@@ -1270,7 +1583,9 @@ def _scan_shell(kind, line, state):
                     "${" in fragment or "$(" in fragment:
                 # A quoted or expansion delimiter word spans
                 # the line; join with the newline in it.
-                new_state = deferred() or {"mode": "shell-cont"}
+                new_state = deferred(carry_context=True) or \
+                    {"mode": "shell-cont",
+                     "context": context()}
                 new_state["tail"] = fragment + "\n"
                 return [], new_state, False
             i += 2
@@ -1278,14 +1593,19 @@ def _scan_shell(kind, line, state):
         if line.startswith("[[", i) and (
                 i == 0 or line[i - 1] in " \t;|&(!") and (
                 i + 2 >= len(line) or line[i + 2] in " \t"):
+            word_end()
             cond += 1
             i += 2
             continue
         if cond and line.startswith("]]", i):
             cond -= 1
+            if not cond:
+                in_word = True
+                word_role = "other"
             i += 2
             continue
-        if line.startswith("$[", i):
+        if line.startswith("$[", i) and top() != "subscript":
+            word_start(i)
             old += 1
             i += 2
             continue
@@ -1298,38 +1618,112 @@ def _scan_shell(kind, line, state):
                 bracket -= 1
             else:
                 old -= 1
+                if not old:
+                    in_word = True
             i += 1
             continue
         if not fish and line.startswith("${", i):
-            frames.append(["param", 0])
+            word_start(i)
+            frames.append(["param", 0, context()])
             i += 2
             continue
         if line.startswith(("$(", "<(", ">("), i):
-            frames.append(["cmd", 1])
+            word_start(i)
+            frames.append(["cmd", 1, context()])
+            assign_ok, declare_ok = True, False
+            in_word = False
+            word_role = None
+            redirect_pending = False
             i += 2
             continue
         if char == "`" and not fish:
             if frames and frames[-1][0] == "backtick":
-                frames.pop()
+                saved = frames.pop()
+                if len(saved) > 2:
+                    restore_context(saved[2])
+                in_word = True
             else:
-                frames.append(["backtick", 0])
+                word_start(i)
+                frames.append(["backtick", 0, context()])
+                assign_ok, declare_ok = True, False
+                in_word = False
+                word_role = None
+                redirect_pending = False
+            i += 1
+            continue
+        if char == "(" and compound_pending:
+            frames.append(["compound", 0, context()])
+            compound_pending = False
+            in_word = False
+            word_role = None
             i += 1
             continue
         if char == "(":
             if frames and frames[-1][0] == "cmd":
                 frames[-1][1] += 1
+                word_end()
+                assign_ok, declare_ok = True, False
+            elif top() in ("compound", "subscript"):
+                word_start(i)
             else:
-                frames.append(["cmd", 1])
+                word_end()
+                frames.append(["cmd", 1, context()])
+                assign_ok, declare_ok = True, False
+                in_word = False
+                word_role = None
+                redirect_pending = False
+            i += 1
+            continue
+        if char == ")" and top() == "compound":
+            saved = frames.pop()
+            restore_context(saved[2])
+            in_word = True
             i += 1
             continue
         if char == ")":
             if frames and frames[-1][0] == "cmd":
                 frames[-1][1] -= 1
                 if not frames[-1][1]:
-                    frames.pop()
+                    saved = frames.pop()
+                    if len(saved) > 2:
+                        restore_context(saved[2])
+                    in_word = True
+                else:
+                    in_word = True
+                    word_role = "other"
+            elif command_context():
+                word_end()
+                assign_ok, declare_ok = True, False
+                redirect_pending = False
+            i += 1
+            continue
+        if char == "[" and top() == "subscript":
+            frames[-1][1] += 1
+            i += 1
+            continue
+        if char == "]" and top() == "subscript":
+            frames[-1][1] -= 1
+            if not frames[-1][1]:
+                saved = frames.pop()
+                restore_context(saved[2])
+                in_word = True
+            i += 1
+            continue
+        if char == "[" and subscript_pending:
+            frames.append(["subscript", 1, context()])
+            subscript_pending = False
+            i += 1
+            continue
+        if char == "[" and top() == "compound" and not in_word:
+            # An element-leading bracket is a subscript or a
+            # literal bracket word; << inside it queues no
+            # heredoc and # is not a comment marker there.
+            word_start(i)
+            frames.append(["subscript", 1, context()])
             i += 1
             continue
         if line.startswith("$'", i) and not fish:
+            word_start(i)
             end, new_state = open_string(i + 1, "'", True)
             if new_state is not None:
                 return [], new_state, False
@@ -1338,6 +1732,7 @@ def _scan_shell(kind, line, state):
         if char == "'":
             # Shell single quotes have no escapes (fish allows
             # \' and \\); both may span lines.
+            word_start(i)
             end, new_state = open_string(
                 i, "'", True if fish else False)
             if new_state is not None:
@@ -1345,14 +1740,61 @@ def _scan_shell(kind, line, state):
             i = end
             continue
         if char == '"':
+            word_start(i)
             end, new_state = open_string(i, '"', True)
             if new_state is not None:
                 return [], new_state, False
             i = end
             continue
         if char == "\\":
+            # An escaped character is word text; a trailing
+            # backslash continues the logical line and keeps
+            # the context for the next line.
+            if line[i + 1:].strip("\r"):
+                word_start(i)
             i += 2
             continue
+        if char in " \t\r":
+            if command_context() or top() == "compound":
+                word_end()
+            i += 1
+            continue
+        if command_context() and not cond and not old \
+                and not fish and char in "<>":
+            # A redirection target is a filename word, not
+            # an assignment; the context before the operator
+            # resumes after the target.
+            word_end()
+            redirect_restore = (assign_ok, declare_ok)
+            redirect_pending = True
+            assign_ok = declare_ok = False
+            i += 1
+            if i < len(line) and line[i] in ">&|":
+                i += 1
+            continue
+        if command_context() and char in ";|&":
+            word_end()
+            assign_ok, declare_ok = True, False
+            redirect_pending = False
+            i += 1
+            continue
+        if command_context() and char in "{}" and (
+                i + 1 >= len(line)
+                or line[i + 1] in " \t;|&()<>"):
+            word_end()
+            assign_ok = char == "{"
+            declare_ok = False
+            redirect_pending = False
+            i += 1
+            continue
+        if command_context() and char == "!" and (
+                i + 1 >= len(line)
+                or line[i + 1] in " \t"):
+            word_end()
+            assign_ok, declare_ok = True, False
+            i += 1
+            continue
+        word_start(i)
         i += 1
     return [], end_state(), False
 
@@ -1379,9 +1821,18 @@ def _shell_embedded(line, state, resume, done):
     return {**resume, "shell_state": shell_state}
 
 
+# A block scalar header, with anchor and tag properties in
+# either order between the marker and the indicator:
+# "key: &a |", "key: !!str >-", "- &a |", "&a |".
+_YAML_ANCHOR = r"&[^\s\[\]{},]+"
+_YAML_TAG = r"!(?:<[^>\s]*>|[^\s\[\]{},]*)"
+_YAML_PROPERTIES = (
+    r"(?:(?:" + _YAML_ANCHOR + r"\s+" + _YAML_TAG
+    + r"|" + _YAML_TAG + r"\s+" + _YAML_ANCHOR
+    + r"|" + _YAML_ANCHOR + r"|" + _YAML_TAG + r")\s+)?")
 _YAML_BLOCK_HEADER = re.compile(
-    r"(?:^|[:\-\?]\s)[|>][+-]?[0-9]?\s*(?:#.*)?$"
-    r"|(?:^|[:\-\?]\s)[|>][0-9][+-]?\s*(?:#.*)?$")
+    r"(?:^\s*|^---\s+|[:\-\?]\s+)" + _YAML_PROPERTIES
+    + r"[|>](?:[+-][0-9]?|[0-9][+-]?)?\s*(?:#.*)?$")
 
 
 def _yaml_scalar_start(line, i):
@@ -1407,7 +1858,9 @@ def _scan_yaml(line, state):
         if indent > state["indent"]:
             return [], state, False
         state = None
-    if state and state.get("mode") == "string":
+    resumed_string = bool(state
+                          and state.get("mode") == "string")
+    if resumed_string:
         end = _string_end(line, 0, state["terminator"],
                           state["escape"])
         if end is None:
@@ -1416,19 +1869,25 @@ def _scan_yaml(line, state):
     else:
         i = 0
     # A block scalar header: the indented lines after it are
-    # scalar content, not comments.
-    header = _YAML_BLOCK_HEADER.search(line)
+    # scalar content, not comments. A header shape inside a
+    # quoted scalar or a comment is text, not a header.
+    header = None if resumed_string else \
+        _YAML_BLOCK_HEADER.search(line)
     comments = []
+    quoted = []
+    comment_start = None
     while i < len(line):
         char = line[i]
         if char == "#" and (i == 0 or line[i - 1] in " \t"):
             comments = [(line[i:], i, len(line))]
+            comment_start = i
             break
         if char == "'" and _yaml_scalar_start(line, i):
             end, new_state = _open_string(line, i, "'", "double",
                                           multiline=True)
             if new_state is not None:
                 return [], new_state, False
+            quoted.append((i, end))
             i = end
             continue
         if char == '"' and _yaml_scalar_start(line, i):
@@ -1436,9 +1895,16 @@ def _scan_yaml(line, state):
                                           multiline=True)
             if new_state is not None:
                 return [], new_state, False
+            quoted.append((i, end))
             i = end
             continue
         i += 1
+    if header and (
+            (comment_start is not None
+             and header.start() >= comment_start)
+            or any(start <= header.start() < end
+                   for start, end in quoted)):
+        header = None
     if header:
         indent = len(line) - len(line.lstrip(" "))
         return comments, {"mode": "yaml-block",
@@ -1482,6 +1948,25 @@ def _ruby_heredoc_at(line, i):
     return delimiter, strip, match.end()
 
 
+def _ruby_percent_end(line, i, opener, closer, depth):
+    # Scan a percent literal body from i. Paired delimiters
+    # nest: %w[a[b] # text] ends at the second ]. Returns
+    # (end, depth); end is None when the literal continues
+    # past the line, with the nesting depth to resume.
+    while i < len(line):
+        if line[i] == "\\":
+            i += 2
+            continue
+        if opener != closer and line[i] == opener:
+            depth += 1
+        elif line[i] == closer:
+            depth -= 1
+            if not depth:
+                return i + 1, 0
+        i += 1
+    return None, depth
+
+
 def _scan_ruby(line, state):
     body = _heredoc_body(line, state)
     if body is not None:
@@ -1506,6 +1991,17 @@ def _scan_ruby(line, state):
             return [], state, False
         i = end
         pending = state.get("queue", [])
+    if state and state.get("mode") == "percent":
+        end, depth = _ruby_percent_end(
+            line, 0, state["opener"], state["closer"],
+            state["depth"])
+        if end is None:
+            return [], {**state, "depth": depth}, False
+        i = end
+        pending = state.get("queue", [])
+        if state.get("letter") == "r":
+            while i < len(line) and line[i].islower():
+                i += 1
     while i < len(line):
         if line[i] == "#":
             return [(line[i:], i, len(line))], \
@@ -1528,21 +2024,31 @@ def _scan_ruby(line, state):
                 while i < len(line) and line[i].islower():
                     i += 1
                 continue
-        percent = re.match(r"%[wWiIqQr]?([(\[{<|!])", line[i:])
+        # Percent literals: %w %W %i %I %q %Q %r %s %x with
+        # any punctuation delimiter, and the bare string
+        # form with a paired or |/! delimiter.
+        percent = re.match(
+            r"%(?:([wWiIqQrsx])([^\w\s])|([([{<|!]))",
+            line[i:])
         if percent:
+            letter = percent.group(1)
+            opener = percent.group(2) or percent.group(3)
             pairs = {"(": ")", "[": "]", "{": "}", "<": ">"}
-            opener = percent.group(1)
-            terminator = pairs.get(opener, opener)
-            end = _string_end(line, i + percent.end(),
-                              terminator, True)
+            closer = pairs.get(opener, opener)
+            end, depth = _ruby_percent_end(
+                line, i + percent.end(), opener, closer, 1)
             if end is None:
-                new_state = {"mode": "string",
-                             "terminator": terminator,
-                             "escape": True}
+                new_state = {"mode": "percent",
+                             "opener": opener,
+                             "closer": closer, "depth": depth,
+                             "letter": letter}
                 if pending:
                     new_state["queue"] = pending
                 return [], new_state, False
             i = end
+            if letter == "r":
+                while i < len(line) and line[i].islower():
+                    i += 1
             continue
         if line[i] in "\"'":
             end, new_state = _open_string(line, i, line[i], True,
@@ -1777,7 +2283,8 @@ def _scan_make(line, state):
                 comment_line
         if not oneshell and joined \
                 and shell_state.get("queue") \
-                and set(shell_state) <= {"mode", "queue"}:
+                and set(shell_state) <= {"mode", "queue",
+                                         "context"}:
             # A joined plain recipe: the lines after the
             # opener are the heredoc body.
             queue = [(delimiter, "make-continuation")
@@ -1802,15 +2309,16 @@ def _scan_make(line, state):
     return [], resume, False
 
 
-_SLASH_KINDS = {"rust", "c", "go", "java", "kotlin", "js",
+_SLASH_KINDS = {"rust", "c", "go", "java", "kotlin",
+                "swift", "js",
                 "slash", "scss", "css"}
 
 
 def scan_line(kind, line, state, context_free=False):
     if kind in _SLASH_KINDS:
         return _scan_slash(kind, line, state, context_free)
-    if kind == "html":
-        return _scan_html(line, state)
+    if kind in ("html", "xml"):
+        return _scan_html(line, state, kind)
     if kind == "python":
         return _scan_python(line, state)
     if kind == "toml":
@@ -1881,6 +2389,42 @@ def comment_body(comment):
     text = re.sub(r"\s+[-+>]+$", "", text)
     # Inline code is an identifier, not prose.
     text = re.sub(r"`[^`]*`", " ", text)
+    # A URL or path token is a name, not prose: a pattern
+    # word in its path segments states no narration. The
+    # prose around the token still counts.
+    text = re.sub(r"\b[a-z][a-z0-9+.-]*://\S+", " ", text,
+                  flags=re.I)
+    text = re.sub(r"\bwww\.\S+", " ", text, flags=re.I)
+
+    def path_token(match):
+        token = match.group(0)
+        if "/" not in token:
+            return token
+        segments = re.split(r"[^A-Za-z0-9_-]+", token)
+        if "." in token or any(
+                segment.lower() in (
+                    "interim", "workaround", "stopgap",
+                    "for-now")
+                for segment in segments):
+            return "name"
+        return token
+
+    text = re.sub(r"\S+", path_token, text)
+    # A hyphenated naming compound is a name, like the
+    # underscore identifier: the interim-cache, the
+    # workaround-mode flag, --interim-mode. A compound
+    # wrapped at its hyphen keeps the wrap marker on the
+    # placeholder, so the joined bodies stay clean. The
+    # bare words in prose still count.
+    naming = (r"interim|workaround|work-around|stopgap"
+              r"|stop-gap|for-now")
+    text = re.sub(r"--(?:" + naming + r")\b", "name", text,
+                  flags=re.I)
+    text = re.sub(
+        r"\b(?:" + naming + r")[-.][A-Za-z0-9][\w-]*",
+        "name", text, flags=re.I)
+    text = re.sub(r"\b(?:" + naming + r")-$", "name-", text,
+                  flags=re.I)
     # Delimiter tokens inside a comment are not prose either.
     text = re.sub(r"<!--|-->|/\*|\*/|//", " ", text)
     text = re.sub(r"(?<=\s)[#*;](?=\s)", " ", text)
@@ -1923,7 +2467,8 @@ def scan_file(path, lines, context_free=False):
         if not text.strip() and not (
                 state and state.get("mode") in (
                     "string", "heredoc", "yaml-block", "template",
-                    "shell-depth", "shell-cont")):
+                    "shell-depth", "shell-cont", "percent",
+                    "cdata", "rcdata", "rawtext", "pi")):
             # A blank line does not break a comment run; inside
             # a block comment it is comment content.
             continue

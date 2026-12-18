@@ -1090,6 +1090,165 @@ def main():
     expect("many block comments narration", result, 1)
     assert result.stdout.count("interim:") == 1, result.stdout
 
+    # A shift in a shell subscript, compound-assignment
+    # subscript, or ${ } expansion queues no heredoc: the
+    # comment after it counts, and a real heredoc after the
+    # same context still queues its body. The same shapes
+    # after declare or echo are heredocs.
+    for opener in ("a[i<<j]=x", "a[i<<j]+=x",
+                   "a=([i<<j]=x)",
+                   "declare -A a=([i<<j]=x)",
+                   "echo ${a[i<<j]}", "echo ${x:-a<<b}",
+                   "echo ${x/a<<b/c}"):
+        flagged("shell shift context " + opener,
+                "scripts/tool.sh", [opener, "# interim"])
+        result = run_stdin(diff("scripts/tool.sh", [
+            opener + "; cat <<EOF", "# interim", "EOF",
+            "# temporary fix"]))
+        expect("shell heredoc after " + opener, result, 1)
+        assert "scripts/tool.sh:4:" in result.stdout, \
+            result.stdout
+        assert "scripts/tool.sh:2:" not in result.stdout, \
+            result.stdout
+    result = run_stdin(diff("scripts/tool.sh", [
+        "a[i<<j]=x<<EOF", "# interim", "EOF",
+        "# temporary fix"]))
+    expect("shell heredoc value after subscript", result, 1)
+    assert "scripts/tool.sh:4:" in result.stdout, result.stdout
+    assert "scripts/tool.sh:2:" not in result.stdout, \
+        result.stdout
+    for opener, terminator in (
+            ("declare a[i<<j]=x", "j]=x"),
+            ("echo a[i<<j]", "j]")):
+        result = run_stdin(diff("scripts/tool.sh", [
+            opener, "# interim", terminator,
+            "# temporary fix"]))
+        expect("shell heredoc shape " + opener, result, 1)
+        assert "scripts/tool.sh:4:" in result.stdout, \
+            result.stdout
+        assert "scripts/tool.sh:2:" not in result.stdout, \
+            result.stdout
+    flagged("shell multiline compound", "scripts/tool.sh",
+            ["a=(", "[i<<j]=x", ")", "# interim"])
+    flagged("shell multiline expansion", "scripts/tool.sh",
+            ["echo ${x:-", "a<<b}", "# interim"])
+    flagged("shell expansion hash text", "scripts/tool.sh",
+            ["echo ${x:-a # interim}", "# temporary fix"])
+    flagged("shell compound comment", "scripts/tool.sh",
+            ["a=(x # interim", ")"])
+    result = run_stdin(diff("scripts/tool.sh", [
+        "echo ${x:-$(cat <<EOF)}", "# interim", "EOF",
+        "# temporary fix"]))
+    expect("shell heredoc in expansion substitution",
+           result, 1)
+    assert "scripts/tool.sh:4:" in result.stdout, result.stdout
+    assert "scripts/tool.sh:2:" not in result.stdout, \
+        result.stdout
+    # Anchor and tag properties sit between the YAML marker
+    # and the block scalar indicator; the body is scalar
+    # content and a comment after the block still counts.
+    for header in ("key: &a |", "key: !!str |",
+                   "key: !mytag |", "key: &a >-",
+                   "- &a |", "key: &a | # The value.",
+                   "key: &a !!str |", "key: !!str &a |",
+                   "key: !<tag:example.com,2026:foo> |"):
+        result = run_stdin(diff("config.yaml", [
+            header, "  # interim body",
+            "other: 1 # temporary fix"]))
+        expect("yaml property block " + header, result, 1)
+        assert "config.yaml:3:" in result.stdout, result.stdout
+        assert "config.yaml:2:" not in result.stdout, \
+            result.stdout
+    clean("yaml root anchor block", "config.yaml",
+          ["&a |", "  # interim body"])
+    flagged("yaml plain anchor value", "config.yaml",
+            ["key: &a b |", "# interim"])
+    # Literal forms in the declared kinds: Swift raw strings
+    # and regex literals, Ruby percent literals with nested
+    # paired delimiters and the %s/%x letters, XML CDATA,
+    # and HTML RCDATA and raw-text sections. A comment
+    # after the literal still counts.
+    clean("swift raw string", "app.swift",
+          [r'let s = #"a " // interim"#'])
+    clean("swift raw string hashes", "app.swift",
+          [r'let s = ##"a "# // interim"##'])
+    flagged("swift raw multiline comment", "app.swift",
+            ['let s = #"""', "// interim", '"""#',
+             "// temporary fix"])
+    clean("swift regex literal", "app.swift",
+          [r"let r = /a\/\/ interim/"])
+    clean("swift extended regex", "app.swift",
+          ["let r = #/a // interim/#"])
+    flagged("swift division comment", "app.swift",
+            ["let x = a / b // interim"])
+    flagged("swift comment after raw", "app.swift",
+            [r'let s = #"a"# // interim'])
+    clean("ruby percent words nested", "tool.rb",
+          ["x = %w[a[b] # interim]"])
+    clean("ruby percent quote nested", "tool.rb",
+          ["x = %q{a{b} # interim}"])
+    clean("ruby percent regex nested", "tool.rb",
+          ["x = %r{a{b} # interim}"])
+    clean("ruby percent symbol", "tool.rb",
+          ["x = %s{# interim}"])
+    clean("ruby percent command nested", "tool.rb",
+          ["x = %x{echo {a} # interim}"])
+    flagged("ruby percent multiline comment", "tool.rb",
+            ["x = %w[a[b]", "# interim", "]",
+             "# temporary fix"])
+    flagged("ruby comment after percent", "tool.rb",
+            ["x = %w[a[b]] # interim"])
+    clean("xml cdata", "doc.xml",
+          ["<x><![CDATA[a > b <!-- interim -->]]></x>"])
+    clean("svg cdata", "img.svg",
+          ["<x><![CDATA[a > b <!-- interim -->]]></x>"])
+    flagged("xml cdata multiline comment", "doc.xml",
+            ["<x><![CDATA[", "<!-- interim -->", "]]></x>",
+             "<!-- temporary fix -->"])
+    clean("html textarea text", "page.html",
+          ["<textarea><!-- interim --></textarea>"])
+    clean("html title text", "page.html",
+          ["<title><!-- interim --></title>"])
+    flagged("html textarea multiline comment", "page.html",
+            ["<textarea>", "<!-- interim -->", "</textarea>",
+             "<!-- temporary fix -->"])
+    clean("html script text", "page.html",
+          ["<script><!-- interim --></script>"])
+    flagged("xml title comment", "doc.xml",
+            ["<title><!-- interim --></title>"])
+    flagged("html comment after textarea", "page.html",
+            ["<textarea>x</textarea><!-- interim -->"])
+    clean("rust raw empty comment", "src/lib.rs",
+          [r'let s = r#""#; // The value.'])
+    flagged("rust raw empty then comment", "src/lib.rs",
+            [r'let s = r#""#; // interim'])
+    clean("c raw quote content", "main.c",
+          [r'char *s = R"x(" // interim)x";'])
+    # Hyphenated naming compounds and URL tokens are names,
+    # like the underscore identifier; the bare words and
+    # the prose around a URL still count.
+    for comment in ("// The interim-cache is cleaned on drop.",
+                    "// The interim-state file is swept.",
+                    "// The interim-dir is swept.",
+                    "// The workaround-mode flag is parsed.",
+                    "// The --interim-mode flag is parsed.",
+                    "// The stopgap-unit is swept.",
+                    "// See https://example.invalid/interim"
+                    "/guide."):
+        clean("naming compound " + comment, "src/lib.rs",
+              [comment])
+    clean("split naming compound", "src/lib.rs",
+          ["// The interim-", "// cache is swept."])
+    flagged("url then narration", "src/lib.rs",
+            ["// See https://example.invalid/interim/guide"
+             " for now."])
+    flagged("bare interim noun", "src/lib.rs",
+            ["// The interim cache is swept."])
+    flagged("temporary fix hyphen", "src/lib.rs",
+            ["// A temporary-fix for the parser."])
+    flagged("compound removal condition", "src/lib.rs",
+            ["// Remove the interim-cache once merged."])
+
     # Malformed stdin is an error, empty stdin is clean.
     expect("stdin garbage", run_stdin("not a diff\n+// Interim\n"),
            2)
