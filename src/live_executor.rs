@@ -835,7 +835,15 @@ pub fn provider_api_key_env(model: &str) -> Option<String> {
 /// whatever the image carries. A non-UTF-8 value is passed when
 /// non-empty — podman reads the raw bytes, like before.
 fn env_present_and_nonblank(name: &str) -> bool {
-    match std::env::var_os(name) {
+    env_value_present_and_nonblank(std::env::var_os(name).as_deref())
+}
+
+/// The value half of [`env_present_and_nonblank`], split from the
+/// environment lookup so the tests pin values directly: mutating
+/// the process environment is `unsafe` in edition 2024 (this crate
+/// forbids `unsafe`) and races the parallel test threads besides.
+fn env_value_present_and_nonblank(value: Option<&std::ffi::OsStr>) -> bool {
+    match value {
         Some(v) => v
             .to_str()
             .map(|s| !s.trim().is_empty())
@@ -1867,17 +1875,14 @@ mod tests {
     #[test]
     fn empty_valued_env_names_are_not_passed_through() {
         // An empty (or blank) value is filtered: passing the
-        // name would set it empty in the container. The probe
-        // name is unique to this test, so no parallel test reads
-        // it.
-        std::env::set_var("FRESHCRAB_509_TEST_VAR", "");
-        assert!(!env_present_and_nonblank("FRESHCRAB_509_TEST_VAR"));
-        std::env::set_var("FRESHCRAB_509_TEST_VAR", "   ");
-        assert!(!env_present_and_nonblank("FRESHCRAB_509_TEST_VAR"));
-        std::env::set_var("FRESHCRAB_509_TEST_VAR", "present");
-        assert!(env_present_and_nonblank("FRESHCRAB_509_TEST_VAR"));
-        assert!(!env_present_and_nonblank("FRESHCRAB_509_NO_SUCH_VAR"));
-        std::env::remove_var("FRESHCRAB_509_TEST_VAR");
+        // name would set it empty in the container. The values
+        // are pinned directly, never through the process
+        // environment (see `env_value_present_and_nonblank`).
+        let value = |v: &str| env_value_present_and_nonblank(Some(std::ffi::OsStr::new(v)));
+        assert!(!value(""));
+        assert!(!value("   "));
+        assert!(value("present"));
+        assert!(!env_value_present_and_nonblank(None));
     }
 
     #[test]
