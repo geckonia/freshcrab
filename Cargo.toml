@@ -1,7 +1,7 @@
 [workspace]
 members = ["crates/freshcrab-api", "crates/freshcrab-ui"]
 default-members = ["."]
-resolver = "2"
+resolver = "3"
 
 # The single source of the release version: every package in the
 # workspace inherits it with `version.workspace = true`, and
