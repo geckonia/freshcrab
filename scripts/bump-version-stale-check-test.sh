@@ -21,7 +21,7 @@
 # exit 0 cannot count as success. Each case runs the real script end
 # to end in a scratch git repo with a stub `cargo` on PATH: the stub
 # applies the workspace version already written to Cargo.toml to all
-# lock entries and emits a regenerated man page, so the script
+# lock entries and emits regenerated man pages, so the script
 # reaches the stale check without a network fetch or a real build.
 # The bumped fixture also exercises the release workflow's exact
 # staging and stray-file allowlist lines (extracted from
@@ -35,6 +35,10 @@
 # The fixtures use the synthetic version 9.9.9, not the repo's own:
 # this file lives in the tree the real bump greps, so fixture literals
 # at the repo's version would trip the real stale check on every bump.
+# The last cases bump a copy of the real tree instead, deriving the
+# current version from it: a synthetic fixture cannot prove the real
+# docs, scripts and workflows carry no concrete copy, and the real
+# tree is exactly where a stale pin hid last time.
 #
 # Run: bash scripts/bump-version-stale-check-test.sh
 # (also run first in the `test` job in .github/workflows/test.yml).
@@ -44,6 +48,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BUMP="${SCRIPT_DIR}/bump-version.sh"
 WORKSPACE_VERSION="${SCRIPT_DIR}/check-workspace-version.sh"
 RELEASE_YML="${SCRIPT_DIR}/../.github/workflows/release.yml"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 TMP="$(mktemp -d)"
 trap 'rm -rf "${TMP}"' EXIT
 
@@ -68,7 +73,19 @@ case "$1" in
   run)
     gen_dir="${@: -1}"
     mkdir -p "$gen_dir/man"
-    printf '.TH FRESHCRAB 1 "" "freshcrab %s"\n' "$new" > "$gen_dir/man/freshcrab.1"
+    # One regenerated page per page the tree already carries, so a
+    # real-tree bump keeps its full man set instead of pruning it to
+    # the fixture's single page.
+    emitted=0
+    for page in man/*.1; do
+      [ -e "$page" ] || continue
+      base="$(basename "$page" .1)"
+      printf '.TH %s 1 "" "%s %s"\n' "$base" "$base" "$new" > "$gen_dir/man/$base.1"
+      emitted=1
+    done
+    if [ "$emitted" -eq 0 ]; then
+      printf '.TH freshcrab 1 "" "freshcrab %s"\n' "$new" > "$gen_dir/man/freshcrab.1"
+    fi
     ;;
   *)
     echo "stub cargo: unexpected invocation: $*" >&2
@@ -152,6 +169,20 @@ plant() {
     && git -c user.name=test -c user.email=test@example.com commit -qm "$msg")
 }
 
+# make_real_tree DIR — a scratch repo holding a copy of this repo's
+# tracked files as they stand, committed so the bump's clean-tree
+# precondition holds and git grep sees exactly the real surfaces.
+make_real_tree() {
+  local dir="$1" file
+  mkdir -p "$dir"
+  (cd "$REPO_ROOT" && git ls-files -z) | while IFS= read -r -d '' file; do
+    mkdir -p "$dir/$(dirname "$file")"
+    cp "$REPO_ROOT/$file" "$dir/$file"
+  done
+  (cd "$dir" && git init -q -b main && git add -A \
+    && git -c user.name=test -c user.email=test@example.com commit -qm real-tree)
+}
+
 # image_tag VERSION — the concrete published image reference for a
 # version, assembled rather than written out: this file lives on a
 # release surface (scripts/) that the real bump greps for concrete
@@ -160,15 +191,16 @@ image_tag() {
   printf 'ghcr.io/geckonia/freshcrab:v%s' "$1"
 }
 
-# run_case NAME EXPECT DIR [DIAG] — run the real bump to 9.9.10 in the
-# fixture; EXPECT is pass (exit 0) or fail (exit nonzero). A fail case
+# run_case NAME EXPECT DIR [DIAG] [TARGET] — run the real bump to
+# TARGET (default 9.9.10, the fixture's next version) in the tree;
+# EXPECT is pass (exit 0) or fail (exit nonzero). A fail case
 # must show DIAG in the output (default: the generic stale diagnostic);
 # the binary case passes its binary-specific diagnostic, so a generic
 # stale rejection cannot count as its success.
 run_case() {
-  local name="$1" expect="$2" dir="$3" diag="${4:-old version 9.9.9 still appears in}"
+  local name="$1" expect="$2" dir="$3" diag="${4:-old version 9.9.9 still appears in}" target="${5:-9.9.10}"
   local rc=0 out="${TMP}/${name}.out"
-  (cd "$dir" && PATH="${TMP}/bin:${PATH}" bash scripts/bump-version.sh 9.9.10 >"$out" 2>&1) || rc=$?
+  (cd "$dir" && PATH="${TMP}/bin:${PATH}" bash scripts/bump-version.sh "$target" >"$out" 2>&1) || rc=$?
   if [ "$expect" = pass ] && [ "$rc" -eq 0 ]; then
     echo "ok: ${name}"
     return
@@ -539,6 +571,61 @@ printf 'ARG TOOL_VERSION=9.9.9\n' > "$dir/Dockerfile"
 plant "$dir" "unrelated equal versions"
 run_case "unrelated equal versions pass" pass "$dir"
 assert_bumped "$dir"
+
+# The real tree bumps clean: the workspace line, lock entries and
+# man stamps move to the next patch version, every manifest still
+# inherits, and the docs still carry only the placeholder tag. The
+# current version is derived from the tree, never written here, so
+# this case keeps proving the real surfaces at every version.
+real_version=$(cd "$REPO_ROOT" && bash scripts/check-workspace-version.sh)
+IFS=. read -r real_major real_minor real_patch <<<"$real_version"
+real_next="${real_major}.${real_minor}.$((10#$real_patch + 1))"
+if [ "$real_patch" -gt 0 ]; then
+  real_older="${real_major}.${real_minor}.$((10#$real_patch - 1))"
+elif [ "$real_minor" -gt 0 ]; then
+  real_older="${real_major}.$((10#$real_minor - 1)).0"
+else
+  real_older="0.0.0"
+fi
+
+dir="${TMP}/real-tree"
+make_real_tree "$dir"
+run_case "real tree bumps" pass "$dir" "" "$real_next"
+assert_workspace_version "$dir" "$real_next"
+if ! grep -F -q "freshcrab ${real_next}" "$dir/man/freshcrab.1"; then
+  echo "FAIL: real-tree man page does not carry ${real_next}" >&2
+  failures=1
+fi
+if grep -E -q 'freshcrab:v[0-9]+\.[0-9]+\.[0-9]+' "$dir/README.md" "$dir/docs/runbook.md"; then
+  echo "FAIL: real docs carry a concrete image tag" >&2
+  failures=1
+fi
+if ! grep -F -q 'ghcr.io/geckonia/freshcrab:vX.Y.Z' "$dir/README.md" \
+  || ! grep -F -q 'ghcr.io/geckonia/freshcrab:vX.Y.Z' "$dir/docs/runbook.md"; then
+  echo "FAIL: real docs lost the placeholder image tag" >&2
+  failures=1
+fi
+echo "ok: real tree carries no concrete version copy"
+
+# A concrete tag older than the real version, planted in the real
+# README, fails the real bump: the lag shape that rotted unnoticed,
+# proven against the tree it rotted in.
+dir="${TMP}/real-tree-older-tag"
+make_real_tree "$dir"
+printf 'podman pull %s\n' "$(image_tag "$real_older")" >> "$dir/README.md"
+plant "$dir" "older tag in real docs"
+run_case "real older-than-old tag fails" fail "$dir" "concrete freshcrab image tag still appears in" "$real_next"
+
+# An unrelated string equal to the real version in the real source,
+# tests and workflows does not fail the real bump.
+dir="${TMP}/real-tree-unrelated"
+make_real_tree "$dir"
+printf 'pub const TOOL: &str = "%s";\n' "$real_version" > "$dir/src/example-version.rs"
+printf 'fixture version %s\n' "$real_version" > "$dir/tests/example-version.txt"
+printf 'uses: example/action@v%s\n' "$real_version" > "$dir/.github/workflows/example-version.yml"
+plant "$dir" "unrelated equal versions in real tree"
+run_case "real unrelated equal versions pass" pass "$dir" "" "$real_next"
+assert_workspace_version "$dir" "$real_next"
 
 if [ "${failures}" -ne 0 ]; then
   echo "bump-version stale-check tests failed" >&2
