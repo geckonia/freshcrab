@@ -1,6 +1,7 @@
-# freshcrab daemon image: build the release binary, then a minimal
-# image with the binary. The skill's container image held an agent
-# server and its tools; this one holds only the daemon binary.
+# freshcrab image: build the release binaries, then a minimal
+# image with both. The skill's container image held an agent
+# server and its tools; this one holds only the daemon and
+# dashboard binaries — one image, two units.
 # TLS roots are bundled with the binary (ureq rustls +
 # webpki-roots), never read from a system store, so the runtime
 # image ships no CA certificates. The daemon builds nothing
@@ -14,7 +15,7 @@
 FROM docker.io/library/rust:1.99-slim-bookworm AS build
 WORKDIR /src
 COPY . .
-RUN cargo build --release --locked
+RUN cargo build --release --locked -p freshcrab -p freshcrab-ui
 
 FROM docker.io/library/debian:bookworm-slim
 # State files default to relative paths (queue.json, budget.json,
@@ -22,6 +23,7 @@ FROM docker.io/library/debian:bookworm-slim
 # the state volume the unit mounts writable, never the read-only /.
 WORKDIR /var/lib/freshcrab
 COPY --from=build /src/target/release/freshcrab /usr/local/bin/freshcrab
+COPY --from=build /src/target/release/freshcrab-ui /usr/local/bin/freshcrab-ui
 ENTRYPOINT ["/usr/local/bin/freshcrab"]
 # Default args: the daemon. The unit Exec overrides this with the
 # same args; Exec is args-only because the ENTRYPOINT supplies argv[0].

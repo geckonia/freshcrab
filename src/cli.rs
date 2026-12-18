@@ -1372,6 +1372,43 @@ mod tests {
     }
 
     #[test]
+    fn quadlet_ui_unit_is_secretless_and_points_at_the_daemon_api() {
+        // The dashboard unit is the secret boundary of the split:
+        // same image, its own entrypoint, and no Secret= or
+        // Volume= lines at all — forge credentials and state stay
+        // in the daemon unit. Its Exec names the daemon API the
+        // daemon unit serves on loopback.
+        let unit = deployment_file("freshcrab-ui.container");
+        for line in unit.lines() {
+            assert!(
+                !line.starts_with("Secret=") && !line.starts_with("Volume="),
+                "freshcrab-ui unit must hold no secrets or volumes: {line}"
+            );
+        }
+        assert!(
+            unit.contains("Entrypoint=/usr/local/bin/freshcrab-ui"),
+            "freshcrab-ui unit entrypoint missing"
+        );
+        let exec = unit
+            .lines()
+            .find_map(|line| line.strip_prefix("Exec="))
+            .expect("freshcrab-ui unit has no Exec line");
+        assert!(
+            exec.contains("--daemon-url http://127.0.0.1:8081"),
+            "freshcrab-ui Exec does not name the daemon API: {exec}"
+        );
+        assert!(
+            exec.contains("--port 8080"),
+            "freshcrab-ui Exec does not name the dashboard port: {exec}"
+        );
+        let containerfile = deployment_file("Containerfile");
+        assert!(
+            containerfile.contains("/usr/local/bin/freshcrab-ui"),
+            "Containerfile does not ship freshcrab-ui"
+        );
+    }
+
+    #[test]
     fn containerfile_workdir_is_a_writable_state_mount() {
         // The unit runs ReadOnly, and the state files default to
         // relative paths (queue.json, budget.json, review_ruleset.json),

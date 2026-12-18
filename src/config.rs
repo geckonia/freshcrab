@@ -733,28 +733,19 @@ pub struct Config {
     /// package is overridden. Applied by the watcher sweep, not
     /// by the scope predicates — see `PackageOverride`.
     pub package_overrides: Vec<PackageOverride>,
-    /// The web UI bind address: the dashboard
-    /// listens on this address. Default `127.0.0.1` (loopback).
-    /// Host-local reachability assumes that default, and the
-    /// image alone does not choose the network: the container
-    /// reaches the host's loopback only when run on the host
-    /// network (`--network host`, or `Network=host` in the
-    /// shipped Quadlet unit). Read at startup —
-    /// changing it needs a restart, since the listener is bound
-    /// once. An IP literal only: a hostname is a config error.
-    /// Startup requires the port: if the address cannot be bound,
-    /// the daemon exits 1 rather than running without the
-    /// dashboard. An off-loopback bind exposes the full queue
-    /// state unauthenticated — bind loopback unless the network
-    /// is trusted.
+    /// Deprecated: the dashboard is the standalone
+    /// `freshcrab-ui` process now, configured by its own
+    /// `--bind`/`--port` flags. Accepted and ignored for one
+    /// release so an existing config keeps loading; a
+    /// non-default value earns one startup warning naming the
+    /// new home. Still validated as an IP literal at load.
     pub ui_bind: String,
-    /// The web UI port. Default `8080`. Read at
-    /// startup — changing it needs a restart, since the listener is
-    /// bound once.
+    /// Deprecated with `ui_bind`: accepted and ignored; the
+    /// dashboard port is `freshcrab-ui --port`.
     pub ui_port: u16,
     /// The daemon API bind address: the JSON/mutation listener
     /// the `freshcrab-ui` process talks to. Default `127.0.0.1`
-    /// (loopback). An IP literal only, like `ui_bind`. Read at
+    /// (loopback). An IP literal only. Read at
     /// startup — changing it needs a restart.
     pub api_bind: String,
     /// The daemon API port. Default `8081`. `0` disables the
@@ -1956,6 +1947,24 @@ fn validate(map: &serde_yaml::Mapping) -> Result<Config, ConfigError> {
 /// bind somewhere else.
 fn validate_ui_bind(value: String) -> Result<String, ConfigError> {
     validate_bind(value, "ui_bind", DEFAULT_UI_BIND)
+}
+
+/// The one startup warning for the deprecated dashboard keys,
+/// or `None` when both sit at their defaults (an explicit
+/// default is indistinguishable from absence and stays
+/// silent). The daemon prints it once at startup; the keys
+/// themselves are ignored — the dashboard is the standalone
+/// `freshcrab-ui` process, configured by its own flags.
+pub fn deprecated_ui_keys_warning(config: &Config) -> Option<String> {
+    if config.ui_bind == DEFAULT_UI_BIND && config.ui_port == DEFAULT_UI_PORT {
+        return None;
+    }
+    Some(format!(
+        "warning: ui_bind/ui_port are deprecated and ignored (ui_bind: {}, ui_port: {}); \
+         the dashboard is the standalone freshcrab-ui process — configure it with \
+         freshcrab-ui --bind/--port and remove ui_bind/ui_port from this config",
+        config.ui_bind, config.ui_port
+    ))
 }
 
 /// Validate a bind value at config load: empty means the
@@ -4014,6 +4023,25 @@ mod tests {
         assert_eq!(cfg.ui_port, 9000);
         let cfg = load_config_text("ui_bind: ::1\n").unwrap();
         assert_eq!(cfg.ui_bind, "::1");
+    }
+
+    #[test]
+    fn deprecated_ui_keys_warn_only_when_non_default() {
+        let cfg = load_config_text("").unwrap();
+        assert_eq!(deprecated_ui_keys_warning(&cfg), None);
+        let cfg = load_config_text("ui_bind: 127.0.0.1\nui_port: 8080\n").unwrap();
+        assert_eq!(deprecated_ui_keys_warning(&cfg), None);
+        // The live shape: an off-loopback dashboard bind from
+        // before the split keeps loading and warns once.
+        let cfg = load_config_text("ui_bind: 0.0.0.0\n").unwrap();
+        let warning = deprecated_ui_keys_warning(&cfg).unwrap();
+        assert!(
+            warning.contains("ui_bind/ui_port are deprecated"),
+            "{warning}"
+        );
+        assert!(warning.contains("freshcrab-ui --bind/--port"), "{warning}");
+        let cfg = load_config_text("ui_port: 9000\n").unwrap();
+        assert!(deprecated_ui_keys_warning(&cfg).is_some());
     }
 
     #[test]

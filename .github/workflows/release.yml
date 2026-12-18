@@ -3,7 +3,8 @@
 #
 # Triggered by a bare `v`-prefixed tag (vX.Y.Z only). The version is the tag minus the `v` and must
 # equal the lockstep [package] versions in Cargo.toml and
-# crates/freshcrab-api/Cargo.toml, or the run fails before
+# crates/freshcrab-api/Cargo.toml and crates/freshcrab-ui/Cargo.toml,
+# or the run fails before
 # building anything. A manual workflow_dispatch run only builds
 # (dry-run): artifacts land on the run, no release is created. After a
 # release is published, the post-release-bump job opens the X.Y.(Z+1)
@@ -186,7 +187,7 @@ jobs:
       # Releases are built hermetically — no cargo cache, so restored build
       # state can never influence published artifacts.
       - name: Build
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        run: cargo build --release --locked -p freshcrab -p freshcrab-ui --target ${{ matrix.target }}
       - name: Package
         id: package
         shell: bash
@@ -199,10 +200,11 @@ jobs:
           stage="dist-$target"
           mkdir -p "$stage/man"
           cp "target/$target/release/freshcrab" "$stage/"
+          cp "target/$target/release/freshcrab-ui" "$stage/"
           cp LICENSE README.md "$stage/"
           cp man/*.1 "$stage/man/"
           out="freshcrab-${version}-${target}.tar.gz"
-          tar -czf "$out" -C "$stage" freshcrab LICENSE README.md man
+          tar -czf "$out" -C "$stage" freshcrab freshcrab-ui LICENSE README.md man
           shasum -a 256 "$out" > "$out.sha256"
           echo "asset=$out" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -547,13 +549,13 @@ jobs:
           # Stage only the version surfaces: the bump script ran
           # third-party build code (cargo), and anything else it touched
           # must fail the job rather than ride along in a version-bump PR.
-          git add Cargo.toml crates/freshcrab-api/Cargo.toml Cargo.lock man/*.1
-          # Exactly the version surfaces (the two manifests plus every man page), staged as modifications,
+          git add Cargo.toml crates/freshcrab-api/Cargo.toml crates/freshcrab-ui/Cargo.toml Cargo.lock man/*.1
+          # Exactly the version surfaces (the three manifests plus every man page), staged as modifications,
           # may be present — nothing else. The old `^[AMD] ` filter let
           # staged adds/deletes through; renames (`R` lines) fell
           # outside its vocabulary too (failing closed, noisily). An
           # exact allowlist fails closed on any of those.
-          stray=$(git status --porcelain=v1 | grep -v '^M  Cargo\.toml$' | grep -v '^M  crates/freshcrab-api/Cargo\.toml$' | grep -v '^M  Cargo\.lock$' | grep -v '^M  man/[^/]*\.1$' || true)
+          stray=$(git status --porcelain=v1 | grep -v '^M  Cargo\.toml$' | grep -v '^M  crates/freshcrab-api/Cargo\.toml$' | grep -v '^M  crates/freshcrab-ui/Cargo\.toml$' | grep -v '^M  Cargo\.lock$' | grep -v '^M  man/[^/]*\.1$' || true)
           if [ -n "$stray" ]; then
             echo "::error::the bump changed files outside the version surfaces:" >&2
             echo "$stray" >&2

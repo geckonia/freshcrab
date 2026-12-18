@@ -1,0 +1,39 @@
+# freshcrab dashboard: the standalone freshcrab-ui process, same
+# image as the daemon unit, no secrets and no state.
+#
+# The UI holds no credentials and no volumes: it renders HTML from
+# the daemon API (GET /api/state) and proxies /api/* to it, so a
+# compromise of this unit reaches only what the dashboard already
+# shows. Forge credentials live in the daemon unit alone.
+[Unit]
+Description=freshcrab dashboard — standalone UI over the daemon API
+After=freshcrab.service
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Container]
+Image=localhost/freshcrab:latest
+ContainerName=freshcrab-ui
+UserNS=keep-id
+User=%U
+Group=%G
+ReadOnly=true
+DropCapability=all
+NoNewPrivileges=true
+Pull=never
+# Host networking, like the daemon unit: the dashboard binds the
+# host loopback at http://127.0.0.1:8080 and reaches the daemon
+# API at its loopback address. Binding off-loopback (--bind
+# 0.0.0.0) exposes the full queue state unauthenticated — do it
+# only on a trusted network; mutations stay loopback-only at both
+# hops regardless.
+Network=host
+Entrypoint=/usr/local/bin/freshcrab-ui
+Exec=--bind 127.0.0.1 --port 8080 --daemon-url http://127.0.0.1:8081
+
+[Service]
+Restart=on-failure
+TimeoutStartSec=300
+
+[Install]
+WantedBy=default.target
