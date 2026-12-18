@@ -90,8 +90,8 @@ def run_fix(latest, dockerfile=DOCKERFILE, quadlet=QUADLET):
 
 LATEST = {
     "geectl": "0.4.2",  # behind: bumps
-    "rpmcrab": "0.1.0",  # ahead declared: skipped untouched
-    "bugwarden": "0.8.0",  # ahead declared: skipped untouched
+    "rpmcrab": "0.1.0",  # ahead of registry: skipped
+    "bugwarden": "0.8.0",  # ahead of registry: skipped
     "spec-cleaner": "1.3.3",  # equal
     "@alibaba-group/open-code-review": "1.15.0",  # behind: bumps
     "digest": "sha256:" + "b" * 64,  # moved: bumps
@@ -158,7 +158,7 @@ with tempfile.TemporaryDirectory() as tmp:
         (root / "Dockerfile").read_text() == DOCKERFILE,
     )
 
-# Check mode still fails on ahead declared pins (red stays visible).
+# Check mode fails on a pin ahead of its registry.
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     (root / "contrib/quadlet").mkdir(parents=True)

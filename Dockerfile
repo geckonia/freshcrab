@@ -94,11 +94,9 @@ RUN cargo install rpmcrab --version "${RPMCRAB_VERSION}" --locked \
         --root /opt/tools
 RUN cargo install bugwarden --version "${BUGWARDEN_VERSION}" --locked \
         --root /opt/tools
-# npm exact-version pin. The open-code-review package is a Node
-# launcher around its platform binary, so the runtime stage
-# installs nodejs (not npm). OCR_NO_UPDATE is set in the runtime
-# stage: the tool otherwise updates itself in the background,
-# defeating the pin.
+# open-code-review is a Node launcher, so the runtime stage
+# installs nodejs (not npm) and sets OCR_NO_UPDATE=1: the tool
+# otherwise self-updates past its pin.
 RUN npm install -g --prefix /opt/npm-tools \
         "@alibaba-group/open-code-review@${OPEN_CODE_REVIEW_VERSION}" \
     && npm cache clean --force

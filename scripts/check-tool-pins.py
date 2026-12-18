@@ -93,9 +93,8 @@ def version_key(version):
 def pin_action(pinned, current):
     """Classify a pin against its registry latest.
 
-    Returns "ok" (equal), "bump" (behind), "ahead" (declared
-    version not yet published), or "unknown" (a version shape the
-    comparison cannot order).
+    Returns "ok" (equal), "bump" (behind), "ahead" (newer than
+    the registry latest), or "unknown" (unorderable shape).
     """
     if pinned == current:
         return "ok"
@@ -230,9 +229,8 @@ def main(argv=None):
                 " bump the pin in a PR or publish the declared version"
             )
 
-    # Rolling bases float on their tag: digest-pinning a rolling
-    # distro freezes it. Every other base is a fixed release and
-    # must carry a digest pin.
+    # Rolling bases float on their tag; fixed-release bases must
+    # carry a digest pin.
     def is_rolling(image):
         return image.lower().endswith("opensuse/tumbleweed")
 
@@ -304,14 +302,11 @@ def main(argv=None):
         print("\ntool pins need attention:", file=sys.stderr)
         for failure in failures:
             print(f"  - {failure}", file=sys.stderr)
-        # No partial bump reaches disk: the workflow must never
-        # open a PR from a half-checked state.
+        # No partial bump reaches disk.
         return 1
     if fix and bumps:
-        # Stage both files beside their targets first, then rename
-        # both into place: a failure while staging leaves both
-        # originals untouched, so no half-bumped tree reaches the
-        # workflow. bumped: lines print only after the write lands.
+        # Stage both files beside their targets, then rename both
+        # into place; bumped: lines print only after the write.
         staged = []
         originals = {}
         try:

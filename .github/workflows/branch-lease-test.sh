@@ -6,18 +6,12 @@
 # Run: bash .github/workflows/branch-lease-test.sh
 # (also run in the `test` job in .github/workflows/test.yml).
 #
-# Both workflows verify the reused branch's diff, reset to the
-# default branch, spend time computing (registry lookups / cargo
-# update), then either force-push the recomputed branch or, on the
-# no-op path, delete the stale branch. A push landing after the
-# diff check was never verified, so both the update and the delete
-# lease against the exact verified SHA: a concurrent push must
-# make the delete (and the update) fail closed, never be removed
-# or overwritten unchecked.
-#
-# The workflow assertions pin that shape in the YAML; the bare-repo
-# cases then prove the lease form used there really rejects a
-# moved branch and still deletes an unmoved one.
+# The workflow verifies the reused branch's diff, resets,
+# computes, then force-pushes or deletes it. The update and delete lease
+# against the exact verified SHA, so a concurrent push fails
+# closed instead of being overwritten or deleted unchecked. The
+# assertions pin that shape in the YAML; the bare-repo cases prove
+# the lease rejects a moved branch and deletes an unmoved one.
 set -euo pipefail
 
 fail() { echo "FAIL: $1" >&2; exit 1; }
