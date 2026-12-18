@@ -15,11 +15,12 @@
 //! (`GET /repos/{owner}/{repo}/pulls?state=open`), with the list
 //! carrying author, requested reviewers, requested teams, and
 //! assignees, so the discovery classifier needs no per-row detail
-//! read. The identity read is best-effort: a failed read never
-//! fails the poll — the poll lists without an identity (every item
+//! read. The identity read is best-effort for a transient
+//! failure: the poll lists without an identity (every item
 //! counts foreign) and the discovery legs read UNKNOWN from the
 //! missing identity, so a transient user-read failure cannot fail
-//! an ingest-only poll. A team ask is re-verified through the membership read
+//! an ingest-only poll. A rejected token is not transient: the
+//! poll fails on it there and never presents the token again. A team ask is re-verified through the membership read
 //! (`GET /orgs/{org}/teams/{team}/memberships/{username}`), cached
 //! per team per cycle.
 
@@ -1060,18 +1061,24 @@ impl<'a> GitHubSource<'a> {
         // go out over plain http — and a `user@` label would
         // send the token to the host after the `@`.
         reject_non_bare_host(&self.host, ForgeKind::GitHub)?;
-        // The identity read is best-effort, never a precondition
-        // of the poll: a transient user-read failure cannot fail
-        // an ingest-only poll — the poll lists without an identity
-        // (every item counts foreign, and the discovery leg reads
-        // UNKNOWN from the missing identity) instead. A rejected
-        // token still fails the poll, at the list fetch below: the
-        // same token reads the repos. The identity is kept when
+        // The identity read is best-effort for a transient
+        // failure, never a precondition of the poll: the poll
+        // lists without an identity (every item counts foreign,
+        // and the discovery leg reads UNKNOWN from the missing
+        // identity) instead. A rejected token fails the poll
+        // here: listing would present the same rejected token
+        // again, and a list that happened to accept it would
+        // read as credentials fine while the identity read keeps
+        // rejecting every cycle. The identity is kept when
         // read: the poll counts only foreign items against the
         // limit, so the acting user's own items never starve the
         // discovery leg of foreign rows.
         let identity = match self.fetch_identity(token) {
             Ok(login) => Some(login),
+            Err(error) if matches!(error, SourceError::AuthRejected(_)) => {
+                crate::error::note_auth_rejection(error.to_string());
+                return Err(error);
+            }
             Err(error) => {
                 eprintln!("github: acting identity read failed ({error}): polling without an identity; own items count against the limit and the discovery leg reads UNKNOWN");
                 None
@@ -1561,10 +1568,10 @@ fn is_github_enrichment_budget_exhausted(error: &SourceError) -> bool {
 /// continue. A confirmed throttle is a rate limit, not a
 /// forbidden (`map_keyed_error` maps a rate-limited 403 to the
 /// rate-limit message), so a throttle here is a quota, not a
-/// permission; a rotated token fails the list phase first, so a
-/// credential rejection on a detail read means the token died
-/// mid-poll. The loud token path is unaffected: the list phase
-/// still propagates an auth rejection out of the poll. Any other
+/// permission; a rotated token fails the identity/list phase
+/// first, so a credential rejection on a detail read means the
+/// token died mid-poll. It is noted for the daemon's breaker,
+/// so the poll's Ok answer never clears it. Any other
 /// failure spends one consecutive failure: a burst trips the fast
 /// stop, while a success resets it. The page budget is charged by
 /// the fetches themselves, so this never sees a page count — it
@@ -1596,7 +1603,11 @@ fn note_enrichment_error(
         // no later detail read this poll can succeed. Stop
         // enrichment at once, like a rate limit — never record it
         // as a per-repository denial, which would keep polling
-        // other repositories with a dead token.
+        // other repositories with a dead token. Note it for the
+        // daemon's breaker: the poll itself answers Ok with the
+        // states unread, and that Ok must not read as the
+        // credentials working.
+        crate::error::note_auth_rejection(error.to_string());
         *stopped = true;
         eprintln!(
             "github: credentials rejected on a detail read: leaving the remaining review/check states unread this poll"
@@ -2521,6 +2532,7 @@ mod tests {
 
     #[test]
     fn poll_stops_enrichment_on_rate_limit() {
+        let _ = crate::error::take_auth_rejection();
         // A rate-limited detail read stops enrichment at once:
         // the quota is gone, so the check-runs read for the same
         // item and every read for the next item never run — the
@@ -2551,6 +2563,32 @@ mod tests {
             detail,
             vec![reviews_url("geckonia", "freshcrab", 12).as_str()]
         );
+        // A rate limit is not an auth rejection: nothing is
+        // noted for the breaker.
+        assert!(crate::error::take_auth_rejection().is_none());
+    }
+
+    #[test]
+    fn poll_identity_auth_rejection_stops_before_list() {
+        // A 401 on the identity read is a rejected token, not a
+        // transient failure: the poll fails there and never
+        // presents the same token to the list fetch.
+        let _ = crate::error::take_auth_rejection();
+        let http = FakeHttpClient::new()
+            .with_status(&user_url(), 401, "unauthorized")
+            .with(
+                &pulls_url("geckonia", "freshcrab", GITHUB_MAX_PER_PAGE),
+                pulls_json(),
+            );
+        let source = new_source(&http, &repos()[..1]);
+        let err = source.poll(&PollScope::default()).unwrap_err();
+        assert!(matches!(err, SourceError::AuthRejected(_)), "{err}");
+        assert_eq!(
+            http.bearer_gets(),
+            vec![user_url()],
+            "the rejected token is presented once, not again to the list"
+        );
+        let _ = crate::error::take_auth_rejection();
     }
 
     /// Twelve pulls with heads, for the enrichment-budget tests:
@@ -3750,6 +3788,7 @@ mod tests {
 
     #[test]
     fn poll_stops_enrichment_on_credential_rejection() {
+        let _ = crate::error::take_auth_rejection();
         // A 401 on a detail read is a dead token, so enrichment
         // stops at once like a rate limit: the check-runs read for
         // the same item and every read for the next item never run
@@ -3779,6 +3818,12 @@ mod tests {
         assert_eq!(
             detail,
             vec![reviews_url("geckonia", "freshcrab", 12).as_str()]
+        );
+        // The swallowed rejection is noted for the daemon's
+        // breaker: a poll Ok must not read as credentials fine.
+        assert!(
+            crate::error::take_auth_rejection().is_some(),
+            "enrichment auth rejection must be noted"
         );
     }
 

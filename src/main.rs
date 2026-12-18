@@ -2056,8 +2056,8 @@ fn main() -> ExitCode {
     // `""`, so the state dir is the working directory — beside the
     // queue file. Only a path with no parent at all keeps the
     // in-memory limiter and a disabled dump fallback.
-    if let Some(dir) = std::path::Path::new(&queue_path).parent() {
-        watcher = watcher.with_repology_state_dir(dir.to_path_buf());
+    if let Some(dir) = freshcrab::watcher::repology_state_dir(&queue_path) {
+        watcher = watcher.with_repology_state_dir(dir);
     }
 
     if let Some(_daemon_config) = daemon_config {
@@ -2067,9 +2067,6 @@ fn main() -> ExitCode {
         return freshcrab::daemon::run_daemon(
             &geectl_http,
             &http,
-            &obs,
-            &factory,
-            &watcher,
             config,
             &config_path,
             &queue_path,
@@ -2637,7 +2634,7 @@ fn report_resolution_error(e: &str) {
         eprintln!(
             "project hygiene needs OBS credentials (GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD)"
         );
-    } else if e == freshcrab::hygiene::MAINTAINED_PROJECTS_LOOKUP_FAILED {
+    } else if e.starts_with(freshcrab::hygiene::MAINTAINED_PROJECTS_LOOKUP_FAILED) {
         eprintln!(
             "cannot list maintained projects: the OBS membership lookup failed; nothing was swept"
         );

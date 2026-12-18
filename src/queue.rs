@@ -4879,6 +4879,16 @@ impl Queue {
                 return Ok(None);
             }
         }
+        // A noted auth rejection stops the dedup sequence: each
+        // checker presents the same credential, so a rejection
+        // noted by one check must not let the next check for
+        // this entry present it again. The error is the auth
+        // failure the open-SR check itself would propagate.
+        let auth_guard =
+            || crate::error::auth_rejection_noted().then(crate::error::auth_guard_error);
+        if let Some(error) = auth_guard() {
+            return Err(error);
+        }
         if let Some(check) = dedup.devel_version {
             if let Some(current) = check(&entry.package) {
                 if !is_newer(&entry.upstream_version, &current) {
@@ -4890,6 +4900,9 @@ impl Queue {
                 }
             }
         }
+        if let Some(error) = auth_guard() {
+            return Err(error);
+        }
         if let Some(check) = dedup.has_open_sr {
             // The check names the devel package: the submit request
             // targets the devel project under the devel name, so the
@@ -4900,6 +4913,9 @@ impl Queue {
                 .devel_package
                 .and_then(|lookup| lookup(&entry.package))
                 .unwrap_or_else(|| entry.package.clone());
+            if let Some(error) = auth_guard() {
+                return Err(error);
+            }
             match check(&sr_package) {
                 Ok(true) => {
                     dry_run.note(&format!(
@@ -12246,6 +12262,57 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::AuthFailed);
         assert!(q.entries().is_empty());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn add_stops_dedup_checks_after_noted_auth_rejection() {
+        // The devel-version check notes a rejection: the
+        // remaining checks for the same entry must not present
+        // the credential again.
+        let _ = crate::error::take_auth_rejection();
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        let devel_calls = std::cell::Cell::new(0usize);
+        let sr_calls = std::cell::Cell::new(0usize);
+        let devel_version = |_pkg: &str| -> Option<String> {
+            crate::error::note_auth_rejection("rejected".to_string());
+            None
+        };
+        let devel_package = |_pkg: &str| -> Option<String> {
+            devel_calls.set(devel_calls.get() + 1);
+            None
+        };
+        let has_sr = |_pkg: &str| -> Result<bool, GeectlError> {
+            sr_calls.set(sr_calls.get() + 1);
+            Ok(false)
+        };
+        let err = q
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks {
+                    devel_version: Some(&devel_version),
+                    devel_package: Some(&devel_package),
+                    has_open_sr: Some(&has_sr),
+                },
+                &live(),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        assert_eq!(
+            devel_calls.get(),
+            0,
+            "devel_package presented after rejection"
+        );
+        assert_eq!(sr_calls.get(), 0, "has_open_sr presented after rejection");
+        let _ = crate::error::take_auth_rejection();
         let _ = fs::remove_file(&path);
     }
 

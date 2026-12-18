@@ -519,7 +519,7 @@ impl ProjectMetaRead for ObsClient<'_> {
         // members once per run, through the shared cache.
         let mut logins = BTreeSet::new();
         let mut expanded: BTreeSet<String> = BTreeSet::new();
-        for owner in self.project_owners(project)? {
+        for owner in crate::error::guarded_geectl(|| self.project_owners(project))? {
             for person in owner.persons {
                 if person.role == "maintainer" {
                     logins.insert(person.name);
@@ -527,9 +527,9 @@ impl ProjectMetaRead for ObsClient<'_> {
             }
             for group in owner.groups {
                 if group.role == "maintainer" && expanded.insert(group.name.clone()) {
-                    for member in
-                        memberships.members_via(&group.name, |group| self.group_members(group))?
-                    {
+                    for member in memberships.members_via(&group.name, |group| {
+                        crate::error::guarded_geectl(|| self.group_members(group))
+                    })? {
                         logins.insert(member);
                     }
                 }
@@ -539,13 +539,13 @@ impl ProjectMetaRead for ObsClient<'_> {
     }
 
     fn project_has_scmsync(&self, project: &str) -> Result<bool, GeectlError> {
-        let meta = self.project_meta(project)?;
+        let meta = crate::error::guarded_geectl(|| self.project_meta(project))?;
         Ok(meta.scmsync.is_some_and(|value| !value.trim().is_empty()))
     }
 
     fn reviewers(&self, project: &str, package: &str) -> Result<Vec<String>, GeectlError> {
         let mut holders: Vec<String> = Vec::new();
-        for person in self.project_meta(project)?.persons {
+        for person in crate::error::guarded_geectl(|| self.project_meta(project))?.persons {
             if person.role == "reviewer" && !holders.contains(&person.name) {
                 holders.push(person.name);
             }
@@ -555,11 +555,12 @@ impl ProjectMetaRead for ObsClient<'_> {
         // read — the project reviewers still count, and a new
         // package does not force Unknown/CheckFailed. Any other
         // failure still errors (fail closed).
-        let package_persons = match self.package_meta(project, package) {
-            Ok(meta) => meta.persons,
-            Err(e) if e.kind() == geectl::error::ErrorKind::NotFound => Vec::new(),
-            Err(e) => return Err(e),
-        };
+        let package_persons =
+            match crate::error::guarded_geectl(|| self.package_meta(project, package)) {
+                Ok(meta) => meta.persons,
+                Err(e) if e.kind() == geectl::error::ErrorKind::NotFound => Vec::new(),
+                Err(e) => return Err(e),
+            };
         for person in package_persons {
             if person.role == "reviewer" && !holders.contains(&person.name) {
                 holders.push(person.name);
@@ -925,6 +926,7 @@ pub(crate) fn discover_leg<R: DiscoveryRow>(
     // no-identity UNKNOWN.
     let rows = match list() {
         Err(reason) => {
+            crate::error::note_possible_auth_rejection(&reason);
             discovery.warnings.push(format!(
                 "WARNING: {name} reviewer-discovery leg UNKNOWN: {reason}"
             ));
@@ -955,6 +957,9 @@ pub(crate) fn discover_leg<R: DiscoveryRow>(
     let (kept, truncated) = cap_leg(rows, row_limit, leg, host, packages, forge, discovery);
     let shown = kept.len();
     for row in kept {
+        if crate::error::auth_rejection_noted() {
+            break;
+        }
         // The seen set holds every kept row's handle, before
         // classification: a row the classifier drops as
         // out-of-scope was still listed, so a listed unknown for
@@ -1101,9 +1106,21 @@ fn detail<T>(
         });
         return None;
     }
+    if crate::error::auth_rejection_noted() {
+        discovery.unknown_items.push(UnknownItem {
+            handle: handle.to_string(),
+            target: target.to_string(),
+            reason: format!(
+                "detail fetch not attempted: {}",
+                crate::error::auth_guard_error()
+            ),
+        });
+        return None;
+    }
     match read() {
         Ok(value) => Some(value),
         Err(error) => {
+            crate::error::note_geectl_auth_rejection(&error);
             discovery.unknown_items.push(UnknownItem {
                 handle: handle.to_string(),
                 target: target.to_string(),
@@ -1144,7 +1161,10 @@ impl<'a> GroupDirectory<'a> {
             self.source
                 .group_list()
                 .map(|names| names.into_iter().collect())
-                .map_err(|error| format!("group list read failed: {error}"))
+                .map_err(|error| {
+                    crate::error::note_geectl_auth_rejection(&error);
+                    format!("group list read failed: {error}")
+                })
         })
     }
 }
@@ -1178,6 +1198,12 @@ fn groups_of_user(
     };
     let mut member = Vec::new();
     for group in &groups {
+        if crate::error::auth_rejection_noted() {
+            return Err(format!(
+                "group member read failed: {}",
+                crate::error::auth_guard_error()
+            ));
+        }
         match memberships.is_group_member(source, group, user) {
             Ok(true) => member.push(group.clone()),
             Ok(false) => {}
@@ -1197,6 +1223,7 @@ fn groups_of_user(
                 }
             }
             Err(error) => {
+                crate::error::note_geectl_auth_rejection(&error);
                 return Err(format!("group member read failed: {error}"));
             }
         }
@@ -1248,7 +1275,9 @@ impl TeamMembershipCache {
         if let Some(member) = self.cached_team_membership(team_id, login) {
             return Ok(member);
         }
-        let member = source.is_team_member(team_id, login)?;
+        let member = source.is_team_member(team_id, login).inspect_err(|error| {
+            crate::error::note_geectl_auth_rejection(error);
+        })?;
         self.memberships
             .borrow_mut()
             .insert((team_id, login.to_string()), member);
@@ -1290,7 +1319,13 @@ impl GroupMembershipCache {
         if let Some(members) = self.memberships.borrow().get(group) {
             return Ok(members.contains(login));
         }
-        let members: BTreeSet<String> = source.group_members(group)?.into_iter().collect();
+        let members: BTreeSet<String> = source
+            .group_members(group)
+            .inspect_err(|error| {
+                crate::error::note_geectl_auth_rejection(error);
+            })?
+            .into_iter()
+            .collect();
         let member = members.contains(login);
         self.memberships
             .borrow_mut()
@@ -1323,7 +1358,12 @@ impl GroupMembershipCache {
         if let Some(members) = self.memberships.borrow().get(group) {
             return Ok(members.clone());
         }
-        let members: BTreeSet<String> = read(group)?.into_iter().collect();
+        let members: BTreeSet<String> = read(group)
+            .inspect_err(|error| {
+                crate::error::note_geectl_auth_rejection(error);
+            })?
+            .into_iter()
+            .collect();
         self.memberships
             .borrow_mut()
             .insert(group.to_string(), members.clone());
@@ -1424,7 +1464,10 @@ fn user_maintains_package(
             }
             Ok(false)
         }
-        Err(error) => Err(format!("maintainer read failed: {error}")),
+        Err(error) => {
+            crate::error::note_geectl_auth_rejection(&error);
+            Err(format!("maintainer read failed: {error}"))
+        }
     }
 }
 
@@ -1500,6 +1543,7 @@ fn classify_obs(
             }
             Ok(false) => {}
             Err(reason) => {
+                crate::error::note_possible_auth_rejection(&reason);
                 discovery.unknown_items.push(UnknownItem {
                     handle: handle.clone(),
                     target: pull_request.target.repository.clone(),
@@ -1516,6 +1560,9 @@ fn classify_obs(
     let mut matched = false;
     let mut unknown: Option<String> = None;
     for review in &pull_request.reviews {
+        if crate::error::auth_rejection_noted() {
+            break;
+        }
         if review.state != OpinionState::Asked {
             continue;
         }
@@ -1536,15 +1583,23 @@ fn classify_obs(
             }
             AskOutcome::No => {}
             AskOutcome::Unknown(reason) => {
+                // Note at once, not after the loop: a rejection
+                // on this ask must stop the next ask presenting
+                // the same credential within the row.
+                crate::error::note_possible_auth_rejection(&reason);
                 // The first ask the run could not evaluate
                 // supplies the recorded reason.
                 unknown.get_or_insert(reason);
+                if crate::error::auth_rejection_noted() {
+                    break;
+                }
             }
         }
     }
     if matched {
         discovery.bucket_b.push(summary.clone());
     } else if let Some(reason) = unknown {
+        crate::error::note_possible_auth_rejection(&reason);
         discovery.unknown_items.push(UnknownItem {
             handle: handle.clone(),
             target: pull_request.target.repository.clone(),
@@ -1589,6 +1644,9 @@ fn review_asked_of_user(
 ) -> AskOutcome {
     let mut unknown: Option<String> = None;
     for part in review.reviewer.split(", ") {
+        if crate::error::auth_rejection_noted() {
+            break;
+        }
         // by_user: the part names the login exactly.
         if let Some(login) = part.strip_prefix("user ") {
             if login == user {
@@ -1628,7 +1686,11 @@ fn review_asked_of_user(
                     Ok(true) => return AskOutcome::Yes,
                     Ok(false) => {}
                     Err(reason) => {
+                        crate::error::note_possible_auth_rejection(&reason);
                         unknown.get_or_insert(reason);
+                        if crate::error::auth_rejection_noted() {
+                            break;
+                        }
                     }
                 }
             }
@@ -1643,9 +1705,13 @@ fn review_asked_of_user(
                             }
                         }
                         Err(error) => {
+                            crate::error::note_geectl_auth_rejection(&error);
                             unknown.get_or_insert_with(|| {
                                 format!("project maintainer read failed: {error}")
                             });
+                            if crate::error::auth_rejection_noted() {
+                                break;
+                            }
                         }
                     }
                 }
@@ -1708,6 +1774,9 @@ fn classify_gitea(
     // never aborts the scan — a later ask may still name the user.
     let mut unknown: Option<String> = None;
     for review in &pull_request.reviews {
+        if crate::error::auth_rejection_noted() {
+            break;
+        }
         if review.state != OpinionState::Asked {
             continue;
         }
@@ -1744,9 +1813,13 @@ fn classify_gitea(
                         }
                         Ok(false) => {}
                         Err(error) => {
+                            crate::error::note_geectl_auth_rejection(&error);
                             unknown.get_or_insert_with(|| {
                                 format!("team membership read failed: {error}")
                             });
+                            if crate::error::auth_rejection_noted() {
+                                break;
+                            }
                         }
                     }
                 }
@@ -1763,6 +1836,7 @@ fn classify_gitea(
         }
     }
     if let Some(reason) = unknown {
+        crate::error::note_possible_auth_rejection(&reason);
         discovery.unknown_items.push(UnknownItem {
             handle: handle.clone(),
             target: pull_request.target.repository.clone(),
@@ -1830,6 +1904,9 @@ pub(crate) fn classify_github(
     let org = row.target.split_once('/').map(|(org, _)| org);
     let mut unknown: Option<String> = None;
     for team in &row.asked_teams {
+        if crate::error::auth_rejection_noted() {
+            break;
+        }
         let Some(org) = org else {
             // The first unverifiable ask's reason is the
             // recorded one: a later ask never overwrites it.
@@ -1868,14 +1945,21 @@ pub(crate) fn classify_github(
                     }
                     Ok(false) => {}
                     Err(error) => {
+                        if matches!(error, crate::sources::SourceError::AuthRejected(_)) {
+                            crate::error::note_auth_rejection(error.to_string());
+                        }
                         unknown
                             .get_or_insert_with(|| format!("team membership read failed: {error}"));
+                        if crate::error::auth_rejection_noted() {
+                            break;
+                        }
                     }
                 }
             }
         }
     }
     if let Some(reason) = unknown {
+        crate::error::note_possible_auth_rejection(&reason);
         discovery.unknown_items.push(UnknownItem {
             handle: row.handle.clone(),
             target: row.target.clone(),
@@ -2453,9 +2537,27 @@ pub fn fetch_final_requests(
     source: &dyn PullRequestSource,
     ids: &[u64],
 ) -> Vec<(u64, Result<Request, GeectlError>)> {
-    ids.iter()
-        .map(|id| (*id, source.obs_request(*id)))
-        .collect()
+    let mut results = Vec::with_capacity(ids.len());
+    for id in ids {
+        if crate::error::auth_rejection_noted() {
+            // Not presented: the caller retains the handle as
+            // unresolved, exactly like a failed read.
+            results.push((
+                *id,
+                Err(GeectlError::new(
+                    geectl::error::ErrorKind::AuthFailed,
+                    crate::error::AUTH_REJECTED_MARKER,
+                )),
+            ));
+            continue;
+        }
+        let result = source.obs_request(*id);
+        if let Err(error) = &result {
+            crate::error::note_geectl_auth_rejection(error);
+        }
+        results.push((*id, result));
+    }
+    results
 }
 
 /// Render one fetched request's final state, as the delta watch
@@ -2628,8 +2730,10 @@ impl SourceHead for ObsClient<'_> {
         package: &str,
         rev: Option<&str>,
     ) -> Result<SourceListing, GeectlError> {
-        let spec = rev.map(RevisionSpec::parse).transpose()?;
-        let listing = self.list_files(project, package, spec.as_ref(), false)?;
+        let listing = crate::error::guarded_geectl(|| {
+            let spec = rev.map(RevisionSpec::parse).transpose()?;
+            self.list_files(project, package, spec.as_ref(), false)
+        })?;
         Ok((
             listing.srcmd5,
             listing
@@ -3065,7 +3169,7 @@ impl fmt::Display for GateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             GateError::Usage(message) => write!(f, "dispatch gate usage error: {message}"),
-            GateError::Auth(message) => write!(f, "dispatch gate auth error: {message}"),
+            GateError::Auth(message) => write!(f, "{}: {message}", crate::error::GATE_AUTH_MARKER),
         }
     }
 }
@@ -3457,6 +3561,33 @@ mod tests {
             );
         let obs = crate::test_support::test_obs_client(&http);
         assert!(obs.reviewers("devel:foo", "foo").is_err());
+    }
+
+    #[test]
+    fn source_head_files_at_presents_a_rejected_credential_once() {
+        // The status view's STALE check reads the source listing
+        // per row: a 401 on the first row's listing is noted at
+        // the presentation site, so the next row's listing is
+        // refused without presenting the rejected credential
+        // again, row after row in one status run.
+        let _ = crate::error::take_auth_rejection();
+        let http = FakeHttpClient::new().with_status(
+            "https://api.opensuse.org/source/devel:foo/foo",
+            401,
+            "unauthorized",
+        );
+        let obs = crate::test_support::test_obs_client(&http);
+        let first = obs.files_at("devel:foo", "foo", None).unwrap_err();
+        assert_eq!(first.kind(), ErrorKind::AuthFailed);
+        assert!(crate::error::auth_rejection_noted());
+        let second = obs.files_at("devel:foo", "bar", None).unwrap_err();
+        assert_eq!(second.kind(), ErrorKind::AuthFailed);
+        assert_eq!(
+            http.authed_gets().len(),
+            1,
+            "the rejected credential presented once"
+        );
+        let _ = crate::error::take_auth_rejection();
     }
 
     #[test]
@@ -5825,6 +5956,97 @@ mod tests {
     }
 
     #[test]
+    fn reviewer_obs_bucket_b_auth_rejection_stops_ask_loop() {
+        // One row, two package asks: the first maintainer read
+        // rejects the credential, so the second ask must not
+        // present it again within the row.
+        let _ = crate::error::take_auth_rejection();
+        let mut source = FakeSource::new(vec![]);
+        let obs_b = summary(PullRequestRef::Obs(2), "bob", PullRequestStatus::Open);
+        source = source.with_search(PullRequestBackend::Obs, Ok(vec![obs_b.clone()]));
+        source = source.with_show(
+            "obs:2",
+            Ok(pull_request(
+                PullRequestRef::Obs(2),
+                "bob",
+                vec![opinion(
+                    "project devel:foo/package foo, project devel:bar/package bar",
+                    None,
+                    None,
+                )],
+                None,
+            )),
+        );
+        source = source.with_maintainers(
+            "devel:foo",
+            "foo",
+            Err(GeectlError::new(ErrorKind::AuthFailed, "unauthorized")),
+        );
+        source = source.with_maintainers(
+            "devel:bar",
+            "bar",
+            Ok(vec![NamedRole {
+                name: "carol".to_string(),
+                role: "maintainer".to_string(),
+                email: Some("carol@example.com".to_string()),
+                realname: None,
+            }]),
+        );
+        let discovery = reviewer_discovery(&source, &source, "carol", 0, 10);
+        assert_eq!(
+            source.maintainers_calls(),
+            1,
+            "second ask presented after rejection"
+        );
+        assert!(discovery.bucket_b.is_empty());
+        assert_eq!(discovery.unknown_items.len(), 1);
+        assert!(crate::error::take_auth_rejection().is_some());
+    }
+
+    #[test]
+    fn reviewer_gitea_team_auth_rejection_stops_ask_loop() {
+        let _ = crate::error::take_auth_rejection();
+        let mut source = FakeSource::new(vec![]);
+        let pr = summary(
+            PullRequestRef::Gitea {
+                owner: "openSUSE".to_string(),
+                repo: "foo".to_string(),
+                number: 1,
+            },
+            "alice",
+            PullRequestStatus::Open,
+        );
+        source = source.with_search(PullRequestBackend::Gitea, Ok(vec![pr.clone()]));
+        source = source.with_show(
+            "gitea:openSUSE/foo#1",
+            Ok(pull_request(
+                pr.reference.clone(),
+                "alice",
+                vec![
+                    opinion("@team-a", None, Some(11)),
+                    opinion("@team-b", None, Some(22)),
+                ],
+                None,
+            )),
+        );
+        source = source.with_team_member(
+            11,
+            "carol",
+            Err(GeectlError::new(ErrorKind::AuthFailed, "unauthorized")),
+        );
+        source = source.with_team_members(22, vec!["carol".to_string()]);
+        let discovery = reviewer_discovery(&source, &source, "carol", 0, 10);
+        assert_eq!(
+            source.team_member_calls(),
+            1,
+            "second team presented after rejection"
+        );
+        assert!(discovery.bucket_c.is_empty());
+        assert_eq!(discovery.unknown_items.len(), 1);
+        assert!(crate::error::take_auth_rejection().is_some());
+    }
+
+    #[test]
     fn reviewer_gitea_team_reverified_per_pr() {
         let mut source = FakeSource::new(vec![]);
         let pr_member = summary(
@@ -6485,6 +6707,34 @@ mod tests {
         );
         assert_eq!(discovery.bucket_github.len(), 1);
         assert!(discovery.unknown_items.is_empty());
+        let _ = crate::error::take_auth_rejection();
+    }
+
+    #[test]
+    fn classify_github_team_auth_rejection_stops_ask_loop() {
+        // The first team read 401s: the second team's read must
+        // not present the same token within the same row.
+        let _ = crate::error::take_auth_rejection();
+        let http = FakeHttpClient::new()
+            .with_status(
+                "https://api.github.com/orgs/geckonia/teams/team-a/memberships/octocat",
+                401,
+                "unauthorized",
+            )
+            .with(
+                "https://api.github.com/orgs/geckonia/teams/team-b/memberships/octocat",
+                r#"{"state": "active"}"#,
+            );
+        let source = github_source(&http);
+        let (discovery, lookups) = classify_github_row(
+            &source,
+            &github_row("alice", &[], &["team-a", "team-b"], &[]),
+            10,
+        );
+        assert_eq!(lookups, 1, "second team presented after rejection");
+        assert!(discovery.bucket_github.is_empty());
+        assert_eq!(discovery.unknown_items.len(), 1);
+        assert!(crate::error::take_auth_rejection().is_some());
     }
 
     #[test]
@@ -6740,6 +6990,36 @@ mod tests {
             .warnings
             .iter()
             .any(|warning| warning.contains("truncated") && warning.contains("ghe.example.com")));
+    }
+
+    #[test]
+    fn discover_leg_stops_classifying_after_auth_rejection() {
+        let _ = crate::error::take_auth_rejection();
+        let rows = vec![
+            review_row("obs:1", "alice", "devel:foo/foo", "open", &[], &[], &[]),
+            review_row("obs:2", "alice", "devel:bar/bar", "open", &[], &[], &[]),
+            review_row("obs:3", "alice", "devel:baz/baz", "open", &[], &[], &[]),
+        ];
+        let mut discovery = ReviewerDiscovery::default();
+        let mut classified = 0usize;
+        let leg = discover_leg(
+            || Ok::<Vec<ReviewRow>, String>(rows),
+            "obs",
+            "OBS",
+            None,
+            Some("bob"),
+            0,
+            None,
+            ForgeKind::Obs,
+            &mut discovery,
+            &mut |_user, _row, _discovery| {
+                classified += 1;
+                crate::error::note_auth_rejection("rejected".to_string());
+            },
+        );
+        assert_eq!(classified, 1, "classified past an auth rejection");
+        assert!(matches!(leg, LegOutcome::Known));
+        let _ = crate::error::take_auth_rejection();
     }
 
     #[test]

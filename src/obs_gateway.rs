@@ -159,6 +159,21 @@ impl FilingError {
     }
 }
 
+/// Run one filing call under the auth guard, in the filing
+/// error shape: refused without presenting when a rejection is
+/// already noted, and an `AuthFailed` filing is noted at the
+/// presentation site.
+fn guarded_filing<T>(call: impl FnOnce() -> Result<T, FilingError>) -> Result<T, FilingError> {
+    if let Err(error) = crate::error::auth_guard() {
+        return Err(FilingError::from_error(error));
+    }
+    let result = call();
+    if let Err(filing) = &result {
+        crate::error::note_geectl_auth_rejection(&filing.error);
+    }
+    result
+}
+
 /// A bounded anonymous source read. Callers cannot supply an origin or a raw URL.
 pub struct PublicDisplayFile {
     url: String,
@@ -206,6 +221,14 @@ impl PublicDisplayFile {
     }
 }
 
+/// The credential-presenting seam. The production gateway
+/// (`GeectlObsGateway`) runs every credential-presenting method
+/// under the auth guard: refused without presenting once a
+/// rejection is noted this cycle, and an `AuthFailed` answer
+/// noted at the site — so no caller sequence can present a
+/// rejected credential again within an item. The local
+/// routing/identity answers and the anonymous public read are
+/// not guarded.
 pub trait ObsGateway {
     /// The gateway view for one instance alias: filings and
     /// reads for work tagged with that instance go through its
@@ -1299,25 +1322,29 @@ impl ObsGateway for GeectlObsGateway<'_> {
         &self,
         project: &str,
     ) -> Result<Option<Vec<String>>, GeectlError> {
-        // The credentialed route reads the subproject as its owner
-        // sees it: the public listing 404s on a project that exists
-        // but is not publicly visible, which would read as
-        // unoccupied.
-        match self.obs.list_packages(project) {
-            Ok(packages) => Ok(Some(packages)),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
-        }
+        crate::error::guarded_geectl(|| {
+            // The credentialed route reads the subproject as its owner
+            // sees it: the public listing 404s on a project that exists
+            // but is not publicly visible, which would read as
+            // unoccupied.
+            match self.obs.list_packages(project) {
+                Ok(packages) => Ok(Some(packages)),
+                Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e),
+            }
+        })
     }
     fn devel_project(
         &self,
         project: &str,
         package: &str,
     ) -> Result<Option<(String, String)>, GeectlError> {
-        // geectl returns the record; the gateway's contract is the pair.
-        self.obs
-            .devel_project(project, package)
-            .map(|record| record.map(|r| (r.project, r.package)))
+        crate::error::guarded_geectl(|| {
+            // geectl returns the record; the gateway's contract is the pair.
+            self.obs
+                .devel_project(project, package)
+                .map(|record| record.map(|r| (r.project, r.package)))
+        })
     }
 
     fn factory_packages_for_devel(
@@ -1325,19 +1352,21 @@ impl ObsGateway for GeectlObsGateway<'_> {
         devel_project: &str,
         devel_package: &str,
     ) -> Result<Vec<String>, GeectlError> {
-        // geectl searches every project; only the Factory matches
-        // name this source's Factory packages (see `devel_packages`
-        // in geectl for the same filter).
-        let mut names: Vec<String> = self
-            .obs
-            .search_packages_by_devel_package(devel_project, devel_package)?
-            .into_iter()
-            .filter(|match_| match_.project.as_str() == crate::factory::FACTORY_PROJECT)
-            .map(|match_| match_.name)
-            .collect();
-        names.sort();
-        names.dedup();
-        Ok(names)
+        crate::error::guarded_geectl(|| {
+            // geectl searches every project; only the Factory matches
+            // name this source's Factory packages (see `devel_packages`
+            // in geectl for the same filter).
+            let mut names: Vec<String> = self
+                .obs
+                .search_packages_by_devel_package(devel_project, devel_package)?
+                .into_iter()
+                .filter(|match_| match_.project.as_str() == crate::factory::FACTORY_PROJECT)
+                .map(|match_| match_.name)
+                .collect();
+            names.sort();
+            names.dedup();
+            Ok(names)
+        })
     }
 
     fn resolve_changelog_target_server(
@@ -1346,88 +1375,97 @@ impl ObsGateway for GeectlObsGateway<'_> {
         package: &str,
         devel: Option<(&str, &str)>,
     ) -> Result<Option<(String, String)>, GeectlError> {
-        // The gateway's contract is the borrowed pair; geectl's fn
-        // takes the owned pair.
-        geectl::changelog::target::resolve_changelog_target_server(
-            self.obs,
-            own,
-            package,
-            devel.map(|(project, package)| (project.to_string(), package.to_string())),
-        )
+        crate::error::guarded_geectl(|| {
+            // The gateway's contract is the borrowed pair; geectl's fn
+            // takes the owned pair.
+            geectl::changelog::target::resolve_changelog_target_server(
+                self.obs,
+                own,
+                package,
+                devel.map(|(project, package)| (project.to_string(), package.to_string())),
+            )
+        })
     }
 
     fn devel_version(&self, package: &str) -> Result<Option<String>, GeectlError> {
-        self.obs.devel_version(package)
+        crate::error::guarded_geectl(|| self.obs.devel_version(package))
     }
 
     fn has_open_sr(&self, package: &str) -> Result<bool, GeectlError> {
-        self.obs.has_open_sr(package)
+        crate::error::guarded_geectl(|| self.obs.has_open_sr(package))
     }
 
     fn owners(&self, project: &str, package: &str) -> Result<Vec<Owner>, GeectlError> {
-        self.obs.owners(project, package)
+        crate::error::guarded_geectl(|| self.obs.owners(project, package))
     }
 
     fn group_members(&self, group: &str) -> Result<Vec<String>, GeectlError> {
-        self.obs.group_members(group)
+        crate::error::guarded_geectl(|| self.obs.group_members(group))
     }
 
     fn reviewer_role(&self, project: &str, package: &str) -> Result<ReviewerRole, GeectlError> {
-        let project_meta = self.obs.project_meta(project)?;
-        let package_meta = match self.obs.package_meta(project, package) {
-            Ok(meta) => Some(meta),
-            Err(e) if e.kind() == ErrorKind::NotFound => None,
-            Err(e) => return Err(e),
-        };
-        let has_reviewer = |roles: &[NamedRole]| roles.iter().any(|role| role.role == "reviewer");
-        if let Some(meta) = &package_meta {
-            if has_reviewer(&meta.persons) {
-                return Ok(ReviewerRole::Package);
+        crate::error::guarded_geectl(|| {
+            let project_meta = self.obs.project_meta(project)?;
+            let package_meta = match self.obs.package_meta(project, package) {
+                Ok(meta) => Some(meta),
+                Err(e) if e.kind() == ErrorKind::NotFound => None,
+                Err(e) => return Err(e),
+            };
+            let has_reviewer =
+                |roles: &[NamedRole]| roles.iter().any(|role| role.role == "reviewer");
+            if let Some(meta) = &package_meta {
+                if has_reviewer(&meta.persons) {
+                    return Ok(ReviewerRole::Package);
+                }
+                if has_reviewer(&meta.groups) {
+                    return Ok(ReviewerRole::Group);
+                }
             }
-            if has_reviewer(&meta.groups) {
+            if has_reviewer(&project_meta.persons) {
+                return Ok(ReviewerRole::Project);
+            }
+            if has_reviewer(&project_meta.groups) {
                 return Ok(ReviewerRole::Group);
             }
-        }
-        if has_reviewer(&project_meta.persons) {
-            return Ok(ReviewerRole::Project);
-        }
-        if has_reviewer(&project_meta.groups) {
-            return Ok(ReviewerRole::Group);
-        }
-        Ok(ReviewerRole::None)
+            Ok(ReviewerRole::None)
+        })
     }
 
     fn package_scmsync(&self, project: &str, package: &str) -> Result<Option<String>, GeectlError> {
-        self.obs.package_scmsync(None, project, package)
+        crate::error::guarded_geectl(|| self.obs.package_scmsync(None, project, package))
     }
 
     fn maintainership(&self, owner: &str, repo: &str) -> Result<Maintainership, GeectlError> {
-        let gitea = self.gitea.ok_or_else(missing_gitea_arm)?;
-        gitea.maintainership(owner, repo)
+        crate::error::guarded_geectl(|| {
+            let gitea = self.gitea.ok_or_else(missing_gitea_arm)?;
+            gitea.maintainership(owner, repo)
+        })
     }
 
     fn workflow_reviewers(&self, owner: &str, repo: &str) -> Result<Vec<String>, GeectlError> {
-        let gitea = self.gitea.ok_or_else(missing_gitea_arm)?;
-        match gitea.raw_file(owner, repo, "workflow.config", None) {
-            Ok(body) => parse_workflow_reviewers(&body),
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                // A 404 names either a missing file or a missing or
-                // private repo: verify the repo exists before
-                // reading "no workflow reviewers" — the empty set
-                // falls back to the OBS role, which can bypass
-                // ScmsyncWorkflow blocking. A missing or private
-                // repo is an error, never an empty set.
-                match gitea.repo_get(owner, repo) {
-                    Ok(_) => Ok(Vec::new()),
-                    Err(e) => Err(e),
+        crate::error::guarded_geectl(|| {
+            let gitea = self.gitea.ok_or_else(missing_gitea_arm)?;
+            match gitea.raw_file(owner, repo, "workflow.config", None) {
+                Ok(body) => parse_workflow_reviewers(&body),
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    // A 404 names either a missing file or a missing or
+                    // private repo: verify the repo exists before
+                    // reading "no workflow reviewers" — the empty set
+                    // falls back to the OBS role, which can bypass
+                    // ScmsyncWorkflow blocking. A missing or private
+                    // repo is an error, never an empty set.
+                    match gitea.repo_get(owner, repo) {
+                        Ok(_) => Ok(Vec::new()),
+                        Err(e) => Err(e),
+                    }
                 }
+                Err(e) => Err(e),
             }
-            Err(e) => Err(e),
-        }
+        })
     }
 
     fn show_request(&self, id: &str) -> Result<Request, GeectlError> {
-        self.obs.show_request(id)
+        crate::error::guarded_geectl(|| self.obs.show_request(id))
     }
 
     fn open_requests_for_package(
@@ -1435,11 +1473,11 @@ impl ObsGateway for GeectlObsGateway<'_> {
         project: &str,
         package: &str,
     ) -> Result<Vec<String>, GeectlError> {
-        self.obs.open_requests_for_package(project, package)
+        crate::error::guarded_geectl(|| self.obs.open_requests_for_package(project, package))
     }
 
     fn search_requests(&self, search: &RequestSearch) -> Result<Vec<Request>, GeectlError> {
-        self.obs.search_requests(search)
+        crate::error::guarded_geectl(|| self.obs.search_requests(search))
     }
 
     fn source_revision_carries_current(
@@ -1448,12 +1486,14 @@ impl ObsGateway for GeectlObsGateway<'_> {
         package: &str,
         rev: Option<&str>,
     ) -> Result<bool, GeectlError> {
-        self.obs
-            .source_revision_carries_current(project, package, rev)
+        crate::error::guarded_geectl(|| {
+            self.obs
+                .source_revision_carries_current(project, package, rev)
+        })
     }
 
     fn package_log(&self, project: &str, package: &str) -> Result<Vec<HistoryEntry>, GeectlError> {
-        self.obs.package_log(project, package, None, None)
+        crate::error::guarded_geectl(|| self.obs.package_log(project, package, None, None))
     }
 
     fn source_file(
@@ -1463,14 +1503,27 @@ impl ObsGateway for GeectlObsGateway<'_> {
         file: &str,
         rev: Option<RevisionSpec>,
     ) -> Result<String, GeectlError> {
-        self.obs.cat(project, package, file, rev)
+        crate::error::guarded_geectl(|| self.obs.cat(project, package, file, rev))
     }
     fn display_listing(
         &self,
         project: &str,
         package: &str,
     ) -> Option<geectl::obs::DirectoryListing> {
-        self.obs.list_files(project, package, None, false).ok()
+        // Authenticated listing: refused without presenting
+        // once a rejection is noted, and a rejection here is
+        // noted instead of swallowed into None. The anonymous
+        // public read below is not guarded.
+        if crate::error::auth_rejection_noted() {
+            return None;
+        }
+        match self.obs.list_files(project, package, None, false) {
+            Ok(listing) => Some(listing),
+            Err(error) => {
+                crate::error::note_geectl_auth_rejection(&error);
+                None
+            }
+        }
     }
     fn public_display_bytes(&self, file: &PublicDisplayFile) -> Option<Vec<u8>> {
         use geectl::http::{HttpClient, Timeout, UreqClient};
@@ -1501,7 +1554,7 @@ impl ObsGateway for GeectlObsGateway<'_> {
         project: &str,
         package: &str,
     ) -> Result<BTreeMap<String, String>, GeectlError> {
-        self.list_source_files(project, package, None)
+        crate::error::guarded_geectl(|| self.list_source_files(project, package, None))
     }
 
     fn source_files_at_rev(
@@ -1510,7 +1563,7 @@ impl ObsGateway for GeectlObsGateway<'_> {
         package: &str,
         rev: &RevisionSpec,
     ) -> Result<BTreeMap<String, String>, GeectlError> {
-        self.list_source_files(project, package, Some(rev))
+        crate::error::guarded_geectl(|| self.list_source_files(project, package, Some(rev)))
     }
 
     fn maintained_instances(
@@ -1518,7 +1571,7 @@ impl ObsGateway for GeectlObsGateway<'_> {
         package: &str,
         options: &MaintenanceBranchOptions,
     ) -> Result<Vec<MaintainedInstance>, GeectlError> {
-        self.obs.maintained_instances(package, options)
+        crate::error::guarded_geectl(|| self.obs.maintained_instances(package, options))
     }
 
     fn file_submit(
@@ -1526,24 +1579,26 @@ impl ObsGateway for GeectlObsGateway<'_> {
         payload: &SrPayload,
         dry_run: &DryRun,
     ) -> Result<Option<FiledRequest>, FilingError> {
-        let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
-        let filing = SrFiling::new(
-            self.obs,
-            &geectl_dry,
-            geectl::validators::ValidatorRegistry::new(),
-        );
-        let result = filing.file(payload);
-        // The filing went through (live, or planned in dry-run):
-        // surface its warning-severity findings, which nothing
-        // else reads — error findings refuse the filing inside
-        // geectl, so only warnings can reach here. A failed filing
-        // returns its error with the refusal rule the report
-        // names, if any; the refusal is the signal.
-        surface_filing_warnings(&filing, payload, &result);
-        dry_run.merge_plan(&geectl_dry.plan());
-        result.map_err(|error| FilingError {
-            validator_refusal_rule: filing_refusal_rule(&filing),
-            error,
+        guarded_filing(|| {
+            let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
+            let filing = SrFiling::new(
+                self.obs,
+                &geectl_dry,
+                geectl::validators::ValidatorRegistry::new(),
+            );
+            let result = filing.file(payload);
+            // The filing went through (live, or planned in dry-run):
+            // surface its warning-severity findings, which nothing
+            // else reads — error findings refuse the filing inside
+            // geectl, so only warnings can reach here. A failed filing
+            // returns its error with the refusal rule the report
+            // names, if any; the refusal is the signal.
+            surface_filing_warnings(&filing, payload, &result);
+            dry_run.merge_plan(&geectl_dry.plan());
+            result.map_err(|error| FilingError {
+                validator_refusal_rule: filing_refusal_rule(&filing),
+                error,
+            })
         })
     }
 
@@ -1552,28 +1607,30 @@ impl ObsGateway for GeectlObsGateway<'_> {
         payload: &SrPayload,
         dry_run: &DryRun,
     ) -> Result<Option<FiledRequest>, FilingError> {
-        // The forward entry point, not the plain submit: its
-        // supersede is scoped to the payload's hop, and a foreign
-        // open forward for the same hop is refused live, naming
-        // the open request. The dry-run handling is the same.
-        let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
-        let filing = SrFiling::new(
-            self.obs,
-            &geectl_dry,
-            geectl::validators::ValidatorRegistry::new(),
-        );
-        let result = filing.file_forward(payload);
-        // The forward files through the same registry as the
-        // submit: surface its warnings the same way, or the
-        // forward path drops the signal the submit path keeps.
-        // Errors still refuse inside geectl and are never
-        // double-surfaced. A failed forward returns its error
-        // with the refusal rule the report names, if any.
-        surface_filing_warnings(&filing, payload, &result);
-        dry_run.merge_plan(&geectl_dry.plan());
-        result.map_err(|error| FilingError {
-            validator_refusal_rule: filing_refusal_rule(&filing),
-            error,
+        guarded_filing(|| {
+            // The forward entry point, not the plain submit: its
+            // supersede is scoped to the payload's hop, and a foreign
+            // open forward for the same hop is refused live, naming
+            // the open request. The dry-run handling is the same.
+            let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
+            let filing = SrFiling::new(
+                self.obs,
+                &geectl_dry,
+                geectl::validators::ValidatorRegistry::new(),
+            );
+            let result = filing.file_forward(payload);
+            // The forward files through the same registry as the
+            // submit: surface its warnings the same way, or the
+            // forward path drops the signal the submit path keeps.
+            // Errors still refuse inside geectl and are never
+            // double-surfaced. A failed forward returns its error
+            // with the refusal rule the report names, if any.
+            surface_filing_warnings(&filing, payload, &result);
+            dry_run.merge_plan(&geectl_dry.plan());
+            result.map_err(|error| FilingError {
+                validator_refusal_rule: filing_refusal_rule(&filing),
+                error,
+            })
         })
     }
 
@@ -1582,20 +1639,22 @@ impl ObsGateway for GeectlObsGateway<'_> {
         target: &MaintenanceTarget,
         dry_run: &DryRun,
     ) -> Result<Option<Submitted>, GeectlError> {
-        // The Gitea arm needs a Gitea client on the gateway; refuse
-        // locally with the shared missing-arm wording instead of
-        // letting geectl refuse with its own message, which the
-        // worker fail-closed branches would not recognise as the
-        // missing arm. The OBS arm files without one (the dry-run
-        // test below files an incident with no client wired).
-        if matches!(target, MaintenanceTarget::Gitea { .. }) {
-            self.gitea.ok_or_else(missing_gitea_arm)?;
-        }
-        let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
-        let filing = PullRequestClient::new(Some(self.obs), self.gitea);
-        let result = filing.submit_maintenance(target, &geectl_dry);
-        dry_run.merge_plan(&geectl_dry.plan());
-        result
+        crate::error::guarded_geectl(|| {
+            // The Gitea arm needs a Gitea client on the gateway; refuse
+            // locally with the shared missing-arm wording instead of
+            // letting geectl refuse with its own message, which the
+            // worker fail-closed branches would not recognise as the
+            // missing arm. The OBS arm files without one (the dry-run
+            // test below files an incident with no client wired).
+            if matches!(target, MaintenanceTarget::Gitea { .. }) {
+                self.gitea.ok_or_else(missing_gitea_arm)?;
+            }
+            let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
+            let filing = PullRequestClient::new(Some(self.obs), self.gitea);
+            let result = filing.submit_maintenance(target, &geectl_dry);
+            dry_run.merge_plan(&geectl_dry.plan());
+            result
+        })
     }
 
     fn maintenance_pool(
@@ -1603,13 +1662,17 @@ impl ObsGateway for GeectlObsGateway<'_> {
         package: &str,
         release: &str,
     ) -> Result<PoolResolution, GeectlError> {
-        let gitea = self.gitea.ok_or_else(missing_gitea_arm)?;
-        gitea.pool_resolve(package, release)
+        crate::error::guarded_geectl(|| {
+            let gitea = self.gitea.ok_or_else(missing_gitea_arm)?;
+            gitea.pool_resolve(package, release)
+        })
     }
 
     fn gitea_login(&self) -> Result<String, GeectlError> {
-        let gitea = self.gitea.ok_or_else(missing_gitea_arm)?;
-        Ok(gitea.whoami()?.login)
+        crate::error::guarded_geectl(|| {
+            let gitea = self.gitea.ok_or_else(missing_gitea_arm)?;
+            Ok(gitea.whoami()?.login)
+        })
     }
 
     fn gitea_branch_files(
@@ -1618,23 +1681,25 @@ impl ObsGateway for GeectlObsGateway<'_> {
         repo: &str,
         branch: &str,
     ) -> Result<BTreeMap<String, String>, GeectlError> {
-        let Some(gitea) = self.gitea else {
-            return Err(missing_gitea_arm());
-        };
-        let head = gitea.branch_head(owner, repo, branch)?;
-        let tree = gitea.repo_tree(owner, repo, &head, true)?;
-        if tree.truncated {
-            return Err(GeectlError::new(
-                ErrorKind::ServerError,
-                format!("Gitea tree listing for {owner}/{repo}@{branch} is truncated"),
-            ));
-        }
-        Ok(tree
-            .entries
-            .into_iter()
-            .filter(|entry| entry.entry_type == "blob")
-            .map(|entry| (entry.path, entry.sha))
-            .collect())
+        crate::error::guarded_geectl(|| {
+            let Some(gitea) = self.gitea else {
+                return Err(missing_gitea_arm());
+            };
+            let head = gitea.branch_head(owner, repo, branch)?;
+            let tree = gitea.repo_tree(owner, repo, &head, true)?;
+            if tree.truncated {
+                return Err(GeectlError::new(
+                    ErrorKind::ServerError,
+                    format!("Gitea tree listing for {owner}/{repo}@{branch} is truncated"),
+                ));
+            }
+            Ok(tree
+                .entries
+                .into_iter()
+                .filter(|entry| entry.entry_type == "blob")
+                .map(|entry| (entry.path, entry.sha))
+                .collect())
+        })
     }
 
     fn gitea_file(
@@ -1644,10 +1709,12 @@ impl ObsGateway for GeectlObsGateway<'_> {
         branch: &str,
         path: &str,
     ) -> Result<String, GeectlError> {
-        let Some(gitea) = self.gitea else {
-            return Err(missing_gitea_arm());
-        };
-        gitea.raw_file(owner, repo, path, Some(branch))
+        crate::error::guarded_geectl(|| {
+            let Some(gitea) = self.gitea else {
+                return Err(missing_gitea_arm());
+            };
+            gitea.raw_file(owner, repo, path, Some(branch))
+        })
     }
 
     fn maintenance_branch(
@@ -1656,10 +1723,12 @@ impl ObsGateway for GeectlObsGateway<'_> {
         options: &MaintenanceBranchOptions,
         dry_run: &DryRun,
     ) -> Result<Option<MaintenanceBranchResult>, GeectlError> {
-        let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
-        let result = self.obs.maintenance_branch(package, options, &geectl_dry);
-        dry_run.merge_plan(&geectl_dry.plan());
-        result
+        crate::error::guarded_geectl(|| {
+            let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
+            let result = self.obs.maintenance_branch(package, options, &geectl_dry);
+            dry_run.merge_plan(&geectl_dry.plan());
+            result
+        })
     }
 
     fn maintenance_branch_gitea(
@@ -1669,11 +1738,13 @@ impl ObsGateway for GeectlObsGateway<'_> {
         options: &GiteaMaintenanceBranchOptions,
         dry_run: &DryRun,
     ) -> Result<Option<GiteaMaintenanceBranchResult>, GeectlError> {
-        let gitea = self.gitea.ok_or_else(missing_gitea_arm)?;
-        let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
-        let result = gitea.maintenance_branch(self.obs, package, release, options, &geectl_dry);
-        dry_run.merge_plan(&geectl_dry.plan());
-        result
+        crate::error::guarded_geectl(|| {
+            let gitea = self.gitea.ok_or_else(missing_gitea_arm)?;
+            let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
+            let result = gitea.maintenance_branch(self.obs, package, release, options, &geectl_dry);
+            dry_run.merge_plan(&geectl_dry.plan());
+            result
+        })
     }
 
     fn file_change_devel(
@@ -1681,15 +1752,17 @@ impl ObsGateway for GeectlObsGateway<'_> {
         payload: &ChangeDevelPayload,
         dry_run: &DryRun,
     ) -> Result<Option<String>, GeectlError> {
-        let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
-        let filing = SrFiling::new(
-            self.obs,
-            &geectl_dry,
-            geectl::validators::ValidatorRegistry::new(),
-        );
-        let result = filing.file_change_devel(payload);
-        dry_run.merge_plan(&geectl_dry.plan());
-        result
+        crate::error::guarded_geectl(|| {
+            let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
+            let filing = SrFiling::new(
+                self.obs,
+                &geectl_dry,
+                geectl::validators::ValidatorRegistry::new(),
+            );
+            let result = filing.file_change_devel(payload);
+            dry_run.merge_plan(&geectl_dry.plan());
+            result
+        })
     }
 
     fn file_delete_request(
@@ -1697,15 +1770,17 @@ impl ObsGateway for GeectlObsGateway<'_> {
         payload: &DeletePayload,
         dry_run: &DryRun,
     ) -> Result<Option<String>, GeectlError> {
-        let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
-        let filing = SrFiling::new(
-            self.obs,
-            &geectl_dry,
-            geectl::validators::ValidatorRegistry::new(),
-        );
-        let result = filing.file_delete_request(payload);
-        dry_run.merge_plan(&geectl_dry.plan());
-        result
+        crate::error::guarded_geectl(|| {
+            let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
+            let filing = SrFiling::new(
+                self.obs,
+                &geectl_dry,
+                geectl::validators::ValidatorRegistry::new(),
+            );
+            let result = filing.file_delete_request(payload);
+            dry_run.merge_plan(&geectl_dry.plan());
+            result
+        })
     }
 }
 

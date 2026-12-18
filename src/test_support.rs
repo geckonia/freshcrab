@@ -3057,7 +3057,12 @@ pub struct FakeSource {
     show_error: Option<GeectlError>,
     diff_answers: Vec<(String, Result<String, GeectlError>)>,
     build_answers: Vec<(String, Result<BuildResults, GeectlError>)>,
+    /// `build_results` calls served, so a test pins when a
+    /// snapshot stops presenting after a noted rejection.
+    build_calls: std::cell::Cell<u32>,
     maintainers_answers: Vec<(String, Result<Vec<NamedRole>, GeectlError>)>,
+    /// `maintainers` calls served, same pin as `build_calls`.
+    maintainers_calls: std::cell::Cell<u32>,
     project_maintainers_answers: Vec<(String, Result<Vec<NamedRole>, GeectlError>)>,
     comments_answers: Vec<(String, Vec<ReviewComment>)>,
     /// Canned comment-read errors, as (ref, error) pairs: a
@@ -3171,7 +3176,9 @@ impl FakeSource {
             show_error: None,
             diff_answers: Vec::new(),
             build_answers: Vec::new(),
+            build_calls: std::cell::Cell::new(0),
             maintainers_answers: Vec::new(),
+            maintainers_calls: std::cell::Cell::new(0),
             project_maintainers_answers: Vec::new(),
             comments_answers: Vec::new(),
             comments_errors: Vec::new(),
@@ -3465,6 +3472,14 @@ impl FakeSource {
         self.list_files_calls.get()
     }
 
+    pub fn build_calls(&self) -> u32 {
+        self.build_calls.get()
+    }
+
+    pub fn maintainers_calls(&self) -> u32 {
+        self.maintainers_calls.get()
+    }
+
     pub fn source_file_calls(&self) -> u32 {
         self.source_file_calls.get()
     }
@@ -3624,6 +3639,7 @@ impl PullRequestSource for FakeSource {
     }
 
     fn build_results(&self, project: &str, package: &str) -> Result<BuildResults, GeectlError> {
+        self.build_calls.set(self.build_calls.get() + 1);
         let key = format!("{project}/{package}");
         for (stored, answer) in &self.build_answers {
             if *stored == key {
@@ -3640,6 +3656,7 @@ impl PullRequestSource for FakeSource {
     }
 
     fn maintainers(&self, project: &str, package: &str) -> Result<Vec<NamedRole>, GeectlError> {
+        self.maintainers_calls.set(self.maintainers_calls.get() + 1);
         let key = format!("{project}/{package}");
         for (stored, answer) in &self.maintainers_answers {
             if *stored == key {

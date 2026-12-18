@@ -284,6 +284,20 @@ impl WatchCoverage {
     }
 }
 
+/// The Repology state dir for a queue path: beside the queue
+/// file, so the daily limiter count and dump cache survive
+/// restarts. A bare queue file name (`queue.json`) has parent
+/// `""`, so the state dir is the working directory — beside
+/// the queue file. Only a path with no parent at all keeps
+/// the in-memory limiter and a disabled dump fallback. One
+/// derivation for the one-shot and daemon watchers, so the
+/// two can never drift on the bare-path case.
+pub fn repology_state_dir(queue_path: &str) -> Option<std::path::PathBuf> {
+    std::path::Path::new(queue_path)
+        .parent()
+        .map(|dir| dir.to_path_buf())
+}
+
 pub struct Watcher<'a> {
     http: &'a dyn HttpClient,
     repology: RepologyCollector<'a>,
@@ -894,6 +908,12 @@ impl<'a> Watcher<'a> {
         let mut lost_warnings: Vec<(String, String, Vec<String>)> = Vec::new();
         let sweep = DistrowatchSweep::default();
         for package in packages {
+            // A noted auth rejection stops the sweep: every
+            // remaining package would present the same
+            // rejected credential to Factory.
+            if crate::error::auth_rejection_noted() {
+                break;
+            }
             // A skip never probes the package: no Factory read, no
             // collector calls — and the note carries the reason, so
             // the skip is visible in the feed, never a silent drop.
@@ -940,6 +960,7 @@ impl<'a> Watcher<'a> {
                     // never reads Complete with zero entries.
                     let confirm_failed = check.confirm_error.is_some();
                     if let Some(error) = &check.confirm_error {
+                        crate::error::note_possible_auth_rejection(error);
                         warnings.push(format!(
                             "WARNING: upstream confirm failed for {package}: {error}"
                         ));
@@ -967,6 +988,7 @@ impl<'a> Watcher<'a> {
                                 sources.push((outcome.name.to_string(), SourceState::Ok));
                             }
                             CollectorRead::Lost(error) => {
+                                crate::error::note_possible_auth_rejection(&error.to_string());
                                 sources.push((outcome.name.to_string(), SourceState::Lost));
                                 lost.push(outcome.name.to_string());
                                 if !lost_sources.iter().any(|name| name == outcome.name) {
@@ -1008,6 +1030,7 @@ impl<'a> Watcher<'a> {
                     });
                 }
                 Err(e) => {
+                    crate::error::note_possible_auth_rejection(&e.to_string());
                     eprintln!("warning: check failed for {package}: {e}; skipping");
                     failed.push(package.to_string());
                 }
@@ -1387,6 +1410,22 @@ mod tests {
 
     fn dry() -> &'static DryRun {
         Box::leak(Box::new(DryRun::new(true)))
+    }
+
+    #[test]
+    fn repology_state_dir_bare_queue_path_is_cwd() {
+        // Parity between the one-shot and daemon watchers: a
+        // bare `queue.json` keeps its Repology state beside it
+        // (the working directory), never in-memory only.
+        assert_eq!(
+            repology_state_dir("queue.json"),
+            Some(std::path::PathBuf::from(""))
+        );
+        assert_eq!(
+            repology_state_dir("state/queue.json"),
+            Some(std::path::PathBuf::from("state"))
+        );
+        assert_eq!(repology_state_dir("/"), None);
     }
 
     #[test]

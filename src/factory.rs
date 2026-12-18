@@ -59,14 +59,14 @@ impl<'a> FactoryClient<'a> {
     /// Return the raw spec text for `package` on Factory.
     pub fn get_spec(&self, package: &str) -> Result<String, GeectlError> {
         let file = format!("{package}.spec");
-        self.obs.cat(FACTORY_PROJECT, package, &file, None)
+        crate::error::guarded_geectl(|| self.obs.cat(FACTORY_PROJECT, package, &file, None))
     }
 
     /// Return the raw `_service` file for `package` on Factory.
     /// The watcher reads it only as the `_service` obs_scm fallback,
     /// when the spec's `URL:` / `Source0:` resolve to no upstream.
     pub fn get_service(&self, package: &str) -> Result<String, GeectlError> {
-        self.obs.cat(FACTORY_PROJECT, package, "_service", None)
+        crate::error::guarded_geectl(|| self.obs.cat(FACTORY_PROJECT, package, "_service", None))
     }
 
     /// Return the Factory Version of `package`, or None.
@@ -76,7 +76,7 @@ impl<'a> FactoryClient<'a> {
 
     /// Return the list of package names on Factory.
     pub fn list_packages(&self) -> Result<Vec<String>, GeectlError> {
-        self.obs.list_packages(FACTORY_PROJECT)
+        crate::error::guarded_geectl(|| self.obs.list_packages(FACTORY_PROJECT))
     }
 }
 

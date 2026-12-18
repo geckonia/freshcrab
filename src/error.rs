@@ -25,6 +25,143 @@
 //! any loss reads Partial, never Complete.
 //!
 
+/// Marker phrase in run-level auth-rejection messages
+/// (dispatcher collect/dispatch aborts). The daemon's auth
+/// circuit breaker classifies pipeline failures by it; the
+/// phrase lives here once so producers and the classifier
+/// cannot drift apart.
+pub const AUTH_REJECTED_MARKER: &str = "authentication rejected";
+
+/// Marker prefix of `GateError::Auth`'s display (discovery.rs).
+/// Single-sourced here for the same reason as
+/// [`AUTH_REJECTED_MARKER`].
+pub const GATE_AUTH_MARKER: &str = "dispatch gate auth error";
+
+/// Marker phrase of the Bugzilla keyed-read auth rejection
+/// (sources/bugwarden.rs). Single-sourced here for the same
+/// reason as [`AUTH_REJECTED_MARKER`].
+pub const BUGZILLA_AUTH_MARKER: &str = "bugzilla rejected the API key";
+
+/// The run-level auth-rejection error text for `reason`, built
+/// from [`AUTH_REJECTED_MARKER`] so every producer spells the
+/// phrase the classifier reads, exactly once.
+pub fn auth_rejected_error(reason: &str) -> String {
+    format!("{AUTH_REJECTED_MARKER}: {reason}")
+}
+
+thread_local! {
+    /// Auth rejection noted by a stage that swallows its error
+    /// into a log line, drained by the daemon cycle to trip the
+    /// circuit breaker. Thread-local: the daemon cycle is
+    /// single-threaded, and stages run on it.
+    static NOTED_AUTH_REJECTION: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Note a swallowed stage error if it classifies as an auth
+/// rejection (see [`auth_rejection_reason`]).
+pub fn note_possible_auth_rejection(message: &str) {
+    if let Some(reason) = auth_rejection_reason(message) {
+        note_auth_rejection(reason);
+    }
+}
+
+/// Note an auth rejection whose kind is already known typed at
+/// the presentation site (a geectl `AuthFailed`, a source
+/// `AuthRejected`): no text classification, the kind decided.
+pub fn note_auth_rejection(reason: String) {
+    NOTED_AUTH_REJECTION.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(reason);
+        }
+    });
+}
+
+/// Note a geectl error when its kind is an auth failure.
+pub fn note_geectl_auth_rejection(error: &geectl::error::GeectlError) {
+    if error.kind() == geectl::error::ErrorKind::AuthFailed {
+        note_auth_rejection(error.to_string());
+    }
+}
+
+/// Whether an auth rejection is noted and not yet drained:
+/// per-item loops check this at their head and break, so a
+/// rejected credential is presented once, not per record.
+pub fn auth_rejection_noted() -> bool {
+    NOTED_AUTH_REJECTION.with(|slot| slot.borrow().is_some())
+}
+
+/// The refusal a credential-presenting call answers with once
+/// a rejection is noted: the credential is not presented again
+/// this cycle, so no sequence of calls can repeat a rejected
+/// presentation within an item.
+pub fn auth_guard_error() -> geectl::error::GeectlError {
+    geectl::error::GeectlError::new(
+        geectl::error::ErrorKind::AuthFailed,
+        auth_rejected_error("credentials already rejected this cycle; not presenting them again"),
+    )
+}
+
+/// Refuse when a rejection is already noted, for a call site
+/// that cannot wrap its result (an `Option` answer, a filing
+/// error): the credential is not presented again this cycle.
+pub fn auth_guard() -> Result<(), geectl::error::GeectlError> {
+    if auth_rejection_noted() {
+        Err(auth_guard_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// Run one credential-presenting geectl call under the auth
+/// guard: refused without presenting when a rejection is
+/// already noted, and an `AuthFailed` answer is noted at the
+/// presentation site so every later call in the sequence is
+/// refused the same way. The shared layer every production
+/// gateway/source call goes through, so a caller that swallows
+/// the error cannot present the credential again by accident.
+pub fn guarded_geectl<T>(
+    call: impl FnOnce() -> Result<T, geectl::error::GeectlError>,
+) -> Result<T, geectl::error::GeectlError> {
+    if auth_rejection_noted() {
+        return Err(auth_guard_error());
+    }
+    let result = call();
+    if let Err(error) = &result {
+        note_geectl_auth_rejection(error);
+    }
+    result
+}
+
+/// Drain a noted auth rejection, if any.
+pub fn take_auth_rejection() -> Option<String> {
+    NOTED_AUTH_REJECTION.with(|slot| slot.borrow_mut().take())
+}
+
+/// Classify a stage error message as an auth rejection, for
+/// stages that swallow errors into logs/reports (their error
+/// kinds are lost by then). The markers are the phrases our own
+/// layers and geectl's `AuthFailed` display produce; a match
+/// trips the daemon's auth circuit breaker.
+pub fn auth_rejection_reason(message: &str) -> Option<String> {
+    const MARKERS: [&str; 9] = [
+        AUTH_REJECTED_MARKER,
+        GATE_AUTH_MARKER,
+        "authentication failed",
+        "http status: 401",
+        "auth rejected",
+        "token rejected",
+        "rejected the credentials",
+        "Permission denied (publickey",
+        BUGZILLA_AUTH_MARKER,
+    ];
+    MARKERS
+        .iter()
+        .any(|marker| message.contains(marker))
+        .then(|| message.to_string())
+}
+
 use crate::http::HttpError;
 use crate::queue::QueueError;
 use crate::review_queue::ReviewQueueError;
@@ -429,5 +566,83 @@ mod tests {
             map_search_error(status_less),
             SourceError::WrongResponse(_)
         ));
+    }
+}
+
+#[cfg(test)]
+mod auth_marker_tests {
+    use super::auth_rejection_reason;
+
+    #[test]
+    fn auth_rejection_reason_classifies_known_phrases() {
+        // One case per producer shape: dispatcher/pipeline
+        // marker, gate marker, geectl AuthFailed display, the
+        // recorded HTTP status, source/token/jira phrasings,
+        // SSH publickey, and the Bugzilla keyed read.
+        for message in [
+            "OBS authentication rejected (x)",
+            "authentication rejected: x",
+            "dispatch gate auth error: x",
+            "authentication failed: x",
+            "http status: 401",
+            "source auth rejected: x",
+            "github token rejected",
+            "geectl search failed (AuthFailed): the forge rejected the credentials",
+            "Permission denied (publickey).",
+            "source auth rejected: bugzilla rejected the API key",
+        ] {
+            assert!(
+                auth_rejection_reason(message).is_some(),
+                "not classified: {message}"
+            );
+        }
+        assert!(auth_rejection_reason("connection refused").is_none());
+        assert!(auth_rejection_reason("cannot list maintained packages").is_none());
+    }
+
+    #[test]
+    fn guarded_geectl_refuses_after_noted_rejection_without_presenting() {
+        // The shared guard behind the production gateway/source
+        // methods: an AuthFailed answer is noted at the site,
+        // and the next call in the sequence is refused without
+        // presenting — the acting mid-record shape.
+        let _ = super::take_auth_rejection();
+        let calls = std::cell::Cell::new(0);
+        let first: Result<(), geectl::error::GeectlError> = super::guarded_geectl(|| {
+            calls.set(calls.get() + 1);
+            Err(geectl::error::GeectlError::new(
+                geectl::error::ErrorKind::AuthFailed,
+                "unauthorized",
+            ))
+        });
+        assert_eq!(
+            first.unwrap_err().kind(),
+            geectl::error::ErrorKind::AuthFailed
+        );
+        assert!(super::auth_rejection_noted());
+        let second: Result<(), geectl::error::GeectlError> = super::guarded_geectl(|| {
+            calls.set(calls.get() + 1);
+            Ok(())
+        });
+        assert_eq!(
+            second.unwrap_err().kind(),
+            geectl::error::ErrorKind::AuthFailed
+        );
+        assert_eq!(calls.get(), 1, "the rejected credential presented once");
+        let _ = super::take_auth_rejection();
+    }
+
+    #[test]
+    fn noted_auth_rejection_peeks_and_drains() {
+        let _ = super::take_auth_rejection();
+        assert!(!super::auth_rejection_noted());
+        super::note_possible_auth_rejection("connection refused");
+        assert!(!super::auth_rejection_noted());
+        super::note_auth_rejection("typed".to_string());
+        assert!(super::auth_rejection_noted());
+        // First note wins; the drain clears the slot.
+        super::note_auth_rejection("second".to_string());
+        assert_eq!(super::take_auth_rejection().as_deref(), Some("typed"));
+        assert!(!super::auth_rejection_noted());
     }
 }

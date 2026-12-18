@@ -607,6 +607,17 @@ pub trait HttpClient {
 
     fn get(&self, url: &str) -> Result<String, HttpError>;
 
+    /// A GET whose URL itself carries the credential (the
+    /// Bugzilla API key travels as a query parameter): a 401 is
+    /// an auth rejection and a 403 a forbidden, like the other
+    /// credentialed calls — never the unauthenticated read's
+    /// plain failure, which would hide a rejected key as a down
+    /// forge. The default delegates to `get` (fakes without an
+    /// auth model); real clients map the status typed.
+    fn get_keyed(&self, url: &str) -> Result<String, HttpError> {
+        self.get(url)
+    }
+
     /// Stream a GET body without loading it into memory: the
     /// Repology database dump is ~2.6 GB compressed and is parsed
     /// in a stream, so it must never pass through `get` (which
@@ -957,6 +968,18 @@ impl HttpClient for UreqClient {
             .header("User-Agent", USER_AGENT)
             .call()
             .map_err(map_ureq_error)?;
+        resp.body_mut()
+            .read_to_string()
+            .map_err(map_body_read_error)
+    }
+
+    fn get_keyed(&self, url: &str) -> Result<String, HttpError> {
+        let mut resp = self
+            .agent
+            .get(url)
+            .header("User-Agent", USER_AGENT)
+            .call()
+            .map_err(map_ureq_auth_error)?;
         resp.body_mut()
             .read_to_string()
             .map_err(map_body_read_error)
@@ -1394,6 +1417,12 @@ impl HttpClient for FakeHttpClient {
         self.stall_if_stalled(url);
         self.gets.lock().unwrap().push(url.to_string());
         canned(&self.responses, url, "no canned response", false)
+    }
+
+    fn get_keyed(&self, url: &str) -> Result<String, HttpError> {
+        self.stall_if_stalled(url);
+        self.gets.lock().unwrap().push(url.to_string());
+        canned(&self.responses, url, "no canned response", true)
     }
 
     fn get_stream(&self, url: &str, range_from: Option<u64>) -> Result<StreamedGet, HttpError> {

@@ -351,6 +351,9 @@ fn run_direct_filings(
         })
         .collect();
     for (package, instance, filing) in pending {
+        if crate::error::auth_rejection_noted() {
+            break;
+        }
         let Some(entry) = queue
             .entries()
             .iter()
@@ -2248,6 +2251,13 @@ fn run_forward_evaluations(
         }
     }
     for candidate in candidates {
+        // A rejection noted before or during this leg stops it:
+        // evaluating the next candidate would present the same
+        // rejected credential again. The note stays for the
+        // pipeline/daemon to trip the breaker on.
+        if crate::error::auth_rejection_noted() {
+            break;
+        }
         // A testing-held forward — or one whose hold was refused
         // for a missing fingerprint — stays held on a later
         // live run until a human approves the exact forward:
@@ -10415,6 +10425,36 @@ mod tests {
             report.forwards_evaluated, 1,
             "the production instance evaluates its forward"
         );
+    }
+
+    #[test]
+    fn forward_evaluation_stops_when_auth_already_rejected() {
+        // A rejection noted before the forward leg (dispatcher
+        // or direct filings) stops it: no candidate is
+        // evaluated with the rejected credential.
+        let _ = crate::error::take_auth_rejection();
+        crate::error::note_auth_rejection("rejected".to_string());
+        let dry = live();
+        let mut queue = test_queue();
+        queue.reviews_mut().push(forward_record());
+        let gateway = forward_gateway();
+        let mut report = SubmitterReport::default();
+        run_forward_evaluations(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            None,
+            &dry,
+            false,
+            &mut report,
+        )
+        .unwrap();
+        assert_eq!(report.forwards_evaluated, 0);
+        assert!(
+            crate::error::auth_rejection_noted(),
+            "the note survives for the pipeline/daemon to trip on"
+        );
+        let _ = crate::error::take_auth_rejection();
     }
 
     #[test]
