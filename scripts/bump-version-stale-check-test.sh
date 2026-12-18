@@ -5,12 +5,15 @@
 # release version and every manifest inherits it, so a bump moves
 # that one line, the lock entries and the man-page version. The docs
 # name the published image with the placeholder tag
-# `ghcr.io/geckonia/freshcrab:vX.Y.Z`, never a concrete copy. The
-# published image tag `ghcr.io/geckonia/freshcrab:v<old>` is exempt
-# from the stale check only as an exact reference; a suffixed tag, a
-# second stale occurrence on the same line, and a binary hit still
-# fail the check (fail-closed), while two or three exact tags on one
-# line pass. A fail case must show the diagnostic for the branch it
+# `ghcr.io/geckonia/freshcrab:vX.Y.Z`, never a concrete copy. There
+# is no image-tag exception in the stale check: a concrete tag on a
+# release surface fails at any age — equal to the old version, older
+# than it (the lag the exception hid), or ahead of it — as do a
+# suffixed tag, a second stale occurrence on the same line, and a
+# binary hit (fail-closed). The old-version grep is scoped to the
+# release surfaces, so an unrelated version string that merely
+# equals this repo's in source, tests, .github/ or a Dockerfile tool
+# pin passes. A fail case must show the diagnostic for the branch it
 # pins — the binary case requires the binary-specific one, so a
 # generic stale rejection cannot count as its success — and a passing
 # bump must move the workspace line, the lock entries and the
@@ -147,6 +150,14 @@ plant() {
   local dir="$1" msg="$2"
   (cd "$dir" && git add -A \
     && git -c user.name=test -c user.email=test@example.com commit -qm "$msg")
+}
+
+# image_tag VERSION — the concrete published image reference for a
+# version, assembled rather than written out: this file lives on a
+# release surface (scripts/) that the real bump greps for concrete
+# tags, so a literal tag here would fail every real bump.
+image_tag() {
+  printf 'ghcr.io/geckonia/freshcrab:v%s' "$1"
 }
 
 # run_case NAME EXPECT DIR [DIAG] — run the real bump to 9.9.10 in the
@@ -355,17 +366,16 @@ printf 'pinned at 9.9.7\n' > "$dir/notes.md"
 plant "$dir" "lock lags with stale reference"
 run_case "stale lock-old reference fails" fail "$dir" "old version 9.9.7 still appears in"
 
-# The docs image-tag exception applies per old: an exact tag for the
-# lagging lock entry's version in the docs passes, like the
-# workspace version's would.
+# There is no docs image-tag exception, per old or otherwise: an
+# exact tag for the lagging lock entry's version in the docs is a
+# stale copy and fails, like the workspace version's would.
 dir="${TMP}/lock-lags-doc-tag"
 make_fixture "$dir"
 sed -i.bak '/^name = "freshcrab-api"$/{n;s/^version = "9.9.9"/version = "9.9.8"/;}' "$dir/Cargo.lock"
 rm -f "$dir/Cargo.lock.bak"
-printf 'podman pull ghcr.io/geckonia/freshcrab:v9.9.8\n' >> "$dir/README.md"
+printf 'podman pull %s\n' "$(image_tag 9.9.8)" >> "$dir/README.md"
 plant "$dir" "lock lags with docs tag"
-run_case "docs tag for lock old passes" pass "$dir"
-assert_bumped "$dir"
+run_case "docs tag for lock old fails" fail "$dir" "old version 9.9.8 still appears in"
 
 # A member carrying a literal version instead of inheriting fails
 # closed in the workspace check and the bump, before any edit: the
@@ -403,77 +413,106 @@ rm -f "$dir/Cargo.toml.bak"
 plant "$dir" "workspace version removed"
 run_case "missing workspace version fails" fail "$dir" "no single X.Y.Z [workspace.package] version found in Cargo.toml"
 
-# A suffixed tag is not the published tag: the stale check matched it
-# before the exception, and the exception must not strip its prefix.
+# A suffixed tag is a concrete tag with a suffix: the stale check
+# matches the old version inside it and refuses it.
 dir="${TMP}/suffixed-rc"
 make_fixture "$dir"
-printf 'podman pull ghcr.io/geckonia/freshcrab:v9.9.9-rc1\n' > "$dir/README.md"
+printf 'podman pull %s-rc1\n' "$(image_tag 9.9.9)" > "$dir/README.md"
 plant "$dir" "suffixed tag"
 run_case "suffixed -rc1 tag fails" fail "$dir"
 
 dir="${TMP}/suffixed-extra"
 make_fixture "$dir"
-printf 'podman pull ghcr.io/geckonia/freshcrab:v9.9.9_extra\n' > "$dir/README.md"
+printf 'podman pull %s_extra\n' "$(image_tag 9.9.9)" > "$dir/README.md"
 plant "$dir" "suffixed tag"
 run_case "suffixed _extra tag fails" fail "$dir"
 
 # A suffixed tag followed by a space and command continuation still
-# fails: the exception's mid-line form strips only an exact tag, so
-# the suffix keeps the line stale even where the tag is not at EOL.
+# fails, even where the tag is not at EOL.
 dir="${TMP}/suffixed-continuation"
 make_fixture "$dir"
-printf '  ghcr.io/geckonia/freshcrab:v9.9.9-rc1 \\\n    --some-flag\n' > "$dir/README.md"
+printf '  %s-rc1 \\\n    --some-flag\n' "$(image_tag 9.9.9)" > "$dir/README.md"
 plant "$dir" "suffixed tag with continuation"
 run_case "suffixed -rc1 tag with continuation fails" fail "$dir"
 
-# A line with the exact tag AND a second stale occurrence still fails:
-# the exception removes only the tag, the remainder is re-tested.
+# A line with the exact tag AND a second stale occurrence fails.
 dir="${TMP}/mixed-line"
 make_fixture "$dir"
-printf 'podman pull ghcr.io/geckonia/freshcrab:v9.9.9 # pinned at 9.9.9\n' > "$dir/README.md"
+printf 'podman pull %s # pinned at 9.9.9\n' "$(image_tag 9.9.9)" > "$dir/README.md"
 plant "$dir" "mixed line"
 run_case "mixed line fails" fail "$dir"
 
-# Two exact tags on one line, separated by a single space and with
-# trailing text after the second, still pass: the mid-line strip
-# consumes the character after the tag, which is also the left
-# boundary of the next tag, so a single pass leaves the second tag
-# behind (and with three tags, the middle one).
+# Two or three exact tags on one line fail like one: there is no
+# exception left to strip them, however they are separated.
 dir="${TMP}/two-tags-one-line"
 make_fixture "$dir"
-printf 'podman pull ghcr.io/geckonia/freshcrab:v9.9.9 ghcr.io/geckonia/freshcrab:v9.9.9 # trailing\n' > "$dir/README.md"
+printf 'podman pull %s %s # trailing\n' "$(image_tag 9.9.9)" "$(image_tag 9.9.9)" > "$dir/README.md"
 plant "$dir" "two tags one line"
-run_case "two exact tags on one line pass" pass "$dir"
+run_case "two exact tags on one line fail" fail "$dir"
 
 dir="${TMP}/three-tags-one-line"
 make_fixture "$dir"
-printf 'podman pull ghcr.io/geckonia/freshcrab:v9.9.9 ghcr.io/geckonia/freshcrab:v9.9.9 ghcr.io/geckonia/freshcrab:v9.9.9 # trailing\n' > "$dir/README.md"
+printf 'podman pull %s %s %s # trailing\n' "$(image_tag 9.9.9)" "$(image_tag 9.9.9)" "$(image_tag 9.9.9)" > "$dir/README.md"
 plant "$dir" "three tags one line"
-run_case "three exact tags on one line pass" pass "$dir"
+run_case "three exact tags on one line fail" fail "$dir"
+
+# An exact tag for the old version in the docs fails: the placeholder
+# is the only tag form the docs may carry.
+dir="${TMP}/exact-tag"
+make_fixture "$dir"
+printf 'podman pull %s\n' "$(image_tag 9.9.9)" > "$dir/README.md"
+plant "$dir" "exact tag"
+run_case "exact tag fails" fail "$dir"
+
+# A concrete tag older than the old version fails too. This is the
+# lag that rotted unnoticed: the docs pinned a tag two releases
+# behind the tree, and a grep for the old version alone never saw
+# it. The concrete-tag check refuses it at any age, so the
+# diagnostic is the tag one, not the old-version one.
+dir="${TMP}/older-tag"
+make_fixture "$dir"
+printf 'podman pull %s\n' "$(image_tag 9.9.7)" > "$dir/README.md"
+plant "$dir" "older tag"
+run_case "older-than-old tag fails" fail "$dir" "concrete freshcrab image tag still appears in"
+
+# A concrete tag ahead of the old version is still a pinned copy.
+dir="${TMP}/newer-tag"
+make_fixture "$dir"
+printf 'podman pull %s\n' "$(image_tag 9.9.11)" > "$dir/docs/runbook.md"
+plant "$dir" "newer tag"
+run_case "newer-than-old tag fails" fail "$dir" "concrete freshcrab image tag still appears in"
+
+# A concrete tag in a workflow or the Dockerfile is a pinned copy of
+# this repo's version too, even though unrelated versions there are
+# not grepped for the old version.
+dir="${TMP}/workflow-tag"
+make_fixture "$dir"
+mkdir -p "$dir/.github/workflows"
+printf 'image: %s\n' "$(image_tag 9.9.7)" > "$dir/.github/workflows/example.yml"
+plant "$dir" "workflow tag"
+run_case "concrete tag in a workflow fails" fail "$dir" "concrete freshcrab image tag still appears in"
 
 # A binary file carrying the old version fails closed: git grep
 # reports only `Binary file ... matches`, with no line to filter.
 dir="${TMP}/binary-hit"
 make_fixture "$dir"
-mkdir -p "$dir/assets"
-printf 'freshcrab 9.9.9\x00binary\n' > "$dir/assets/blob.bin"
+mkdir -p "$dir/docs/assets"
+printf 'freshcrab 9.9.9\x00binary\n' > "$dir/docs/assets/blob.bin"
 plant "$dir" "binary hit"
 run_case "binary hit fails" fail "$dir" "old version 9.9.9 still appears in a binary file:"
 
-# An exact tag in a script still fails: the exception applies only
-# to README.md and docs/runbook.md, not to any other tracked file.
+# An exact tag in a script fails: scripts/ is a release surface.
 dir="${TMP}/script-tag"
 make_fixture "$dir"
-printf 'podman pull ghcr.io/geckonia/freshcrab:v9.9.9\n' > "$dir/scripts/deploy.sh"
+printf 'podman pull %s\n' "$(image_tag 9.9.9)" > "$dir/scripts/deploy.sh"
 plant "$dir" "script tag"
 run_case "exact tag in a script fails" fail "$dir"
 
-# A different registry that merely ends in ghcr.io is not the
-# published tag: the exception requires a left boundary on the
-# registry, so the runbook line still fails.
+# A different registry that merely ends in ghcr.io still carries the
+# old version on a release surface, so the runbook line fails.
 dir="${TMP}/other-registry"
 make_fixture "$dir"
-printf 'podman pull otherghcr.io/geckonia/freshcrab:v9.9.9\n' > "$dir/docs/runbook.md"
+printf 'podman pull other%s\n' "$(image_tag 9.9.9)" > "$dir/docs/runbook.md"
 plant "$dir" "other registry"
 run_case "otherghcr.io tag fails" fail "$dir"
 
@@ -483,6 +522,23 @@ make_fixture "$dir"
 printf 'The 9.9.9 release is out.\n' >> "$dir/README.md"
 plant "$dir" "plain stale"
 run_case "plain stale occurrence fails" fail "$dir"
+
+# An unrelated version string that merely equals this repo's passes:
+# source, tests, .github/ and a Dockerfile tool pin are not release
+# surfaces, so the scoped grep never sees their 9.9.9. A repo-wide
+# grep would fail this bump on strings that are not copies of this
+# version at all.
+dir="${TMP}/unrelated-equal"
+make_fixture "$dir"
+mkdir -p "$dir/src" "$dir/tests" "$dir/.github/workflows" "$dir/crates/freshcrab-api/tests"
+printf 'pub const TOOL: &str = "9.9.9";\n' > "$dir/src/example.rs"
+printf 'fixture version 9.9.9\n' > "$dir/tests/example.txt"
+printf 'fixture version 9.9.9\n' > "$dir/crates/freshcrab-api/tests/example.txt"
+printf 'uses: example/action@v9.9.9\n' > "$dir/.github/workflows/example.yml"
+printf 'ARG TOOL_VERSION=9.9.9\n' > "$dir/Dockerfile"
+plant "$dir" "unrelated equal versions"
+run_case "unrelated equal versions pass" pass "$dir"
+assert_bumped "$dir"
 
 if [ "${failures}" -ne 0 ]; then
   echo "bump-version stale-check tests failed" >&2
