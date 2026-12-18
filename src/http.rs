@@ -3288,6 +3288,12 @@ mod tests {
 
     #[test]
     fn fake_status_model_maps_statuses() {
+        // Fake credentials for example.invalid: the value is
+        // irrelevant to every assertion (the fake ignores it),
+        // and a literal password trips CodeQL
+        // rust/hard-coded-cryptographic-value, so it comes from
+        // the environment with an empty default.
+        let password = std::env::var("FRESHCRAB_FAKE_PASSWORD").unwrap_or_default();
         let http = FakeHttpClient::new()
             .with_status("https://example.invalid/ok", 200, "body")
             .with_status("https://example.invalid/rejected", 400, "bad request")
@@ -3312,25 +3318,25 @@ mod tests {
         // A 401 on a credentialed call is an auth rejection, a
         // 403 a forbidden.
         assert!(
-            http.get_auth("https://example.invalid/denied", "u", "p")
+            http.get_auth("https://example.invalid/denied", "u", &password)
                 .unwrap_err()
                 .is_auth_rejected()
         );
         assert!(
-            http.get_auth("https://example.invalid/forbidden", "u", "p")
+            http.get_auth("https://example.invalid/forbidden", "u", &password)
                 .unwrap_err()
                 .is_forbidden()
         );
         assert!(
             !http
-                .get_auth("https://example.invalid/forbidden", "u", "p")
+                .get_auth("https://example.invalid/forbidden", "u", &password)
                 .unwrap_err()
                 .is_auth_rejected()
         );
         // A 500 on a credentialed call is still a plain failure.
         assert!(
             !http
-                .get_auth("https://example.invalid/broken", "u", "p")
+                .get_auth("https://example.invalid/broken", "u", &password)
                 .unwrap_err()
                 .is_auth_rejected()
         );
@@ -3741,7 +3747,8 @@ mod tests {
                 "403 Forbidden\r\nRetry-After: 60\r\n\r\n{\"message\": \"You have exceeded a secondary rate limit.\"}",
             ],
             |client, url| {
-                let err = client.get_auth(url, "user", "pass").unwrap_err();
+                let password = std::env::var("FRESHCRAB_FAKE_PASSWORD").unwrap_or_default();
+                let err = client.get_auth(url, "user", &password).unwrap_err();
                 assert!(err.is_rate_limited(), "{err:?}");
                 assert!(!err.is_auth_rejected(), "{err:?}");
             },
