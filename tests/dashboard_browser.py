@@ -1,4 +1,4 @@
-"""Run via uv run --with playwright cargo test --lib dashboard_browser -- --ignored."""
+"""uv run --with playwright cargo test -p freshcrab-ui --test webui dashboard_browser -- --ignored"""
 
 import json
 import os
@@ -57,6 +57,42 @@ def load(page, html, query, payload):
         assert not errors, errors
 
     return tick, requests
+
+
+def check_update_form(browser, fixtures, width):
+    page = browser.new_page(viewport={"width": width, "height": 720})
+    load(page, fixtures / "index.html", "?q=pkg&page=1", lambda: "fail")
+    calls = []
+    responses = [(202, "queued"), (200, "already pending"), (429, "retry later")]
+
+    def respond(route):
+        request = route.request
+        code, message = responses[len(calls)]
+        calls.append(
+            (request.method, request.headers["content-type"], request.post_data_json)
+        )
+        route.fulfill(status=code, json={"id": 42, "status": message})
+
+    page.route("http://fixture/api/update-check", respond)
+    form = page.locator("#update-check")
+    package = form.locator("[name=package]")
+    package.fill("curl")
+    button = form.locator("button")
+    bounds = button.bounding_box()
+    assert bounds["height"] >= 44 and bounds["x"] + bounds["width"] <= width
+    for code, message in responses:
+        form.evaluate("f => { f.requestSubmit(); f.requestSubmit() }")
+        suffix = ". Refresh for results." if code < 400 else ""
+        expect(page.locator("#check-status")).to_have_text(f"#42 · {message}{suffix}")
+        expect(button).to_be_enabled()
+    expect(package).to_be_focused()
+    body = {
+        "package": "curl",
+        "instance": "obs/https/api.opensuse.org",
+        "target": "factory",
+    }
+    assert calls == [("POST", "application/json", body)] * 3
+    page.close()
 
 
 def check(browser, fixtures):
@@ -461,6 +497,8 @@ if __name__ == "__main__":
             for label in ("Previous", "Next"):
                 check_pager(chromium, fixtures, case, label)
         check(chromium, fixtures)
+        for width in (375, 1280):
+            check_update_form(chromium, fixtures, width)
         check_tabs(chromium, fixtures)
         check_reorder(chromium, fixtures, 1280, 1, "a")
         check_reorder(chromium, fixtures, 360, 1, "summary")

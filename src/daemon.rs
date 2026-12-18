@@ -413,6 +413,10 @@ pub fn auth_breaker_state_path(queue_path: &str) -> std::path::PathBuf {
 /// client would re-present the old rejected credential and
 /// re-trip under the new fingerprint until restart.
 pub fn build_default_obs_client<'a>(geectl_http: &'a UreqClient) -> Result<ObsClient<'a>, String> {
+    default_obs_binding(geectl_http).map(|(client, _)| client)
+}
+
+fn default_obs_binding(geectl_http: &UreqClient) -> Result<(ObsClient<'_>, String), String> {
     let file_config = geectl::config::load_config().map_err(|e| e.to_string())?;
     let effective = geectl::config::effective_config(&file_config).map_err(|e| e.to_string())?;
     let obs_url = effective
@@ -424,6 +428,7 @@ pub fn build_default_obs_client<'a>(geectl_http: &'a UreqClient) -> Result<ObsCl
         geectl::auth::EnvObsAuth::credentials_for_url(obs_url, obs_url, &file_config.instances)
             .map_err(|e| e.to_string())?;
     ObsClient::with_base_and_credentials(geectl_http, obs_url, credentials)
+        .map(|client| (client, obs_url.to_owned()))
         .map_err(|e| e.to_string())
 }
 
@@ -2087,6 +2092,18 @@ fn maybe_reload_queue(queue: &mut Queue, queue_clean: bool, dry_run: &DryRun) ->
     true
 }
 
+pub(crate) fn verified_check_instance(
+    config_current: bool,
+    bound_url: &str,
+    resolve: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    if !config_current {
+        return None;
+    }
+    let bound = crate::queue::checks::instance_key(bound_url)?;
+    resolve().filter(|current| *current == bound)
+}
+
 /// The effective dry-run mode for this cycle: the CLI/env override
 /// given at startup wins when one was given; otherwise the reloaded
 /// config's `dry_run` — an operator flipping `dry_run` in the
@@ -2228,6 +2245,7 @@ fn cycle(
     metrics: &Metrics,
     breaker: &mut AuthBreaker,
     fingerprint: u64,
+    requested: bool,
 ) -> (CycleOutcome, bool, Option<PollSummary>) {
     // The observer caps reload every cycle: a tightened cap
     // applies from this cycle's budget gate, not from the next
@@ -2262,6 +2280,16 @@ fn cycle(
             None,
         );
     }
+    if requested
+        && (!live
+            || queue.check_instance.is_none()
+            || !queue
+                .update_checks
+                .iter()
+                .any(|c| c.outcome == crate::queue::checks::Outcome::Pending))
+    {
+        return (CycleOutcome::Continue, queue_clean, None);
+    }
     match budget_headroom(observer) {
         Ok(BudgetDecision::Proceed(_)) => {}
         Ok(BudgetDecision::Throttled { reason }) => {
@@ -2290,6 +2318,36 @@ fn cycle(
             "auth circuit breaker open ({reason}): poll, pipeline and cleanup stopped until the credentials change or the {}s probe interval elapses",
             AUTH_BREAKER_PROBE_SECONDS
         );
+        return (CycleOutcome::Continue, queue_clean, None);
+    }
+    if requested {
+        // Only a scheduled poll can probe and clear a tripped breaker.
+        if breaker.is_tripped() {
+            return (CycleOutcome::Continue, queue_clean, None);
+        }
+        // A wake grants discovery only, never another dispatch or submission pass.
+        let pool_host = (!config.maintenance_gitea_host.is_empty())
+            .then_some(config.maintenance_gitea_host.as_str());
+        let selection = crate::pipeline::maintenance_gitea_client(geectl_http, pool_host);
+        if let Err(e) = crate::pipeline::discover_updates(
+            obs,
+            factory,
+            watcher,
+            config,
+            queue,
+            None,
+            dry_run,
+            crate::pipeline::Sweep::Requested,
+            selection.client.as_ref().map(|(_, client)| client),
+            selection.error.as_deref(),
+            &[],
+        ) {
+            if let Some(reason) = crate::error::auth_rejection_reason(&e) {
+                breaker.trip(now_unix(), fingerprint, reason);
+            }
+            eprintln!("requested discovery failed: {e}");
+            return (CycleOutcome::Continue, false, None);
+        }
         return (CycleOutcome::Continue, queue_clean, None);
     }
     // The cycle's stage timings start here: the budget gate
@@ -2513,6 +2571,7 @@ fn finish_cycle_without_obs_client(
         let mut queue = lock_queue(&api_state.queue);
         let observer = lock_observer(&api_state.observer);
         let reloaded = maybe_reload_queue(&mut queue, queue_clean, dry_run);
+        queue.check_instance = None;
         api_state.watch_cycle(&mut queue, reloaded);
         // The notification link line follows the reloaded
         // config, like a cycle that runs.
@@ -2663,6 +2722,8 @@ pub fn run_daemon(
     // (and a request never blocks on a cycle). The handle is
     // intentionally dropped: the thread is detached and serves
     // until the process exits.
+    let (wake, requests) = std::sync::mpsc::sync_channel(32);
+    queue.check_wake = Some(wake);
     let shared_queue = Arc::new(Mutex::new(queue));
     // The observer is shared with the API server thread
     // the same way: the thread snapshots the budget from the
@@ -2710,12 +2771,22 @@ pub fn run_daemon(
         now_unix(),
         credential_fingerprint(config_path),
     );
+    let mut requested = false;
+    let mut last_poll = std::time::Instant::now();
+    let mut interval = Duration::ZERO;
+    let mut config_current;
     loop {
         match load_config(config_path) {
-            Ok(reloaded) => current = reloaded,
-            Err(e) => eprintln!(
-                "cannot reload the config ({e}): keeping the last good config for this cycle"
-            ),
+            Ok(reloaded) => {
+                current = reloaded;
+                config_current = true;
+            }
+            Err(e) => {
+                config_current = false;
+                eprintln!(
+                    "cannot reload the config ({e}): keeping the last good config for this cycle"
+                );
+            }
         }
         // The dry-run mode follows the reloaded config unless the
         // CLI or env overrode it at startup: flipping `dry_run` in
@@ -2760,7 +2831,7 @@ pub fn run_daemon(
         // failure presents nothing; the cycle still finishes
         // (queue reload, finished publish, breaker save) instead
         // of leaving the dashboard showing it in progress.
-        let obs = match build_default_obs_client(geectl_http) {
+        let (obs, obs_url) = match default_obs_binding(geectl_http) {
             Ok(obs) => obs,
             Err(e) => {
                 eprintln!(
@@ -2775,7 +2846,12 @@ pub fn run_daemon(
                     &auth_breaker,
                     &breaker_path,
                 );
-                std::thread::sleep(Duration::from_secs(current.planner.poll_interval_seconds));
+                if requested {
+                    std::thread::sleep(interval.saturating_sub(last_poll.elapsed()));
+                    requested = false;
+                } else {
+                    std::thread::sleep(Duration::from_secs(current.planner.poll_interval_seconds));
+                }
                 continue;
             }
         };
@@ -2783,6 +2859,11 @@ pub fn run_daemon(
             let mut queue = lock_queue(&shared_queue);
             let mut observer = lock_observer(&shared_observer);
             let reloaded = maybe_reload_queue(&mut queue, queue_clean, dry_run);
+            queue.check_instance = verified_check_instance(
+                config_current,
+                &obs_url,
+                crate::queue::checks::current_instance,
+            );
             api_state.watch_cycle(&mut queue, reloaded);
             // The notification link line follows the reloaded config:
             // a base-URL change lands this cycle.
@@ -2811,6 +2892,7 @@ pub fn run_daemon(
                 &metrics,
                 &mut auth_breaker,
                 credential_fingerprint(config_path),
+                requested,
             );
             queue.on_progress = None;
             // Publish the cycle-end state before releasing the
@@ -2842,7 +2924,14 @@ pub fn run_daemon(
                 return ExitCode::from(1);
             }
         }
-        std::thread::sleep(Duration::from_secs(current.planner.poll_interval_seconds));
+        if !requested {
+            last_poll = std::time::Instant::now();
+            interval = Duration::from_secs(current.planner.poll_interval_seconds);
+        }
+        let remaining = interval.saturating_sub(last_poll.elapsed());
+        requested = !remaining.is_zero()
+            && requests.recv_timeout(remaining).is_ok()
+            && last_poll.elapsed() < interval;
     }
 }
 
@@ -3369,11 +3458,200 @@ mod tests {
             &Metrics::new(),
             &mut breaker,
             42,
+            false,
         );
         assert!(matches!(outcome, CycleOutcome::Continue), "{outcome:?}");
         assert!(clean);
         assert!(poll.is_none());
         assert!(breaker.is_tripped());
+    }
+
+    #[test]
+    fn update_check_rejection_trips_breaker_and_leaves_probe_for_poll() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let path = path.to_str().unwrap();
+        let mut queue = Queue::open(path).unwrap();
+        let instance = "obs/https/api.opensuse.org";
+        queue.check_instance = Some(instance.into());
+        for package in ["foo", "bar"] {
+            queue.request_check(instance, package.into(), 1).unwrap();
+        }
+        let mut observer = observer_in(dir.path(), 1_000_000, 1_000_000_000);
+        let config = Config {
+            watch_all_packages: true,
+            report_only: false,
+            dry_run: false,
+            observer: settings(1_000_000, 1_000_000_000),
+            ..Config::default()
+        };
+        let listing = "https://api.opensuse.org/source/openSUSE:Factory";
+        let fake = FakeHttpClient::new().with_status(listing, 401, "rejected");
+        let obs = obs_with_creds(&fake);
+        let factory = FactoryClient::new(&obs);
+        let dry = live();
+        let watcher = Watcher::new(&fake, factory, None, &dry);
+        let mut breaker = AuthBreaker::default();
+        for attempt in 0..3 {
+            if attempt == 2 {
+                breaker.trip(
+                    now_unix() - AUTH_BREAKER_PROBE_SECONDS,
+                    42,
+                    "expired".into(),
+                );
+            }
+            let (outcome, _, poll) = cycle(
+                &UreqClient::new(geectl::http::Timeout::default()).unwrap(),
+                &crate::http::UreqClient::new(),
+                &obs,
+                &factory,
+                &watcher,
+                &config,
+                &mut queue,
+                &mut observer,
+                path,
+                "",
+                &dry,
+                &Testing::new(false),
+                true,
+                &Metrics::new(),
+                &mut breaker,
+                42,
+                true,
+            );
+            assert!(matches!(outcome, CycleOutcome::Continue) && poll.is_none());
+            assert!(breaker.is_tripped());
+            assert_eq!(fake.authed_gets(), [listing]);
+            assert_eq!(
+                queue.update_checks[1].outcome,
+                crate::queue::checks::Outcome::Pending
+            );
+        }
+    }
+
+    #[test]
+    fn update_check_wake_preserves_scheduled_cycle_metrics() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let path = path.to_str().unwrap();
+        let mut queue = Queue::open(path).unwrap();
+        let instance = "obs/https/api.opensuse.org";
+        queue.check_instance = Some(instance.into());
+        queue.request_check(instance, "foo".into(), 1).unwrap();
+        let mut observer = observer_in(dir.path(), 1_000_000, 1_000_000_000);
+        let config = Config {
+            packages: vec!["bar".into()],
+            report_only: false,
+            dry_run: false,
+            observer: settings(1_000_000, 1_000_000_000),
+            ..Config::default()
+        };
+        let fake = FakeHttpClient::new();
+        let obs = obs_with_creds(&fake);
+        let factory = FactoryClient::new(&obs);
+        let dry = live();
+        let watcher = Watcher::new(&fake, factory, None, &dry);
+        let metrics = Metrics::new();
+        metrics.begin_cycle();
+        let now = now_unix();
+        metrics.record_observation(STAGE_SAVE, 75, now);
+        metrics.record_observation(STAGE_SAVE, 20, now);
+        metrics.record_observation(STAGE_CYCLE, 110, now);
+        let before = metrics.snapshot();
+        let summary = metrics.cycle_summary().unwrap();
+        let (outcome, clean, poll) = cycle(
+            &UreqClient::new(geectl::http::Timeout::default()).unwrap(),
+            &crate::http::UreqClient::new(),
+            &obs,
+            &factory,
+            &watcher,
+            &config,
+            &mut queue,
+            &mut observer,
+            path,
+            "",
+            &dry,
+            &Testing::new(false),
+            true,
+            &metrics,
+            &mut AuthBreaker::default(),
+            0,
+            true,
+        );
+        assert!(matches!(outcome, CycleOutcome::Continue) && clean && poll.is_none());
+        assert_eq!(
+            queue.update_checks[0].outcome,
+            crate::queue::checks::Outcome::OutsideScope
+        );
+        let after = metrics.snapshot();
+        assert_eq!(after.cycle, before.cycle);
+        assert_eq!(after.cycle_started_unix, before.cycle_started_unix);
+        assert_eq!(after.stages, before.stages);
+        assert_eq!(metrics.cycle_summary(), Some(summary));
+        assert_eq!(metrics.begin_cycle(), 2);
+        metrics.record_observation(STAGE_SAVE, 10, now);
+        metrics.record_observation(STAGE_CYCLE, 15, now);
+        assert_eq!(metrics.cycle_summary(), Some((15, STAGE_SAVE.into(), 10)));
+    }
+
+    #[test]
+    fn update_check_respects_pause_and_exhausted_budget_before_discovery() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let path = path.to_str().unwrap();
+        let mut queue = Queue::open(path).unwrap();
+        queue.check_instance = Some("obs/https/api.opensuse.org".into());
+        queue
+            .request_check("obs/https/api.opensuse.org", "foo".into(), 1)
+            .unwrap();
+        let mut observer = observer_in(dir.path(), 100, 1_000_000_000);
+        spend(&mut observer, 200);
+        let geectl_http = UreqClient::new(geectl::http::Timeout::default()).unwrap();
+        let http = crate::http::UreqClient::new();
+        let fake = FakeHttpClient::new();
+        let obs = obs_with_creds(&fake);
+        let factory = FactoryClient::new(&obs);
+        let dry = live();
+        let watcher = Watcher::new(&fake, factory, None, &dry);
+        for paused in [true, false] {
+            let config = Config {
+                kill_switch: paused,
+                report_only: false,
+                dry_run: false,
+                observer: settings(100, 1_000_000_000),
+                ..Config::default()
+            };
+            let (outcome, _, _) = cycle(
+                &geectl_http,
+                &http,
+                &obs,
+                &factory,
+                &watcher,
+                &config,
+                &mut queue,
+                &mut observer,
+                path,
+                "",
+                &dry,
+                &Testing::new(false),
+                true,
+                &Metrics::new(),
+                &mut AuthBreaker::default(),
+                0,
+                true,
+            );
+            assert!(matches!(
+                (paused, outcome),
+                (true, CycleOutcome::Paused) | (false, CycleOutcome::Stop(_))
+            ));
+            assert_eq!(
+                queue.update_checks[0].outcome,
+                crate::queue::checks::Outcome::Pending
+            );
+            assert!(
+                fake.gets().is_empty() && fake.authed_gets().is_empty() && fake.posted().is_empty()
+            );
+        }
     }
 
     #[test]
@@ -3413,6 +3691,7 @@ mod tests {
             &Metrics::new(),
             &mut AuthBreaker::default(),
             0,
+            false,
         );
         assert!(
             matches!(outcome, CycleOutcome::StopFailed(ref reason) if reason.contains("budget gate failed")),
@@ -3462,6 +3741,7 @@ mod tests {
             &Metrics::new(),
             &mut AuthBreaker::default(),
             0,
+            false,
         );
         assert!(
             matches!(outcome, CycleOutcome::StopFailed(ref reason) if reason.contains("budget check failed")),

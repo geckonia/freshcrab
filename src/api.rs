@@ -9,12 +9,15 @@
 //! `GET /api/worker-log` (the item page's initial
 //! worker-activity page), the existing
 //! `/api/queue`, `/api/item`, `/api/item/log`, `/api/budget` and
-//! `/api/activity` JSON handlers, and the three mutations
-//! (`POST /api/priority`, `/api/decide`, `/api/review-decide`)
+//! `/api/activity` JSON handlers, and four mutations
+//! (`POST /api/priority`, `/api/decide`, `/api/review-decide`,
+//! `POST /api/update-check`)
 //! with their loopback-only peer rule, `application/json`
 //! requirement, audit lines, and 503 while a cycle holds the
 //! queue lock. The `freshcrab-ui` process renders HTML from
-//! `/api/state` and proxies `/api/*` here verbatim; it holds no
+//! `/api/state` and proxies `/api/*` here, adding
+//! `Freshcrab-Update-Check: v1` after validating update-check
+//! callers. It holds no
 //! credentials, queue file, or config file.
 //!
 //! Reads render from the daemon-published snapshot, never the
@@ -53,6 +56,7 @@ use crate::api_dto::{
     BudgetDto, ComparisonViewDto, ConfigViewDto, EntryViewDto, InstancesDto, OcrViewDto,
     SnapshotDto, StateDto, API_VERSION,
 };
+mod update_check;
 use crate::config::{load_config, set_priority_override, valid_override_handle, Config, Priority};
 use crate::daemon::{effective_dry_run, PollSummary};
 use crate::dry_run::DryRun;
@@ -117,6 +121,8 @@ pub struct QueueSnapshot {
     pub entries: Vec<QueueEntry>,
     pub reviews: Vec<ReviewRecord>,
     pub last_cycle_dispatch: Option<LastCycleDispatch>,
+    pub check_instance: Option<String>,
+    pub update_checks: Vec<crate::api_dto::UpdateCheckDto>,
     /// SRs filed on the budget day, which may precede a decision refresh.
     pub srs_filed_today: usize,
     /// Daily-SR-cap slots reserved at snapshot time: the display
@@ -148,6 +154,17 @@ impl QueueSnapshot {
         Self {
             entries: queue.entries().to_vec(),
             reviews: queue.reviews().to_vec(),
+            check_instance: queue.check_instance.clone(),
+            update_checks: queue
+                .update_checks
+                .iter()
+                .map(|check| crate::api_dto::UpdateCheckDto {
+                    id: check.id,
+                    package: check.package.clone(),
+                    instance: check.instance.clone(),
+                    label: check.outcome.label().to_owned(),
+                })
+                .collect(),
             last_cycle_dispatch: queue.last_cycle_dispatch().cloned(),
             srs_filed_today: queue.srs_filed_on_day(day_of_epoch(budget_at)),
             reserved_sr_slots: queue.reserved_sr_slots(),
@@ -711,6 +728,7 @@ pub struct HttpRequest {
     /// forwards it verbatim and enforces the same rule at its
     /// edge.
     pub content_type: Option<String>,
+    pub update_check_v1: bool,
 }
 
 /// Why a request could not be parsed: malformed (a bad request
@@ -722,6 +740,7 @@ pub struct HttpRequest {
 /// request whose line never parsed.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ParseError {
+    Forbidden,
     Malformed(Option<String>),
     Oversized(Option<String>),
     Incomplete,
@@ -836,7 +855,11 @@ pub fn read_request<R: Read>(reader: &mut R, deadline: Instant) -> Result<HttpRe
             break end + 4;
         }
     };
-    let (_, target, content_length, _) = parse_head(&head[..head_end])?;
+    let RequestHead {
+        target,
+        content_length,
+        ..
+    } = parse_head(&head[..head_end])?;
     if content_length > MAX_BODY_BYTES {
         return Err(ParseError::Oversized(Some(target.clone())));
     }
@@ -865,7 +888,13 @@ pub fn read_request<R: Read>(reader: &mut R, deadline: Instant) -> Result<HttpRe
 /// tests pin this directly; `read_request` feeds it.
 fn parse_request(bytes: &[u8]) -> Result<HttpRequest, ParseError> {
     let end = find_subslice(bytes, b"\r\n\r\n").ok_or(ParseError::Incomplete)?;
-    let (method, target, expected, content_type) = parse_head(&bytes[..end + 4])?;
+    let RequestHead {
+        method,
+        target,
+        content_length: expected,
+        content_type,
+        update_check_v1,
+    } = parse_head(&bytes[..end + 4])?;
     if expected > MAX_BODY_BYTES {
         return Err(ParseError::Oversized(Some(target)));
     }
@@ -883,7 +912,16 @@ fn parse_request(bytes: &[u8]) -> Result<HttpRequest, ParseError> {
         query: parse_query(query),
         body: body[..expected].to_vec(),
         content_type,
+        update_check_v1,
     })
+}
+
+struct RequestHead {
+    method: String,
+    target: String,
+    content_length: usize,
+    content_type: Option<String>,
+    update_check_v1: bool,
 }
 
 /// Parse the request line and the headers of one head (including
@@ -899,13 +937,18 @@ fn parse_request(bytes: &[u8]) -> Result<HttpRequest, ParseError> {
 /// target, and Content-Type to the daemon verbatim, so a
 /// control byte accepted here would be a forged request line
 /// or header there.
-fn parse_head(bytes: &[u8]) -> Result<(String, String, usize, Option<String>), ParseError> {
+fn parse_head(bytes: &[u8]) -> Result<RequestHead, ParseError> {
     let text = std::str::from_utf8(bytes).map_err(|_| ParseError::Malformed(None))?;
     let mut lines = text.lines();
     let request_line = lines.next().ok_or(ParseError::Malformed(None))?;
     let mut parts = request_line.split(' ');
     let method = parts.next().ok_or(ParseError::Malformed(None))?;
     let target = parts.next().ok_or(ParseError::Malformed(None))?;
+    let update_check = target.split('?').next() == Some(update_check::PATH) && method == "POST";
+    if update_check && !update_check::same_origin(lines.clone()) {
+        eprintln!("refused cross-origin update check");
+        return Err(ParseError::Forbidden);
+    }
     let version = parts
         .next()
         .ok_or_else(|| ParseError::Malformed(Some(target.to_string())))?;
@@ -944,6 +987,7 @@ fn parse_head(bytes: &[u8]) -> Result<(String, String, usize, Option<String>), P
     }
     let mut content_length: Option<usize> = None;
     let mut content_type: Option<String> = None;
+    let mut update_check_v1 = false;
     for line in lines {
         if line.is_empty() {
             // The blank line terminates the headers.
@@ -972,14 +1016,20 @@ fn parse_head(bytes: &[u8]) -> Result<(String, String, usize, Option<String>), P
                 return Err(ParseError::Malformed(Some(target.to_string())));
             }
             content_type = Some(value.trim().to_string());
+        } else if update_check && name.eq_ignore_ascii_case("Freshcrab-Update-Check") {
+            if update_check_v1 || value.trim_matches([' ', '\t']) != "v1" {
+                return Err(ParseError::Forbidden);
+            }
+            update_check_v1 = true;
         }
     }
-    Ok((
-        method.to_string(),
-        target.to_string(),
-        content_length.unwrap_or(0),
+    Ok(RequestHead {
+        method: method.to_string(),
+        target: target.to_string(),
+        content_length: content_length.unwrap_or(0),
         content_type,
-    ))
+        update_check_v1,
+    })
 }
 
 /// The first offset of `needle` in `haystack`, if any.
@@ -3393,6 +3443,7 @@ fn handle_connection(
         Err(ParseError::Oversized(_target)) => Response::payload_too_large(true),
         Err(ParseError::Malformed(_target)) => Response::bad_request(true),
         Err(ParseError::Incomplete) => Response::bad_request(true),
+        Err(ParseError::Forbidden) => Response::forbidden(true),
     };
     respond(stream, &response);
 }
@@ -3509,6 +3560,11 @@ pub fn state_dto(
         api_version: API_VERSION,
         daemon_version: env!("CARGO_PKG_VERSION").to_string(),
         snapshot: SnapshotDto {
+            check_instance: snapshot
+                .check_instance
+                .clone()
+                .filter(|_| config_error.is_none() && crate::queue::checks::supported(config)),
+            update_checks: snapshot.update_checks.clone(),
             entries: snapshot
                 .entries
                 .iter()
@@ -3563,6 +3619,16 @@ pub fn route_api(
     dry_run_override: Option<bool>,
     remote: Option<SocketAddr>,
 ) -> Response {
+    if request.path == update_check::PATH {
+        return update_check::handle(
+            request,
+            queue,
+            published,
+            config_path,
+            dry_run_override,
+            remote,
+        );
+    }
     let snapshot = &dashboard.snapshot;
     if !matches!(
         request.path.as_str(),
@@ -3804,6 +3870,8 @@ mod tests {
         QueueSnapshot {
             entries: vec![alpha, beta, gamma, delta, epsilon, zeta, nine],
             reviews: vec![one, two, three, four, five, six, seven, eight],
+            check_instance: None,
+            update_checks: vec![],
             last_cycle_dispatch: Some(LastCycleDispatch {
                 at: "1700000000".to_string(),
                 by_forge: BTreeMap::from([(
@@ -3837,6 +3905,7 @@ mod tests {
             None => (path, ""),
         };
         HttpRequest {
+            update_check_v1: false,
             method: "GET".to_string(),
             path: path.to_string(),
             query: parse_query(query),
@@ -3850,6 +3919,7 @@ mod tests {
     /// `application/json`).
     fn post_priority(body: &str) -> HttpRequest {
         HttpRequest {
+            update_check_v1: false,
             method: "POST".to_string(),
             path: "/api/priority".to_string(),
             query: Vec::new(),
@@ -3862,6 +3932,7 @@ mod tests {
     /// `Content-Type` (None = the header is absent).
     fn post_priority_content_type(body: &str, content_type: Option<&str>) -> HttpRequest {
         HttpRequest {
+            update_check_v1: false,
             method: "POST".to_string(),
             path: "/api/priority".to_string(),
             query: Vec::new(),
@@ -4022,6 +4093,18 @@ mod tests {
     /// production  takes the cache the server thread owns.
     fn route_test(request: &HttpRequest, snapshot: &QueueSnapshot, config: &Config) -> Response {
         route_test_with_budget(request, snapshot, &canned_budget(), config)
+    }
+
+    #[test]
+    fn update_check_route_requires_post_and_a_verified_peer() {
+        let mut request = get("/api/update-check");
+        let snapshot = canned_snapshot();
+        let config = canned_config();
+        assert_eq!(route_test(&request, &snapshot, &config).status, 405);
+        request.method = "POST".into();
+        request.content_type = Some("application/json".into());
+        request.update_check_v1 = true;
+        assert_eq!(route_test(&request, &snapshot, &config).status, 403);
     }
 
     pub(crate) fn get_for_test(path: &str, snapshot: &QueueSnapshot) -> String {
@@ -4441,6 +4524,8 @@ mod tests {
         let snapshot = QueueSnapshot {
             entries: vec![entry],
             reviews: vec![],
+            check_instance: None,
+            update_checks: vec![],
             last_cycle_dispatch: None,
             srs_filed_today: 0,
             reserved_sr_slots: 0,
@@ -5165,6 +5250,7 @@ mod tests {
     /// application/json` header set.
     fn post_decide(path: &str, body: &str) -> HttpRequest {
         HttpRequest {
+            update_check_v1: false,
             method: "POST".to_string(),
             path: path.to_string(),
             query: Vec::new(),
@@ -5177,6 +5263,7 @@ mod tests {
     /// `Content-Type` (None = the header is absent).
     fn post_decide_content_type(path: &str, body: &str, content_type: Option<&str>) -> HttpRequest {
         HttpRequest {
+            update_check_v1: false,
             method: "POST".to_string(),
             path: path.to_string(),
             query: Vec::new(),
@@ -6001,6 +6088,7 @@ mod tests {
         // And a GET over the refreshed publication serves it.
         let get = route_decide_published_test(
             &HttpRequest {
+                update_check_v1: false,
                 method: "GET".to_string(),
                 path: "/api/queue".to_string(),
                 query: Vec::new(),
@@ -6046,6 +6134,7 @@ mod tests {
         // And a GET over the refreshed publication serves it.
         let get = route_decide_published_test(
             &HttpRequest {
+                update_check_v1: false,
                 method: "GET".to_string(),
                 path: "/api/queue".to_string(),
                 query: Vec::new(),
@@ -6253,6 +6342,7 @@ mod tests {
         assert!(entry.handoff_decision.is_some());
         let get = route_decide_published_test(
             &HttpRequest {
+                update_check_v1: false,
                 method: "GET".to_string(),
                 path: "/api/queue".to_string(),
                 query: Vec::new(),
@@ -6318,6 +6408,7 @@ mod tests {
         assert_eq!(record.human_decision.as_deref(), Some("approved"));
         let get = route_decide_published_test(
             &HttpRequest {
+                update_check_v1: false,
                 method: "GET".to_string(),
                 path: "/api/queue".to_string(),
                 query: Vec::new(),
@@ -8725,6 +8816,8 @@ mod tests {
         QueueSnapshot {
             entries: vec![e1, e2],
             reviews: vec![a, b, c, old],
+            check_instance: None,
+            update_checks: vec![],
             last_cycle_dispatch: None,
             srs_filed_today: 0,
             reserved_sr_slots: 0,
@@ -8765,6 +8858,8 @@ mod tests {
         let snapshot = QueueSnapshot {
             entries: vec![],
             reviews: vec![record],
+            check_instance: None,
+            update_checks: vec![],
             last_cycle_dispatch: None,
             srs_filed_today: 0,
             reserved_sr_slots: 0,
@@ -8979,6 +9074,8 @@ mod tests {
         let snapshot = QueueSnapshot {
             entries: vec![],
             reviews: vec![never_filed, hotfix, filed],
+            check_instance: None,
+            update_checks: vec![],
             last_cycle_dispatch: None,
             srs_filed_today: 0,
             reserved_sr_slots: 0,
@@ -9024,6 +9121,8 @@ mod tests {
         let snapshot = QueueSnapshot {
             entries: vec![],
             reviews: vec![bare, decided],
+            check_instance: None,
+            update_checks: vec![],
             last_cycle_dispatch: None,
             srs_filed_today: 0,
             reserved_sr_slots: 0,
@@ -9118,6 +9217,8 @@ mod tests {
         let snapshot = QueueSnapshot {
             entries: vec![with_id, no_id, gitea],
             reviews: vec![forward, forward_only],
+            check_instance: None,
+            update_checks: vec![],
             last_cycle_dispatch: None,
             srs_filed_today: 0,
             reserved_sr_slots: 0,
@@ -9142,6 +9243,8 @@ mod tests {
         let snapshot = QueueSnapshot {
             entries: vec![entry],
             reviews: vec![record],
+            check_instance: None,
+            update_checks: vec![],
             last_cycle_dispatch: None,
             srs_filed_today: 0,
             reserved_sr_slots: 0,
@@ -9219,6 +9322,8 @@ mod tests {
         let snapshot = QueueSnapshot {
             entries: vec![],
             reviews: vec![],
+            check_instance: None,
+            update_checks: vec![],
             last_cycle_dispatch: None,
             srs_filed_today: 0,
             reserved_sr_slots: 0,

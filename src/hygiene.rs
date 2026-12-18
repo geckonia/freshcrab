@@ -1346,6 +1346,8 @@ fn git_maintained_packages_for_group(
                 Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
                 Err(e) => {
                     crate::error::note_geectl_auth_rejection(&e);
+                    // This endpoint can surface HTTP 401 as a network error.
+                    crate::error::note_possible_auth_rejection(&e.to_string());
                     Err(e.to_string())
                 }
             };

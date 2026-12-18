@@ -1,0 +1,49 @@
+<style>
+.update-check{color-scheme:dark;background:var(--panel,#15252a);color:var(--text,#f1f6f5);font:1rem/1.5 system-ui,sans-serif;font-variant-numeric:tabular-nums;padding:16px;border-radius:8px;overflow-wrap:anywhere;margin-block:16px}
+.update-check h2{margin:0;font-size:1.25rem;text-wrap:balance}
+.update-check form{display:flex;flex-wrap:wrap;gap:12px;align-items:end;margin-block:12px}
+.update-check label{min-width:0}
+.update-check :is(input[type=text],button){display:block;font:inherit;min-height:44px;padding:8px 12px;border:1px solid #63797e;border-radius:8px;max-width:100%;box-sizing:border-box}
+.update-check input{background:var(--bg,#0e191d);color:inherit}
+.update-check button{background:var(--green,#99d956);color:#0e191d;font-weight:600;touch-action:manipulation}
+.update-check :is(button,summary){cursor:pointer}
+.update-check button:hover{background:var(--mint,#73e0d0)}
+.update-check button:disabled{opacity:.7;cursor:wait}
+.update-check :focus-visible{outline:3px solid var(--mint,#73e0d0);outline-offset:3px}
+.update-check summary{padding-block:12px}
+.update-check li{list-style:none}
+</style>
+<form id="update-check" method="post" action="/api/update-check">
+  <input type="hidden" name="instance" value="{{instance}}" hidden>
+  <input type="hidden" name="target" value="factory" hidden>
+  <label>Package · {{instance}}
+    <input type="text" name="package" required maxlength="255" autocomplete="off" spellcheck="false" placeholder="e.g. curl…" aria-describedby="check-status">
+  </label>
+  <button type="submit">Request check</button>
+</form>
+<div role="status" id="check-status" aria-live="polite">The planner verifies scope. Normal update gates apply.</div>
+<script>
+document.getElementById('update-check').addEventListener('submit', async event => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const button = form.querySelector('button');
+  const status = document.getElementById('check-status');
+  if (button.disabled) return;
+  button.disabled = true;
+  status.textContent = 'Requesting check…';
+  try {
+    const response = await fetch(form.action, {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(Object.fromEntries(new FormData(form)))
+    });
+    const data = await response.json();
+    status.textContent = (data.id ? `#${data.id} · ` : '') + (data.status || data.error)
+      + (response.ok ? '. Refresh for results.' : '');
+    if (!response.ok) form.elements.package.focus();
+  } catch {
+    status.textContent = 'Check not confirmed. Refresh before retrying.';
+  } finally {
+    button.disabled = false;
+  }
+});
+</script>

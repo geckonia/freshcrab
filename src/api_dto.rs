@@ -29,9 +29,12 @@
 //! the daemon would see the UI process as a loopback peer for
 //! every browser and the rule would silently widen to anyone
 //! who can reach the UI bind. Audit lines log the peer each hop
-//! actually saw.
+//! actually saw. For `POST /api/update-check`, both hops also
+//! reject foreign origins and any `Sec-Fetch-Site` other than
+//! `same-origin`. The UI adds `Freshcrab-Update-Check: v1` after
+//! validation; the daemon requires exactly one such header.
 //!
-//! DTO deserialization is not validation. The daemon handlers
+//! DTO deserialization is not validation. The priority and decision handlers
 //! keep their parse rules (required fields present non-empty
 //! strings, the decide approval-evidence pair travels together,
 //! a present-but-null optional is malformed, unknown priority
@@ -40,7 +43,9 @@
 //! shape. Handlers therefore Value-parse first and apply the
 //! rules — deserializing a request DTO
 //! directly would accept null optionals and empty strings and
-//! reject duplicates, all behaviour changes. The mutation
+//! reject duplicates, all behaviour changes. Update checks instead
+//! deserialize a strict request that rejects duplicate and unknown
+//! fields with 400. The mutation
 //! content-type rule travels with the proxy: the UI checks
 //! `application/json` at its edge (415) and forwards the
 //! browser's Content-Type; the daemon enforces it again
@@ -133,6 +138,10 @@ pub struct StateDto {
 /// redaction.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SnapshotDto {
+    #[serde(default)]
+    pub check_instance: Option<String>,
+    #[serde(default)]
+    pub update_checks: Vec<UpdateCheckDto>,
     pub entries: Vec<QueueEntry>,
     pub reviews: Vec<ReviewRecord>,
     pub last_cycle_dispatch: Option<LastCycleDispatch>,
@@ -146,6 +155,14 @@ pub struct SnapshotDto {
     pub hygiene_watched: BTreeSet<String>,
     /// When the snapshot was taken, epoch seconds.
     pub snapshot_at: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateCheckDto {
+    pub id: u64,
+    pub instance: String,
+    pub package: String,
+    pub label: String,
 }
 
 /// The daemon-computed view for one updater entry, served by

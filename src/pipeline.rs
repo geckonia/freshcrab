@@ -56,6 +56,7 @@ use crate::metrics::{
 use crate::notify::strip_newlines;
 use crate::obs_gateway::OBS_CREDENTIAL_SOURCES;
 use crate::observer::Observer;
+use crate::queue::checks::{self, Outcome};
 use crate::queue::{
     now_iso, now_unix, DedupChecks, HandoffKind, HandoffProgress, HandoffRecord, Queue, QueueEntry,
     QueueError, ReclaimSummary, ReviewerDiscoveryBucketItem, ReviewerDiscoveryInstance,
@@ -2827,233 +2828,23 @@ pub fn run_pipeline_once(
     // any candidate list is built: one membership list, never one
     // read per package. `None` keeps the explicit scopes and the
     // broad default exactly as they were.
-    let scope = match resolve_poll_maintained_packages_for_obs(
-        factory,
+    let (entries, coverage) = discover_updates(
         obs,
+        factory,
+        watcher,
+        config,
+        queue,
+        packages,
+        dry_run,
+        if observer.is_some() {
+            Sweep::Scheduled
+        } else {
+            Sweep::OneShot
+        },
         gitea_client.as_ref(),
         gitea_error.as_deref(),
-        config,
-        packages,
-    ) {
-        Ok(scope) => scope,
-        Err(e) => {
-            // Carry a noted/local rejection out on the Err:
-            // the scope error itself may be the static
-            // maintained-scope string with the marker appended.
-            if let Some(reason) =
-                crate::error::auth_rejection_reason(&e).or_else(crate::error::take_auth_rejection)
-            {
-                return Err(crate::error::auth_rejected_error(&reason));
-            }
-            return Err(e);
-        }
-    };
-    let maintained = scope.maintained.as_ref();
-    // The scope resolution can note a rejection into a partial
-    // Ok (a git-maintainership leg failing auth): the watcher
-    // sweep must not present the same credentials next.
-    auth_stop(&mut auth_rejected)?;
-
-    let (entries, mut coverage) = match packages {
-        Some(list) => {
-            let in_scope: Vec<&str> = list
-                .iter()
-                .map(|s| s.as_str())
-                .filter(|p| config.watched(p))
-                .collect();
-            watcher.check_packages(&in_scope, &config.package_overrides)
-        }
-        None => {
-            if !config.packages.is_empty() {
-                let in_scope: Vec<&str> = config
-                    .packages
-                    .iter()
-                    .map(|s| s.as_str())
-                    .filter(|p| config.watched(p))
-                    .collect();
-                watcher.check_packages(&in_scope, &config.package_overrides)
-            } else {
-                // Maintained-only default: the packages the acting
-                // user maintains, intersected with Factory — or all
-                // of Factory except the exclusions when
-                // `watch_all_packages` restores the broad default
-                // (then `maintained` is `None` and the filter is a
-                // no-op). The Factory list still decides the order.
-                // It is the list the scope resolution already
-                // fetched when the pass is maintained-scoped — one
-                // Factory read per pass. The broad default resolves
-                // no scope, so it fetches here, as before.
-                let fetched;
-                let all = match &scope.factory_packages {
-                    Some(all) => all,
-                    None => {
-                        fetched = match factory.list_packages() {
-                            Ok(all) => all,
-                            Err(e) => {
-                                crate::error::note_geectl_auth_rejection(&e);
-                                if let Some(reason) = crate::error::take_auth_rejection() {
-                                    return Err(crate::error::auth_rejected_error(&reason));
-                                }
-                                return Err(format!("cannot list Factory packages: {e}"));
-                            }
-                        };
-                        &fetched
-                    }
-                };
-                let candidates: Vec<&str> = all.iter().map(|s| s.as_str()).collect();
-                let in_scope = poll_in_scope(&candidates, config, maintained);
-                watcher.check_packages(&in_scope, &config.package_overrides)
-            }
-        }
-    };
-
-    // The git leg's failures degrade the coverage: the scope is
-    // partial, never empty — the OBS packages still resolved, so
-    // the sweep ran; the verdict only says the git leg did not.
-    // The `--maintainer` scope's own failures ride in
-    // `scope_git_failures` (the main path resolves that scope
-    // before the run); the daemon passes none.
-    coverage.merge_git_scope_failures(&scope.git_failures);
-    coverage.merge_git_scope_failures(scope_git_failures);
-
-    // The exclusions apply even to the full-Factory list, and the
-    // maintained-only default applies to the entries too: the
-    // watcher must not hand the queue a package the scope pass
-    // did not admit.
-    let entries: Vec<_> = entries
-        .into_iter()
-        .filter(|e| config.watched(&e.package))
-        .filter(|e| maintained.is_none_or(|m| m.contains(&e.package)))
-        .collect();
-
-    // Feed the watcher entries into the queue. In dry-run the queue
-    // evaluates the dedup rules and prints the decision for each candidate
-    // (would-enqueue / would-skip + reason) and persists nothing; in live
-    // mode it enqueues and the state file is written (via the dry-run
-    // guard in `Queue::save`) — unless the loop below fails loudly on
-    // an auth rejection, which returns before `save`; the next run
-    // re-derives the entries that were dropped.
-    for entry in &entries {
-        if crate::error::auth_rejection_noted() {
-            break;
-        }
-        let package = entry.package.as_str();
-        // The devel-version check is a public-API read: on error, log
-        // loudly and skip that check (fail-open for this check only —
-        // a transient hiccup must not drop the package).
-        let devel_version = |pkg: &str| match obs.devel_version(pkg) {
-            Ok(version) => version,
-            Err(e) => {
-                crate::error::note_geectl_auth_rejection(&e);
-                eprintln!("warning: devel version check failed for {pkg}: {e}");
-                None
-            }
-        };
-        // The open-SR check is fail-closed for a non-auth failure:
-        // `Queue::add` skips the package instead of queueing it on an
-        // unchecked dedup. Without OBS credentials geectl refuses the
-        // check before any request (a MissingCredentials refusal
-        // naming its own `GEECTL_OBS_*` variables, which freshcrab
-        // reads too),
-        // so without them an error here is the normal no-credentials
-        // case, and skipping is the safe answer until credentials are
-        // provided. An auth failure (rotated or expired credentials)
-        // is different: it would strike every candidate, so
-        // `Queue::add` returns it as an error and the run fails
-        // loudly below instead of exiting 0 with an empty batch.
-        // The refusal is `MissingCredentials`: the search refuses without auth
-        // after building its URL, and a Bearer token is auth — no username
-        // is involved (geectl `has_auth` accepts Basic and Bearer alike).
-        // The error passes through verbatim.
-        let has_open_sr = |pkg: &str| obs.has_open_sr(pkg);
-        // The devel-package lookup names the renamed target for the
-        // open-SR check: the submit request targets the devel
-        // project under the devel name, so the Factory name misses
-        // an open SR for a renamed target. A failed lookup falls
-        // back to the Factory name (fail-open, like the
-        // devel-version check above): the check still runs, just
-        // under the old name.
-        let devel_package = |pkg: &str| match obs.devel_project(FACTORY_PROJECT, pkg) {
-            Ok(Some(record)) => Some(record.package),
-            Ok(None) => None,
-            Err(e) => {
-                crate::error::note_geectl_auth_rejection(&e);
-                eprintln!("warning: devel package lookup failed for {pkg}: {e}");
-                None
-            }
-        };
-        if let Err(e) = queue.add(
-            QueueEntry::new(
-                package,
-                &entry.factory_version,
-                &entry.upstream_version,
-                &entry.source,
-                &entry.target,
-                entry.kind,
-            ),
-            DedupChecks {
-                devel_version: Some(&devel_version),
-                devel_package: Some(&devel_package),
-                has_open_sr: Some(&has_open_sr),
-            },
-            dry_run,
-        ) {
-            // `Queue::add` only propagates auth rejections (every other
-            // check failure is a fail-closed skip inside `add`).
-            return Err(format!(
-                "OBS {} ({e}); stopping — check {OBS_CREDENTIAL_SOURCES}",
-                crate::error::AUTH_REJECTED_MARKER
-            ));
-        }
-    }
-    if let Err(e) = queue.save(dry_run) {
-        // Local save error, but a noted forge rejection from
-        // the sweep above must still ride out on this Err.
-        if let Some(reason) = crate::error::take_auth_rejection() {
-            return Err(crate::error::auth_rejected_error(&reason));
-        }
-        return Err(e.to_string());
-    }
-
-    // Updater discovery: apply the
-    // sweep's per-source states to the store. A partial sweep
-    // degrades with warnings and the verdict, never a silent exit 0.
-    record_coverage_states(queue, &coverage, dry_run);
-    for warning in &coverage.warnings {
-        crate::error::note_possible_auth_rejection(warning);
-        eprintln!("updater discovery: {warning}");
-    }
-    // Override notes are stderr-visible in every mode, not only in
-    // the report-only feed: a dispatcher run prints no feed, so
-    // without this a skip would be silent there.
-    for note in &coverage.notes {
-        eprintln!(
-            "updater discovery: override {} for {}: {}",
-            note.override_applied, note.package, note.reason
-        );
-    }
-    match &coverage.verdict {
-        crate::discovery::CoverageVerdict::Complete => {
-            eprintln!(
-                "updater discovery: coverage Complete, {} package(s) checked",
-                coverage.checked
-            );
-        }
-        crate::discovery::CoverageVerdict::CompleteExceptDeliberate(skips) => {
-            eprintln!(
-                "updater discovery: coverage Complete except deliberate skips: {}",
-                skips.join(", ")
-            );
-        }
-        crate::discovery::CoverageVerdict::Partial { lost, undetermined } => {
-            eprintln!(
-                "updater discovery: coverage Partial, {} package(s) checked, lost sources: {}, undetermined packages: {}",
-                coverage.checked,
-                lost.join(", "),
-                undetermined.join(", ")
-            );
-        }
-    }
+        scope_git_failures,
+    )?;
 
     // Scope/watcher/devel/coverage auth stops here, before
     // discovery presents the same credentials again.
@@ -6714,6 +6505,435 @@ fn poll_in_scope<'a>(
         .filter(|&p| config.watched(p))
         .filter(|&p| maintained.is_none_or(|m| m.contains(p)))
         .collect()
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Sweep {
+    Scheduled,
+    OneShot,
+    Requested,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn discover_updates(
+    obs: &geectl::obs::ObsClient,
+    factory: &FactoryClient,
+    watcher: &Watcher,
+    config: &Config,
+    queue: &mut Queue,
+    packages: Option<&[String]>,
+    dry_run: &DryRun,
+    sweep: Sweep,
+    gitea: Option<&geectl::gitea::GiteaClient<'_>>,
+    gitea_error: Option<&str>,
+    scope_git_failures: &[crate::hygiene::GitScopeFailure],
+) -> Result<(Vec<crate::watcher::QueueEntry>, WatchCoverage), String> {
+    let consume = sweep != Sweep::OneShot
+        && queue.check_instance.is_some()
+        && packages.is_none()
+        && dry_run.live()
+        && !config.report_only
+        && !config.kill_switch;
+    let (mut pending, stale): (Vec<_>, Vec<_>) = queue
+        .update_checks
+        .iter()
+        .filter(|c| consume && c.outcome == Outcome::Pending)
+        .cloned()
+        .partition(|c| Some(&c.instance) == queue.check_instance.as_ref());
+    if sweep == Sweep::Requested {
+        pending.truncate(1);
+    }
+    if !stale.is_empty() {
+        let results: Vec<_> = stale
+            .iter()
+            .map(|c| (c.id, Outcome::InstanceChanged))
+            .collect();
+        queue
+            .save_checks(dry_run, &results)
+            .map_err(|e| e.to_string())?;
+    }
+    if sweep == Sweep::Requested && pending.is_empty() {
+        return Ok(watcher.check_packages(&[], &config.package_overrides));
+    }
+    let stop_discovery = |queue: &mut Queue, message: String, results: Vec<(u64, Outcome)>| {
+        let noted = crate::error::take_auth_rejection();
+        let rejected = noted.is_some() || crate::error::auth_rejection_reason(&message).is_some();
+        if !results.is_empty() {
+            if let Err(e) = queue.save_checks(dry_run, &results) {
+                if !rejected {
+                    return Err(e.to_string());
+                }
+                eprintln!("cannot save discovery before stopping: {e}");
+            }
+        }
+        Err(if rejected {
+            crate::error::auth_rejected_error("update discovery")
+        } else {
+            message
+        })
+    };
+    let scope_error = |queue: &mut Queue, message: String| {
+        stop_discovery(
+            queue,
+            message,
+            pending
+                .iter()
+                .map(|c| (c.id, Outcome::ScopeFailed))
+                .collect(),
+        )
+    };
+    // Explicit CLI packages bypass the maintained default; wakes must resolve normal scope.
+    let poll_packages = if sweep == Sweep::Requested {
+        None
+    } else {
+        packages
+    };
+    let scope = match resolve_poll_maintained_packages_for_obs(
+        factory,
+        obs,
+        gitea,
+        gitea_error,
+        config,
+        poll_packages,
+    ) {
+        Ok(scope) => scope,
+        Err(e) => return scope_error(queue, e),
+    };
+    let maintained = scope.maintained.as_ref();
+    let affected = |failure: &crate::hygiene::GitScopeFailure, package: &String| {
+        if failure.packages.is_empty() {
+            scope
+                .factory_packages
+                .as_ref()
+                .is_some_and(|all| all.contains(package))
+        } else {
+            failure.packages.contains(package)
+        }
+    };
+    let rejected = scope
+        .git_failures
+        .iter()
+        .chain(scope_git_failures)
+        .find(|failure| crate::error::auth_rejection_reason(&failure.error).is_some());
+    if rejected.is_some() || crate::error::auth_rejection_noted() {
+        // A requested wake resolves scope for one check. A poll can also contain
+        // unrelated packages whose probes have not run yet.
+        let results = pending
+            .iter()
+            .filter(|c| {
+                sweep == Sweep::Requested
+                    || (config.watched(&c.package)
+                        && !maintained.is_some_and(|packages| packages.contains(&c.package))
+                        && rejected.is_some_and(|failure| affected(failure, &c.package)))
+            })
+            .map(|c| (c.id, Outcome::ScopeFailed))
+            .collect();
+        return stop_discovery(queue, crate::error::AUTH_REJECTED_MARKER.into(), results);
+    }
+    let candidates: Vec<_> = pending
+        .iter()
+        .filter(|c| checks::supported(config) && checks::valid(&c.package))
+        .map(|c| c.package.as_str())
+        .collect();
+    // Narrow a wake only after establishing the same membership as a normal poll.
+    let fetched;
+    let list = if let Some(list) = poll_packages {
+        list
+    } else if !config.packages.is_empty() {
+        &config.packages
+    } else if let Some(all) = &scope.factory_packages {
+        all
+    } else {
+        fetched = match factory.list_packages() {
+            Ok(all) => all,
+            Err(e) => {
+                crate::error::note_geectl_auth_rejection(&e);
+                return scope_error(queue, format!("cannot list Factory packages: {e}"));
+            }
+        };
+        &fetched
+    };
+    let names: Vec<_> = list.iter().map(String::as_str).collect();
+    let in_scope = poll_in_scope(&names, config, maintained);
+    let requested: Vec<_> = candidates
+        .iter()
+        .copied()
+        .filter(|p| in_scope.contains(p))
+        .collect();
+    let poll = if sweep == Sweep::Requested {
+        &requested
+    } else {
+        &in_scope
+    };
+    let (entries, mut coverage, rejected) =
+        watcher.check_packages_with_auth(poll, &config.package_overrides);
+
+    // The git leg's failures degrade the coverage: the scope is
+    // partial, never empty — the OBS packages still resolved, so
+    // the sweep ran; the verdict only says the git leg did not.
+    // The `--maintainer` scope's own failures ride in
+    // `scope_git_failures` (the main path resolves that scope
+    // before the run); the daemon passes none.
+    coverage.merge_git_scope_failures(&scope.git_failures);
+    coverage.merge_git_scope_failures(scope_git_failures);
+
+    // Queue admission can stop on authentication after the watcher has finished.
+    log_discovery_coverage(&coverage);
+    if crate::error::auth_rejection_noted() {
+        let results = pending
+            .iter()
+            .filter(|c| Some(c.package.as_str()) == rejected)
+            .map(|c| (c.id, Outcome::Failed))
+            .collect();
+        return stop_discovery(queue, crate::error::AUTH_REJECTED_MARKER.into(), results);
+    }
+
+    // The exclusions apply even to the full-Factory list, and the
+    // maintained-only default applies to the entries too: the
+    // watcher must not hand the queue a package the scope pass
+    // did not admit.
+    let entries: Vec<_> = entries
+        .into_iter()
+        .filter(|e| config.watched(&e.package))
+        .filter(|e| maintained.is_none_or(|m| m.contains(&e.package)))
+        .collect();
+
+    // Feed the watcher entries into the queue. In dry-run the queue
+    // evaluates the dedup rules and prints the decision for each candidate
+    // (would-enqueue / would-skip + reason) and persists nothing; in live
+    // mode it enqueues and the state file is written (via the dry-run
+    // guard in `Queue::save`) — unless the loop below fails loudly on
+    // an auth rejection, which returns before `save`; the next run
+    // re-derives the entries that were dropped.
+    let mut results: Vec<_> = pending.iter().map(|c| {
+        let outcome = if !requested.contains(&c.package.as_str()) {
+            // A failed Git lookup can leave an otherwise eligible package out of membership.
+            if config.watched(&c.package)
+                && candidates.contains(&c.package.as_str())
+                && scope.git_failures.iter().any(|failure| affected(failure, &c.package))
+            {
+                Outcome::ScopeFailed
+            } else {
+                Outcome::OutsideScope
+            }
+        } else if queue.in_flight(&c.package) {
+            Outcome::InFlight
+        } else if coverage.notes.iter().any(|note| {
+            note.package == c.package && note.override_applied == crate::watcher::OverrideKind::Skip
+        }) {
+            // Skips have no probe, so Git failures can mark even OBS-confirmed skips undetermined.
+            Outcome::Overridden
+        } else if matches!(&coverage.verdict, crate::discovery::CoverageVerdict::Partial { undetermined, .. } if undetermined.contains(&c.package)) {
+            // A discarded candidate can leave a track note even when the authority failed.
+            Outcome::Failed
+        } else if coverage.notes.iter().any(|note| {
+            note.package == c.package && note.override_applied != crate::watcher::OverrideKind::Registry
+        }) {
+            Outcome::Overridden
+        } else if !coverage.packages.iter().any(|p| p.package == c.package) {
+            Outcome::Failed
+        } else {
+            Outcome::Current
+        };
+        (c.id, outcome)
+    }).collect();
+    let before = (!pending.is_empty()).then(|| queue.begin_discovery());
+    let mut handled = BTreeSet::new();
+    let mut auth_error = None;
+    for (index, entry) in entries.iter().enumerate() {
+        let package = entry.package.as_str();
+        let declined =
+            |old: &QueueEntry| old.parks_decline(package, "", &entry.upstream_version, entry.kind);
+        let check = pending
+            .iter()
+            .position(|c| c.package == package && requested.contains(&package));
+        if let Some(i) = check {
+            if !handled.insert(i) || results[i].1 == Outcome::InFlight {
+                continue;
+            }
+            // Scheduled polls always use Queue::add, including its late-decline handling.
+            if sweep == Sweep::Requested
+                && queue.entries().iter().any(|old| {
+                    declined(old)
+                        || (old.matches_work_item(package, "")
+                            && old.sr_id.is_some()
+                            && !crate::version::is_newer(
+                                &entry.upstream_version,
+                                &old.upstream_version,
+                            ))
+                })
+            {
+                results[i].1 = Outcome::Filed;
+                continue;
+            }
+        }
+        // The devel-version check is a public-API read: on error, log
+        // loudly and skip that check (fail-open for this check only —
+        // a transient hiccup must not drop the package).
+        let devel_version = |pkg: &str| match obs.devel_version(pkg) {
+            Ok(version) => version,
+            Err(e) => {
+                crate::error::note_geectl_auth_rejection(&e);
+                eprintln!("warning: devel version check failed for {pkg}: {e}");
+                None
+            }
+        };
+        // The open-SR check is fail-closed for a non-auth failure:
+        // `Queue::add` skips the package instead of queueing it on an
+        // unchecked dedup. Without OBS credentials geectl refuses the
+        // check before any request (a MissingCredentials refusal
+        // naming its own `GEECTL_OBS_*` variables, which freshcrab
+        // reads too),
+        // so without them an error here is the normal no-credentials
+        // case, and skipping is the safe answer until credentials are
+        // provided. An auth failure (rotated or expired credentials)
+        // is different: it would strike every candidate, so
+        // `Queue::add` returns it as an error and the run fails
+        // loudly below instead of exiting 0 with an empty batch.
+        // The refusal is `MissingCredentials`: the search refuses without auth
+        // after building its URL, and a Bearer token is auth — no username
+        // is involved (geectl `has_auth` accepts Basic and Bearer alike).
+        // The error passes through verbatim.
+        let skipped = std::cell::Cell::new(Outcome::Deferred);
+        let has_open_sr = |pkg: &str| {
+            let result = obs.has_open_sr(pkg);
+            skipped.set(match result {
+                Ok(true) => Outcome::InFlight,
+                Ok(false) => Outcome::Deferred,
+                Err(_) => Outcome::Failed,
+            });
+            result
+        };
+        // The devel-package lookup names the renamed target for the
+        // open-SR check: the submit request targets the devel
+        // project under the devel name, so the Factory name misses
+        // an open SR for a renamed target. A failed lookup falls
+        // back to the Factory name (fail-open, like the
+        // devel-version check above): the check still runs, just
+        // under the old name.
+        let devel_package = |pkg: &str| match obs.devel_project(FACTORY_PROJECT, pkg) {
+            Ok(Some(record)) => Some(record.package),
+            Ok(None) => None,
+            Err(e) => {
+                crate::error::note_geectl_auth_rejection(&e);
+                eprintln!("warning: devel package lookup failed for {pkg}: {e}");
+                None
+            }
+        };
+        match queue.add(
+            QueueEntry::new(
+                package,
+                &entry.factory_version,
+                &entry.upstream_version,
+                &entry.source,
+                &entry.target,
+                entry.kind,
+            ),
+            DedupChecks {
+                devel_version: Some(&devel_version),
+                devel_package: Some(&devel_package),
+                has_open_sr: Some(&has_open_sr),
+            },
+            dry_run,
+        ) {
+            Ok(added) => {
+                if let Some(i) = check {
+                    results[i].1 = if added.is_some() {
+                        Outcome::Queued
+                    } else if queue
+                        .entries()
+                        .iter()
+                        .any(|old| old.status == "escalated" && declined(old))
+                    {
+                        Outcome::Escalated
+                    } else {
+                        skipped.get()
+                    };
+                }
+            }
+            Err(e) => {
+                if let Some(i) = check {
+                    results[i].1 = Outcome::AuthRejected;
+                }
+                // `Queue::add` only propagates auth rejections (every other
+                // check failure is a fail-closed skip inside `add`).
+                let _ = crate::error::take_auth_rejection();
+                let error = format!(
+                    "OBS {} ({e}); stopping — check {OBS_CREDENTIAL_SOURCES}",
+                    crate::error::AUTH_REJECTED_MARKER
+                );
+                if pending.is_empty() {
+                    return Err(error);
+                }
+                auth_error = Some(error);
+                // Checks without a candidate are final. A duplicate in the tail may be final too.
+                let mut deferred: BTreeSet<_> =
+                    entries[index + 1..].iter().map(|e| &e.package).collect();
+                for entry in &entries[..=index] {
+                    deferred.remove(&entry.package);
+                }
+                results = results
+                    .into_iter()
+                    .zip(&pending)
+                    .filter_map(|(result, check)| {
+                        (!deferred.contains(&check.package)).then_some(result)
+                    })
+                    .collect();
+                coverage.packages.retain(|p| !deferred.contains(&p.package));
+                break;
+            }
+        }
+    }
+    // Refreshing an entry clears its source states; a requested sweep has no later save.
+    record_coverage_states(queue, &coverage, dry_run);
+    let saved = queue.save_discovery(dry_run, &results, before);
+    if let Some(error) = auth_error {
+        if let Err(e) = saved {
+            eprintln!("cannot save discovery before stopping: {e}");
+        }
+        return Err(error);
+    }
+    saved.map_err(|e| e.to_string())?;
+
+    Ok((entries, coverage))
+}
+
+fn log_discovery_coverage(coverage: &WatchCoverage) {
+    for warning in &coverage.warnings {
+        crate::error::note_possible_auth_rejection(warning);
+        eprintln!("updater discovery: {warning}");
+    }
+    // Override notes are stderr-visible in every mode, not only in
+    // the report-only feed: a dispatcher run prints no feed, so
+    // without this a skip would be silent there.
+    for note in &coverage.notes {
+        eprintln!(
+            "updater discovery: override {} for {}: {}",
+            note.override_applied, note.package, note.reason
+        );
+    }
+    match &coverage.verdict {
+        crate::discovery::CoverageVerdict::Complete => {
+            eprintln!(
+                "updater discovery: coverage Complete, {} package(s) checked",
+                coverage.checked
+            );
+        }
+        crate::discovery::CoverageVerdict::CompleteExceptDeliberate(skips) => {
+            eprintln!(
+                "updater discovery: coverage Complete except deliberate skips: {}",
+                skips.join(", ")
+            );
+        }
+        crate::discovery::CoverageVerdict::Partial { lost, undetermined } => {
+            eprintln!(
+                "updater discovery: coverage Partial, {} package(s) checked, lost sources: {}, undetermined packages: {}",
+                coverage.checked,
+                lost.join(", "),
+                undetermined.join(", ")
+            );
+        }
+    }
 }
 
 impl<'h, 'o> PipelineGateSource<'h, 'o> {
@@ -11506,6 +11726,1394 @@ mod discovery_tests {
     use crate::review_queue::{Instance, InstanceScan, ReviewRecord};
     use crate::target::Target;
     use geectl::auth::Credentials;
+
+    #[test]
+    fn update_check_cannot_follow_a_changed_obs_default_across_restart() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let path = path.to_str().unwrap();
+        let original = checks::instance_key("https://old.example/").unwrap();
+        let new_base = "https://new.example";
+        let current = checks::instance_key(new_base).unwrap();
+        let mut queue = Queue::open(path).unwrap();
+        queue.request_check(&original, "foo".into(), 1).unwrap();
+        drop(queue);
+        let mut queue = Queue::open(path).unwrap();
+        assert_eq!(queue.update_checks[0].instance, original);
+        assert!(
+            crate::daemon::verified_check_instance(true, "https://old.example", || Some(
+                current.clone()
+            ))
+            .is_none()
+        );
+        queue.check_instance =
+            crate::daemon::verified_check_instance(true, new_base, || Some(current.clone()));
+        assert!(matches!(
+            queue.request_check(&current, "foo".into(), 2).unwrap(),
+            checks::Admission::Queued(2)
+        ));
+        queue.request_check(&current, "bar".into(), 3).unwrap();
+        let fake = FakeHttpClient::new()
+            .with(
+                "https://new.example/source/openSUSE:Factory/foo/foo.spec",
+                "Version: 2.0\n",
+            )
+            .with(
+                "https://repology.org/api/v1/project/foo",
+                r#"[{"repo":"fedora_41","version":"2.0","status":"newest"}]"#,
+            );
+        let obs = crate::test_support::test_obs_client_with_base(&fake, new_base);
+        let factory = FactoryClient::new(&obs);
+        let live = DryRun::new(false);
+        let watcher = Watcher::new(&fake, factory, None, &live);
+        let config = Config {
+            report_only: false,
+            packages: vec!["foo".into(), "bar".into()],
+            ..Config::default()
+        };
+        discover_updates(
+            &obs,
+            &factory,
+            &watcher,
+            &config,
+            &mut queue,
+            None,
+            &live,
+            Sweep::Requested,
+            None,
+            None,
+            &[],
+        )
+        .unwrap();
+        let disk = Queue::open_read(path).unwrap();
+        assert_eq!(disk.update_checks[0].outcome, Outcome::InstanceChanged);
+        assert_eq!(disk.update_checks[1].outcome, Outcome::Current);
+        assert_eq!(disk.update_checks[2].outcome, Outcome::Pending);
+        assert!(disk.entries().is_empty());
+        assert!(!fake.gets().iter().any(|url| url.contains("bar")));
+    }
+
+    #[test]
+    fn update_check_waits_through_scheduled_last_good_config_fallback() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let path = path.to_str().unwrap();
+        let mut queue = Queue::open(path).unwrap();
+        let url = geectl::obs::OBS_API_BASE;
+        let resolve = || checks::instance_key(url);
+        queue
+            .request_check(&resolve().unwrap(), "foo".into(), 1)
+            .unwrap();
+        let config_path = dir.path().join("config.yaml");
+        let config = Config {
+            report_only: false,
+            packages: vec!["other".into()],
+            exclusions: vec!["other".into()],
+            ..Config::default()
+        };
+        let fake = FakeHttpClient::new();
+        let obs = crate::test_support::test_obs_client(&fake);
+        let factory = FactoryClient::new(&obs);
+        let live = DryRun::new(false);
+        let watcher = Watcher::new(&fake, factory, None, &live);
+        for (text, expected) in [
+            ("targets: invalid", Outcome::Pending),
+            (
+                "report_only: false\npackages:\n  - other\nexclusions:\n  - other\n",
+                Outcome::OutsideScope,
+            ),
+        ] {
+            std::fs::write(&config_path, text).unwrap();
+            let loaded = crate::config::load_config(config_path.to_str().unwrap()).is_ok();
+            queue.check_instance = crate::daemon::verified_check_instance(loaded, url, resolve);
+            discover_updates(
+                &obs,
+                &factory,
+                &watcher,
+                &config,
+                &mut queue,
+                None,
+                &live,
+                Sweep::Scheduled,
+                None,
+                None,
+                &[],
+            )
+            .unwrap();
+            assert_eq!(
+                Queue::open_read(path).unwrap().update_checks[0].outcome,
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn update_check_scope_failure_after_restart_finishes_pending_requests() {
+        let live = DryRun::new(false);
+        let config = Config {
+            report_only: false,
+            dry_run: false,
+            ..Config::default()
+        };
+        let fake = FakeHttpClient::new();
+        let obs = crate::test_support::test_obs_client(&fake);
+        let factory = FactoryClient::new(&obs);
+        let watcher = Watcher::new(&fake, factory, None, &live);
+        let geectl_http = geectl::http::UreqClient::new(geectl::http::Timeout::default()).unwrap();
+        for scheduled in [true, false] {
+            let dir = crate::test_support::test_tempdir().unwrap();
+            let path = dir.path().join("queue.json");
+            let path = path.to_str().unwrap();
+            let instance = checks::instance_key(geectl::obs::OBS_API_BASE).unwrap();
+            let mut queue = Queue::open(path).unwrap();
+            for package in ["foo", "bar"] {
+                queue.request_check(&instance, package.into(), 5).unwrap();
+            }
+            drop(queue);
+            let mut queue = Queue::open(path).unwrap();
+            queue.check_instance = Some(instance.clone());
+            assert!(matches!(
+                queue.request_check(&instance, "foo".into(), 6).unwrap(),
+                checks::Admission::Pending(1)
+            ));
+            let error = if scheduled {
+                let mut observer = Observer::initialize(&config.observer, path, &live).unwrap();
+                run_pipeline_once(
+                    &geectl_http,
+                    &fake,
+                    &obs,
+                    &factory,
+                    &watcher,
+                    &config,
+                    &mut queue,
+                    None,
+                    "",
+                    &live,
+                    &Testing::new(false),
+                    Some(&mut observer),
+                    DownSet::default(),
+                    &Metrics::new(),
+                    &[],
+                )
+                .unwrap_err()
+            } else {
+                discover_updates(
+                    &obs,
+                    &factory,
+                    &watcher,
+                    &config,
+                    &mut queue,
+                    None,
+                    &live,
+                    Sweep::Requested,
+                    None,
+                    None,
+                    &[],
+                )
+                .unwrap_err()
+            };
+            assert_eq!(error, MAINTAINED_PACKAGES_LOOKUP_FAILED);
+            let disk = Queue::open_read(path).unwrap();
+            assert!(disk.entries().is_empty());
+            assert_eq!(disk.update_checks.len(), 2);
+            assert_eq!(disk.update_checks[0].outcome, Outcome::ScopeFailed);
+            assert_eq!(
+                disk.update_checks[1].outcome,
+                if scheduled {
+                    Outcome::ScopeFailed
+                } else {
+                    Outcome::Pending
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn update_check_watch_all_requires_factory_listing() {
+        check_factory_listing(500, "unavailable", Outcome::ScopeFailed);
+    }
+
+    #[test]
+    fn update_check_watch_all_rejects_unlisted_spec() {
+        check_factory_listing(
+            200,
+            r#"<directory><entry name="aaa"/></directory>"#,
+            Outcome::OutsideScope,
+        );
+    }
+
+    #[test]
+    fn update_check_watch_all_narrows_factory_listing() {
+        check_factory_listing(
+            200,
+            r#"<directory><entry name="aaa"/><entry name="foo"/></directory>"#,
+            Outcome::Queued,
+        );
+    }
+
+    fn check_factory_listing(status: u16, body: &str, expected: Outcome) {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let path = path.to_str().unwrap();
+        let instance = checks::instance_key(geectl::obs::OBS_API_BASE).unwrap();
+        let mut queue = Queue::open(path).unwrap();
+        queue.request_check(&instance, "foo".into(), 5).unwrap();
+        queue.check_instance = Some(instance);
+        let config = Config {
+            watch_all_packages: true,
+            report_only: false,
+            dry_run: false,
+            ..Config::default()
+        };
+        let listing = "https://api.opensuse.org/source/openSUSE:Factory";
+        let fake = recovery_http(false).with_status(listing, status, body);
+        let obs = crate::test_support::test_obs_client(&fake);
+        let factory = FactoryClient::new(&obs);
+        let live = DryRun::new(false);
+        let watcher = Watcher::new(&fake, factory, None, &live);
+        let result = discover_updates(
+            &obs,
+            &factory,
+            &watcher,
+            &config,
+            &mut queue,
+            None,
+            &live,
+            Sweep::Requested,
+            None,
+            None,
+            &[],
+        );
+        drop(queue);
+        let disk = Queue::open_read(path).unwrap();
+        assert_eq!(disk.update_checks[0].outcome, expected);
+        assert_eq!(result.is_err(), expected == Outcome::ScopeFailed);
+        assert_eq!(disk.in_flight("foo"), expected == Outcome::Queued);
+        assert!(disk.find("aaa").is_none());
+        let mut gets = fake.gets();
+        gets.extend(fake.authed_gets());
+        assert_eq!(gets.iter().filter(|url| *url == listing).count(), 1);
+        assert!(!gets.iter().any(|url| url.ends_with("/aaa.spec")));
+        assert_eq!(
+            gets.iter().any(|url| url.ends_with("/foo.spec")),
+            expected == Outcome::Queued
+        );
+    }
+
+    #[test]
+    fn update_check_prior_filing_guard_only_restricts_requested_wakes() {
+        let live = DryRun::new(false);
+        let config = Config {
+            packages: vec!["foo".into()],
+            report_only: false,
+            dry_run: false,
+            ..Config::default()
+        };
+        let instance = checks::instance_key(geectl::obs::OBS_API_BASE).unwrap();
+        for filed in ["2.0", "2.1"] {
+            for (sweep, pending) in [
+                (Sweep::Scheduled, false),
+                (Sweep::Scheduled, true),
+                (Sweep::Requested, true),
+            ] {
+                let dir = crate::test_support::test_tempdir().unwrap();
+                let path = dir.path().join("queue.json");
+                let path = path.to_str().unwrap();
+                let mut queue = Queue::open(path).unwrap();
+                queue
+                    .add(
+                        QueueEntry::new(
+                            "foo",
+                            "1.9",
+                            filed,
+                            "repology",
+                            &Target::Factory,
+                            UpdateKind::Routine,
+                        ),
+                        DedupChecks::none(),
+                        &live,
+                    )
+                    .unwrap();
+                queue.mark_filed("foo", "42", &live).unwrap();
+                queue.save(&live).unwrap();
+                if pending {
+                    queue.request_check(&instance, "foo".into(), 5).unwrap();
+                }
+                queue.check_instance = Some(instance.clone());
+                let fake = recovery_http(false);
+                let obs = crate::test_support::test_obs_client(&fake);
+                let factory = FactoryClient::new(&obs);
+                let watcher = Watcher::new(&fake, factory, None, &live);
+                discover_updates(
+                    &obs,
+                    &factory,
+                    &watcher,
+                    &config,
+                    &mut queue,
+                    None,
+                    &live,
+                    sweep,
+                    None,
+                    None,
+                    &[],
+                )
+                .unwrap();
+                let disk = Queue::open_read(path).unwrap();
+                let entry = disk.find("foo").unwrap();
+                assert_eq!(entry.filed_filing.as_ref().unwrap().upstream_version, filed);
+                if sweep == Sweep::Requested {
+                    assert_eq!(entry.status, "done");
+                    assert_eq!(entry.sr_id.as_deref(), Some("42"));
+                    assert_eq!(disk.update_checks[0].outcome, Outcome::Filed);
+                } else {
+                    assert_eq!(entry.status, "pending", "filed={filed}, check={pending}");
+                    assert_eq!(entry.upstream_version, "2.0");
+                    assert!(entry.sr_id.is_none());
+                    if pending {
+                        assert_eq!(disk.update_checks[0].outcome, Outcome::Queued);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn update_check_requested_git_scope_failure_is_package_specific() {
+        check_git_scope_failure(Sweep::Requested, false);
+    }
+
+    #[test]
+    fn update_check_scheduled_git_scope_failure_is_package_specific() {
+        check_git_scope_failure(Sweep::Scheduled, false);
+    }
+
+    #[test]
+    fn update_check_requested_git_index_failure_leaves_membership_unknown() {
+        check_git_scope_failure(Sweep::Requested, true);
+    }
+
+    #[test]
+    fn update_check_scheduled_git_index_failure_leaves_membership_unknown() {
+        check_git_scope_failure(Sweep::Scheduled, true);
+    }
+
+    fn git_scope_http(index_failed: bool, status: u16) -> FakeHttpClient {
+        recovery_http(false)
+            .with("https://api.opensuse.org/group", "<directory></directory>")
+            .with(
+                "https://api.opensuse.org/search/package?match=person%2F%40userid%3D%27test%27&limit=1000&offset=0",
+                r#"<collection matches="3"><package name="current" project="devel:current"><title>Current</title></package><package name="broken" project="devel:broken"><title>Broken</title></package><package name="skipped" project="devel:bar"><title>Skipped</title></package></collection>"#,
+            )
+            .with(
+                "https://api.opensuse.org/source/devel:bar/skipped/_meta",
+                r#"<package name="skipped" project="devel:bar"><person userid="test" role="maintainer"/></package>"#,
+            )
+            .with(
+                "https://api.opensuse.org/source/devel:current/current/_meta",
+                r#"<package name="current" project="devel:current"><person userid="test" role="maintainer"/></package>"#,
+            )
+            .with(
+                "https://api.opensuse.org/source/devel:broken/broken/_meta",
+                r#"<package name="broken" project="devel:broken"><person userid="test" role="maintainer"/></package>"#,
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory",
+                r#"<directory><entry name="bar"/><entry name="excluded"/><entry name="other"/><entry name="current"/><entry name="broken"/><entry name="skipped"/></directory>"#,
+            )
+            .with_status(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/raw/pkgs/_meta/devel_packages",
+                if index_failed { 500 } else { 200 },
+                "bar devel:bar\nexcluded devel:bar\nskipped devel:bar\n",
+            )
+            .with(
+                "https://api.opensuse.org/source/devel:bar/_meta",
+                r#"<project name="devel:bar"><title>devel:bar</title><scmsync>https://src.opensuse.org/devel:bar/bar</scmsync></project>"#,
+            )
+            .with_status(
+                "https://src.opensuse.org/api/v1/repos/devel:bar/bar/raw/_maintainership.json",
+                status,
+                "private failure detail",
+            )
+    }
+
+    #[test]
+    fn update_check_partial_scope_auth_finishes_only_affected_request() {
+        check_early_auth("bar", Outcome::ScopeFailed, Sweep::Requested, false);
+        check_early_auth("bar", Outcome::ScopeFailed, Sweep::Scheduled, false);
+    }
+
+    #[test]
+    fn update_check_watcher_auth_finishes_only_affected_request() {
+        check_early_auth("broken", Outcome::Failed, Sweep::Requested, false);
+        check_early_auth("broken", Outcome::Failed, Sweep::Scheduled, false);
+    }
+
+    #[test]
+    fn update_check_early_auth_survives_failed_save() {
+        check_early_auth("bar", Outcome::Pending, Sweep::Requested, true);
+        check_early_auth("broken", Outcome::Pending, Sweep::Scheduled, true);
+    }
+
+    fn check_early_auth(package: &str, expected: Outcome, sweep: Sweep, fail_save: bool) {
+        let http = git_scope_http(false, 401).with_status(
+            "https://api.opensuse.org/source/openSUSE:Factory/broken/broken.spec",
+            401,
+            "private failure detail",
+        );
+        let obs = crate::test_support::test_obs_client(&http);
+        let gitea = geectl::gitea::GiteaClient::with_base(
+            &http,
+            "https://src.opensuse.org",
+            Credentials::Bearer {
+                token: "fixture".into(),
+            },
+        )
+        .unwrap();
+        let factory = FactoryClient::new(&obs);
+        let live = DryRun::new(false);
+        let watcher = Watcher::new(&http, factory, None, &live);
+        let mut config = Config {
+            report_only: false,
+            dry_run: false,
+            ..Config::default()
+        };
+        if package == "broken" {
+            config.packages = vec!["broken".into(), "current".into()];
+        }
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let path = path.to_str().unwrap();
+        let instance = checks::instance_key(geectl::obs::OBS_API_BASE).unwrap();
+        let mut queue = Queue::open(path).unwrap();
+        queue.check_instance = Some(instance.clone());
+        let mut packages = [package, "current"];
+        if sweep == Sweep::Scheduled {
+            packages.reverse();
+        }
+        let affected = usize::from(sweep == Sweep::Scheduled);
+        for pkg in packages {
+            queue.request_check(&instance, pkg.into(), 5).unwrap();
+        }
+        let guard = fail_save.then(|| crate::atomic::guard_lock(path.as_ref()).unwrap());
+        let error = discover_updates(
+            &obs,
+            &factory,
+            &watcher,
+            &config,
+            &mut queue,
+            None,
+            &live,
+            sweep,
+            Some(&gitea),
+            None,
+            &[],
+        )
+        .unwrap_err();
+        drop(guard);
+        assert!(
+            crate::error::auth_rejection_reason(&error).is_some(),
+            "{error}"
+        );
+        assert!(!crate::error::auth_rejection_noted());
+        assert_eq!(queue.update_checks[affected].outcome, expected);
+        let authed = http.authed_gets();
+        let gets = http.gets();
+        if package == "bar" {
+            assert!(
+                gets.last().unwrap().ends_with("/_maintainership.json"),
+                "{gets:?}"
+            );
+            assert!(!authed.iter().any(|url| url.ends_with(".spec")));
+        } else {
+            assert!(
+                authed.last().unwrap().ends_with("/broken.spec"),
+                "{authed:?}"
+            );
+            assert!(gets.is_empty());
+        }
+        assert!(http.posted().is_empty());
+        drop(queue);
+        let mut disk = Queue::open(path).unwrap();
+        assert!(disk.entries().is_empty());
+        assert_eq!(disk.update_checks[affected].outcome, expected);
+        assert_eq!(disk.update_checks[1 - affected].outcome, Outcome::Pending);
+        assert!(disk.update_checks[1 - affected].completed_at.is_none());
+        assert!(!std::fs::read_to_string(path)
+            .unwrap()
+            .contains("private failure detail"));
+        if fail_save {
+            assert!(disk.update_checks[affected].completed_at.is_none());
+        } else {
+            let at = disk.update_checks[affected].completed_at.unwrap();
+            assert!(matches!(
+                disk.request_check(&instance, package.into(), at + 1)
+                    .unwrap(),
+                checks::Admission::Limited(_)
+            ));
+            assert!(matches!(
+                disk.request_check(&instance, package.into(), at + 300)
+                    .unwrap(),
+                checks::Admission::Queued(_)
+            ));
+        }
+    }
+
+    fn check_git_scope_failure(sweep: Sweep, index_failed: bool) {
+        let http = git_scope_http(index_failed, 500);
+        let obs = crate::test_support::test_obs_client(&http);
+        let gitea = geectl::gitea::GiteaClient::with_base(
+            &http,
+            "https://src.opensuse.org",
+            Credentials::Bearer {
+                token: "fixture".into(),
+            },
+        )
+        .unwrap();
+        let factory = FactoryClient::new(&obs);
+        let live = DryRun::new(false);
+        let watcher = Watcher::new(&http, factory, None, &live);
+        let config = Config {
+            exclusions: vec!["excluded".into()],
+            report_only: false,
+            dry_run: false,
+            ..crate::config::load_config_text(
+                "package_overrides:\n  skipped:\n    skip: disabled\n  bar:\n    skip: disabled\n",
+            )
+            .unwrap()
+        };
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let path = path.to_str().unwrap();
+        let instance = checks::instance_key(geectl::obs::OBS_API_BASE).unwrap();
+        let mut queue = Queue::open(path).unwrap();
+        let packages = [
+            "bar", "excluded", "other", "missing", "current", "broken", "skipped",
+        ];
+        for pkg in packages {
+            queue.request_check(&instance, pkg.into(), 5).unwrap();
+        }
+        queue.check_instance = Some(instance.clone());
+        for _ in 0..if sweep == Sweep::Requested {
+            packages.len()
+        } else {
+            1
+        } {
+            let (_, coverage) = discover_updates(
+                &obs,
+                &factory,
+                &watcher,
+                &config,
+                &mut queue,
+                None,
+                &live,
+                sweep,
+                Some(&gitea),
+                None,
+                &[],
+            )
+            .unwrap();
+            let CoverageVerdict::Partial { lost, undetermined } = coverage.verdict else {
+                panic!("expected partial Git coverage");
+            };
+            assert!(lost.iter().any(|source| source == "git-maintainership"));
+            assert_eq!(undetermined.iter().any(|pkg| pkg == "bar"), !index_failed);
+            assert_eq!(
+                undetermined.iter().any(|pkg| pkg == "skipped"),
+                !index_failed
+            );
+        }
+        drop(queue);
+        let mut disk = Queue::open(path).unwrap();
+        assert!(disk.entries().is_empty());
+        assert_eq!(disk.update_checks[0].outcome, Outcome::ScopeFailed);
+        assert_eq!(disk.update_checks[1].outcome, Outcome::OutsideScope);
+        assert_eq!(
+            disk.update_checks[2].outcome,
+            if index_failed {
+                Outcome::ScopeFailed
+            } else {
+                Outcome::OutsideScope
+            }
+        );
+        assert_eq!(disk.update_checks[3].outcome, Outcome::OutsideScope);
+        assert_eq!(disk.update_checks[4].outcome, Outcome::Current);
+        assert_eq!(disk.update_checks[5].outcome, Outcome::Failed);
+        assert_eq!(disk.update_checks[6].outcome, Outcome::Overridden);
+        let at = disk.update_checks[0].completed_at.unwrap();
+        assert!(matches!(
+            disk.request_check(&instance, "bar".into(), at + 299)
+                .unwrap(),
+            checks::Admission::Limited(Some(1))
+        ));
+        assert!(matches!(
+            disk.request_check(&instance, "bar".into(), at + 300)
+                .unwrap(),
+            checks::Admission::Queued(8)
+        ));
+    }
+
+    #[test]
+    fn update_check_failed_save_discards_only_discovery_escalations() {
+        check_escalation_recovery(false);
+    }
+
+    #[test]
+    fn update_check_auth_failed_save_discards_only_discovery_escalations() {
+        check_escalation_recovery(true);
+    }
+
+    #[test]
+    fn update_check_scheduled_decline_survives_failed_save_and_restart() {
+        check_scheduled_decline(false, false);
+    }
+
+    #[test]
+    fn update_check_requested_decline_preserves_tagged_siblings_until_poll() {
+        check_scheduled_decline(true, false);
+    }
+
+    #[test]
+    fn update_check_late_decline_waits_for_scheduled_poll() {
+        check_scheduled_decline(false, true);
+    }
+
+    #[test]
+    fn update_check_late_decline_isolates_blocked_siblings() {
+        check_scheduled_decline(true, true);
+    }
+
+    fn check_scheduled_decline(tagged: bool, late: bool) {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let path = path.to_str().unwrap();
+        let live = DryRun::new(false);
+        let mut queue = Queue::open(path).unwrap();
+        let tag = if tagged { "obs:api" } else { "" };
+        queue.set_submission_baseline(
+            SubmissionBaseline {
+                updated_at: "2026-12-02T00:00:00Z".into(),
+                ..Default::default()
+            },
+            &live,
+        );
+        for (instance, alias) in [("obs:other", "other"), (tag, "api")] {
+            if !tagged && alias == "other" {
+                continue;
+            }
+            let mut entry = QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            );
+            entry.instance = instance.into();
+            queue
+                .add(entry.clone(), DedupChecks::none(), &live)
+                .unwrap();
+            queue
+                .mark_filed_for("foo", instance, "1400001", alias, "foo", &live)
+                .unwrap();
+            if late {
+                queue
+                    .add(entry, DedupChecks::none(), &live)
+                    .unwrap()
+                    .unwrap();
+                queue
+                    .set_status_for("foo", instance, "blocked", &live)
+                    .unwrap();
+                let refreshed = queue.find_for("foo", instance).unwrap();
+                assert!(refreshed.sr_id.is_none());
+                assert_eq!(refreshed.filed_filing.as_ref().unwrap().instance, alias);
+            }
+        }
+        let fake = recovery_http(false).with(
+            "https://api.opensuse.org/request/1400001?withhistory=1",
+            r#"<request id="1400001" creator="freshcrab"><action type="submit"><source package="foo" project="home:freshcrab"/><target package="foo" project="devel:foo"/></action><state name="declined" when="2010-12-27T01:36:29" who="carol"><comment>fix the spec</comment></state></request>"#,
+        );
+        let obs = crate::test_support::test_obs_client(&fake);
+        let identities =
+            InstanceIdentities::from([("api".into(), (Some("freshcrab".into()), None))]);
+        let instances = std::collections::HashMap::from([(
+            "api".into(),
+            (
+                geectl::obs::OBS_API_BASE.into(),
+                crate::test_support::test_obs_client(&fake),
+            ),
+        )]);
+        assert!(!run_delta_watch(
+            &mut queue,
+            &identities,
+            &Default::default(),
+            &Default::default(),
+            &instances,
+            &live
+        ));
+        let old = queue.find_for("foo", tag).unwrap().clone();
+        assert_eq!(old.status, if late { "blocked" } else { "done" });
+        assert_eq!(old.declined_filing.as_ref().unwrap().decliner, "carol");
+        let sibling = queue.find_for("foo", "obs:other").cloned();
+        queue.save(&live).unwrap();
+        let instance = checks::instance_key(geectl::obs::OBS_API_BASE).unwrap();
+        queue.request_check(&instance, "foo".into(), 5).unwrap();
+        drop(queue);
+
+        let client = std::sync::Arc::new(crate::notify::tests::FlakyHttpClient::new(0));
+        let notifier = crate::notify::Notifier::with_urls(
+            Some("https://discord.example/hook".into()),
+            None,
+            client.clone(),
+        );
+        let reopen = || {
+            let mut queue = Queue::open(path).unwrap();
+            queue.check_instance = Some(instance.clone());
+            queue.set_notifier(notifier.clone());
+            queue
+        };
+        let config = Config {
+            packages: vec!["foo".into()],
+            report_only: false,
+            dry_run: false,
+            ..Config::default()
+        };
+        let factory = FactoryClient::new(&obs);
+        let watcher = Watcher::new(&fake, factory, None, &live);
+        let run = |q: &mut Queue, sweep| {
+            discover_updates(
+                &obs,
+                &factory,
+                &watcher,
+                &config,
+                q,
+                None,
+                &live,
+                sweep,
+                None,
+                None,
+                &[],
+            )
+        };
+        let mut queue = reopen();
+        if tagged || late {
+            run(&mut queue, Sweep::Requested).unwrap();
+            queue.save_and_flush(&live).unwrap();
+            let disk = Queue::open_read(path).unwrap();
+            let checked = disk.find_for("foo", tag).unwrap();
+            assert_eq!(checked.status, old.status);
+            assert_eq!(checked.events, old.events);
+            assert_eq!(checked.filed_filing, old.filed_filing);
+            assert_eq!(checked.declined_filing, old.declined_filing);
+            assert!(checked.escalation_pending.is_none());
+            assert_eq!(disk.find_for("foo", "obs:other"), sibling.as_ref());
+            assert_eq!(disk.update_checks[0].outcome, Outcome::Filed);
+            if !late {
+                assert_eq!(checked, &old);
+                let later = queue.update_checks[0].completed_at.unwrap() + 301;
+                queue.request_check(&instance, "foo".into(), later).unwrap();
+            }
+        } else {
+            let guard = crate::atomic::guard_lock(path.as_ref()).unwrap();
+            run(&mut queue, Sweep::Scheduled).unwrap_err();
+            drop(guard);
+            queue.save_and_flush(&live).unwrap();
+            assert_eq!(queue.find_for("foo", tag).unwrap(), &old);
+        }
+        assert!(client.posted().is_empty());
+        drop(queue);
+        let mut queue = reopen();
+        assert_eq!(
+            queue.update_checks.last().unwrap().outcome,
+            if late {
+                Outcome::Filed
+            } else {
+                Outcome::Pending
+            }
+        );
+        for _ in 0..2 {
+            run(&mut queue, Sweep::Scheduled).unwrap();
+            queue.save_and_flush(&live).unwrap();
+            let disk = Queue::open_read(path).unwrap();
+            let entry = disk.find_for("foo", tag).unwrap();
+            assert_eq!(entry.status, "escalated");
+            assert_eq!(entry.sr_id, old.sr_id);
+            assert_eq!(entry.filed_at, old.filed_at);
+            assert_eq!(entry.filed_filing, old.filed_filing);
+            assert_eq!(entry.declined_filing, old.declined_filing);
+            assert_eq!(
+                entry
+                    .events
+                    .iter()
+                    .filter(|e| e.event == "escalated")
+                    .count(),
+                1
+            );
+            assert!(entry
+                .events
+                .last()
+                .unwrap()
+                .blocker
+                .as_ref()
+                .unwrap()
+                .contains("1400001 declined by carol"));
+            assert_eq!(disk.find_for("foo", "obs:other"), sibling.as_ref());
+            assert_eq!(client.posted().len(), 1);
+            assert!(client.posted()[0].1.contains("1400001"));
+            assert_eq!(
+                disk.update_checks.last().unwrap().outcome,
+                if late {
+                    Outcome::Filed
+                } else {
+                    Outcome::Escalated
+                }
+            );
+        }
+    }
+
+    fn recovery_http(auth: bool) -> FakeHttpClient {
+        let mut fake = FakeHttpClient::new();
+        for pkg in ["aaa", "bbb", "ccc", "current", "foo"] {
+            let probe = FakeHttpClient::new();
+            let _ = crate::test_support::test_obs_client(&probe).has_open_sr(pkg);
+            let status = if auth && pkg == "bbb" { 401 } else { 200 };
+            let spec = format!("https://api.opensuse.org/source/openSUSE:Factory/{pkg}/{pkg}.spec");
+            let repology = format!("https://repology.org/api/v1/project/{pkg}");
+            fake = fake
+                .with_status(&probe.authed_gets().pop().unwrap(), status, r#"<collection matches="0"/>"#)
+                .with(&spec, if pkg == "current" { "Version: 2.0\n" } else { "Version: 1.9\n" })
+                .with(&repology, r#"[{"repo":"fedora_41","version":"2.0","status":"newest"},{"repo":"debian_12","version":"2.0","status":"newest"}]"#);
+        }
+        fake
+    }
+
+    fn check_escalation_recovery(auth: bool) {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let path = path.to_str().unwrap();
+        let live = DryRun::new(false);
+        let mut queue = Queue::open(path).unwrap();
+        let instance = checks::instance_key(geectl::obs::OBS_API_BASE).unwrap();
+        queue.check_instance = Some(instance.clone());
+        queue.request_check(&instance, "bbb".into(), 5).unwrap();
+        let client = std::sync::Arc::new(crate::notify::tests::FlakyHttpClient::new(1));
+        let notifier = crate::notify::Notifier::with_urls(
+            Some("https://discord.example/hook".into()),
+            None,
+            client.clone(),
+        );
+        queue.set_notifier(notifier.clone());
+        for pkg in ["aaa", "retry", "unrelated"] {
+            queue
+                .add(
+                    QueueEntry::new(
+                        pkg,
+                        "1.9",
+                        "2.0",
+                        "repology",
+                        &Target::Factory,
+                        UpdateKind::Routine,
+                    ),
+                    DedupChecks::none(),
+                    &live,
+                )
+                .unwrap();
+        }
+        queue.mark_filed("aaa", "1400001", &live).unwrap();
+        assert!(queue
+            .record_declined_filing("aaa", "", "1400001", "carol", "fix the spec", &live)
+            .unwrap());
+        queue.escalate("retry", "retry this", &live).unwrap();
+        queue.save_and_flush(&live).unwrap();
+        assert!(client.posted().is_empty());
+        queue.escalate("unrelated", "keep this", &live).unwrap();
+        assert_eq!(notifier.pending_len(), 1);
+
+        let config = Config {
+            packages: vec!["aaa".into(), "bbb".into()],
+            report_only: false,
+            dry_run: false,
+            ..Config::default()
+        };
+        let fake = recovery_http(auth);
+        let obs = crate::test_support::test_obs_client(&fake);
+        let factory = FactoryClient::new(&obs);
+        let watcher = Watcher::new(&fake, factory, None, &live);
+        let run = |q: &mut Queue| {
+            discover_updates(
+                &obs,
+                &factory,
+                &watcher,
+                &config,
+                q,
+                None,
+                &live,
+                Sweep::Scheduled,
+                None,
+                None,
+                &[],
+            )
+        };
+        let guard = crate::atomic::guard_lock(path.as_ref()).unwrap();
+        let error = run(&mut queue).unwrap_err();
+        drop(guard);
+        assert_eq!(error.starts_with("OBS authentication rejected"), auth);
+        queue.save_and_flush(&live).unwrap();
+        let disk = Queue::open_read(path).unwrap();
+        assert_eq!(disk.find("aaa").unwrap().status, "done");
+        assert_eq!(disk.update_checks[0].outcome, Outcome::Pending);
+        let delivered = client.posted();
+        assert_eq!(delivered.len(), 2, "{delivered:?}");
+        assert!(delivered
+            .iter()
+            .any(|(_, body)| body.contains("retry this")));
+        assert!(delivered.iter().any(|(_, body)| body.contains("keep this")));
+
+        assert_eq!(run(&mut queue).is_err(), auth);
+        assert_eq!(
+            Queue::open_read(path).unwrap().find("aaa").unwrap().status,
+            "escalated"
+        );
+        assert_eq!(notifier.pending_len(), 1);
+        queue.save_and_flush(&live).unwrap();
+        queue.save_and_flush(&live).unwrap();
+        let delivered = client.posted();
+        assert_eq!(delivered.len(), 3);
+        assert!(delivered[2].1.contains("1400001"));
+    }
+
+    #[test]
+    fn update_check_failed_save_rolls_back_discovery_before_retry() {
+        check_discovery_recovery(false, true);
+    }
+
+    #[test]
+    fn update_check_auth_failure_commits_only_processed_requests() {
+        if std::env::var_os("FRESHCRAB_TEST_AUTH_BATCH").is_some() {
+            check_discovery_recovery(true, false);
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "pipeline::discovery_tests::update_check_auth_failure_commits_only_processed_requests", "--nocapture"])
+            .env("FRESHCRAB_TEST_AUTH_BATCH", "1")
+            .output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        let (batch, _) = stderr
+            .split_once("OBS authentication rejected")
+            .expect("auth error before retry");
+        for diagnostic in [
+            "updater discovery: override skip for skipped:",
+            "updater discovery: coverage Partial",
+            "updater discovery: WARNING: source anitya lost for aaa:",
+        ] {
+            assert_eq!(
+                batch.matches(diagnostic).count(),
+                1,
+                "{diagnostic}: {batch}"
+            );
+        }
+        check_discovery_recovery(true, true);
+    }
+
+    fn check_discovery_recovery(auth: bool, fail_save: bool) {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let path = path.to_str().unwrap();
+        let live = DryRun::new(false);
+        let instance = checks::instance_key(geectl::obs::OBS_API_BASE).unwrap();
+        let config = crate::config::load_config_text(
+            "report_only: false\ndry_run: false\npackages:\n  - aaa\n  - bbb\n  - ccc\n  - current\n  - skipped\nexclusions:\n  - excluded\npackage_overrides:\n  skipped:\n    skip: disabled\n",
+        )
+        .unwrap();
+        let mut queue = Queue::open(path).unwrap();
+        queue.check_instance = Some(instance.clone());
+        let fake = recovery_http(auth);
+        for pkg in ["aaa", "bbb", "ccc", "current"] {
+            queue.request_check(&instance, pkg.into(), 5).unwrap();
+        }
+        queue
+            .add(
+                QueueEntry::new(
+                    "dirty",
+                    "1",
+                    "2",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        if auth {
+            for pkg in ["bbb", "ccc", "current"] {
+                queue
+                    .add(
+                        QueueEntry::new(
+                            pkg,
+                            "1",
+                            "1.5",
+                            "repology",
+                            &Target::Factory,
+                            UpdateKind::Routine,
+                        ),
+                        DedupChecks::none(),
+                        &live,
+                    )
+                    .unwrap();
+                queue.mark_filed(pkg, "42", &live).unwrap();
+            }
+        }
+        for pkg in ["excluded", "skipped"] {
+            queue.request_check(&instance, pkg.into(), 5).unwrap();
+        }
+        Queue::open_read(path)
+            .unwrap()
+            .request_check(&instance, "other".into(), 6)
+            .unwrap();
+        let obs = crate::test_support::test_obs_client(&fake);
+        let factory = FactoryClient::new(&obs);
+        let watcher = Watcher::new(&fake, factory, None, &live);
+        let run = |q: &mut Queue, sweep| {
+            discover_updates(
+                &obs,
+                &factory,
+                &watcher,
+                &config,
+                q,
+                None,
+                &live,
+                sweep,
+                None,
+                None,
+                &[],
+            )
+        };
+        let guard = fail_save.then(|| crate::atomic::guard_lock(path.as_ref()).unwrap());
+        let error = run(
+            &mut queue,
+            if auth {
+                Sweep::Scheduled
+            } else {
+                Sweep::Requested
+            },
+        )
+        .unwrap_err();
+        drop(guard);
+        if auth {
+            assert!(error.starts_with("OBS authentication rejected"), "{error}");
+            eprintln!("{error}");
+        }
+        if fail_save {
+            assert!(queue.find("aaa").is_none());
+            assert!(queue.find("dirty").is_some());
+            queue.save(&live).unwrap();
+            let disk = Queue::open_read(path).unwrap();
+            assert!(disk.find("aaa").is_none());
+            if auth {
+                assert!(disk.find("bbb").unwrap().source_states.is_empty());
+            }
+            assert!(disk
+                .update_checks
+                .iter()
+                .all(|c| c.outcome == Outcome::Pending));
+            run(&mut queue, Sweep::Requested).unwrap();
+        }
+        drop(queue);
+        let mut queue = Queue::open(path).unwrap();
+        queue.check_instance = Some(instance);
+        assert_eq!(queue.update_checks.len(), 7);
+        assert!(queue.find("dirty").is_some());
+        assert_eq!(queue.update_checks[0].outcome, Outcome::Queued);
+        assert!(queue
+            .find("aaa")
+            .unwrap()
+            .source_states
+            .contains_key("repology"));
+        assert!(!queue.in_flight("bbb") && !queue.in_flight("ccc"));
+        if auth {
+            assert!(queue.find("ccc").unwrap().source_states.is_empty());
+            assert_eq!(queue.find("ccc").unwrap().sr_id.as_deref(), Some("42"));
+        }
+        if auth && !fail_save {
+            assert_eq!(queue.update_checks[1].outcome, Outcome::AuthRejected);
+            assert_eq!(
+                queue.update_checks[1].outcome.label(),
+                "Failed · OBS authentication rejected"
+            );
+            assert_eq!(queue.update_checks[3].outcome, Outcome::Current);
+            assert_eq!(queue.update_checks[4].outcome, Outcome::OutsideScope);
+            assert_eq!(queue.update_checks[5].outcome, Outcome::Overridden);
+            assert!(queue
+                .find("current")
+                .unwrap()
+                .source_states
+                .contains_key("repology"));
+            assert!(queue.update_checks[3..6]
+                .iter()
+                .all(|c| c.completed_at.is_some()));
+        } else {
+            assert_eq!(queue.update_checks[1].outcome, Outcome::Pending);
+            if auth {
+                run(&mut queue, Sweep::Requested).unwrap_err();
+            } else {
+                run(&mut queue, Sweep::Requested).unwrap();
+            }
+        }
+        assert_eq!(queue.update_checks[2].outcome, Outcome::Pending);
+        run(&mut queue, Sweep::Requested).unwrap();
+        let disk = Queue::open_read(path).unwrap();
+        assert_eq!(disk.update_checks[0].outcome, Outcome::Queued);
+        assert_eq!(
+            disk.update_checks[1].outcome,
+            if auth {
+                Outcome::AuthRejected
+            } else {
+                Outcome::Queued
+            }
+        );
+        assert_eq!(disk.update_checks[2].outcome, Outcome::Queued);
+        assert_eq!(disk.update_checks[6].outcome, Outcome::Pending);
+    }
+
+    #[test]
+    fn update_check_duplicate_scheduled_package_keeps_first_outcome() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let path = path.to_str().unwrap();
+        let mut queue = Queue::open(path).unwrap();
+        let instance = checks::instance_key(geectl::obs::OBS_API_BASE).unwrap();
+        queue.request_check(&instance, "foo".into(), 5).unwrap();
+        queue.check_instance = Some(instance);
+        let config = crate::config::load_config_text(
+            "report_only: false\ndry_run: false\npackages:\n  - foo\n  - foo\n",
+        )
+        .unwrap();
+        let live = DryRun::new(false);
+        let probe = FakeHttpClient::new();
+        let _ = crate::test_support::test_obs_client(&probe).has_open_sr("foo");
+        let fake = FakeHttpClient::new()
+            .with(&probe.authed_gets().pop().unwrap(), r#"<collection matches="0"/>"#)
+            .with("https://api.opensuse.org/source/openSUSE:Factory/foo/_meta", r#"<package name="foo" project="openSUSE:Factory"/>"#)
+            .with("https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec", "Version: 1.9\n")
+            .with("https://repology.org/api/v1/project/foo",r#"[{"repo":"fedora_41","version":"2.0","status":"newest"},{"repo":"debian_12","version":"2.0","status":"newest"}]"#);
+        let obs = crate::test_support::test_obs_client(&fake);
+        let factory = FactoryClient::new(&obs);
+        let watcher = Watcher::new(&fake, factory, None, &live);
+        discover_updates(
+            &obs,
+            &factory,
+            &watcher,
+            &config,
+            &mut queue,
+            None,
+            &live,
+            Sweep::Scheduled,
+            None,
+            None,
+            &[],
+        )
+        .unwrap();
+        let disk = Queue::open_read(path).unwrap();
+        assert_eq!(disk.entries().len(), 1);
+        assert_eq!(disk.update_checks[0].outcome, Outcome::Queued);
+    }
+
+    #[test]
+    fn update_check_rechecks_scope_after_restart_and_shares_scheduled_discovery() {
+        let dry = DryRun::new(false);
+        for (case, expected) in [
+            ("excluded", Outcome::OutsideScope),
+            ("no-gitea-client", Outcome::ScopeFailed),
+            ("missing-login", Outcome::ScopeFailed),
+            ("skip: disabled", Outcome::Overridden),
+            ("track:\n      registry: pypi", Outcome::Failed),
+            ("pin: 1.9", Outcome::Overridden),
+            ("track:\n      tag_prefix: foo-v", Outcome::Overridden),
+            ("lockstep_with: bar", Outcome::Overridden),
+            ("no-stable", Outcome::Current),
+            ("current", Outcome::Current),
+            ("pending", Outcome::InFlight),
+            ("declined", Outcome::Filed),
+            ("tagged", Outcome::Filed),
+            ("open", Outcome::InFlight),
+            ("scheduled", Outcome::Queued),
+            ("wake", Outcome::Queued),
+        ] {
+            let dir = crate::test_support::test_tempdir().unwrap();
+            let path = dir.path().join("queue.json");
+            let path = path.to_str().unwrap();
+            let mut queue = Queue::open(path).unwrap();
+            queue
+                .request_check("obs/https/api.opensuse.org", "foo".into(), 5)
+                .unwrap();
+            drop(queue);
+            let mut queue = Queue::open(path).unwrap();
+            queue.check_instance = Some("obs/https/api.opensuse.org".into());
+            let mut filed_at = None;
+            if matches!(case, "declined" | "pending" | "tagged") {
+                let mut old = QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                );
+                if case == "tagged" {
+                    old.instance = "obs:work".into();
+                }
+                queue.add(old, DedupChecks::none(), &dry).unwrap();
+                if case == "declined" {
+                    queue.mark_filed("foo", "42", &dry).unwrap();
+                } else if case == "tagged" {
+                    queue
+                        .mark_filed_for("foo", "obs:work", "42", "obs:work", "foo", &dry)
+                        .unwrap();
+                    filed_at = queue.entries()[0].filed_at.clone();
+                    assert!(filed_at.is_some());
+                }
+            }
+            let mut config = Config {
+                report_only: false,
+                dry_run: false,
+                ..Config::default()
+            };
+            if !matches!(case, "missing-login" | "no-gitea-client") {
+                config.packages.push("foo".into());
+            }
+            if case == "excluded" {
+                config.exclusions.push("foo".into());
+            }
+            if matches!(expected, Outcome::Overridden | Outcome::Failed) {
+                config = crate::config::load_config_text(&format!(
+                    "report_only: false\ndry_run: false\npackages:\n  - foo\n  - bar\npackage_overrides:\n  foo:\n    {case}\n"
+                )).unwrap();
+            }
+            let probe = FakeHttpClient::new();
+            let client = crate::test_support::test_obs_client(&probe);
+            let _ = client.has_open_sr("foo");
+            let sr = probe.authed_gets().pop().unwrap();
+            let submissions = if case == "open" {
+                r#"<collection matches="1"><request id="10"><action type="submit"><source project="home:test" package="foo"/><target project="devel" package="foo"/></action><state name="new"/></request></collection>"#
+            } else {
+                r#"<collection matches="0"/>"#
+            };
+            let fake = FakeHttpClient::new()
+                .with("https://api.opensuse.org/group", "<directory></directory>")
+                .with("https://api.opensuse.org/search/package?match=person%2F%40userid%3D%27test%27&limit=1000&offset=0", "<collection matches=\"0\"></collection>")
+                .with("https://api.opensuse.org/source/openSUSE:Factory", r#"<directory><entry name="foo"/></directory>"#)
+                .with(&sr, submissions)
+                .with("https://api.opensuse.org/source/openSUSE:Factory/foo/_meta", r#"<package name="foo" project="openSUSE:Factory"/>"#)
+                .with("https://release-monitoring.org/api/v2/projects/?name=foo",r#"{"items":[]}"#)
+                .with("https://distrowatch.com/table.php?distribution=opensuse","<table><tr><td>bar</td><td>1.0</td></tr></table>")
+                .with("https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec", match case {
+                    "current" => "Version: 2.0\n",
+                    "no-stable" | "track:\n      registry: pypi" => "Name: foo\nVersion: 1.9\nSource0: https://files.pythonhosted.org/packages/source/f/foo/foo-1.9.tar.gz\n",
+                    _ => "Version: 1.9\n",
+                })
+                .with("https://repology.org/api/v1/project/foo",r#"[{"repo":"fedora_41","version":"2.0","status":"newest"},{"repo":"debian_12","version":"2.0","status":"newest"}]"#);
+            let fake = if case == "no-stable" {
+                fake.with(
+                    "https://pypi.org/pypi/foo/json",
+                    r#"{"info":{"name":"foo","version":"2.0rc1"},"releases":{"2.0rc1":[{"upload_time_iso_8601":"2024-06-01T00:00:00Z"}]}}"#,
+                )
+            } else {
+                fake
+            };
+            let obs = if case == "missing-login" {
+                geectl::obs::ObsClient::with_credentials(
+                    &fake,
+                    Credentials::Bearer {
+                        token: "fixture".into(),
+                    },
+                )
+                .unwrap()
+            } else {
+                crate::test_support::test_obs_client(&fake)
+            };
+            let factory = FactoryClient::new(&obs);
+            let watcher = Watcher::new(&fake, factory, None, &dry);
+            let sweep = if case == "scheduled" {
+                Sweep::Scheduled
+            } else {
+                Sweep::Requested
+            };
+            let result = discover_updates(
+                &obs,
+                &factory,
+                &watcher,
+                &config,
+                &mut queue,
+                None,
+                &dry,
+                sweep,
+                None,
+                None,
+                &[],
+            );
+            assert_eq!(
+                result.is_err(),
+                case == "missing-login",
+                "{case}: {:?}",
+                result.err()
+            );
+            if case == "no-stable" {
+                let (_, coverage) = result.unwrap();
+                assert!(coverage.notes.iter().any(|note| {
+                    note.package == "foo"
+                        && note.override_applied == crate::watcher::OverrideKind::Registry
+                }));
+            }
+            let disk = Queue::open_read(path).unwrap();
+            if case == "skip: disabled" {
+                assert!(!fake
+                    .authed_gets()
+                    .iter()
+                    .any(|url| url.ends_with("/foo.spec")));
+            }
+            if case == "tagged" {
+                let entry = disk.find_for("foo", "obs:work").unwrap();
+                assert_eq!(entry.status, "done");
+                assert_eq!(entry.sr_id.as_deref(), Some("42"));
+                assert_eq!(entry.filed_at, filed_at);
+            }
+            assert_eq!(
+                disk.update_checks[0].outcome,
+                expected,
+                "{case}: {:?}",
+                fake.gets()
+            );
+            assert_eq!(
+                disk.in_flight("foo"),
+                expected == Outcome::Queued || case == "pending",
+                "{case}"
+            );
+            if expected == Outcome::Queued {
+                if case == "wake" {
+                    let states = &disk.find("foo").unwrap().source_states;
+                    assert_eq!(states, &queue.find("foo").unwrap().source_states);
+                    assert!(states.contains_key("repology"));
+                }
+                discover_updates(
+                    &obs,
+                    &factory,
+                    &watcher,
+                    &config,
+                    &mut queue,
+                    None,
+                    &dry,
+                    Sweep::Scheduled,
+                    None,
+                    None,
+                    &[],
+                )
+                .unwrap();
+                assert_eq!(queue.entries().len(), 1);
+            }
+            assert!(fake.posted().is_empty());
+        }
+    }
 
     fn tmp_path() -> String {
         use std::sync::atomic::{AtomicU64, Ordering};

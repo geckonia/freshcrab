@@ -1130,13 +1130,16 @@ live in the daemon alone, so the dashboard unit is secret-less.
   UI process's own flags now.
 - Routes: the UI serves `GET /` (the dashboard page), `GET
   /item?...`, `GET /budget`, and `GET /activity` as HTML, and
-  proxies `/api/*` verbatim. The daemon serves `GET /api/state`,
+  proxies `/api/*` (see Auth for the update-check header).
+  The daemon serves `GET /api/state`,
   `GET /api/entry-view`, `GET /api/worker-log`, `GET /api/queue`
   (the list as JSON),
   `GET /api/item?...`, `GET /api/budget` (the budget panel as
   JSON), `GET /api/activity`, `POST /api/priority` (the priority
-  mutation), and `POST /api/decide` / `POST /api/review-decide`
-  (the human decisions). Unknown paths 404, wrong method 405,
+  mutation), `POST /api/decide` / `POST /api/review-decide`
+  (the human decisions), and `POST /api/update-check` (request
+  Factory discovery for one package without advancing dispatch
+  or submission). Unknown paths 404, wrong method 405,
   malformed JSON 400, oversized body 413 (64 KiB cap). Item URLs
   are query params:
   `?kind=updater&package=<package>&instance=<instance>` or
@@ -1210,6 +1213,12 @@ live in the daemon alone, so the dashboard unit is secret-less.
   refused with 403 and logged. A non-loopback bind logs a warning
   at startup: neither surface has authentication, so anyone who
   can reach it can read the queue.
+  For `POST /api/update-check`, both hops reject a supplied
+  `Origin` unless it matches `http://` plus the loopback `Host`,
+  and a supplied `Sec-Fetch-Site` unless it is `same-origin`.
+  After validating the caller, the UI adds `Freshcrab-Update-Check: v1`.
+  The daemon requires exactly one such header, including from
+  direct clients, so older proxies cannot skip the UI checks.
 - The notification link: with `ui_base_url` configured,
   notifications carry a second link line to the item's dashboard
   page after the forge link; unset means no UI line. The UI link
