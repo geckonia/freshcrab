@@ -441,6 +441,7 @@ fn duplicate_api_version_is_503_not_stale_cache() {
     let compatible = state_json(freshcrab_api::API_VERSION);
     let mismatched = state_json(99);
     let duplicate = |first: &str, rest: &str| format!("{{\"api_version\":{first},{}", &rest[1..]);
+    let deep = format!("{}1{}", "[".repeat(200), "]".repeat(200));
     let (daemon, handle) = raw_daemon(vec![
         raw_ok(&compatible),
         raw_ok(&duplicate("99", &compatible)),
@@ -453,12 +454,28 @@ fn duplicate_api_version_is_503_not_stale_cache() {
             &compatible,
         )),
         raw_ok(&format!("{{\"api\\u005fversion\":99,{}", &compatible[1..])),
+        // A value nested past serde_json's recursion limit must
+        // not mask the verdict as unreachable (stale cache):
+        // neither as the duplicate api_version nor as a retyped
+        // daemon_version beside a mismatched api_version.
+        raw_ok(&duplicate(&deep, &compatible)),
+        raw_ok(&format!(
+            "{{\"api_version\":99,\"daemon_version\":{deep},{}",
+            &compatible[1..]
+        )),
+        // A lone-surrogate key is valid JSON grammar and must
+        // not mask the mismatch either, before or after it.
+        raw_ok(&format!("{{\"\\ud800\":1,{}", &mismatched[1..])),
+        raw_ok(&format!(
+            "{{{},\"\\ud800\":1}}",
+            &mismatched[1..mismatched.len() - 1]
+        )),
         raw_ok(&compatible),
     ]);
     let mut server = UiServer::new(daemon);
     let response = server.handle(&get("/"), loopback());
     assert_eq!(response.status, 200);
-    for _ in 0..4 {
+    for _ in 0..8 {
         let response = server.handle(&get("/"), loopback());
         assert_eq!(response.status, 503);
         let body = String::from_utf8_lossy(&response.body);
