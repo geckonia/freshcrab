@@ -13,17 +13,25 @@
 # named with the placeholder tag `ghcr.io/geckonia/freshcrab:vX.Y.Z`
 # and the reader substitutes the latest release, so there is no doc
 # sentence to rewrite and no doc tag that can lag a release. The
-# stale check below is scoped to the release surfaces — the places
-# this repo publishes its own version (markdown anywhere, docs/,
-# contrib/, completions/, man/ and scripts/) — and confirms no old
-# version copy survives there; code, tests and CI configuration carry
-# unrelated versions that can equal this repo's by coincidence, so
-# they are not grepped for the old version. A second check refuses
-# any concrete freshcrab image tag or digest pin anywhere outside
-# source and test trees, at any age and precision: the placeholder
-# is the only version form the docs may carry, so a concrete tag
-# or digest is a pinned copy whether it lags the old version,
-# equals it, or runs ahead.
+# stale check below is scoped to the release surfaces enumerated
+# at the check itself — docs/, contrib/, completions/, man/ and
+# scripts/ whole, markdown and changelog-style doc names anywhere,
+# and plain-text/markup/shell doc files outside source, test and
+# CI trees — and confirms no old version copy survives there.
+# That enumeration is the bound: code, tests, CI configuration and
+# config/data files (YAML, JSON, TOML, Dockerfile and the like)
+# outside those surfaces carry unrelated versions that can equal
+# this repo's by coincidence, so they are not grepped for the old
+# version. A second check refuses a concrete tag or digest pin on
+# any freshcrab-prefixed image name anywhere outside source and
+# test trees, at any age and precision: the placeholder is the
+# only version form the docs may carry, so a concrete tag or
+# digest is a pinned copy whether it lags the old version, equals
+# it, or runs ahead. Both checks scan tracked and untracked
+# non-ignored files with backslash-newline continuations joined,
+# so a reference split across a shell continuation line is seen
+# whole; other shell spellings (quote concatenation and the like)
+# are outside the bound.
 # The script rewrites the workspace line
 # and regenerates the pages, then verifies the result, so a
 # half-applied bump fails here rather than riding along in a
@@ -59,13 +67,11 @@ fi
 # dirty tree behind. Installed after the clean-tree precondition: a
 # failure before this point has edited nothing, so there is nothing
 # to restore.
-subst_tmp=""
 stale_tmp=""
 tag_tmp=""
 gen_tmp=""
 cleanup() {
   local rc=$?
-  if [ -n "$subst_tmp" ]; then rm -f "$subst_tmp"; fi
   if [ -n "$stale_tmp" ]; then rm -f "$stale_tmp"; fi
   if [ -n "$tag_tmp" ]; then rm -f "$tag_tmp"; fi
   if [ -n "$gen_tmp" ]; then rm -rf "$gen_tmp"; fi
@@ -248,29 +254,150 @@ for surface in "Cargo.lock freshcrab:$locked_old" "Cargo.lock freshcrab-api:$api
   fi
 done
 
-# In-place edit without GNU sed -i; `cat >` keeps the file's mode.
-subst() { # sed-script file
-  local tmp
-  tmp=$(mktemp)
-  # Registered with the script-wide EXIT cleanup, not a trap of its
-  # own (which would replace it): a failure mid-call still removes
-  # the tempfile, and so does any later failure.
-  subst_tmp="$tmp"
-  sed "$1" "$2" >"$tmp"
-  cat "$tmp" >"$2"
-  rm -f "$tmp"
-  subst_tmp=""
+# Rewrite the one workspace version value, in whichever quote
+# style it carries, leaving every other byte of the manifest
+# alone. The candidate search is string- and comment-aware: a
+# `version = "..."` line or a `[table]` line inside a multiline
+# description string is string content, not a key or a header, so
+# a valid [workspace.package] description cannot shadow or
+# truncate the real line. Only a plain single-line string value
+# under a plain [workspace.package] header is rewritten; a
+# dotted, inline-table or multiline-string workspace version
+# parses above but has no such line, so the rewrite refuses and
+# the EXIT cleanup restores the tree rather than guessing.
+rewrite_workspace_version() {
+  python3 - "$old" "$new" <<'PYEOF'
+import re
+import sys
+import tomllib
+
+old, new = sys.argv[1], sys.argv[2]
+with open("Cargo.toml", "rb") as fh:
+    text = fh.read().decode("utf-8")
+
+# Spans of strings and comments, plus bracket depth at every
+# offset outside them. A candidate inside a span, or nested in an
+# array or inline table, is not a table-level key.
+spans = []
+depth = [0] * (len(text) + 1)
+i, level = 0, 0
+while i < len(text):
+    depth[i] = level
+    ch = text[i]
+    if ch == "#":
+        end = text.find("\n", i)
+        end = len(text) if end < 0 else end
+        spans.append((i, end))
+        i = end
+        continue
+    if text.startswith(('"""', "'''"), i):
+        quote = text[i : i + 3]
+        j = i + 3
+        while j < len(text):
+            if quote == '"""' and text[j] == "\\":
+                j += 2
+                continue
+            if text.startswith(quote, j):
+                j += 3
+                break
+            j += 1
+        spans.append((i, j))
+        i = j
+        continue
+    if ch in "\"'":
+        j = i + 1
+        while j < len(text) and text[j] != "\n":
+            if ch == '"' and text[j] == "\\":
+                j += 2
+                continue
+            if text[j] == ch:
+                j += 1
+                break
+            j += 1
+        spans.append((i, j))
+        i = j
+        continue
+    if ch in "[{":
+        level += 1
+    elif ch in "]}":
+        level -= 1
+    i += 1
+depth[len(text)] = level
+
+
+def in_span(pos):
+    # Strict at the start: a quoted key's own string span begins
+    # at the candidate, which is not string content shadowing it.
+    return any(start < pos < end for start, end in spans)
+
+
+def unquote(part):
+    part = part.strip()
+    if part[:1] in "\"'":
+        try:
+            return tomllib.loads("key = " + part)["key"]
+        except Exception:
+            return None
+    return part
+
+
+# Table headers at bracket depth zero, outside strings/comments.
+headers = []
+for match in re.finditer(r"(?m)^[ \t]*(\[\[?)([^\]\n]*)\]\]?", text):
+    if in_span(match.start()) or depth[match.start()] != 0:
+        continue
+    parts = []
+    buf, quote = "", None
+    for ch in match.group(2):
+        if quote:
+            buf += ch
+            if ch == quote:
+                quote = None
+        elif ch in "\"'":
+            quote = ch
+            buf += ch
+        elif ch == ".":
+            parts.append(buf)
+            buf = ""
+        else:
+            buf += ch
+    parts.append(buf)
+    headers.append(
+        (match.start(), match.group(1) == "[", [unquote(p) for p in parts])
+    )
+
+candidates = []
+pattern = re.compile(
+    r"(?m)^[ \t]*(\"[^\"]*\"|'[^']*'|version)[ \t]*=[ \t]*"
+    r"(\"" + re.escape(old) + r"\"|'" + re.escape(old) + r"')"
+)
+for match in pattern.finditer(text):
+    if in_span(match.start()) or depth[match.start()] != 0:
+        continue
+    if unquote(match.group(1)) != "version":
+        continue
+    table = None
+    for start, single, parts in headers:
+        if start < match.start():
+            table = (single, parts)
+    if table != (True, ["workspace", "package"]):
+        continue
+    value = match.group(2)
+    candidates.append((match.start(2) + 1, match.end(2) - 1))
+if len(candidates) != 1:
+    print(
+        "no single plain [workspace.package] version line to rewrite "
+        "in Cargo.toml (dotted, inline-table and multiline-string "
+        "forms are not rewritten)",
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
+start, end = candidates[0]
+with open("Cargo.toml", "wb") as fh:
+    fh.write((text[:start] + new + text[end:]).encode("utf-8"))
+PYEOF
 }
-
-old_re=${old//./\\.}
-
-# Rewrite the one workspace line in whichever quote style it
-# carries; the key's own quoting rides in the captured prefix. A
-# workspace version written as a dotted or inline-table key parses
-# above but matches no line here, so the diff guard below refuses
-# the bump and restores the tree rather than guessing at the edit.
-ws_range='/^[[:space:]]*\[[[:space:]]*["'\'']\{0,1\}workspace["'\'']\{0,1\}[[:space:]]*\.[[:space:]]*["'\'']\{0,1\}package["'\'']\{0,1\}[[:space:]]*\]/,/^[[:space:]]*\[/'
-subst "${ws_range}s/^\([[:space:]]*[\"']\{0,1\}version[\"']\{0,1\}[[:space:]]*=[[:space:]]*\)\"$old_re\"\(.*\)/\1\"$new\"\2/; ${ws_range}s/^\([[:space:]]*[\"']\{0,1\}version[\"']\{0,1\}[[:space:]]*=[[:space:]]*\)'$old_re'\(.*\)/\1'$new'\2/" Cargo.toml
+rewrite_workspace_version
 
 # -p freshcrab -p freshcrab-api -p freshcrab-ui updates only the
 # workspace crates'
@@ -340,81 +467,196 @@ for manifest_file in Cargo.toml crates/freshcrab-api/Cargo.toml crates/freshcrab
     exit 1
   fi
 done
+# Both checks below scan the same file set — tracked files plus
+# untracked non-ignored ones (the regenerated man pages are the
+# only untracked files a clean-tree bump creates, and they must be
+# scanned too) — with backslash-newline continuations joined
+# first, indentation included: a shell reference split across a
+# continuation line executes as the joined reference, so the scan
+# must see it joined. A binary hit cannot be exonerated by
+# reading its line, so it fails closed with its own diagnostic.
+# The scanner prints one hit path per line, binary hits as
+# `Binary file <path> matches`; exit 0 is clean, 1 is a hit, and
+# anything else is a scanner failure the caller refuses on.
+#
+# Source and test trees are the cargo layout: src/ and tests/ at
+# any depth (worker/src included), benches/, examples/ and fuzz/
+# at the root or under a crate, and any build.rs. An image-tag or
+# version string there is a fixture, not a published surface.
+scan_surfaces() { # stale OLD | tag
+  python3 - "$@" <<'PYEOF'
+import os
+import re
+import subprocess
+import sys
+
+mode = sys.argv[1]
+if mode == "stale":
+    # The old version must match as a whole token, not a
+    # substring: a plain search also matches longer versions that
+    # merely contain it (a 10.x release contains the 0.x string).
+    # There is no image-tag exception: the docs carry the
+    # placeholder tag, so an exact reference to the old version
+    # on a release surface is a stale copy like any other. That
+    # exception is what let the docs pin lag two releases
+    # unnoticed.
+    pattern = re.compile(
+        rb"(?<![0-9.])" + re.escape(sys.argv[2].encode()) + rb"(?![0-9.])"
+    )
+else:
+    # A concrete tag on any freshcrab-prefixed image name: a tag
+    # carrying a number, with an optional alpha prefix
+    # (release-, version-, ci- dated forms) and an optional v/V,
+    # at any precision — vX and vX.Y pin a release line just as
+    # surely as vX.Y.Z. Floating tags name no number (latest,
+    # ci, main, stable, edge) and the placeholder vX.Y.Z stay
+    # allowed. A digest pin (the OCI sha256/sha384/sha512 set,
+    # any algorithm or hex case or length) pins the exact image
+    # beside any tag or none, floating and placeholder included.
+    # The tag must start with a tag character, so volume lines
+    # (freshcrab-state:/var/...) never match.
+    pattern = re.compile(
+        rb"freshcrab[a-z0-9]*(?:[-_][a-z0-9]+)*"
+        rb"(?::(?:[A-Za-z][A-Za-z0-9]*[-_.])*[vV]?[0-9]+(?:\.[0-9]+)*"
+        rb"|(?::[A-Za-z0-9_][A-Za-z0-9_.-]*)?"
+        rb"@[Ss][Hh][Aa](?:256|384|512):[0-9a-fA-F]+)"
+    )
+
+RELEASE_DIRS = {"docs", "contrib", "completions", "man", "scripts"}
+MARKDOWN_EXTS = {
+    "md", "markdown", "mdx", "mdown", "mdwn", "mkd", "mkdn",
+    "mkdown", "mdtxt", "mdtext", "mdc", "livemd", "ronn", "scd",
+    "qmd", "rmd", "workbook",
+}
+# Plain-text, markup and shell doc files are release surfaces
+# outside source, test and CI trees. Config and data files
+# (YAML, JSON, TOML, Dockerfile, Containerfile) are not in this
+# set: outside the release dirs their version strings are
+# unrelated pins, and the image-tag check still covers a
+# freshcrab reference written in one.
+DOC_EXTS = {
+    "txt", "rst", "adoc", "asciidoc", "org", "text", "html",
+    "htm", "sh",
+}
+DOC_NAMES = {
+    "changelog", "changes", "history", "news", "readme",
+    "contributing", "install", "version", "notes", "todo",
+    "authors", "notice", "release", "whatsnew",
+}
+DOC_SUFFIXES = MARKDOWN_EXTS | DOC_EXTS
+
+
+def in_source_or_test(parts):
+    if parts[-1] == "build.rs":
+        return True
+    dirs = parts[:-1]
+    if any(d in ("src", "tests") for d in dirs):
+        return True
+    if dirs and dirs[0] in ("benches", "examples", "fuzz"):
+        return True
+    return (
+        len(dirs) >= 3
+        and dirs[0] == "crates"
+        and dirs[2] in ("benches", "examples", "fuzz")
+    )
+
+
+def stale_surface(path):
+    parts = path.split("/")
+    if parts[0] in RELEASE_DIRS:
+        return True
+    name = parts[-1].lower()
+    ext = name.rsplit(".", 1)[-1] if "." in name[1:] else ""
+    if ext in MARKDOWN_EXTS:
+        return True
+    # Changelog-style doc names anywhere, extensionless, with a
+    # doc suffix (CHANGELOG.html, README.md.txt), or hyphenated
+    # (release-notes). The suffix set is what keeps src/version.rs
+    # and .github/workflows/release.yml out.
+    stem = name
+    while "." in stem[1:] and stem.rsplit(".", 1)[-1] in DOC_SUFFIXES:
+        stem = stem.rsplit(".", 1)[0]
+    if stem in DOC_NAMES or any(
+        stem.startswith(doc + "-") or stem.startswith(doc + "_")
+        for doc in DOC_NAMES
+    ):
+        return True
+    if ext in DOC_EXTS:
+        return parts[0] != ".github" and not in_source_or_test(parts)
+    return False
+
+
+listing = subprocess.run(
+    ["git", "ls-files", "-z", "--cached", "--others",
+     "--exclude-standard"],
+    capture_output=True,
+)
+if listing.returncode != 0:
+    sys.stderr.write(listing.stderr.decode(errors="replace"))
+    raise SystemExit(2)
+hits = []
+for raw in listing.stdout.split(b"\0"):
+    if not raw:
+        continue
+    path = raw.decode(errors="surrogateescape")
+    parts = path.split("/")
+    if mode == "stale":
+        if not stale_surface(path):
+            continue
+    elif in_source_or_test(parts):
+        continue
+    try:
+        if os.path.islink(path):
+            content = os.readlink(path).encode(errors="surrogateescape")
+        else:
+            with open(path, "rb") as fh:
+                content = fh.read()
+    except (FileNotFoundError, IsADirectoryError):
+        continue
+    joined = re.sub(rb"\\(?:\r\n|\n)[ \t]*", b"", content)
+    if pattern.search(joined):
+        if b"\0" in content:
+            hits.append("Binary file %s matches" % path)
+        else:
+            hits.append(path)
+for hit in sorted(set(hits)):
+    print(hit)
+raise SystemExit(1 if hits else 0)
+PYEOF
+}
+
 # Lock entries can start diverged from the workspace version, so
 # there is no single old version: run the stale check for each
 # distinct surface old, skipping a surface already at the target
 # (its version is the new one, which the surfaces legitimately
-# carry after the bump).
-#
-# The grep is scoped to the release surfaces (markdown anywhere in
-# the tree, worker/ templates included, plus docs/, contrib/,
-# completions/, man/, scripts/): the places this repo publishes
-# its own version. It is deliberately not repo-wide.
-# Source, tests and .github/ carry unrelated version strings — a
-# dependency pin, a fixture, an action version — that can equal
-# this repo's version by coincidence, and grepping them would fail
-# a bump on a string that is not a copy of this version at all.
-# Cargo.toml and Cargo.lock are verified directly above, and their
-# other version strings are dependency versions, so they are not
-# grepped either. The man pages are in scope: regenerated above,
-# they must not retain the old stamp.
-#
-# Markdown anywhere means every markdown extension in any case
-# spelling, plus the extensionless changelog-style files (and
-# their plain-text or markup-suffixed forms) that carry release
-# notes without an extension to match on. The set is enumerated
-# here in full: a spelling left out of the list is a surface the
-# check does not grep.
-stale_surfaces=(docs contrib completions man scripts)
-for stale_ext in md markdown mdx mdown mdwn mkd mkdn mkdown mdtxt mdtext mdc livemd ronn scd qmd rmd workbook; do
-  stale_surfaces+=(":(glob,icase)**/*.$stale_ext")
-done
-for stale_doc in CHANGELOG CHANGES HISTORY NEWS README CONTRIBUTING INSTALL; do
-  stale_surfaces+=(
-    ":(glob,icase)**/$stale_doc"
-    ":(glob,icase)**/$stale_doc.txt"
-    ":(glob,icase)**/$stale_doc.rst"
-    ":(glob,icase)**/$stale_doc.adoc"
-  )
-done
+# carry after the bump). The scope is the release-surface
+# enumeration in scan_surfaces, deliberately not repo-wide:
+# source, tests, CI configuration and config/data files carry
+# unrelated version strings — a dependency pin, a fixture, an
+# action version — that can equal this repo's version by
+# coincidence, and grepping them would fail a bump on a string
+# that is not a copy of this version at all. Cargo.toml and
+# Cargo.lock are verified directly above, and their other version
+# strings are dependency versions, so they are not grepped
+# either. The man pages are in scope: regenerated above, they
+# must not retain the old stamp.
 check_stale_version() {
   local check_old="$1"
-  local check_old_re=${check_old//./\\.}
-  # git grep exits 1 on no match (clean) and 0 on a match (stale), but
-  # 2-plus on a real error (bad pathspec, corrupt index): only exit 1
-  # is tolerated, anything else fails loudly.
   stale_tmp=$(mktemp)
   stale_rc=0
-  # The old version must match as a whole token, not a substring: a
-  # plain -F search also matches longer versions that merely contain
-  # it (a 10.x release contains the 0.x string). The ERE requires a
-  # non-digit, non-dot (or a line edge) on both sides, so a v-prefixed
-  # or quoted occurrence still matches while the longer one does not.
-  # There is no image-tag exception: the docs carry the placeholder
-  # tag, so an exact `freshcrab:v<old>` reference on a release
-  # surface is a stale copy like any other. That exception is what
-  # let the docs pin lag two releases unnoticed.
-  git grep -E -n "(^|[^0-9.])$check_old_re([^0-9.]|$)" -- "${stale_surfaces[@]}" >"$stale_tmp" || stale_rc=$?
+  scan_surfaces stale "$check_old" >"$stale_tmp" || stale_rc=$?
   if [ "$stale_rc" -gt 1 ]; then
-    echo "stale-version check failed (git grep exit $stale_rc)" >&2
+    echo "stale-version check failed (scanner exit $stale_rc)" >&2
     exit 1
   fi
   if [ -s "$stale_tmp" ]; then
-    # A binary hit reports only `Binary file <path> matches`, with no
-    # line to filter: it cannot be exonerated, so it fails closed.
-    binary_rc=0
-    grep -q '^Binary file .* matches$' "$stale_tmp" || binary_rc=$?
-    if [ "$binary_rc" -gt 1 ]; then
-      echo "stale-version check failed (grep exit $binary_rc)" >&2
-      exit 1
-    fi
-    if [ "$binary_rc" -eq 0 ]; then
+    if grep -q '^Binary file .* matches$' "$stale_tmp"; then
       echo "old version $check_old still appears in a binary file:" >&2
       grep '^Binary file .* matches$' "$stale_tmp" >&2
       exit 1
     fi
     echo "old version $check_old still appears in:" >&2
-    cut -d: -f1 "$stale_tmp" | uniq >&2
+    cat "$stale_tmp" >&2
     exit 1
   fi
   rm -f "$stale_tmp"
@@ -430,49 +672,32 @@ for check_old in "$old" "$locked_old" "$api_locked_old" "$ui_locked_old"; do
   check_stale_version "$check_old"
 done
 
-# The old-version grep above cannot see a concrete image tag that
-# lags further than the old version (the docs once pinned a tag two
-# releases behind the tree, and no bump ever grepped for it), nor
-# one that runs ahead of it. So refuse any concrete freshcrab image
-# tag — `freshcrab:v<version>`, `freshcrab-ui:v<version>` or the
-# locally built `freshcrab-worker:v<version>` at any precision (vX
-# and vX.Y pin a release line just as surely), and the bare form
-# without the `v` at any precision — and any digest pin, which pins
-# the exact image without naming a version at all: a sha256, sha384
-# or sha512 digest in any algorithm or hex case or length, alone or
-# beside any tag. A floating or placeholder tag beside a digest
-# still pins the exact image, so it refuses like a concrete tag;
-# such a tag stays allowed only without the digest. The refusal
-# applies anywhere outside source and test trees, where a pinned
-# image reference would likewise be a copy of this repo's version:
-# the placeholder `vX.Y.Z` is the only version form allowed, at any
-# age. Floating tags (`latest`, the CI build's `ci`) name no
-# version and stay allowed on their own. The pattern
-# names this repo's image, so unrelated versions in those files —
-# action pins, tool pins — do not match it. Source and tests stay
-# out of scope: an image-tag string there is a fixture, not a
-# published surface.
+# The old-version check above cannot see a concrete image tag
+# that lags further than the old version (the docs once pinned a
+# tag two releases behind the tree, and no bump ever grepped for
+# it), nor one that runs ahead of it. So refuse any concrete
+# freshcrab image tag or digest pin outside source and test
+# trees, where a pinned image reference would likewise be a copy
+# of this repo's version: the placeholder `vX.Y.Z` is the only
+# version form allowed, at any age, and a floating tag stays
+# allowed only without a digest. The pattern names this repo's
+# image, so unrelated versions in those files — action pins,
+# tool pins — do not match it.
 tag_tmp=$(mktemp)
 tag_rc=0
-git grep -E -n 'freshcrab(-ui|-worker)?(:v?[0-9]+(\.[0-9]+)*|(:[A-Za-z0-9_][A-Za-z0-9_.-]*)?@[Ss][Hh][Aa](256|384|512):[0-9a-fA-F]+)' -- . ':(exclude)src' ':(exclude)tests' ':(exclude,glob)crates/*/src/**' ':(exclude,glob)crates/*/tests/**' >"$tag_tmp" || tag_rc=$?
+scan_surfaces tag >"$tag_tmp" || tag_rc=$?
 if [ "$tag_rc" -gt 1 ]; then
-  echo "concrete image-tag check failed (git grep exit $tag_rc)" >&2
+  echo "concrete image-tag check failed (scanner exit $tag_rc)" >&2
   exit 1
 fi
 if [ -s "$tag_tmp" ]; then
-  binary_rc=0
-  grep -q '^Binary file .* matches$' "$tag_tmp" || binary_rc=$?
-  if [ "$binary_rc" -gt 1 ]; then
-    echo "concrete image-tag check failed (grep exit $binary_rc)" >&2
-    exit 1
-  fi
-  if [ "$binary_rc" -eq 0 ]; then
+  if grep -q '^Binary file .* matches$' "$tag_tmp"; then
     echo "concrete freshcrab image tag still appears in a binary file:" >&2
     grep '^Binary file .* matches$' "$tag_tmp" >&2
     exit 1
   fi
   echo "concrete freshcrab image tag still appears in:" >&2
-  cut -d: -f1 "$tag_tmp" | uniq >&2
+  cat "$tag_tmp" >&2
   exit 1
 fi
 rm -f "$tag_tmp"
