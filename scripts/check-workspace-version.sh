@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Print the workspace version, refusing a lockstep divergence.
 #
-# The root package and crates/freshcrab-api carry one lockstep
+# The root package, crates/freshcrab-api and crates/freshcrab-ui
+# carry one lockstep
 # version (scripts/bump-version.sh moves both). Release and image
 # validation compare a tag against this script's output, so a member
 # left behind by integration order fails there instead of shipping
@@ -26,8 +27,10 @@ manifest_version() {
 
 root_version=$(manifest_version Cargo.toml)
 api_version=$(manifest_version crates/freshcrab-api/Cargo.toml)
+ui_version=$(manifest_version crates/freshcrab-ui/Cargo.toml)
 test -n "$root_version" || { echo "no [package] version found in Cargo.toml" >&2; exit 1; }
 test -n "$api_version" || { echo "no [package] version found in crates/freshcrab-api/Cargo.toml" >&2; exit 1; }
+test -n "$ui_version" || { echo "no [package] version found in crates/freshcrab-ui/Cargo.toml" >&2; exit 1; }
 if [ "${1:-}" = "--released" ]; then
   released="${2:-}"
   test -n "$released" || { echo "usage: $0 --released X.Y.Z" >&2; exit 2; }
@@ -35,16 +38,16 @@ if [ "${1:-}" = "--released" ]; then
     printf 'bump\n'
     exit 0
   fi
-  if [ "$root_version" != "$api_version" ]; then
-    echo "workspace versions diverge: Cargo.toml=$root_version crates/freshcrab-api/Cargo.toml=$api_version" >&2
+  if [ "$root_version" != "$api_version" ] || [ "$root_version" != "$ui_version" ]; then
+    echo "workspace versions diverge: Cargo.toml=$root_version crates/freshcrab-api/Cargo.toml=$api_version crates/freshcrab-ui/Cargo.toml=$ui_version" >&2
     exit 1
   fi
   printf 'nothing\n'
   exit 0
 fi
 test $# -eq 0 || { echo "usage: $0 [--released X.Y.Z]" >&2; exit 2; }
-if [ "$root_version" != "$api_version" ]; then
-  echo "workspace versions diverge: Cargo.toml=$root_version crates/freshcrab-api/Cargo.toml=$api_version" >&2
+if [ "$root_version" != "$api_version" ] || [ "$root_version" != "$ui_version" ]; then
+  echo "workspace versions diverge: Cargo.toml=$root_version crates/freshcrab-api/Cargo.toml=$api_version crates/freshcrab-ui/Cargo.toml=$ui_version" >&2
   exit 1
 fi
 printf '%s\n' "$root_version"

@@ -47,6 +47,9 @@ on:
       - Dockerfile
       - Cargo.toml
       - crates/freshcrab-api/Cargo.toml
+      - crates/freshcrab-ui/Cargo.toml
+      - 'crates/freshcrab-ui/src/**'
+      - 'crates/freshcrab-api/src/**'
       - Cargo.lock
       - 'src/**'
       - 'config.yaml'

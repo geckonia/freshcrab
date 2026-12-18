@@ -44,14 +44,14 @@ mkdir -p "${TMP}/bin"
 cat > "${TMP}/bin/cargo" <<'STUB_EOF'
 #!/usr/bin/env bash
 # Applies the [package] version already written to Cargo.toml to
-# both lock entries (`update`), or emits a regenerated man page
+# all lock entries (`update`), or emits a regenerated man page
 # (`run`). Anything else is a harness bug, not a bump.
 set -euo pipefail
 new="$(sed -n '/^\[package\]/,/^\[/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.toml | head -1)"
 case "$1" in
   update)
     tmp="$(mktemp)"
-    sed -e '/^name = "freshcrab"$/{n;s/^version = "[^"]*"/version = "'"$new"'"/;}' -e '/^name = "freshcrab-api"$/{n;s/^version = "[^"]*"/version = "'"$new"'"/;}' Cargo.lock >"$tmp"
+    sed -e '/^name = "freshcrab"$/{n;s/^version = "[^"]*"/version = "'"$new"'"/;}' -e '/^name = "freshcrab-api"$/{n;s/^version = "[^"]*"/version = "'"$new"'"/;}' -e '/^name = "freshcrab-ui"$/{n;s/^version = "[^"]*"/version = "'"$new"'"/;}' Cargo.lock >"$tmp"
     cat "$tmp" > Cargo.lock
     rm -f "$tmp"
     ;;
@@ -74,7 +74,7 @@ chmod +x "${TMP}/bin/cargo"
 # the tag followed by a space and a backslash).
 make_fixture() {
   local dir="$1"
-  mkdir -p "$dir/scripts" "$dir/man" "$dir/docs" "$dir/crates/freshcrab-api"
+  mkdir -p "$dir/scripts" "$dir/man" "$dir/docs" "$dir/crates/freshcrab-api" "$dir/crates/freshcrab-ui"
   cp "${BUMP}" "$dir/scripts/bump-version.sh"
   cat > "$dir/Cargo.toml" <<'EOF'
 [package]
@@ -85,6 +85,12 @@ EOF
   cat > "$dir/crates/freshcrab-api/Cargo.toml" <<'EOF'
 [package]
 name = "freshcrab-api"
+version = "9.9.9" # member version
+edition = "2021"
+EOF
+  cat > "$dir/crates/freshcrab-ui/Cargo.toml" <<'EOF'
+[package]
+name = "freshcrab-ui"
 version = "9.9.9" # member version
 edition = "2021"
 EOF
@@ -99,6 +105,10 @@ version = "9.9.9"
 
 [[package]]
 name = "freshcrab-api"
+version = "9.9.9"
+
+[[package]]
+name = "freshcrab-ui"
 version = "9.9.9"
 EOF
   printf '.TH FRESHCRAB 1 "" "freshcrab 9.9.9"\n' > "$dir/man/freshcrab.1"
@@ -156,24 +166,27 @@ run_case() {
   failures=1
 }
 
-# assert_bumped DIR — a successful bump moved all four version
-# surfaces to 9.9.10: both manifests, both lock entries, and the
-# man page.
+# assert_bumped DIR — a successful bump moved all five version
+# surfaces to 9.9.10: the three manifests, the lock entries, and
+# the man page.
 # Exit 0 alone would also pass for a script that did nothing.
 assert_bumped() {
   local dir="$1"
-  local manifest api_manifest locked api_locked
+  local manifest api_manifest ui_manifest locked api_locked ui_locked
   manifest=$(sed -n '/^\[package\]/,/^\[/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$dir/Cargo.toml" | head -1)
   api_manifest=$(sed -n '/^\[package\]/,/^\[/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$dir/crates/freshcrab-api/Cargo.toml" | head -1)
   locked=$(sed -n '/^[[:space:]]*name[[:space:]]*=[[:space:]]*"freshcrab"$/,/^[[:space:]]*version[[:space:]]*=/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$dir/Cargo.lock" | head -1)
   api_locked=$(sed -n '/^[[:space:]]*name[[:space:]]*=[[:space:]]*"freshcrab-api"$/,/^[[:space:]]*version[[:space:]]*=/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$dir/Cargo.lock" | head -1)
-  if [ "$manifest" != "9.9.10" ] || [ "$api_manifest" != "9.9.10" ] || [ "$locked" != "9.9.10" ] || [ "$api_locked" != "9.9.10" ]; then
-    echo "FAIL: bumped versions wrong (Cargo.toml=$manifest crates/freshcrab-api/Cargo.toml=$api_manifest Cargo.lock=$locked/$api_locked, expected 9.9.10)" >&2
+  ui_manifest=$(sed -n '/^\[package\]/,/^\[/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$dir/crates/freshcrab-ui/Cargo.toml" | head -1)
+  ui_locked=$(sed -n '/^[[:space:]]*name[[:space:]]*=[[:space:]]*"freshcrab-ui"$/,/^[[:space:]]*version[[:space:]]*=/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$dir/Cargo.lock" | head -1)
+  if [ "$manifest" != "9.9.10" ] || [ "$api_manifest" != "9.9.10" ] || [ "$ui_manifest" != "9.9.10" ] || [ "$locked" != "9.9.10" ] || [ "$api_locked" != "9.9.10" ] || [ "$ui_locked" != "9.9.10" ]; then
+    echo "FAIL: bumped versions wrong (Cargo.toml=$manifest crates/freshcrab-api/Cargo.toml=$api_manifest crates/freshcrab-ui/Cargo.toml=$ui_manifest Cargo.lock=$locked/$api_locked/$ui_locked, expected 9.9.10)" >&2
     failures=1
     return
   fi
   if ! grep -F -q 'version = "9.9.10" # root version' "$dir/Cargo.toml" \
-    || ! grep -F -q 'version = "9.9.10" # member version' "$dir/crates/freshcrab-api/Cargo.toml"; then
+    || ! grep -F -q 'version = "9.9.10" # member version' "$dir/crates/freshcrab-api/Cargo.toml" \
+    || ! grep -F -q 'version = "9.9.10" # member version' "$dir/crates/freshcrab-ui/Cargo.toml"; then
     echo "FAIL: bump dropped a trailing version-line comment" >&2
     failures=1
     return
@@ -261,7 +274,7 @@ assert_release_workflow_surfaces() {
   (cd "$dir" && eval "$add_line")
   stray=$(cd "$dir" && eval "$stray_line" && printf '%s' "$stray")
   staged=$(cd "$dir" && git diff --cached --name-only | sort)
-  expected=$(printf 'Cargo.lock\nCargo.toml\ncrates/freshcrab-api/Cargo.toml\nman/freshcrab.1')
+  expected=$(printf 'Cargo.lock\nCargo.toml\ncrates/freshcrab-api/Cargo.toml\ncrates/freshcrab-ui/Cargo.toml\nman/freshcrab.1')
   if [ -n "$stray" ] || [ "$staged" != "$expected" ]; then
     echo "FAIL: release workflow surfaces (stray=[${stray}] staged=[${staged}])" >&2
     failures=1

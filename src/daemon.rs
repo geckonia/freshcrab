@@ -2659,6 +2659,9 @@ pub fn run_daemon(
         None,
         CycleStatus::default(),
     );
+    if let Some(warning) = crate::config::deprecated_ui_keys_warning(&current) {
+        eprintln!("{warning}");
+    }
     // The daemon API listener (JSON/mutations for the
     // standalone UI): fatal on bind failure when enabled,
     // disabled explicitly by `api_port: 0` (headless).

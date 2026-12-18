@@ -1,7 +1,8 @@
 # Dockerfile for freshcrab.
 #
 # Four stages:
-#   1. builder: build the static Rust binary (cargo build --release).
+#   1. builder: build the static Rust binaries (cargo build --release):
+#      freshcrab (daemon + CLI) and freshcrab-ui (dashboard).
 #   2. tools: build/install the pinned validator tools (see the pins
 #      below) from crates.io, PyPI, and — interim for rpmcrab — its
 #      pinned release commit.
@@ -79,9 +80,7 @@ RUN zypper --non-interactive refresh && \
 
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
-# The workspace member manifest must be present for cargo to load
-# the workspace, even though only the root package builds here.
-COPY crates/freshcrab-api/Cargo.toml ./crates/freshcrab-api/Cargo.toml
+COPY crates ./crates
 COPY src ./src
 # The brief and the spawn/delegate templates are baked into the binary by include_str! in
 # src/handover.rs, so the builder stage needs the files too.
@@ -90,7 +89,7 @@ COPY worker/muse-spawn-template.md ./worker/muse-spawn-template.md
 COPY worker/muse-ocr-delegate-template.md ./worker/muse-ocr-delegate-template.md
 COPY worker/external-spawn-template.md ./worker/external-spawn-template.md
 COPY worker/external-delegate-template.md ./worker/external-delegate-template.md
-RUN cargo build --release --locked
+RUN cargo build --release --locked -p freshcrab -p freshcrab-ui
 
 # --- Stage 2: pinned validator tools ---------------------------------------
 # Built/installed here so the runtime stage stays free of compilers.
@@ -186,8 +185,9 @@ COPY --from=tools /opt/tools/bin/rpmcrab /usr/local/bin/rpmcrab
 COPY --from=tools /opt/spec-cleaner /opt/spec-cleaner
 RUN ln -s /opt/spec-cleaner/bin/spec-cleaner /usr/local/bin/spec-cleaner
 
-# The binary.
+# The binaries: daemon + CLI, and the standalone dashboard.
 COPY --from=builder /src/target/release/freshcrab /usr/local/bin/freshcrab
+COPY --from=builder /src/target/release/freshcrab-ui /usr/local/bin/freshcrab-ui
 
 # Tool inventory (live executor): every tool the agent brief names
 # must be present in the worker image, six of them must answer
@@ -201,7 +201,7 @@ COPY --from=builder /src/target/release/freshcrab /usr/local/bin/freshcrab
 # /usr/share/doc/freshcrab/worker-tool-versions.txt in the image —
 # a later regression is traceable without rebuilding to inspect.
 RUN set -euo pipefail; \
-    for tool in rpmcrab spec-cleaner geectl bugwarden ocr opencode freshcrab git; do \
+    for tool in rpmcrab spec-cleaner geectl bugwarden ocr opencode freshcrab freshcrab-ui git; do \
         command -v "${tool}" >/dev/null || { echo "worker image: ${tool} missing" >&2; exit 1; }; \
     done; \
     OPENCODE_VERSION="$(opencode --version)" || { echo "worker image: opencode --version failed" >&2; exit 1; }; \
@@ -210,6 +210,8 @@ RUN set -euo pipefail; \
     OCR_VERSION="${OCR_VERSION%%$'\n'*}"; \
     FRESHCRAB_VERSION="$(freshcrab --version)" || { echo "worker image: freshcrab --version failed" >&2; exit 1; }; \
     FRESHCRAB_VERSION="${FRESHCRAB_VERSION%%$'\n'*}"; \
+    FRESHCRAB_UI_VERSION="$(freshcrab-ui --version)" || { echo "worker image: freshcrab-ui --version failed" >&2; exit 1; }; \
+    FRESHCRAB_UI_VERSION="${FRESHCRAB_UI_VERSION%%$'\n'*}"; \
     RPMCRAB_ACTUAL="$(rpmcrab --version)" || { echo "worker image: rpmcrab --version failed" >&2; exit 1; }; \
     RPMCRAB_ACTUAL="${RPMCRAB_ACTUAL%%$'\n'*}"; \
     [ "${RPMCRAB_ACTUAL}" = "rpmcrab ${RPMCRAB_VERSION}" ] || { echo "worker image: rpmcrab version '${RPMCRAB_ACTUAL}' != pinned ${RPMCRAB_VERSION}" >&2; exit 1; }; \
@@ -232,7 +234,7 @@ RUN set -euo pipefail; \
     mkdir -p /usr/share/doc/freshcrab && \
     [ -n "${OPENCODE_VERSION}" ] || { echo "worker image: opencode --version empty" >&2; exit 1; }; \
     [ -n "${OCR_VERSION}" ] || { echo "worker image: ocr --version empty" >&2; exit 1; }; \
-    { printf '%s\n' "${FRESHCRAB_VERSION}" "${GEECTL_ACTUAL}" \
+    { printf '%s\n' "${FRESHCRAB_VERSION}" "${FRESHCRAB_UI_VERSION}" "${GEECTL_ACTUAL}" \
         "${RPMCRAB_ACTUAL}" "spec-cleaner ${SPEC_CLEANER_ACTUAL}" \
         "python-rpm-spec ${PYTHON_RPM_SPEC_VERSION} (distro, matches rpm ${DISTRO_RPM_VERSION})" \
         "rpm Python bindings ${RPM_BINDINGS_VERSION} (distro)" \
