@@ -108,14 +108,77 @@ impl std::fmt::Display for PollError {
 /// [`AUTH_BREAKER_PROBE_SECONDS`]. A changed fingerprint (rotated
 /// token, edited config) probes immediately. The fingerprint is
 /// a hash of credential material; it is never logged.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct AuthBreaker {
     tripped: Option<TrippedAuth>,
+    /// Random salt for the credential fingerprint, persisted
+    /// with the tripped state so a restart recomputes the same
+    /// fingerprint for the same credentials. The persisted
+    /// fingerprint is a salted SHA-256, never an unsalted hash
+    /// of credential material a state-file reader could test
+    /// password guesses against offline.
+    salt: [u8; 16],
+}
+
+impl Default for AuthBreaker {
+    fn default() -> Self {
+        AuthBreaker {
+            tripped: None,
+            salt: new_breaker_salt(),
+        }
+    }
+}
+
+/// A fresh fingerprint salt from the OS random source. The
+/// fallback mixes time, pid, and a process counter through
+/// SHA-256: a salt only needs to differ per install, and a
+/// daemon that cannot read `/dev/urandom` still needs a
+/// working breaker more than a perfect salt.
+fn new_breaker_salt() -> [u8; 16] {
+    use std::io::Read as _;
+    let mut salt = [0u8; 16];
+    if std::fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut salt))
+        .is_ok()
+    {
+        return salt;
+    }
+    use sha2::{Digest as _, Sha256};
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut hasher = Sha256::new();
+    hasher.update(nanos.to_le_bytes());
+    hasher.update(std::process::id().to_le_bytes());
+    hasher.update(
+        COUNTER
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .to_le_bytes(),
+    );
+    salt.copy_from_slice(&hasher.finalize()[..16]);
+    salt
+}
+
+fn salt_hex(salt: &[u8; 16]) -> String {
+    salt.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn salt_from_hex(text: &str) -> Option<[u8; 16]> {
+    if text.len() != 32 {
+        return None;
+    }
+    let mut salt = [0u8; 16];
+    for (index, pair) in text.as_bytes().as_chunks::<2>().0.iter().enumerate() {
+        salt[index] = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(salt)
 }
 
 #[derive(Debug)]
 struct TrippedAuth {
-    fingerprint: u64,
+    fingerprint: String,
     tripped_at: u64,
     reason: String,
 }
@@ -126,7 +189,7 @@ impl AuthBreaker {
     /// interval unblocks exactly one probe cycle: the caller runs
     /// it, and [`AuthBreaker::trip`] re-arms on a fresh rejection
     /// or [`AuthBreaker::clear`] closes the breaker on success.
-    pub fn blocks(&self, now: u64, fingerprint: u64) -> Option<&str> {
+    pub fn blocks(&self, now: u64, fingerprint: &str) -> Option<&str> {
         let tripped = self.tripped.as_ref()?;
         if tripped.fingerprint != fingerprint {
             return None;
@@ -137,10 +200,17 @@ impl AuthBreaker {
         Some(&tripped.reason)
     }
 
+    /// The fingerprint salt: the caller computes each cycle's
+    /// fingerprint under it, so a trip and the cycles after it
+    /// compare like with like.
+    pub fn salt(&self) -> &[u8; 16] {
+        &self.salt
+    }
+
     /// Record an auth rejection for this fingerprint.
-    pub fn trip(&mut self, now: u64, fingerprint: u64, reason: String) {
+    pub fn trip(&mut self, now: u64, fingerprint: &str, reason: String) {
         self.tripped = Some(TrippedAuth {
-            fingerprint,
+            fingerprint: fingerprint.to_string(),
             tripped_at: now,
             reason,
         });
@@ -154,10 +224,10 @@ impl AuthBreaker {
     /// Re-arm after a probe cycle that did not clear the
     /// breaker: the probe is consumed, the next one waits a
     /// full interval.
-    pub fn retrip(&mut self, now: u64, fingerprint: u64) {
+    pub fn retrip(&mut self, now: u64, fingerprint: &str) {
         if let Some(tripped) = &mut self.tripped {
             tripped.tripped_at = now;
-            tripped.fingerprint = fingerprint;
+            tripped.fingerprint = fingerprint.to_string();
         }
     }
 
@@ -171,19 +241,22 @@ impl AuthBreaker {
     /// fingerprint is the one that tripped. A changed
     /// fingerprint keeps probing until a poll succeeds or
     /// auth-rejects.
-    pub fn probe_consumed_by_other(&self, fingerprint: u64) -> bool {
+    pub fn probe_consumed_by_other(&self, fingerprint: &str) -> bool {
         self.tripped_fingerprint() == Some(fingerprint)
     }
 
     /// The fingerprint the breaker tripped on, when tripped.
-    pub fn tripped_fingerprint(&self) -> Option<u64> {
-        self.tripped.as_ref().map(|tripped| tripped.fingerprint)
+    pub fn tripped_fingerprint(&self) -> Option<&str> {
+        self.tripped
+            .as_ref()
+            .map(|tripped| tripped.fingerprint.as_str())
     }
 
     /// Persist the tripped state beside the queue store, so a
     /// restart or crash-loop does not re-present rejected
-    /// credentials: only `tripped_at` + `fingerprint` are
-    /// stored (never credential material, never the reason
+    /// credentials: only `tripped_at`, the salted `fingerprint`,
+    /// and its `salt` are stored (never credential material,
+    /// never the reason
     /// text, which may quote a forge). A cleared breaker
     /// removes the quarantine first and the state second: an
     /// interruption between the removals leaves the tripped
@@ -202,9 +275,10 @@ impl AuthBreaker {
                 let text = serde_json::json!({
                     "tripped_at": tripped.tripped_at,
                     "fingerprint": tripped.fingerprint,
+                    "salt": salt_hex(&self.salt),
                 })
                 .to_string();
-                crate::atomic::atomic_write(path, &text)
+                crate::atomic::atomic_write_private(path, &text)
             }
             None => {
                 remove_state_file(&quarantine_path(path), "auth breaker quarantine")?;
@@ -227,7 +301,11 @@ impl AuthBreaker {
     /// (clock skew, hand edit) clamps to `now`, so it blocks
     /// for one probe interval from now, never arbitrarily far
     /// out.
-    pub fn load(path: &std::path::Path, now: u64, fingerprint: u64) -> Self {
+    pub fn load(
+        path: &std::path::Path,
+        now: u64,
+        fingerprint_for_salt: &dyn Fn(&[u8; 16]) -> String,
+    ) -> Self {
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -244,7 +322,7 @@ impl AuthBreaker {
                     return Self::fail_safe(
                         path,
                         now,
-                        fingerprint,
+                        fingerprint_for_salt,
                         "auth breaker state missing beside its quarantine",
                         false,
                     );
@@ -253,7 +331,7 @@ impl AuthBreaker {
                     return Self::fail_safe(
                         path,
                         now,
-                        fingerprint,
+                        fingerprint_for_salt,
                         "auth breaker state missing on read but present or unverifiable on recheck",
                         true,
                     );
@@ -264,7 +342,7 @@ impl AuthBreaker {
                 return Self::fail_safe(
                     path,
                     now,
-                    fingerprint,
+                    fingerprint_for_salt,
                     &format!("cannot read auth breaker state: {e}"),
                     true,
                 );
@@ -279,19 +357,31 @@ impl AuthBreaker {
                     .ok_or_else(|| "malformed auth breaker state: no tripped_at".to_string())?;
                 let fingerprint = value
                     .get("fingerprint")
-                    .and_then(serde_json::Value::as_u64)
-                    .ok_or_else(|| "malformed auth breaker state: no fingerprint".to_string())?;
-                Ok((tripped_at, fingerprint))
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|fingerprint| !fingerprint.is_empty())
+                    .ok_or_else(|| "malformed auth breaker state: no fingerprint".to_string())?
+                    .to_string();
+                // A state without a salt is a legacy unsalted
+                // fingerprint: malformed here, so the fail-safe
+                // re-trips under a fresh salt instead of trusting
+                // a value a reader could guess against.
+                let salt = value
+                    .get("salt")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(salt_from_hex)
+                    .ok_or_else(|| "malformed auth breaker state: no salt".to_string())?;
+                Ok((tripped_at, fingerprint, salt))
             });
         match parsed {
-            Ok((tripped_at, fingerprint)) => AuthBreaker {
+            Ok((tripped_at, fingerprint, salt)) => AuthBreaker {
                 tripped: Some(TrippedAuth {
                     fingerprint,
                     tripped_at: tripped_at.min(now),
                     reason: "credentials rejected (restored after restart)".to_string(),
                 }),
+                salt,
             },
-            Err(e) => Self::fail_safe(path, now, fingerprint, &e, true),
+            Err(e) => Self::fail_safe(path, now, fingerprint_for_salt, &e, true),
         }
     }
 
@@ -310,7 +400,7 @@ impl AuthBreaker {
     fn fail_safe(
         path: &std::path::Path,
         now: u64,
-        fingerprint: u64,
+        fingerprint_for_salt: &dyn Fn(&[u8; 16]) -> String,
         cause: &str,
         quarantine_original: bool,
     ) -> Self {
@@ -322,10 +412,14 @@ impl AuthBreaker {
             // only the forensic copy.
             let _ = std::fs::remove_file(&quarantine);
             let copied = std::fs::File::open(path).and_then(|mut original| {
-                let mut copy = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&quarantine)?;
+                let mut options = std::fs::OpenOptions::new();
+                options.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt as _;
+                    options.mode(0o600);
+                }
+                let mut copy = options.open(&quarantine)?;
                 std::io::copy(&mut original, &mut copy)?;
                 copy.sync_all()
             });
@@ -345,13 +439,12 @@ impl AuthBreaker {
                 quarantine.display()
             );
         }
-        let breaker = AuthBreaker {
-            tripped: Some(TrippedAuth {
-                fingerprint,
-                tripped_at: now,
-                reason: "auth breaker state unreadable; failing safe".to_string(),
-            }),
-        };
+        let mut breaker = AuthBreaker::default();
+        breaker.tripped = Some(TrippedAuth {
+            fingerprint: fingerprint_for_salt(&breaker.salt),
+            tripped_at: now,
+            reason: "auth breaker state unreadable; failing safe".to_string(),
+        });
         if let Err(e) = breaker.save(path) {
             eprintln!(
                 "cannot persist the fail-safe auth circuit breaker ({e}): it blocks this process and the cycle-end save retries; a restart before a successful save re-reads the malformed or quarantined state and fails safe again"
@@ -432,29 +525,42 @@ fn default_obs_binding(geectl_http: &UreqClient) -> Result<(ObsClient<'_>, Strin
         .map_err(|e| e.to_string())
 }
 
+/// Whether an environment variable name carries credential
+/// material the daemon presents: the geectl variables (OBS and
+/// Gitea, per-alias and `_FILE` forms included), the forge
+/// tokens (plain and per-host), Jira, Bugzilla, Redmine, every
+/// `<PROVIDER>_API_KEY` model-provider key, and the webhook
+/// URLs whose path carries the secret. A credential source
+/// missing here is a rotation the breaker cannot see.
+fn is_credential_env_name(name: &str) -> bool {
+    name.starts_with("GEECTL_")
+        || name == "GITHUB_TOKEN"
+        || name.starts_with("GITHUB_TOKEN_")
+        || name == "GITLAB_TOKEN"
+        || name.starts_with("GITLAB_TOKEN_")
+        || name.starts_with("JIRA_")
+        || name.starts_with("BUGZILLA_")
+        || name.starts_with("REDMINE_")
+        || name.ends_with("_API_KEY")
+        || name.ends_with("_WEBHOOK_URL")
+}
+
 /// Fingerprint of the credential material the daemon would
 /// present this cycle: every credential-bearing environment
-/// variable plus the config file bytes. Hashed, never logged;
-/// only equality matters (changed credentials probe at once).
-/// The value is persisted in the auth-breaker state, so the
-/// hash is the stable FNV-1a ([`crate::atomic::fnv1a_64`]),
-/// never std's `DefaultHasher`: std does not guarantee its
-/// algorithm across releases, and a toolchain bump flipping
-/// the fingerprint would make a restored breaker read the
-/// same rejected credentials as rotated and probe them at
-/// once.
-fn credential_fingerprint(config_path: &str) -> u64 {
+/// variable plus the config file bytes, as a salted SHA-256
+/// hex digest under the breaker's `salt`. Hashed, never
+/// logged; only equality matters (changed credentials probe
+/// at once). The value is persisted in the auth-breaker state,
+/// so the hash is salted: an unsalted hash of credential
+/// material would let a state-file reader test password
+/// guesses offline. SHA-256 is fixed by its specification,
+/// never std's `DefaultHasher`, whose algorithm std does not
+/// guarantee across releases.
+fn credential_fingerprint(config_path: &str, salt: &[u8; 16]) -> String {
     // vars_os: a non-Unicode value must not panic the daemon
     // loop (a crash loop would also reset the breaker).
     let mut vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
-        .filter(|(name, _)| {
-            let name = name.to_string_lossy();
-            name.starts_with("GEECTL_")
-                || name.starts_with("GITHUB_TOKEN")
-                || name.starts_with("GITLAB_TOKEN")
-                || name.starts_with("JIRA_")
-                || name.starts_with("BUGZILLA_")
-        })
+        .filter(|(name, _)| is_credential_env_name(&name.to_string_lossy()))
         .collect();
     vars.sort();
     let mut files: Vec<Option<Vec<u8>>> = Vec::new();
@@ -473,43 +579,52 @@ fn credential_fingerprint(config_path: &str) -> u64 {
             .and_then(|path| std::fs::read(path).ok()),
     );
     files.push(std::fs::read(config_path).ok());
-    credential_fingerprint_of(&vars, &files)
+    credential_fingerprint_of(&vars, &files, salt)
 }
 
-/// The pure core of [`credential_fingerprint`]: FNV-1a over a
-/// length-prefixed encoding of the sorted variables and the
-/// file contents in order (`None` for an unreadable file, so a
-/// file appearing or vanishing flips the fingerprint, and an
-/// empty file differs from a missing one). The length prefixes
-/// keep field boundaries unambiguous: no two different
-/// variable sets encode to the same byte stream.
+/// The pure core of [`credential_fingerprint`]: salted SHA-256
+/// over a length-prefixed encoding of the domain separator,
+/// the salt, the sorted variables, and the file contents in
+/// order (`None` for an unreadable file, so a file appearing
+/// or vanishing flips the fingerprint, and an empty file
+/// differs from a missing one). The length prefixes keep field
+/// boundaries unambiguous: no two different variable sets
+/// encode to the same byte stream.
 fn credential_fingerprint_of(
     vars: &[(std::ffi::OsString, std::ffi::OsString)],
     files: &[Option<Vec<u8>>],
-) -> u64 {
-    use crate::atomic::{FNV1A_64_OFFSET_BASIS, fnv1a_64_update};
-    fn field(hash: u64, bytes: &[u8]) -> u64 {
-        let hash = fnv1a_64_update(hash, &(bytes.len() as u64).to_le_bytes());
-        fnv1a_64_update(hash, bytes)
+    salt: &[u8; 16],
+) -> String {
+    use sha2::{Digest as _, Sha256};
+    fn field(hasher: &mut Sha256, bytes: &[u8]) {
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
     }
-    let mut hash = fnv1a_64_update(FNV1A_64_OFFSET_BASIS, &(vars.len() as u64).to_le_bytes());
+    let mut hasher = Sha256::new();
+    field(&mut hasher, b"freshcrab-auth-breaker-fingerprint-v1");
+    field(&mut hasher, salt);
+    hasher.update((vars.len() as u64).to_le_bytes());
     for (name, value) in vars {
-        hash = field(hash, name.as_encoded_bytes());
-        hash = field(hash, value.as_encoded_bytes());
+        field(&mut hasher, name.as_encoded_bytes());
+        field(&mut hasher, value.as_encoded_bytes());
     }
-    hash = fnv1a_64_update(hash, &(files.len() as u64).to_le_bytes());
+    hasher.update((files.len() as u64).to_le_bytes());
     for file in files {
         match file {
             Some(bytes) => {
-                hash = fnv1a_64_update(hash, &[1]);
-                hash = field(hash, bytes);
+                hasher.update([1]);
+                field(&mut hasher, bytes);
             }
             None => {
-                hash = fnv1a_64_update(hash, &[0]);
+                hasher.update([0]);
             }
         }
     }
-    hash
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 /// What one cycle did: continue with the next cycle, pause (the
@@ -2257,7 +2372,7 @@ fn cycle(
     queue_clean: bool,
     metrics: &Metrics,
     breaker: &mut AuthBreaker,
-    fingerprint: u64,
+    fingerprint: &str,
     requested: bool,
 ) -> (CycleOutcome, bool, Option<PollSummary>) {
     // The observer caps reload every cycle: a tightened cap
@@ -2780,11 +2895,9 @@ pub fn run_daemon(
     // Restore the persisted breaker: a restart must not
     // re-present rejected credentials (see `AuthBreaker::save`).
     let breaker_path = auth_breaker_state_path(queue_path);
-    let mut auth_breaker = AuthBreaker::load(
-        &breaker_path,
-        now_unix(),
-        credential_fingerprint(config_path),
-    );
+    let mut auth_breaker = AuthBreaker::load(&breaker_path, now_unix(), &|salt| {
+        credential_fingerprint(config_path, salt)
+    });
     let mut requested = false;
     let mut last_poll = std::time::Instant::now();
     let mut interval = Duration::ZERO;
@@ -2889,7 +3002,7 @@ pub fn run_daemon(
             if let Some(dir) = crate::watcher::repology_state_dir(queue_path) {
                 watcher = watcher.with_repology_state_dir(dir);
             }
-            let fingerprint = credential_fingerprint(config_path);
+            let fingerprint = credential_fingerprint(config_path, auth_breaker.salt());
             let (outcome, mut clean, poll) = cycle(
                 geectl_http,
                 http,
@@ -2906,7 +3019,7 @@ pub fn run_daemon(
                 queue_clean,
                 &metrics,
                 &mut auth_breaker,
-                fingerprint,
+                &fingerprint,
                 requested,
             );
             queue.on_progress = None;
@@ -2927,7 +3040,7 @@ pub fn run_daemon(
                 drop(queue);
                 let changed = crate::obs_build::poll(&shared_queue, &summary.down);
                 if let Some(reason) = crate::error::take_auth_rejection() {
-                    auth_breaker.trip(now_unix(), fingerprint, reason);
+                    auth_breaker.trip(now_unix(), &fingerprint, reason);
                     eprintln!("OBS build auth rejection: auth circuit breaker tripped");
                 }
                 queue = lock_queue(&shared_queue);
@@ -3516,7 +3629,7 @@ mod tests {
         let watcher = Watcher::new(&fake, factory, None, &dry_run);
         let testing = Testing::new(false);
         let mut breaker = AuthBreaker::default();
-        breaker.trip(now_unix(), 42, "obs rejected".to_string());
+        breaker.trip(now_unix(), "fp-42", "obs rejected".to_string());
         let (outcome, clean, poll) = cycle(
             &geectl_http,
             &http,
@@ -3533,7 +3646,7 @@ mod tests {
             true,
             &Metrics::new(),
             &mut breaker,
-            42,
+            "fp-42",
             false,
         );
         assert!(matches!(outcome, CycleOutcome::Continue), "{outcome:?}");
@@ -3572,7 +3685,7 @@ mod tests {
             if attempt == 2 {
                 breaker.trip(
                     now_unix() - AUTH_BREAKER_PROBE_SECONDS,
-                    42,
+                    "fp-42",
                     "expired".into(),
                 );
             }
@@ -3592,7 +3705,7 @@ mod tests {
                 true,
                 &Metrics::new(),
                 &mut breaker,
-                42,
+                "fp-42",
                 true,
             );
             assert!(matches!(outcome, CycleOutcome::Continue) && poll.is_none());
@@ -3651,7 +3764,7 @@ mod tests {
             true,
             &metrics,
             &mut AuthBreaker::default(),
-            0,
+            "fp-0",
             true,
         );
         assert!(matches!(outcome, CycleOutcome::Continue) && clean && poll.is_none());
@@ -3713,7 +3826,7 @@ mod tests {
                 true,
                 &Metrics::new(),
                 &mut AuthBreaker::default(),
-                0,
+                "fp-0",
                 true,
             );
             assert!(matches!(
@@ -3766,7 +3879,7 @@ mod tests {
             true,
             &Metrics::new(),
             &mut AuthBreaker::default(),
-            0,
+            "fp-0",
             false,
         );
         assert!(
@@ -3816,7 +3929,7 @@ mod tests {
             true,
             &Metrics::new(),
             &mut AuthBreaker::default(),
-            0,
+            "fp-0",
             false,
         );
         assert!(
@@ -7666,47 +7779,47 @@ mod tests {
     #[test]
     fn auth_breaker_blocks_same_credentials_until_probe_or_change() {
         let mut breaker = AuthBreaker::default();
-        assert!(breaker.blocks(1_000, 42).is_none());
-        breaker.trip(1_000, 42, "obs rejected".to_string());
+        assert!(breaker.blocks(1_000, "fp-42").is_none());
+        breaker.trip(1_000, "fp-42", "obs rejected".to_string());
         // Same credentials: blocked, reason surfaced.
-        assert_eq!(breaker.blocks(1_060, 42), Some("obs rejected"));
+        assert_eq!(breaker.blocks(1_060, "fp-42"), Some("obs rejected"));
         assert_eq!(
-            breaker.blocks(1_000 + AUTH_BREAKER_PROBE_SECONDS - 1, 42),
+            breaker.blocks(1_000 + AUTH_BREAKER_PROBE_SECONDS - 1, "fp-42"),
             Some("obs rejected")
         );
         // Probe interval elapsed: one probe cycle allowed.
         assert!(
             breaker
-                .blocks(1_000 + AUTH_BREAKER_PROBE_SECONDS, 42)
+                .blocks(1_000 + AUTH_BREAKER_PROBE_SECONDS, "fp-42")
                 .is_none()
         );
         // Changed credentials probe immediately.
-        assert!(breaker.blocks(1_060, 43).is_none());
+        assert!(breaker.blocks(1_060, "fp-43").is_none());
         // A fresh rejection on the probe re-arms from the probe.
         breaker.trip(
             1_000 + AUTH_BREAKER_PROBE_SECONDS,
-            42,
+            "fp-42",
             "still bad".to_string(),
         );
         assert_eq!(
-            breaker.blocks(1_000 + AUTH_BREAKER_PROBE_SECONDS + 60, 42),
+            breaker.blocks(1_000 + AUTH_BREAKER_PROBE_SECONDS + 60, "fp-42"),
             Some("still bad")
         );
         // Success clears.
         breaker.clear();
-        assert!(breaker.blocks(2_000, 42).is_none());
+        assert!(breaker.blocks(2_000, "fp-42").is_none());
     }
 
     #[test]
     fn auth_breaker_probe_is_consumed_by_retrip() {
         let mut breaker = AuthBreaker::default();
-        breaker.trip(0, 7, "bad".to_string());
+        breaker.trip(0, "fp-7", "bad".to_string());
         assert!(breaker.is_tripped());
         // Probe allowed after the interval, then consumed:
-        assert!(breaker.blocks(AUTH_BREAKER_PROBE_SECONDS, 7).is_none());
-        breaker.retrip(AUTH_BREAKER_PROBE_SECONDS, 7);
+        assert!(breaker.blocks(AUTH_BREAKER_PROBE_SECONDS, "fp-7").is_none());
+        breaker.retrip(AUTH_BREAKER_PROBE_SECONDS, "fp-7");
         assert_eq!(
-            breaker.blocks(AUTH_BREAKER_PROBE_SECONDS + 60, 7),
+            breaker.blocks(AUTH_BREAKER_PROBE_SECONDS + 60, "fp-7"),
             Some("bad")
         );
     }
@@ -7714,14 +7827,14 @@ mod tests {
     #[test]
     fn auth_breaker_probe_other_consumes_only_same_fingerprint() {
         let mut breaker = AuthBreaker::default();
-        assert!(!breaker.probe_consumed_by_other(42));
-        breaker.trip(1000, 42, "rejected".to_string());
-        assert!(breaker.probe_consumed_by_other(42));
+        assert!(!breaker.probe_consumed_by_other("fp-42"));
+        breaker.trip(1000, "fp-42", "rejected".to_string());
+        assert!(breaker.probe_consumed_by_other("fp-42"));
         // Rotated credentials: an Other failure never tested
         // them, so the probe is not consumed against them.
-        assert!(!breaker.probe_consumed_by_other(43));
-        assert!(breaker.blocks(1000, 42).is_some());
-        assert!(breaker.blocks(1000, 43).is_none());
+        assert!(!breaker.probe_consumed_by_other("fp-43"));
+        assert!(breaker.blocks(1000, "fp-42").is_some());
+        assert!(breaker.blocks(1000, "fp-43").is_none());
     }
 
     #[test]
@@ -7729,17 +7842,17 @@ mod tests {
         let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json.auth-breaker.json");
         // Missing file: closed breaker.
-        assert!(!AuthBreaker::load(&path, 1000, 42).is_tripped());
+        assert!(!AuthBreaker::load(&path, 1000, &|_| "fp-42".to_string()).is_tripped());
         let mut breaker = AuthBreaker::default();
-        breaker.trip(1000, 42, "rejected".to_string());
+        breaker.trip(1000, "fp-42", "rejected".to_string());
         breaker.save(&path).unwrap();
-        let restored = AuthBreaker::load(&path, 1000, 42);
+        let restored = AuthBreaker::load(&path, 1000, &|_| "fp-42".to_string());
         assert!(restored.is_tripped());
-        assert_eq!(restored.tripped_fingerprint(), Some(42));
-        assert!(restored.blocks(1000, 42).is_some());
+        assert_eq!(restored.tripped_fingerprint(), Some("fp-42"));
+        assert!(restored.blocks(1000, "fp-42").is_some());
         assert!(
             restored
-                .blocks(1000 + AUTH_BREAKER_PROBE_SECONDS, 42)
+                .blocks(1000 + AUTH_BREAKER_PROBE_SECONDS, "fp-42")
                 .is_none()
         );
         // Clearing removes the state file.
@@ -7747,14 +7860,14 @@ mod tests {
         restored.clear();
         restored.save(&path).unwrap();
         assert!(!path.exists());
-        assert!(!AuthBreaker::load(&path, 1000, 42).is_tripped());
+        assert!(!AuthBreaker::load(&path, 1000, &|_| "fp-42".to_string()).is_tripped());
     }
 
     #[test]
     fn poll_ok_with_noted_rejection_does_not_clear_breaker() {
         let _ = crate::error::take_auth_rejection();
         let mut breaker = AuthBreaker::default();
-        breaker.trip(1000, 42, "rejected".to_string());
+        breaker.trip(1000, "fp-42", "rejected".to_string());
         crate::error::note_auth_rejection("enrichment rejected".to_string());
         clear_breaker_after_poll(&mut breaker);
         assert!(breaker.is_tripped(), "poll Ok cleared a noted rejection");
@@ -7770,17 +7883,17 @@ mod tests {
         let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json.auth-breaker.json");
         std::fs::write(&path, "not json").unwrap();
-        let breaker = AuthBreaker::load(&path, 5000, 42);
+        let breaker = AuthBreaker::load(&path, 5000, &|_| "fp-42".to_string());
         // Tripped for the current fingerprint, not open.
-        assert!(breaker.blocks(5000, 42).is_some());
+        assert!(breaker.blocks(5000, "fp-42").is_some());
         // The rotten file is quarantined and a valid tripped
         // state written back: a restart loads tripped, never
         // closed-and-re-presenting.
         let quarantine = dir.path().join("queue.json.auth-breaker.json.corrupt");
         assert_eq!(std::fs::read_to_string(&quarantine).unwrap(), "not json");
-        let restored = AuthBreaker::load(&path, 5000, 42);
-        assert!(restored.blocks(5000, 42).is_some());
-        assert_eq!(restored.tripped_fingerprint(), Some(42));
+        let restored = AuthBreaker::load(&path, 5000, &|_| "fp-42".to_string());
+        assert!(restored.blocks(5000, "fp-42").is_some());
+        assert_eq!(restored.tripped_fingerprint(), Some("fp-42"));
     }
 
     #[test]
@@ -7795,17 +7908,17 @@ mod tests {
         let path = dir.path().join("queue.json.auth-breaker.json");
         std::fs::write(&path, "not json").unwrap();
         crate::atomic::FAIL_RENAME.set(Some(path.clone()));
-        let breaker = AuthBreaker::load(&path, 5000, 42);
+        let breaker = AuthBreaker::load(&path, 5000, &|_| "fp-42".to_string());
         assert!(crate::atomic::FAIL_RENAME.take().is_none());
-        assert!(breaker.blocks(5000, 42).is_some());
+        assert!(breaker.blocks(5000, "fp-42").is_some());
         // Restart after the failed replacement write: unchanged
         // credentials stay blocked.
-        let restored = AuthBreaker::load(&path, 5000, 42);
+        let restored = AuthBreaker::load(&path, 5000, &|_| "fp-42".to_string());
         assert!(
-            restored.blocks(5000, 42).is_some(),
+            restored.blocks(5000, "fp-42").is_some(),
             "restart after an interrupted fail-safe write opened the breaker"
         );
-        assert_eq!(restored.tripped_fingerprint(), Some(42));
+        assert_eq!(restored.tripped_fingerprint(), Some("fp-42"));
     }
 
     #[test]
@@ -7818,13 +7931,13 @@ mod tests {
         let path = dir.path().join("queue.json.auth-breaker.json");
         let quarantine = dir.path().join("queue.json.auth-breaker.json.corrupt");
         std::fs::write(&quarantine, "not json").unwrap();
-        let breaker = AuthBreaker::load(&path, 5000, 42);
-        assert!(breaker.blocks(5000, 42).is_some());
+        let breaker = AuthBreaker::load(&path, 5000, &|_| "fp-42".to_string());
+        assert!(breaker.blocks(5000, "fp-42").is_some());
         // The valid tripped state is written back, so the next
         // restart loads it directly and stays blocked.
-        let restored = AuthBreaker::load(&path, 5000, 42);
-        assert!(restored.blocks(5000, 42).is_some());
-        assert_eq!(restored.tripped_fingerprint(), Some(42));
+        let restored = AuthBreaker::load(&path, 5000, &|_| "fp-42".to_string());
+        assert!(restored.blocks(5000, "fp-42").is_some());
+        assert_eq!(restored.tripped_fingerprint(), Some("fp-42"));
     }
 
     #[test]
@@ -7837,15 +7950,15 @@ mod tests {
         let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json.auth-breaker.json");
         std::os::unix::fs::symlink(dir.path().join("missing-target"), &path).unwrap();
-        let breaker = AuthBreaker::load(&path, 5000, 42);
-        assert!(breaker.blocks(5000, 42).is_some());
-        assert_eq!(breaker.tripped_fingerprint(), Some(42));
+        let breaker = AuthBreaker::load(&path, 5000, &|_| "fp-42".to_string());
+        assert!(breaker.blocks(5000, "fp-42").is_some());
+        assert_eq!(breaker.tripped_fingerprint(), Some("fp-42"));
         // The valid tripped state replaces the symlink itself, so
         // a restart loads it directly and stays blocked.
         assert!(!path.symlink_metadata().unwrap().file_type().is_symlink());
-        let restored = AuthBreaker::load(&path, 5000, 42);
-        assert!(restored.blocks(5000, 42).is_some());
-        assert_eq!(restored.tripped_fingerprint(), Some(42));
+        let restored = AuthBreaker::load(&path, 5000, &|_| "fp-42".to_string());
+        assert!(restored.blocks(5000, "fp-42").is_some());
+        assert_eq!(restored.tripped_fingerprint(), Some("fp-42"));
     }
 
     #[test]
@@ -7858,9 +7971,9 @@ mod tests {
         let path = dir.path().join("queue.json.auth-breaker.json");
         let quarantine = dir.path().join("queue.json.auth-breaker.json.corrupt");
         std::os::unix::fs::symlink(dir.path().join("missing-target"), &quarantine).unwrap();
-        let breaker = AuthBreaker::load(&path, 5000, 42);
-        assert!(breaker.blocks(5000, 42).is_some());
-        assert_eq!(breaker.tripped_fingerprint(), Some(42));
+        let breaker = AuthBreaker::load(&path, 5000, &|_| "fp-42".to_string());
+        assert!(breaker.blocks(5000, "fp-42").is_some());
+        assert_eq!(breaker.tripped_fingerprint(), Some("fp-42"));
     }
 
     #[test]
@@ -7872,13 +7985,13 @@ mod tests {
         let path = dir.path().join("queue.json.auth-breaker.json");
         let quarantine = dir.path().join("queue.json.auth-breaker.json.corrupt");
         std::fs::write(&path, "not json").unwrap();
-        let mut breaker = AuthBreaker::load(&path, 5000, 42);
+        let mut breaker = AuthBreaker::load(&path, 5000, &|_| "fp-42".to_string());
         assert!(quarantine.exists());
         breaker.clear();
         breaker.save(&path).unwrap();
         assert!(!path.exists());
         assert!(!quarantine.exists());
-        assert!(!AuthBreaker::load(&path, 5000, 42).is_tripped());
+        assert!(!AuthBreaker::load(&path, 5000, &|_| "fp-42".to_string()).is_tripped());
     }
 
     #[test]
@@ -7891,10 +8004,10 @@ mod tests {
         let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json.auth-breaker.json");
         std::fs::create_dir(&path).unwrap();
-        let breaker = AuthBreaker::load(&path, 5000, 42);
-        assert!(breaker.blocks(5000, 42).is_some());
-        let restored = AuthBreaker::load(&path, 5000, 42);
-        assert!(restored.blocks(5000, 42).is_some());
+        let breaker = AuthBreaker::load(&path, 5000, &|_| "fp-42".to_string());
+        assert!(breaker.blocks(5000, "fp-42").is_some());
+        let restored = AuthBreaker::load(&path, 5000, &|_| "fp-42".to_string());
+        assert!(restored.blocks(5000, "fp-42").is_some());
     }
 
     #[test]
@@ -7903,15 +8016,15 @@ mod tests {
         let path = dir.path().join("queue.json.auth-breaker.json");
         std::fs::write(
             &path,
-            serde_json::json!({"tripped_at": 9_999_999_999u64, "fingerprint": 42}).to_string(),
+            serde_json::json!({"tripped_at": 9_999_999_999u64, "fingerprint": "fp-42", "salt": "000102030405060708090a0b0c0d0e0f"}).to_string(),
         )
         .unwrap();
-        let breaker = AuthBreaker::load(&path, 5000, 42);
-        assert!(breaker.blocks(5000, 42).is_some());
+        let breaker = AuthBreaker::load(&path, 5000, &|_| "fp-42".to_string());
+        assert!(breaker.blocks(5000, "fp-42").is_some());
         // One probe interval from now, not from the future stamp.
         assert!(
             breaker
-                .blocks(5000 + AUTH_BREAKER_PROBE_SECONDS, 42)
+                .blocks(5000 + AUTH_BREAKER_PROBE_SECONDS, "fp-42")
                 .is_none()
         );
     }
@@ -7921,7 +8034,7 @@ mod tests {
         let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("missing-dir").join("state.json");
         let mut breaker = AuthBreaker::default();
-        breaker.trip(1000, 42, "rejected".to_string());
+        breaker.trip(1000, "fp-42", "rejected".to_string());
         assert!(breaker.save(&path).is_err());
     }
 
@@ -7948,9 +8061,17 @@ mod tests {
             Some(b"instance: obs\n".to_vec()),
             Some(b"forges:\n  - github\n".to_vec()),
         ];
+        let salt: [u8; 16] = std::array::from_fn(|index| index as u8);
         assert_eq!(
-            credential_fingerprint_of(&vars, &files),
-            0x9f87_61a1_ea12_f6ed
+            credential_fingerprint_of(&vars, &files, &salt),
+            "0384d84ee3a3f4d8d82a689bd8264d61a6859c20b3f9d84f535b9f2947a41f92"
+        );
+        // A different salt is a different fingerprint for the
+        // same credentials: the persisted value is not a
+        // guessable unsalted hash of the material.
+        assert_ne!(
+            credential_fingerprint_of(&vars, &files, &salt),
+            credential_fingerprint_of(&vars, &files, &[0xff; 16])
         );
         // Field boundaries are unambiguous and a missing file
         // differs from an empty one.
@@ -7963,12 +8084,12 @@ mod tests {
             std::ffi::OsString::from("b"),
         )];
         assert_ne!(
-            credential_fingerprint_of(&split_a, &[]),
-            credential_fingerprint_of(&split_b, &[])
+            credential_fingerprint_of(&split_a, &[], &salt),
+            credential_fingerprint_of(&split_b, &[], &salt)
         );
         assert_ne!(
-            credential_fingerprint_of(&vars, &[None]),
-            credential_fingerprint_of(&vars, &[Some(Vec::new())])
+            credential_fingerprint_of(&vars, &[None], &salt),
+            credential_fingerprint_of(&vars, &[Some(Vec::new())], &salt)
         );
     }
 
@@ -7977,9 +8098,63 @@ mod tests {
         let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("config.yaml");
         std::fs::write(&path, "a: 1\n").unwrap();
-        let first = credential_fingerprint(path.to_str().unwrap());
+        let salt = [7u8; 16];
+        let first = credential_fingerprint(path.to_str().unwrap(), &salt);
         std::fs::write(&path, "a: 2\n").unwrap();
-        assert_ne!(first, credential_fingerprint(path.to_str().unwrap()));
+        assert_ne!(first, credential_fingerprint(path.to_str().unwrap(), &salt));
+    }
+
+    #[test]
+    fn credential_env_name_covers_every_credential_source() {
+        for name in [
+            "GEECTL_OBS_USERNAME",
+            "GEECTL_OBS_PASSWORD_FILE",
+            "GEECTL_GITEA_TOKEN",
+            "GITHUB_TOKEN",
+            "GITHUB_TOKEN_GHE_EXAMPLE_COM",
+            "GITLAB_TOKEN",
+            "GITLAB_TOKEN_GITLAB_EXAMPLE_ORG",
+            "JIRA_USER",
+            "JIRA_TOKEN",
+            "BUGZILLA_API_KEY",
+            "REDMINE_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "FRESHCRAB_DISCORD_WEBHOOK_URL",
+            "FRESHCRAB_SLACK_WEBHOOK_URL",
+        ] {
+            assert!(is_credential_env_name(name), "{name}");
+        }
+        for name in ["PATH", "HOME", "GITHUB_TOKENIZER", "FRESHCRAB_DRY_RUN"] {
+            assert!(!is_credential_env_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn auth_breaker_legacy_unsalted_state_fails_safe() {
+        // A pre-salt state file (numeric unsalted fingerprint)
+        // is not trusted: the breaker re-trips for the current
+        // credentials under a fresh salt and quarantines it.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json.auth-breaker.json");
+        std::fs::write(
+            &path,
+            serde_json::json!({"tripped_at": 1000, "fingerprint": 42}).to_string(),
+        )
+        .unwrap();
+        let breaker = AuthBreaker::load(&path, 5000, &|_| "fp-42".to_string());
+        assert!(breaker.blocks(5000, "fp-42").is_some());
+        assert_eq!(breaker.tripped_fingerprint(), Some("fp-42"));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"salt\""), "{text}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
     }
 
     #[test]
@@ -8468,7 +8643,7 @@ mod tests {
         write_store(dir.path(), &["foo", "external"]);
         let breaker_path = auth_breaker_state_path(path.to_str().unwrap());
         let mut auth_breaker = AuthBreaker::default();
-        auth_breaker.trip(cycle_started, 42, "rejected".to_string());
+        auth_breaker.trip(cycle_started, "fp-42", "rejected".to_string());
         assert!(!breaker_path.exists());
 
         finish_cycle_without_obs_client(
@@ -8494,7 +8669,9 @@ mod tests {
         );
         assert!(lock_queue(&state.queue).find("external").is_some());
         assert!(breaker_path.exists());
-        assert!(AuthBreaker::load(&breaker_path, cycle_started, 42).is_tripped());
+        assert!(
+            AuthBreaker::load(&breaker_path, cycle_started, &|_| "fp-42".to_string()).is_tripped()
+        );
     }
 
     /// The `now` for the hygiene wiring tests.
