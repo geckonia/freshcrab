@@ -561,6 +561,26 @@ fn credentialed_body(resp: ureq::http::Response<ureq::Body>) -> Result<String, H
         .map_err(map_body_read_error)
 }
 
+/// The body of a webhook response: a 2xx reads as the body; any
+/// other status (a refused redirect included) maps to the same
+/// variants `map_ureq_webhook_error` gives a transport error,
+/// with a fixed message that never carries the webhook URL.
+fn webhook_body(resp: ureq::http::Response<ureq::Body>) -> Result<String, HttpError> {
+    let mut resp = resp;
+    let status = resp.status().as_u16();
+    if !resp.status().is_success() {
+        return Err(match status {
+            400 => HttpError::BadRequest("http status: 400".to_string()),
+            404 => HttpError::NotFound("http status: 404".to_string()),
+            429 => HttpError::RateLimited("http status: 429".to_string()),
+            _ => HttpError::Other(format!("http status: {status}")),
+        });
+    }
+    resp.body_mut()
+        .read_to_string()
+        .map_err(map_body_read_error)
+}
+
 /// The value for an HTTP `Authorization: Basic ...` header. Uses the
 /// `base64` crate (a direct dependency).
 pub fn basic_auth_header(username: &str, password: &str) -> String {
@@ -594,7 +614,14 @@ pub type StreamedGet = (Box<dyn Read>, u16, Option<u64>, Option<String>);
 /// `post` (filing a submit request). `get_bearer` is the token-authenticated
 /// read for the forge APIs that take a bearer token. Credentials are passed
 /// per call and live outside the client, so collector requests stay
-/// unauthenticated.
+/// unauthenticated. Every credentialed path (`get_keyed`, `get_auth`,
+/// `get_bearer`, `get_header`, `post` with auth, and the webhook
+/// `post_json`, whose URL carries the secret) refuses redirects in the
+/// real client: ureq forwards custom headers across a redirect, so
+/// following one could deliver the credential to the target host. A
+/// 3xx on those paths is an error, never a followed hop. The
+/// unauthenticated `get`/`get_stream`/`post` keep following redirects
+/// (collector and dump URLs rely on it).
 pub trait HttpClient {
     /// Opt in to concurrent watcher GETs. Stateful clients may require serial reads.
     fn for_parallel_gets(&self) -> Option<&(dyn HttpClient + Sync)> {
@@ -982,15 +1009,21 @@ impl HttpClient for UreqClient {
     }
 
     fn get_keyed(&self, url: &str) -> Result<String, HttpError> {
-        let mut resp = self
+        // The credential travels in the URL query: refuse
+        // redirects like the header-credentialed paths, so a
+        // 3xx can never carry the request (or a Location
+        // echoing the key) to another host.
+        let resp = self
             .agent
             .get(url)
             .header("User-Agent", USER_AGENT)
+            .config()
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .build()
             .call()
             .map_err(map_ureq_auth_error)?;
-        resp.body_mut()
-            .read_to_string()
-            .map_err(map_body_read_error)
+        credentialed_body(resp)
     }
 
     fn get_stream(&self, url: &str, range_from: Option<u64>) -> Result<StreamedGet, HttpError> {
@@ -1025,6 +1058,9 @@ impl HttpClient for UreqClient {
             .header("User-Agent", USER_AGENT)
             .header("Authorization", basic_auth_header(username, password))
             .config()
+            // ureq forwards the Authorization header across
+            // redirects: refuse to follow, like `get_header`.
+            .max_redirects(0)
             .http_status_as_error(false)
             .build()
             .call()
@@ -1039,6 +1075,7 @@ impl HttpClient for UreqClient {
             .header("User-Agent", USER_AGENT)
             .header("Authorization", bearer_auth_header(token))
             .config()
+            .max_redirects(0)
             .http_status_as_error(false)
             .build()
             .call()
@@ -1083,6 +1120,7 @@ impl HttpClient for UreqClient {
         if auth.is_some() {
             let resp = req
                 .config()
+                .max_redirects(0)
                 .http_status_as_error(false)
                 .build()
                 .send(body)
@@ -1096,16 +1134,23 @@ impl HttpClient for UreqClient {
     }
 
     fn post_json(&self, url: &str, body: &str) -> Result<String, HttpError> {
-        let mut resp = self
+        // The webhook secret travels in the URL path: refuse
+        // redirects, so the send can never be re-aimed at
+        // another host. The caller validates the URL is
+        // https (see `notify`); the transport refuses the
+        // redirect regardless of scheme.
+        let resp = self
             .agent
             .post(url)
             .header("User-Agent", USER_AGENT)
             .header("Content-Type", "application/json")
+            .config()
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .build()
             .send(body)
             .map_err(|e| map_ureq_webhook_error(url, e))?;
-        resp.body_mut()
-            .read_to_string()
-            .map_err(map_body_read_error)
+        webhook_body(resp)
     }
 }
 
@@ -2595,6 +2640,65 @@ mod tests {
         });
         assert_eq!(requests.len(), 1);
         assert!(requests[0].contains("x-redmine-api-key: key-9"));
+    }
+
+    #[test]
+    fn credentialed_paths_refuse_redirects() {
+        // ureq forwards the Authorization header across
+        // redirects, so every credentialed path must refuse to
+        // follow one: the 302 surfaces as an error, no second
+        // request reaches the redirect target, and the
+        // credential never appears in the error. The keyed
+        // (Bugzilla key in the query) and webhook (secret in
+        // the path) sends carry the credential in the URL, so
+        // they refuse redirects on the same terms.
+        let reply = "302 Found\r\nLocation: /other\r\n\r\n";
+
+        let requests = scripted_gets(&[reply], |client, url| {
+            let password = crate::test_support::fake_password();
+            let error = client.get_auth(url, "user", &password).unwrap_err();
+            assert!(error.to_string().contains("302"), "error was: {error}");
+            assert!(!error.to_string().contains(&password));
+        });
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].contains("authorization: basic "));
+
+        let requests = scripted_gets(&[reply], |client, url| {
+            let error = client.get_bearer(url, "tok-9").unwrap_err();
+            assert!(error.to_string().contains("302"), "error was: {error}");
+            assert!(!error.to_string().contains("tok-9"));
+        });
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].contains("authorization: bearer tok-9"));
+
+        let requests = scripted_gets(&[reply], |client, url| {
+            let error = client
+                .get_keyed(&format!("{url}?Bugzilla_api_key=key-9"))
+                .unwrap_err();
+            assert!(error.to_string().contains("302"), "error was: {error}");
+            assert!(!error.to_string().contains("key-9"));
+        });
+        assert_eq!(requests.len(), 1);
+
+        let requests = scripted_gets(&[reply], |client, url| {
+            let password = crate::test_support::fake_password();
+            let error = client
+                .post(url, "<x/>", Some(("user", &password)))
+                .unwrap_err();
+            assert!(error.to_string().contains("302"), "error was: {error}");
+            assert!(!error.to_string().contains(&password));
+        });
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].contains("authorization: basic "));
+
+        let requests = scripted_gets(&[reply], |client, url| {
+            let error = client
+                .post_json(&format!("{url}/secret-9"), "{}")
+                .unwrap_err();
+            assert!(error.to_string().contains("302"), "error was: {error}");
+            assert!(!error.to_string().contains("secret-9"));
+        });
+        assert_eq!(requests.len(), 1);
     }
 
     #[test]

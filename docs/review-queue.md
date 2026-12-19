@@ -827,7 +827,9 @@ human decision.
 - One Discord URL and one Slack URL per deployment, in the
   environment (`FRESHCRAB_DISCORD_WEBHOOK_URL`,
   `FRESHCRAB_SLACK_WEBHOOK_URL`); all events are on by default.
-  No URL configured means no notifications on that channel.
+  Only `https://` webhook URLs are accepted; any other value
+  disables that channel with a warning. No URL configured means
+  no notifications on that channel.
 - Rate limiting is dedup by (event, item): each event notifies at
   most once per item per process, with a re-escalation on a changed
   snapshot notifying again. A failed send never fails the run; a
