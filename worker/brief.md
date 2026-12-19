@@ -63,14 +63,14 @@ step in that record, with its decision applied, instead of starting cold.
    that `%if` line, remove the bare directives and append the
    conditioned block instead: an unconditioned stanza breaks the older
    releases. Otherwise append the block and write the prjconf back
-   (`PUT /source/<branch project>/_config`): authenticate the request
-   with the OBS credentials from the environment
-   (`GEECTL_OBS_USERNAME` / `GEECTL_OBS_PASSWORD`, the same pair
-   geectl reads) sent as an `Authorization: Basic` header, read from
-   the environment inside the requesting process. Never print the
-   credentials, never pass the password on a command line, never put
-   it in a URL. No geectl leaf writes back an edited prjconf, so the
-   PUT is a raw HTTPS request:
+   with geectl: save the edited config to a file and run
+   `geectl prjconf set <branch project> --from-file <file> --live`.
+   The leaf validates the candidate locally before any request (a
+   parse error refuses with nothing written), writes nothing when
+   the candidate is unchanged, and refuses when the config changed
+   since it was read. Never write the prjconf with a raw HTTP
+   request and never handle the OBS credentials yourself — geectl
+   reads them from the environment:
    ```
    # Prefer rpmcrab-rpmlint-compat over rpmlint/rpmlint-mini from the base distros,
    # but only where the compat package resolves (the Factory/Tumbleweed
@@ -107,26 +107,24 @@ step in that record, with its decision applied, instead of starting cold.
    Before leaving the wait (including failure), replace it with
    the same identity, fresh `observed_at` and `rows` from the last
    geectl results, e.g. `"rows":[{"repository":"standard","arch":"x86_64","state":"failed","revision_bound":true}]`.
-   Use authenticated geectl reads against the assigned OBS instance only.
-   For raw GETs use the pinned `GEECTL_OBS_URL` over HTTPS with the same
-   in-process Basic authentication as the prjconf PUT above. Never fall
-   back to anonymous requests or forward credentials across redirects.
-   If authentication is unavailable, mark the read incomplete.
-   Request `multibuild=1` and report each `package:flavor` separately
-   with `"flavor":"flavor"`; use the full package name for job reads.
-   Keep `revision` unexpanded. For a linked branch, read the directory
-   with `expand=1&rev=<revision>` and verify `linkinfo.lsrcmd5` matches
-   the commit. Compare the expanded directory `srcmd5` (the committed
-   MD5 for an unlinked package) to the latest `_jobhistory` job for
-   that package and target. Report `succeeded`, `failed`, `broken` or
-   `unresolvable` with
-   `revision_bound:true` only when both MD5 and package status match.
-   `_jobhistory` contains completed jobs only. Confirm `scheduled` via
-   `_status` or `building` via `_jobstatus` and set `revision_bound:false`:
-   this is branch activity, not revision proof. Dirty, missing or unlinked cells
-   are `unknown`. Set `"incomplete":true`
-   for a timeout or partial read. This optional display file is never
-   gate evidence.
+   Read the rows with geectl against the assigned OBS instance only:
+   `geectl build display <branch project> <package> --revision <srcmd5>`.
+   Keep `revision` unexpanded; the leaf expands linked branches
+   itself and binds each row to that revision. Copy its `rows` into
+   the display file as-is: each row already carries `repository`,
+   `arch`, `state` and `revision_bound`, plus `flavor` for a
+   multibuild flavor build. A terminal state (`succeeded`, `failed`,
+   `broken`, `unresolvable`) carries `revision_bound:true` only when
+   the latest completed job built the expanded sources of the
+   revision; `scheduled` and `building` are confirmed branch
+   activity with `revision_bound:false`, never revision proof;
+   dirty, missing or unproven cells are `unknown`. Copy the leaf's
+   `incomplete` flag into the file too: it is `true` for a partial
+   read or a moved source head (which reports no rows). If the leaf
+   itself fails — authentication unavailable, a timeout — write the
+   identity with `"incomplete":true` and no rows. Never read build
+   state with raw HTTP requests and never handle the OBS credentials
+   yourself. This optional display file is never gate evidence.
 5. **Validate.** Run rpmcrab over the built RPMs with
    `--format json`; keep its `summary.metrics` object for the
    completion file. Target: 0 errors / 0 warnings. Fix findings;
