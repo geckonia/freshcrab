@@ -43,11 +43,15 @@ use std::collections::HashSet;
 /// the poll and its tests.
 pub(crate) const API_KEY_HEADER: &str = "X-Redmine-API-Key";
 
+/// The API-key variable the daemon reads for Redmine. One spelling,
+/// shared by the reader and the deployment checks.
+pub(crate) const API_KEY_ENV: &str = "REDMINE_API_KEY";
+
 /// The Redmine API key (`REDMINE_API_KEY`, the variable
 /// ruprogress-mcp reads), from the environment. Shared by the
 /// daemon's poll wiring and the status view's health read.
 pub(crate) fn redmine_api_key() -> Option<String> {
-    env_token("REDMINE_API_KEY")
+    env_token(API_KEY_ENV)
 }
 
 /// The issue-list URL for one assignee leg, without credentials:

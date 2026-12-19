@@ -450,8 +450,8 @@ fn credential_fingerprint(config_path: &str) -> u64 {
         .filter(|(name, _)| {
             let name = name.to_string_lossy();
             name.starts_with("GEECTL_")
-                || name.starts_with("GITHUB_TOKEN")
-                || name.starts_with("GITLAB_TOKEN")
+                || name.starts_with(crate::sources::github::TOKEN_ENV)
+                || name.starts_with(crate::sources::gitlab::TOKEN_ENV)
                 || name.starts_with("JIRA_")
                 || name.starts_with("BUGZILLA_")
         })
@@ -1237,13 +1237,13 @@ pub fn poll_and_ingest(
         queue,
         dry_run,
         &tokens_for_hosts(
-            "GITHUB_TOKEN",
+            crate::sources::github::TOKEN_ENV,
             crate::sources::github::DEFAULT_HOST,
             &hosts_for(config, "github"),
             &env_token,
         ),
         &tokens_for_hosts(
-            "GITLAB_TOKEN",
+            crate::sources::gitlab::TOKEN_ENV,
             crate::sources::gitlab::DEFAULT_HOST,
             &hosts_for(config, "gitlab"),
             &env_token,
@@ -1398,7 +1398,7 @@ fn poll_and_ingest_with_tokens(
         .iter()
         .map(|(label, i)| (label.as_str(), &gitea_clients[*i]))
         .collect();
-    let bugzilla_api_key = env_token("BUGZILLA_API_KEY");
+    let bugzilla_api_key = env_token(crate::sources::bugwarden::API_KEY_ENV);
     let registry = build_registry(
         config,
         &obs_pairs,
