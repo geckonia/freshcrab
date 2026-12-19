@@ -86,8 +86,6 @@ jobs:
           persist-credentials: false
       - name: Derive and check the version
         id: version
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           # Only tag pushes publish: main pushes and pull requests
@@ -97,17 +95,6 @@ jobs:
           fi
           # Strip the leading `v`: vX.Y.Z -> X.Y.Z.
           version="${GITHUB_REF_NAME#v}"
-          # A tag must point at main's tip: a matching-version tag on a
-          # feature branch or a stale commit never publishes.
-          # `ahead_by` alone is one-sided — a stale ancestor is 0
-          # ahead — so `behind_by` is checked too; only 0/0 (the tag
-          # commit is main's tip) passes.
-          ahead=$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$GITHUB_SHA" --jq .ahead_by)
-          behind=$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$GITHUB_SHA" --jq .behind_by)
-          if [ "$ahead" != "0" ] || [ "$behind" != "0" ]; then
-            echo "tag commit $GITHUB_SHA is $ahead ahead / $behind behind main; refusing to publish" >&2
-            exit 1
-          fi
           # A [patch.crates-io] section makes `cargo package` strip the patch
           # from the published manifest, so the published crate would require
           # a registry geectl version that does not exist yet. A git-sourced
@@ -129,8 +116,9 @@ jobs:
       # The shared check reads the [workspace.package] version and
       # refuses a manifest that carries a literal instead of
       # inheriting it, so no member can ship beside a root it does
-      # not match. Tag pushes only: other events have no version.
-      - uses: geckonia/shared-ci-actions/check-version@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
+      # not match, and requires the tag commit to be main's tip.
+      # Tag pushes only: other events have no version.
+      - uses: geckonia/shared-ci-actions/check-version@e2db4ab61373c63756fc66fa072197470f514301 # v2.0.0
         if: github.ref_type == 'tag'
         with:
           version: ${{ steps.version.outputs.version }}
@@ -138,6 +126,9 @@ jobs:
             Cargo.toml
             crates/freshcrab-api/Cargo.toml
             crates/freshcrab-ui/Cargo.toml
+          token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          sha: ${{ github.sha }}
 
   build:
     needs: validate
@@ -230,7 +221,7 @@ jobs:
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
       # Attest the pushed image's build provenance and push the
       # bundle to the registry beside it.
-      - uses: geckonia/shared-ci-actions/attest-provenance@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
+      - uses: geckonia/shared-ci-actions/attest-provenance@e2db4ab61373c63756fc66fa072197470f514301 # v2.0.0
         with:
           subject-name: ghcr.io/geckonia/freshcrab
           subject-digest: ${{ steps.push.outputs.digest }}
