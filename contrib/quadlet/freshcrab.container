@@ -3,9 +3,10 @@
 #
 # What changed from the skill shape:
 # - the opencode serve process, the socat relay service and the host
-#   workdir mount are gone: the unit runs the daemon binary as
-#   `freshcrab daemon --config /etc/freshcrab/config.yaml` (the image
-#   ENTRYPOINT supplies argv[0]; the Exec below is args-only);
+#   workdir mount are gone: the unit runs the daemon binary with the
+#   queue store in the state volume and the config and review
+#   ruleset in the read-only config volume (the image ENTRYPOINT
+#   supplies argv[0]; the Exec below is args-only);
 # - the volumes are the daemon's: state (queue store), memory,
 #   toolstate, scratch — plus a tmpfs for cache and a read-only
 #   config volume;
@@ -38,27 +39,43 @@ Pull=never
 # is this unit's choice, not the image's. The dashboard itself is
 # the freshcrab-ui unit, at http://127.0.0.1:8080.
 Network=host
-# Forge credentials for the deterministic executor only, as
-# environment of the daemon process: the OBS login freshcrab reads
-# (GEECTL_OBS_USERNAME / GEECTL_OBS_PASSWORD), the Gitea token geectl reads
-# (GEECTL_GITEA_TOKEN), the Bugzilla API key the bugwarden
-# source reads (BUGZILLA_API_KEY), and the Redmine API key the
-# Redmine source reads (REDMINE_API_KEY). No SSH key, no agent
-# password,
-# no tea config: those were the interactive agent's, not the
-# daemon's.
+# Credentials for the daemon process only, as its environment:
+# the OBS login (GEECTL_OBS_USERNAME / GEECTL_OBS_PASSWORD) and
+# the Gitea token (GEECTL_GITEA_TOKEN) geectl reads, the source
+# keys (BUGZILLA_API_KEY, REDMINE_API_KEY, GITHUB_TOKEN,
+# GITLAB_TOKEN, JIRA_USER / JIRA_TOKEN), and the notification
+# webhook URLs (FRESHCRAB_DISCORD_WEBHOOK_URL,
+# FRESHCRAB_SLACK_WEBHOOK_URL). A missing secret stops the unit
+# starting, so every secret below is created before the first
+# start; the optional source and webhook secrets may hold a
+# single space, which the daemon reads as unconfigured. The
+# credential names the unit cannot list (the OBS API key
+# alternative, per-alias and per-host tokens, the provider key)
+# are added by drop-in; see README.md. No SSH key, no agent
+# password, no tea config: those were the interactive agent's,
+# not the daemon's.
 Secret=freshcrab-geectl-obs-username,type=env,target=GEECTL_OBS_USERNAME
 Secret=freshcrab-geectl-obs-password,type=env,target=GEECTL_OBS_PASSWORD
 Secret=freshcrab-gitea-token,type=env,target=GEECTL_GITEA_TOKEN
 Secret=freshcrab-bugzilla-api-key,type=env,target=BUGZILLA_API_KEY
 Secret=freshcrab-redmine-api-key,type=env,target=REDMINE_API_KEY
+Secret=freshcrab-github-token,type=env,target=GITHUB_TOKEN
+Secret=freshcrab-gitlab-token,type=env,target=GITLAB_TOKEN
+Secret=freshcrab-jira-user,type=env,target=JIRA_USER
+Secret=freshcrab-jira-token,type=env,target=JIRA_TOKEN
+Secret=freshcrab-discord-webhook-url,type=env,target=FRESHCRAB_DISCORD_WEBHOOK_URL
+Secret=freshcrab-slack-webhook-url,type=env,target=FRESHCRAB_SLACK_WEBHOOK_URL
 Volume=freshcrab-state:/var/lib/freshcrab:U
 Volume=freshcrab-memory:/var/lib/freshcrab/memory:U
 Volume=freshcrab-toolstate:/var/lib/freshcrab/toolstate:U
 Volume=freshcrab-scratch:/var/tmp
 Tmpfs=/var/cache/freshcrab:rw,mode=0700,U
 Volume=%h/.config/freshcrab:/etc/freshcrab:ro,Z
-Exec=daemon --config /etc/freshcrab/config.yaml
+# The queue store is named in the state volume, not left to the
+# relative default in the image workdir: the budget ledger, the
+# auth-breaker state and the comparison cache sit beside it and
+# persist with it. The review ruleset rides the config volume.
+Exec=--queue /var/lib/freshcrab/queue.json --review-ruleset /etc/freshcrab/review_ruleset.json daemon --config /etc/freshcrab/config.yaml
 
 [Service]
 Restart=on-failure

@@ -1383,20 +1383,144 @@ mod tests {
             .lines()
             .find_map(|line| line.strip_prefix("Exec="))
             .expect("quadlet unit has no Exec line");
-        // Args-only: the first token is the subcommand, not the binary.
-        assert_eq!(
+        // Args-only: the first token is an argument, not the binary.
+        assert_ne!(
             exec.split_whitespace().next(),
-            Some("daemon"),
+            Some("freshcrab"),
             "quadlet Exec must be args-only (ENTRYPOINT supplies argv[0]): {exec}"
         );
         let mut argv: Vec<&str> = vec![argv0];
         argv.extend(exec.split_whitespace());
         let cli = Cli::try_parse_from(argv).unwrap();
+        // The queue store is named explicitly, inside the state
+        // volume: the relative default would land wherever the
+        // image WORKDIR happens to be, which the read-only unit
+        // does not guarantee writable. The review ruleset rides
+        // the read-only config volume beside config.yaml.
+        assert_eq!(cli.queue, "/var/lib/freshcrab/queue.json");
+        assert_eq!(cli.review_ruleset, "/etc/freshcrab/review_ruleset.json");
         match cli.command {
             Some(Commands::Daemon { config }) => {
                 assert_eq!(config.as_deref(), Some("/etc/freshcrab/config.yaml"));
             }
             _ => panic!("quadlet Exec is not a daemon invocation: {exec}"),
+        }
+        // The image CMD is the same invocation, so running the
+        // image without the unit names the same state paths.
+        let cmd = containerfile
+            .lines()
+            .find_map(|line| line.strip_prefix("CMD "))
+            .expect("Containerfile has no CMD");
+        let cmd_args: Vec<&str> = cmd
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .split(',')
+            .map(|arg| arg.trim().trim_matches('"'))
+            .collect();
+        assert_eq!(
+            cmd_args,
+            exec.split_whitespace().collect::<Vec<_>>(),
+            "Containerfile CMD and quadlet Exec name different daemon invocations"
+        );
+    }
+
+    #[test]
+    fn quadlet_unit_wires_daemon_secrets_and_state_volume() {
+        // Every fixed credential name the daemon reads is wired
+        // as a podman secret targeting that environment name.
+        // The dynamic names (per-alias, per-host, provider) cannot
+        // be listed in the unit; the README documents the drop-in
+        // that adds them, and the test pins that documentation.
+        let unit = deployment_file("freshcrab.container");
+        let mut secrets: Vec<(&str, &str)> = Vec::new();
+        for line in unit.lines() {
+            let Some(spec) = line.strip_prefix("Secret=") else {
+                continue;
+            };
+            let mut parts = spec.split(',');
+            let name = parts.next().unwrap_or("");
+            let target = parts
+                .find_map(|part| part.strip_prefix("target="))
+                .unwrap_or_else(|| panic!("quadlet Secret has no target: {line}"));
+            assert!(
+                spec.contains(",type=env,"),
+                "quadlet Secret is not an environment secret: {line}"
+            );
+            secrets.push((name, target));
+        }
+        let expected: &[(&str, &str)] = &[
+            ("freshcrab-geectl-obs-username", "GEECTL_OBS_USERNAME"),
+            ("freshcrab-geectl-obs-password", "GEECTL_OBS_PASSWORD"),
+            ("freshcrab-gitea-token", "GEECTL_GITEA_TOKEN"),
+            ("freshcrab-bugzilla-api-key", "BUGZILLA_API_KEY"),
+            ("freshcrab-redmine-api-key", "REDMINE_API_KEY"),
+            ("freshcrab-github-token", "GITHUB_TOKEN"),
+            ("freshcrab-gitlab-token", "GITLAB_TOKEN"),
+            ("freshcrab-jira-user", "JIRA_USER"),
+            ("freshcrab-jira-token", "JIRA_TOKEN"),
+            (
+                "freshcrab-discord-webhook-url",
+                "FRESHCRAB_DISCORD_WEBHOOK_URL",
+            ),
+            ("freshcrab-slack-webhook-url", "FRESHCRAB_SLACK_WEBHOOK_URL"),
+        ];
+        assert_eq!(secrets, expected, "quadlet secret wiring drifted");
+
+        // The queue path's directory is a writable volume mount
+        // and the ruleset's directory is the read-only config
+        // mount, so the Exec paths and the volumes cannot drift
+        // apart.
+        let volumes: Vec<(&str, bool)> = unit
+            .lines()
+            .filter_map(|line| line.strip_prefix("Volume="))
+            .map(|volume| {
+                let mut parts = volume.split(':');
+                let _source = parts.next().unwrap_or("");
+                let dest = parts.next().unwrap_or("");
+                let read_only = parts.any(|opt| opt.split(',').any(|o| o == "ro"));
+                (dest, read_only)
+            })
+            .collect();
+        assert!(
+            volumes.contains(&("/var/lib/freshcrab", false)),
+            "state volume is not mounted writable at the queue directory: {volumes:?}"
+        );
+        assert!(
+            volumes.contains(&("/etc/freshcrab", true)),
+            "config volume is not mounted read-only at the config directory: {volumes:?}"
+        );
+
+        // The README provisions every wired secret and documents
+        // the drop-in for the names the unit cannot list: the
+        // OBS API key alternative, per-alias and per-host tokens,
+        // and the provider key.
+        let readme = deployment_file("README.md");
+        for (name, target) in expected {
+            assert!(
+                readme.contains(name),
+                "quadlet README does not provision secret {name}"
+            );
+            assert!(
+                readme.contains(target),
+                "quadlet README does not name credential {target}"
+            );
+        }
+        for needle in [
+            "freshcrab.container.d",
+            "GEECTL_OBS_APIKEY",
+            "GEECTL_OBS_USERNAME_<ALIAS>",
+            "GEECTL_GITEA_TOKEN_<ALIAS>",
+            "GITHUB_TOKEN_<HOST>",
+            "GITLAB_TOKEN_<HOST>",
+            "<PROVIDER>_API_KEY",
+            "/var/lib/freshcrab/queue.json",
+            "review_ruleset.json",
+        ] {
+            assert!(
+                readme.contains(needle),
+                "quadlet README does not document {needle}"
+            );
         }
     }
 
