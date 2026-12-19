@@ -758,8 +758,6 @@ impl UiServer {
     }
 
     fn proxy(&self, request: &HttpRequest, remote: Option<SocketAddr>) -> RawResponse {
-        let worker_control =
-            request.method == "POST" && freshcrab::api::is_worker_control(&request.path);
         let mutation = request.method == "POST" && freshcrab::api::is_mutation_path(&request.path);
         if mutation {
             let remote_str = remote
