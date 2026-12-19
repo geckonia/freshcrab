@@ -16,7 +16,10 @@
 # the subkey's fingerprint. A missing secret fails the job rather than
 # shipping unsigned artifacts. Every published file (tarballs, their
 # per-asset checksums, the combined checksums) gets a detached `.asc`
-# signature, signed as the pinned subkey.
+# signature, signed as the pinned subkey. The `GPG_PUBLIC_KEY`
+# repository variable holds the primary public key; the publish step
+# verifies every signature against it and fails closed when it is
+# absent or wrong.
 #
 # Toolchain: derived from Cargo.toml `rust-version` — the single source
 # of truth; updating `rust-version` is the one line that moves the
@@ -96,8 +99,11 @@ jobs:
       # The shared check reads the [workspace.package] version and
       # refuses a manifest that carries a literal instead of
       # inheriting it, so no member can ship beside a root it does
-      # not match.
-      - uses: geckonia/shared-ci-actions/check-version@affd02e7a909ec5aabf96c9be067841de501fdc4 # v1.4.2
+      # not match. A tag must also point at main's tip: a
+      # matching-version tag on a feature branch or a stale commit
+      # never publishes, and the post-release bump assumes main.
+      # Dispatch runs build only, so the tip check is off for them.
+      - uses: geckonia/shared-ci-actions/check-version@e2db4ab61373c63756fc66fa072197470f514301 # v2.0.0
         id: version
         with:
           version: ${{ steps.derive.outputs.version }}
@@ -105,27 +111,10 @@ jobs:
             Cargo.toml
             crates/freshcrab-api/Cargo.toml
             crates/freshcrab-ui/Cargo.toml
-      - name: Refuse a tag that is not main's tip
-        if: github.event_name == 'push'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          # A tag must point at main's tip: a matching-version tag on a
-          # feature branch or a stale commit never publishes, and the
-          # post-release bump assumes main. `ahead_by` alone is
-          # one-sided — a stale ancestor is 0 ahead — so `behind_by`
-          # is checked too; only 0/0 (the tag commit is main's tip)
-          # passes. Dispatch runs build only.
-          # Two calls, not one stringified pair: a jq string result
-          # is JSON-quoted ("0 0"), which would never equal 0, while
-          # the bare numbers print raw.
-          ahead=$(gh api "repos/${{ github.repository }}/compare/main...$GITHUB_SHA" --jq .ahead_by)
-          behind=$(gh api "repos/${{ github.repository }}/compare/main...$GITHUB_SHA" --jq .behind_by)
-          if [ "$ahead" != "0" ] || [ "$behind" != "0" ]; then
-            echo "tag commit $GITHUB_SHA is $ahead ahead / $behind behind main; refusing to release" >&2
-            exit 1
-          fi
+          require-main-tip: ${{ github.event_name == 'push' }}
+          token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          sha: ${{ github.sha }}
       # A [patch.crates-io] section makes `cargo package` strip the patch
       # from the published manifest, so the published crate would require
       # a registry geectl version that does not exist yet. A git-sourced
@@ -169,7 +158,7 @@ jobs:
       # read-rust-version step, which also exports RUSTUP_TOOLCHAIN
       # so the derived version outranks the `stable` channel in
       # rust-toolchain.toml. The assert below proves it is in use.
-      - uses: geckonia/shared-ci-actions/read-rust-version@affd02e7a909ec5aabf96c9be067841de501fdc4 # v1.4.2
+      - uses: geckonia/shared-ci-actions/read-rust-version@e2db4ab61373c63756fc66fa072197470f514301 # v2.0.0
         id: toolchain
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
@@ -186,28 +175,25 @@ jobs:
           rustup show active-toolchain
           grep -F -q "${{ steps.toolchain.outputs.value }}" <<< "$(rustup show active-toolchain)"
       # Releases are built hermetically — no cargo cache, so restored build
-      # state can never influence published artifacts.
-      - name: Build
-        run: cargo build --release --locked -p freshcrab -p freshcrab-ui --target ${{ matrix.target }}
-      - name: Package
-        id: package
-        shell: bash
-        env:
-          PACKAGE_VERSION: ${{ needs.check-version.outputs.version }}
-        run: |
-          set -euo pipefail
-          version="$PACKAGE_VERSION"
-          target="${{ matrix.target }}"
-          stage="dist-$target"
-          mkdir -p "$stage/man"
-          cp "target/$target/release/freshcrab" "$stage/"
-          cp "target/$target/release/freshcrab-ui" "$stage/"
-          cp LICENSE README.md "$stage/"
-          cp man/*.1 "$stage/man/"
-          out="freshcrab-${version}-${target}.tar.gz"
-          tar -czf "$out" -C "$stage" freshcrab freshcrab-ui LICENSE README.md man
-          shasum -a 256 "$out" > "$out.sha256"
-          echo "asset=$out" >> "$GITHUB_OUTPUT"
+      # state can never influence published artifacts. The shared
+      # packaging step builds, then packs both binaries, LICENSE,
+      # README.md and the man pages into
+      # freshcrab-<version>-<target>.tar.gz with its per-asset
+      # .sha256 beside it; a missing binary or file fails the leg.
+      - id: package
+        uses: geckonia/shared-ci-actions/release-package@e2db4ab61373c63756fc66fa072197470f514301 # v2.0.0
+        with:
+          name: freshcrab
+          version: ${{ needs.check-version.outputs.version }}
+          target: ${{ matrix.target }}
+          binaries: |
+            freshcrab
+            freshcrab-ui
+          files: |
+            LICENSE
+            README.md
+            man
+          build-command: cargo build --release --locked -p freshcrab -p freshcrab-ui --target "$TARGET"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-${{ matrix.target }}
@@ -228,8 +214,8 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      # gh release create/upload resolve the repo from git remotes, so the job
-      # needs a checkout even though it builds nothing itself.
+      # The publish step works from the checkout even though this
+      # job builds nothing itself.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -240,22 +226,14 @@ jobs:
           merge-multiple: true
           if-no-files-found: error
 
-      - name: Write combined checksums
-        run: |
-          set -euo pipefail
-          cd dist
-          # Completeness gate: the matrix has two legs (x86_64,
-          # aarch64). A skipped or cancelled leg must never publish a
-          # single-arch release, so the tarball count and the checksum
-          # coverage are asserted before anything is attested or
-          # published.
-          count=$(find . -maxdepth 1 -type f -name 'freshcrab-*.tar.gz' | wc -l)
-          test "$count" = "2" || { echo "expected 2 tarballs, found $count" >&2; exit 1; }
-          cat ./*.sha256 > SHA256SUMS
-          shasum -a 256 -c SHA256SUMS
-          for t in freshcrab-*.tar.gz; do
-            grep -Fq "$t" SHA256SUMS || { echo "$t has no checksum entry" >&2; exit 1; }
-          done
+      # Combined checksums with the completeness gate: the matrix
+      # has two legs (x86_64, aarch64), and a skipped or cancelled
+      # leg must never publish a single-arch release, so the exact
+      # tarball count and checksum coverage are asserted before
+      # anything is signed, attested, or published.
+      - uses: geckonia/shared-ci-actions/release-checksums@e2db4ab61373c63756fc66fa072197470f514301 # v2.0.0
+        with:
+          expected-count: "2"
 
       # Signing is required for tag builds: the shared action fails
       # closed on a missing secret, an unpinned fingerprint, primary
@@ -263,7 +241,7 @@ jobs:
       # shipping unsigned artifacts. Every published file (tarballs,
       # their per-asset checksums, the combined checksums) gets a
       # detached `.asc` signature.
-      - uses: geckonia/shared-ci-actions/sign-artifacts@affd02e7a909ec5aabf96c9be067841de501fdc4 # v1.4.2
+      - uses: geckonia/shared-ci-actions/sign-artifacts@e2db4ab61373c63756fc66fa072197470f514301 # v2.0.0
         with:
           private-key: ${{ secrets.GPG_PRIVATE_KEY }}
           passphrase: ${{ secrets.GPG_PASSPHRASE }}
@@ -274,69 +252,25 @@ jobs:
             freshcrab-*.tar.gz.sha256
             SHA256SUMS
 
-      # Attest the tarballs' build provenance between download and release, so
-      # a provenance failure costs the tag and leaves nothing published.
-      - uses: geckonia/shared-ci-actions/attest-provenance@affd02e7a909ec5aabf96c9be067841de501fdc4 # v1.4.2
+      # Attest the tarballs and create or recover the GitHub
+      # release with every asset riding the create call, the only
+      # sequence an immutable release accepts. The shared step
+      # validates the signed asset set first (a signature beside
+      # every asset, SHA256SUMS covering exactly the tarballs,
+      # signatures verifying against GPG_PUBLIC_KEY as the pinned
+      # subkey), attests the tarballs, then publishes; a validation
+      # or provenance failure leaves nothing published. A published
+      # release with the exact intended set is left alone on a
+      # re-run; any other published set fails. The release stays
+      # untitled with GitHub-generated notes.
+      - uses: geckonia/shared-ci-actions/release-publish@e2db4ab61373c63756fc66fa072197470f514301 # v2.0.0
         with:
-          # Only the tarballs: the checksums and signatures are
-          # generated in this job, not received from the build jobs,
-          # so attesting them would misrepresent provenance.
-          subject-path: |
-            dist/*.tar.gz
-
-      - name: Create or update GitHub release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          tag="$GITHUB_REF_NAME"
-          # The trigger admits bare vX.Y.Z only and check-version
-          # requires exact equality with the manifest, so every tag
-          # reaching this job is a plain release, never a pre-release.
-          # The release stays untitled (version tag only, no name): the
-          # notes body is generated first — a read-only API call that
-          # creates nothing — and handed to the create calls below as a
-          # file. Neither --title nor --generate-notes may reach them:
-          # either flag alone titles the release after the tag.
-          gh api -X POST "repos/${{ github.repository }}/releases/generate-notes" \
-            -f tag_name="$tag" --jq '.body // ""' > notes.md
-          # Assets ride the create call, not a later upload: gh creates as a
-          # draft, uploads, then publishes, which is the only sequence an
-          # immutable release accepts (a published release freezes its
-          # assets, so create-then-upload 422s). Recovery by leftover kind:
-          # a published release with assets is left alone; a draft (with or
-          # without assets) is deleted and recreated; a published mutable
-          # asset-less leftover is deleted and recreated; a published
-          # immutable asset-less release fails loudly — deleting it would
-          # retire the tag name without any release to recreate, so the way
-          # out is a new version.
-          # Existence check: only a 404 reads as "no release yet".
-          # Any other failure (network, auth, rate limit) fails loudly, so
-          # the root cause stays visible.
-          view_err=$(mktemp)
-          if info="$(gh release view "$tag" --json isDraft,isImmutable,assets 2>"$view_err")"; then
-            :
-          elif grep -qi "404\|not found" "$view_err"; then
-            gh release create "$tag" --notes-file notes.md dist/*
-            exit 0
-          else
-            echo "::error::gh release view failed for $tag:" >&2
-            cat "$view_err" >&2
-            exit 1
-          fi
-          if [ "$(jq -r .isDraft <<<"$info")" = "false" ] \
-            && [ -n "$(jq -r '.assets[].name' <<<"$info")" ]; then
-            echo "release $tag already published with assets; leaving it alone"
-          elif [ "$(jq -r .isDraft <<<"$info")" = "true" ]; then
-            gh release delete "$tag" --yes
-            gh release create "$tag" --notes-file notes.md dist/*
-          elif [ "$(jq -r .isImmutable <<<"$info")" = "true" ]; then
-            echo "::error::release $tag is published, immutable, and has no assets; the tag name is retired and cannot back another release — bump the version and tag again"
-            exit 1
-          else
-            gh release delete "$tag" --yes
-            gh release create "$tag" --notes-file notes.md dist/*
-          fi
+          token: ${{ github.token }}
+          tag: ${{ github.ref_name }}
+          repository: ${{ github.repository }}
+          subject-path: dist/*.tar.gz
+          gpg-public-key: ${{ vars.GPG_PUBLIC_KEY }}
+          gpg-signing-fingerprint: ${{ secrets.GPG_SIGNING_FINGERPRINT }}
 
   # Publish the crate to crates.io after the GitHub release is out, so a
   # failed registry publish never burns a version without a release
@@ -370,7 +304,7 @@ jobs:
       # Same derivation as the build job: publish verifies the package
       # by building it, so the verification build uses the release
       # toolchain.
-      - uses: geckonia/shared-ci-actions/read-rust-version@affd02e7a909ec5aabf96c9be067841de501fdc4 # v1.4.2
+      - uses: geckonia/shared-ci-actions/read-rust-version@e2db4ab61373c63756fc66fa072197470f514301 # v2.0.0
         id: toolchain
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
@@ -405,7 +339,7 @@ jobs:
       # version already on the registry and fails on an unknown
       # registry state. --no-verify: the package was built and
       # verified above with no token present.
-      - uses: geckonia/shared-ci-actions/crates-publish@affd02e7a909ec5aabf96c9be067841de501fdc4 # v1.4.2
+      - uses: geckonia/shared-ci-actions/crates-publish@e2db4ab61373c63756fc66fa072197470f514301 # v2.0.0
         with:
           crates: freshcrab
           version: ${{ needs.check-version.outputs.version }}
@@ -440,12 +374,12 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       # The lockfile the bump writes must come from the release toolchain.
-      - uses: geckonia/shared-ci-actions/read-rust-version@affd02e7a909ec5aabf96c9be067841de501fdc4 # v1.4.2
+      - uses: geckonia/shared-ci-actions/read-rust-version@e2db4ab61373c63756fc66fa072197470f514301 # v2.0.0
         id: toolchain
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
           toolchain: ${{ steps.toolchain.outputs.value }}
-      - uses: geckonia/shared-ci-actions/post-release-bump@affd02e7a909ec5aabf96c9be067841de501fdc4 # v1.4.2
+      - uses: geckonia/shared-ci-actions/post-release-bump@e2db4ab61373c63756fc66fa072197470f514301 # v2.0.0
         with:
           token: ${{ secrets.SKILL_TAG_BUMP_PAT }}
           released: ${{ needs.check-version.outputs.version }}

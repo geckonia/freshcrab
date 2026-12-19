@@ -55,7 +55,7 @@ jobs:
       # re-download and rebuild every dependency. Pinned to the v2
       # tag's commit; Dependabot tracks SHA pins and proposes updates.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - uses: geckonia/shared-ci-actions/freshness@affd02e7a909ec5aabf96c9be067841de501fdc4 # v1.4.2
+      - uses: geckonia/shared-ci-actions/freshness@e2db4ab61373c63756fc66fa072197470f514301 # v2.0.0
       - name: Pico CSS pin is the npm latest
         run: python3 scripts/check-pico-version.py
       # Last: a pin failure must not skip the audit checks above.
