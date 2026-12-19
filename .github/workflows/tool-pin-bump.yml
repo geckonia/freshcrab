@@ -1,0 +1,181 @@
+# Bump the Dockerfile worker-tool pins to their registry latest.
+#
+# Dependabot cannot see the Dockerfile tool-version ARGs or the
+# quadlet digest pins. Weekly, `scripts/check-tool-pins.py --fix`
+# rewrites pins behind their registry and this opens a PR. Pins
+# ahead of their registry are skipped, never downgraded. Nothing
+# behind: exits cleanly, no PR.
+#
+# The branch is pushed and the PR opened with
+# secrets.SKILL_TAG_BUMP_PAT (the same fine-grained PAT as
+# skill-tag-bump and lockfile-refresh: contents:write and
+# pull-requests:write on geckonia/freshcrab): a PR opened with
+# GITHUB_TOKEN starts no workflows, so CI would never run and the
+# PR could never go green. Events the PAT creates trigger
+# workflows, so the PR goes through the same CI + review gate as
+# any other change. A re-run reuses the branch and PR a previous
+# run left behind, recomputed from the live default branch.
+name: Bump worker tool pins
+
+on:
+  schedule:
+    # Weekly, Monday 07:30 UTC — after freshness (06:00) has had
+    # its say on the same pins.
+    - cron: "30 7 * * 1"
+  workflow_dispatch:
+
+# GITHUB_TOKEN is read-only here: every write (push, PR open/edit)
+# authenticates with the PAT, which carries contents:write and
+# pull-requests:write.
+permissions:
+  contents: read
+
+# One bump at a time; a superseded run is cancelled.
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      # The default branch, for the reuse guard, the push and the
+      # PR base. Never hardcode `main`.
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+    steps:
+      # Fail fast when the default branch is empty: the bump step
+      # resets to it before running the pin script with the PAT,
+      # so an empty value must not fall through. No secret here.
+      - name: Check default branch is set
+        run: |
+          if [ -z "${DEFAULT_BRANCH:-}" ]; then
+            echo "::error::github.event.repository.default_branch is empty; cannot reset to the default branch." >&2
+            exit 1
+          fi
+      # The shared pat-check action probes the PAT (liveness, push
+      # permission, pull-requests:write) without creating anything.
+      - uses: geckonia/shared-ci-actions/pat-check@affd02e7a909ec5aabf96c9be067841de501fdc4 # v1.4.2
+        with:
+          token: ${{ secrets.SKILL_TAG_BUMP_PAT }}
+          token-name: SKILL_TAG_BUMP_PAT
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # Full history: the reuse guard below diffs the branch
+          # against the default branch, and a shallow clone makes
+          # that merge-base wrong.
+          fetch-depth: 0
+      - name: Bump pins and open PR if changed
+        env:
+          # gh authenticates with the PAT in this step, so the PR
+          # it opens triggers workflows like any other change.
+          GH_TOKEN: ${{ secrets.SKILL_TAG_BUMP_PAT }}
+        run: |
+          set -euo pipefail
+          # Authenticate git with the PAT for this step only: the
+          # checkout persisted no credential, so the push below —
+          # and the branch delete on the no-op path — need it.
+          gh auth setup-git --hostname github.com
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          branch="tool-pin-bump"
+          # Idempotency: a previous run may have pushed this
+          # branch and opened the PR. It is automation-owned: its
+          # diff vs the default branch must be pin files only
+          # (Dockerfile, quadlet Containerfile), else refuse.
+          # Reset to the default branch so the bump is computed
+          # from the live pins.
+          # ls-remote --exit-code: 0 = exists, 2 = absent, anything
+          # else is a real failure that must not read as "absent".
+          rc=0
+          reused=0
+          verified_sha=""
+          git ls-remote --exit-code --heads origin "${branch}" >/dev/null || rc=$?
+          case "${rc}" in
+            0)
+              echo "branch ${branch} already exists; reusing it"
+              reused=1
+              git fetch origin "${branch}" "${DEFAULT_BRANCH}"
+              git checkout "${branch}"
+              if ! git diff --name-only "origin/${DEFAULT_BRANCH}...HEAD" -- . > /tmp/changed.txt; then
+                echo "::error::git diff against origin/${DEFAULT_BRANCH} failed" >&2; exit 1
+              fi
+              others=$(grep -v -e '^Dockerfile$' -e '^contrib/quadlet/Containerfile$' /tmp/changed.txt || true)
+              if [ -n "${others}" ]; then echo "branch ${branch} carries non-pin changes; refusing to reuse it (delete ${branch} to re-create it)" >&2; exit 1; fi
+              # Lease the update and the no-op delete against
+              # the verified SHA: a concurrent push then fails
+              # closed instead of being overwritten unchecked.
+              verified_sha=$(git rev-parse HEAD)
+              git reset --hard "origin/${DEFAULT_BRANCH}"
+              ;;
+            2)
+              git checkout -b "${branch}" "origin/${DEFAULT_BRANCH}"
+              ;;
+            *) echo "::error::git ls-remote failed (${rc})" >&2; exit 1 ;;
+          esac
+          # --fix rewrites behind pins, skips ahead pins, and
+          # writes nothing on a hard failure. Its bumped: lines
+          # go into the PR body.
+          python3 scripts/check-tool-pins.py --fix | tee /tmp/pin-fix.log
+          # Scope: the bump touches pin files only. Refuse rather
+          # than commit a stray change.
+          if ! git status --porcelain=v1 --untracked-files=all > /tmp/status.txt; then
+            echo "::error::git status failed after pin bump" >&2; exit 1
+          fi
+          others=$(cut -c4- /tmp/status.txt | grep -v -e '^Dockerfile$' -e '^contrib/quadlet/Containerfile$' || true)
+          if [ -n "${others}" ]; then
+            echo "::error::unexpected changed files after pin bump:" >&2
+            printf '%s\n' "${others}" >&2
+            exit 1
+          fi
+          if git diff --quiet -- Dockerfile contrib/quadlet/Containerfile; then
+            echo "tool pins already current (ahead declared pins skipped); no PR."
+            if [ "${reused}" = "1" ]; then
+              # The reused branch holds a stale bump and its PR is
+              # moot now: deleting the branch closes the PR with it.
+              git push --force-with-lease="refs/heads/${branch}:${verified_sha}" origin --delete "${branch}"
+              echo "deleted stale branch ${branch} (its PR closes with it)"
+            fi
+            exit 0
+          fi
+          git add Dockerfile contrib/quadlet/Containerfile
+          git commit -m "chore(deps): bump worker tool pins"
+          if [ "${reused}" = "1" ]; then
+            git push --force-with-lease="refs/heads/${branch}:${verified_sha}" origin "${branch}"
+          else
+            # No lease ref exists for a branch created in this run:
+            # a plain push fails closed if the branch appeared
+            # remotely meanwhile.
+            git push origin "${branch}"
+          fi
+          {
+            echo "Bump the Dockerfile worker-tool pins that are behind their registry (Dependabot cannot see the version ARGs). Pins ahead of their registry are left untouched."
+            echo ""
+            echo "Bumped:"
+            grep '^bumped:' /tmp/pin-fix.log | sed 's/^bumped: /- /' || echo "- (see the diff)"
+            echo ""
+            echo "Generated by .github/workflows/tool-pin-bump.yml via scripts/check-tool-pins.py --fix."
+          } > /tmp/pr-body.md
+          # Reuse this repo's PR for the branch if one exists,
+          # else open it (--head also matches fork PRs). Retry
+          # the list: a failed list must not read as "no PR".
+          list_pr() {
+            local attempt listed
+            for attempt in 1 2 3; do
+              if listed=$(gh pr list --head "${branch}" --json number,isCrossRepository --jq 'map(select(.isCrossRepository | not)) | .[0].number // empty'); then
+                printf '%s' "${listed}"
+                return 0
+              fi
+              if [ "${attempt}" -lt 3 ]; then echo "pr-list attempt ${attempt} failed; retrying..." >&2; sleep 10; fi
+            done
+            return 1
+          }
+          if ! pr=$(list_pr); then echo "failed to list PRs for ${branch} after 3 attempts" >&2; exit 1; fi
+          if [ -z "${pr}" ]; then
+            pr_url=$(gh pr create --base "${DEFAULT_BRANCH}" --title "chore(deps): bump worker tool pins" --body-file /tmp/pr-body.md)
+            echo "opened PR: ${pr_url}"
+          else
+            gh pr edit "${pr}" --body-file /tmp/pr-body.md
+            echo "reusing PR #${pr}"
+          fi

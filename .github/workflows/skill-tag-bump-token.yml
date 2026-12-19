@@ -33,7 +33,7 @@ jobs:
     # has no business spending a secret-bearing run.
     if: github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name
     steps:
-      - uses: geckonia/shared-ci-actions/pat-check@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
+      - uses: geckonia/shared-ci-actions/pat-check@affd02e7a909ec5aabf96c9be067841de501fdc4 # v1.4.2
         with:
           token: ${{ secrets.SKILL_TAG_BUMP_PAT }}
           token-name: SKILL_TAG_BUMP_PAT

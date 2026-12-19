@@ -5,16 +5,17 @@
 #   - any `cargo audit` advisory,
 #   - any `cargo deny check` failure (licenses, advisories, sources),
 #   - any unused dependency (`cargo machete`),
-#   - a stale `Cargo.lock` (not up to date with Cargo.toml).
+#   - a stale `Cargo.lock` (not up to date with Cargo.toml),
 #   - a Pico CSS pin that is no longer the npm latest
-#     (scripts/check-pico-version.py).
+#     (scripts/check-pico-version.py),
+#   - a Dockerfile tool pin differing from its registry's latest
+#     release, a fixed-release base digest behind upstream, or a
+#     digest on the rolling Tumbleweed base
+#     (scripts/check-tool-pins.py, run last so a pin failure does
+#     not skip the audit checks above).
 #
 # Separate from test.yml: a freshness failure does not block
-# feature PRs. It is visible (README badge) and fails while a
-# dependency is outdated or the Pico CSS pin is stale; the pin
-# is bumped by hand, Dependabot cannot see it.
-# If a check turns out too noisy in practice, it is relaxed deliberately
-# in a PR with a reason — never silently.
+# feature PRs.
 
 name: freshness
 
@@ -54,6 +55,9 @@ jobs:
       # re-download and rebuild every dependency. Pinned to the v2
       # tag's commit; Dependabot tracks SHA pins and proposes updates.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - uses: geckonia/shared-ci-actions/freshness@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
+      - uses: geckonia/shared-ci-actions/freshness@affd02e7a909ec5aabf96c9be067841de501fdc4 # v1.4.2
       - name: Pico CSS pin is the npm latest
         run: python3 scripts/check-pico-version.py
+      # Last: a pin failure must not skip the audit checks above.
+      - name: Worker tool pins are current
+        run: python3 scripts/check-tool-pins.py

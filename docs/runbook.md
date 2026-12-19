@@ -121,9 +121,9 @@ observer budget (`token_cap` and/or `money_cap_micros` in the
 see Run the daemon. The full credential set is in Credentials below
 (per-host `GITHUB_TOKEN_<HOST>` / `GITLAB_TOKEN_<HOST>`, the
 `GEECTL_OBS_*_<ALIAS>` per-instance variables, the provider key).
-The image is the same build as the worker
-image, so `agent: container_image` can point at the published image
-too.
+The agent runtime is deployment configuration and is not shipped in
+this image; an opencode deployment points `agent: container_image`
+at its own externally supplied agent image.
 
 Build the image and run the watcher in report-only mode (it prints the
 queue as JSON and files nothing):
@@ -1004,7 +1004,9 @@ routing also starts a fresh hour of retention. When all slots
 are occupied by live or parked workers, new runs lack a stream. Up to
 32 additional exit markers let polling stop even without history.
 
-OpenCode needs a current worker image. Live heartbeat invocations send
+The opencode backend needs a current externally supplied agent
+image or host; freshcrab does not ship the agent runtime.
+Live heartbeat invocations send
 only fixed step names through a best-effort, nonblocking Unix datagram
 socket in `/work`. If a send fails, the worker tries once to signal
 loss on a separate socket. At exit the daemon reads up to 1,024 queued
@@ -1320,26 +1322,25 @@ human, the refused accept does not.
 
 ## Tools in the container
 
-geectl, rpmcrab and spec-cleaner are pinned to defined versions in
-the Dockerfile (geectl and rpmcrab from crates.io, spec-cleaner from
-PyPI), so distro rebuilds cannot silently change the validator tool
-versions. The image as a whole is not frozen: its Tumbleweed base and distro
-runtime libraries still float, and spec-cleaner's rpm-matching
-dependencies (python-rpm-spec and the rpm Python bindings) are
-deliberately distro-sourced so they match the image's rpm. Upgrading
-one is a deliberate pin bump in a PR;
-the image build asserts the exact pinned versions. The remaining tools
-(bugwarden, opencode, open-code-review) are distro versions,
-installed with zypper from the openSUSE repos. The agent invokes
-them by name:
+geectl, rpmcrab, spec-cleaner and open-code-review are
+pinned to exact versions in the Dockerfile (crates.io / PyPI /
+npm), so distro rebuilds cannot change tool versions. The
+Tumbleweed base floats on `latest` (rolling distro); the quadlet
+bookworm bases stay digest-pinned. Distro runtime libraries come
+from zypper; spec-cleaner's rpm-matching dependencies are
+distro-sourced to match the image's rpm. The image build asserts
+the exact pinned versions. Dependabot cannot see the version
+ARGs: the weekly tool-pin-bump workflow bumps pins behind their
+registry and opens a PR; pins ahead of their registry are left
+untouched. Freshness fails on a pin differing from registry
+latest, or a digest on the Tumbleweed base.
+The agent invokes the tools by name:
 
 | Tool | What it is | How the agent invokes it |
 |---|---|---|
 | `rpmcrab` | the linter | `rpmcrab --format json <rpm>` — target 0 errors / 0 warnings; the `summary.metrics` object rides the completion file |
 | `spec-cleaner` | the spec cleaner | `spec-cleaner -i --remove-groups --suse-copyright <spec>` (full mode, final step) |
 | `geectl` | the OBS client | `geectl branch branch-package`, `geectl local-build build`, `geectl commit`, `geectl request file` |
-| `bugwarden` | the Bugzilla helper | read bugs, post comments |
-| `opencode` | the agent runtime | the live executor spawns it as the agent command (`opencode run`, see the `agent:` config) |
 | `ocr` | the review grader (open-code-review) | the agent runs it over the final diff |
 | opensuse-packaging-skill docs | the packaging skill (fetched at build time, tag v4.7.1) | read at `/usr/share/doc/freshcrab/opensuse-packaging-skill/` — `SKILL.md` first, then the `references/` section for the block in progress |
 
@@ -1348,56 +1349,57 @@ time from tag v4.7.1 of openSUSE/openSUSE-packaging-skill (see the
 `ARG PACKAGING_SKILL_TAG` / `ARG PACKAGING_SKILL_SHA` in the Dockerfile —
 the build verifies the clone matches the pinned SHA, so a tag that moves
 fails the build) and copied into the image.
-Apart from the pinned validator tools, they are the only thing in
-the image that is not a distro package.
+Apart from the pinned tools, they are the only thing in the image
+that is not a distro package.
 The tag is bumped by the weekly skill-tag-bump workflow
 (`.github/workflows/skill-tag-bump.yml`), which opens a PR when a new
-tag is released — Dependabot's docker ecosystem tracks FROM image
-tags only.
+tag is released — Dependabot cannot track a git tag fetched in a
+build stage.
 
 ## Worker image (live executor)
 
-The live executor runs its agent in a worker container,
-not on the daemon host. The worker image is the runtime image from
-the Dockerfile — same build, tagged for the worker:
+The agent runtime is deployment configuration: it runs outside
+the freshcrab image, in another container or VM, or via the Muse
+backend (which never invokes opencode). The freshcrab worker image
+carries the pinned tools only. Build it from the Dockerfile:
 
 ```sh
 podman build -t localhost/freshcrab-worker:latest -f Dockerfile .
 ```
 
-That is the tag the `agent: container_image` config points at. The
+An opencode deployment points `agent: container_image` at its own
+externally supplied agent image, not at this tools image. The
 image carries every tool in the table above, and the build verifies
 the executable inventory separately from that table: `rpmcrab`,
-`spec-cleaner`, `geectl`, `bugwarden`, `ocr`, `opencode`, `freshcrab`
-and `git` must be present; six of them — `opencode`, `ocr`,
-`freshcrab`, `rpmcrab`, `spec-cleaner`, `geectl` — must answer
-`--version`; the pinned three must answer with exactly the pinned
-version; `geectl --help` and `rpmcrab --help` must succeed; and
-spec-cleaner must clean a real smoke spec in full mode
-(`-i --remove-groups --suse-copyright`) using the distro
-python-rpm-spec and rpm Python bindings from system site-packages,
-with the bindings version equal to the distro rpm version, or the
-build fails. The unpinned
-distro tools install whatever Tumbleweed currently carries, because
-a pinned distro version that leaves Tumbleweed fails the build.
-The resolved tool versions are recorded in the image
+`spec-cleaner`, `geectl`, `ocr`, `freshcrab`
+and `git` must be present; five of them — `ocr`,
+`freshcrab`, `rpmcrab`, `spec-cleaner`, `geectl` —
+must answer `--version`; every pinned tool must answer with
+exactly the pinned version; `geectl --help` and `rpmcrab --help`
+must succeed; and spec-cleaner must clean a real smoke spec in
+full mode (`-i --remove-groups --suse-copyright`) using the
+distro python-rpm-spec and rpm Python bindings from system
+site-packages, with the bindings version equal to the distro rpm
+version, or the build fails. The resolved tool versions are
+recorded in the image
 at `/usr/share/doc/freshcrab/worker-tool-versions.txt` (written by
 the build's smoke-test step), so a later regression is traceable
 without rebuilding to inspect.
 
-`opencode`, `ocr` and `bugwarden` are distro packages, as are
-spec-cleaner's rpm-matching dependencies; the pinned validator tool
-code and the packaging-skill docs come from outside the distro.
+Spec-cleaner's rpm-matching dependencies are distro packages; the
+pinned tool code and the packaging-skill docs come from outside
+the distro. The image sets `OCR_NO_UPDATE=1`: the tool otherwise
+updates itself in the background.
 
-The opencode provider credential is NOT in the image: it is
-injected at run time via environment, like the OBS credentials
-(see Credentials below); the image never carries key material.
+No agent runtime or provider credential is in the image. Agent
+credentials belong to the external agent deployment and are injected
+there at run time; the freshcrab image never carries key material.
 
 To re-check the inventory of a built image without rebuilding
-(compare the three pinned versions against the Dockerfile pins):
+(compare the pinned versions against the Dockerfile pins):
 
 ```sh
-podman run --rm --entrypoint sh localhost/freshcrab-worker:latest -c 'for tool in rpmcrab spec-cleaner geectl bugwarden ocr opencode freshcrab git; do command -v "$tool" >/dev/null || { echo "$tool missing" >&2; exit 1; }; done; geectl --version; rpmcrab --version; spec-cleaner --version; cat /usr/share/doc/freshcrab/worker-tool-versions.txt'
+podman run --rm --entrypoint sh localhost/freshcrab-worker:latest -c 'for tool in rpmcrab spec-cleaner geectl ocr freshcrab git; do command -v "$tool" >/dev/null || { echo "$tool missing" >&2; exit 1; }; done; geectl --version; rpmcrab --version; spec-cleaner --version; cat /usr/share/doc/freshcrab/worker-tool-versions.txt'
 ```
 
 ## Credentials

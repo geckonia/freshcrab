@@ -97,7 +97,7 @@ jobs:
       # refuses a manifest that carries a literal instead of
       # inheriting it, so no member can ship beside a root it does
       # not match.
-      - uses: geckonia/shared-ci-actions/check-version@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
+      - uses: geckonia/shared-ci-actions/check-version@affd02e7a909ec5aabf96c9be067841de501fdc4 # v1.4.2
         id: version
         with:
           version: ${{ steps.derive.outputs.version }}
@@ -169,7 +169,7 @@ jobs:
       # read-rust-version step, which also exports RUSTUP_TOOLCHAIN
       # so the derived version outranks the `stable` channel in
       # rust-toolchain.toml. The assert below proves it is in use.
-      - uses: geckonia/shared-ci-actions/read-rust-version@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
+      - uses: geckonia/shared-ci-actions/read-rust-version@affd02e7a909ec5aabf96c9be067841de501fdc4 # v1.4.2
         id: toolchain
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
@@ -263,7 +263,7 @@ jobs:
       # shipping unsigned artifacts. Every published file (tarballs,
       # their per-asset checksums, the combined checksums) gets a
       # detached `.asc` signature.
-      - uses: geckonia/shared-ci-actions/sign-artifacts@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
+      - uses: geckonia/shared-ci-actions/sign-artifacts@affd02e7a909ec5aabf96c9be067841de501fdc4 # v1.4.2
         with:
           private-key: ${{ secrets.GPG_PRIVATE_KEY }}
           passphrase: ${{ secrets.GPG_PASSPHRASE }}
@@ -276,7 +276,7 @@ jobs:
 
       # Attest the tarballs' build provenance between download and release, so
       # a provenance failure costs the tag and leaves nothing published.
-      - uses: geckonia/shared-ci-actions/attest-provenance@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
+      - uses: geckonia/shared-ci-actions/attest-provenance@affd02e7a909ec5aabf96c9be067841de501fdc4 # v1.4.2
         with:
           # Only the tarballs: the checksums and signatures are
           # generated in this job, not received from the build jobs,
@@ -370,7 +370,7 @@ jobs:
       # Same derivation as the build job: publish verifies the package
       # by building it, so the verification build uses the release
       # toolchain.
-      - uses: geckonia/shared-ci-actions/read-rust-version@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
+      - uses: geckonia/shared-ci-actions/read-rust-version@affd02e7a909ec5aabf96c9be067841de501fdc4 # v1.4.2
         id: toolchain
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
@@ -405,7 +405,7 @@ jobs:
       # version already on the registry and fails on an unknown
       # registry state. --no-verify: the package was built and
       # verified above with no token present.
-      - uses: geckonia/shared-ci-actions/crates-publish@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
+      - uses: geckonia/shared-ci-actions/crates-publish@affd02e7a909ec5aabf96c9be067841de501fdc4 # v1.4.2
         with:
           crates: freshcrab
           version: ${{ needs.check-version.outputs.version }}
@@ -440,12 +440,12 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       # The lockfile the bump writes must come from the release toolchain.
-      - uses: geckonia/shared-ci-actions/read-rust-version@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
+      - uses: geckonia/shared-ci-actions/read-rust-version@affd02e7a909ec5aabf96c9be067841de501fdc4 # v1.4.2
         id: toolchain
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
           toolchain: ${{ steps.toolchain.outputs.value }}
-      - uses: geckonia/shared-ci-actions/post-release-bump@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
+      - uses: geckonia/shared-ci-actions/post-release-bump@affd02e7a909ec5aabf96c9be067841de501fdc4 # v1.4.2
         with:
           token: ${{ secrets.SKILL_TAG_BUMP_PAT }}
           released: ${{ needs.check-version.outputs.version }}

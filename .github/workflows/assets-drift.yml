@@ -32,12 +32,12 @@ jobs:
       # single source of truth) by the shared read-rust-version step,
       # which also exports RUSTUP_TOOLCHAIN so the derived version
       # outranks the `stable` channel in rust-toolchain.toml.
-      - uses: geckonia/shared-ci-actions/read-rust-version@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
+      - uses: geckonia/shared-ci-actions/read-rust-version@affd02e7a909ec5aabf96c9be067841de501fdc4 # v1.4.2
         id: toolchain
       # The generator tests only exist behind `--features gen`, and no
       # other job enables it: run them here, and lint the bin, so the
       # generator stays covered in CI.
-      - uses: geckonia/shared-ci-actions/rust-checks@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
+      - uses: geckonia/shared-ci-actions/rust-checks@affd02e7a909ec5aabf96c9be067841de501fdc4 # v1.4.2
         env:
           RUSTFLAGS: -D warnings
         with:
@@ -51,7 +51,7 @@ jobs:
       # assets differ: a clap change must regenerate man/ and
       # completions/ in the same PR. Regenerate locally with
       # `cargo run --features gen --bin freshcrab-gen` and commit the result.
-      - uses: geckonia/shared-ci-actions/assets-drift@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
+      - uses: geckonia/shared-ci-actions/assets-drift@affd02e7a909ec5aabf96c9be067841de501fdc4 # v1.4.2
         env:
           RUSTFLAGS: -D warnings
         with:

@@ -1,0 +1,340 @@
+#!/usr/bin/env python3
+"""Check Dockerfile worker-tool pins against their registries.
+
+Exact version ARGs (crates.io/PyPI/npm) and fixed-release base
+digests (quadlet bookworm) must match registry/upstream latest;
+the rolling Tumbleweed base must carry no digest. Dependabot
+cannot see the ARGs, so this is their freshness signal. A pin
+ahead of its registry also fails check mode.
+
+`--fix` rewrites pins behind their registry to latest, printing
+one `bumped:` line per change; ahead pins are skipped, never
+downgraded. Hard failures (registry lookup, unparsable ARG/FROM,
+unorderable version) exit non-zero and write nothing.
+
+Run from the repository root: python3 scripts/check-tool-pins.py [--fix]
+"""
+
+import json
+import re
+import sys
+import urllib.request
+from pathlib import Path
+
+DOCKERFILE = Path(__file__).resolve().parent.parent / "Dockerfile"
+USER_AGENT = "freshcrab-tool-pin-check"
+
+
+def fetch_json(url):
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(request, timeout=30) as response:
+        return json.load(response)
+
+
+def crates_latest(crate):
+    data = fetch_json(f"https://crates.io/api/v1/crates/{crate}")
+    return data["crate"]["max_stable_version"]
+
+
+def pypi_latest(package):
+    data = fetch_json(f"https://pypi.org/pypi/{package}/json")
+    return data["info"]["version"]
+
+
+def npm_latest(package):
+    encoded = package.replace("/", "%2f")
+    data = fetch_json(f"https://registry.npmjs.org/{encoded}")
+    return data["dist-tags"]["latest"]
+
+
+def base_digest_latest(image, tag):
+    # image is a registry host plus repository, e.g.
+    # registry.opensuse.org/opensuse/tumbleweed or
+    # docker.io/library/debian. Docker Hub needs a pull token.
+    host, _, repo = image.partition("/")
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "application/vnd.docker.distribution.manifest.list.v2+json,"
+        " application/vnd.oci.image.index.v1+json",
+    }
+    registry = host
+    if host == "docker.io":
+        registry = "registry-1.docker.io"
+        token = fetch_json(
+            "https://auth.docker.io/token?service=registry.docker.io"
+            f"&scope=repository:{repo}:pull"
+        )["token"]
+        headers["Authorization"] = f"Bearer {token}"
+    request = urllib.request.Request(
+        f"https://{registry}/v2/{repo}/manifests/{tag}",
+        method="HEAD",
+        headers=headers,
+    )
+    with urllib.request.urlopen(request, timeout=30) as response:
+        return response.headers["Docker-Content-Digest"]
+
+
+def version_key(version):
+    """Orderable key for a dotted-numeric version, else None.
+
+    Every pinned tool publishes plain dotted-numeric releases
+    (crates.io max_stable, PyPI, npm latest). Anything else
+    (pre-release suffixes, epochs, local versions) returns None so
+    the caller fails closed instead of guessing an order.
+    """
+    # Component length is bounded too: an absurd digit count from a
+    # registry is a malformed version, not a number to convert
+    # (and int() itself refuses very long digit strings).
+    if not re.fullmatch(r"\d{1,18}(?:\.\d{1,18})*", version):
+        return None
+    return tuple(int(part) for part in version.split("."))
+
+
+def pin_action(pinned, current):
+    """Classify a pin against its registry latest.
+
+    Returns "ok" (equal), "bump" (behind), "ahead" (newer than
+    the registry latest), or "unknown" (unorderable shape).
+    """
+    if pinned == current:
+        return "ok"
+    pinned_key, current_key = version_key(pinned), version_key(current)
+    if pinned_key is None or current_key is None:
+        return "unknown"
+    width = max(len(pinned_key), len(current_key))
+    pinned_key += (0,) * (width - len(pinned_key))
+    current_key += (0,) * (width - len(current_key))
+    if pinned_key == current_key:
+        return "ok"
+    return "bump" if pinned_key < current_key else "ahead"
+
+
+def rewrite_arg(text, arg, new_value):
+    """Rewrite the anchored `ARG <arg>=...` line; return (text, count)."""
+    pattern = re.compile(rf"(?im)^(\s*ARG\s+{re.escape(arg)}\s*=\s*)\S+(\s*)$")
+    return pattern.subn(rf"\g<1>{new_value}\g<2>", text)
+
+
+def rewrite_digest(text, image, tag, old_digest, new_digest):
+    """Rewrite one base digest in FROM lines; return (text, count)."""
+    pattern = re.compile(
+        rf"(?im)^(\s*FROM\s+{re.escape(image)}:{re.escape(tag)}@)"
+        rf"{re.escape(old_digest)}(?=\s|$)"
+    )
+    return pattern.subn(rf"\g<1>{new_digest}", text)
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv not in ([], ["--fix"]):
+        print("usage: check-tool-pins.py [--fix]", file=sys.stderr)
+        return 2
+    fix = argv == ["--fix"]
+    text = DOCKERFILE.read_text()
+    quadlet = DOCKERFILE.parent / "contrib/quadlet/Containerfile"
+    quadlet_text = quadlet.read_text()
+    arg_re = r"(?im)^\s*ARG\s+([A-Za-z0-9_]+_VERSION)\s*=\s*(\S+)\s*$"
+    pins = dict(re.findall(arg_re, text))
+    quadlet_pins = dict(re.findall(arg_re, quadlet_text))
+    checks = [
+        ("GEECTL_VERSION", "geectl (crates.io)", lambda: crates_latest("geectl")),
+        ("RPMCRAB_VERSION", "rpmcrab (crates.io)", lambda: crates_latest("rpmcrab")),
+        ("SPEC_CLEANER_VERSION", "spec-cleaner (PyPI)", lambda: pypi_latest("spec-cleaner")),
+        (
+            "OPEN_CODE_REVIEW_VERSION",
+            "open-code-review (npm @alibaba-group/open-code-review)",
+            lambda: npm_latest("@alibaba-group/open-code-review"),
+        ),
+    ]
+    failures = []
+    bumps = []  # (label, old, new) for the bump PR body
+    for path, text_ in ((DOCKERFILE, text), (quadlet, quadlet_text)):
+        for line in text_.splitlines():
+            if re.match(r"(?i)\s*ARG\s+[A-Za-z0-9_]+_VERSION\b", line) and not re.fullmatch(
+                r"(?i)\s*ARG\s+[A-Za-z0-9_]+_VERSION(\s*=\s*\S+)?\s*", line
+            ):
+                failures.append(
+                    f"{path.name}: unparsable *_VERSION ARG (pin unchecked): {line.strip()}"
+                )
+    checked = {arg for arg, _, _ in checks}
+    for arg in sorted(set(pins) - checked):
+        failures.append(f"ARG {arg} has no registry check in this script; add one")
+    for arg, value in sorted(quadlet_pins.items()):
+        if arg not in checked:
+            failures.append(
+                f"quadlet ARG {arg} has no registry check in this script; add one"
+            )
+        elif pins.get(arg) != value:
+            failures.append(
+                f"quadlet ARG {arg}={value} diverges from Dockerfile pin"
+                f" {pins.get(arg)}"
+            )
+    for arg, label, latest in checks:
+        pinned = pins.get(arg)
+        if pinned is None:
+            failures.append(f"{label}: ARG {arg} missing from Dockerfile")
+            continue
+        try:
+            current = latest()
+        except Exception as error:  # network/registry failure: report, keep checking
+            failures.append(f"{label}: registry lookup failed: {error}")
+            continue
+        if not isinstance(current, str) or not current:
+            failures.append(
+                f"{label}: registry returned no latest version ({current!r})"
+            )
+            continue
+        action = pin_action(pinned, current)
+        if action == "ok":
+            print(f"ok: {label} pinned {pinned}, registry latest {current}")
+        elif action == "ahead":
+            # Ahead pin: check fails, --fix skips (never downgrade).
+            print(
+                f"ahead: {label} pinned {pinned}, registry latest {current}"
+                " (declared, awaiting publication)"
+            )
+            if not fix:
+                failures.append(
+                    f"{label}: pinned {pinned} != registry latest {current};"
+                    " bump the pin in a PR or publish the declared version"
+                )
+        elif action == "unknown":
+            print(f"STALE: {label} pinned {pinned}, registry latest {current}")
+            failures.append(
+                f"{label}: cannot order pinned {pinned} against registry"
+                f" latest {current}; bump the pin manually"
+            )
+        elif fix:
+            text, count = rewrite_arg(text, arg, current)
+            if count != 1:
+                failures.append(
+                    f"{label}: expected one ARG {arg} line in Dockerfile,"
+                    f" rewrote {count}"
+                )
+                continue
+            if arg in quadlet_pins:
+                quadlet_text, count = rewrite_arg(quadlet_text, arg, current)
+                if count != 1:
+                    failures.append(
+                        f"{label}: expected one ARG {arg} line in quadlet"
+                        f" Containerfile, rewrote {count}"
+                    )
+                    continue
+            bumps.append((label, pinned, current))
+        else:
+            print(f"STALE: {label} pinned {pinned}, registry latest {current}")
+            failures.append(
+                f"{label}: pinned {pinned} != registry latest {current};"
+                " bump the pin in a PR or publish the declared version"
+            )
+
+    # Rolling bases float on their tag; fixed-release bases must
+    # carry a digest pin.
+    def is_rolling(image):
+        return image.lower().endswith("opensuse/tumbleweed")
+
+    containerfiles = [(DOCKERFILE, text), (quadlet, quadlet_text)]
+    digests = set()
+    for path, text_ in containerfiles:
+        for line in text_.splitlines():
+            if not re.match(r"(?i)\s*FROM\s", line):
+                continue
+            match = re.fullmatch(
+                r"(?i)FROM\s+(\S+?):([A-Za-z0-9_.-]+)(?:@(sha256:[0-9a-f]{64}))?"
+                r"(?:\s+AS\s+[A-Za-z0-9_.-]+)?",
+                line.strip(),
+            )
+            if not match:
+                failures.append(f"{path.name}: unparsable FROM line: {line.strip()}")
+                continue
+            image, tag, digest = match.group(1), match.group(2), match.group(3)
+            if is_rolling(image):
+                if digest or tag != "latest":
+                    failures.append(
+                        f"{path.name}: rolling base {image}:{tag} must float"
+                        f" on latest, not pinned: {line.strip()}"
+                    )
+                continue
+            if not digest:
+                failures.append(f"{path.name}: base image not digest-pinned: {line.strip()}")
+                continue
+            digests.add((image, tag, digest))
+    for image, tag, digest in sorted(digests):
+        try:
+            current = base_digest_latest(image, tag)
+        except Exception as error:
+            failures.append(f"base image {image}:{tag}: registry lookup failed: {error}")
+            continue
+        if not isinstance(current, str) or not re.fullmatch(
+            r"sha256:[0-9a-f]{64}", current
+        ):
+            failures.append(
+                f"base image {image}:{tag}: registry returned a"
+                f" malformed digest ({current!r}); refusing to pin it"
+            )
+            continue
+        if digest == current:
+            print(f"ok: base {image}:{tag} pinned {digest}, upstream {current}")
+        elif fix:
+            rewritten = 0
+            text, count = rewrite_digest(text, image, tag, digest, current)
+            rewritten += count
+            quadlet_text, count = rewrite_digest(
+                quadlet_text, image, tag, digest, current
+            )
+            rewritten += count
+            if rewritten == 0:
+                failures.append(
+                    f"base image {image}:{tag}: digest {digest} not found"
+                    " in any FROM line to rewrite"
+                )
+                continue
+            bumps.append((f"base {image}:{tag}", digest, current))
+        else:
+            print(f"STALE: base {image}:{tag} pinned {digest}, upstream {current}")
+            failures.append(
+                f"base image {image}:{tag}: pinned {digest} != upstream {current};"
+                " bump the digest in every FROM line naming it"
+            )
+
+    if failures:
+        print("\ntool pins need attention:", file=sys.stderr)
+        for failure in failures:
+            print(f"  - {failure}", file=sys.stderr)
+        # No partial bump reaches disk.
+        return 1
+    if fix and bumps:
+        # Stage both files beside their targets, then rename both
+        # into place; bumped: lines print only after the write.
+        staged = []
+        originals = {}
+        try:
+            for path, content in ((DOCKERFILE, text), (quadlet, quadlet_text)):
+                tmp = path.with_name(path.name + ".pin-bump-tmp")
+                # Record before writing: a staging write that fails
+                # partway still leaves its tmp file for cleanup.
+                staged.append((tmp, path))
+                originals[path] = path.read_text()
+                tmp.write_text(content)
+            for tmp, path in staged:
+                tmp.replace(path)
+        except OSError as error:
+            for tmp, _ in staged:
+                tmp.unlink(missing_ok=True)
+            # Roll back any rename that already landed: the tree
+            # must never hold a half-bumped pair of pin files.
+            for path, content in originals.items():
+                try:
+                    if path.read_text() != content:
+                        path.write_text(content)
+                except OSError:
+                    pass
+            print(f"tool pin bump write failed: {error}", file=sys.stderr)
+            return 1
+        for label, old, new in bumps:
+            print(f"bumped: {label} {old} -> {new}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
