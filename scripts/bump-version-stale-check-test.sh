@@ -381,19 +381,35 @@ assert_release_workflow_surfaces() {
     return
   fi
   # Stage exactly the declared paths, then report any changed path
-  # the allowlist regexes do not cover.
+  # the allowlist regexes do not cover. Status records are read
+  # NUL-separated, one path per record: porcelain without -z
+  # C-quotes paths carrying spaces or non-ASCII bytes, and an
+  # unquoted expansion splits a path at its spaces and expands
+  # any wildcard character in it.
   stray_paths() {
-    local changed path re ok
-    changed=$(cd "$dir" && git status --porcelain=v1 --no-renames | cut -c4-)
-    for path in $changed; do
+    local status_file record path re ok
+    status_file=$(mktemp "${TMP}/stray-status.XXXXXX")
+    if ! (cd "$dir" && git status --porcelain=v1 -z --no-renames) >"$status_file"; then
+      rm -f "$status_file"
+      return 1
+    fi
+    while IFS= read -r -d '' record; do
+      path="${record:3}"
       ok=0
-      while IFS= read -r re; do
-        if grep -Eq "$re" <<<"$path"; then ok=1; break; fi
-      done <<EOF_ALLOWED
-$allowed
-EOF_ALLOWED
+      # A newline in the path is never an allowed surface, and a
+      # regex dot would span it: report such a path as stray
+      # instead of matching it against the allowlist.
+      case "$path" in
+        *$'\n'*) ;;
+        *)
+          while IFS= read -r re; do
+            if [ -n "$re" ] && [[ "$path" =~ $re ]]; then ok=1; break; fi
+          done <<<"$allowed"
+          ;;
+      esac
       if [ "$ok" -eq 0 ]; then printf '%s\n' "$path"; fi
-    done
+    done <"$status_file"
+    rm -f "$status_file"
   }
   (cd "$dir" && while IFS= read -r path; do git add -- "$path"; done <<<"$paths")
   stray=$(stray_paths)
@@ -415,6 +431,16 @@ EOF_ALLOWED
     return
   fi
   (cd "$dir" && git checkout -q -- README.md)
+  # A stray filename carrying spaces and a literal wildcard is
+  # reported intact, not split at the spaces or C-quoted.
+  printf 'stray\n' > "$dir/stray file *.txt"
+  stray=$(stray_paths)
+  if [ "$stray" != 'stray file *.txt' ]; then
+    echo "FAIL: release workflow allowlist mangled a literal stray path ([${stray}])" >&2
+    failures=1
+    return
+  fi
+  rm "$dir/stray file *.txt"
   # A command added or removed since the last release adds or prunes
   # its man page in the bump: both stage and pass the allowlist.
   printf '.TH FRESHCRAB-NEW 1 "" "freshcrab-new 9.9.10"\n' > "$dir/man/freshcrab-new.1"
