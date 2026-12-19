@@ -2370,9 +2370,11 @@ impl ListQuery {
 /// One row of the dashboard list (§2.3): an updater entry or a
 /// review record, normalized to the same columns. The same struct
 /// feeds the HTML table and the `/api/queue` JSON, so the two
-/// views cannot disagree. The rendered age is the exception: it
-/// is computed from the row builders' one `now` and skipped from
-/// the JSON — an age is a render-time derivation, not store data.
+/// views cannot disagree. The rendered age is not a field: it is
+/// a render-time derivation from `updated_at`, formatted by the
+/// HTML loop for visible rows only — building it per row would
+/// allocate for rows filtering and pagination then drop, and for
+/// JSON, which never carries it.
 #[derive(Debug, Clone, Serialize)]
 pub struct QueueRow {
     /// The handle: a package name for an updater entry, a review
@@ -2419,13 +2421,6 @@ pub struct QueueRow {
     pub priority_overridden: bool,
     /// The last-update epoch seconds, as stored.
     pub updated_at: String,
-    /// The rendered age ("59s ago"): computed by the row
-    /// builders from their one `now`, so the render loop reads
-    /// no clock and a row's age can never straddle a minute
-    /// boundary mid-page. Skipped from the `/api/queue` JSON:
-    /// the age is a render-time derivation, not store data.
-    #[serde(skip)]
-    pub age: String,
     /// True when the record's cooldown expired (the operator must
     /// act); false for entries, which carry no cooldown.
     pub cooldown_expired: bool,
@@ -2572,7 +2567,6 @@ fn entry_row(entry: &QueueEntry, snapshot: &QueueSnapshot, config: &Config, now:
         priority,
         priority_overridden: overridden,
         updated_at: entry.updated_at.clone(),
-        age: age_text(&entry.updated_at, now),
         cooldown_expired: false,
         lock_holder: entry.lock.as_ref().map(|lock| lock.locked_by.clone()),
         lock_step: entry.lock.as_ref().and_then(|lock| lock.step.clone()),
@@ -2615,7 +2609,6 @@ pub fn record_row(record: &ReviewRecord, config: &Config, now: u64) -> QueueRow 
         priority,
         priority_overridden: overridden,
         updated_at: record.updated_at.clone(),
-        age: age_text(&record.updated_at, now),
         cooldown_expired: record.cooldown_expired(now),
         lock_holder: record.lock.as_ref().map(|lock| lock.locked_by.clone()),
         lock_step: record.lock.as_ref().and_then(|lock| lock.step.clone()),
@@ -2652,8 +2645,8 @@ pub fn filtered_sorted_rows(
 
 /// The filtered, sorted rows for one captured `now`: the row
 /// builders and the caller share the one instant, so the ages a
-/// render shows and the cooldown/grace the rows carry can never
-/// straddle a minute boundary mid-page (see `render_dashboard`).
+/// render derives from `updated_at` and the cooldown/grace the
+/// rows carry can never straddle a minute boundary mid-page.
 pub fn filtered_sorted_rows_at(
     snapshot: &QueueSnapshot,
     config: &Config,
@@ -5114,16 +5107,21 @@ mod tests {
 
     #[test]
     fn row_ages_come_from_the_passed_now() {
-        // The row builders derive the age from the `now` they
-        // are passed, never from a fresh clock read: the same
-        // rows built a minute-boundary apart render "59s ago"
-        // then "1m ago". This is the discriminating test for the
-        // one-now render — the dashboard test above pins the
-        // rendered outcome, this one pins the seam.
-        let mut entry = test_entry("one", UpdateKind::Routine);
-        entry.updated_at = "1000".to_string();
+        // Rows carry no pre-formatted age: the HTML loop
+        // derives it from `updated_at` and its one captured
+        // instant for visible rows only, and the JSON never
+        // carries it. A large fixture under a selective filter
+        // proves the filtered rows and their derived ages are
+        // unchanged by the deferral.
+        let entries: Vec<_> = (0..250)
+            .map(|i| {
+                let mut entry = test_entry(&format!("pkg-{i}"), UpdateKind::Routine);
+                entry.updated_at = "1000".to_string();
+                entry
+            })
+            .collect();
         let snapshot = QueueSnapshot {
-            entries: vec![entry],
+            entries,
             reviews: vec![],
             check_instance: None,
             update_checks: vec![],
@@ -5135,13 +5133,18 @@ mod tests {
             snapshot_at: 1_700_000_000,
         };
         let config = canned_config();
-        let query = ListQuery::default();
+        let query = ListQuery {
+            text: Some("pkg-249".to_string()),
+            ..ListQuery::default()
+        };
         let rows = filtered_sorted_rows_at(&snapshot, &config, &query, 1059);
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].age, "59s ago");
-        let rows = filtered_sorted_rows_at(&snapshot, &config, &query, 1061);
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].age, "1m ago");
+        assert_eq!(rows[0].handle, "pkg-249");
+        assert_eq!(age_text(&rows[0].updated_at, 1059), "59s ago");
+        assert_eq!(age_text(&rows[0].updated_at, 1061), "1m ago");
+        let json = serde_json::to_value(&rows[0]).unwrap();
+        assert!(json.get("age").is_none(), "row JSON: {json}");
+        assert_eq!(json["updated_at"], "1000");
     }
 
     #[test]

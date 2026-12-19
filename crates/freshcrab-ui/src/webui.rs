@@ -22,7 +22,7 @@ use freshcrab::api::{
     ACTIVITY_VALUES, ActivityQuery, ActivityStats, BudgetPanel, BudgetTake, CycleStatus,
     DASHBOARD_TABS, DashboardSnapshot, DayActivity, HttpRequest, Item, ItemLookupError,
     KIND_FILTER_VALUES, ListQuery, PAGE_SIZE, QUEUE_FILTER_VALUES, QueueRow, QueueSnapshot,
-    Response, activity_stats, apply_status_and_sort, dashboard_rows, duration_text,
+    Response, activity_stats, age_text, apply_status_and_sort, dashboard_rows, duration_text,
     encode_query_value, escape_html, forge_link_entry, format_cycle_time, grouped_tokens,
     item_from_query, item_href_reviewer, item_href_updater, matches_status, ocr, paginate,
     pct_or_none, queue_of_entry, queue_of_record, resolve_activity_range, update_kind_str,
@@ -540,7 +540,12 @@ fn render_tool_metrics(tool_metrics: &ToolMetricsDto) -> String {
 }
 
 fn render_queue(out: &mut String, snapshot: &QueueSnapshot, config: &Config, query: &ListQuery) {
-    let mut rows = dashboard_rows(snapshot, config, query, now_unix());
+    // One captured instant for the row builders and the age
+    // formatting below: ages are derived per visible row after
+    // filtering and pagination, from this same `now`, so they
+    // cannot straddle a minute boundary mid-page.
+    let now = now_unix();
+    let mut rows = dashboard_rows(snapshot, config, query, now);
     out.push_str("<h2>Update Queue</h2>");
     update_check::render(out, snapshot);
     out.push_str(&status_summary(&rows, query));
@@ -611,7 +616,7 @@ fn render_queue(out: &mut String, snapshot: &QueueSnapshot, config: &Config, que
         <table class=\"striped\"><thead><tr><th>Handle</th><th>Version / Title</th><th>State</th><th>Phase / Ask</th><th>Updated</th></tr></thead>\n<tbody>\n");
     for row in &page_rows {
         let key = escape_html(&row_href(row));
-        let age = escape_html(&row.age);
+        let age = escape_html(&age_text(&row.updated_at, now));
         let version = match row.entry_index {
             Some(index) => format!(
                 "<code translate=\"no\">{} <span>→</span> <b>{}</b></code>",
