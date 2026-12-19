@@ -51,7 +51,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::path::Path;
 
 pub const STATUSES: &[&str] = &["pending", "in_progress", "done", "blocked", "escalated"];
@@ -3227,12 +3227,9 @@ impl Queue {
         // LOCK_RETRY_ATTEMPTS): a second writer errors out after the
         // bounded wait instead of hanging behind the first.
         let lock_path = format!("{path}.lock");
-        // The lock file holds the flock only — it is opened without truncation.
-        let lock_file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(&lock_path)
+        // The lock file holds the flock only: created `0600`,
+        // opened without truncation.
+        let lock_file = crate::atomic::open_lock_file(Path::new(&lock_path))
             .map_err(|e| QueueError(format!("cannot open queue lock file {lock_path}: {e}")))?;
         let mut attempt = 0;
         loop {
@@ -10391,6 +10388,20 @@ mod tests {
         assert_eq!(reader.loaded_reviews.len(), 1);
         assert!(!Path::new(&format!("{path}.lock")).exists());
         fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn queue_open_creates_its_lock_file_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let _queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let lock = dir.path().join("queue.json.lock");
+        assert_eq!(
+            fs::metadata(&lock).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 
     #[test]

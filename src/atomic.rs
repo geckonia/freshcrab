@@ -19,8 +19,11 @@ use fs2::FileExt;
 /// user-owned file) and creates a new file `0600`. `Private`
 /// always lands `0600`, tightening a state file an older
 /// umask-default write left group/world-readable. The tmp file
-/// itself is always created `0600`, so the contents are never
-/// exposed under a wider mode before the rename.
+/// is created `0600` and the contents are written under that
+/// mode; the landed mode is set on the tmp file after the write
+/// and before the rename, so a `Preserve` write briefly exposes
+/// the tmp file at the existing file's wider mode, in the same
+/// directory the landed file carries that mode in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ModePolicy {
     Preserve,
@@ -181,8 +184,10 @@ pub fn atomic_write(path: &Path, text: &str) -> Result<(), String> {
 }
 
 /// [`atomic_write`] for daemon state: the landed file is always
-/// `0600`, tightening a state file an older umask-default write
-/// left wider. State carries queue, ledger, handover, and
+/// `0600` on Unix, tightening a state file an older
+/// umask-default write left wider — on write: a state file no
+/// save has rewritten yet keeps its legacy mode until the next
+/// save lands. State carries queue, ledger, handover, and
 /// credential-fingerprint material no other local user needs.
 pub fn atomic_write_private(path: &Path, text: &str) -> Result<(), String> {
     let tmp = write_tmp_file(path, text, ModePolicy::Private)?;
@@ -384,6 +389,23 @@ const GUARD_TIMEOUT_RETRY_ATTEMPTS: usize = 5;
 const GUARD_LOCK_TOTAL_ATTEMPTS: usize =
     (GUARD_TIMEOUT_RETRY_ATTEMPTS + 1) * GUARD_LOCK_RETRY_ATTEMPTS;
 
+/// Open the lock file at `path`, creating it `0600` on Unix: a
+/// lock file holds an flock and no contents, and it sits beside
+/// state no other local user needs to see. The mode applies at
+/// creation; a lock file an older umask-default open left wider
+/// keeps its mode until it is removed and recreated. The open
+/// never truncates: the file is locked, not written.
+pub(crate) fn open_lock_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = OpenOptions::new();
+    options.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
 /// The sidecar lock serializing compare-and-replace across writers of
 /// `path`: `{path}.guard.lock`. Built as a `PathBuf`, never through
 /// `display()`, so a non-UTF8 target keeps its exact bytes in the lock
@@ -427,14 +449,7 @@ fn guard_lock_with_retry_hook(
     sleep: &mut dyn FnMut(std::time::Duration),
 ) -> Result<std::fs::File, String> {
     let lock_path = guard_lock_path(path);
-    let mut options = OpenOptions::new();
-    options.create(true).truncate(false).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    let file = options.open(&lock_path).map_err(|e| {
+    let file = open_lock_file(&lock_path).map_err(|e| {
         format!(
             "cannot write {}: cannot open guard lock {lock_path:?}: {e}",
             path.display()
