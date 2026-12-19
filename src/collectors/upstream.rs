@@ -14,6 +14,12 @@
 //! repository tags via the GitLab API and dates them by their commit
 //! date. The host and the project path are supplied per package by the
 //! caller.
+//!
+//! Both list reads paginate: a full page probes the next one, up to a
+//! page cap. A list still full at the cap is truncated — absence is
+//! unproven, so the check errors instead of reporting "no release".
+//! A GitHub draft or prerelease never confirms: only a stable release
+//! names a consumable version.
 
 use crate::http::{HttpClient, HttpError};
 use crate::validate::is_owner_repo;
@@ -113,6 +119,41 @@ impl TagFilter {
     }
 }
 
+/// Entries asked for per list page: both forges cap `per_page` at
+/// 100 and silently serve 100 for a larger value, so asking for more
+/// would read a full page as the last one.
+const UPSTREAM_PAGE_SIZE: usize = 100;
+
+/// The most list pages one upstream check reads. A list still full
+/// at the cap is truncated: the check errors, never reports the
+/// version absent on a prefix of the list.
+const MAX_UPSTREAM_PAGES: u32 = 10;
+
+/// The page-`page` form of a list URL that already carries
+/// `?per_page=100`: page 1 is the bare URL, later pages append
+/// `&page=N` — the shape the forge sources page with.
+fn page_url(base: &str, page: u32) -> String {
+    if page <= 1 {
+        base.to_string()
+    } else {
+        format!("{base}&page={page}")
+    }
+}
+
+/// The truncation error for a list still full at the page cap.
+fn truncated_error(kind: &str) -> HttpError {
+    HttpError::Other(format!(
+        "upstream {kind} list truncated at {} entries; absence is unproven",
+        MAX_UPSTREAM_PAGES as usize * UPSTREAM_PAGE_SIZE
+    ))
+}
+
+/// True when `tag` names `version`: a leading `v` stripped, compared
+/// with RPM comparison.
+fn tag_matches(tag: &str, version: &str) -> bool {
+    rpmvercmp(tag.strip_prefix('v').unwrap_or(tag), version) == Ordering::Equal
+}
+
 /// An upstream check that confirms nothing.
 pub struct NoUpstreamChecker;
 
@@ -130,18 +171,34 @@ struct GithubRelease {
     /// releases and on draft releases.
     #[serde(default)]
     published_at: Option<String>,
+    /// A draft release names no consumable version.
+    #[serde(default)]
+    draft: bool,
+    /// A prerelease names no stable version.
+    #[serde(default)]
+    prerelease: bool,
+}
+
+impl GithubRelease {
+    /// True for a stable release: neither draft nor prerelease.
+    fn is_stable(&self) -> bool {
+        !self.draft && !self.prerelease
+    }
+}
+
+/// Parse a GitHub releases list body. A body that fails to parse is
+/// an error, never an empty list.
+fn parse_github_releases(body: &str) -> Result<Vec<GithubRelease>, HttpError> {
+    serde_json::from_str(body)
+        .map_err(|e| HttpError::Other(format!("invalid GitHub releases response: {e}")))
 }
 
 /// The release whose tag matches `version` (leading `v` stripped,
 /// compared with RPM comparison), if any.
 fn matching_release<'a>(releases: &'a [GithubRelease], version: &str) -> Option<&'a GithubRelease> {
-    releases.iter().find(|release| {
-        let tag = release
-            .tag_name
-            .strip_prefix('v')
-            .unwrap_or(&release.tag_name);
-        rpmvercmp(tag, version) == Ordering::Equal
-    })
+    releases
+        .iter()
+        .find(|release| release.is_stable() && tag_matches(&release.tag_name, version))
 }
 
 /// Parse a GitHub releases list and check whether any tag matches
@@ -149,8 +206,7 @@ fn matching_release<'a>(releases: &'a [GithubRelease], version: &str) -> Option<
 /// A body that fails to parse is an error, never a non-match: a
 /// 200-with-garbage must fail the confirm, not read as "no release".
 pub fn github_has_release(body: &str, version: &str) -> Result<bool, HttpError> {
-    let releases: Vec<GithubRelease> = serde_json::from_str(body)
-        .map_err(|e| HttpError::Other(format!("invalid GitHub releases response: {e}")))?;
+    let releases = parse_github_releases(body)?;
     Ok(matching_release(&releases, version).is_some())
 }
 
@@ -163,7 +219,7 @@ fn matching_tagged_release<'a>(
 ) -> Option<&'a GithubRelease> {
     releases
         .iter()
-        .find(|release| filter.version_on_stream(&release.tag_name, version))
+        .find(|release| release.is_stable() && filter.version_on_stream(&release.tag_name, version))
 }
 
 /// Parse a GitHub releases list and check whether any tag on
@@ -175,8 +231,7 @@ pub fn github_has_tagged_release(
     version: &str,
     filter: &TagFilter,
 ) -> Result<bool, HttpError> {
-    let releases: Vec<GithubRelease> = serde_json::from_str(body)
-        .map_err(|e| HttpError::Other(format!("invalid GitHub releases response: {e}")))?;
+    let releases = parse_github_releases(body)?;
     Ok(matching_tagged_release(&releases, version, filter).is_some())
 }
 
@@ -186,8 +241,7 @@ pub fn github_has_tagged_release(
 /// date: a 200-with-garbage must fail the date check, not degrade
 /// both dates to None and fall back to the string verdict.
 pub fn github_release_date(body: &str, version: &str) -> Result<Option<String>, HttpError> {
-    let releases: Vec<GithubRelease> = serde_json::from_str(body)
-        .map_err(|e| HttpError::Other(format!("invalid GitHub releases response: {e}")))?;
+    let releases = parse_github_releases(body)?;
     Ok(matching_release(&releases, version).and_then(|release| release.published_at.clone()))
 }
 
@@ -201,8 +255,7 @@ pub fn github_release_date_tagged(
     version: &str,
     filter: &TagFilter,
 ) -> Result<Option<String>, HttpError> {
-    let releases: Vec<GithubRelease> = serde_json::from_str(body)
-        .map_err(|e| HttpError::Other(format!("invalid GitHub releases response: {e}")))?;
+    let releases = parse_github_releases(body)?;
     Ok(matching_tagged_release(&releases, version, filter)
         .and_then(|release| release.published_at.clone()))
 }
@@ -247,25 +300,89 @@ impl<'a> GithubReleasesChecker<'a> {
     /// (`crate::validate::is_owner_repo`) and config load enforces
     /// the same predicate for `track.repo` and `github_repos`, so a
     /// repo that loads is one this checker accepts.
-    fn releases_url(&self) -> Result<String, HttpError> {
+    fn releases_url(&self, page: u32) -> Result<String, HttpError> {
         if !is_owner_repo(&self.repo) {
             return Err(HttpError::Other(format!(
                 "invalid GitHub repository: {:?}",
                 self.repo
             )));
         }
-        Ok(format!(
-            "https://api.github.com/repos/{}/releases?per_page=100",
-            self.repo
+        Ok(page_url(
+            &format!(
+                "https://api.github.com/repos/{}/releases?per_page={UPSTREAM_PAGE_SIZE}",
+                self.repo
+            ),
+            page,
         ))
+    }
+
+    /// One page of the releases list.
+    fn fetch_page(&self, page: u32) -> Result<Vec<GithubRelease>, HttpError> {
+        let body = self.http.get(&self.releases_url(page)?)?;
+        parse_github_releases(&body)
+    }
+
+    /// True when a stable release on any page matches: pages are
+    /// read until a match, a short page (the list is exhausted),
+    /// or the page cap (truncated: an error, never absent).
+    fn confirm_with(&self, matcher: impl Fn(&GithubRelease) -> bool) -> Result<bool, HttpError> {
+        for page in 1..=MAX_UPSTREAM_PAGES {
+            let releases = self.fetch_page(page)?;
+            let exhausted = releases.len() < UPSTREAM_PAGE_SIZE;
+            if releases
+                .iter()
+                .any(|release| release.is_stable() && matcher(release))
+            {
+                return Ok(true);
+            }
+            if exhausted {
+                return Ok(false);
+            }
+        }
+        Err(truncated_error("release"))
+    }
+
+    /// The publication dates of the stable releases matching the
+    /// candidate and current matchers, read across pages until
+    /// both are dated or the list is exhausted. A list still full
+    /// at the cap with a date missing is truncated: an error, so
+    /// the caller keeps its string verdict instead of reading a
+    /// prefix as the whole list.
+    fn dates_with(
+        &self,
+        candidate: impl Fn(&GithubRelease) -> bool,
+        current: impl Fn(&GithubRelease) -> bool,
+    ) -> Result<(Option<String>, Option<String>), HttpError> {
+        let mut candidate_date = None;
+        let mut current_date = None;
+        for page in 1..=MAX_UPSTREAM_PAGES {
+            let releases = self.fetch_page(page)?;
+            let exhausted = releases.len() < UPSTREAM_PAGE_SIZE;
+            for release in &releases {
+                if !release.is_stable() {
+                    continue;
+                }
+                if candidate_date.is_none() && candidate(release) {
+                    candidate_date = release.published_at.clone();
+                }
+                if current_date.is_none() && current(release) {
+                    current_date = release.published_at.clone();
+                }
+            }
+            if candidate_date.is_some() && current_date.is_some() {
+                return Ok((candidate_date, current_date));
+            }
+            if exhausted {
+                return Ok((candidate_date, current_date));
+            }
+        }
+        Err(truncated_error("release"))
     }
 }
 
 impl<'a> UpstreamChecker for GithubReleasesChecker<'a> {
     fn confirm(&self, _package: &str, version: &str) -> Result<bool, HttpError> {
-        let url = self.releases_url()?;
-        let body = self.http.get(&url)?;
-        github_has_release(&body, version)
+        self.confirm_with(|release| tag_matches(&release.tag_name, version))
     }
 
     fn confirm_tagged(
@@ -274,9 +391,7 @@ impl<'a> UpstreamChecker for GithubReleasesChecker<'a> {
         version: &str,
         filter: &TagFilter,
     ) -> Result<bool, HttpError> {
-        let url = self.releases_url()?;
-        let body = self.http.get(&url)?;
-        github_has_tagged_release(&body, version, filter)
+        self.confirm_with(|release| filter.version_on_stream(&release.tag_name, version))
     }
 
     fn newer_by_date(
@@ -285,12 +400,10 @@ impl<'a> UpstreamChecker for GithubReleasesChecker<'a> {
         candidate: &str,
         current: &str,
     ) -> Result<Option<bool>, HttpError> {
-        // One fetch serves both dates: the list holds every release
-        // with its tag and publication date.
-        let url = self.releases_url()?;
-        let body = self.http.get(&url)?;
-        let candidate_date = github_release_date(&body, candidate)?;
-        let current_date = github_release_date(&body, current)?;
+        let (candidate_date, current_date) = self.dates_with(
+            |release| tag_matches(&release.tag_name, candidate),
+            |release| tag_matches(&release.tag_name, current),
+        )?;
         Ok(newer_by_dates(candidate_date, current_date))
     }
 
@@ -301,15 +414,14 @@ impl<'a> UpstreamChecker for GithubReleasesChecker<'a> {
         current: &str,
         filter: &TagFilter,
     ) -> Result<Option<bool>, HttpError> {
-        // Same one-fetch shape, but both dates come from the
-        // tagged stream: the untagged lookup strips only a leading
-        // `v`, so it never finds a prefixed tag like `rust-v2.0`
-        // and the date veto silently never fired for tag-tracked
-        // packages.
-        let url = self.releases_url()?;
-        let body = self.http.get(&url)?;
-        let candidate_date = github_release_date_tagged(&body, candidate, filter)?;
-        let current_date = github_release_date_tagged(&body, current, filter)?;
+        // The tagged stream: the untagged lookup strips only a
+        // leading `v`, so it never finds a prefixed tag like
+        // `rust-v2.0` and the date veto silently never fired for
+        // tag-tracked packages.
+        let (candidate_date, current_date) = self.dates_with(
+            |release| filter.version_on_stream(&release.tag_name, candidate),
+            |release| filter.version_on_stream(&release.tag_name, current),
+        )?;
         Ok(newer_by_dates(candidate_date, current_date))
     }
 }
@@ -334,10 +446,14 @@ struct GitlabCommit {
 /// The tag whose name matches `version` (leading `v` stripped,
 /// compared with RPM comparison), if any.
 fn matching_tag<'a>(tags: &'a [GitlabTag], version: &str) -> Option<&'a GitlabTag> {
-    tags.iter().find(|tag| {
-        let name = tag.name.strip_prefix('v').unwrap_or(&tag.name);
-        rpmvercmp(name, version) == Ordering::Equal
-    })
+    tags.iter().find(|tag| tag_matches(&tag.name, version))
+}
+
+/// Parse a GitLab tags list body. A body that fails to parse is an
+/// error, never an empty list.
+fn parse_gitlab_tags(body: &str) -> Result<Vec<GitlabTag>, HttpError> {
+    serde_json::from_str(body)
+        .map_err(|e| HttpError::Other(format!("invalid GitLab tags response: {e}")))
 }
 
 /// The tag whose name is on `filter`'s stream and names `version`,
@@ -356,8 +472,7 @@ fn matching_tagged_tag<'a>(
 /// A body that fails to parse is an error, never a non-match: a
 /// 200-with-garbage must fail the confirm, not read as "no release".
 pub fn gitlab_has_release(body: &str, version: &str) -> Result<bool, HttpError> {
-    let tags: Vec<GitlabTag> = serde_json::from_str(body)
-        .map_err(|e| HttpError::Other(format!("invalid GitLab tags response: {e}")))?;
+    let tags = parse_gitlab_tags(body)?;
     Ok(matching_tag(&tags, version).is_some())
 }
 
@@ -365,8 +480,7 @@ pub fn gitlab_has_release(body: &str, version: &str) -> Result<bool, HttpError> 
 /// or None when there is no such tag or it carries no date. A body
 /// that fails to parse is an error, never a missing date.
 pub fn gitlab_release_date(body: &str, version: &str) -> Result<Option<String>, HttpError> {
-    let tags: Vec<GitlabTag> = serde_json::from_str(body)
-        .map_err(|e| HttpError::Other(format!("invalid GitLab tags response: {e}")))?;
+    let tags = parse_gitlab_tags(body)?;
     Ok(matching_tag(&tags, version)
         .and_then(|tag| tag.commit.as_ref())
         .and_then(|commit| commit.committed_date.clone()))
@@ -381,8 +495,7 @@ pub fn gitlab_has_tagged_release(
     version: &str,
     filter: &TagFilter,
 ) -> Result<bool, HttpError> {
-    let tags: Vec<GitlabTag> = serde_json::from_str(body)
-        .map_err(|e| HttpError::Other(format!("invalid GitLab tags response: {e}")))?;
+    let tags = parse_gitlab_tags(body)?;
     Ok(matching_tagged_tag(&tags, version, filter).is_some())
 }
 
@@ -396,8 +509,7 @@ pub fn gitlab_release_date_tagged(
     version: &str,
     filter: &TagFilter,
 ) -> Result<Option<String>, HttpError> {
-    let tags: Vec<GitlabTag> = serde_json::from_str(body)
-        .map_err(|e| HttpError::Other(format!("invalid GitLab tags response: {e}")))?;
+    let tags = parse_gitlab_tags(body)?;
     Ok(matching_tagged_tag(&tags, version, filter)
         .and_then(|tag| tag.commit.as_ref())
         .and_then(|commit| commit.committed_date.clone()))
@@ -432,7 +544,7 @@ impl<'a> GitlabTagsChecker<'a> {
     /// would rewrite the request; the project path is encoded
     /// segment by segment). Dot-only segments (`.`, `..`) are
     /// rejected too.
-    fn tags_url(&self) -> Result<String, HttpError> {
+    fn tags_url(&self, page: u32) -> Result<String, HttpError> {
         // An optional `:port` may follow the host.
         let (host, port) = match self.host.split_once(':') {
             Some((host, port)) => (host, Some(port)),
@@ -464,19 +576,80 @@ impl<'a> GitlabTagsChecker<'a> {
                 self.project, self.host
             )));
         }
-        Ok(format!(
-            "https://{}/api/v4/projects/{}/repository/tags?per_page=100",
-            self.host,
-            crate::collectors::encode_path(&self.project)
+        Ok(page_url(
+            &format!(
+                "https://{}/api/v4/projects/{}/repository/tags?per_page={UPSTREAM_PAGE_SIZE}",
+                self.host,
+                crate::collectors::encode_path(&self.project)
+            ),
+            page,
         ))
+    }
+
+    /// One page of the tags list.
+    fn fetch_page(&self, page: u32) -> Result<Vec<GitlabTag>, HttpError> {
+        let body = self.http.get(&self.tags_url(page)?)?;
+        parse_gitlab_tags(&body)
+    }
+
+    /// True when a tag on any page matches: pages are read until
+    /// a match, a short page (the list is exhausted), or the
+    /// page cap (truncated: an error, never absent).
+    fn confirm_with(&self, matcher: impl Fn(&GitlabTag) -> bool) -> Result<bool, HttpError> {
+        for page in 1..=MAX_UPSTREAM_PAGES {
+            let tags = self.fetch_page(page)?;
+            let exhausted = tags.len() < UPSTREAM_PAGE_SIZE;
+            if tags.iter().any(&matcher) {
+                return Ok(true);
+            }
+            if exhausted {
+                return Ok(false);
+            }
+        }
+        Err(truncated_error("tag"))
+    }
+
+    /// The commit dates of the tags matching the candidate and
+    /// current matchers, read across pages until both are dated
+    /// or the list is exhausted. A list still full at the cap
+    /// with a date missing is truncated: an error, so the caller
+    /// keeps its string verdict.
+    fn dates_with(
+        &self,
+        candidate: impl Fn(&GitlabTag) -> bool,
+        current: impl Fn(&GitlabTag) -> bool,
+    ) -> Result<(Option<String>, Option<String>), HttpError> {
+        let mut candidate_date = None;
+        let mut current_date = None;
+        for page in 1..=MAX_UPSTREAM_PAGES {
+            let tags = self.fetch_page(page)?;
+            let exhausted = tags.len() < UPSTREAM_PAGE_SIZE;
+            for tag in &tags {
+                let date = tag
+                    .commit
+                    .as_ref()
+                    .and_then(|commit| commit.committed_date.clone());
+                if candidate_date.is_none() && candidate(tag) {
+                    candidate_date = date.clone();
+                }
+                if current_date.is_none() && current(tag) {
+                    current_date = date;
+                }
+            }
+            if candidate_date.is_some() && current_date.is_some() {
+                return Ok((candidate_date, current_date));
+            }
+            if exhausted {
+                return Ok((candidate_date, current_date));
+            }
+        }
+        Err(truncated_error("tag"))
     }
 }
 
 impl<'a> UpstreamChecker for GitlabTagsChecker<'a> {
     fn confirm(&self, _package: &str, version: &str) -> Result<bool, HttpError> {
-        let url = self.tags_url()?;
-        let body = self.http.get(&url)?;
-        gitlab_has_release(&body, version)
+        self.confirm_with(|tag| tag_matches(&tag.name, version))
     }
 
     fn newer_by_date(
@@ -485,12 +658,10 @@ impl<'a> UpstreamChecker for GitlabTagsChecker<'a> {
         candidate: &str,
         current: &str,
     ) -> Result<Option<bool>, HttpError> {
-        // One fetch serves both dates: the list holds every tag with
-        // its commit date.
-        let url = self.tags_url()?;
-        let body = self.http.get(&url)?;
-        let candidate_date = gitlab_release_date(&body, candidate)?;
-        let current_date = gitlab_release_date(&body, current)?;
+        let (candidate_date, current_date) = self.dates_with(
+            |tag| tag_matches(&tag.name, candidate),
+            |tag| tag_matches(&tag.name, current),
+        )?;
         Ok(newer_by_dates(candidate_date, current_date))
     }
 
@@ -500,9 +671,7 @@ impl<'a> UpstreamChecker for GitlabTagsChecker<'a> {
         version: &str,
         filter: &TagFilter,
     ) -> Result<bool, HttpError> {
-        let url = self.tags_url()?;
-        let body = self.http.get(&url)?;
-        gitlab_has_tagged_release(&body, version, filter)
+        self.confirm_with(|tag| filter.version_on_stream(&tag.name, version))
     }
 
     fn newer_by_date_tagged(
@@ -512,15 +681,14 @@ impl<'a> UpstreamChecker for GitlabTagsChecker<'a> {
         current: &str,
         filter: &TagFilter,
     ) -> Result<Option<bool>, HttpError> {
-        // Same one-fetch shape, but both dates come from the
-        // tagged stream: the untagged lookup strips only a leading
-        // `v`, so it never finds a prefixed tag like `rust-v2.0`
-        // and the date veto silently never fired for tag-tracked
-        // packages.
-        let url = self.tags_url()?;
-        let body = self.http.get(&url)?;
-        let candidate_date = gitlab_release_date_tagged(&body, candidate, filter)?;
-        let current_date = gitlab_release_date_tagged(&body, current, filter)?;
+        // The tagged stream: the untagged lookup strips only a
+        // leading `v`, so it never finds a prefixed tag like
+        // `rust-v2.0` and the date veto silently never fired for
+        // tag-tracked packages.
+        let (candidate_date, current_date) = self.dates_with(
+            |tag| filter.version_on_stream(&tag.name, candidate),
+            |tag| filter.version_on_stream(&tag.name, current),
+        )?;
         Ok(newer_by_dates(candidate_date, current_date))
     }
 }
@@ -1015,5 +1183,106 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    fn full_github_page(tag_prefix: &str) -> String {
+        let rows: Vec<String> = (0..100)
+            .map(|i| format!(r#"{{"tag_name": "{tag_prefix}{i}.0"}}"#))
+            .collect();
+        format!("[{}]", rows.join(","))
+    }
+
+    #[test]
+    fn github_prerelease_and_draft_do_not_confirm() {
+        // A prerelease or draft release is not a stable upstream
+        // release: it never confirms a candidate, and its date
+        // never stands in for the stable release date.
+        let body = r#"[
+            {"tag_name": "v2.0", "prerelease": true, "published_at": "2024-01-15T10:30:00Z"},
+            {"tag_name": "v1.9", "draft": true, "published_at": "2023-05-01T00:00:00Z"}
+        ]"#;
+        assert!(!github_has_release(body, "2.0").unwrap());
+        assert!(!github_has_release(body, "1.9").unwrap());
+        assert_eq!(github_release_date(body, "2.0").unwrap(), None);
+        // A stable release for the same version still confirms.
+        let body = r#"[
+            {"tag_name": "v2.0", "prerelease": true},
+            {"tag_name": "v2.0", "prerelease": false, "draft": false}
+        ]"#;
+        assert!(github_has_release(body, "2.0").unwrap());
+    }
+
+    #[test]
+    fn github_confirm_reads_past_the_first_page() {
+        // The matching release sits past the first 100: a
+        // first-page-only read reports it absent.
+        let http = FakeHttpClient::new()
+            .with(
+                "https://api.github.com/repos/owner/foo/releases?per_page=100",
+                &full_github_page("v9."),
+            )
+            .with(
+                "https://api.github.com/repos/owner/foo/releases?per_page=100&page=2",
+                r#"[{"tag_name": "v2.0"}]"#,
+            );
+        let checker = GithubReleasesChecker::new(&http, "owner/foo");
+        assert!(checker.confirm("foo", "2.0").unwrap());
+        assert_eq!(http.gets().len(), 2);
+    }
+
+    #[test]
+    fn github_confirm_truncated_list_is_an_error_not_absent() {
+        // Every page up to the cap arrives full with no match:
+        // the list is truncated, so absence is unproven — an
+        // error, never a clean "no release".
+        let mut http = FakeHttpClient::new();
+        for page in 1..=10 {
+            let url = if page == 1 {
+                "https://api.github.com/repos/owner/foo/releases?per_page=100".to_string()
+            } else {
+                format!("https://api.github.com/repos/owner/foo/releases?per_page=100&page={page}")
+            };
+            http = http.with(&url, &full_github_page("v9."));
+        }
+        let checker = GithubReleasesChecker::new(&http, "owner/foo");
+        assert!(checker.confirm("foo", "2.0").is_err());
+        assert_eq!(http.gets().len(), 10);
+    }
+
+    #[test]
+    fn github_newer_by_date_reads_dates_across_pages() {
+        let page1 = full_github_page("v9.");
+        let http = FakeHttpClient::new()
+            .with(
+                "https://api.github.com/repos/owner/foo/releases?per_page=100",
+                &page1,
+            )
+            .with(
+                "https://api.github.com/repos/owner/foo/releases?per_page=100&page=2",
+                r#"[
+                    {"tag_name": "v2.0", "published_at": "2009-01-15T00:00:00Z"},
+                    {"tag_name": "v1.9", "published_at": "2021-06-01T00:00:00Z"}
+                ]"#,
+            );
+        let checker = GithubReleasesChecker::new(&http, "owner/foo");
+        assert_eq!(
+            checker.newer_by_date("foo", "2.0", "1.9").unwrap(),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn gitlab_confirm_reads_past_the_first_page() {
+        let rows: Vec<String> = (0..100)
+            .map(|i| format!(r#"{{"name": "v9.{i}.0"}}"#))
+            .collect();
+        let page1 = format!("[{}]", rows.join(","));
+        let http = FakeHttpClient::new().with(GITLAB_TAGS_URL, &page1).with(
+            "https://gitlab.com/api/v4/projects/group%2Ffoo/repository/tags?per_page=100&page=2",
+            r#"[{"name": "v2.0"}]"#,
+        );
+        let checker = GitlabTagsChecker::new(&http, "gitlab.com", "group/foo");
+        assert!(checker.confirm("foo", "2.0").unwrap());
+        assert_eq!(http.gets().len(), 2);
     }
 }
