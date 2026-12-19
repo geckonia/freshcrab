@@ -1,15 +1,15 @@
-# Merge gate for the skill-tag-bump workflow: the weekly bump opens its
-# PR with secrets.SKILL_TAG_BUMP_PAT, so the secret must exist before
-# the workflow that relies on it lands. This check fails while the
-# secret is missing and passes once it exists. It never runs the bump
-# logic and never touches the scheduled run.
+# Merge gate for the skill-tag-bump workflow: it opens its PR with
+# secrets.SKILL_TAG_BUMP_PAT, so the secret must exist and carry
+# contents:write and pull-requests:write before the workflow that
+# relies on it lands. The shared pat-check action probes liveness
+# and scope without creating anything.
 #
 # Runs on pull_request_target, not pull_request: the step carries the
 # PAT, and pull_request would execute the PR-head version of this file
-# with the secret — a branch editing this file could exfiltrate it.
-# pull_request_target executes the base-branch version instead, so an
-# edited file in the PR never runs with the secret. The paths filter
-# still gates the trigger.
+# with the secret — a malicious same-repo branch editing this file
+# could exfiltrate it. pull_request_target executes the base-branch
+# version instead, so an edited file in the PR never runs with the
+# secret. The paths filter still gates the trigger.
 #
 # Advisory only, never a required check: this workflow runs solely on
 # pull_request_target events whose paths touch the two workflow files,
@@ -29,15 +29,11 @@ jobs:
   check-bump-token:
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    # Secrets are not passed to fork PRs, so an empty secret there says
-    # nothing about the repo: skip instead of failing.
+    # Same-repo PRs only: this step carries the PAT, and a fork PR
+    # has no business spending a secret-bearing run.
     if: github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name
     steps:
-      - name: Check SKILL_TAG_BUMP_PAT exists
-        env:
-          BUMP_TOKEN: ${{ secrets.SKILL_TAG_BUMP_PAT }}
-        run: |
-          if [ -z "${BUMP_TOKEN}" ]; then
-            echo "::error::secrets.SKILL_TAG_BUMP_PAT is not set. Create a fine-grained PAT with contents:write and pull-requests:write on ${{ github.repository }} and store it as SKILL_TAG_BUMP_PAT."
-            exit 1
-          fi
+      - uses: geckonia/shared-ci-actions/pat-check@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
+        with:
+          token: ${{ secrets.SKILL_TAG_BUMP_PAT }}
+          token-name: SKILL_TAG_BUMP_PAT

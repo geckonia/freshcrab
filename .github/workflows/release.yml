@@ -80,11 +80,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Derive and check the version
-        id: version
+      - name: Derive the version
+        id: derive
         env:
           INPUT_VERSION: ${{ inputs.version }}
-          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
@@ -93,33 +92,40 @@ jobs:
             # Strip the leading `v`: vX.Y.Z -> X.Y.Z.
             version="${GITHUB_REF_NAME#v}"
           fi
-          # The shared check reads the [workspace.package] version
-          # and refuses a manifest that carries a literal instead of
-          # inheriting it, so no member can ship beside a root it
-          # does not match.
-          manifest=$(bash scripts/check-workspace-version.sh)
-          if [ "$version" != "$manifest" ]; then
-            echo "version $version != manifest version $manifest" >&2
-            exit 1
-          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      # The shared check reads the [workspace.package] version and
+      # refuses a manifest that carries a literal instead of
+      # inheriting it, so no member can ship beside a root it does
+      # not match.
+      - uses: geckonia/shared-ci-actions/check-version@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
+        id: version
+        with:
+          version: ${{ steps.derive.outputs.version }}
+          inherit-members: |
+            Cargo.toml
+            crates/freshcrab-api/Cargo.toml
+            crates/freshcrab-ui/Cargo.toml
+      - name: Refuse a tag that is not main's tip
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
           # A tag must point at main's tip: a matching-version tag on a
           # feature branch or a stale commit never publishes, and the
           # post-release bump assumes main. `ahead_by` alone is
           # one-sided — a stale ancestor is 0 ahead — so `behind_by`
           # is checked too; only 0/0 (the tag commit is main's tip)
           # passes. Dispatch runs build only.
-          if [ "${{ github.event_name }}" = "push" ]; then
-            # Two calls, not one stringified pair: a jq string result
-            # is JSON-quoted ("0 0"), which would never equal 0, while
-            # the bare numbers print raw.
-            ahead=$(gh api "repos/${{ github.repository }}/compare/main...$GITHUB_SHA" --jq .ahead_by)
-            behind=$(gh api "repos/${{ github.repository }}/compare/main...$GITHUB_SHA" --jq .behind_by)
-            if [ "$ahead" != "0" ] || [ "$behind" != "0" ]; then
-              echo "tag commit $GITHUB_SHA is $ahead ahead / $behind behind main; refusing to release" >&2
-              exit 1
-            fi
+          # Two calls, not one stringified pair: a jq string result
+          # is JSON-quoted ("0 0"), which would never equal 0, while
+          # the bare numbers print raw.
+          ahead=$(gh api "repos/${{ github.repository }}/compare/main...$GITHUB_SHA" --jq .ahead_by)
+          behind=$(gh api "repos/${{ github.repository }}/compare/main...$GITHUB_SHA" --jq .behind_by)
+          if [ "$ahead" != "0" ] || [ "$behind" != "0" ]; then
+            echo "tag commit $GITHUB_SHA is $ahead ahead / $behind behind main; refusing to release" >&2
+            exit 1
           fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
       # A [patch.crates-io] section makes `cargo package` strip the patch
       # from the published manifest, so the published crate would require
       # a registry geectl version that does not exist yet. A git-sourced
@@ -163,7 +169,7 @@ jobs:
       # read-rust-version step, which also exports RUSTUP_TOOLCHAIN
       # so the derived version outranks the `stable` channel in
       # rust-toolchain.toml. The assert below proves it is in use.
-      - uses: geckonia/shared-ci-actions/read-rust-version@0bd108e0a7304fb5877eb2b58d2c0a04683d8e8b # v1.3.0
+      - uses: geckonia/shared-ci-actions/read-rust-version@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
         id: toolchain
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
@@ -251,63 +257,26 @@ jobs:
             grep -Fq "$t" SHA256SUMS || { echo "$t has no checksum entry" >&2; exit 1; }
           done
 
-      - name: Sign artifacts
-        env:
-          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
-          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
-          GPG_SIGNING_FINGERPRINT: ${{ secrets.GPG_SIGNING_FINGERPRINT }}
-        run: |
-          set -euo pipefail
-          # Signing is required for tag builds: a missing secret fails
-          # the job rather than shipping unsigned artifacts with no
-          # trace. The key secret must hold only the dedicated signing
-          # SUBKEY (ASCII-armored), never the primary key.
-          test -n "${GPG_PRIVATE_KEY:-}" || { echo "::error::GPG_PRIVATE_KEY is not set; refusing to publish unsigned artifacts" >&2; exit 1; }
-          test -n "${GPG_SIGNING_FINGERPRINT:-}" || { echo "::error::GPG_SIGNING_FINGERPRINT is not set; refusing to sign with an unpinned identity" >&2; exit 1; }
-          GNUPGHOME="$(mktemp -d)"
-          export GNUPGHOME
-          trap 'rm -rf "$GNUPGHOME"' EXIT
-          printf '%s' "$GPG_PRIVATE_KEY" | gpg --batch --import
-          # The expected fingerprint must be a signing-capable subkey
-          # in the imported keyring — never the primary key, never
-          # another key the secret might hold. Field 12 of the
-          # --with-colons record carries the capabilities (`s` signs).
-          # Subkey-only is enforced, not just subkey presence: a usable
-          # `sec` record (primary secret material) fails the check, so
-          # a full-key export can never sit in the runner. The stub
-          # marker is field 15 of the --with-colons record (`#` when
-          # the secret is not present, as a subkey-only export leaves
-          # the primary; `+` when it is) — there is no `sec#` record
-          # type in colons output. The same field guards the subkey:
-          # a stub subkey cannot sign, so it must not satisfy the
-          # fingerprint check either.
-          if ! gpg --batch --list-secret-keys --with-colons | awk -F: -v fpr="$GPG_SIGNING_FINGERPRINT" '
-            /^sec:/ { if ($15 != "#") primary_secret=1; subkey=0; next }
-            /^ssb:/ { subkey=1; caps=$12; usable=($15 != "#"); next }
-            /^fpr:/ && subkey && usable && index(caps, "s") && $10 == fpr { found=1 }
-            END { exit(!(found && !primary_secret)) }'; then
-            echo "::error::GPG_SIGNING_FINGERPRINT $GPG_SIGNING_FINGERPRINT is not a signing subkey in the imported key, or the imported key holds primary secret material" >&2
-            exit 1
-          fi
-          echo "signing with subkey: $GPG_SIGNING_FINGERPRINT"
-          sign_args=(--batch --yes --pinentry-mode loopback --detach-sign --armor --local-user "$GPG_SIGNING_FINGERPRINT")
-          cd dist
-          # Every published file gets a detached signature: the
-          # tarballs, their per-asset checksums, and the combined
-          # checksums. The passphrase is fed fresh per file — a pipe
-          # delivers its bytes exactly once, so a single shared pipe
-          # would starve every file after the first.
-          for f in freshcrab-*.tar.gz freshcrab-*.tar.gz.sha256 SHA256SUMS; do
-            if [ -n "${GPG_PASSPHRASE:-}" ]; then
-              printf '%s' "$GPG_PASSPHRASE" | gpg "${sign_args[@]}" --passphrase-fd 0 -o "$f.asc" "$f"
-            else
-              gpg "${sign_args[@]}" -o "$f.asc" "$f"
-            fi
-          done
+      # Signing is required for tag builds: the shared action fails
+      # closed on a missing secret, an unpinned fingerprint, primary
+      # secret material, or a glob matching no file, rather than
+      # shipping unsigned artifacts. Every published file (tarballs,
+      # their per-asset checksums, the combined checksums) gets a
+      # detached `.asc` signature.
+      - uses: geckonia/shared-ci-actions/sign-artifacts@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
+        with:
+          private-key: ${{ secrets.GPG_PRIVATE_KEY }}
+          passphrase: ${{ secrets.GPG_PASSPHRASE }}
+          fingerprint: ${{ secrets.GPG_SIGNING_FINGERPRINT }}
+          working-directory: dist
+          files: |
+            freshcrab-*.tar.gz
+            freshcrab-*.tar.gz.sha256
+            SHA256SUMS
 
       # Attest the tarballs' build provenance between download and release, so
       # a provenance failure costs the tag and leaves nothing published.
-      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+      - uses: geckonia/shared-ci-actions/attest-provenance@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
         with:
           # Only the tarballs: the checksums and signatures are
           # generated in this job, not received from the build jobs,
@@ -401,7 +370,7 @@ jobs:
       # Same derivation as the build job: publish verifies the package
       # by building it, so the verification build uses the release
       # toolchain.
-      - uses: geckonia/shared-ci-actions/read-rust-version@0bd108e0a7304fb5877eb2b58d2c0a04683d8e8b # v1.3.0
+      - uses: geckonia/shared-ci-actions/read-rust-version@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
         id: toolchain
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
@@ -413,43 +382,35 @@ jobs:
       # no token present, and the publish itself runs --no-verify.
       - name: Package and verify without the registry token
         run: cargo package --locked
-      - name: Publish to crates.io
+      # A 200 from crates.io proves only that the name is taken, not
+      # by whom: a squatted name would otherwise let the shared
+      # publish step skip without testing the token's authority.
+      # Require the expected owner when the version already exists,
+      # and fail closed otherwise.
+      - name: Refuse to skip over a squatted crate name
         env:
-          # A crates.io token authorised for freshcrab; rotate it to one
-          # scoped to the freshcrab crate once the crate exists, so an
-          # exfiltrated token can publish nothing else.
           CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
+          RELEASE_VERSION: ${{ needs.check-version.outputs.version }}
         run: |
           set -euo pipefail
-          version="${{ needs.check-version.outputs.version }}"
-          # The token is required: a missing secret fails the job rather
-          # than attempting an unauthenticated publish.
-          test -n "${CARGO_REGISTRY_TOKEN:-}" || { echo "::error::CRATES_IO_TOKEN is not set; refusing to publish" >&2; exit 1; }
-          # Registry versions are immutable: a re-run over an already
-          # published version skips instead of failing the release.
-          # crates.io rejects curl's default User-Agent at the edge, so
-          # the lookup carries a descriptive one; only a 404 reads as
-          # "not published yet" and any other unexpected status fails
-          # loudly instead of publishing over an unknown state.
-          code=$(curl -sS -A "freshcrab-release" -o /dev/null -w "%{http_code}" "https://crates.io/api/v1/crates/freshcrab/$version")
-          case "$code" in
-            200)
-              # A 200 proves only that the name is taken, not by whom: a
-              # squatted name would otherwise make the job succeed
-              # without ever testing the token's authority. Require the
-              # expected owner on the crate, authenticated with the same
-              # token, and fail closed otherwise.
-              if ! grep -qx scarabeusiv <<< "$(cargo owner --list freshcrab | awk '{print $1}')"; then
-                echo "::error::freshcrab $version is on crates.io but scarabeusiv is not an owner; refusing to skip — the crate name may be squatted" >&2
-                exit 1
-              fi
-              echo "freshcrab $version is already on crates.io; skipping"
-              exit 0
-              ;;
-            404) ;;
-            *) echo "::error::crates.io lookup for freshcrab $version returned HTTP $code" >&2; exit 1 ;;
-          esac
-          cargo publish --locked --no-verify
+          test -n "${CARGO_REGISTRY_TOKEN:-}" || { echo "::error::CARGO_REGISTRY_TOKEN is not set" >&2; exit 1; }
+          code=$(curl -sS -A "freshcrab-release" -o /dev/null -w "%{http_code}" "https://crates.io/api/v1/crates/freshcrab/$RELEASE_VERSION")
+          if [ "$code" = "200" ]; then
+            if ! grep -qx scarabeusiv <<< "$(cargo owner --list freshcrab | awk '{print $1}')"; then
+              echo "::error::freshcrab $RELEASE_VERSION is on crates.io but scarabeusiv is not an owner; refusing to skip — the crate name may be squatted" >&2
+              exit 1
+            fi
+          fi
+      # Registry versions are immutable: the shared action skips a
+      # version already on the registry and fails on an unknown
+      # registry state. --no-verify: the package was built and
+      # verified above with no token present.
+      - uses: geckonia/shared-ci-actions/crates-publish@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
+        with:
+          crates: freshcrab
+          version: ${{ needs.check-version.outputs.version }}
+          token: ${{ secrets.CRATES_IO_TOKEN }}
+          publish-args: --locked --no-verify
 
   # Opens the post-release development bump (X.Y.Z -> X.Y.(Z+1)) as a PR
   # with auto-merge on, so main stops carrying the shipped version as
@@ -479,12 +440,12 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       # The lockfile the bump writes must come from the release toolchain.
-      - uses: geckonia/shared-ci-actions/read-rust-version@0bd108e0a7304fb5877eb2b58d2c0a04683d8e8b # v1.3.0
+      - uses: geckonia/shared-ci-actions/read-rust-version@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
         id: toolchain
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
           toolchain: ${{ steps.toolchain.outputs.value }}
-      - uses: geckonia/shared-ci-actions/post-release-bump@0bd108e0a7304fb5877eb2b58d2c0a04683d8e8b # v1.3.0
+      - uses: geckonia/shared-ci-actions/post-release-bump@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
         with:
           token: ${{ secrets.SKILL_TAG_BUMP_PAT }}
           released: ${{ needs.check-version.outputs.version }}

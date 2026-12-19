@@ -35,11 +35,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # The token probe is a shell script, not Rust: its tests run
-      # here too - before the toolchain install - so a quoting
-      # regression fails fast instead of after the Rust suite.
-      - name: Run the token liveness probe tests
-        run: bash .github/workflows/check-refresh-token-test.sh
       # The version-bump script is shell, not Rust: its tests run
       # here too - before the toolchain install - so a stale-check
       # regression fails fast instead of after the Rust suite.
@@ -50,36 +45,19 @@ jobs:
       # parser regression fails fast instead of after the Rust suite.
       - name: Run the Pico CSS freshness check tests
         run: python3 scripts/check-pico-version-test.py
-      # Pinned to the stable-branch HEAD so the toolchain
-      # action is reproducible; update the SHA to move it. The toolchain
-      # itself comes from rust-toolchain.toml (stable + rustfmt/clippy),
-      # so CI and local developers use the same compiler.
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+      - uses: geckonia/shared-ci-actions/rust-checks@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
         with:
           toolchain: stable
           components: rustfmt, clippy
-      # Pinned to the v2 tag's commit; Dependabot tracks SHA pins and
-      # proposes updates. Plain cache (no OS-release scoping): freshcrab
-      # is pure Rust with no bindgen or system libraries, so the cache
-      # is not tied to a distro release the way rpmcrab's is.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
-        with:
-          workspaces: . -> target
-      - name: Run the test suite
-        run: cargo test --locked --workspace
-      - name: Run offline performance checks
-        timeout-minutes: 5
-        run: cargo test --locked perf_ -- --ignored --nocapture --test-threads=1
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-      - name: Lint
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+          cache: "true"
+          checks: fmt,clippy,test
+          test-args: --workspace --locked
+          extra-test-args: perf_ -- --ignored --nocapture --test-threads=1
 
   # Devel (beta) compiler, non-failing: an early-warning leg for upcoming
   # toolchain breaks. rust-toolchain.toml outranks the dtolnay default, so
   # the beta toolchain is selected via RUSTUP_TOOLCHAIN at job level and
-  # asserted. Matches rpmcrab's rust-beta job.
+  # asserted by the shared action. Matches rpmcrab's rust-beta job.
   rust-beta:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -90,28 +68,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+      - uses: geckonia/shared-ci-actions/rust-checks@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
         with:
           toolchain: beta
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
-        with:
-          workspaces: . -> target
-          # A beta leg can fail on toolchain breakage; save the
-          # cache even on failure so a beta break does not leave
-          # a stale cache. The cache key is per-toolchain
-          # (rust-cache includes the rustc version), so a beta
-          # save cannot pollute the stable cache.
-          cache-on-failure: true
-      - name: Assert beta toolchain
-        run: |
-          rustc --version
-          grep -q beta <<< "$(rustc --version)"
-      - name: Lint
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Run the test suite
-        run: cargo test --locked --workspace
+          cache: "true"
+          cache-on-failure: "true"
+          checks: clippy,test
+          test-args: --workspace --locked
 
   # Minimum supported Rust version, read from Cargo.toml `rust-version`
   # and enforced here. Matches rpmcrab's rust-msrv job (minus its RPM
@@ -123,28 +87,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: geckonia/shared-ci-actions/read-rust-version@0bd108e0a7304fb5877eb2b58d2c0a04683d8e8b # v1.3.0
+      - uses: geckonia/shared-ci-actions/read-rust-version@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
         id: msrv
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
-        with:
-          toolchain: ${{ steps.msrv.outputs.value }}
-      # dtolnay/rust-toolchain sets the rustup default, which
-      # rust-toolchain.toml outranks; export RUSTUP_TOOLCHAIN so the MSRV
-      # is actually used, and assert.
-      - name: Assert MSRV toolchain
-        run: |
-          export RUSTUP_TOOLCHAIN="${{ steps.msrv.outputs.value }}"
-          rustc --version
-          grep -F -q "${{ steps.msrv.outputs.value }}" <<< "$(rustc --version)"
       # cargo check, not build, over --all-targets: an MSRV break in test
       # code or a dev-dependency otherwise passes here and only bites a
       # contributor. --locked is intentional: the check runs against the
       # exact locked dependency set, so a failure is a real MSRV break
       # (the lockfile is version 4, readable by cargo 1.100.1).
-      - name: cargo check at MSRV
-        run: |
-          export RUSTUP_TOOLCHAIN="${{ steps.msrv.outputs.value }}"
-          cargo check --workspace --all-targets --locked
+      - uses: geckonia/shared-ci-actions/rust-checks@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
+        with:
+          toolchain: ${{ steps.msrv.outputs.value }}
+          checks: check
 
   # Platform spread: the CLI must build and pass its tests on macOS too.
   # The macOS leg lints as well: Linux clippy cannot see cfg-gated code
@@ -156,23 +109,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+      - uses: geckonia/shared-ci-actions/rust-checks@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
         with:
           toolchain: stable
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
-        with:
-          workspaces: . -> target
-      - name: Lint
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Run the test suite
-        run: cargo test --locked --workspace
+          cache: "true"
+          checks: clippy,test
+          test-args: --workspace --locked
 
   # Dependency policy as a CI gate (not only the weekly freshness
   # workflow): licenses, advisories, sources. Matches rpmcrab's
-  # rust-deny job. cargo-deny 0.21.0 because deny.toml is the 0.21
-  # schema (rpmcrab uses 0.20.2).
+  # rust-deny job. The shared action installs the pinned prebuilt
+  # cargo-deny binary directly; the cargo-deny-action Docker image
+  # pulls from Docker Hub and hits 429 rate limits on hosted runners.
   rust-deny:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -180,24 +129,4 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # The EmbarkStudios/cargo-deny-action Docker image pulls
-      # rust:1.85.0-alpine3.20 from Docker Hub at build time, which fails
-      # on GitHub-hosted runners with 429 rate limits. Install the
-      # upstream prebuilt cargo-deny binary directly instead.
-      - name: Install cargo-deny
-        env:
-          CARGO_DENY_VERSION: 0.21.0
-          # Pinned sha256 of cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl.tar.gz
-          # (upstream release artifact); the checksum is pinned here.
-          CARGO_DENY_SHA256: a2170b854ff697e79e39c4c538981c9c1bdd803addbae6719a4cb66b4585a903
-        run: |
-          set -euo pipefail
-          url="https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}/cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl.tar.gz"
-          curl -sSLf --retry 3 -o /tmp/cargo-deny.tar.gz "$url"
-          echo "${CARGO_DENY_SHA256}  /tmp/cargo-deny.tar.gz" | sha256sum -c -
-          mkdir -p /tmp/cargo-deny
-          tar -xzf /tmp/cargo-deny.tar.gz -C /tmp/cargo-deny
-          sudo install -m 755 "/tmp/cargo-deny/cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl/cargo-deny" /usr/local/bin/cargo-deny
-          cargo-deny --version
-      - name: cargo deny check
-        run: cargo-deny --manifest-path Cargo.toml check
+      - uses: geckonia/shared-ci-actions/rust-deny@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0

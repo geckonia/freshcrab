@@ -32,37 +32,26 @@ jobs:
       # single source of truth) by the shared read-rust-version step,
       # which also exports RUSTUP_TOOLCHAIN so the derived version
       # outranks the `stable` channel in rust-toolchain.toml.
-      - uses: geckonia/shared-ci-actions/read-rust-version@0bd108e0a7304fb5877eb2b58d2c0a04683d8e8b # v1.3.0
+      - uses: geckonia/shared-ci-actions/read-rust-version@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
         id: toolchain
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
-        with:
-          toolchain: ${{ steps.toolchain.outputs.value }}
-          # The Test and lint step below runs clippy: install it here,
-          # like the test jobs do. Without it the toolchain has no
-          # cargo-clippy and the lint step fails.
-          components: clippy
-      # Pinned to the v2.9.3 tag's commit; Dependabot tracks SHA pins and
-      # proposes updates. Plain cache (no OS-release scoping): freshcrab
-      # is pure Rust with no bindgen or system libraries, so the cache
-      # is not tied to a distro release the way rpmcrab's is.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
-        with:
-          workspaces: . -> target
       # The generator tests only exist behind `--features gen`, and no
       # other job enables it: run them here, and lint the bin, so the
       # generator stays covered in CI.
-      - name: Test and lint the generator
+      - uses: geckonia/shared-ci-actions/rust-checks@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
         env:
           RUSTFLAGS: -D warnings
-        run: |
-          cargo test --locked --features gen --bin freshcrab-gen
-          cargo clippy --all-targets --locked --features gen -- -D warnings
+        with:
+          toolchain: ${{ steps.toolchain.outputs.value }}
+          components: clippy
+          cache: "true"
+          checks: clippy,test
+          clippy-args: --all-targets --locked --features gen -- -D warnings
+          test-args: --locked --features gen --bin freshcrab-gen
       # Regenerate into a scratch directory and fail if the committed
       # assets differ: a clap change must regenerate man/ and
       # completions/ in the same PR. Regenerate locally with
       # `cargo run --features gen --bin freshcrab-gen` and commit the result.
-      - uses: geckonia/shared-ci-actions/assets-drift@0bd108e0a7304fb5877eb2b58d2c0a04683d8e8b # v1.3.0
+      - uses: geckonia/shared-ci-actions/assets-drift@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
         env:
           RUSTFLAGS: -D warnings
         with:
