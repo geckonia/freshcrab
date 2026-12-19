@@ -1046,20 +1046,18 @@ pub fn scmsync_owner_repo(url: &str) -> Option<(String, String)> {
 /// classification and parsing, so the same URL spells the same
 /// owner/repo whichever form it arrives in — the library never
 /// sees a suffix, and a URL-valued suffix never masquerades as a
-/// scheme. An scp-like IPv6 literal fails closed the same way
-/// (gix-url splits at the first colon); git itself requires
+/// scheme. An scp-like IPv6 literal fails closed: git requires
 /// `ssh://` for IPv6, and OBS emits DNS hostnames.
 ///
-/// One form never reaches the library: a bare `devel:foo/foo`.
+/// A bare `devel:foo/foo` never reaches the library either.
 /// Git reads `devel` as a host there (`git ls-remote devel:foo/foo`
 /// fails resolving host `devel`), but an OBS scmsync URL spells a
 /// project that way, and the project name — colon included — is
 /// the owner. So a bare string whose first colon names neither a
 /// user (`@`), a dotted host, nor a bracketed host is a path, not
 /// `host:path`, and travels verbatim. That routing is the OBS domain
-/// rule, not URL
-/// parsing: everything with a scheme or a host goes through the
-/// library. A non-UTF-8 path fails closed.
+/// rule, not URL parsing: everything else with a scheme or a
+/// host goes through the library. A non-UTF-8 path fails closed.
 pub fn scmsync_path(url: &str) -> Option<Cow<'_, str>> {
     // A query or fragment never reaches classification or parsing:
     // `?` and `#` cannot appear in an OBS project or package name,
@@ -1070,6 +1068,18 @@ pub fn scmsync_path(url: &str) -> Option<Cow<'_, str>> {
     // to the library and misparses instead of staying the bare path
     // `devel:foo/foo.git`.
     let url = strip_url_suffix(url);
+    // A bracketed host without a scheme is scp-like IPv6, which
+    // git does not accept (ssh:// is required there). gix-url
+    // 0.41 parses some of these forms, so reject them here:
+    // coordinates from a form git refuses must fail closed.
+    if !url.contains("://")
+        && url
+            .split('/')
+            .next()
+            .is_some_and(|head| head.starts_with('[') || head.contains("@["))
+    {
+        return None;
+    }
     if is_bare_obs_path(url) {
         Some(Cow::Borrowed(url))
     } else {
@@ -1083,10 +1093,10 @@ pub fn scmsync_path(url: &str) -> Option<Cow<'_, str>> {
 /// host, nor a bracketed host, so the colon is project data
 /// (`devel:foo/foo`), not a `host:path` separator. A bracketed host
 /// literal is never a bare path: an OBS project name cannot contain
-/// `[`, so `[::1]:pool/foo` is a host coordinate — it goes to the
-/// library, which rejects scp-like IPv6 (git requires `ssh://`
-/// there) and parses the schemed form — instead of returning a
-/// host-prefixed owner.
+/// `[`, so `[::1]:pool/foo` is a host coordinate, never a bare
+/// path returning a host-prefixed owner. `scmsync_path` rejects
+/// the scp-like form (git requires `ssh://` there); the schemed
+/// form goes to the library.
 fn is_bare_obs_path(url: &str) -> bool {
     if url.contains("://") || url.starts_with('[') {
         return false;
@@ -2096,9 +2106,9 @@ mod tests {
             Some(("owner".to_string(), "repo".to_string()))
         );
         // A well-formed bracketed host is an endpoint, not a
-        // malformed one — even when the library rejects its path
-        // (scp-like IPv6 needs `ssh://`): the endpoint names the
-        // host, the coordinates fail closed.
+        // malformed one — even though scp-like IPv6 coordinates
+        // fail closed (git needs `ssh://`): the endpoint names
+        // the host.
         assert_eq!(
             scmsync_endpoint("git@[::1]:owner/repo"),
             ScmsyncEndpoint::Named("[::1]".to_string())
