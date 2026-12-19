@@ -118,9 +118,13 @@ API stays on the container's own loopback. A live
 run needs a finite
 observer budget (`token_cap` and/or `money_cap_micros` in the
 `observer:` section of the config) or the daemon refuses to start;
-see Run the daemon. The full credential set is in Credentials below
-(per-host `GITHUB_TOKEN_<HOST>` / `GITLAB_TOKEN_<HOST>`, the
-`GEECTL_OBS_*_<ALIAS>` per-instance variables, the provider key).
+see Run the daemon. The example passes the minimal set; the full
+credential set is in Credentials below (`GITLAB_TOKEN`, the
+`GEECTL_OBS_APIKEY` alternative, the Gitea token, the
+Bugzilla/Redmine/Jira source keys, the webhook URLs, per-host
+`GITHUB_TOKEN_<HOST>` / `GITLAB_TOKEN_<HOST>`, the
+`GEECTL_OBS_*_<ALIAS>` per-instance variables, the provider key) —
+pass each name the deployment uses with its own `-e`.
 The image is the same build as the worker
 image, so `agent: container_image` can point at the published image
 too.
@@ -1151,7 +1155,8 @@ through geectl's membership list, minus the `hygiene_projects`
 exclusion list in `config.yaml` (empty by default: nothing is
 excluded). On a lookup failure nothing is swept that run.
 The sweeps need OBS credentials
-(`GEECTL_OBS_USERNAME` / `GEECTL_OBS_PASSWORD`): the build results and the request
+(`GEECTL_OBS_USERNAME` / `GEECTL_OBS_PASSWORD`, or `GEECTL_OBS_APIKEY`):
+the build results and the request
 search are authenticated reads, and without them the run fails closed.
 The package list comes from geectl's authenticated read, so a project that
 is not visible to these credentials cannot be swept — the run fails instead of
@@ -1402,8 +1407,10 @@ podman run --rm --entrypoint sh localhost/freshcrab-worker:latest -c 'for tool i
 
 ## Credentials
 
-Secrets stay outside the image. OBS credentials and the GitHub
-and GitLab tokens are injected at run time:
+Secrets stay outside the image. The OBS and Gitea credentials,
+the GitHub and GitLab tokens, the Bugzilla/Redmine/Jira source
+keys, the webhook URLs and the agent provider key are injected
+at run time:
 
 - **In the container:** pass environment variables by name,
   e.g. `podman run --rm -e GEECTL_OBS_USERNAME -e GEECTL_OBS_PASSWORD freshcrab ...` with the values pre-exported.
@@ -1435,7 +1442,13 @@ podman run --rm -e GEECTL_OBS_APIKEY \
 
 A username/password pair works the same way (`GEECTL_OBS_USERNAME` /
 `GEECTL_OBS_PASSWORD`). The `_FILE` variants are host paths and are not
-passed into the container.
+passed into the container. Blank geectl credentials are rejected, not
+read as unconfigured: a blank `GEECTL_OBS_APIKEY` or alias variable
+fails resolution, and a blank username/password pair fails unless a
+real API key is set beside it — the key takes precedence and the
+pair is then never validated. The same precedence holds per alias:
+a blank alias pair beside a real alias API key is never validated,
+while a blank alias credential on its own is rejected.
 
 Logging excludes the values. Without them the run fails at startup as
 above, and any live filing attempt fails loudly.
@@ -1446,6 +1459,29 @@ forge registers inert and polls nothing; without the repo list the
 GitHub source does the same. A rejected token fails the poll for
 that forge with a fixed "token rejected" string and the other
 forges still poll.
+
+The Gitea token (`GEECTL_GITEA_TOKEN`, per-instance
+`GEECTL_GITEA_TOKEN_<ALIAS>`) is passed the same way. Unset, the
+Gitea arm reads unconfigured; set blank, geectl rejects it rather
+than reading it as unconfigured, and the daemon records a Gitea
+credential misconfiguration with that arm unscannable — there is
+no blank placeholder for it. The `_FILE` variants are host paths
+and are not passed into the container.
+
+Per-instance alias variables alone do not create an instance:
+aliases come from the geectl config file's `[instances]` table,
+read from `$XDG_CONFIG_HOME/geectl/config.toml` (or
+`~/.config/geectl/config.toml`). In the container, mount that
+file read-only and point `XDG_CONFIG_HOME` at its parent, e.g.
+`-v "$PWD/geectl:/etc/freshcrab/geectl:ro,z" -e
+XDG_CONFIG_HOME=/etc/freshcrab`; without it an alias's
+credentials are never enumerated and that instance is never
+polled.
+
+The source keys are `BUGZILLA_API_KEY`, `REDMINE_API_KEY` and the
+`JIRA_USER` / `JIRA_TOKEN` pair, passed the same way. Blank or
+unset reads as unconfigured: Bugzilla falls back to public reads,
+and a half-configured Jira pair reads as no credential.
 
 Host resolution and worker passthrough are different steps. On the host,
 the daemon resolves the default instance's credentials through the
@@ -1458,9 +1494,9 @@ instance's) and the provider key derived from the configured model
 (`<PROVIDER>_API_KEY`). No forge token passes: the worker task is an
 OBS package update, forge polling runs in the daemon, and the plan
 names no forge host a GitHub or GitLab token could be scoped to, so
-plain and per-host forge tokens stay in the daemon. The Gitea,
-Bugzilla, and Redmine tokens and the notification webhooks stay in
-the daemon the same way — including when the model prefix would
+plain and per-host forge tokens stay in the daemon. The Gitea
+token, the Bugzilla, Redmine and Jira source keys, and the
+notification webhooks stay in the daemon the same way — including when the model prefix would
 derive `BUGZILLA_API_KEY` or `REDMINE_API_KEY` as the provider key:
 those names are reserved, no provider key passes, and the agent
 fails at its first LLM call instead of running on a daemon
@@ -1473,8 +1509,10 @@ container.
 
 Notification webhooks are credentials too: pass the Discord and
 Slack webhook URLs with `-e` (`FRESHCRAB_DISCORD_WEBHOOK_URL`,
-`FRESHCRAB_SLACK_WEBHOOK_URL`). Only `https://` webhook URLs are
-accepted; any other value disables that channel with a warning.
+`FRESHCRAB_SLACK_WEBHOOK_URL`); blank or unset reads as
+unconfigured and that channel sends nothing. Only `https://`
+webhook URLs are accepted; any other non-blank value disables
+that channel with a warning.
 One URL per channel per deployment. All four review-queue events notify: the
 review-queue landing, the escalation, the cooldown expiry, and
 the hotfix arrival. Without either URL the run sends no

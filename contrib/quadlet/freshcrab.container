@@ -10,10 +10,13 @@
 # - the volumes are the daemon's: state (queue store), memory,
 #   toolstate, scratch — plus a tmpfs for cache and a read-only
 #   config volume;
-# - the secrets are scoped to the daemon's executor process only
-#   (see below). The skill's human-run `secrets` provisioning flow
-#   does not transfer: the operator creates the podman secrets (see
-#   README.md), and no secret is mounted into any worker sandbox.
+# - the secrets enter the daemon process as its environment; the
+#   live executor passes only the OBS and provider-key subset on
+#   to worker containers as environment (forge tokens stay
+#   daemon-only), and no secret is mounted as a file into any
+#   worker sandbox (see README.md).
+#   The skill's human-run `secrets` provisioning flow does not
+#   transfer: the operator creates the podman secrets.
 #   Podman keeps secrets unencrypted under the home directory
 #   (mode 0600), the same caveat as the skill's units.
 [Unit]
@@ -39,7 +42,10 @@ Pull=never
 # is this unit's choice, not the image's. The dashboard itself is
 # the freshcrab-ui unit, at http://127.0.0.1:8080.
 Network=host
-# Credentials for the daemon process only, as its environment:
+# Credentials entering the daemon process as its environment
+# (the executor passes only the OBS/provider subset to workers;
+# forge tokens, the Gitea token, source keys and webhook URLs
+# stay daemon-only):
 # the OBS login (GEECTL_OBS_USERNAME / GEECTL_OBS_PASSWORD) and
 # the Gitea token (GEECTL_GITEA_TOKEN) geectl reads, the source
 # keys (BUGZILLA_API_KEY, REDMINE_API_KEY, GITHUB_TOKEN,
@@ -48,7 +54,11 @@ Network=host
 # FRESHCRAB_SLACK_WEBHOOK_URL). A missing secret stops the unit
 # starting, so every secret below is created before the first
 # start; the optional source and webhook secrets may hold a
-# single space, which the daemon reads as unconfigured. The
+# single space, which the daemon reads as unconfigured. The OBS
+# pair may hold a single space when the API-key drop-in is set
+# (the key takes precedence, the pair is never validated); a
+# single-space Gitea token is recorded as a credential
+# misconfiguration, not as unconfigured. The
 # credential names the unit cannot list (the OBS API key
 # alternative, per-alias and per-host tokens, the provider key)
 # are added by drop-in; see README.md. No SSH key, no agent
@@ -72,8 +82,9 @@ Volume=freshcrab-scratch:/var/tmp
 Tmpfs=/var/cache/freshcrab:rw,mode=0700,U
 Volume=%h/.config/freshcrab:/etc/freshcrab:ro,Z
 # The queue store is named in the state volume, not left to the
-# relative default in the image workdir: the budget ledger, the
-# auth-breaker state and the comparison cache sit beside it and
+# relative default in the image workdir: the queue lock, the
+# budget ledger, the auth-breaker state, the comparison cache
+# and the Repology limiter/dump cache sit beside it and
 # persist with it. The review ruleset rides the config volume.
 Exec=--queue /var/lib/freshcrab/queue.json --review-ruleset /etc/freshcrab/review_ruleset.json daemon --config /etc/freshcrab/config.yaml
 

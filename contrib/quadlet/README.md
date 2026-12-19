@@ -47,20 +47,39 @@ published image.
 
 Create every podman secret the unit names before the first
 start: a missing secret stops the unit starting, and podman
-secrets cannot be empty. The secrets are scoped to the daemon
-process only (its environment); no secret is mounted into any
-worker sandbox.
+secrets cannot be empty. The secrets enter the daemon process
+as its environment. The live executor passes a subset on to
+worker containers as environment variables: the OBS login/API
+key (the plain names for the default instance, the selected
+instance's alias names for any other) and the agent provider
+key. The forge tokens (plain and per-host), the Gitea token,
+the Bugzilla, Redmine and Jira source keys, and the webhook
+URLs stay in the daemon process only — no forge token passes
+to a worker. No secret is mounted as a file into any worker
+sandbox.
 
-The OBS login and the Gitea token are required and must hold
-real values — geectl rejects a blank credential:
+The OBS login is required in one of its two forms. With a
+username/password pair, both secrets hold real values. With
+the `GEECTL_OBS_APIKEY` drop-in below instead, the key takes
+precedence and the pair is never validated, but the unit still
+names both secrets, so they are still created, each holding a
+single space. The Gitea token secret likewise always exists:
+a real token when the deployment uses Gitea, otherwise a
+single space — geectl rejects a blank token rather than
+reading it as unconfigured, so the daemon records a Gitea
+credential misconfiguration and that arm stays unscannable;
+no placeholder reads as no Gitea configured. The `${VAR:- }`
+form below creates the single-space placeholder automatically
+when the variable is unset or empty:
 
 ```sh
-printf '%s' "$GEECTL_OBS_USERNAME" | podman secret create freshcrab-geectl-obs-username -
-printf '%s' "$GEECTL_OBS_PASSWORD" | podman secret create freshcrab-geectl-obs-password -
-printf '%s' "$GEECTL_GITEA_TOKEN" | podman secret create freshcrab-gitea-token -
+printf '%s' "${GEECTL_OBS_USERNAME:- }" | podman secret create freshcrab-geectl-obs-username -
+printf '%s' "${GEECTL_OBS_PASSWORD:- }" | podman secret create freshcrab-geectl-obs-password -
+printf '%s' "${GEECTL_GITEA_TOKEN:- }" | podman secret create freshcrab-gitea-token -
 ```
 
-The source keys and the notification webhook URLs are optional:
+The forge tokens, the source keys and the notification webhook
+URLs are optional:
 the daemon reads a blank value as unconfigured, so an unused
 one is created holding a single space. The `${VAR:- }` form
 below does that automatically when the variable is unset or
@@ -102,13 +121,33 @@ Secret=freshcrab-github-token-ghe-example-com,type=env,target=GITHUB_TOKEN_GHE_E
 
 ```sh
 printf '%s' "$GEECTL_OBS_APIKEY" | podman secret create freshcrab-geectl-obs-apikey -
+printf '%s' "$GITHUB_TOKEN_GIT_EXAMPLE_COM" | podman secret create freshcrab-github-token-git-example-com -
 systemctl --user daemon-reload
 systemctl --user restart freshcrab.service
 ```
 
+Alias secrets alone do not create an instance: aliases come
+from the geectl config file's `[instances]` table (alias to
+URL), which the daemon reads from
+`$XDG_CONFIG_HOME/geectl/config.toml`. Put that file at
+`~/.config/freshcrab/geectl/config.toml` (it rides the config
+volume to `/etc/freshcrab/geectl/config.toml`) and name the
+config home in the same drop-in:
+
+```ini
+[Container]
+Environment=XDG_CONFIG_HOME=/etc/freshcrab
+```
+
+Without it, an alias's credentials are never enumerated and
+that instance is never polled.
+
 Only add a drop-in secret that holds a real value: a blank
 geectl credential (`GEECTL_OBS_APIKEY`, the alias variables) is
-rejected, not read as unconfigured. The `_FILE` credential
+rejected, not read as unconfigured — the one exception is a
+blank alias username/password pair beside a real alias API
+key, which is never validated, the same precedence as the
+plain names. The `_FILE` credential
 variants name host paths and are not used in the container;
 the secret is the file's content, delivered as the plain
 variable.
@@ -122,12 +161,12 @@ unencrypted under the home directory (mode 0600).
 
 | Volume | In the container | What it holds |
 |---|---|---|
-| `freshcrab-state` | `/var/lib/freshcrab` | the queue store (`/var/lib/freshcrab/queue.json`) and the state beside it: budget ledger, auth-breaker state, comparison cache |
+| `freshcrab-state` | `/var/lib/freshcrab` | the queue store (`/var/lib/freshcrab/queue.json`) and the state beside it: queue lock, budget ledger, auth-breaker state, comparison cache, Repology limiter/dump cache |
 | `freshcrab-memory` | `/var/lib/freshcrab/memory` | durable observer memory |
 | `freshcrab-toolstate` | `/var/lib/freshcrab/toolstate` | tool state (geectl working state) |
 | `freshcrab-scratch` | `/var/tmp` | scratch |
 | tmpfs | `/var/cache/freshcrab` | cache, gone on stop |
-| `%h/.config/freshcrab` (ro) | `/etc/freshcrab` | `config.yaml` and `review_ruleset.json` |
+| `%h/.config/freshcrab` (ro) | `/etc/freshcrab` | `config.yaml`, `review_ruleset.json`, and for instance aliases `geectl/config.toml` |
 
 The queue path is named in the unit's `Exec=` (and the image
 `CMD`), not left to the relative `queue.json` default in the
