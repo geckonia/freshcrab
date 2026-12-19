@@ -1403,8 +1403,9 @@ to the URL the daemon resolved, as an explicit
 
 Notification webhooks are credentials too: pass the Discord and
 Slack webhook URLs with `-e` (`FRESHCRAB_DISCORD_WEBHOOK_URL`,
-`FRESHCRAB_SLACK_WEBHOOK_URL`). One URL per channel per
-deployment. All four review-queue events notify: the
+`FRESHCRAB_SLACK_WEBHOOK_URL`). Only `https://` webhook URLs are
+accepted; any other value disables that channel with a warning.
+One URL per channel per deployment. All four review-queue events notify: the
 review-queue landing, the escalation, the cooldown expiry, and
 the hotfix arrival. Without either URL the run sends no
 notifications.

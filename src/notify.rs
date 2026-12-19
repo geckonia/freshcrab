@@ -26,7 +26,9 @@
 //! (`FRESHCRAB_DISCORD_WEBHOOK_URL`, `FRESHCRAB_SLACK_WEBHOOK_URL`),
 //! like all other credentials. One URL per channel per deployment;
 //! all events are on by default. No URL configured means no
-//! notifications on that channel.
+//! notifications on that channel. Only `https://` webhook URLs
+//! are accepted (the URL carries its secret in the path), and
+//! webhook sends never follow redirects.
 //!
 //! An event is recorded by `notify` and sent by `flush`, which the
 //! caller runs after the state change the event reports is saved:
@@ -1098,12 +1100,62 @@ pub struct Notifier {
     ui_base_url: Arc<Mutex<Option<String>>>,
 }
 
-/// A webhook URL as stored: trimmed, and empty (or whitespace-only)
-/// is unset. A stored URL with a leading or trailing space fails
-/// every send, so the trim happens here, once, instead of at every
-/// send site.
-fn clean_url(url: Option<String>) -> Option<String> {
-    url.map(|u| u.trim().to_string()).filter(|u| !u.is_empty())
+/// A webhook URL as stored: trimmed, empty (or whitespace-only)
+/// is unset, and only an `https://` URL with a host, no userinfo
+/// and no fragment is stored. The URL carries its secret in the
+/// path, so an `http://` value would send the secret (and the
+/// message) in clear text; a rejected value disables the channel
+/// with a warning naming the channel, never the URL. The trim
+/// happens here, once, instead of at every send site: a stored
+/// URL with a leading or trailing space fails every send.
+fn clean_url(url: Option<String>, channel: &str) -> Option<String> {
+    let url = url
+        .map(|u| u.trim().to_string())
+        .filter(|u| !u.is_empty())?;
+    if valid_webhook_url(&url) {
+        Some(url)
+    } else {
+        eprintln!(
+            "warning: {channel} webhook URL is not a valid https URL; {channel} notifications disabled"
+        );
+        None
+    }
+}
+
+/// Whether `url` may carry a webhook secret: `https://` spelled
+/// out (the parser alone would accept `https:host/path`), a host,
+/// no userinfo, no fragment, and no whitespace, control or
+/// backslash characters the parser would silently normalize away
+/// while the raw spelling is what gets sent.
+fn valid_webhook_url(url: &str) -> bool {
+    if url
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+    {
+        return false;
+    }
+    if !url.to_ascii_lowercase().starts_with("https://") {
+        return false;
+    }
+    // The raw authority must name the host itself: the parser
+    // collapses `https:///hook` to host `hook` and normalizes an
+    // empty userinfo away, while the raw spelling is what gets
+    // sent.
+    let authority = url["https://".len()..]
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    parsed.scheme() == "https"
+        && parsed.host_str().is_some_and(|host| !host.is_empty())
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.fragment().is_none()
 }
 
 /// Recover a poisoned mutex instead of aborting the run: a
@@ -1132,8 +1184,8 @@ impl Notifier {
     /// `FRESHCRAB_DRY_RUN`.
     pub fn from_env() -> Self {
         Notifier {
-            discord_url: clean_url(std::env::var(DISCORD_WEBHOOK_URL_ENV).ok()),
-            slack_url: clean_url(std::env::var(SLACK_WEBHOOK_URL_ENV).ok()),
+            discord_url: clean_url(std::env::var(DISCORD_WEBHOOK_URL_ENV).ok(), "discord"),
+            slack_url: clean_url(std::env::var(SLACK_WEBHOOK_URL_ENV).ok(), "slack"),
             client: Arc::new(UreqClient::new()),
             sent: Arc::new(Mutex::new(HashSet::new())),
             noted: Arc::new(Mutex::new(HashSet::new())),
@@ -1178,8 +1230,8 @@ impl Notifier {
         client: Arc<dyn HttpClient + Send + Sync>,
     ) -> Self {
         Notifier {
-            discord_url: clean_url(discord_url),
-            slack_url: clean_url(slack_url),
+            discord_url: clean_url(discord_url, "discord"),
+            slack_url: clean_url(slack_url, "slack"),
             client,
             sent: Arc::new(Mutex::new(HashSet::new())),
             noted: Arc::new(Mutex::new(HashSet::new())),
@@ -2398,6 +2450,62 @@ pub(crate) mod tests {
         let posted = client.posted();
         assert_eq!(posted.len(), 1);
         assert_eq!(posted[0].0, "https://discord.example/hook");
+    }
+
+    #[test]
+    fn notify_rejects_non_https_webhook_urls() {
+        // A webhook URL carries its secret in the path: an
+        // http:// value would send it (and the message) in
+        // clear text, so only https:// URLs are stored. A
+        // rejected value disables that channel; the other
+        // channel still sends.
+        let client = Arc::new(
+            FakeHttpClient::new()
+                .with_post("http://discord.example/hook", "")
+                .with_post("https://slack.example/hook", ""),
+        );
+        let notifier = Notifier::with_urls(
+            Some("http://discord.example/hook".to_string()),
+            Some("https://slack.example/hook".to_string()),
+            client.clone(),
+        );
+        assert!(notifier.enabled());
+        notifier.notify(&review_queue_item(test_item()));
+        notifier.flush(&live());
+        let posted = client.posted();
+        assert_eq!(posted.len(), 1);
+        assert_eq!(posted[0].0, "https://slack.example/hook");
+
+        for bad in [
+            "http://discord.example/hook",
+            "ftp://discord.example/hook",
+            "discord.example/hook",
+            "https://user:pass@discord.example/hook",
+            "https://discord.example/hook#fragment",
+            "https:///hook",
+            "https://@discord.example/hook",
+            "https:////discord.example/hook",
+            "https:discord.example/hook",
+            "https://discord.example:abc/hook",
+            "https://discord.example/ho ok",
+            "https://discord.example\\hook",
+        ] {
+            let notifier =
+                Notifier::with_urls(Some(bad.to_string()), None, Arc::new(FakeHttpClient::new()));
+            assert!(!notifier.enabled(), "{bad} must not be stored");
+        }
+        for good in [
+            "https://discord.example/hook?wait=true",
+            "HTTPS://discord.example/hook",
+            "https://discord.example:8443/hook",
+        ] {
+            let notifier = Notifier::with_urls(
+                Some(good.to_string()),
+                None,
+                Arc::new(FakeHttpClient::new()),
+            );
+            assert!(notifier.enabled(), "{good} must be stored");
+        }
     }
 
     #[test]
