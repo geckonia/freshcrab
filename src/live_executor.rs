@@ -588,6 +588,13 @@ pub trait ContainerInspector {
     /// path). An error leaves the entry parked: a container the
     /// daemon cannot kill must never be collected as dead.
     fn kill(&self, container_id: &str) -> Result<(), String>;
+    /// Force-kill (SIGKILL) a container that ignored the stop
+    /// signal, or whose lock is already stale. The default is
+    /// the plain kill; the production inspector overrides it
+    /// with `podman kill --signal KILL`.
+    fn kill_force(&self, container_id: &str) -> Result<(), String> {
+        self.kill(container_id)
+    }
 }
 
 /// Whether a podman failure means the container is gone,
@@ -634,19 +641,32 @@ impl ContainerInspector for PodmanInspector {
     }
 
     fn kill(&self, container_id: &str) -> Result<(), String> {
-        let output = std::process::Command::new("podman")
-            .args(["kill", container_id])
-            .output()
-            .map_err(|e| format!("cannot run podman kill (failed to start: {e})"))?;
-        if !output.status.success() {
-            return Err(format!(
-                "podman kill failed ({}): {}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr).trim()
-            ));
-        }
-        Ok(())
+        podman_kill(container_id, false)
     }
+
+    fn kill_force(&self, container_id: &str) -> Result<(), String> {
+        podman_kill(container_id, true)
+    }
+}
+
+fn podman_kill(container_id: &str, force: bool) -> Result<(), String> {
+    let mut args = vec!["kill"];
+    if force {
+        args.extend(["--signal", "KILL"]);
+    }
+    args.push(container_id);
+    let output = std::process::Command::new("podman")
+        .args(&args)
+        .output()
+        .map_err(|e| format!("cannot run podman kill (failed to start: {e})"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "podman kill failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(())
 }
 
 /// A stub inspector for tests that reclaim without spawning: no

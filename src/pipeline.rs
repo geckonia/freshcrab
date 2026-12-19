@@ -647,7 +647,7 @@ fn kill_reclaimable_spawns(
         if !running {
             continue;
         }
-        match inspector.kill(container) {
+        match inspector.kill_force(container) {
             Ok(()) => {}
             Err(e) if reports_missing_container(&e) => {
                 // Raced with the container exiting under `--rm`:
@@ -1169,7 +1169,7 @@ fn collect_runs(
                     (false, true) => "over max_run_secs",
                     (false, false) => unreachable!(),
                 };
-                match inspector.kill(container) {
+                match inspector.kill_force(container) {
                     Ok(()) => Some(format!("container still running: {why}")),
                     Err(e) => {
                         eprintln!(
@@ -21966,6 +21966,7 @@ pub(crate) mod tests {
     struct FakeInspector {
         states: std::cell::RefCell<HashMap<String, ContainerState>>,
         killed: std::cell::RefCell<Vec<String>>,
+        forced: std::cell::RefCell<Vec<String>>,
         inspect_err: std::cell::RefCell<Option<String>>,
         kill_err: std::cell::RefCell<Option<String>>,
     }
@@ -21975,6 +21976,7 @@ pub(crate) mod tests {
             FakeInspector {
                 states: std::cell::RefCell::new(HashMap::new()),
                 killed: std::cell::RefCell::new(Vec::new()),
+                forced: std::cell::RefCell::new(Vec::new()),
                 inspect_err: std::cell::RefCell::new(None),
                 kill_err: std::cell::RefCell::new(None),
             }
@@ -22014,6 +22016,11 @@ pub(crate) mod tests {
                 return Err(err.to_string());
             }
             Ok(())
+        }
+
+        fn kill_force(&self, container_id: &str) -> Result<(), String> {
+            self.forced.borrow_mut().push(container_id.to_string());
+            self.kill(container_id)
         }
     }
 
@@ -24723,6 +24730,82 @@ pub(crate) mod tests {
             Ok(())
         }
     }
+    #[test]
+    fn cancellation_escalates_accepted_term_to_force_kill_when_overdue() {
+        use crate::queue::CancelPhase;
+        let (dir, mut queue, dry, _) = crashed_setup("cancel-force-kill");
+        request_cancel(&mut queue, &dry);
+        let inspector = FakeInspector::new();
+        inspector.state("c1", ContainerState::Running);
+        let entry = queue.find("foo").unwrap().clone();
+        let phase = cancellation::inspect(
+            &mut queue,
+            &entry,
+            entry.spawn_record.as_ref().unwrap(),
+            &inspector,
+            &dry,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(phase, CancelPhase::Uncertain);
+        assert_eq!(inspector.killed.borrow().len(), 1);
+        // Not overdue: no escalation yet.
+        let entry = queue.find("foo").unwrap().clone();
+        cancellation::inspect(
+            &mut queue,
+            &entry,
+            entry.spawn_record.as_ref().unwrap(),
+            &inspector,
+            &dry,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(inspector.killed.borrow().len(), 1);
+        // Overdue and still running after the accepted TERM: force.
+        let entry = queue.find("foo").unwrap().clone();
+        let phase = cancellation::inspect(
+            &mut queue,
+            &entry,
+            entry.spawn_record.as_ref().unwrap(),
+            &inspector,
+            &dry,
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(phase, CancelPhase::Uncertain);
+        assert_eq!(inspector.killed.borrow().len(), 2);
+        // Still running after the accepted force kill: no repeat.
+        let entry = queue.find("foo").unwrap().clone();
+        cancellation::inspect(
+            &mut queue,
+            &entry,
+            entry.spawn_record.as_ref().unwrap(),
+            &inspector,
+            &dry,
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(inspector.killed.borrow().len(), 2);
+        inspector.state("c1", ContainerState::Exited { exit_code: 137 });
+        let entry = queue.find("foo").unwrap().clone();
+        let phase = cancellation::inspect(
+            &mut queue,
+            &entry,
+            entry.spawn_record.as_ref().unwrap(),
+            &inspector,
+            &dry,
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(phase, CancelPhase::Cancelled);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn cancellation_restart_distinguishes_kill_attempt_from_acknowledgement() {
         use crate::queue::CancelPhase;

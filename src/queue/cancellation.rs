@@ -40,6 +40,8 @@ pub(crate) enum KillProgress {
     Unsent,
     Attempting,
     Accepted,
+    ForceAttempting,
+    ForceAccepted,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
