@@ -496,7 +496,7 @@ fn post_apply(
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let body = apply.to_string();
-    write!(client, "POST /api/scope/apply HTTP/1.1\r\nX-Freshcrab-Scope: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+    write!(client, "POST /api/scope/apply HTTP/1.1\r\nHost: localhost\r\nX-Freshcrab-Scope: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
     handle_connection(
         &mut listener.accept().unwrap().0,
         state,
