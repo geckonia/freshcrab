@@ -6847,13 +6847,11 @@ struct PipelineGateSource<'h, 'o> {
     filing_alias: Option<String>,
 }
 
-/// The Basic username an OBS client authenticates as, if any:
-/// Bearer-only and anonymous clients name no login.
+/// The username an OBS client authenticates as, if any: Basic
+/// and Signature credentials carry one; Bearer-only and
+/// anonymous clients name no login.
 fn username_of_obs_client(client: &geectl::obs::ObsClient<'_>) -> Option<String> {
-    match client.credentials() {
-        geectl::auth::Credentials::Basic { username, .. } => Some(username.clone()),
-        _ => None,
-    }
+    client.credentials().username().map(str::to_string)
 }
 
 /// The maintained-packages lookup failed: a static message, so

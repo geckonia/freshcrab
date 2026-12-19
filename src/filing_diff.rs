@@ -673,6 +673,8 @@ mod tests {
             srcmd5: Some("a".repeat(32)),
             linkinfo: None,
             link_error: None,
+            link_present: false,
+            link_lsrcmd5: None,
             serviceinfo: None,
             entries: vec![SourceFile {
                 name: "foo.changes".into(),

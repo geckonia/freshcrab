@@ -2641,7 +2641,7 @@ mod tests {
     /// documented form), the per-host forge tokens, and the provider
     /// key form the spawner derives.
     fn documented_dynamic_names() -> Vec<String> {
-        let (username, password, _password_file, apikey, _apikey_file) =
+        let (username, password, _password_file, apikey, _apikey_file, ssh_key) =
             geectl::auth::obs_alias_vars("<alias>");
         let (gitea_token, _gitea_token_file) = geectl::auth::gitea_alias_vars("<alias>");
         let provider = crate::live_executor::provider_api_key_env("provider/model")
@@ -2649,9 +2649,11 @@ mod tests {
             .replace("PROVIDER", "<PROVIDER>");
         vec![
             geectl::auth::OBS_APIKEY_VAR.to_string(),
+            geectl::auth::OBS_SSH_KEY_VAR.to_string(),
             username,
             password,
             apikey,
+            ssh_key,
             gitea_token,
             format!("{}_<HOST>", crate::sources::github::TOKEN_ENV),
             format!("{}_<HOST>", crate::sources::gitlab::TOKEN_ENV),

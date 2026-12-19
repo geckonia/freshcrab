@@ -911,7 +911,8 @@ fn inspect(
     if source.srcmd5.as_deref() != Some(revision) {
         return None;
     }
-    let linked = source.linkinfo.is_some()
+    let linked = source.link_present
+        || source.linkinfo.is_some()
         || source.link_error.is_some()
         || source.entries.iter().any(|e| e.name == "_link");
     let expanded = if linked {
