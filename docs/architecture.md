@@ -1240,12 +1240,19 @@ live in the daemon alone, so the dashboard unit is secret-less.
   refused with 403 and logged. A non-loopback bind logs a warning
   at startup: neither surface has authentication, so anyone who
   can reach it can read the queue.
-  For `POST /api/update-check`, both hops reject a supplied
-  `Origin` unless it matches `http://` plus the loopback `Host`,
-  and a supplied `Sec-Fetch-Site` unless it is `same-origin`.
-  After validating the caller, the UI adds `Freshcrab-Update-Check: v1`.
-  The daemon requires exactly one such header, including from
-  direct clients, so older proxies cannot skip the UI checks.
+  For every mutation, both hops reject a supplied `Origin`
+  unless it matches `http://` plus the loopback `Host`, and a
+  supplied `Sec-Fetch-Site` unless it is `same-origin`; a
+  client with no `Origin` passes that gate and still faces
+  the loopback peer rule. Browser reads from a loopback peer
+  face the same origin rule, so a DNS-rebound site cannot
+  read state through the victim's browser; non-loopback reads
+  keep the unauthenticated behaviour above. After validating
+  the caller, the UI adds `Freshcrab-Update-Check: v1` for
+  update checks and the worker-control protocol header for
+  cancel/retry. The daemon requires exactly one such header
+  on each of those routes, including from direct clients, so
+  older proxies cannot skip the UI checks.
 - The notification link: with `ui_base_url` configured,
   notifications carry a second link line to the item's dashboard
   page after the forge link; unset means no UI line. The UI link

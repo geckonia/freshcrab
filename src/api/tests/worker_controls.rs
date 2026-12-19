@@ -142,7 +142,12 @@ fn worker_control_parse_refusals_are_audited_once_per_connection() {
         .filter(|l| l.contains("peer=") && l.contains("status="))
         .collect();
     assert_eq!(audit.len(), 14, "{stderr}");
-    for (group, action) in audit.as_chunks::<7>().0.iter().zip(["Cancel", "Retry"]) {
+    for (group, action) in audit
+        .as_chunks::<7>()
+        .0
+        .iter()
+        .zip(["/api/item/cancel", "/api/item/retry"])
+    {
         for line in &group[..6] {
             assert!(
                 line.contains(action) && line.ends_with("status=400") && !line.contains("package="),

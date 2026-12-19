@@ -1,7 +1,11 @@
 //! The standalone dashboard process: HTML rendering from the
 //! daemon's `GET /api/state`, `/api/*` proxied to the daemon.
 //! The proxy adds `Freshcrab-Update-Check: v1` only after
-//! validating the update-check caller.
+//! validating the update-check caller, and the worker-control
+//! protocol header only after validating a cancel/retry
+//! caller. The shared request parser rejects browser origins
+//! that are not this loopback UI on every mutation and on
+//! browser reads from a loopback peer.
 //!
 //! This process holds no credentials, no queue file, and no
 //! config file. The daemon is the only writer: mutations are
@@ -756,12 +760,7 @@ impl UiServer {
     fn proxy(&self, request: &HttpRequest, remote: Option<SocketAddr>) -> RawResponse {
         let worker_control =
             request.method == "POST" && freshcrab::api::is_worker_control(&request.path);
-        let mutation = worker_control
-            || (request.method == "POST"
-                && matches!(
-                    request.path.as_str(),
-                    "/api/priority" | "/api/decide" | "/api/review-decide" | "/api/update-check"
-                ));
+        let mutation = request.method == "POST" && freshcrab::api::is_mutation_path(&request.path);
         if mutation {
             let remote_str = remote
                 .map(|addr| addr.to_string())
@@ -891,7 +890,8 @@ pub fn serve(daemon: DaemonUrl, bind: &str, port: u16) -> std::io::Result<()> {
 
 fn handle_connection(stream: &mut TcpStream, server: &mut UiServer) {
     let deadline = Instant::now() + Duration::from_secs(CONNECTION_TIMEOUT_SECS);
-    let response = match read_request(&mut DeadlineReader::new(stream, deadline), deadline) {
+    let peer = stream.peer_addr().ok();
+    let response = match read_request(&mut DeadlineReader::new(stream, deadline), deadline, peer) {
         Ok(request) => server.handle(&request, stream.peer_addr().ok()),
         Err(ParseError::Oversized(target)) => RawResponse::from_response(
             &Response::payload_too_large(is_api_target(target.as_deref())),

@@ -29,10 +29,18 @@
 //! the daemon would see the UI process as a loopback peer for
 //! every browser and the rule would silently widen to anyone
 //! who can reach the UI bind. Audit lines log the peer each hop
-//! actually saw. For `POST /api/update-check`, both hops also
-//! reject foreign origins and any `Sec-Fetch-Site` other than
-//! `same-origin`. The UI adds `Freshcrab-Update-Check: v1` after
-//! validation; the daemon requires exactly one such header.
+//! actually saw. For every mutation (`POST /api/priority`,
+//! `/api/decide`, `/api/review-decide`, `/api/update-check`,
+//! `/api/item/cancel`, `/api/item/retry`), both hops also
+//! reject a browser `Origin` that is not this loopback UI and
+//! any `Sec-Fetch-Site` other than `same-origin`; a client
+//! with no `Origin` passes that gate. Browser reads from a
+//! loopback peer face the same origin rule. The UI adds
+//! `Freshcrab-Update-Check: v1` after validating an
+//! update-check caller and the worker-control protocol header
+//! after validating a cancel/retry caller; the daemon
+//! requires exactly one such header on each of those routes,
+//! so a proxy that omits either fails closed.
 //!
 //! DTO deserialization is not validation. The priority and decision handlers
 //! keep their parse rules (required fields present non-empty
