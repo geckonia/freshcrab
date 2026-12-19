@@ -29,7 +29,7 @@ use freshcrab::api::{
     utc_time,
 };
 use freshcrab::config::{Config, Priority};
-use freshcrab::daemon::{PollCounters, PollState};
+use freshcrab::daemon::{PollCounters, PollLatestOutcome, PollState};
 use freshcrab::forward::ForwardVerdict;
 use freshcrab::notify::submission_url;
 use freshcrab::queue::{day_key, now_unix};
@@ -38,7 +38,9 @@ use freshcrab::status::{
     credential_sources, escalated_entries, escalated_records, format_micros, held_filings,
     in_progress_entries, in_progress_records, orphaned_records, parked_records,
 };
-use freshcrab_api::{ConfigViewDto, EntryViewDto, StateDto, ToolMetricsDto, WorkerLogPageDto};
+use freshcrab_api::{
+    ConfigViewDto, EfficiencyMetricsDto, EntryViewDto, StateDto, ToolMetricsDto, WorkerLogPageDto,
+};
 
 /// The config rendering reads, rebuilt from the daemon's
 /// config view: defaults everywhere the view does not name a
@@ -85,6 +87,7 @@ pub fn dashboard_from_state(state: &StateDto) -> DashboardSnapshot {
         cycle: state.cycle.clone(),
         poll: state.poll.clone(),
         tool_metrics: state.tool_metrics.clone(),
+        efficiency_metrics: state.efficiency_metrics.clone(),
     }
 }
 
@@ -139,6 +142,7 @@ pub fn route_html(
                     &dashboard.cycle,
                     dashboard.poll.as_ref(),
                     &dashboard.tool_metrics,
+                    &dashboard.efficiency_metrics,
                 ),
             )
         }
@@ -296,6 +300,7 @@ pub fn render_dashboard(
     cycle: &CycleStatus,
     poll: Option<&PollState>,
     tool_metrics: &ToolMetricsDto,
+    efficiency_metrics: &EfficiencyMetricsDto,
 ) -> String {
     let tab = query.tab.unwrap_or("queue");
     let mut out = page_start(tab);
@@ -351,7 +356,13 @@ pub fn render_dashboard(
     }
     match tab {
         "budget" => out.push_str(&render_budget_panel(panel)),
-        "cycle" => out.push_str(&render_cycle(cycle, poll, panel, tool_metrics)),
+        "cycle" => out.push_str(&render_cycle(
+            cycle,
+            poll,
+            panel,
+            tool_metrics,
+            efficiency_metrics,
+        )),
         "held" => out.push_str(&render_held_section(snapshot)),
         "escalated" => out.push_str(&render_escalated_section(snapshot)),
         "in-progress" => out.push_str(&render_in_progress_at(snapshot, now_unix())),
@@ -410,6 +421,7 @@ fn render_cycle(
     poll: Option<&PollState>,
     panel: &BudgetPanel,
     tool_metrics: &ToolMetricsDto,
+    efficiency_metrics: &EfficiencyMetricsDto,
 ) -> String {
     let mut out = String::from("<h2>Cycle</h2><div id=\"cycle-state\">");
     // The daemon status, as-is: whether a cycle is running, when
@@ -453,17 +465,17 @@ fn render_cycle(
         Some(poll) => {
             let latest = &poll.latest;
             let at = escape_html(&format_cycle_time(&latest.at.to_string()));
-            match latest.outcome.as_str() {
-                "succeeded" => {
+            match latest.outcome {
+                PollLatestOutcome::Succeeded => {
                     out.push_str(&format!("<p>Last poll succeeded at {at}.</p>\n"));
                 }
-                "failed" => {
+                PollLatestOutcome::Failed => {
                     out.push_str(&format!(
                         "<p>Latest poll failed at {at}: {}.</p>\n",
                         escape_html(latest.reason.as_deref().unwrap_or("forge poll failed"))
                     ));
                 }
-                _ => {
+                PollLatestOutcome::Skipped => {
                     out.push_str(&format!(
                         "<p>Latest poll skipped at {at}: {}.</p>\n",
                         escape_html(latest.reason.as_deref().unwrap_or("skipped"))
@@ -475,7 +487,7 @@ fn render_cycle(
                     out.push_str(&poll_counters_line(
                         &success.counters,
                         success.at,
-                        latest.outcome == "succeeded",
+                        latest.outcome == PollLatestOutcome::Succeeded,
                     ));
                 }
                 None => {
@@ -490,6 +502,38 @@ fn render_cycle(
     out.push_str("</div>");
     out.push_str(&render_dispatch(panel));
     out.push_str(&render_tool_metrics(tool_metrics));
+    out.push_str(&render_efficiency_metrics(efficiency_metrics));
+    out
+}
+
+/// Stage timings as published: one row per stage, slowest
+/// total first, so the cycle's cost centres read top-down.
+/// In-memory only; the start stamp says since when.
+fn render_efficiency_metrics(metrics: &EfficiencyMetricsDto) -> String {
+    let mut out = String::from("<div id=\"efficiency-metrics\"><h2>Efficiency metrics</h2>\n");
+    if metrics.stages.is_empty() {
+        out.push_str("<p>No stage timings recorded yet.</p></div>\n");
+        return out;
+    }
+    out.push_str(&format!(
+        "<p>Cycle {} since {}.</p>\n<table>\n<thead><tr><th>Stage</th><th>Count</th><th>Average</th><th>Slowest</th><th>Last</th><th>Total</th></tr></thead>\n<tbody>\n",
+        metrics.cycle,
+        escape_html(&format_cycle_time(&metrics.started_unix.to_string()))
+    ));
+    let mut stages: Vec<_> = metrics.stages.iter().collect();
+    stages.sort_by(|a, b| b.1.total_ms.cmp(&a.1.total_ms).then_with(|| a.0.cmp(b.0)));
+    for (stage, stats) in stages {
+        out.push_str(&format!(
+            "<tr><th scope=\"row\">{}</th><td>{}</td><td>{} ms</td><td>{} ms</td><td>{} ms</td><td>{} ms</td></tr>\n",
+            escape_html(stage),
+            grouped_tokens(stats.count),
+            grouped_tokens(stats.avg_ms),
+            grouped_tokens(stats.max_ms),
+            grouped_tokens(stats.last_ms),
+            grouped_tokens(stats.total_ms),
+        ));
+    }
+    out.push_str("</tbody></table></div>\n");
     out
 }
 

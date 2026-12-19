@@ -53,6 +53,7 @@ fn state_response(api_version: u32, activity: bool) -> String {
         cycle: CycleStatus::default(),
         poll: None,
         tool_metrics: freshcrab::api_dto::ToolMetricsDto::default(),
+        efficiency_metrics: freshcrab::api_dto::EfficiencyMetricsDto::default(),
     };
     let mut dto = state_dto(
         &dashboard,

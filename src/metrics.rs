@@ -1,8 +1,8 @@
 //! Stage timings for the daemon pipeline: how long each step takes,
 //! recorded through one shared helper so the numbers are comparable
-//! across components and visible in one place: the daemon log,
-//! including the cycle summary line. (The dashboard and
-//! `/api/metrics` surfacing moves to #797.)
+//! across components and visible in one place: the daemon log
+//! (including the cycle summary line), the dashboard cycle tab,
+//! and `GET /api/metrics`.
 //!
 //! The daemon loop owns one [`Metrics`] (behind an `Arc`, passed
 //! into every cycle). Every pipeline stage times itself with [`Metrics::timer`],
@@ -33,6 +33,10 @@ use std::time::{Duration, Instant};
 /// budget gate and kill switch run before the timer starts, so a
 /// throttled or paused cycle records nothing.
 pub const STAGE_CYCLE: &str = "cycle";
+/// One daemon API request, from parsed request to routed
+/// response. Not a pipeline step: it never wins the slowest-step
+/// pick.
+pub const STAGE_API_REQUEST: &str = "api_request";
 /// Poll and ingest across all forges.
 pub const STAGE_POLL: &str = "poll";
 /// The pipeline pass (discovery, signals, classify, collect,
@@ -113,6 +117,7 @@ pub fn is_step_stage(stage: &str) -> bool {
         && stage != STAGE_DISPATCH
         && stage != STAGE_SPAWN_TO_COLLECT
         && stage != STAGE_WORKER_RUN
+        && stage != STAGE_API_REQUEST
 }
 
 /// The slowest pipeline step recorded in the current cycle, from
@@ -187,8 +192,7 @@ impl StageStats {
 }
 
 /// The whole store, as read through [`Metrics::snapshot`]: the
-/// dashboard and `/api/metrics` surfacing that will serve it
-/// moves to #797.
+/// dashboard cycle tab and `GET /api/metrics` serve it.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct MetricsSnapshot {
     /// Cycles started since this daemon (or run) started: the
@@ -357,7 +361,7 @@ impl Metrics {
     }
 
     /// The whole store, as a snapshot for readers (the dashboard
-    /// and `/api/metrics` surfacing moves to #797).
+    /// cycle tab and `GET /api/metrics`).
     pub fn snapshot(&self) -> MetricsSnapshot {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         MetricsSnapshot {

@@ -1306,13 +1306,44 @@ impl PollAttempt {
     pub fn succeeded(at: u64, summary: PollSummary) -> Self {
         Self::Succeeded { at, summary }
     }
+
+    /// The publishable form: counters extracted, the dispatch-
+    /// internal down set dropped, so cloning it inside the
+    /// publication RCU never clones the down set.
+    pub fn into_record(self) -> PollAttemptRecord {
+        match self {
+            PollAttempt::Succeeded { at, summary } => PollAttemptRecord::Succeeded {
+                at,
+                counters: PollCounters::from_summary(&summary),
+            },
+            PollAttempt::Failed { at, reason } => PollAttemptRecord::Failed { at, reason },
+            PollAttempt::Skipped { at, reason } => PollAttemptRecord::Skipped { at, reason },
+        }
+    }
+}
+
+/// A poll attempt reduced to what publication retains: scalar
+/// counters and fixed reason labels, cheap to clone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PollAttemptRecord {
+    Succeeded { at: u64, counters: PollCounters },
+    Failed { at: u64, reason: &'static str },
+    Skipped { at: u64, reason: &'static str },
+}
+
+/// The latest poll outcome, as published on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PollLatestOutcome {
+    Succeeded,
+    Failed,
+    Skipped,
 }
 
 /// The latest poll outcome, as published.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PollLatest {
-    /// `succeeded`, `failed`, or `skipped`.
-    pub outcome: String,
+    pub outcome: PollLatestOutcome,
     pub at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -1338,41 +1369,46 @@ pub struct PollState {
 
 impl PollState {
     pub fn from_attempt(attempt: PollAttempt) -> Self {
+        Self::from_record(attempt.into_record())
+    }
+
+    pub fn from_record(attempt: PollAttemptRecord) -> Self {
         let mut state = Self {
             latest: PollLatest {
-                outcome: String::new(),
+                outcome: PollLatestOutcome::Skipped,
                 at: 0,
                 reason: None,
             },
             last_success: None,
         };
-        state.record(attempt);
+        state.record_published(attempt);
         state
     }
 
     pub fn record(&mut self, attempt: PollAttempt) {
+        self.record_published(attempt.into_record());
+    }
+
+    pub fn record_published(&mut self, attempt: PollAttemptRecord) {
         match attempt {
-            PollAttempt::Succeeded { at, summary } => {
+            PollAttemptRecord::Succeeded { at, counters } => {
                 self.latest = PollLatest {
-                    outcome: "succeeded".to_string(),
+                    outcome: PollLatestOutcome::Succeeded,
                     at,
                     reason: None,
                 };
-                self.last_success = Some(PollSuccess {
-                    at,
-                    counters: PollCounters::from_summary(&summary),
-                });
+                self.last_success = Some(PollSuccess { at, counters });
             }
-            PollAttempt::Failed { at, reason } => {
+            PollAttemptRecord::Failed { at, reason } => {
                 self.latest = PollLatest {
-                    outcome: "failed".to_string(),
+                    outcome: PollLatestOutcome::Failed,
                     at,
                     reason: Some(reason.to_string()),
                 };
             }
-            PollAttempt::Skipped { at, reason } => {
+            PollAttemptRecord::Skipped { at, reason } => {
                 self.latest = PollLatest {
-                    outcome: "skipped".to_string(),
+                    outcome: PollLatestOutcome::Skipped,
                     at,
                     reason: Some(reason.to_string()),
                 };

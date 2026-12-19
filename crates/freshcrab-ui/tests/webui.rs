@@ -99,6 +99,7 @@ fn route_decide_published_test(
             cycle: published.cycle,
             poll: published.poll,
             tool_metrics: published.tool_metrics,
+            efficiency_metrics: published.efficiency_metrics,
         })
         .unwrap_or_else(|| dashboard_for(&canned_snapshot(), &canned_budget()));
     let panel = BudgetPanel::from_snapshots(&dashboard, config, None);
@@ -324,6 +325,7 @@ fn dashboard_for(snapshot: &QueueSnapshot, budget: &BudgetTake) -> DashboardSnap
         cycle: CycleStatus::default(),
         poll: None,
         tool_metrics: freshcrab::api_dto::ToolMetricsDto::default(),
+        efficiency_metrics: freshcrab::api_dto::EfficiencyMetricsDto::default(),
     }
 }
 
@@ -626,8 +628,50 @@ fn cycle_tab_renders_tool_metrics() {
         &CycleStatus::default(),
         None,
         &tool_metrics,
+        &freshcrab::api_dto::EfficiencyMetricsDto {
+            cycle: 3,
+            started_unix: 1_700_000_000,
+            cycle_started_unix: 1_700_000_600,
+            stages: std::collections::BTreeMap::from([
+                (
+                    "poll".to_string(),
+                    freshcrab::api_dto::StageStatsDto {
+                        count: 3,
+                        total_ms: 900,
+                        avg_ms: 300,
+                        max_ms: 500,
+                        min_ms: 100,
+                        last_ms: 300,
+                        last_unix: 1_700_000_600,
+                        cycle_max_ms: 300,
+                    },
+                ),
+                (
+                    "api_request".to_string(),
+                    freshcrab::api_dto::StageStatsDto {
+                        count: 10,
+                        total_ms: 50,
+                        avg_ms: 5,
+                        max_ms: 9,
+                        min_ms: 1,
+                        last_ms: 4,
+                        last_unix: 1_700_000_610,
+                        cycle_max_ms: 0,
+                    },
+                ),
+            ]),
+        },
     );
     assert!(html.contains("<div id=\"tool-metrics\"><h2>Tool metrics</h2>"));
+    assert!(html.contains("<div id=\"efficiency-metrics\"><h2>Efficiency metrics</h2>"));
+    assert!(html.contains("Cycle 3 since"));
+    // Slowest total first: poll (900 ms) before api_request (50 ms).
+    let poll_row = html.find(">poll</th>").expect("poll stage row");
+    let api_row = html
+        .find(">api_request</th>")
+        .expect("api_request stage row");
+    assert!(poll_row < api_row, "got: {html}");
+    assert!(html.contains("<td>300 ms</td>"), "got: {html}");
     for row in [
         "geectl HTTP requests</th><td>1,234</td>",
         "geectl HTTP retries</th><td>3</td>",
@@ -655,6 +699,7 @@ fn cycle_tab_renders_tool_metrics() {
         &CycleStatus::default(),
         None,
         &freshcrab::api_dto::ToolMetricsDto::default(),
+        &freshcrab::api_dto::EfficiencyMetricsDto::default(),
     );
     assert!(html.contains("rpmcrab</th><td>no metrics reported yet</td>"));
 }
@@ -675,6 +720,7 @@ fn expired_cooldown_renders_expired_not_a_dash() {
         &CycleStatus::default(),
         None,
         &freshcrab::api_dto::ToolMetricsDto::default(),
+        &freshcrab::api_dto::EfficiencyMetricsDto::default(),
     );
     assert!(
         html.contains("<dt>Cooldown</dt><dd>expired</dd>"),
@@ -712,6 +758,7 @@ fn dashboard_tabs_are_shareable_and_only_render_the_selected_section() {
             &CycleStatus::default(),
             None,
             &freshcrab::api_dto::ToolMetricsDto::default(),
+            &freshcrab::api_dto::EfficiencyMetricsDto::default(),
         );
         assert!(html.contains(text), "missing {text}");
         assert!(html.contains("Store-read snapshot:"));
@@ -799,6 +846,7 @@ fn dashboard_rows_with_the_same_updated_at_render_the_same_age() {
         &CycleStatus::default(),
         None,
         &freshcrab::api_dto::ToolMetricsDto::default(),
+        &freshcrab::api_dto::EfficiencyMetricsDto::default(),
     );
     let age_of = |handle: &str| -> String {
         let row = html
@@ -1073,6 +1121,7 @@ fn dashboard_suppresses_orphaned_section_on_unreadable_config() {
         &CycleStatus::default(),
         None,
         &freshcrab::api_dto::ToolMetricsDto::default(),
+        &freshcrab::api_dto::EfficiencyMetricsDto::default(),
     );
     assert!(
         html.contains("instance scan unavailable, orphaned state unknown"),
@@ -1094,6 +1143,7 @@ fn dashboard_suppresses_orphaned_section_on_unreadable_config() {
         &CycleStatus::default(),
         None,
         &freshcrab::api_dto::ToolMetricsDto::default(),
+        &freshcrab::api_dto::EfficiencyMetricsDto::default(),
     );
     assert!(
         html.contains("orphaned instance gone: 2 record(s)"),
@@ -1120,6 +1170,7 @@ fn dashboard_shows_kill_switch_unknown_on_unreadable_config() {
         &CycleStatus::default(),
         None,
         &freshcrab::api_dto::ToolMetricsDto::default(),
+        &freshcrab::api_dto::EfficiencyMetricsDto::default(),
     );
     assert!(html.contains("Kill switch state unknown"), "got: {html}");
     // Config fine and switch off: no note at all.
@@ -1133,6 +1184,7 @@ fn dashboard_shows_kill_switch_unknown_on_unreadable_config() {
         &CycleStatus::default(),
         None,
         &freshcrab::api_dto::ToolMetricsDto::default(),
+        &freshcrab::api_dto::EfficiencyMetricsDto::default(),
     );
     assert!(!html.contains("Kill switch"), "got: {html}");
 }
@@ -1154,6 +1206,7 @@ fn dashboard_shows_kill_switch_banner() {
         &CycleStatus::default(),
         None,
         &freshcrab::api_dto::ToolMetricsDto::default(),
+        &freshcrab::api_dto::EfficiencyMetricsDto::default(),
     );
     assert!(html.contains("Kill switch is ON"), "got: {html}");
     assert!(
@@ -1177,6 +1230,7 @@ fn dashboard_escapes_store_values() {
         &CycleStatus::default(),
         None,
         &freshcrab::api_dto::ToolMetricsDto::default(),
+        &freshcrab::api_dto::EfficiencyMetricsDto::default(),
     );
     assert!(html.contains("&lt;b&gt;evil&lt;/b&gt;"), "got: {html}");
     assert!(!html.contains("<b>evil</b>"), "got: {html}");
@@ -1283,6 +1337,7 @@ fn dashboard_browser() {
         &CycleStatus::default(),
         None,
         &freshcrab::api_dto::ToolMetricsDto::default(),
+        &freshcrab::api_dto::EfficiencyMetricsDto::default(),
     );
     std::fs::write(dir.path().join("index.html"), html).unwrap();
     let mut paged = canned_snapshot();
@@ -1545,6 +1600,7 @@ fn dashboard_shows_cycle_and_poll_status() {
         },
         Some(&poll),
         &freshcrab::api_dto::ToolMetricsDto::default(),
+        &freshcrab::api_dto::EfficiencyMetricsDto::default(),
     );
     let html = html.split("<script>").next().unwrap();
     assert!(html.contains("Cycle in progress since"), "got: {html}");
@@ -1571,6 +1627,7 @@ fn dashboard_shows_cycle_and_poll_status() {
         },
         Some(&poll),
         &freshcrab::api_dto::ToolMetricsDto::default(),
+        &freshcrab::api_dto::EfficiencyMetricsDto::default(),
     );
     let html = html.split("<script>").next().unwrap();
     assert!(html.contains("Cycle in progress"), "got: {html}");
@@ -1592,6 +1649,7 @@ fn dashboard_shows_cycle_and_poll_status() {
         },
         Some(&poll),
         &freshcrab::api_dto::ToolMetricsDto::default(),
+        &freshcrab::api_dto::EfficiencyMetricsDto::default(),
     );
     let html = html.split("<script>").next().unwrap();
     assert!(html.contains("Cycle in progress since"), "got: {html}");
@@ -1609,6 +1667,7 @@ fn dashboard_shows_cycle_and_poll_status() {
         &CycleStatus::default(),
         None,
         &freshcrab::api_dto::ToolMetricsDto::default(),
+        &freshcrab::api_dto::EfficiencyMetricsDto::default(),
     );
     let html = html.split("<script>").next().unwrap();
     assert!(html.contains("No cycle completed yet."), "got: {html}");
@@ -1643,6 +1702,7 @@ fn dashboard_shows_cycle_and_poll_status() {
             },
             Some(&retained),
             &freshcrab::api_dto::ToolMetricsDto::default(),
+            &freshcrab::api_dto::EfficiencyMetricsDto::default(),
         );
         let html = html.split("<script>").next().unwrap();
         assert!(
@@ -1897,6 +1957,7 @@ fn huge_page_number_does_not_panic_and_renders_empty() {
         &CycleStatus::default(),
         None,
         &freshcrab::api_dto::ToolMetricsDto::default(),
+        &freshcrab::api_dto::EfficiencyMetricsDto::default(),
     );
     assert!(
         html.contains("Page 99 is past the end of the list"),
