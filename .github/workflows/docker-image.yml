@@ -126,6 +126,7 @@ jobs:
             Cargo.toml
             crates/freshcrab-api/Cargo.toml
             crates/freshcrab-ui/Cargo.toml
+          require-main-tip: true
           token: ${{ github.token }}
           repository: ${{ github.repository }}
           sha: ${{ github.sha }}
