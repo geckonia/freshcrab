@@ -458,7 +458,7 @@ dependencies = [
  "clap_mangen",
  "fs2",
  "geectl",
- "gix-url 0.31.0",
+ "gix-url",
  "html5ever",
  "libc",
  "md5",
@@ -522,7 +522,7 @@ dependencies = [
  "clap",
  "encoding_rs",
  "fs2",
- "gix-url 0.41.0",
+ "gix-url",
  "html2text",
  "libc",
  "log",
@@ -597,28 +597,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "gix-features"
-version = "0.42.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "56f4399af6ec4fd9db84dd4cf9656c5c785ab492ab40a7c27ea92b4241923fed"
-dependencies = [
- "gix-trace 0.1.21",
- "libc",
-]
-
-[[package]]
-name = "gix-path"
-version = "0.10.22"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7cb06c3e4f8eed6e24fd915fa93145e28a511f4ea0e768bae16673e05ed3f366"
-dependencies = [
- "bstr",
- "gix-trace 0.1.21",
- "gix-validate 0.10.1",
- "thiserror",
-]
-
-[[package]]
 name = "gix-path"
 version = "0.14.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -626,16 +604,10 @@ checksum = "615e3ff75800c67022ec8065b67e0846420a88c5f484e6c4fd81c78472e4c77a"
 dependencies = [
  "bstr",
  "gix-error",
- "gix-trace 0.3.2",
- "gix-validate 0.13.2",
+ "gix-trace",
+ "gix-validate",
  "winreg",
 ]
-
-[[package]]
-name = "gix-trace"
-version = "0.1.21"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "be3eb81d9dc914335923e50d52829c551feefd6a72d176c4130c546b67a60814"
 
 [[package]]
 name = "gix-trace"
@@ -645,27 +617,13 @@ checksum = "1c96f84d731a96780e6a7ad5ee70b4ecc398499946b62617945fbaeb6ab878f8"
 
 [[package]]
 name = "gix-url"
-version = "0.31.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "42a1ad0b04a5718b5cb233e6888e52a9b627846296161d81dcc5eb9203ec84b8"
-dependencies = [
- "bstr",
- "gix-features",
- "gix-path 0.10.22",
- "percent-encoding",
- "thiserror",
- "url",
-]
-
-[[package]]
-name = "gix-url"
 version = "0.41.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c70991bc97388e98cba88fe98adb270fbd9bd1724c68836e58556d593829197"
 dependencies = [
  "bstr",
  "gix-error",
- "gix-path 0.14.2",
+ "gix-path",
  "gix-utils",
  "percent-encoding",
 ]
@@ -680,16 +638,6 @@ dependencies = [
  "fastrand",
  "getrandom 0.4.4",
  "unicode-normalization",
-]
-
-[[package]]
-name = "gix-validate"
-version = "0.10.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b1e63a5b516e970a594f870ed4571a8fdcb8a344e7bd407a20db8bd61dbfde4"
-dependencies = [
- "bstr",
- "thiserror",
 ]
 
 [[package]]
