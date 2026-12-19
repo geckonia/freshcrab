@@ -2218,11 +2218,10 @@ fn record_run_metrics(
 
 // Atomic replacement changes the inode. Bind to the configured destination, never a queue-supplied path.
 fn check_collection_ledger(observer: &Observer, key: &str) -> Result<(), String> {
-    let fingerprint = observer.ledger_fingerprint()?;
-    if key
-        .split_once(':')
-        .is_none_or(|(bound, _)| bound != fingerprint)
-    {
+    let Some((bound, _)) = key.split_once(':') else {
+        return Err("pending collection requires the original budget ledger".into());
+    };
+    if !observer.ledger_matches(bound)? {
         return Err("pending collection requires the original budget ledger".into());
     }
     Ok(())
