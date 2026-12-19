@@ -104,13 +104,9 @@ struct PollAttempt {
     checked_at: u64,
     incomplete: bool,
     // Job cursor after this inspection; a discarded inspection has no
-    // observation to carry it.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    next_job: usize,
-}
-
-fn is_zero(value: &usize) -> bool {
-    *value == 0
+    // observation to carry it. Missing in legacy records: unknown, not zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    next_job: Option<usize>,
 }
 
 // The cursor of the newest inspection for this run and revision, whether
@@ -127,7 +123,7 @@ fn job_cursor(
     let discarded = submission
         .filter(|marker| marker.run_id == run_id && marker.revision == revision)
         .and_then(|marker| marker.discarded_poll)
-        .map(|poll| (Some(poll.checked_at), poll.next_job));
+        .and_then(|poll| poll.next_job.map(|cursor| (Some(poll.checked_at), cursor)));
     match (published, discarded) {
         (Some((at, cursor)), Some((discarded_at, discarded_cursor))) => {
             if discarded_at > at {
@@ -1463,7 +1459,7 @@ fn refresh_with_clock(
                 stale.last_poll = Some(PollAttempt {
                     checked_at: now,
                     incomplete: true,
-                    next_job: inspection.next_job,
+                    next_job: Some(inspection.next_job),
                 });
                 updates.push((entry, stale));
                 continue;
@@ -1482,7 +1478,7 @@ fn refresh_with_clock(
                         incomplete: inspection.incomplete
                             || rows.is_empty()
                             || Targets::from(rows).incomplete,
-                        next_job: inspection.next_job,
+                        next_job: Some(inspection.next_job),
                     });
                     marker_changed |= latest
                         .accept_marker(&mut lock_queue(queue), &entry, false, discarded)
@@ -1507,7 +1503,7 @@ fn refresh_with_clock(
             inspected.last_poll = Some(PollAttempt {
                 checked_at: now,
                 incomplete,
-                next_job: inspection.next_job,
+                next_job: Some(inspection.next_job),
             });
             inspected.next_job = inspection.next_job;
             if latest.is_marker() {
@@ -2202,6 +2198,165 @@ mod tests {
         refresh(&q, 636, &down, |_, _, _| {
             panic!("worker report needs no poll")
         });
+        assert_eq!(reload_build(&q).next_job, 1);
+    }
+
+    #[test]
+    fn legacy_discarded_poll_without_cursor_preserves_published_cursor() {
+        // Missing next_job is unknown; an explicit zero is a real reset.
+        for (discarded, expected) in [(None, 4), (Some(0), 0)] {
+            let dir = test_tempdir().unwrap();
+            let mut queue = tmp_queue(dir.path());
+            let spawn = add(&mut queue, dir.path(), "public", "https://api.opensuse.org");
+            let q = Mutex::new(queue);
+            let down = DownSet::default();
+            // Published inspection leaves the cursor at 4.
+            let clock = std::cell::Cell::new(120);
+            refresh_with_clock(
+                &q,
+                || clock.get(),
+                &down,
+                |_, _, _, inspection| {
+                    inspection.next_job = 4;
+                    clock.set(130);
+                    Some(rows(&["unknown", "unknown", "unknown", "unknown"]))
+                },
+            );
+            assert_eq!(reload_build(&q).next_job, 4);
+            // A newer discarded poll, as stored before the cursor existed
+            // (or with an explicit zero), survives a reload.
+            {
+                let mut queue = lock_queue(&q);
+                queue.save(&live()).unwrap();
+                let path = dir.path().join("queue.json");
+                let mut value: serde_json::Value =
+                    serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                let mut poll = serde_json::json!({"checked_at": 200, "incomplete": false});
+                if let Some(cursor) = discarded {
+                    poll["next_job"] = cursor.into();
+                }
+                value["entries"][0]["obs_submission"] = serde_json::json!({
+                    "run_id": spawn.run_id,
+                    "revision": "a".repeat(32),
+                    "at": 140,
+                    "discarded_poll": poll,
+                });
+                fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+                queue.load().unwrap();
+                let stored = queue.entries()[0]
+                    .obs_submission
+                    .as_ref()
+                    .unwrap()
+                    .discarded_poll
+                    .unwrap();
+                assert_eq!(stored.next_job, discarded);
+                // A genuine zero serializes explicitly; unknown stays absent.
+                let serialized = serde_json::to_value(stored).unwrap();
+                assert_eq!(
+                    serialized.get("next_job"),
+                    discarded.map(Into::into).as_ref()
+                );
+            }
+            // A later worker report keeps the winning cursor.
+            write(&spawn, 210, 'a', Some(rows(&["succeeded"])));
+            refresh(&q, 211, &down, |_, _, _| {
+                panic!("worker report needs no poll")
+            });
+            assert_eq!(reload_build(&q).next_job, expected, "{discarded:?}");
+            // The next inspection resumes from it after cooldown.
+            write(&spawn, 220, 'a', None);
+            refresh_with_clock(
+                &q,
+                || 300,
+                &down,
+                |_, _, _, inspection| {
+                    assert_eq!(inspection.next_job, expected, "{discarded:?}");
+                    inspection.next_job = 1;
+                    Some(rows(&["failed"]))
+                },
+            );
+            assert_eq!(reload_build(&q).next_job, 1, "{discarded:?}");
+        }
+    }
+
+    #[test]
+    fn different_run_same_revision_carries_neither_cursor() {
+        let dir = test_tempdir().unwrap();
+        let mut queue = tmp_queue(dir.path());
+        let spawn = add(&mut queue, dir.path(), "public", "https://api.opensuse.org");
+        let q = Mutex::new(queue);
+        let down = DownSet::default();
+        // Published inspection for the old run leaves the cursor at 4.
+        let clock = std::cell::Cell::new(120);
+        refresh_with_clock(
+            &q,
+            || clock.get(),
+            &down,
+            |_, _, _, inspection| {
+                inspection.next_job = 4;
+                clock.set(130);
+                Some(rows(&["unknown", "unknown", "unknown", "unknown"]))
+            },
+        );
+        let published = reload_build(&q);
+        assert_eq!(published.next_job, 4);
+        // A new run for the same revision, with the old run's published
+        // observation and a discarded cursor of 2 still on the entry.
+        let mut next = spawn.clone();
+        next.run_id = "next".into();
+        {
+            let mut queue = lock_queue(&q);
+            queue
+                .clear_spawn_for("factory-name", "public", &live())
+                .unwrap();
+            queue
+                .record_spawn_for("factory-name", "public", next.clone(), &live())
+                .unwrap();
+            let entry = queue.entries()[0].clone();
+            queue.publish_obs_build(&entry, published);
+            let entry = queue.entries()[0].clone();
+            let report = Report {
+                run_id: spawn.run_id.clone(),
+                instance: "public".into(),
+                project: "home:me:branches:foo".into(),
+                package: "renamed".into(),
+                revision: "a".repeat(32),
+                observed_at: 190,
+                rows: None,
+                incomplete: false,
+            };
+            report
+                .accept_marker(
+                    &mut queue,
+                    &entry,
+                    false,
+                    Some(PollAttempt {
+                        checked_at: 200,
+                        incomplete: false,
+                        next_job: Some(2),
+                    }),
+                )
+                .unwrap();
+        }
+        // The worker sample starts at zero, not 4 or 2.
+        write(&next, 210, 'a', Some(rows(&["succeeded"])));
+        refresh(&q, 211, &down, |_, _, _| {
+            panic!("worker report needs no poll")
+        });
+        let b = reload_build(&q);
+        assert_eq!((b.run_id.as_str(), b.next_job), ("next", 0));
+        // So does the next inspection.
+        write(&next, 220, 'a', None);
+        refresh_with_clock(
+            &q,
+            || 221,
+            &down,
+            |_, _, _, inspection| {
+                assert_eq!(inspection.next_job, 0);
+                inspection.next_job = 1;
+                Some(rows(&["failed"]))
+            },
+        );
         assert_eq!(reload_build(&q).next_job, 1);
     }
 
