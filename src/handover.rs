@@ -15,7 +15,9 @@
 //! wrote since, and the watcher marks a `revoked` run with a
 //! completion file `completed` instead of dropping it.
 
-use crate::atomic::{atomic_write, atomic_write_if_unchanged, hash_bytes, is_symlink_loop};
+use crate::atomic::{
+    atomic_write_if_unchanged_private, atomic_write_private, hash_bytes, is_symlink_loop,
+};
 use crate::config::{AgentBackend, AgentSettings};
 use crate::dry_run::DryRun;
 use crate::live_executor::{MAX_COMPLETION_FILE_BYTES, WorkdirReadError, read_workdir_file};
@@ -432,7 +434,7 @@ pub fn write_review_handover(
         format!("cannot serialize review handover for {reference} ({instance}): {e}")
     })?;
     let path = dir.join(name);
-    atomic_write(&path, &text)?;
+    atomic_write_private(&path, &text)?;
     Ok(path)
 }
 
@@ -2294,7 +2296,7 @@ impl UpdateExecutor for HandoverExecutor {
         };
         let text = serde_json::to_string_pretty(&file)
             .map_err(|e| format!("cannot serialize handover file for {run_id}: {e}"))?;
-        atomic_write(&handover_path, &text)?;
+        atomic_write_private(&handover_path, &text)?;
         // The spawn record names the backend that owns the run:
         // collect routes on it, and the down-check reads it.
         let spawn = match self.backend {
@@ -2594,7 +2596,7 @@ fn read_live_handover(path: &Path) -> Result<(PathBuf, String), (PathBuf, std::i
 
 /// Write `revoked` into the handover file at `path`: the
 /// reclaim signal to the watcher, which closes the worker on
-/// sight. The write is atomic (the same `atomic_write` the
+/// sight. The write is atomic (the same private atomic write the
 /// writer uses), preserves every other field, and sets the state
 /// to `revoked` alongside the reason. A file still `requested`
 /// at its recorded path was never claimed, so no worker exists
@@ -3013,7 +3015,7 @@ fn revoke_fresh_file(
             ))
         })?
     };
-    let written = classify_guard_error(atomic_write_if_unchanged(
+    let written = classify_guard_error(atomic_write_if_unchanged_private(
         &fresh.live,
         &new_text,
         fresh.mtime,
@@ -3869,7 +3871,7 @@ fn write_collected_mark(
     file.state = HANDOVER_STATE_COLLECTED.to_string();
     let new_text = serde_json::to_string_pretty(&file)
         .map_err(|e| format!("cannot serialize handover file {}: {e}", live.display()))?;
-    match atomic_write_if_unchanged(
+    match atomic_write_if_unchanged_private(
         live,
         &new_text,
         mtime,

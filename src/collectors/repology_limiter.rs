@@ -127,7 +127,7 @@ fn read_counter(dir: &Path) -> Result<Option<CounterFile>, HttpError> {
         .map_err(|e| HttpError::RateLimited(format!("repology daily count is malformed: {e}")))
 }
 
-/// Persist the counter atomically via the shared `atomic_write`:
+/// Persist the counter atomically via the shared private atomic write:
 /// a unique tmp file, fsync, rename over the target. A failure
 /// here fails the reservation — the caller must not count a
 /// request it could not save.
@@ -135,7 +135,7 @@ fn write_counter(dir: &Path, counter: &CounterFile) -> Result<(), HttpError> {
     let body = serde_json::to_string(counter).map_err(|e| {
         HttpError::RateLimited(format!("repology daily count could not be saved: {e}"))
     })?;
-    crate::atomic::atomic_write(&dir.join(COUNTER_FILE), &body).map_err(|e| {
+    crate::atomic::atomic_write_private(&dir.join(COUNTER_FILE), &body).map_err(|e| {
         HttpError::RateLimited(format!("repology daily count could not be saved: {e}"))
     })
 }

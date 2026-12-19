@@ -12540,7 +12540,7 @@ fn dispatch_review_handovers_with_guard_hook(
         // replacement/publication it guards with the queue
         // writer guard (`<queue>.guard.lock`): the CLI's
         // guarded save takes the same guard inside
-        // `atomic_write_if_unchanged`, so a CLI save cannot
+        // the guarded private atomic write, so a CLI save cannot
         // land between the final check and the publication
         // below — it lands either before the check (seen
         // here, so the record defers) or after the write
