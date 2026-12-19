@@ -45,6 +45,12 @@ jobs:
       # parser regression fails fast instead of after the Rust suite.
       - name: Run the Pico CSS freshness check tests
         run: python3 scripts/check-pico-version-test.py
+      # The branch-lease test is shell, not Rust: its tests run
+      # here too - before the toolchain install - so a lease
+      # regression in the automation workflows fails fast
+      # instead of after the Rust suite.
+      - name: Run the automation branch-lease tests
+        run: bash .github/workflows/branch-lease-test.sh
       # The tool-pin check/bump script is Python, not Rust: its
       # tests run here too - before the toolchain install - so a
       # pin-bump regression fails fast instead of after the Rust

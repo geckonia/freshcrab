@@ -50,7 +50,7 @@ jobs:
       - name: Check default branch is set
         run: |
           if [ -z "${DEFAULT_BRANCH:-}" ]; then
-            echo "::error::github.event.repository.default_branch is empty; cannot pin the checkout to the default branch." >&2
+            echo "::error::github.event.repository.default_branch is empty; cannot reset to the default branch." >&2
             exit 1
           fi
       # The shared pat-check action probes the PAT (liveness, push
@@ -92,6 +92,7 @@ jobs:
           # else is a real failure that must not read as "absent".
           rc=0
           reused=0
+          verified_sha=""
           git ls-remote --exit-code --heads origin "${branch}" >/dev/null || rc=$?
           case "${rc}" in
             0)
@@ -104,6 +105,14 @@ jobs:
               fi
               others=$(grep -v -e '^Dockerfile$' -e '^contrib/quadlet/Containerfile$' /tmp/changed.txt || true)
               if [ -n "${others}" ]; then echo "branch ${branch} carries non-pin changes; refusing to reuse it (delete ${branch} to re-create it)" >&2; exit 1; fi
+              # Remember the exact SHA whose diff was just
+              # verified: the registry lookups below take time,
+              # and a push landing meanwhile was never checked.
+              # The update and the no-op delete both lease
+              # against this SHA, so a concurrent push fails
+              # closed instead of being overwritten or deleted
+              # unchecked.
+              verified_sha=$(git rev-parse HEAD)
               git reset --hard "origin/${DEFAULT_BRANCH}"
               ;;
             2)
@@ -131,7 +140,7 @@ jobs:
             if [ "${reused}" = "1" ]; then
               # The reused branch holds a stale bump and its PR is
               # moot now: deleting the branch closes the PR with it.
-              git push origin --delete "${branch}"
+              git push --force-with-lease="refs/heads/${branch}:${verified_sha}" origin --delete "${branch}"
               echo "deleted stale branch ${branch} (its PR closes with it)"
             fi
             exit 0
@@ -139,7 +148,7 @@ jobs:
           git add Dockerfile contrib/quadlet/Containerfile
           git commit -m "chore(deps): bump worker tool pins"
           if [ "${reused}" = "1" ]; then
-            git push --force-with-lease origin "${branch}"
+            git push --force-with-lease="refs/heads/${branch}:${verified_sha}" origin "${branch}"
           else
             # Lease creation against absence (zero OID): if the
             # branch appeared remotely meanwhile, the push fails
