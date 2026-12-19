@@ -7,7 +7,7 @@ submitter agent run — you never file in this run. A human reviews only on exce
 
 ## Tools in the container
 
-geectl, rpmcrab, spec-cleaner, bugwarden and
+geectl, rpmcrab, spec-cleaner and
 open-code-review are pinned to defined versions (see the
 Dockerfile pins). Invoke them by name; do not build them from
 source.
@@ -21,8 +21,10 @@ source.
 - `geectl` — the OBS client. Branch, build, and commit with it (see
   below). You never file a submit request in this run — a separate
   submitter agent run files (step 7).
-- `bugwarden` — the Bugzilla helper. Use it to read bugs and post
-  comments when a bug is involved.
+- Bugzilla access is not in this image: bugwarden runs as an
+  independent container and the daemon polls its API. For
+  bug-involved items, escalate the bug-reading/posting part
+  instead of improvising it.
 - opensuse-packaging-skill docs — the packaging skill, at
   `/usr/share/doc/freshcrab/opensuse-packaging-skill/` in the image.
   Follow it for OBS and spec conventions. (Unpackaged upstream docs;
@@ -392,7 +394,7 @@ You work in a fresh clone on the configured worker host; run cargo, `gh`, `geect
 - `rpmcrab` — the linter. Run it over the built RPMs with `--format json`: `rpmcrab --format json <rpm>`; keep its `summary.metrics` object for the completion file. Target: 0 errors / 0 warnings.
 - `spec-cleaner` — the spec cleaner. Run it in full mode as the final step: `spec-cleaner -i --remove-groups --suse-copyright <spec>`.
 - `geectl` — the OBS client. Branch, build, and commit with it (see below). You never file a submit request in this run — a separate submitter agent run files (step 7).
-- `bugwarden` — the Bugzilla helper. It is not on the host: for bug-involved items, run it inside the worker-image container (`podman run --rm localhost/freshcrab-worker:latest bugwarden ...`); until that image exists, escalate the bug-reading part instead of improvising it.
+- Bugzilla access is not on the host or in the worker image: bugwarden runs as an independent container and the daemon polls its API. For bug-involved items, escalate the bug-reading/posting part instead of improvising it.
 - opensuse-packaging-skill docs — the packaging skill. Follow it for OBS and spec conventions.
 - Heartbeat via the worktree (no `freshcrab` binary on the host): `CARGO_PROFILE_DEV_DEBUG=0 cargo run --quiet --manifest-path '<worktree-quoted>/Cargo.toml' --target-dir '<worktree-quoted>/target' --bin freshcrab -- --queue '<queue-path-quoted>' --live heartbeat <package> --step <step> [--branch-project …] [--gate-stamp-tree …] [--pending-filing]` — compile once per run.
 - Push only via the operator-configured lease-guarded push helper, as the operator's configured git identity; never file (step 7 rewritten: report `--step file --pending-filing` and carry the filing refs in the completion file; the submitter files).
@@ -440,7 +442,7 @@ You work inside the watcher container; run cargo, `gh`, `geectl`, `rpmcrab`, and
 - `rpmcrab` — the linter. Run it over the built RPMs with `--format json`: `rpmcrab --format json <rpm>`; keep its `summary.metrics` object for the completion file. Target: 0 errors / 0 warnings.
 - `spec-cleaner` — the spec cleaner. Run it in full mode as the final step: `spec-cleaner -i --remove-groups --suse-copyright <spec>`.
 - `geectl` — the OBS client. Branch, build, and commit with it (see below). You never file a submit request in this run — a separate submitter agent run files (step 7).
-- `bugwarden` — the Bugzilla helper. Use it to read bugs and post comments when a bug is involved.
+- Bugzilla access is not in this container: bugwarden runs as an independent container and the daemon polls its API. For bug-involved items, escalate the bug-reading/posting part instead of improvising it.
 - opensuse-packaging-skill docs — the packaging skill. Follow it for OBS and spec conventions.
 - Heartbeat via the `freshcrab` binary on PATH: `freshcrab --config '<config-path-quoted>' --queue '<queue-path-quoted>' --live heartbeat <package> --step <step> [--branch-project …] [--gate-stamp-tree …] [--pending-filing]` — the config and queue paths are the daemon's, mounted into the container at those paths.
 - Push only via the operator-configured lease-guarded push helper, as the operator's configured git identity; never file (step 7 rewritten: report `--step file --pending-filing` and carry the filing refs in the completion file; the submitter files).

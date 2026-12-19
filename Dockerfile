@@ -46,7 +46,6 @@
 ARG GEECTL_VERSION=0.4.3
 ARG RPMCRAB_VERSION=0.4.7
 ARG SPEC_CLEANER_VERSION=1.3.3
-ARG BUGWARDEN_VERSION=0.8.1
 ARG OPEN_CODE_REVIEW_VERSION=1.14.15
 
 # --- Stage 1: build the static binary -------------------------------------
@@ -78,7 +77,6 @@ FROM registry.opensuse.org/opensuse/tumbleweed:latest AS tools
 ARG GEECTL_VERSION
 ARG RPMCRAB_VERSION
 ARG SPEC_CLEANER_VERSION
-ARG BUGWARDEN_VERSION
 ARG OPEN_CODE_REVIEW_VERSION
 
 RUN zypper --non-interactive refresh && \
@@ -91,8 +89,6 @@ RUN zypper --non-interactive refresh && \
 RUN cargo install geectl --version "${GEECTL_VERSION}" --locked \
         --root /opt/tools
 RUN cargo install rpmcrab --version "${RPMCRAB_VERSION}" --locked \
-        --root /opt/tools
-RUN cargo install bugwarden --version "${BUGWARDEN_VERSION}" --locked \
         --root /opt/tools
 # open-code-review is a Node launcher, so the runtime stage
 # installs nodejs (not npm) and sets OCR_NO_UPDATE=1: the tool
@@ -136,8 +132,8 @@ FROM registry.opensuse.org/opensuse/tumbleweed:latest
 LABEL org.opencontainers.image.title="freshcrab"
 LABEL org.opencontainers.image.description="Automatic updater and validator for openSUSE Tumbleweed/Factory"
 
-# Worker tooling (live executor): geectl, rpmcrab, spec-cleaner,
-# bugwarden and open-code-review are the pinned builds
+# Worker tooling (live executor): geectl, rpmcrab, spec-cleaner
+# and open-code-review are the pinned builds
 # from the tools stage (see the pins at the top). `nodejs` runs the
 # open-code-review launcher. `python3` runs the pinned spec-cleaner
 # venv; the distro
@@ -156,7 +152,6 @@ LABEL org.opencontainers.image.description="Automatic updater and validator for 
 ARG GEECTL_VERSION
 ARG RPMCRAB_VERSION
 ARG SPEC_CLEANER_VERSION
-ARG BUGWARDEN_VERSION
 ARG OPEN_CODE_REVIEW_VERSION
 
 ENV OCR_NO_UPDATE=1
@@ -171,7 +166,6 @@ RUN zypper --non-interactive refresh && \
 
 COPY --from=tools /opt/tools/bin/geectl /usr/local/bin/geectl
 COPY --from=tools /opt/tools/bin/rpmcrab /usr/local/bin/rpmcrab
-COPY --from=tools /opt/tools/bin/bugwarden /usr/local/bin/bugwarden
 COPY --from=tools /opt/spec-cleaner /opt/spec-cleaner
 COPY --from=tools /opt/npm-tools /opt/npm-tools
 RUN ln -s /opt/spec-cleaner/bin/spec-cleaner /usr/local/bin/spec-cleaner && \
@@ -182,9 +176,11 @@ COPY --from=builder /src/target/release/freshcrab /usr/local/bin/freshcrab
 COPY --from=builder /src/target/release/freshcrab-ui /usr/local/bin/freshcrab-ui
 
 # Tool inventory (live executor): every tool the agent brief names
-# must be present in the worker image, six of them must answer
+# must be present in the worker image; bugwarden and opencode
+# must be absent (independent container / deployment runtime).
+# Five of the present tools must answer
 # --version (ocr, freshcrab, rpmcrab, spec-cleaner,
-# geectl, bugwarden), and every pinned tool must answer with
+# geectl), and every pinned tool must answer with
 # EXACTLY the pinned version — any drift fails the build.
 # Spec-cleaner's
 # rpm-matching dependencies must resolve from the distro system
@@ -194,15 +190,15 @@ COPY --from=builder /src/target/release/freshcrab-ui /usr/local/bin/freshcrab-ui
 # /usr/share/doc/freshcrab/worker-tool-versions.txt in the image —
 # a later regression is traceable without rebuilding to inspect.
 RUN set -euo pipefail; \
-    for tool in rpmcrab spec-cleaner geectl bugwarden ocr freshcrab freshcrab-ui git; do \
+    for tool in rpmcrab spec-cleaner geectl ocr freshcrab freshcrab-ui git; do \
         command -v "${tool}" >/dev/null || { echo "worker image: ${tool} missing" >&2; exit 1; }; \
+    done; \
+    for tool in bugwarden opencode; do \
+        if command -v "${tool}" >/dev/null; then echo "worker image: ${tool} must not be installed" >&2; exit 1; fi; \
     done; \
     OCR_ACTUAL="$(ocr --version)" || { echo "worker image: ocr --version failed" >&2; exit 1; }; \
     OCR_ACTUAL="${OCR_ACTUAL%%$'\n'*}"; \
     case "${OCR_ACTUAL}" in "open-code-review v${OPEN_CODE_REVIEW_VERSION} "*) ;; *) echo "worker image: ocr version '${OCR_ACTUAL}' != pinned ${OPEN_CODE_REVIEW_VERSION}" >&2; exit 1;; esac; \
-    BUGWARDEN_ACTUAL="$(bugwarden --version)" || { echo "worker image: bugwarden --version failed" >&2; exit 1; }; \
-    BUGWARDEN_ACTUAL="${BUGWARDEN_ACTUAL%%$'\n'*}"; \
-    [ "${BUGWARDEN_ACTUAL}" = "bugwarden ${BUGWARDEN_VERSION}" ] || { echo "worker image: bugwarden version '${BUGWARDEN_ACTUAL}' != pinned ${BUGWARDEN_VERSION}" >&2; exit 1; }; \
     FRESHCRAB_VERSION="$(freshcrab --version)" || { echo "worker image: freshcrab --version failed" >&2; exit 1; }; \
     FRESHCRAB_VERSION="${FRESHCRAB_VERSION%%$'\n'*}"; \
     FRESHCRAB_UI_VERSION="$(freshcrab-ui --version)" || { echo "worker image: freshcrab-ui --version failed" >&2; exit 1; }; \
@@ -232,7 +228,7 @@ RUN set -euo pipefail; \
         "${RPMCRAB_ACTUAL}" "spec-cleaner ${SPEC_CLEANER_ACTUAL}" \
         "python-rpm-spec ${PYTHON_RPM_SPEC_VERSION} (distro, matches rpm ${DISTRO_RPM_VERSION})" \
         "rpm Python bindings ${RPM_BINDINGS_VERSION} (distro)" \
-        "${BUGWARDEN_ACTUAL}" "${OCR_ACTUAL}"; } \
+        "${OCR_ACTUAL}"; } \
         | tee /usr/share/doc/freshcrab/worker-tool-versions.txt
 
 # The opensuse-packaging-skill docs (fetched at build time, see the skill stage).

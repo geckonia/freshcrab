@@ -43,7 +43,6 @@ DOCKERFILE = """\
 ARG GEECTL_VERSION=0.4.1
 ARG RPMCRAB_VERSION=0.4.7
 ARG SPEC_CLEANER_VERSION=1.3.3
-ARG BUGWARDEN_VERSION=0.8.1
 ARG OPEN_CODE_REVIEW_VERSION=1.14.15
 FROM registry.opensuse.org/opensuse/tumbleweed:latest AS builder
 ARG GEECTL_VERSION
@@ -91,7 +90,6 @@ def run_fix(latest, dockerfile=DOCKERFILE, quadlet=QUADLET):
 LATEST = {
     "geectl": "0.4.2",  # behind: bumps
     "rpmcrab": "0.1.0",  # ahead of registry: skipped
-    "bugwarden": "0.8.0",  # ahead of registry: skipped
     "spec-cleaner": "1.3.3",  # equal
     "@alibaba-group/open-code-review": "1.15.0",  # behind: bumps
     "digest": "sha256:" + "b" * 64,  # moved: bumps
@@ -101,7 +99,6 @@ rc, docker, quad = run_fix(LATEST)
 check("fix rc", rc == 0, f"rc={rc}")
 check("geectl bumped", "ARG GEECTL_VERSION=0.4.2" in docker)
 check("rpmcrab ahead untouched", "ARG RPMCRAB_VERSION=0.4.7" in docker)
-check("bugwarden ahead untouched", "ARG BUGWARDEN_VERSION=0.8.1" in docker)
 check("ocr bumped", "ARG OPEN_CODE_REVIEW_VERSION=1.15.0" in docker)
 check("bare ARG untouched", "\nARG GEECTL_VERSION\n" in docker)
 check("digest bumped", "sha256:" + "b" * 64 in quad)

@@ -139,7 +139,6 @@ def main(argv=None):
     checks = [
         ("GEECTL_VERSION", "geectl (crates.io)", lambda: crates_latest("geectl")),
         ("RPMCRAB_VERSION", "rpmcrab (crates.io)", lambda: crates_latest("rpmcrab")),
-        ("BUGWARDEN_VERSION", "bugwarden (crates.io)", lambda: crates_latest("bugwarden")),
         ("SPEC_CLEANER_VERSION", "spec-cleaner (PyPI)", lambda: pypi_latest("spec-cleaner")),
         (
             "OPEN_CODE_REVIEW_VERSION",

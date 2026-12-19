@@ -138,7 +138,7 @@ them too (the OBS API accepts HTTP Basic auth).
 
 ## Tools in the container
 
-geectl, rpmcrab, spec-cleaner, bugwarden and open-code-review are
+geectl, rpmcrab, spec-cleaner and open-code-review are
 pinned to exact versions in the Dockerfile (crates.io / PyPI /
 npm), so distro rebuilds cannot change tool versions. The
 Tumbleweed base floats on `latest` (rolling distro). Distro
@@ -150,7 +150,6 @@ image provides:
 - `spec-cleaner` — the spec cleaner
   (`spec-cleaner -i --remove-groups --suse-copyright <spec>`).
 - `geectl` — the OBS client.
-- `bugwarden` — the Bugzilla helper.
 - `ocr` — the review grader (open-code-review).
 - opensuse-packaging-skill docs — at
   `/usr/share/doc/freshcrab/opensuse-packaging-skill/` (fetched at

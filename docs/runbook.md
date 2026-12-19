@@ -1322,7 +1322,7 @@ human, the refused accept does not.
 
 ## Tools in the container
 
-geectl, rpmcrab, spec-cleaner, bugwarden and open-code-review are
+geectl, rpmcrab, spec-cleaner and open-code-review are
 pinned to exact versions in the Dockerfile (crates.io / PyPI /
 npm), so distro rebuilds cannot change tool versions. The
 Tumbleweed base floats on `latest` (rolling distro); the quadlet
@@ -1341,7 +1341,6 @@ The agent invokes the tools by name:
 | `rpmcrab` | the linter | `rpmcrab --format json <rpm>` — target 0 errors / 0 warnings; the `summary.metrics` object rides the completion file |
 | `spec-cleaner` | the spec cleaner | `spec-cleaner -i --remove-groups --suse-copyright <spec>` (full mode, final step) |
 | `geectl` | the OBS client | `geectl branch branch-package`, `geectl local-build build`, `geectl commit`, `geectl request file` |
-| `bugwarden` | the Bugzilla helper | read bugs, post comments |
 | `ocr` | the review grader (open-code-review) | the agent runs it over the final diff |
 | opensuse-packaging-skill docs | the packaging skill (fetched at build time, tag v4.7.1) | read at `/usr/share/doc/freshcrab/opensuse-packaging-skill/` — `SKILL.md` first, then the `references/` section for the block in progress |
 
@@ -1372,9 +1371,9 @@ An opencode deployment points `agent: container_image` at its own
 externally supplied agent image, not at this tools image. The
 image carries every tool in the table above, and the build verifies
 the executable inventory separately from that table: `rpmcrab`,
-`spec-cleaner`, `geectl`, `bugwarden`, `ocr`, `freshcrab`
-and `git` must be present; six of them — `ocr`,
-`freshcrab`, `rpmcrab`, `spec-cleaner`, `geectl`, `bugwarden` —
+`spec-cleaner`, `geectl`, `ocr`, `freshcrab`
+and `git` must be present; five of them — `ocr`,
+`freshcrab`, `rpmcrab`, `spec-cleaner`, `geectl` —
 must answer `--version`; every pinned tool must answer with
 exactly the pinned version; `geectl --help` and `rpmcrab --help`
 must succeed; and spec-cleaner must clean a real smoke spec in
@@ -1400,7 +1399,7 @@ To re-check the inventory of a built image without rebuilding
 (compare the pinned versions against the Dockerfile pins):
 
 ```sh
-podman run --rm --entrypoint sh localhost/freshcrab-worker:latest -c 'for tool in rpmcrab spec-cleaner geectl bugwarden ocr freshcrab git; do command -v "$tool" >/dev/null || { echo "$tool missing" >&2; exit 1; }; done; geectl --version; rpmcrab --version; spec-cleaner --version; cat /usr/share/doc/freshcrab/worker-tool-versions.txt'
+podman run --rm --entrypoint sh localhost/freshcrab-worker:latest -c 'for tool in rpmcrab spec-cleaner geectl ocr freshcrab git; do command -v "$tool" >/dev/null || { echo "$tool missing" >&2; exit 1; }; done; geectl --version; rpmcrab --version; spec-cleaner --version; cat /usr/share/doc/freshcrab/worker-tool-versions.txt'
 ```
 
 ## Credentials
