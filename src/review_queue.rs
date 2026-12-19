@@ -20661,7 +20661,7 @@ mod tests {
             Some(&members),
             Some(&gateway)
         ));
-        // Previously renamed: a recorded destination under a
+        // A recorded destination under a
         // different name refuses the unconfirmed arm.
         store.reviews_mut()[0].forward_factory_package = Some("old-foo".into());
         assert!(!store.watches_entry_with_gateway(&bare, &entry, Some(&members), Some(&gateway)));
