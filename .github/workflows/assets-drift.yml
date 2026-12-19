@@ -32,7 +32,7 @@ jobs:
       # single source of truth) by the shared read-rust-version step,
       # which also exports RUSTUP_TOOLCHAIN so the derived version
       # outranks the `stable` channel in rust-toolchain.toml.
-      - uses: geckonia/shared-ci-actions/read-rust-version@1ae48720b9d28783d49285ae4ee4ec5fc5233a55 # v1.2.0
+      - uses: geckonia/shared-ci-actions/read-rust-version@0bd108e0a7304fb5877eb2b58d2c0a04683d8e8b # v1.3.0
         id: toolchain
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
@@ -62,7 +62,7 @@ jobs:
       # assets differ: a clap change must regenerate man/ and
       # completions/ in the same PR. Regenerate locally with
       # `cargo run --features gen --bin freshcrab-gen` and commit the result.
-      - uses: geckonia/shared-ci-actions/assets-drift@1ae48720b9d28783d49285ae4ee4ec5fc5233a55 # v1.2.0
+      - uses: geckonia/shared-ci-actions/assets-drift@0bd108e0a7304fb5877eb2b58d2c0a04683d8e8b # v1.3.0
         env:
           RUSTFLAGS: -D warnings
         with:
