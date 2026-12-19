@@ -78,7 +78,7 @@ pub struct ResolvedInstance {
 /// plain pair. One wording, shared by the invalid-credentials
 /// error and the auth-rejected hints, so the two paths can never
 /// drift on what the operator should check.
-pub const OBS_CREDENTIAL_SOURCES: &str = "geectl config file, GEECTL_OBS_USERNAME/GEECTL_OBS_PASSWORD, GEECTL_OBS_*_<ALIAS>, _FILE variants, or GEECTL_OBS_APIKEY";
+pub const OBS_CREDENTIAL_SOURCES: &str = "geectl config file, GEECTL_OBS_USERNAME/GEECTL_OBS_PASSWORD, GEECTL_OBS_USERNAME/GEECTL_OBS_SSH_KEY, GEECTL_OBS_*_<ALIAS>, _FILE variants, or GEECTL_OBS_APIKEY";
 
 /// The refusal for a label with no OBS client: the instance is
 /// not scannable from the configured instances, so the work
@@ -1307,10 +1307,7 @@ impl ObsGateway for GeectlObsGateway<'_> {
         Err(no_obs_client_error(instance))
     }
     fn acting_login(&self) -> Option<String> {
-        match self.obs.credentials() {
-            geectl::auth::Credentials::Basic { username, .. } => Some(username.clone()),
-            _ => None,
-        }
+        self.obs.credentials().username().map(str::to_string)
     }
     fn gitea_endpoint(&self) -> Option<ScmsyncEndpoint> {
         self.gitea.map(|gitea| scmsync_endpoint(gitea.base_url()))
@@ -2997,6 +2994,21 @@ mod tests {
         .unwrap();
         let bearer_gateway = GeectlObsGateway::new(&bearer_obs);
         assert_eq!(bearer_gateway.acting_login(), None);
+        // Signature credentials carry the username too.
+        let signature_obs = ObsClient::with_base_and_credentials(
+            &http,
+            "https://api.opensuse.org",
+            geectl::auth::Credentials::Signature {
+                username: "signature-user".to_string(),
+                key: geectl::auth::SignatureKey::File("id_ed25519".into()),
+            },
+        )
+        .unwrap();
+        let signature_gateway = GeectlObsGateway::new(&signature_obs);
+        assert_eq!(
+            signature_gateway.acting_login().as_deref(),
+            Some("signature-user")
+        );
     }
 
     /// Warning-severity findings render, error-severity findings

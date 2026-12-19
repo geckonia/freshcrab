@@ -1076,7 +1076,9 @@ OBS client is built, so the Factory and devel-project reads are authenticated
 reads. The credentials for the default instance resolve through geectl's
 per-URL resolver over the config file's `[instances]` table and the
 environment — the alias variables and the `_FILE` variants work the same
-for the watcher, the pipeline, and the review queue, and an API key
+for the watcher, the pipeline, and the review queue, a username with an
+SSH key (`GEECTL_OBS_SSH_KEY`) authenticates with HTTP Signature when no
+API key or password is set, and an API key
 (`GEECTL_OBS_APIKEY[_FILE]`) authenticates with a Bearer <redacted> while a
 username/password pair uses HTTP Basic auth. Without any credentials the
 OBS client cannot be constructed at all, so the run fails at startup

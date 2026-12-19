@@ -1159,23 +1159,27 @@ enum ObsScopeSource {
 }
 
 /// The source one OBS credential scope supplies, in geectl's
-/// within-scope precedence: a token wins over a Basic pair, and a
-/// Basic pair names its username only when the username and a
-/// password source (password or password file) are both supplied.
-/// A username without either is a half-configured pair, a
-/// misconfiguration at load, never a source; a password source
-/// without a username is the same — both only when no token is
-/// set, since a set token short-circuits before Basic validation
-/// runs and the scope names the token. A token source with both
-/// its variable and its file set is ambiguous, a misconfiguration
-/// at load, never a source; a password source with both set is
-/// the same, again only when no token is set.
+/// within-scope precedence: a token wins over a Basic pair, a
+/// Basic pair (username and a password source) wins over
+/// Signature (username and an SSH key), and each names its
+/// username. A username with neither a password source nor an
+/// SSH key is a half-configured credential, a misconfiguration
+/// at load, never a source; a password source or an SSH key
+/// without a username is the same — each only when no
+/// higher-precedence credential is set, since a set token
+/// short-circuits before Basic validation runs and a set
+/// password source short-circuits before Signature validation.
+/// A token source with both its variable and its file set is
+/// ambiguous, a misconfiguration at load, never a source; a
+/// password source with both set is the same, again only when
+/// no token is set.
 fn obs_scope_source(
     apikey_var: &str,
     apikey_file_var: &str,
     username_var: &str,
     password_var: &str,
     password_file_var: &str,
+    ssh_key_var: &str,
     is_set: &dyn Fn(&str) -> bool,
 ) -> ObsScopeSource {
     if is_set(apikey_var) && is_set(apikey_file_var) {
@@ -1190,10 +1194,14 @@ fn obs_scope_source(
     if is_set(password_var) && is_set(password_file_var) {
         return ObsScopeSource::Misconfigured;
     }
-    match (
-        is_set(username_var),
-        is_set(password_var) || is_set(password_file_var),
-    ) {
+    if is_set(password_var) || is_set(password_file_var) {
+        return if is_set(username_var) {
+            ObsScopeSource::Named(username_var.to_string())
+        } else {
+            ObsScopeSource::Misconfigured
+        };
+    }
+    match (is_set(username_var), is_set(ssh_key_var)) {
         (true, true) => ObsScopeSource::Named(username_var.to_string()),
         (false, false) => ObsScopeSource::Unset,
         _ => ObsScopeSource::Misconfigured,
@@ -1222,7 +1230,8 @@ fn alias_scope(alias: &str, alias_configured: bool) -> Option<&str> {
 
 /// The environment-variable name that supplied the OBS credentials
 /// for one instance, in geectl's precedence: the alias scope (token,
-/// else a complete Basic pair), then the plain variables in the same
+/// else a complete Basic pair, else Signature), then the plain
+/// variables in the same
 /// order — the plain scope applies only when the alias scope carries
 /// nothing at all. The alias scope is `alias_scope` above: only a
 /// real configured alias reads `<ALIAS>` variables. Naming a plain
@@ -1236,14 +1245,21 @@ fn obs_credential_source(
     is_set: &dyn Fn(&str) -> bool,
 ) -> String {
     if let Some(alias) = alias_scope(alias, alias_configured) {
-        let (username_var, password_var, password_file_var, apikey_var, apikey_file_var) =
-            obs_alias_vars(alias);
+        let (
+            username_var,
+            password_var,
+            password_file_var,
+            apikey_var,
+            apikey_file_var,
+            ssh_key_var,
+        ) = obs_alias_vars(alias);
         match obs_scope_source(
             &apikey_var,
             &apikey_file_var,
             &username_var,
             &password_var,
             &password_file_var,
+            &ssh_key_var,
             is_set,
         ) {
             ObsScopeSource::Named(source) => return source,
@@ -1257,6 +1273,7 @@ fn obs_credential_source(
         OBS_USERNAME_VAR,
         OBS_PASSWORD_VAR,
         OBS_PASSWORD_FILE_VAR,
+        geectl::auth::OBS_SSH_KEY_VAR,
         is_set,
     ) {
         ObsScopeSource::Named(source) => source,
@@ -2092,7 +2109,7 @@ fn listing_file_map(listing: &DirectoryListing) -> Option<BTreeMap<String, Strin
 /// without a project parses to `linkinfo: None`) — its files are
 /// the link's own, not the expanded tree the key covers.
 fn listing_link_broken(listing: &DirectoryListing) -> bool {
-    listing.linkinfo.is_some() || listing.link_error.is_some()
+    listing.link_present || listing.linkinfo.is_some() || listing.link_error.is_some()
 }
 
 /// Whether an OBS directory listing is a link package: the
@@ -2104,7 +2121,8 @@ fn listing_link_broken(listing: &DirectoryListing) -> bool {
 /// re-runs the validator for a linked side instead of passing
 /// on the srcmd5 alone.
 fn listing_is_link(listing: &DirectoryListing) -> bool {
-    listing.linkinfo.is_some()
+    listing.link_present
+        || listing.linkinfo.is_some()
         || listing.link_error.is_some()
         || listing.entries.iter().any(|entry| entry.name == "_link")
 }
@@ -2562,8 +2580,7 @@ fn read_effective_package(
     if let Some(error) = &listing.link_error {
         return Err(format!("validator: link expansion failed: {error}"));
     }
-    let linked =
-        listing.linkinfo.is_some() || listing.entries.iter().any(|entry| entry.name == "_link");
+    let linked = listing_is_link(listing);
     let mut files: Vec<(String, String)> = Vec::new();
     // The provider listings already sized, keyed by the
     // (project, package, rev) the level pins: one listing read
@@ -14572,10 +14589,11 @@ pub(crate) fn acting_login(
     instance: &Instance,
 ) -> Option<String> {
     match backend {
-        PullRequestBackend::Obs => match &instance.obs_credentials {
-            Some(Credentials::Basic { username, .. }) => Some(username.clone()),
-            _ => None,
-        },
+        PullRequestBackend::Obs => instance
+            .obs_credentials
+            .as_ref()
+            .and_then(|credentials| credentials.username())
+            .map(str::to_string),
         PullRequestBackend::Gitea => match source.whoami() {
             Ok(user) => Some(user.login),
             Err(e) => {
@@ -19660,6 +19678,8 @@ mod tests {
             ],
             linkinfo: None,
             link_error: link_error.map(str::to_string),
+            link_present: link_error.is_some(),
+            link_lsrcmd5: None,
             serviceinfo: None,
             srcmd5: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
         }
@@ -19676,6 +19696,8 @@ mod tests {
             entries: vec![],
             linkinfo: None,
             link_error: None,
+            link_present: false,
+            link_lsrcmd5: None,
             serviceinfo: None,
             srcmd5: None,
         };
@@ -19684,6 +19706,8 @@ mod tests {
             entries: vec![],
             linkinfo: Some(("home:alice".to_string(), "foo".to_string())),
             link_error: None,
+            link_present: true,
+            link_lsrcmd5: None,
             serviceinfo: None,
             srcmd5: None,
         };
@@ -19692,6 +19716,8 @@ mod tests {
             entries: vec![],
             linkinfo: None,
             link_error: Some("expansion failed".to_string()),
+            link_present: true,
+            link_lsrcmd5: None,
             serviceinfo: None,
             srcmd5: None,
         };
@@ -19700,10 +19726,70 @@ mod tests {
             entries: vec![],
             linkinfo: linked.linkinfo.clone(),
             link_error: Some("expansion failed".to_string()),
+            link_present: true,
+            link_lsrcmd5: None,
             serviceinfo: None,
             srcmd5: None,
         };
         assert!(listing_link_broken(&both));
+        // A linkinfo naming no target and carrying no error is
+        // still a link: presence rides its own field.
+        let present_only = DirectoryListing {
+            entries: vec![],
+            linkinfo: None,
+            link_error: None,
+            link_present: true,
+            link_lsrcmd5: None,
+            serviceinfo: None,
+            srcmd5: None,
+        };
+        assert!(listing_link_broken(&present_only));
+        assert!(listing_is_link(&present_only));
+    }
+
+    #[test]
+    fn effective_read_expands_a_present_only_link() {
+        // A linkinfo naming no target and carrying no error
+        // still takes the expansion path in the effective read:
+        // grading its own entries as plain files would grade
+        // the unexpanded tree. An unresolvable expansion
+        // defers instead.
+        let listing = DirectoryListing {
+            entries: vec![SourceFile {
+                name: "foo.spec".to_string(),
+                size: Some(40),
+                mtime: None,
+                md5: Some("1".repeat(32)),
+            }],
+            linkinfo: None,
+            link_error: None,
+            link_present: true,
+            link_lsrcmd5: None,
+            serviceinfo: None,
+            srcmd5: Some("a".repeat(32)),
+        };
+        let source = FakeSource::new(vec![]).with_expand_link(
+            "home:alice",
+            "foo",
+            Some(&"a".repeat(32)),
+            Err(GeectlError::new(ErrorKind::NotFound, "no target")),
+        );
+        let mut read_errors = Vec::new();
+        let mut content_bytes = 0;
+        let result = read_effective_package(
+            &source,
+            "home:alice",
+            "foo",
+            &listing,
+            Some(&"a".repeat(32)),
+            "source",
+            &mut read_errors,
+            &mut content_bytes,
+        );
+        let Err(reason) = result else {
+            panic!("a present-only link must not take the plain-file path");
+        };
+        assert!(reason.contains("does not resolve"), "reason: {reason}");
     }
 
     #[test]
@@ -28367,6 +28453,35 @@ mod tests {
     }
 
     #[test]
+    fn credential_ref_for_obs_signature_names_the_username() {
+        // Username + SSH key is Signature auth: it names the
+        // username when no token or password source is set, a
+        // password source wins over it, and an SSH key without
+        // a username is a misconfiguration naming nothing.
+        let set = ["GEECTL_OBS_USERNAME", "GEECTL_OBS_SSH_KEY"];
+        let is_set = |name: &str| set.contains(&name);
+        assert_eq!(
+            credential_ref_for("obs", "default", false, &is_set),
+            "obs:default:GEECTL_OBS_USERNAME"
+        );
+        let set = ["GEECTL_OBS_USERNAME_STAGING", "GEECTL_OBS_SSH_KEY_STAGING"];
+        let is_set = |name: &str| set.contains(&name);
+        assert_eq!(
+            credential_ref_for("obs", "staging", false, &is_set),
+            "obs:staging:GEECTL_OBS_USERNAME_STAGING"
+        );
+        let set = ["GEECTL_OBS_SSH_KEY"];
+        let is_set = |name: &str| set.contains(&name);
+        assert_eq!(credential_ref_for("obs", "default", false, &is_set), "");
+        // A password source without a username stays
+        // misconfigured even beside an SSH key: Basic resolves
+        // before Signature and fails there.
+        let set = ["GEECTL_OBS_PASSWORD", "GEECTL_OBS_SSH_KEY"];
+        let is_set = |name: &str| set.contains(&name);
+        assert_eq!(credential_ref_for("obs", "default", false, &is_set), "");
+    }
+
+    #[test]
     fn credential_ref_for_obs_alias_half_pair_does_not_fall_back_to_plain() {
         // The alias scope resolves strictly: a half-configured
         // alias pair is a load error, so the plain token never
@@ -31414,6 +31529,8 @@ mod tests {
                 ],
                 linkinfo: None,
                 link_error: Some("link target gone".to_string()),
+                link_present: true,
+                link_lsrcmd5: None,
                 serviceinfo: None,
                 srcmd5: Some("d".repeat(32)),
             }),
@@ -33114,6 +33231,8 @@ mod tests {
                 .collect(),
             linkinfo: linkinfo.map(|(project, package)| (project.to_string(), package.to_string())),
             link_error: None,
+            link_present: linkinfo.is_some(),
+            link_lsrcmd5: None,
             serviceinfo: None,
             srcmd5: srcmd5.map(str::to_string),
         }
@@ -33276,6 +33395,8 @@ mod tests {
             }],
             linkinfo: None,
             link_error: None,
+            link_present: false,
+            link_lsrcmd5: None,
             serviceinfo: None,
             srcmd5: Some("a".repeat(32)),
         };
@@ -33973,6 +34094,8 @@ mod tests {
             }],
             linkinfo: Some(("home:alice".to_string(), "base".to_string())),
             link_error: Some("target package does not exist".to_string()),
+            link_present: true,
+            link_lsrcmd5: None,
             serviceinfo: None,
             srcmd5: Some("a".repeat(32)),
         };
@@ -34420,6 +34543,8 @@ mod tests {
             ],
             linkinfo: None,
             link_error: None,
+            link_present: false,
+            link_lsrcmd5: None,
             serviceinfo: None,
             srcmd5: Some("a".repeat(32)),
         };
@@ -34528,6 +34653,8 @@ mod tests {
             ],
             linkinfo: None,
             link_error: None,
+            link_present: false,
+            link_lsrcmd5: None,
             serviceinfo: None,
             srcmd5: Some("a".repeat(32)),
         };
@@ -34751,6 +34878,8 @@ mod tests {
             ],
             linkinfo: None,
             link_error: None,
+            link_present: false,
+            link_lsrcmd5: None,
             serviceinfo: None,
             srcmd5: Some("d".repeat(32)),
         };
@@ -34865,6 +34994,8 @@ mod tests {
                 ],
                 linkinfo: None,
                 link_error: None,
+                link_present: false,
+                link_lsrcmd5: None,
                 serviceinfo: None,
                 srcmd5: Some("b".repeat(32)),
             }),
@@ -35035,6 +35166,8 @@ mod tests {
             entries,
             linkinfo: None,
             link_error: None,
+            link_present: false,
+            link_lsrcmd5: None,
             serviceinfo: None,
             srcmd5: Some("a".repeat(32)),
         };
@@ -35096,6 +35229,8 @@ mod tests {
             entries,
             linkinfo: None,
             link_error: None,
+            link_present: false,
+            link_lsrcmd5: None,
             serviceinfo: None,
             srcmd5: Some("a".repeat(32)),
         };
@@ -35163,6 +35298,8 @@ mod tests {
                 entries: source_entries,
                 linkinfo: None,
                 link_error: None,
+                link_present: false,
+                link_lsrcmd5: None,
                 serviceinfo: None,
                 srcmd5: Some("a".repeat(32)),
             }),
@@ -35170,6 +35307,8 @@ mod tests {
                 entries: target_entries,
                 linkinfo: None,
                 link_error: None,
+                link_present: false,
+                link_lsrcmd5: None,
                 serviceinfo: None,
                 srcmd5: Some("d".repeat(32)),
             }),
@@ -35216,6 +35355,8 @@ mod tests {
                 entries,
                 linkinfo: None,
                 link_error: None,
+                link_present: false,
+                link_lsrcmd5: None,
                 serviceinfo: None,
                 srcmd5: Some("a".repeat(32)),
             }),
@@ -35268,6 +35409,8 @@ mod tests {
                 entries,
                 linkinfo: None,
                 link_error: None,
+                link_present: false,
+                link_lsrcmd5: None,
                 serviceinfo: None,
                 srcmd5: Some("a".repeat(32)),
             }),
@@ -35519,6 +35662,8 @@ mod tests {
             entries,
             linkinfo: None,
             link_error: None,
+            link_present: false,
+            link_lsrcmd5: None,
             serviceinfo: None,
             srcmd5: Some("a".repeat(32)),
         };

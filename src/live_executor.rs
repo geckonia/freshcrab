@@ -751,14 +751,20 @@ const CREDENTIAL_ENV: &[&str] = &[
 /// never receives another instance's credentials. The `_FILE`
 /// variants [`geectl::auth::obs_alias_vars`] also derives are
 /// host paths, meaningless inside the container, so they are
-/// never passed. Deriving the names from geectl keeps the
+/// never passed; the SSH-key variable
+/// ([`geectl::auth::OBS_SSH_KEY_VAR`] and its alias form) is
+/// never passed either — its value is a host key-file path or
+/// an agent fingerprint, both meaningless inside the worker
+/// container, so a Signature-only deployment's worker fails
+/// closed on missing credentials instead of receiving a host
+/// path. Deriving the names from geectl keeps the
 /// spelling in one place: an alias named `file` keeps its own
 /// variables instead of losing them to a `_FILE` exclusion.
 /// Sorted, deduplicated: the passthrough order is deterministic.
 /// The plain pair is already in [`CREDENTIAL_ENV`], so it never
 /// appears here.
 fn per_instance_obs_names(env_names: &[String], alias: &str) -> Vec<String> {
-    let (username_var, password_var, _, apikey_var, _) = geectl::auth::obs_alias_vars(alias);
+    let (username_var, password_var, _, apikey_var, _, _) = geectl::auth::obs_alias_vars(alias);
     let wanted = [
         username_var.as_str(),
         password_var.as_str(),
@@ -1819,6 +1825,8 @@ mod tests {
             "BUGZILLA_API_KEY".to_string(),
             "REDMINE_API_KEY".to_string(),
             "JIRA_TOKEN".to_string(),
+            "GEECTL_OBS_SSH_KEY".to_string(),
+            "GEECTL_OBS_SSH_KEY_SUSE".to_string(),
             "FRESHCRAB_DISCORD_WEBHOOK_URL".to_string(),
             "FRESHCRAB_SLACK_WEBHOOK_URL".to_string(),
         ];
@@ -1850,11 +1858,14 @@ mod tests {
             "GEECTL_OBS_APIKEY_SUSE".to_string(),
             "GEECTL_OBS_PASSWORD_FILE".to_string(),
             "GEECTL_OBS_PASSWORD_FILE_SUSE".to_string(),
+            "GEECTL_OBS_SSH_KEY".to_string(),
+            "GEECTL_OBS_SSH_KEY_SUSE".to_string(),
             "GEECTL_OBS_USERNAME_".to_string(),
             "GEECTL_OBS_USERNAME_suse".to_string(),
         ];
         // The three alias variables pass; the `_FILE` variants
-        // are host paths and never pass, and neither does an
+        // and the SSH-key variables (plain and aliased) are
+        // host paths and never pass, and neither does an
         // empty or lowercase suffix. The plain default pair and
         // the other aliases' vars stay out: a suse worker gets
         // only suse's credentials.

@@ -386,10 +386,12 @@ pub struct HygieneReport {
 /// missing target — so the check runs before any read.
 fn require_credentials(obs: &ObsClient) -> Result<(), GeectlError> {
     match obs.credentials() {
-        Credentials::Basic { .. } | Credentials::Bearer { .. } => Ok(()),
+        Credentials::Basic { .. } | Credentials::Bearer { .. } | Credentials::Signature { .. } => {
+            Ok(())
+        }
         _ => Err(GeectlError::new(
             ErrorKind::ConfigError,
-            "project hygiene needs OBS credentials (GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD)",
+            "project hygiene needs OBS credentials (GEECTL_OBS_APIKEY[_FILE], GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE], or GEECTL_OBS_USERNAME + GEECTL_OBS_SSH_KEY)",
         )),
     }
 }
@@ -2008,6 +2010,21 @@ mod tests {
             reason: None,
             verifymd5: None,
         }
+    }
+
+    #[test]
+    fn require_credentials_accepts_signature() {
+        let http = crate::http::FakeHttpClient::new();
+        let signature = ObsClient::with_base_and_credentials(
+            &http,
+            "https://api.opensuse.org",
+            Credentials::Signature {
+                username: "alice".to_string(),
+                key: geectl::auth::SignatureKey::File("id_ed25519".into()),
+            },
+        )
+        .unwrap();
+        assert!(require_credentials(&signature).is_ok());
     }
 
     #[test]

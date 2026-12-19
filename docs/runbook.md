@@ -1543,7 +1543,10 @@ through geectl's per-URL resolver (`EnvObsAuth::credentials_for_url`) over
 the config file's `[instances]` table and the environment, so the alias
 variables and the `_FILE` variants work the same for the watcher, the
 pipeline, and the review queue: a username/password pair authenticates
-with HTTP Basic, and an API key (`GEECTL_OBS_APIKEY[_FILE]`) authenticates
+with HTTP Basic, a username with an SSH key (`GEECTL_OBS_SSH_KEY`, a key
+file path or an agent-held key fingerprint) authenticates with HTTP
+Signature when no API key or password is set, and an API key
+(`GEECTL_OBS_APIKEY[_FILE]`) authenticates
 with a Bearer <redacted> — a deployment that supplies only an API key runs dedup
 authenticated, not unauthenticated. Without any credentials the OBS client
 cannot be constructed at all (`MissingCredentials`), so the run fails at
@@ -1562,7 +1565,10 @@ podman run --rm -e GEECTL_OBS_APIKEY \
 
 A username/password pair works the same way (`GEECTL_OBS_USERNAME` /
 `GEECTL_OBS_PASSWORD`). The `_FILE` variants are host paths and are not
-passed into the container. Blank geectl credentials are rejected, not
+passed into the container; the SSH-key variable is not passed to a
+worker either, since its value is a host key-file path or an agent
+fingerprint, so a Signature-only deployment's worker fails closed on
+missing credentials. Blank geectl credentials are rejected, not
 read as unconfigured: a blank `GEECTL_OBS_APIKEY` or alias variable
 fails resolution, and a blank username/password pair fails unless a
 real API key is set beside it — the key takes precedence and the

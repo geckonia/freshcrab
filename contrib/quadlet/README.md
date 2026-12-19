@@ -102,10 +102,14 @@ printf '%s' "${FRESHCRAB_SLACK_WEBHOOK_URL:- }" | podman secret create freshcrab
 Some credential names depend on the deployment, so the unit
 cannot name them: the OBS API key alternative
 (`GEECTL_OBS_APIKEY`, which takes precedence over the
-username/password pair when both are set), the per-instance
-alias variables (`GEECTL_OBS_USERNAME_<ALIAS>`,
+username/password pair when both are set), the OBS SSH key
+alternative (`GEECTL_OBS_SSH_KEY`, with `GEECTL_OBS_USERNAME`:
+Signature auth, used when no API key or password is set; its
+value names a key file or an agent-held key fingerprint, so a
+container deployment must also make that key available), the
+per-instance alias variables (`GEECTL_OBS_USERNAME_<ALIAS>`,
 `GEECTL_OBS_PASSWORD_<ALIAS>`, `GEECTL_OBS_APIKEY_<ALIAS>`,
-`GEECTL_GITEA_TOKEN_<ALIAS>`), the per-host forge tokens
+`GEECTL_OBS_SSH_KEY_<ALIAS>`, `GEECTL_GITEA_TOKEN_<ALIAS>`), the per-host forge tokens
 (`GITHUB_TOKEN_<HOST>`, `GITLAB_TOKEN_<HOST>`, host uppercased
 with dots and dashes as underscores), and the agent provider
 key (`<PROVIDER>_API_KEY`, from the configured model). Add each

@@ -3283,6 +3283,8 @@ pub(crate) mod tests {
                         entries: vec![],
                         linkinfo: None,
                         link_error: None,
+                        link_present: false,
+                        link_lsrcmd5: None,
                         serviceinfo: None,
                         srcmd5: Some(rev.clone()),
                     });

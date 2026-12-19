@@ -32,7 +32,7 @@ jobs:
           # linked into it are allowed. The allow-list mirrors the
           # [licenses] allow list in deny.toml, the compile-time
           # floor; this guards the PR-time graph.
-          allow-licenses: 0BSD, Apache-2.0, Apache-2.0 WITH LLVM-exception, BSD-3-Clause, CDLA-Permissive-2.0, ISC, MIT, Unicode-3.0, Unlicense, Zlib
+          allow-licenses: 0BSD, Apache-2.0, Apache-2.0 WITH LLVM-exception, BSD-3-Clause, bzip2-1.0.6, CDLA-Permissive-2.0, ISC, MIT, Unicode-3.0, Unlicense, Zlib
           # rust-cache is a CI-only action; its licence (LGPL-3.0-only
           # — plain LGPL-3.0 text, no "or later" grant, verified
           # against the repo's LICENSE) does not affect the Apache-2.0

@@ -2652,7 +2652,7 @@ fn report_resolution_error(e: &str) {
         eprintln!("invalid --project: expected a valid OBS project name");
     } else if e == "missing OBS credentials" {
         eprintln!(
-            "project hygiene needs OBS credentials (GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD)"
+            "project hygiene needs OBS credentials (GEECTL_OBS_APIKEY[_FILE], GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE], or GEECTL_OBS_USERNAME + GEECTL_OBS_SSH_KEY)"
         );
     } else if e.starts_with(freshcrab::hygiene::MAINTAINED_PROJECTS_LOOKUP_FAILED) {
         eprintln!(

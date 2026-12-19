@@ -1454,7 +1454,21 @@ impl FakeHttpClient {
         self.deletes.lock().unwrap().clone()
     }
 
-    /// The URLs fetched with Basic auth, in order.
+    /// Serve one credentialed canned GET: record the URL in
+    /// `authed_gets` and map the canned status as an
+    /// authenticated call (a 401 is an auth rejection). The
+    /// shared core of the Basic `get_auth` and the Signature
+    /// arm of the geectl `get_with`, neither of which records
+    /// the credential itself.
+    fn get_authed_canned(&self, url: &str) -> Result<String, HttpError> {
+        self.stall_if_stalled(url);
+        self.authed_gets.lock().unwrap().push(url.to_string());
+        self.check_header_required(url, None)?;
+        self.check_bearer_required(url, None, true)?;
+        canned(&self.responses, url, "no canned response", true)
+    }
+
+    /// The URLs fetched with Basic or Signature auth, in order.
     pub fn authed_gets(&self) -> Vec<String> {
         self.authed_gets.lock().unwrap().clone()
     }
@@ -1520,25 +1534,27 @@ fn truncate_to_range(
     Ok(body[..limit].to_string())
 }
 
-/// The refusal geectl's transport gives an SSH key presented
-/// as HTTP credentials.
+/// The refusal geectl's transport gives a bare SSH key
+/// presented as HTTP credentials: Signature credentials carry
+/// a username beside the key and authenticate; the key alone
+/// does not.
 fn ssh_key_http_refusal() -> geectl::error::GeectlError {
     geectl::error::GeectlError::new(
         geectl::error::ErrorKind::MissingCredentials,
-        "HTTP accepts Basic credentials or a Bearer token; an SSH key cannot authenticate it",
+        "HTTP accepts Basic, Bearer token, or Signature credentials; an SSH key alone cannot authenticate it",
     )
 }
 
 /// Whether geectl credentials authenticate an HTTP request:
-/// Basic and Bearer do, None does not, and an SSH key is
-/// refused, matching geectl's transport.
+/// Basic, Bearer, and Signature do, None does not, and a
+/// bare SSH key is refused, matching geectl's transport.
 fn geectl_credentialed(
     credentials: &geectl::auth::Credentials,
 ) -> Result<bool, geectl::error::GeectlError> {
     match credentials {
-        geectl::auth::Credentials::Basic { .. } | geectl::auth::Credentials::Bearer { .. } => {
-            Ok(true)
-        }
+        geectl::auth::Credentials::Basic { .. }
+        | geectl::auth::Credentials::Bearer { .. }
+        | geectl::auth::Credentials::Signature { .. } => Ok(true),
         geectl::auth::Credentials::None => Ok(false),
         geectl::auth::Credentials::SshKey { .. } => Err(ssh_key_http_refusal()),
     }
@@ -1665,11 +1681,7 @@ impl HttpClient for FakeHttpClient {
 
     fn get_auth(&self, url: &str, username: &str, password: &str) -> Result<String, HttpError> {
         let _ = (username, password);
-        self.stall_if_stalled(url);
-        self.authed_gets.lock().unwrap().push(url.to_string());
-        self.check_header_required(url, None)?;
-        self.check_bearer_required(url, None, true)?;
-        canned(&self.responses, url, "no canned response", true)
+        self.get_authed_canned(url)
     }
 
     fn get_bearer(&self, url: &str, token: &str) -> Result<String, HttpError> {
@@ -1748,6 +1760,13 @@ impl geectl::http::HttpClient for FakeHttpClient {
             geectl::auth::Credentials::None => {
                 <Self as HttpClient>::get(self, url).map_err(|e| crate::error::http_to_geectl(&e))
             }
+            // Signature credentials authenticate the request
+            // (the transport signs the server's challenge), so
+            // the fake records an authed get and models a
+            // 401/403 as an auth rejection, like Basic.
+            geectl::auth::Credentials::Signature { .. } => self
+                .get_authed_canned(url)
+                .map_err(|e| crate::error::http_to_geectl(&e)),
             geectl::auth::Credentials::SshKey { .. } => Err(ssh_key_http_refusal()),
         }
     }
@@ -4701,5 +4720,35 @@ mod tests {
         assert_eq!(http.posted().len(), 2);
         assert_eq!(http.puts().len(), 2);
         assert_eq!(http.deletes().len(), 2);
+    }
+
+    #[test]
+    fn geectl_impl_signature_authenticates_like_basic() {
+        // Signature credentials (username + SSH key) authenticate
+        // HTTP: the fake records an authed get and maps a canned
+        // 401 to an auth failure on reads and mutations alike,
+        // never the bare-SSH-key refusal.
+        use geectl::auth::{Credentials, SignatureKey};
+        use geectl::error::ErrorKind;
+        use geectl::http::HttpClient as GeectlHttpClient;
+        let url = "https://example.invalid/x";
+        let signature = Credentials::Signature {
+            username: "alice".to_string(),
+            key: SignatureKey::File("id_ed25519".into()),
+        };
+        let http = FakeHttpClient::new().with_status(url, 200, "body");
+        assert_eq!(
+            GeectlHttpClient::get_with(&http, url, &signature).unwrap(),
+            "body"
+        );
+        assert_eq!(http.authed_gets(), vec![url.to_string()]);
+        let http = FakeHttpClient::new().with_post_status(url, 401, "unauthorized");
+        assert_eq!(
+            GeectlHttpClient::post(&http, url, "<x/>", &signature)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::AuthFailed
+        );
+        assert_eq!(http.posted_auth(), vec![true]);
     }
 }

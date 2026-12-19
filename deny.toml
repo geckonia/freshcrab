@@ -21,6 +21,9 @@ allow = [
     # zstd-sys is dual-licensed BSD-3-Clause AND BSD-2-Clause.
     "BSD-2-Clause",
     "BSD-3-Clause",
+    # libbz2-rs-sys (through geectl 0.4.4's bzip2) is licensed
+    # under the permissive bzip2 license.
+    "bzip2-1.0.6",
     "CDLA-Permissive-2.0",
     "ISC",
     "MIT",
