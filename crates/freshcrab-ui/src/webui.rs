@@ -173,7 +173,14 @@ pub fn route_html(
                 };
                 Response::ok(
                     "text/html; charset=utf-8",
-                    render_item(snapshot, &config, item, entry_view, worker_log),
+                    render_item(
+                        snapshot,
+                        &config,
+                        item,
+                        entry_view,
+                        worker_log,
+                        state.mutation_token_configured,
+                    ),
                 )
             }
             Ok(None) => Response::not_found(false),
@@ -846,10 +853,16 @@ fn render_escalated_section(snapshot: &QueueSnapshot) -> String {
     out.push_str("<ul>\n");
     for entry in entries {
         let reason = ocr::reason(entry).unwrap_or("no reason recorded");
+        let at = entry
+            .escalated_at
+            .as_deref()
+            .map(|at| format!(" at {}", format_cycle_time(at)))
+            .unwrap_or_default();
         out.push_str(&format!(
-            "<li><a href=\"{}\">{}</a> escalated &mdash; {}</li>\n",
+            "<li><a href=\"{}\">{}</a> escalated{} &mdash; {}</li>\n",
             escape_html(&item_href_updater(entry)),
             escape_html(&entry.package),
+            escape_html(&at),
             escape_html(reason),
         ));
     }
@@ -858,10 +871,16 @@ fn render_escalated_section(snapshot: &QueueSnapshot) -> String {
             .escalation_reason
             .as_deref()
             .unwrap_or("no reason recorded");
+        let at = record
+            .escalated_at
+            .as_deref()
+            .map(|at| format!(" at {}", format_cycle_time(at)))
+            .unwrap_or_default();
         out.push_str(&format!(
-            "<li><a href=\"{}\">{}</a> escalated &mdash; {}</li>\n",
+            "<li><a href=\"{}\">{}</a> escalated{} &mdash; {}</li>\n",
             escape_html(&item_href_reviewer(record)),
             escape_html(&record.location()),
+            escape_html(&at),
             escape_html(reason),
         ));
     }
@@ -1198,6 +1217,7 @@ pub fn render_item(
     item: Item<'_>,
     entry_view: Option<&EntryViewDto>,
     worker_log: Option<&WorkerLogPageDto>,
+    mutation_token_configured: bool,
 ) -> String {
     let mut out = page_start("item");
     out.push_str(&format!(
@@ -1282,6 +1302,13 @@ pub fn render_item(
                 out.push_str(&comparison_html(view));
             }
             out.push_str(&builds::details(entry, now_unix()));
+            if let Some(decision) = entry_view.and_then(|view| view.decision.as_ref()) {
+                out.push_str(&updater_decision_html(
+                    entry,
+                    decision,
+                    mutation_token_configured,
+                ));
+            }
             let json = Response::pretty_json(entry);
             out.push_str("<details><summary>Full record (store-read)</summary>\n<pre tabindex=\"0\" role=\"region\" aria-label=\"Full record\" translate=\"no\">");
             out.push_str(&escape_html(&json));
@@ -1370,6 +1397,9 @@ pub fn render_item(
                     escape_html(&link)
                 ));
             }
+            if record.status == "escalated" {
+                out.push_str(&review_decision_html(record, mutation_token_configured));
+            }
             let json = Response::pretty_json(record);
             out.push_str("<details><summary>Full record (store-read)</summary>\n<pre tabindex=\"0\" role=\"region\" aria-label=\"Full record\" translate=\"no\">");
             out.push_str(&escape_html(&json));
@@ -1377,6 +1407,155 @@ pub fn render_item(
         }
     }
     out.push_str(PAGE_END);
+    out
+}
+
+/// The auth explanation every decision form carries: loopback
+/// needs nothing, off-loopback needs the daemon token, and
+/// with no token configured the deployment is read-only off
+/// loopback. The token field renders only when a token is
+/// configured; the browser sends it per request and nothing
+/// stores it.
+fn decision_auth_html(mutation_token_configured: bool) -> String {
+    if mutation_token_configured {
+        "<p>Deciding from loopback needs no token. From anywhere else, enter the daemon API token; it is sent with this decision only and never stored.</p>\n<label>API token (off-loopback only) <input type=\"password\" name=\"token\" autocomplete=\"off\"></label>\n".to_string()
+    } else {
+        "<p>Decisions require a loopback connection: no API token is configured on the daemon, so this deployment is read-only off loopback.</p>\n".to_string()
+    }
+}
+
+/// The submit script shared by both decision forms: POST the
+/// form fields as JSON to the form's endpoint, with the token
+/// as a bearer header when one was entered, and reload on
+/// success so the recorded decision reads back.
+const DECISION_SCRIPT: &str = r#"<script>
+document.querySelectorAll("form[data-decide]").forEach(function (form) {
+  form.addEventListener("submit", function (event) {
+    event.preventDefault();
+    var result = form.querySelector("[data-result]");
+    var fields = new FormData(form);
+    var token = fields.get("token");
+    fields.delete("token");
+    var body = {};
+    fields.forEach(function (value, key) { if (value || key === "instance") body[key] = value; });
+    var headers = { "Content-Type": "application/json" };
+    if (token) headers["Authorization"] = "Bearer " + token;
+    result.textContent = "Recording…";
+    fetch(form.dataset.decide, {
+      method: "POST",
+      headers: headers,
+      body: JSON.stringify(body)
+    }).then(function (response) {
+      if (response.ok) { window.location.reload(); return; }
+      result.textContent = "Refused (" + response.status + "): the decision was not recorded. Reload the page and check the escalation is still current.";
+    }).catch(function () {
+      result.textContent = "The daemon could not be reached; the decision was not recorded.";
+    });
+  });
+});
+</script>
+"#;
+
+/// Interactive review for one escalated updater entry: the
+/// escalation reason and time, the handoff options as choices
+/// (or a free-text answer), and the same decide endpoint the
+/// CLI records through, bound by fingerprint hash.
+fn updater_decision_html(
+    entry: &freshcrab::queue::QueueEntry,
+    decision: &freshcrab_api::DecisionViewDto,
+    mutation_token_configured: bool,
+) -> String {
+    let mut out = String::from(
+        "<section aria-labelledby=\"interactive-review\"><h2 id=\"interactive-review\">Interactive review</h2>\n",
+    );
+    if let Some(reason) = &decision.escalation_reason {
+        out.push_str(&format!(
+            "<p>Escalation reason: {}</p>\n",
+            escape_html(reason)
+        ));
+    }
+    if let Some(at) = &decision.escalated_at {
+        out.push_str(&format!(
+            "<p>Escalated at {}</p>\n",
+            escape_html(&format_cycle_time(at))
+        ));
+    }
+    out.push_str("<form data-decide=\"/api/decide\">\n");
+    out.push_str(&format!(
+        "<input type=\"hidden\" name=\"package\" value=\"{}\">\n<input type=\"hidden\" name=\"instance\" value=\"{}\">\n<input type=\"hidden\" name=\"fingerprint_hash\" value=\"{}\">\n",
+        escape_html(&entry.package),
+        escape_html(&entry.instance),
+        escape_html(&decision.fingerprint_hash),
+    ));
+    if decision.options.is_empty() {
+        out.push_str("<label>Decision <input type=\"text\" name=\"decision\" required></label>\n");
+    } else {
+        out.push_str("<fieldset><legend>Decision</legend>\n");
+        for option in &decision.options {
+            out.push_str(&format!(
+                "<label><input type=\"radio\" name=\"decision\" value=\"{}\" required> {}</label>\n",
+                escape_html(option),
+                escape_html(option),
+            ));
+        }
+        out.push_str("</fieldset>\n");
+    }
+    out.push_str("<label>Decided by <input type=\"text\" name=\"decided_by\" required></label>\n");
+    out.push_str(&decision_auth_html(mutation_token_configured));
+    out.push_str(
+        "<button type=\"submit\">Record decision</button> <span data-result role=\"status\"></span>\n</form>\n",
+    );
+    out.push_str(DECISION_SCRIPT);
+    out.push_str("</section>\n");
+    out
+}
+
+/// Interactive review for one escalated review record: the
+/// existing review-decide kinds only — approved, declined,
+/// dismissed — through the same endpoint the CLI records
+/// through. No new decision kinds.
+fn review_decision_html(
+    record: &freshcrab::review_queue::ReviewRecord,
+    mutation_token_configured: bool,
+) -> String {
+    let mut out = String::from(
+        "<section aria-labelledby=\"interactive-review\"><h2 id=\"interactive-review\">Interactive review</h2>\n",
+    );
+    if let Some(reason) = &record.escalation_reason {
+        out.push_str(&format!(
+            "<p>Escalation reason: {}</p>\n",
+            escape_html(reason)
+        ));
+    }
+    if let Some(at) = &record.escalated_at {
+        out.push_str(&format!(
+            "<p>Escalated at {}</p>\n",
+            escape_html(&format_cycle_time(at))
+        ));
+    }
+    out.push_str("<form data-decide=\"/api/review-decide\">\n");
+    out.push_str(&format!(
+        "<input type=\"hidden\" name=\"instance\" value=\"{}\">\n<input type=\"hidden\" name=\"reference\" value=\"{}\">\n",
+        escape_html(&record.instance),
+        escape_html(&record.reference),
+    ));
+    out.push_str("<fieldset><legend>Decision</legend>\n");
+    for (value, label) in [
+        ("approved", "Approve"),
+        ("declined", "Decline"),
+        ("dismissed", "Dismiss"),
+    ] {
+        out.push_str(&format!(
+            "<label><input type=\"radio\" name=\"decision\" value=\"{value}\" required> {label}</label>\n"
+        ));
+    }
+    out.push_str("</fieldset>\n");
+    out.push_str(&decision_auth_html(mutation_token_configured));
+    out.push_str(
+        "<button type=\"submit\">Record decision</button> <span data-result role=\"status\"></span>\n</form>\n",
+    );
+    out.push_str(DECISION_SCRIPT);
+    out.push_str("</section>\n");
     out
 }
 

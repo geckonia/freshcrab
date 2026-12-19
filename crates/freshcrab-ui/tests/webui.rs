@@ -569,6 +569,7 @@ fn dashboard_pages_keep_escaped_details_and_empty_states() {
         Item::Updater(&snapshot.entries[0]),
         None,
         None,
+        false,
     );
     let queue = route_test(&get("/"), &snapshot, &config).body;
     for html in [&item, &queue] {
@@ -1301,7 +1302,7 @@ fn item_page_shows_every_field_and_the_forge_link() {
     let item = item_from_query(&snapshot, &parse_query("kind=review&ref=obs:123"))
         .unwrap()
         .unwrap();
-    let html = freshcrab_ui::webui::render_item(&snapshot, &config, item, None, None);
+    let html = freshcrab_ui::webui::render_item(&snapshot, &config, item, None, None, false);
     assert!(html.contains("Store-read snapshot as of"), "got: {html}");
     assert!(
         html.contains("https://build.opensuse.org/request/show/123"),
@@ -1314,7 +1315,7 @@ fn item_page_shows_every_field_and_the_forge_link() {
     let item = item_from_query(&snapshot, &parse_query("kind=updater&package=theta"))
         .unwrap()
         .unwrap();
-    let html = freshcrab_ui::webui::render_item(&snapshot, &config, item, None, None);
+    let html = freshcrab_ui::webui::render_item(&snapshot, &config, item, None, None, false);
     assert!(
         html.contains("https://build.opensuse.org/request/show/456"),
         "got: {html}"
@@ -2888,4 +2889,119 @@ fn cohort_page_links_pin_membership_across_appends() {
     let rows = serde_json::to_value(activity_stats(&snapshot, from, to, now, query.page)).unwrap();
     assert_eq!(rows["cohort_sample"], "49-2");
     assert_eq!(rows["cohort_rows"][0]["id"], "101");
+}
+
+#[test]
+fn interactive_review_renders_only_for_escalated_items() {
+    let config = canned_config();
+    let mut snapshot = canned_snapshot();
+    // Escalated updater with a decision binding: options,
+    // decided_by, token explanation, hash-bound form.
+    let mut entry = test_entry("esc-pkg", UpdateKind::Routine);
+    entry.status = "escalated".to_string();
+    entry.escalated_at = Some("1700000200".to_string());
+    entry.escalation_reason = Some("content silence".to_string());
+    snapshot.entries = vec![entry];
+    let view = freshcrab_api::EntryViewDto {
+        package: "esc-pkg".to_string(),
+        instance: String::new(),
+        worker_control: None,
+        ocr: freshcrab_api::OcrViewDto {
+            verdict: "GO".to_string(),
+            binding: "bound".to_string(),
+            grader: None,
+            tree: None,
+            findings: Vec::new(),
+            truncated: false,
+        },
+        comparison: freshcrab_api::ComparisonViewDto::Missing {
+            status: "unavailable".to_string(),
+            reason: "none".to_string(),
+        },
+        decision: Some(freshcrab_api::DecisionViewDto {
+            fingerprint_hash: "a".repeat(64),
+            options: vec!["retry".to_string(), "drop it".to_string()],
+            escalation_reason: Some("content silence".to_string()),
+            escalated_at: Some("1700000200".to_string()),
+        }),
+    };
+    let html = freshcrab_ui::webui::render_item(
+        &snapshot,
+        &config,
+        Item::Updater(&snapshot.entries[0]),
+        Some(&view),
+        None,
+        true,
+    );
+    assert!(html.contains("Interactive review"), "{html}");
+    assert!(html.contains("data-decide=\"/api/decide\""), "{html}");
+    assert!(html.contains("name=\"fingerprint_hash\""), "{html}");
+    assert!(html.contains("name=\"instance\""), "{html}");
+    assert!(html.contains("value=\"retry\""), "{html}");
+    assert!(html.contains("value=\"drop it\""), "{html}");
+    assert!(html.contains("name=\"decided_by\""), "{html}");
+    assert!(html.contains("type=\"password\" name=\"token\""), "{html}");
+    assert!(!html.contains("localStorage"), "{html}");
+    // No token configured: read-only explanation, no token field.
+    let html = freshcrab_ui::webui::render_item(
+        &snapshot,
+        &config,
+        Item::Updater(&snapshot.entries[0]),
+        Some(&view),
+        None,
+        false,
+    );
+    assert!(html.contains("read-only off loopback"), "{html}");
+    assert!(!html.contains("name=\"token\""), "{html}");
+    // No decision binding: no form at all.
+    let mut plain = view.clone();
+    plain.decision = None;
+    let html = freshcrab_ui::webui::render_item(
+        &snapshot,
+        &config,
+        Item::Updater(&snapshot.entries[0]),
+        Some(&plain),
+        None,
+        true,
+    );
+    assert!(!html.contains("data-decide"), "{html}");
+
+    // Escalated review record: the three existing kinds only.
+    let mut record = test_record("obs:9", "default");
+    record.status = "escalated".to_string();
+    record.escalated_at = Some("1700000200".to_string());
+    record.escalation_reason = Some("needs a human".to_string());
+    snapshot.reviews = vec![record];
+    let html = freshcrab_ui::webui::render_item(
+        &snapshot,
+        &config,
+        Item::Reviewer(&snapshot.reviews[0]),
+        None,
+        None,
+        false,
+    );
+    assert!(
+        html.contains("data-decide=\"/api/review-decide\""),
+        "{html}"
+    );
+    for kind in ["approved", "declined", "dismissed"] {
+        assert!(html.contains(&format!("value=\"{kind}\"")), "{html}");
+    }
+    // Non-escalated review record: no decision actions.
+    snapshot.reviews[0].status = "open".to_string();
+    let html = freshcrab_ui::webui::render_item(
+        &snapshot,
+        &config,
+        Item::Reviewer(&snapshot.reviews[0]),
+        None,
+        None,
+        false,
+    );
+    assert!(!html.contains("data-decide"), "{html}");
+
+    // The escalated list labels each item with its time.
+    snapshot.reviews[0].status = "escalated".to_string();
+    let page = route_test(&get("/?tab=escalated"), &snapshot, &config).body;
+    assert!(page.contains("esc-pkg"), "{page}");
+    assert!(page.contains("escalated at"), "{page}");
 }

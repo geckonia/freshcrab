@@ -192,7 +192,14 @@ CLI), authorized by a loopback peer or the daemon bearer
 token at both hops; updater scope stays loopback-only at
 both hops and a bearer token does not open it. In dry-run
 the decisions validate and report would-do instead of
-writing.
+writing. Escalated items carry an interactive-review form
+on their item page — the escalation reason and time, the
+handoff options (or a free-text answer) for updater
+entries, approve/decline/dismiss for review records —
+recording through the same endpoints; non-escalated items
+expose no decision actions. The form binds by fingerprint
+hash, so a stale page refuses instead of deciding a
+re-escalated question.
 
 Open **Package Spend** at `/budget` and select **Today** or **This Month**.
 Choose a package to see its steps, models and backends, or follow the
