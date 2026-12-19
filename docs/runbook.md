@@ -1128,8 +1128,9 @@ terminal watcher update; a revoke, a missed heartbeat or a sidecar alone
 is insufficient. An unclaimed request moves to `<run_id>.cancelled` in
 the handover directory. Keep that receipt for recovery across a restart.
 After `max_run_secs` from the request, **NeedsReview** means exit is
-still unconfirmed. The daemon does not escalate an accepted stop signal
-to SIGKILL. Check the recorded worker, restore the watcher and
+still unconfirmed. At that deadline the daemon escalates an accepted
+stop signal to SIGKILL once; a worker still running after the accepted
+force kill stays in **NeedsReview**. Check the recorded worker, restore the watcher and
 let it report the matching run's terminal state. The planner keeps
 checking and retains the assignment. If Podman confirms exit but the
 kill or completion evidence is inconclusive, the planner instead

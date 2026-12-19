@@ -33,7 +33,9 @@ pub(super) fn inspect(
     };
     let mut kill = c.kill;
     let mut state = inspector.inspect(id);
-    if matches!(state, Ok(ContainerState::Running)) && kill != KillProgress::Accepted {
+    if matches!(state, Ok(ContainerState::Running))
+        && matches!(kill, KillProgress::Unsent | KillProgress::Attempting)
+    {
         // A crash between these saves cannot prove whether Podman received the signal.
         if kill == KillProgress::Unsent {
             queue.save_kill_progress(entry, KillProgress::Attempting, dry)?;
@@ -46,6 +48,33 @@ pub(super) fn inspect(
             }
             Err(e) => eprintln!(
                 "cancel: {}: kill failed, checking exit: {}",
+                entry.package,
+                strip_newlines(&e)
+            ),
+        }
+        state = inspector.inspect(id);
+    }
+    if overdue
+        && matches!(state, Ok(ContainerState::Running))
+        && matches!(kill, KillProgress::Accepted | KillProgress::ForceAttempting)
+        && c.kill != KillProgress::Unsent
+        && c.kill != KillProgress::Attempting
+    {
+        // The accepted stop signal did not stop the worker by
+        // the deadline: escalate once to SIGKILL. A crash
+        // between these saves retries the force kill, which is
+        // idempotent; an accepted force kill is never re-sent.
+        if kill == KillProgress::Accepted {
+            queue.save_kill_progress(entry, KillProgress::ForceAttempting, dry)?;
+        }
+        kill = KillProgress::ForceAttempting;
+        match inspector.kill_force(id) {
+            Ok(()) => {
+                queue.save_kill_progress(entry, KillProgress::ForceAccepted, dry)?;
+                kill = KillProgress::ForceAccepted;
+            }
+            Err(e) => eprintln!(
+                "cancel: {}: force kill failed, checking exit: {}",
                 entry.package,
                 strip_newlines(&e)
             ),
@@ -70,7 +99,7 @@ pub(super) fn inspect(
         }
         Ok(ContainerState::Running) => return Ok(CancelPhase::Uncertain),
         Ok(ContainerState::Gone | ContainerState::Exited { exit_code: 137 }) => {
-            kill == KillProgress::Accepted
+            matches!(kill, KillProgress::Accepted | KillProgress::ForceAccepted)
         }
         Ok(ContainerState::Exited { .. }) => false,
     };
