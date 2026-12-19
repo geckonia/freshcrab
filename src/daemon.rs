@@ -562,15 +562,21 @@ fn default_obs_binding(geectl_http: &UreqClient) -> Result<(ObsClient<'_>, Strin
 /// missing here is a rotation the breaker cannot see.
 fn is_credential_env_name(name: &str) -> bool {
     name.starts_with("GEECTL_")
-        || name == "GITHUB_TOKEN"
-        || name.starts_with("GITHUB_TOKEN_")
-        || name == "GITLAB_TOKEN"
-        || name.starts_with("GITLAB_TOKEN_")
+        || is_token_env_name(name, crate::sources::github::TOKEN_ENV)
+        || is_token_env_name(name, crate::sources::gitlab::TOKEN_ENV)
         || name.starts_with("JIRA_")
         || name.starts_with("BUGZILLA_")
         || name.starts_with("REDMINE_")
         || name.ends_with("_API_KEY")
         || name.ends_with("_WEBHOOK_URL")
+}
+
+/// The plain token variable or a per-host variant; a longer
+/// unrelated name sharing the prefix is not a credential
+/// source.
+fn is_token_env_name(name: &str, token_env: &str) -> bool {
+    name.strip_prefix(token_env)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with("_"))
 }
 
 /// Fingerprint of the credential material the daemon would
@@ -1381,13 +1387,13 @@ pub fn poll_and_ingest(
         queue,
         dry_run,
         &tokens_for_hosts(
-            "GITHUB_TOKEN",
+            crate::sources::github::TOKEN_ENV,
             crate::sources::github::DEFAULT_HOST,
             &hosts_for(config, "github"),
             &env_token,
         ),
         &tokens_for_hosts(
-            "GITLAB_TOKEN",
+            crate::sources::gitlab::TOKEN_ENV,
             crate::sources::gitlab::DEFAULT_HOST,
             &hosts_for(config, "gitlab"),
             &env_token,
@@ -1542,7 +1548,7 @@ fn poll_and_ingest_with_tokens(
         .iter()
         .map(|(label, i)| (label.as_str(), &gitea_clients[*i]))
         .collect();
-    let bugzilla_api_key = env_token("BUGZILLA_API_KEY");
+    let bugzilla_api_key = env_token(crate::sources::bugwarden::API_KEY_ENV);
     let registry = build_registry(
         config,
         &obs_pairs,

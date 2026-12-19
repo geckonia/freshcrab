@@ -43,6 +43,10 @@ use serde::Deserialize;
 /// and the ingest.
 pub(crate) const BUGZILLA_HOST: &str = "bugzilla.opensuse.org";
 
+/// The API-key variable the daemon reads for Bugzilla. One spelling,
+/// shared by the readers and the deployment checks.
+pub(crate) const API_KEY_ENV: &str = "BUGZILLA_API_KEY";
+
 /// The open Bugzilla statuses a poll covers. A quicksearch defaults
 /// to open bugs, so the statuses are named explicitly to keep the
 /// poll to what the queue can act on. The one shared spelling of

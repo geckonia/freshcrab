@@ -45,12 +45,17 @@ use crate::sources::{
 };
 use serde::Deserialize;
 
+/// The credential variables the daemon reads for Jira. One spelling
+/// each, shared by the reader and the deployment checks.
+pub(crate) const USER_ENV: &str = "JIRA_USER";
+pub(crate) const TOKEN_ENV: &str = "JIRA_TOKEN";
+
 /// The Jira Basic-auth credential (`JIRA_USER` + `JIRA_TOKEN`),
 /// read from the environment; the pairing rule lives in
 /// `jira_credentials_from`. Shared by the daemon's poll wiring
 /// and the status view's health read.
 pub(crate) fn jira_credentials() -> Option<(String, String)> {
-    jira_credentials_from(env_token("JIRA_USER"), env_token("JIRA_TOKEN"))
+    jira_credentials_from(env_token(USER_ENV), env_token(TOKEN_ENV))
 }
 
 /// The Jira Basic-auth credential from the (`JIRA_USER`,
