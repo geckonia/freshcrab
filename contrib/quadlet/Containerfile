@@ -13,7 +13,7 @@
 # Tumbleweed base in the root Dockerfile floats).
 # tool-pin-bump bumps moved digests; freshness fails on a stale
 # digest (scripts/check-tool-pins.py).
-FROM docker.io/library/rust:1.100-slim-bookworm@sha256:e3036f29d25b7c8ff3f27766a8cf672ccb288e352a830952b027cd8bd929476e AS build
+FROM docker.io/library/rust:1.100-slim-bookworm@sha256:47145dcd375f5f2a29b245a79009b5a341c6001cf42e9bff5f5e5ab9f4abf16a AS build
 WORKDIR /src
 COPY . .
 RUN cargo build --release --locked -p freshcrab -p freshcrab-ui

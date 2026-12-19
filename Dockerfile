@@ -46,7 +46,7 @@
 ARG GEECTL_VERSION=0.4.3
 ARG RPMCRAB_VERSION=0.4.7
 ARG SPEC_CLEANER_VERSION=1.3.3
-ARG OPEN_CODE_REVIEW_VERSION=1.14.15
+ARG OPEN_CODE_REVIEW_VERSION=1.14.16
 
 # --- Stage 1: build the static binary -------------------------------------
 FROM registry.opensuse.org/opensuse/tumbleweed:latest AS builder
