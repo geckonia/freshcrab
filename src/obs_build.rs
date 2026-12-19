@@ -103,6 +103,43 @@ pub(crate) struct Submission {
 struct PollAttempt {
     checked_at: u64,
     incomplete: bool,
+    // Job cursor after this inspection; a discarded inspection has no
+    // observation to carry it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    next_job: usize,
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
+// The cursor of the newest inspection for this run and revision, whether
+// it published an observation or was discarded by a newer marker.
+fn job_cursor(
+    previous: Option<&Observation>,
+    submission: Option<&Submission>,
+    run_id: &str,
+    revision: &str,
+) -> usize {
+    let published = previous
+        .filter(|old| old.run_id == run_id && old.revision == revision)
+        .map(|old| (old.last_poll.map(|poll| poll.checked_at), old.next_job));
+    let discarded = submission
+        .filter(|marker| marker.run_id == run_id && marker.revision == revision)
+        .and_then(|marker| marker.discarded_poll)
+        .map(|poll| (Some(poll.checked_at), poll.next_job));
+    match (published, discarded) {
+        (Some((at, cursor)), Some((discarded_at, discarded_cursor))) => {
+            if discarded_at > at {
+                discarded_cursor
+            } else {
+                cursor
+            }
+        }
+        (Some((_, cursor)), None) => cursor,
+        (None, Some((_, cursor))) => cursor,
+        (None, None) => 0,
+    }
 }
 
 impl Submission {
@@ -204,7 +241,10 @@ impl Report {
             row.confirmed_at = None;
         }
         let mut result = sample(self, target, rows, at, submitted_at, previous);
-        if let Some(old) = previous.filter(|old| old.revision == result.revision) {
+        result.next_job = job_cursor(previous, submission, &result.run_id, &result.revision);
+        if let Some(old) =
+            previous.filter(|old| old.run_id == result.run_id && old.revision == result.revision)
+        {
             result.checked_at = result.checked_at.max(old.checked_at);
         }
         Some(result)
@@ -1257,7 +1297,7 @@ fn sample(
             .filter(|_| !counts.has_evidence())
             .and_then(Observation::evidence),
         revision: report.revision,
-        next_job: 0,
+        next_job: same.map_or(0, |old| old.next_job),
         counts,
         incomplete,
         url,
@@ -1366,10 +1406,10 @@ fn refresh_with_clock(
                 continue;
             }
             let last = previous
-                .filter(|o| report.revision == o.revision)
+                .filter(|o| o.run_id == report.run_id && report.revision == o.revision)
                 .and_then(|o| o.last_poll);
             let discarded = submission
-                .filter(|s| report.revision == s.revision)
+                .filter(|s| s.run_id == report.run_id && report.revision == s.revision)
                 .and_then(|s| s.discarded_poll);
             let cooling = discarded
                 .into_iter()
@@ -1399,9 +1439,12 @@ fn refresh_with_clock(
             {
                 continue;
             }
-            let next_job = previous
-                .filter(|o| o.revision == report.revision)
-                .map_or(0, |o| o.next_job);
+            let next_job = job_cursor(
+                previous,
+                entry.obs_submission.as_ref(),
+                &report.run_id,
+                &report.revision,
+            );
             let mut inspection = Inspection::new(&clock, next_job);
             let rows =
                 inspect(&entry, target, &report.revision, &mut inspection).unwrap_or_default();
@@ -1420,6 +1463,7 @@ fn refresh_with_clock(
                 stale.last_poll = Some(PollAttempt {
                     checked_at: now,
                     incomplete: true,
+                    next_job: inspection.next_job,
                 });
                 updates.push((entry, stale));
                 continue;
@@ -1438,6 +1482,7 @@ fn refresh_with_clock(
                         incomplete: inspection.incomplete
                             || rows.is_empty()
                             || Targets::from(rows).incomplete,
+                        next_job: inspection.next_job,
                     });
                     marker_changed |= latest
                         .accept_marker(&mut lock_queue(queue), &entry, false, discarded)
@@ -1462,6 +1507,7 @@ fn refresh_with_clock(
             inspected.last_poll = Some(PollAttempt {
                 checked_at: now,
                 incomplete,
+                next_job: inspection.next_job,
             });
             inspected.next_job = inspection.next_job;
             if latest.is_marker() {
@@ -1949,6 +1995,214 @@ mod tests {
             finish(&mut queue, &entry, 191);
             assert_eq!(queue.entries()[0].obs_build.as_ref(), Some(&b));
         }
+    }
+
+    #[test]
+    fn same_revision_worker_reports_preserve_job_cursor_across_reload_and_cooldown() {
+        let dir = test_tempdir().unwrap();
+        let mut queue = tmp_queue(dir.path());
+        let spawn = add(&mut queue, dir.path(), "public", "https://api.opensuse.org");
+        let q = Mutex::new(queue);
+        let down = DownSet::default();
+        // A same-revision worker report arriving during the inspection.
+        let clock = std::cell::Cell::new(120);
+        refresh_with_clock(
+            &q,
+            || clock.get(),
+            &down,
+            |_, _, _, inspection| {
+                write(&spawn, 125, 'a', Some(rows(&["succeeded"])));
+                inspection.next_job = 4;
+                clock.set(130);
+                Some(rows(&["unknown", "unknown", "unknown", "unknown"]))
+            },
+        );
+        assert_eq!(reload_build(&q).next_job, 4);
+        // A later same-revision report while the poll is cooling down.
+        write(&spawn, 135, 'a', Some(rows(&["succeeded"])));
+        refresh(&q, 136, &down, |_, _, _| panic!("poll during cooldown"));
+        assert_eq!(reload_build(&q).next_job, 4);
+        // A same-revision marker during cooldown does not reset it either.
+        write(&spawn, 140, 'a', None);
+        refresh(&q, 141, &down, |_, _, _| panic!("poll during cooldown"));
+        assert_eq!(reload_build(&q).next_job, 4);
+        // After cooldown the inspection resumes at the fifth job.
+        refresh_with_clock(
+            &q,
+            || 371,
+            &down,
+            |_, _, _, inspection| {
+                assert_eq!(inspection.next_job, 4);
+                inspection.next_job = 1;
+                Some(rows(&["failed"]))
+            },
+        );
+        assert_eq!(reload_build(&q).next_job, 1);
+        // A revision change resets the cursor.
+        write(&spawn, 380, 'b', Some(rows(&["succeeded"])));
+        refresh(&q, 381, &down, |_, _, _| {
+            panic!("worker report needs no poll")
+        });
+        let b = reload_build(&q);
+        assert_eq!(b.revision, "b".repeat(32));
+        assert_eq!(b.next_job, 0);
+    }
+
+    #[test]
+    fn discarded_inspection_cursor_survives_marker_churn_and_reload() {
+        for revision in ['a', 'b'] {
+            let dir = test_tempdir().unwrap();
+            let mut queue = tmp_queue(dir.path());
+            let spawn = add(&mut queue, dir.path(), "public", "https://api.opensuse.org");
+            let q = Mutex::new(queue);
+            let down = DownSet::default();
+            // A newer marker arrives while the inspection is in flight.
+            let clock = std::cell::Cell::new(120);
+            refresh_with_clock(
+                &q,
+                || clock.get(),
+                &down,
+                |_, _, _, inspection| {
+                    write(&spawn, 125, revision, None);
+                    inspection.next_job = 4;
+                    clock.set(130);
+                    Some(rows(&["unknown", "unknown", "unknown", "unknown"]))
+                },
+            );
+            {
+                let mut queue = lock_queue(&q);
+                queue.save(&live()).unwrap();
+                queue.load().unwrap();
+                assert!(queue.entries()[0].obs_build.is_none());
+            }
+            let expected = if revision == 'a' { 4 } else { 0 };
+            // A later worker report for that revision keeps the cursor.
+            write(&spawn, 135, revision, Some(rows(&["succeeded"])));
+            refresh(&q, 136, &down, |_, _, _| {
+                panic!("worker report needs no poll")
+            });
+            assert_eq!(reload_build(&q).next_job, expected, "{revision}");
+            // The next inspection for the revision resumes from it.
+            write(&spawn, 140, revision, None);
+            let now = if revision == 'a' { 371 } else { 141 };
+            refresh_with_clock(
+                &q,
+                || now,
+                &down,
+                |_, _, _, inspection| {
+                    assert_eq!(inspection.next_job, expected, "{revision}");
+                    inspection.next_job = 1;
+                    Some(rows(&["failed"]))
+                },
+            );
+            assert_eq!(reload_build(&q).next_job, 1, "{revision}");
+        }
+    }
+
+    #[test]
+    fn discarded_cursor_resumes_inspection_after_cooldown_without_worker_report() {
+        let dir = test_tempdir().unwrap();
+        let mut queue = tmp_queue(dir.path());
+        let spawn = add(&mut queue, dir.path(), "public", "https://api.opensuse.org");
+        let q = Mutex::new(queue);
+        let down = DownSet::default();
+        let clock = std::cell::Cell::new(120);
+        refresh_with_clock(
+            &q,
+            || clock.get(),
+            &down,
+            |_, _, _, inspection| {
+                write(&spawn, 125, 'a', None);
+                inspection.next_job = 4;
+                clock.set(130);
+                Some(rows(&["unknown", "unknown", "unknown", "unknown"]))
+            },
+        );
+        {
+            let mut queue = lock_queue(&q);
+            queue.save(&live()).unwrap();
+            queue.load().unwrap();
+            assert!(queue.entries()[0].obs_build.is_none());
+        }
+        // No worker report imports the cursor; the marker after cooldown
+        // resumes the inspection from the discarded poll alone.
+        write(&spawn, 140, 'a', None);
+        refresh(&q, 141, &down, |_, _, _| panic!("poll during cooldown"));
+        refresh_with_clock(
+            &q,
+            || 371,
+            &down,
+            |_, _, _, inspection| {
+                assert_eq!(inspection.next_job, 4);
+                inspection.next_job = 1;
+                Some(rows(&["failed"]))
+            },
+        );
+        assert_eq!(reload_build(&q).next_job, 1);
+    }
+
+    #[test]
+    fn newest_inspection_cursor_wins_between_published_and_discarded() {
+        let dir = test_tempdir().unwrap();
+        let mut queue = tmp_queue(dir.path());
+        let spawn = add(&mut queue, dir.path(), "public", "https://api.opensuse.org");
+        let q = Mutex::new(queue);
+        let down = DownSet::default();
+        // Published inspection leaves the cursor at 2.
+        let clock = std::cell::Cell::new(120);
+        refresh_with_clock(
+            &q,
+            || clock.get(),
+            &down,
+            |_, _, _, inspection| {
+                inspection.next_job = 2;
+                clock.set(130);
+                Some(rows(&["unknown", "unknown"]))
+            },
+        );
+        assert_eq!(reload_build(&q).next_job, 2);
+        // A newer inspection is discarded by a same-revision marker at 4.
+        write(&spawn, 140, 'a', None);
+        let clock = std::cell::Cell::new(371);
+        refresh_with_clock(
+            &q,
+            || clock.get(),
+            &down,
+            |_, _, _, inspection| {
+                assert_eq!(inspection.next_job, 2);
+                write(&spawn, 375, 'a', None);
+                inspection.next_job = 4;
+                clock.set(380);
+                Some(rows(&["unknown", "unknown", "unknown", "unknown"]))
+            },
+        );
+        // The discarded cursor is newer than the published one.
+        write(&spawn, 385, 'a', Some(rows(&["succeeded"])));
+        refresh(&q, 386, &down, |_, _, _| {
+            panic!("worker report needs no poll")
+        });
+        assert_eq!(reload_build(&q).next_job, 4);
+        // A still newer published inspection moves the cursor to 1; the
+        // stale discarded cursor must not resurrect.
+        write(&spawn, 390, 'a', None);
+        let clock = std::cell::Cell::new(621);
+        refresh_with_clock(
+            &q,
+            || clock.get(),
+            &down,
+            |_, _, _, inspection| {
+                assert_eq!(inspection.next_job, 4);
+                inspection.next_job = 1;
+                clock.set(630);
+                Some(rows(&["failed"]))
+            },
+        );
+        assert_eq!(reload_build(&q).next_job, 1);
+        write(&spawn, 635, 'a', Some(rows(&["succeeded"])));
+        refresh(&q, 636, &down, |_, _, _| {
+            panic!("worker report needs no poll")
+        });
+        assert_eq!(reload_build(&q).next_job, 1);
     }
 
     #[test]
