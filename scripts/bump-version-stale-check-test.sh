@@ -24,9 +24,10 @@
 # lock entries and emits regenerated man pages, so the script
 # reaches the stale check without a network fetch or a real build.
 # The bumped fixture also exercises the release workflow's exact
-# staging and stray-file allowlist lines (extracted from
-# .github/workflows/release.yml, so the test cannot drift from the
-# workflow it pins), and a lock entry lagging the workspace version
+# staging paths and stray-file allowlist (the shared post-release-bump
+# action inputs, extracted from .github/workflows/release.yml, so the
+# test cannot drift from the workflow it pins), and a lock entry
+# lagging the workspace version
 # must synchronize instead of failing the bump's diff guard. A
 # manifest carrying a literal version instead of inheriting fails
 # closed in both the bump and the workspace-version check, and a
@@ -356,23 +357,46 @@ assert_released_decision() {
 }
 
 # assert_release_workflow_surfaces DIR — run the release workflow's
-# exact staging line and stray-file allowlist (extracted from
-# release.yml) against the bumped fixture: every version surface
+# exact staging paths and stray-file allowlist (the shared
+# post-release-bump action's `paths` and `allowed` inputs, extracted
+# from release.yml) against the bumped fixture: every version surface
 # stages (the member manifests carry no copy and do not move),
-# nothing is stray, and a
-# further unstaged change is still caught, so the allowlist cannot
-# pass vacuously.
+# nothing is stray, and a further unstaged change is still caught, so
+# the allowlist cannot pass vacuously.
 assert_release_workflow_surfaces() {
-  local dir="$1" add_line stray_line stray staged expected
-  add_line=$(sed -n 's/^          \(git add .*\)$/\1/p' "$RELEASE_YML")
-  stray_line=$(sed -n 's/^          \(stray=.*\)$/\1/p' "$RELEASE_YML")
-  if [ "$(printf '%s\n' "$add_line" | grep -c .)" -ne 1 ] || [ "$(printf '%s\n' "$stray_line" | grep -c .)" -ne 1 ]; then
-    echo "FAIL: could not extract exactly one staging and one allowlist line from release.yml" >&2
+  local dir="$1" paths allowed stray staged expected
+  paths=$(awk '
+    /^          paths: \|$/ { in_paths=1; next }
+    in_paths && /^            / { sub(/^            /, ""); print; next }
+    in_paths { exit }
+  ' "$RELEASE_YML")
+  allowed=$(awk '
+    /^          allowed: \|$/ { in_allowed=1; next }
+    in_allowed && /^            / { sub(/^            /, ""); print; next }
+    in_allowed { exit }
+  ' "$RELEASE_YML")
+  if [ -z "$paths" ] || [ -z "$allowed" ]; then
+    echo "FAIL: could not extract paths/allowed inputs from release.yml" >&2
     failures=1
     return
   fi
-  (cd "$dir" && eval "$add_line")
-  stray=$(cd "$dir" && eval "$stray_line" && printf '%s' "$stray")
+  # Stage exactly the declared paths, then report any changed path
+  # the allowlist regexes do not cover.
+  stray_paths() {
+    local changed path re ok
+    changed=$(cd "$dir" && git status --porcelain=v1 --no-renames | cut -c4-)
+    for path in $changed; do
+      ok=0
+      while IFS= read -r re; do
+        if grep -Eq "$re" <<<"$path"; then ok=1; break; fi
+      done <<EOF_ALLOWED
+$allowed
+EOF_ALLOWED
+      if [ "$ok" -eq 0 ]; then printf '%s\n' "$path"; fi
+    done
+  }
+  (cd "$dir" && while IFS= read -r path; do git add -- "$path"; done <<<"$paths")
+  stray=$(stray_paths)
   # LC_ALL=C: the expected order is byte order ('-' before '.');
   # locale collation orders man/freshcrab.1 before
   # man/freshcrab-new.1 and fails this case under en_US.UTF-8.
@@ -384,8 +408,8 @@ assert_release_workflow_surfaces() {
     return
   fi
   printf 'stray change\n' >> "$dir/README.md"
-  stray=$(cd "$dir" && eval "$stray_line" && printf '%s' "$stray")
-  if [ "$stray" != ' M README.md' ]; then
+  stray=$(stray_paths)
+  if [ "$stray" != 'README.md' ]; then
     echo "FAIL: release workflow allowlist missed a stray change ([${stray}])" >&2
     failures=1
     return
@@ -395,8 +419,8 @@ assert_release_workflow_surfaces() {
   # its man page in the bump: both stage and pass the allowlist.
   printf '.TH FRESHCRAB-NEW 1 "" "freshcrab-new 9.9.10"\n' > "$dir/man/freshcrab-new.1"
   rm "$dir/man/freshcrab.1"
-  (cd "$dir" && eval "$add_line")
-  stray=$(cd "$dir" && eval "$stray_line" && printf '%s' "$stray")
+  (cd "$dir" && while IFS= read -r path; do git add -- "$path"; done <<<"$paths")
+  stray=$(stray_paths)
   staged=$(cd "$dir" && git diff --cached --name-only | LC_ALL=C sort)
   expected=$(printf 'Cargo.lock\nCargo.toml\nman/freshcrab-new.1\nman/freshcrab.1')
   if [ -n "$stray" ] || [ "$staged" != "$expected" ]; then
