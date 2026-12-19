@@ -42,7 +42,6 @@
 # distro librpm.
 ARG GEECTL_VERSION=0.4.3
 ARG RPMCRAB_VERSION=0.4.7
->>>>>>> 39f9919 (feat(metrics): surface geectl and rpmcrab tool counters)
 ARG SPEC_CLEANER_VERSION=1.3.3
 
 # --- Stage 1: build the static binary -------------------------------------
