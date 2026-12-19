@@ -99,6 +99,11 @@ fn project_path(mr: &GitLabMergeRequest) -> String {
 /// The default host: the cloud host, served by the plain `GITLAB_TOKEN`.
 pub(crate) const DEFAULT_HOST: &str = "gitlab.com";
 
+/// The plain token variable serving the default host; a non-default
+/// host reads the host-suffixed form (`token_var_for_host`). One
+/// spelling, shared by every reader and the deployment checks.
+pub(crate) const TOKEN_ENV: &str = "GITLAB_TOKEN";
+
 /// The GitLab source: polls GitLab for open merge requests into
 /// the queue.
 pub struct GitLabSource<'a> {
@@ -141,7 +146,7 @@ impl<'a> GitLabSource<'a> {
     fn no_token_reason(&self) -> String {
         format!(
             "no {} configured",
-            crate::sources::token_var_for_host("GITLAB_TOKEN", DEFAULT_HOST, &self.host)
+            crate::sources::token_var_for_host(TOKEN_ENV, DEFAULT_HOST, &self.host)
         )
     }
 

@@ -708,8 +708,8 @@ const CREDENTIAL_ENV: &[&str] = &[
     geectl::auth::OBS_USERNAME_VAR,
     geectl::auth::OBS_PASSWORD_VAR,
     geectl::auth::OBS_APIKEY_VAR,
-    "GITHUB_TOKEN",
-    "GITLAB_TOKEN",
+    crate::sources::github::TOKEN_ENV,
+    crate::sources::gitlab::TOKEN_ENV,
 ];
 
 /// The per-host forge tokens present in the daemon's environment:
@@ -723,12 +723,14 @@ const CREDENTIAL_ENV: &[&str] = &[
 /// deterministic. The plain token is already in
 /// [`CREDENTIAL_ENV`], so it never appears here.
 fn per_host_token_names(env_names: &[String]) -> Vec<String> {
+    let github_prefix = format!("{}_", crate::sources::github::TOKEN_ENV);
+    let gitlab_prefix = format!("{}_", crate::sources::gitlab::TOKEN_ENV);
     let mut names: Vec<String> = env_names
         .iter()
         .filter(|name| {
             let Some(suffix) = name
-                .strip_prefix("GITHUB_TOKEN_")
-                .or_else(|| name.strip_prefix("GITLAB_TOKEN_"))
+                .strip_prefix(&github_prefix)
+                .or_else(|| name.strip_prefix(&gitlab_prefix))
             else {
                 return false;
             };

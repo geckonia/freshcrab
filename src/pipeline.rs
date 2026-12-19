@@ -4598,7 +4598,7 @@ fn github_discovery_sources_with<'a>(
         config,
         read,
         ForgeKind::GitHub,
-        "GITHUB_TOKEN",
+        crate::sources::github::TOKEN_ENV,
         crate::sources::github::DEFAULT_HOST,
         |http, instance, host, token| {
             GitHubSource::new(http, instance, config.github_repos_for_host(host), token)
@@ -4633,7 +4633,7 @@ fn gitlab_discovery_sources_with<'a>(
         config,
         read,
         ForgeKind::GitLab,
-        "GITLAB_TOKEN",
+        crate::sources::gitlab::TOKEN_ENV,
         crate::sources::gitlab::DEFAULT_HOST,
         |http, instance, _host, token| GitLabSource::new(http, instance, token),
     )
