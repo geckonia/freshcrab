@@ -9,13 +9,10 @@
 # relaxing the checks — see the "Keeping dependencies fresh" section in
 # the README.
 #
-# Note on the `docker` entry: Dependabot's docker ecosystem only scans
-# files named `Dockerfile` (not `Containerfile`), which is why the
-# container definition is `Dockerfile`. The base image is
-# `registry.opensuse.org/opensuse/tumbleweed:latest` (rolling), so there
-# is no versioned tag for Dependabot to bump while it stays on `latest`;
-# if the base is ever pinned to a dated snapshot, Dependabot will
-# propose the update.
+# No `docker` entry: the Tumbleweed base floats on `latest`
+# (rolling), and Dependabot's docker ecosystem does not scan
+# `Containerfile`. Tool-version ARGs and quadlet digests are
+# covered by tool-pin-bump/freshness (scripts/check-tool-pins.py).
 
 version: 2
 updates:
@@ -41,10 +38,3 @@ updates:
     # nudges a re-pin before the SHA is GC'd.
     ignore:
       - dependency-name: "dtolnay/rust-toolchain"
-
-  # Container base image (Dockerfile).
-  - package-ecosystem: "docker"
-    directory: "/"
-    schedule:
-      interval: "weekly"
-    open-pull-requests-limit: 100

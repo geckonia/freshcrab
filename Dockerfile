@@ -3,12 +3,12 @@
 # Four stages:
 #   1. builder: build the static Rust binaries (cargo build --release):
 #      freshcrab (daemon + CLI) and freshcrab-ui (dashboard).
-#   2. tools: build/install the pinned validator tools (see the pins
-#      below) from crates.io and PyPI.
+#   2. tools: build/install the pinned worker tools (see the pins
+#      below) from crates.io, PyPI and npm.
 #   3. skill: fetch the opensuse-packaging-skill docs at a tagged release.
-#   4. runtime: a minimal openSUSE image with the binary, the pinned
-#      tools, and the remaining distro worker tools (bugwarden,
-#      opencode, open-code-review) installed with zypper.
+#   4. runtime: a minimal openSUSE image with the binary and the
+#      pinned tools. Distro packages provide runtime libraries and
+#      the external tools rpmcrab shells out to.
 #      Nothing is built from source in the runtime stage.
 #
 #      The runtime stage ships no sandbox tooling on purpose: no
@@ -24,7 +24,7 @@
 # release of openSUSE/openSUSE-packaging-skill (see the skill stage) and
 # copied into the image at /usr/share/doc/freshcrab/opensuse-packaging-skill/
 # (see docs/runbook.md). The tag is bumped by the weekly skill-tag-bump
-# workflow: Dependabot's docker ecosystem tracks FROM image tags only.
+# workflow: Dependabot cannot track a git tag fetched in a build stage.
 # The commit SHA is pinned alongside the tag and the build verifies the
 # clone matches it, so a mutable tag that moves fails the build.
 #
@@ -35,18 +35,22 @@
 # and source keys, the worker container receives only its OBS
 # instance's credentials and the model provider key.
 
-# --- Pinned validator tooling ----------------------------------------------
-# Exact pins from crates.io/PyPI, not distro packages: a Tumbleweed
-# rebuild must not change tool versions. The base and distro
-# runtime libraries float. Registry pins only where version
-# independence is real; rpm-matching dependencies stay
-# distro-sourced. spec-cleaner venv uses --system-site-packages so
-# pip uses the distro python-rpm-spec/rpm bindings matching the
-# image rpm. rpmcrab builds against distro rpm-devel, runs on
-# distro librpm.
+# --- Pinned worker tooling -------------------------------------------------
+# Exact pins from crates.io/PyPI/npm, not distro packages: a
+# Tumbleweed rebuild must not change tool versions. The Tumbleweed
+# base floats on latest (rolling distro); fixed bookworm bases
+# stay digest-pinned. Dependabot cannot see the version ARGs:
+# tool-pin-bump bumps pins behind their registry, freshness fails
+# on a pin differing from registry latest. Registry pins only
+# where version independence is real; rpm-matching dependencies
+# stay distro-sourced. The agent runtime is not shipped here.
+# spec-cleaner venv uses --system-site-packages so pip uses the
+# distro python-rpm-spec/rpm bindings matching the image rpm.
+# rpmcrab builds against distro rpm-devel, runs on distro librpm.
 ARG GEECTL_VERSION=0.4.3
 ARG RPMCRAB_VERSION=0.4.7
 ARG SPEC_CLEANER_VERSION=1.3.3
+ARG OPEN_CODE_REVIEW_VERSION=1.14.16
 
 # --- Stage 1: build the static binary -------------------------------------
 FROM registry.opensuse.org/opensuse/tumbleweed:latest AS builder
@@ -68,7 +72,7 @@ COPY worker/external-spawn-template.md ./worker/external-spawn-template.md
 COPY worker/external-delegate-template.md ./worker/external-delegate-template.md
 RUN cargo build --release --locked -p freshcrab -p freshcrab-ui
 
-# --- Stage 2: pinned validator tools ---------------------------------------
+# --- Stage 2: pinned worker tools ------------------------------------------
 # Built/installed here so the runtime stage stays free of compilers.
 # rpmcrab needs rpm-devel + clang (bindgen over the librpm headers) at
 # build time and librpm at runtime (the runtime stage installs `rpm`).
@@ -77,11 +81,12 @@ FROM registry.opensuse.org/opensuse/tumbleweed:latest AS tools
 ARG GEECTL_VERSION
 ARG RPMCRAB_VERSION
 ARG SPEC_CLEANER_VERSION
+ARG OPEN_CODE_REVIEW_VERSION
 
 RUN zypper --non-interactive refresh && \
     zypper --non-interactive install --no-recommends \
         cargo cmake rust clang rpm-devel rpm-build \
-        python3 python3-pip \
+        python3 python3-pip nodejs npm \
         "python3dist(python-rpm-spec)" "python3dist(rpm)" \
     && zypper clean --all
 
@@ -89,6 +94,12 @@ RUN cargo install geectl --version "${GEECTL_VERSION}" --locked \
         --root /opt/tools
 RUN cargo install rpmcrab --version "${RPMCRAB_VERSION}" --locked \
         --root /opt/tools
+# open-code-review is a Node launcher, so the runtime stage
+# installs nodejs (not npm) and sets OCR_NO_UPDATE=1: the tool
+# otherwise self-updates past its pin.
+RUN npm install -g --prefix /opt/npm-tools \
+        "@alibaba-group/open-code-review@${OPEN_CODE_REVIEW_VERSION}" \
+    && npm cache clean --force
 RUN python3 -m venv --system-site-packages /opt/spec-cleaner && \
     /opt/spec-cleaner/bin/pip install --no-cache-dir \
         "spec-cleaner==${SPEC_CLEANER_VERSION}"
@@ -119,20 +130,17 @@ RUN zypper --non-interactive refresh && \
 
 # --- Stage 4: runtime ------------------------------------------------------
 # This stage is the worker image for the live executor: the runtime
-# image plus the pinned validator tools and distro agent runtime below.
+# image plus the pinned worker tools below.
 FROM registry.opensuse.org/opensuse/tumbleweed:latest
 
 LABEL org.opencontainers.image.title="freshcrab"
 LABEL org.opencontainers.image.description="Automatic updater and validator for openSUSE Tumbleweed/Factory"
 
-# Worker tooling (live executor): geectl, rpmcrab and spec-cleaner are
-# the pinned builds from the tools stage (see the pins at the top).
-# The agent runtime, the review grader and bugwarden remain distro
-# packages, installed unpinned — the image takes whatever version
-# Tumbleweed currently carries, because a pinned distro version that
-# leaves Tumbleweed fails the build (2.4.4 did exactly that;
-# open-code-review 1.14.9 was the same failure waiting to happen).
-# `python3` runs the pinned spec-cleaner venv; the distro
+# Worker tooling (live executor): geectl, rpmcrab, spec-cleaner
+# and open-code-review are the pinned builds
+# from the tools stage (see the pins at the top). `nodejs` runs the
+# open-code-review launcher. `python3` runs the pinned spec-cleaner
+# venv; the distro
 # python-rpm-spec and rpm Python bindings are installed alongside it
 # (via their python3dist capabilities, so they track the distro
 # python and rpm) because they must match the image's rpm, not a
@@ -148,10 +156,13 @@ LABEL org.opencontainers.image.description="Automatic updater and validator for 
 ARG GEECTL_VERSION
 ARG RPMCRAB_VERSION
 ARG SPEC_CLEANER_VERSION
+ARG OPEN_CODE_REVIEW_VERSION
+
+ENV OCR_NO_UPDATE=1
 
 RUN zypper --non-interactive refresh && \
     zypper --non-interactive install --no-recommends \
-        bugwarden opencode open-code-review python3 git-core \
+        python3 nodejs git-core \
         "python3dist(python-rpm-spec)" "python3dist(rpm)" \
         rpm rpm-build appstream-glib bash binutils bzip2 \
         checkbashisms dash desktop-file-utils file gzip tar xz zstd \
@@ -160,17 +171,22 @@ RUN zypper --non-interactive refresh && \
 COPY --from=tools /opt/tools/bin/geectl /usr/local/bin/geectl
 COPY --from=tools /opt/tools/bin/rpmcrab /usr/local/bin/rpmcrab
 COPY --from=tools /opt/spec-cleaner /opt/spec-cleaner
-RUN ln -s /opt/spec-cleaner/bin/spec-cleaner /usr/local/bin/spec-cleaner
+COPY --from=tools /opt/npm-tools /opt/npm-tools
+RUN ln -s /opt/spec-cleaner/bin/spec-cleaner /usr/local/bin/spec-cleaner && \
+    ln -s /opt/npm-tools/bin/ocr /usr/local/bin/ocr
 
 # The binaries: daemon + CLI, and the standalone dashboard.
 COPY --from=builder /src/target/release/freshcrab /usr/local/bin/freshcrab
 COPY --from=builder /src/target/release/freshcrab-ui /usr/local/bin/freshcrab-ui
 
 # Tool inventory (live executor): every tool the agent brief names
-# must be present in the worker image, six of them must answer
-# --version (opencode, ocr, freshcrab, rpmcrab, spec-cleaner,
-# geectl), and the three pinned tools must answer with EXACTLY the
-# pinned version — any drift fails the build. Spec-cleaner's
+# must be present in the worker image; bugwarden and opencode
+# must be absent (independent container / deployment runtime).
+# Five of the present tools must answer
+# --version (ocr, freshcrab, rpmcrab, spec-cleaner,
+# geectl), and every pinned tool must answer with
+# EXACTLY the pinned version — any drift fails the build.
+# Spec-cleaner's
 # rpm-matching dependencies must resolve from the distro system
 # site-packages (never the venv/PyPI), and the rpm bindings version
 # must equal the distro rpm package version. The resolved versions
@@ -178,13 +194,15 @@ COPY --from=builder /src/target/release/freshcrab-ui /usr/local/bin/freshcrab-ui
 # /usr/share/doc/freshcrab/worker-tool-versions.txt in the image —
 # a later regression is traceable without rebuilding to inspect.
 RUN set -euo pipefail; \
-    for tool in rpmcrab spec-cleaner geectl bugwarden ocr opencode freshcrab freshcrab-ui git; do \
+    for tool in rpmcrab spec-cleaner geectl ocr freshcrab freshcrab-ui git; do \
         command -v "${tool}" >/dev/null || { echo "worker image: ${tool} missing" >&2; exit 1; }; \
     done; \
-    OPENCODE_VERSION="$(opencode --version)" || { echo "worker image: opencode --version failed" >&2; exit 1; }; \
-    OPENCODE_VERSION="${OPENCODE_VERSION%%$'\n'*}"; \
-    OCR_VERSION="$(ocr --version)" || { echo "worker image: ocr --version failed" >&2; exit 1; }; \
-    OCR_VERSION="${OCR_VERSION%%$'\n'*}"; \
+    for tool in bugwarden opencode; do \
+        if command -v "${tool}" >/dev/null; then echo "worker image: ${tool} must not be installed" >&2; exit 1; fi; \
+    done; \
+    OCR_ACTUAL="$(ocr --version)" || { echo "worker image: ocr --version failed" >&2; exit 1; }; \
+    OCR_ACTUAL="${OCR_ACTUAL%%$'\n'*}"; \
+    case "${OCR_ACTUAL}" in "open-code-review v${OPEN_CODE_REVIEW_VERSION} "*) ;; *) echo "worker image: ocr version '${OCR_ACTUAL}' != pinned ${OPEN_CODE_REVIEW_VERSION}" >&2; exit 1;; esac; \
     FRESHCRAB_VERSION="$(freshcrab --version)" || { echo "worker image: freshcrab --version failed" >&2; exit 1; }; \
     FRESHCRAB_VERSION="${FRESHCRAB_VERSION%%$'\n'*}"; \
     FRESHCRAB_UI_VERSION="$(freshcrab-ui --version)" || { echo "worker image: freshcrab-ui --version failed" >&2; exit 1; }; \
@@ -209,13 +227,12 @@ RUN set -euo pipefail; \
     [ "${RPM_BINDINGS_VERSION}" = "${DISTRO_RPM_VERSION}" ] || { echo "worker image: rpm Python bindings ${RPM_BINDINGS_VERSION} != distro rpm ${DISTRO_RPM_VERSION}" >&2; exit 1; }; \
     [ -n "${PYTHON_RPM_SPEC_VERSION}" ] || { echo "worker image: python-rpm-spec version empty" >&2; exit 1; }; \
     mkdir -p /usr/share/doc/freshcrab && \
-    [ -n "${OPENCODE_VERSION}" ] || { echo "worker image: opencode --version empty" >&2; exit 1; }; \
-    [ -n "${OCR_VERSION}" ] || { echo "worker image: ocr --version empty" >&2; exit 1; }; \
+    [ -n "${OCR_ACTUAL}" ] || { echo "worker image: ocr --version empty" >&2; exit 1; }; \
     { printf '%s\n' "${FRESHCRAB_VERSION}" "${FRESHCRAB_UI_VERSION}" "${GEECTL_ACTUAL}" \
         "${RPMCRAB_ACTUAL}" "spec-cleaner ${SPEC_CLEANER_ACTUAL}" \
         "python-rpm-spec ${PYTHON_RPM_SPEC_VERSION} (distro, matches rpm ${DISTRO_RPM_VERSION})" \
         "rpm Python bindings ${RPM_BINDINGS_VERSION} (distro)" \
-        "${OPENCODE_VERSION}" "${OCR_VERSION}"; } \
+        "${OCR_ACTUAL}"; } \
         | tee /usr/share/doc/freshcrab/worker-tool-versions.txt
 
 # The opensuse-packaging-skill docs (fetched at build time, see the skill stage).
