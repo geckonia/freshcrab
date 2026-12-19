@@ -2017,10 +2017,18 @@ fn forward_candidate_instances(queue: &Queue, now: u64) -> Vec<String> {
 
 // Scope previews include deferred forwards even while their retry clocks run.
 pub(crate) fn forward_source(record: &ReviewRecord) -> Option<(&str, &str)> {
-    if record.backend != "obs"
-        || !matches!(record.status.as_str(), "open" | "triaged" | "actioned")
-        || record.verdict_role != "own-change"
-    {
+    if !matches!(record.status.as_str(), "open" | "triaged" | "actioned") {
+        return None;
+    }
+    forward_source_any_status(record)
+}
+
+/// The forward source regardless of record status: an escalated
+/// record can clear its escalation on refresh and a terminal
+/// one can reopen, so scope preview must surface both before
+/// they become forward-eligible again.
+pub(crate) fn forward_source_any_status(record: &ReviewRecord) -> Option<(&str, &str)> {
+    if record.backend != "obs" || record.verdict_role != "own-change" {
         return None;
     }
     split_repository(ForgeKind::Obs, &record.binding.as_ref()?.target_repository)

@@ -7474,6 +7474,66 @@ fn in_scope(
     false
 }
 
+/// Whether an acting stage (classify, verdict recording,
+/// handover dispatch, fix routing, comment/accept arms) may act
+/// on a record under the current scope. Discovery and refresh
+/// keep the wider `in_scope` visibility for the gate; acting
+/// rechecks here, so narrowing the scope stops actions on
+/// records that only the queued-repository or own-filing
+/// bypass kept visible. A bare package selector admits only
+/// with a pending or in-progress queue entry binding that
+/// package; exclusions always win.
+pub(crate) fn review_action_in_scope(
+    config: &Config,
+    entries: &[QueueEntry],
+    record: &ReviewRecord,
+) -> bool {
+    let owned = record
+        .binding
+        .as_ref()
+        .map(|binding| binding.target_repository.clone())
+        .filter(|target| !target.is_empty())
+        .or_else(|| {
+            record
+                .signal_snapshot
+                .as_ref()
+                .and_then(|stored| serde_json::from_value::<SignalSnapshot>(stored.clone()).ok())
+                .map(|snapshot| snapshot.target_repository)
+                .filter(|target| !target.is_empty())
+        })
+        .unwrap_or_default();
+    let target = owned.as_str();
+    if target.is_empty() {
+        // No target to check against exclusions; only an
+        // explicit package list excludes an unknown target.
+        return config.packages.is_empty();
+    }
+    let target_branch = record
+        .signal_snapshot
+        .as_ref()
+        .and_then(|stored| serde_json::from_value::<SignalSnapshot>(stored.clone()).ok())
+        .and_then(|snapshot| snapshot.target_branch);
+    if is_pool_target(&target_branch) || is_maintenance_target(target) {
+        return false;
+    }
+    match record.backend.as_str() {
+        "bugzilla" => return config.watched_bug(target),
+        "jira" => return config.watched_jira_project(target),
+        "redmine" => return config.watched_redmine_project(target),
+        _ => {}
+    }
+    let package = crate::ident::last_segment_package(target);
+    if package.is_empty() || !config.repository_in_scope(target, Some(package)) {
+        return false;
+    }
+    if config.packages.is_empty() || config.packages.iter().any(|p| p == target) {
+        return true;
+    }
+    entries.iter().any(|entry| {
+        entry.package == package && matches!(entry.status.as_str(), "pending" | "in_progress")
+    })
+}
+
 /// A discovered submission, with its endpoints resolved: the OBS
 /// summary carries them; a Gitea global-search summary does not, so
 /// the endpoints come from a `show`.
@@ -10858,6 +10918,8 @@ pub struct ClassifyReport {
     pub human: usize,
     /// Terminal records: classified never; the ref left the server.
     pub skipped_terminal: usize,
+    /// Records outside the current acting scope.
+    pub skipped_out_of_scope: usize,
     /// Escalated records whose server state is unchanged:
     /// classification leaves them parked (step 4 re-opens them
     /// only when the state changes).
@@ -10898,6 +10960,7 @@ pub struct ClassifyReport {
 /// clean snapshot to the ruleset. `None` classifies whatever is
 /// stored (the standalone and test behaviour).
 pub fn classify_records(
+    config: &Config,
     ruleset_path: &str,
     queue: &mut Queue,
     dry_run: &DryRun,
@@ -10920,6 +10983,10 @@ pub fn classify_records(
         };
         if record.status == "terminal" {
             report.skipped_terminal += 1;
+            continue;
+        }
+        if !review_action_in_scope(config, queue.store.entries(), &record) {
+            report.skipped_out_of_scope += 1;
             continue;
         }
         if record.status == "escalated" {
@@ -11372,6 +11439,7 @@ pub struct VerdictStageReport {
 /// is returned, the caller logs it loudly, the grades stay
 /// staged, and the run continues, like the other review stages.
 pub fn record_pending_verdicts(
+    config: &Config,
     queue: &mut Queue,
     dry_run: &DryRun,
     ruleset_path: &str,
@@ -11381,6 +11449,7 @@ pub fn record_pending_verdicts(
     let keys: Vec<(String, String, PendingGrade)> = queue
         .entries()
         .iter()
+        .filter(|r| review_action_in_scope(config, queue.store.entries(), r))
         .filter_map(|r| {
             r.pending_grade
                 .clone()
@@ -11669,6 +11738,7 @@ fn refuse_stale_grade_stamp(
 }
 
 pub fn route_hotfix_fix_work(
+    config: &Config,
     queue: &mut Queue,
     dry_run: &DryRun,
 ) -> Result<FixWorkRouteReport, ReviewQueueError> {
@@ -11694,6 +11764,10 @@ pub fn route_hotfix_fix_work(
             // server: the verdict and the flag are still recorded,
             // but there is nothing to fix.
             if record.status == "terminal" {
+                report.deferred += 1;
+                return None;
+            }
+            if !review_action_in_scope(config, queue.entries(), record) {
                 report.deferred += 1;
                 return None;
             }
@@ -12092,6 +12166,7 @@ fn closed_snapshot_status(record: &ReviewRecord, freshness: &str) -> Option<Stri
 
 #[allow(clippy::too_many_arguments)]
 pub fn dispatch_review_handovers(
+    config: &Config,
     queue: &Queue,
     dry_run: &DryRun,
     discovery: Option<&ReviewerDiscoveryRecord>,
@@ -12103,6 +12178,7 @@ pub fn dispatch_review_handovers(
     queue_path: &str,
 ) -> ReviewHandoverDispatchReport {
     dispatch_review_handovers_with_guard_hook(
+        config,
         queue,
         dry_run,
         discovery,
@@ -12284,6 +12360,7 @@ fn retire_decided_review_requests(
 /// as `crate::atomic::guard_lock_with_retry_hook`.
 #[allow(clippy::too_many_arguments)]
 fn dispatch_review_handovers_with_guard_hook(
+    config: &Config,
     queue: &Queue,
     dry_run: &DryRun,
     discovery: Option<&ReviewerDiscoveryRecord>,
@@ -12378,6 +12455,10 @@ fn dispatch_review_handovers_with_guard_hook(
         // retirement is already counted, so the loop skips these
         // records instead of counting it twice.
         if cleaned.contains(&index) {
+            continue;
+        }
+        if !review_action_in_scope(config, queue.entries(), record) {
+            report.skipped += 1;
             continue;
         }
         if record.backend != "obs" {
@@ -14563,6 +14644,7 @@ impl ArmSetup {
                     && r.status != "terminal"
                     && r.status != "escalated"
                     && r.action.as_deref() == Some(action)
+                    && review_action_in_scope(config, queue.store.entries(), r)
                     && extra_filter(r)
             })
             .cloned()
@@ -20241,7 +20323,12 @@ mod tests {
         let mut record = fixable_record("obs:42", package);
         record.instance_url = OBS_FILING_URL.into();
         queue.reviews_mut().push(record);
-        assert_eq!(route_hotfix_fix_work(queue, &live()).unwrap().routed, 1);
+        assert_eq!(
+            route_hotfix_fix_work(&Config::default(), queue, &live())
+                .unwrap()
+                .routed,
+            1
+        );
     }
 
     fn fixable_record(reference: &str, package: &str) -> ReviewRecord {
@@ -20287,7 +20374,7 @@ mod tests {
         let mut store = Queue::open(&path).unwrap();
         let summary = fixable_record("obs:42", "foo");
         store.reviews_mut().push(summary.clone());
-        route_hotfix_fix_work(&mut store, &live()).unwrap();
+        route_hotfix_fix_work(&Config::default(), &mut store, &live()).unwrap();
         let config = Config {
             packages: vec!["devel:tools/foo".into()],
             ..Default::default()
@@ -20328,7 +20415,7 @@ mod tests {
         let mut review = fixable_record("obs:42", "foo");
         review.binding.as_mut().unwrap().source_commit = Some("old".into());
         store.reviews_mut().push(review.clone());
-        route_hotfix_fix_work(&mut store, &live()).unwrap();
+        route_hotfix_fix_work(&Config::default(), &mut store, &live()).unwrap();
         assert_eq!(
             store.pending_in_scope(&Config::default(), 0, 1, None).len(),
             1
@@ -20350,7 +20437,9 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(
-            route_hotfix_fix_work(&mut store, &live()).unwrap().routed,
+            route_hotfix_fix_work(&Config::default(), &mut store, &live())
+                .unwrap()
+                .routed,
             0
         );
         assert_eq!(
@@ -20365,7 +20454,7 @@ mod tests {
         let mut record = fixable_record("obs:42", "foo");
         record.binding.as_mut().unwrap().target_commit = Some("first".into());
         store.reviews_mut().push(record.clone());
-        route_hotfix_fix_work(&mut store, &live()).unwrap();
+        route_hotfix_fix_work(&Config::default(), &mut store, &live()).unwrap();
         let config = Config::default();
         assert_eq!(store.pending_in_scope(&config, 0, 1, None).len(), 1);
         record.binding.as_mut().unwrap().target_commit = Some("second".into());
@@ -20382,7 +20471,7 @@ mod tests {
         let path = tmp_path("fix-work-rebound");
         let mut store = Queue::open(&path).unwrap();
         store.reviews_mut().push(fixable_record("obs:42", "foo"));
-        route_hotfix_fix_work(&mut store, &live()).unwrap();
+        route_hotfix_fix_work(&Config::default(), &mut store, &live()).unwrap();
         drop(store);
         let mut store = Queue::open(&path).unwrap();
         let mut config = Config {
@@ -20407,7 +20496,7 @@ mod tests {
     fn routed_hotfix_requires_live_provenance_even_when_bare_package_is_watched() {
         let mut store = Queue::open(&tmp_path("fix-work-provenance")).unwrap();
         store.reviews_mut().push(fixable_record("obs:42", "foo"));
-        route_hotfix_fix_work(&mut store, &live()).unwrap();
+        route_hotfix_fix_work(&Config::default(), &mut store, &live()).unwrap();
         let config = Config {
             packages: vec!["foo".into(), "devel:tools/foo".into()],
             ..Default::default()
@@ -20448,7 +20537,7 @@ mod tests {
         let path = tmp_path("fix-stale-origin");
         let mut store = Queue::open(&path).unwrap();
         store.reviews_mut().push(fixable_record("obs:42", "foo"));
-        route_hotfix_fix_work(&mut store, &live()).unwrap();
+        route_hotfix_fix_work(&Config::default(), &mut store, &live()).unwrap();
         let old = store.find_for("foo", "default").unwrap().handoff.clone();
         store.reviews_mut()[0]
             .binding
@@ -20456,10 +20545,12 @@ mod tests {
             .unwrap()
             .target_commit = Some("different".into());
         store.save(&live()).unwrap();
-        route_hotfix_fix_work(&mut store, &DryRun::new(true)).unwrap();
+        route_hotfix_fix_work(&Config::default(), &mut store, &DryRun::new(true)).unwrap();
         assert_eq!(store.find_for("foo", "default").unwrap().status, "pending");
         assert_eq!(
-            route_hotfix_fix_work(&mut store, &live()).unwrap().routed,
+            route_hotfix_fix_work(&Config::default(), &mut store, &live())
+                .unwrap()
+                .routed,
             0
         );
         drop(store);
@@ -20468,7 +20559,9 @@ mod tests {
         assert_eq!(entry.status, "escalated");
         assert_eq!(entry.handoff, old);
         assert_eq!(
-            route_hotfix_fix_work(&mut store, &live()).unwrap().routed,
+            route_hotfix_fix_work(&Config::default(), &mut store, &live())
+                .unwrap()
+                .routed,
             0
         );
     }
@@ -20478,7 +20571,9 @@ mod tests {
         let mut store = Queue::open(&tmp_path("fix-work-scope")).unwrap();
         store.reviews_mut().push(fixable_record("obs:42", "foo"));
         assert_eq!(
-            route_hotfix_fix_work(&mut store, &live()).unwrap().routed,
+            route_hotfix_fix_work(&Config::default(), &mut store, &live())
+                .unwrap()
+                .routed,
             1
         );
         let mut config = Config {
@@ -20487,13 +20582,106 @@ mod tests {
         };
         assert_eq!(store.pending_in_scope(&config, 0, 1, None).len(), 1);
         config.packages = vec!["foo".into()];
-        // Offline selection cannot bind a bare Factory name to this repository.
-        assert!(store.pending_in_scope(&config, 0, 1, None).is_empty());
+        // Bound fix work accepts the bare package selector.
+        assert_eq!(store.pending_in_scope(&config, 0, 1, None).len(), 1);
         config.exclusions.push("foo".into());
         assert!(store.pending_in_scope(&config, 0, 1, None).is_empty());
         config.exclusions.clear();
         config.packages = vec!["other/foo".into()];
         assert!(store.pending_in_scope(&config, 0, 1, None).is_empty());
+    }
+
+    #[test]
+    fn scope_narrowing_stops_review_stage_actions() {
+        let mut store = Queue::open(&tmp_path("fix-work-narrowed")).unwrap();
+        store.reviews_mut().push(fixable_record("obs:42", "foo"));
+        let narrowed = Config {
+            packages: vec!["bar".into()],
+            ..Default::default()
+        };
+        // The record stays visible for the gate, but no acting
+        // stage may route fix work for it under narrowed scope.
+        assert_eq!(
+            route_hotfix_fix_work(&narrowed, &mut store, &live())
+                .unwrap()
+                .routed,
+            0
+        );
+        assert!(store.find_for("foo", "default").is_none());
+        let admitted = Config {
+            packages: vec!["devel:tools/foo".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            route_hotfix_fix_work(&admitted, &mut store, &live())
+                .unwrap()
+                .routed,
+            1
+        );
+    }
+
+    #[test]
+    fn bound_hotfix_admission_covers_maintained_cli_and_new_packages() {
+        // OBS bound fix: bare explicit package and maintained
+        // membership admit offline; exclusions still win.
+        let mut store = Queue::open(&tmp_path("fix-work-admission")).unwrap();
+        let mut record = fixable_record("obs:42", "foo");
+        record.instance_url = geectl::obs::OBS_API_BASE.to_string();
+        store.reviews_mut().push(record);
+        route_hotfix_fix_work(&Config::default(), &mut store, &live()).unwrap();
+        let entry = store.find_for("foo", "default").unwrap().clone();
+        let maintained = Config::default();
+        let members: std::collections::BTreeSet<String> = ["foo".to_string()].into();
+        assert!(store.watches_entry(&maintained, &entry, Some(&members)));
+        let bare = Config {
+            packages: vec!["foo".into()],
+            ..Default::default()
+        };
+        assert!(store.watches_entry(&bare, &entry, None));
+        assert!(store.watches_entry(&bare, &entry, Some(&members)));
+        let other = Config {
+            packages: vec!["bar".into()],
+            ..Default::default()
+        };
+        assert!(!store.watches_entry(&other, &entry, Some(&members)));
+        let excluded = Config {
+            packages: vec!["foo".into()],
+            exclusions: vec!["foo".into()],
+            ..Default::default()
+        };
+        assert!(!store.watches_entry(&excluded, &entry, None));
+        // New OBS package: no Factory destinations and no
+        // confirmed same-name mapping yet still admits through
+        // the gateway when the selector allows it.
+        let gateway = crate::test_support::FakeObsGateway::default();
+        assert!(store.watches_entry_with_gateway(&bare, &entry, Some(&members), Some(&gateway)));
+        assert!(store.watches_entry_with_gateway(
+            &maintained,
+            &entry,
+            Some(&members),
+            Some(&gateway)
+        ));
+        // Previously renamed: a recorded destination under a
+        // different name refuses the unconfirmed arm.
+        store.reviews_mut()[0].forward_factory_package = Some("old-foo".into());
+        assert!(!store.watches_entry_with_gateway(&bare, &entry, Some(&members), Some(&gateway)));
+        store.reviews_mut()[0].forward_factory_package = None;
+
+        // Non-OBS bound fix: maintained/CLI membership and the
+        // bare package admit; a missing member refuses.
+        let mut store = Queue::open(&tmp_path("fix-work-admission-forge")).unwrap();
+        let mut record = fixable_record("gitea:42", "foo");
+        record.backend = "gitea".into();
+        record.binding.as_mut().unwrap().target_repository = "owner/foo".into();
+        store.reviews_mut().push(record);
+        route_hotfix_fix_work(&Config::default(), &mut store, &live()).unwrap();
+        let entry = store.find_for("foo", "default").unwrap().clone();
+        assert!(store.watches_entry(&maintained, &entry, Some(&members)));
+        assert!(store.watches_entry(&bare, &entry, None));
+        let strangers: std::collections::BTreeSet<String> = ["bar".to_string()].into();
+        assert!(!store.watches_entry(&maintained, &entry, Some(&strangers)));
+        assert!(!store.watches_entry(&other, &entry, None));
+        assert!(!store.watches_entry(&excluded, &entry, None));
     }
 
     #[test]
@@ -20522,7 +20710,7 @@ mod tests {
         drop(store);
 
         let mut store = Queue::open(&path).unwrap();
-        let report = route_hotfix_fix_work(&mut store, &live).unwrap();
+        let report = route_hotfix_fix_work(&Config::default(), &mut store, &live).unwrap();
         assert_eq!(report.routed, 1);
         assert_eq!(report.already_routed, 0);
         assert_eq!(report.deferred, 0);
@@ -20587,7 +20775,7 @@ mod tests {
         drop(store);
 
         let mut store = Queue::open(&path).unwrap();
-        let report = route_hotfix_fix_work(&mut store, &live).unwrap();
+        let report = route_hotfix_fix_work(&Config::default(), &mut store, &live).unwrap();
         assert_eq!(report.routed, 0);
         assert_eq!(report.already_routed, 0);
         assert_eq!(report.deferred, 3);
@@ -20627,7 +20815,7 @@ mod tests {
         drop(store);
 
         let mut store = Queue::open(&path).unwrap();
-        let report = route_hotfix_fix_work(&mut store, &live).unwrap();
+        let report = route_hotfix_fix_work(&Config::default(), &mut store, &live).unwrap();
         assert_eq!(report.routed, 0);
         assert_eq!(report.already_routed, 2);
         assert_eq!(report.deferred, 0);
@@ -20666,7 +20854,7 @@ mod tests {
         drop(store);
 
         let mut store = Queue::open(&path).unwrap();
-        let report = route_hotfix_fix_work(&mut store, &live).unwrap();
+        let report = route_hotfix_fix_work(&Config::default(), &mut store, &live).unwrap();
         assert_eq!(report.routed, 1);
         let entry = store.find_for("foo", "default").unwrap();
         assert_eq!(entry.kind, UpdateKind::Hotfix);
@@ -20691,7 +20879,7 @@ mod tests {
         drop(store);
 
         let mut store = Queue::open(&path).unwrap();
-        let report = route_hotfix_fix_work(&mut store, &live).unwrap();
+        let report = route_hotfix_fix_work(&Config::default(), &mut store, &live).unwrap();
         assert_eq!(report.routed, 0);
         assert_eq!(report.already_routed, 1);
         let entry = store.find_for("foo", "default").unwrap();
@@ -20716,7 +20904,7 @@ mod tests {
         drop(store);
 
         let mut store = Queue::open(&path).unwrap();
-        let report = route_hotfix_fix_work(&mut store, &live).unwrap();
+        let report = route_hotfix_fix_work(&Config::default(), &mut store, &live).unwrap();
         assert_eq!(report.routed, 0);
         assert_eq!(report.already_routed, 1);
         assert!(store.find("foo").is_none());
@@ -20739,7 +20927,7 @@ mod tests {
         drop(store);
 
         let mut store = Queue::open(&path).unwrap();
-        let report = route_hotfix_fix_work(&mut store, &live).unwrap();
+        let report = route_hotfix_fix_work(&Config::default(), &mut store, &live).unwrap();
         assert_eq!(report.routed, 1);
         assert_eq!(report.already_routed, 0);
         let record = store
@@ -20769,13 +20957,13 @@ mod tests {
         drop(store);
 
         let mut store = Queue::open(&path).unwrap();
-        let report = route_hotfix_fix_work(&mut store, &live).unwrap();
+        let report = route_hotfix_fix_work(&Config::default(), &mut store, &live).unwrap();
         assert_eq!(report.routed, 0);
         assert_eq!(report.already_routed, 0);
         assert_eq!(report.deferred, 1);
         assert_eq!(report.skipped, 0);
         assert!(store.find("foo").is_none());
-        let report = route_hotfix_fix_work(&mut store, &live).unwrap();
+        let report = route_hotfix_fix_work(&Config::default(), &mut store, &live).unwrap();
         assert_eq!(report.routed, 0);
         assert_eq!(report.deferred, 1);
         assert!(store.find("foo").is_none());
@@ -20800,7 +20988,7 @@ mod tests {
         drop(store);
 
         let mut store = Queue::open(&path).unwrap();
-        let report = route_hotfix_fix_work(&mut store, &live).unwrap();
+        let report = route_hotfix_fix_work(&Config::default(), &mut store, &live).unwrap();
         assert_eq!(report.routed, 0);
         assert_eq!(report.already_routed, 0);
         assert_eq!(report.deferred, 1);
@@ -20828,7 +21016,7 @@ mod tests {
         drop(store);
 
         let mut store = Queue::open(&path).unwrap();
-        let report = route_hotfix_fix_work(&mut store, &live).unwrap();
+        let report = route_hotfix_fix_work(&Config::default(), &mut store, &live).unwrap();
         assert_eq!(report.routed, 0);
         assert_eq!(report.already_routed, 0);
         assert_eq!(report.deferred, 1);
@@ -20857,7 +21045,7 @@ mod tests {
         drop(store);
 
         let mut store = Queue::open(&path).unwrap();
-        let report = route_hotfix_fix_work(&mut store, &live).unwrap();
+        let report = route_hotfix_fix_work(&Config::default(), &mut store, &live).unwrap();
         assert_eq!(report.routed, 1);
         assert_eq!(report.already_routed, 0);
         assert_eq!(report.deferred, 0);
@@ -20887,7 +21075,7 @@ mod tests {
         drop(store);
 
         let mut store = Queue::open(&path).unwrap();
-        let report = route_hotfix_fix_work(&mut store, &live).unwrap();
+        let report = route_hotfix_fix_work(&Config::default(), &mut store, &live).unwrap();
         assert_eq!(report.routed, 0);
         assert_eq!(report.already_routed, 0);
         assert_eq!(report.deferred, 1);
@@ -20954,7 +21142,7 @@ mod tests {
         drop(store);
 
         let mut store = Queue::open(&path).unwrap();
-        let report = route_hotfix_fix_work(&mut store, &live).unwrap();
+        let report = route_hotfix_fix_work(&Config::default(), &mut store, &live).unwrap();
         assert_eq!(report.routed, 1);
         assert_eq!(report.already_routed, 0);
         let entry = store.find_for("foo", "default").unwrap();
@@ -21017,7 +21205,7 @@ mod tests {
         drop(store);
 
         let mut store = Queue::open(&path).unwrap();
-        let report = route_hotfix_fix_work(&mut store, &live).unwrap();
+        let report = route_hotfix_fix_work(&Config::default(), &mut store, &live).unwrap();
         assert_eq!(report.routed, 0);
         assert_eq!(report.already_routed, 1);
         let entry = store.find("foo").unwrap();
@@ -21044,7 +21232,7 @@ mod tests {
         drop(store);
 
         let mut store = Queue::open(&path).unwrap();
-        let report = route_hotfix_fix_work(&mut store, &live).unwrap();
+        let report = route_hotfix_fix_work(&Config::default(), &mut store, &live).unwrap();
         assert_eq!(report.routed, 2);
         assert_eq!(report.already_routed, 0);
         let entries: Vec<&QueueEntry> = store
@@ -21096,7 +21284,12 @@ mod tests {
         for _ in 0..3 {
             let mut store = Queue::open(&path).unwrap();
             for _ in 0..2 {
-                assert_eq!(route_hotfix_fix_work(&mut store, &live).unwrap().routed, 0);
+                assert_eq!(
+                    route_hotfix_fix_work(&Config::default(), &mut store, &live)
+                        .unwrap()
+                        .routed,
+                    0
+                );
                 let entry = store.find_for("foo", "default").unwrap();
                 assert_eq!(entry.status, "escalated");
                 assert!(entry.fix_work_origin.is_none());
@@ -21136,7 +21329,7 @@ mod tests {
                 record.instance = "other".into();
                 store.reviews_mut().push(record);
             }
-            route_hotfix_fix_work(&mut store, &live()).unwrap();
+            route_hotfix_fix_work(&Config::default(), &mut store, &live()).unwrap();
             assert!(
                 store
                     .reviews()
@@ -21144,7 +21337,9 @@ mod tests {
                     .all(|r| r.fix_work_routed_key.is_some() == ambiguous)
             );
             assert_eq!(
-                route_hotfix_fix_work(&mut store, &live()).unwrap().routed,
+                route_hotfix_fix_work(&Config::default(), &mut store, &live())
+                    .unwrap()
+                    .routed,
                 usize::from(!ambiguous)
             );
         }
@@ -21201,9 +21396,9 @@ mod tests {
 
         let mut store = Queue::open(&path).unwrap();
         let before = store.reviews()[0].clone();
-        route_hotfix_fix_work(&mut store, &DryRun::new(true)).unwrap();
+        route_hotfix_fix_work(&Config::default(), &mut store, &DryRun::new(true)).unwrap();
         assert_eq!(store.reviews()[0], before);
-        let report = route_hotfix_fix_work(&mut store, &live).unwrap();
+        let report = route_hotfix_fix_work(&Config::default(), &mut store, &live).unwrap();
         assert_eq!(report.routed, 0);
         assert_eq!(report.already_routed, 1);
         let entries: Vec<&QueueEntry> = store
@@ -21216,7 +21411,12 @@ mod tests {
         assert!(entries[0].fix_work_origin.is_none());
         drop(store);
         let mut store = Queue::open(&path).unwrap();
-        assert_eq!(route_hotfix_fix_work(&mut store, &live).unwrap().routed, 1);
+        assert_eq!(
+            route_hotfix_fix_work(&Config::default(), &mut store, &live)
+                .unwrap()
+                .routed,
+            1
+        );
         let refreshed = store.find_for("foo", "github:example").unwrap();
         assert_eq!(refreshed.status, "pending");
         assert!(store.watches_entry(&Config::default(), refreshed, None));
@@ -21284,7 +21484,7 @@ mod tests {
         drop(store);
 
         let mut store = Queue::open(&path).unwrap();
-        let report = route_hotfix_fix_work(&mut store, &live).unwrap();
+        let report = route_hotfix_fix_work(&Config::default(), &mut store, &live).unwrap();
         assert_eq!(report.routed, 0);
         assert_eq!(report.already_routed, 1);
         // The pending entry keeps the old grade's handoff: the
@@ -21352,7 +21552,7 @@ mod tests {
         drop(store);
 
         let mut store = Queue::open(&path).unwrap();
-        let report = route_hotfix_fix_work(&mut store, &live).unwrap();
+        let report = route_hotfix_fix_work(&Config::default(), &mut store, &live).unwrap();
         assert_eq!(report.routed, 1);
         assert_eq!(report.already_routed, 0);
         let entries: Vec<&QueueEntry> = store
@@ -21385,7 +21585,7 @@ mod tests {
 
         let mut store = Queue::open(&path).unwrap();
         let dry = DryRun::new(true);
-        let report = route_hotfix_fix_work(&mut store, &dry).unwrap();
+        let report = route_hotfix_fix_work(&Config::default(), &mut store, &dry).unwrap();
         assert_eq!(report.routed, 1);
         assert!(store.find("foo").is_none());
         let _ = fs::remove_file(&path);
@@ -21461,6 +21661,7 @@ mod tests {
         let ruleset_path = format!("{}-ruleset.json", store.path());
         write_ruleset(&ruleset_path);
         let report = dispatch_review_handovers(
+            &Config::default(),
             store,
             dry_run,
             discovery,
@@ -21489,6 +21690,7 @@ mod tests {
         let ruleset_path = format!("{queue_path}-ruleset.json");
         write_ruleset(&ruleset_path);
         let report = dispatch_review_handovers(
+            &Config::default(),
             store,
             dry_run,
             discovery,
@@ -22246,7 +22448,8 @@ mod tests {
             );
             queue.save(&live).unwrap();
         }
-        let report = record_pending_verdicts(&mut store, &live, &ruleset_path).unwrap();
+        let report =
+            record_pending_verdicts(&Config::default(), &mut store, &live, &ruleset_path).unwrap();
         assert_eq!(report.escalated, 1);
         assert_eq!(report.recorded, 0);
         {
@@ -22417,7 +22620,8 @@ mod tests {
             );
             queue.save(&live).unwrap();
         }
-        let report = record_pending_verdicts(&mut store, &live, &ruleset_path).unwrap();
+        let report =
+            record_pending_verdicts(&Config::default(), &mut store, &live, &ruleset_path).unwrap();
         assert_eq!(report.escalated, 1);
         assert_eq!(report.recorded, 0);
         {
@@ -22521,6 +22725,7 @@ mod tests {
         store.save(&live).unwrap();
         let ruleset_path = format!("{path}-missing-ruleset.json");
         let report = dispatch_review_handovers(
+            &Config::default(),
             &store,
             &live,
             None,
@@ -22818,7 +23023,15 @@ mod tests {
             );
             queue.save(&live).unwrap();
         }
-        assert!(record_pending_verdicts(&mut store, &live, "/nonexistent/ruleset.json").is_err());
+        assert!(
+            record_pending_verdicts(
+                &Config::default(),
+                &mut store,
+                &live,
+                "/nonexistent/ruleset.json"
+            )
+            .is_err()
+        );
         {
             let queue = ReviewQueue::new(&mut store);
             assert!(
@@ -22959,7 +23172,8 @@ mod tests {
             );
             queue.save(&live).unwrap();
         }
-        let report = record_pending_verdicts(&mut store, &live, &ruleset_path).unwrap();
+        let report =
+            record_pending_verdicts(&Config::default(), &mut store, &live, &ruleset_path).unwrap();
         assert_eq!(report.escalated, 1);
         assert_eq!(report.recorded, 0);
         {
@@ -23065,6 +23279,7 @@ mod tests {
         let ruleset_path = format!("{path}-ruleset.json");
         write_ruleset(&ruleset_path);
         let report = dispatch_review_handovers_with_guard_hook(
+            &Config::default(),
             &store,
             &live,
             Some(&discovery),
@@ -24021,7 +24236,9 @@ mod tests {
         drop(queue);
         drop(store);
         let mut store = Queue::open(&path).unwrap();
-        let report = record_pending_verdicts(&mut store, &live(), &ruleset_path).unwrap();
+        let report =
+            record_pending_verdicts(&Config::default(), &mut store, &live(), &ruleset_path)
+                .unwrap();
         assert_eq!(report.pending, 1);
         assert_eq!(report.refused, 1);
         assert_eq!(report.recorded, 0);
@@ -24211,7 +24428,9 @@ mod tests {
         drop(queue);
         drop(store);
         let mut store = Queue::open(&path).unwrap();
-        let report = record_pending_verdicts(&mut store, &live(), &ruleset_path).unwrap();
+        let report =
+            record_pending_verdicts(&Config::default(), &mut store, &live(), &ruleset_path)
+                .unwrap();
         assert_eq!(report.pending, 1);
         assert_eq!(report.recorded, 1);
         assert_eq!(report.escalated, 0);
@@ -24255,7 +24474,9 @@ mod tests {
         drop(queue);
         drop(store);
         let mut store = Queue::open(&path).unwrap();
-        let report = record_pending_verdicts(&mut store, &live(), &ruleset_path).unwrap();
+        let report =
+            record_pending_verdicts(&Config::default(), &mut store, &live(), &ruleset_path)
+                .unwrap();
         assert_eq!(report.pending, 1);
         assert_eq!(report.escalated, 1);
         assert_eq!(report.recorded, 0);
@@ -24290,7 +24511,9 @@ mod tests {
         drop(queue);
         drop(store);
         let mut store = Queue::open(&path).unwrap();
-        let report = record_pending_verdicts(&mut store, &live(), &ruleset_path).unwrap();
+        let report =
+            record_pending_verdicts(&Config::default(), &mut store, &live(), &ruleset_path)
+                .unwrap();
         assert_eq!(report.pending, 1);
         assert_eq!(report.deferred, 1);
         assert_eq!(report.escalated, 0);
@@ -24337,7 +24560,9 @@ mod tests {
         drop(queue);
         drop(store);
         let mut store = Queue::open(&path).unwrap();
-        let report = record_pending_verdicts(&mut store, &live(), &ruleset_path).unwrap();
+        let report =
+            record_pending_verdicts(&Config::default(), &mut store, &live(), &ruleset_path)
+                .unwrap();
         assert_eq!(report.pending, 1);
         assert_eq!(report.refused, 1);
         assert_eq!(report.not_found, 0);
@@ -24373,7 +24598,9 @@ mod tests {
         drop(queue);
         drop(store);
         let mut store = Queue::open(&path).unwrap();
-        let report = record_pending_verdicts(&mut store, &live(), &ruleset_path).unwrap();
+        let report =
+            record_pending_verdicts(&Config::default(), &mut store, &live(), &ruleset_path)
+                .unwrap();
         assert_eq!(report.pending, 1);
         assert_eq!(report.refused, 1);
         assert_eq!(report.recorded, 0);
@@ -37333,7 +37560,14 @@ mod tests {
 
         let report = {
             let mut store = Queue::open(&path).unwrap();
-            classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap()
+            classify_records(
+                &Config::default(),
+                "review_ruleset.json",
+                &mut store,
+                &live_run,
+                None,
+            )
+            .unwrap()
         };
         assert_eq!(report.classified, 2);
         assert_eq!(report.auto, 1);
@@ -37375,6 +37609,7 @@ mod tests {
         drop(queue);
 
         let report = classify_records(
+            &Config::default(),
             "review_ruleset.json",
             &mut store,
             &live_run,
@@ -37411,7 +37646,14 @@ mod tests {
         }
         assert!({
             let mut store = Queue::open(&queue_path).unwrap();
-            classify_records(&ruleset_path, &mut store, &live_run, None).is_err()
+            classify_records(
+                &Config::default(),
+                &ruleset_path,
+                &mut store,
+                &live_run,
+                None,
+            )
+            .is_err()
         });
         let mut store = Queue::open(&queue_path).unwrap();
         let queue = ReviewQueue::new(&mut store);
@@ -38344,7 +38586,14 @@ mod tests {
 
         let report = {
             let mut store = Queue::open(&path).unwrap();
-            classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap()
+            classify_records(
+                &Config::default(),
+                "review_ruleset.json",
+                &mut store,
+                &live_run,
+                None,
+            )
+            .unwrap()
         };
         assert_eq!(report.classified, 2);
         assert_eq!(report.human, 1);
@@ -38368,7 +38617,14 @@ mod tests {
         // re-classifies as before.
         let report = {
             let mut store = Queue::open(&path).unwrap();
-            classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap()
+            classify_records(
+                &Config::default(),
+                "review_ruleset.json",
+                &mut store,
+                &live_run,
+                None,
+            )
+            .unwrap()
         };
         assert_eq!(report.skipped_escalated, 1);
         assert_eq!(report.classified, 1);
@@ -38394,7 +38650,14 @@ mod tests {
         handoff_queue(&path);
         {
             let mut store = Queue::open(&path).unwrap();
-            classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap();
+            classify_records(
+                &Config::default(),
+                "review_ruleset.json",
+                &mut store,
+                &live_run,
+                None,
+            )
+            .unwrap();
         }
         {
             let mut store = Queue::open(&path).unwrap();
@@ -38418,7 +38681,14 @@ mod tests {
         }
         let report = {
             let mut store = Queue::open(&path).unwrap();
-            classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap()
+            classify_records(
+                &Config::default(),
+                "review_ruleset.json",
+                &mut store,
+                &live_run,
+                None,
+            )
+            .unwrap()
         };
         assert_eq!(report.skipped_escalated, 0);
         // Both records classify: the re-opened one and the clean
@@ -38478,7 +38748,14 @@ mod tests {
         }
         let report = {
             let mut store = Queue::open(&path).unwrap();
-            classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap()
+            classify_records(
+                &Config::default(),
+                "review_ruleset.json",
+                &mut store,
+                &live_run,
+                None,
+            )
+            .unwrap()
         };
         assert_eq!(report.classified, 2);
         assert_eq!(report.human, 1);
@@ -38515,7 +38792,14 @@ mod tests {
         }
         let report = {
             let mut store = Queue::open(&path).unwrap();
-            classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap()
+            classify_records(
+                &Config::default(),
+                "review_ruleset.json",
+                &mut store,
+                &live_run,
+                None,
+            )
+            .unwrap()
         };
         assert_eq!(report.skipped_escalated, 1);
         assert_eq!(report.classified, 1);
@@ -38573,7 +38857,14 @@ mod tests {
         }
         {
             let mut store = Queue::open(&path).unwrap();
-            classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap();
+            classify_records(
+                &Config::default(),
+                "review_ruleset.json",
+                &mut store,
+                &live_run,
+                None,
+            )
+            .unwrap();
         }
         {
             let mut store = Queue::open(&path).unwrap();
@@ -38604,7 +38895,14 @@ mod tests {
         // escalation, instead of re-escalating on stale signals.
         let report = {
             let mut store = Queue::open(&path).unwrap();
-            classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap()
+            classify_records(
+                &Config::default(),
+                "review_ruleset.json",
+                &mut store,
+                &live_run,
+                None,
+            )
+            .unwrap()
         };
         assert_eq!(report.skipped_escalated, 0);
         assert_eq!(report.classified, 1);
@@ -38626,7 +38924,14 @@ mod tests {
         handoff_queue(&path);
         {
             let mut store = Queue::open(&path).unwrap();
-            classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap();
+            classify_records(
+                &Config::default(),
+                "review_ruleset.json",
+                &mut store,
+                &live_run,
+                None,
+            )
+            .unwrap();
         }
         {
             let mut store = Queue::open(&path).unwrap();
@@ -38656,7 +38961,14 @@ mod tests {
         .unwrap();
         let report = {
             let mut store = Queue::open(&path).unwrap();
-            classify_records(&ruleset_v2_path, &mut store, &live_run, None).unwrap()
+            classify_records(
+                &Config::default(),
+                &ruleset_v2_path,
+                &mut store,
+                &live_run,
+                None,
+            )
+            .unwrap()
         };
         assert_eq!(report.skipped_escalated, 0);
         assert_eq!(report.classified, 2);
@@ -38682,6 +38994,7 @@ mod tests {
         let report = {
             let mut store = Queue::open(&path).unwrap();
             classify_records(
+                &Config::default(),
                 "review_ruleset.json",
                 &mut store,
                 &live_run,
@@ -38713,6 +39026,7 @@ mod tests {
         let report = {
             let mut store = Queue::open(&path).unwrap();
             classify_records(
+                &Config::default(),
                 "review_ruleset.json",
                 &mut store,
                 &live_run,
@@ -38733,7 +39047,14 @@ mod tests {
         handoff_queue(&path);
         {
             let mut store = Queue::open(&path).unwrap();
-            classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap();
+            classify_records(
+                &Config::default(),
+                "review_ruleset.json",
+                &mut store,
+                &live_run,
+                None,
+            )
+            .unwrap();
         }
 
         let items = {
@@ -38767,7 +39088,14 @@ mod tests {
         });
         let report = {
             let mut store = Queue::open(&path).unwrap();
-            classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap()
+            classify_records(
+                &Config::default(),
+                "review_ruleset.json",
+                &mut store,
+                &live_run,
+                None,
+            )
+            .unwrap()
         };
         assert_eq!(report.skipped_terminal, 1);
         // The clean record still classifies; the decided one stays
@@ -39098,7 +39426,14 @@ mod tests {
         }
         {
             let mut store = Queue::open(path).unwrap();
-            classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap();
+            classify_records(
+                &Config::default(),
+                "review_ruleset.json",
+                &mut store,
+                &live_run,
+                None,
+            )
+            .unwrap();
         }
     }
 
@@ -39136,7 +39471,14 @@ mod tests {
         }
         {
             let mut store = Queue::open(path).unwrap();
-            classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap();
+            classify_records(
+                &Config::default(),
+                "review_ruleset.json",
+                &mut store,
+                &live_run,
+                None,
+            )
+            .unwrap();
         }
     }
 
@@ -42400,7 +42742,14 @@ mod tests {
         }
         {
             let mut store = Queue::open(path).unwrap();
-            classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap();
+            classify_records(
+                &Config::default(),
+                "review_ruleset.json",
+                &mut store,
+                &live_run,
+                None,
+            )
+            .unwrap();
         }
     }
 
@@ -42767,7 +43116,14 @@ mod tests {
         }
         {
             let mut store = Queue::open(&path).unwrap();
-            classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap();
+            classify_records(
+                &Config::default(),
+                "review_ruleset.json",
+                &mut store,
+                &live_run,
+                None,
+            )
+            .unwrap();
         }
         let ruleset = shipped_ruleset();
         let source = FakeSource::new(vec![])
@@ -42846,7 +43202,14 @@ mod tests {
         }
         {
             let mut store = Queue::open(&path).unwrap();
-            classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap();
+            classify_records(
+                &Config::default(),
+                "review_ruleset.json",
+                &mut store,
+                &live_run,
+                None,
+            )
+            .unwrap();
         }
         let ruleset = shipped_ruleset();
         let source = FakeSource::new(vec![])
@@ -43565,7 +43928,14 @@ mod tests {
         }
         {
             let mut store = Queue::open(path).unwrap();
-            classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap();
+            classify_records(
+                &Config::default(),
+                "review_ruleset.json",
+                &mut store,
+                &live_run,
+                None,
+            )
+            .unwrap();
         }
     }
 
@@ -44147,7 +44517,14 @@ mod tests {
         }
         {
             let mut store = Queue::open(&path).unwrap();
-            classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap();
+            classify_records(
+                &Config::default(),
+                "review_ruleset.json",
+                &mut store,
+                &live_run,
+                None,
+            )
+            .unwrap();
         }
         let ruleset = shipped_ruleset();
         let source = with_guard_answers(FakeSource::new(vec![]))
@@ -44213,7 +44590,14 @@ mod tests {
         }
         {
             let mut store = Queue::open(&path).unwrap();
-            classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap();
+            classify_records(
+                &Config::default(),
+                "review_ruleset.json",
+                &mut store,
+                &live_run,
+                None,
+            )
+            .unwrap();
         }
         let ruleset = shipped_ruleset();
         let source = freshness_source_with_contents(
@@ -44286,7 +44670,14 @@ mod tests {
         }
         {
             let mut store = Queue::open(&path).unwrap();
-            classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap();
+            classify_records(
+                &Config::default(),
+                "review_ruleset.json",
+                &mut store,
+                &live_run,
+                None,
+            )
+            .unwrap();
         }
         let ruleset = shipped_ruleset();
         let source = freshness_source_with_contents(
@@ -44359,7 +44750,14 @@ mod tests {
         }
         {
             let mut store = Queue::open(&path).unwrap();
-            classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap();
+            classify_records(
+                &Config::default(),
+                "review_ruleset.json",
+                &mut store,
+                &live_run,
+                None,
+            )
+            .unwrap();
         }
         let ruleset = shipped_ruleset();
         let source = with_guard_answers(FakeSource::new(vec![]))
@@ -44613,7 +45011,14 @@ mod tests {
         }
         {
             let mut store = Queue::open(&path).unwrap();
-            classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap();
+            classify_records(
+                &Config::default(),
+                "review_ruleset.json",
+                &mut store,
+                &live_run,
+                None,
+            )
+            .unwrap();
         }
         let ruleset = shipped_ruleset();
         let snapshot = graded_trivial_snapshot();
@@ -44846,7 +45251,14 @@ mod tests {
         }
         {
             let mut store = Queue::open(path).unwrap();
-            classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap();
+            classify_records(
+                &Config::default(),
+                "review_ruleset.json",
+                &mut store,
+                &live_run,
+                None,
+            )
+            .unwrap();
         }
     }
 
@@ -44965,7 +45377,14 @@ mod tests {
         {
             let live_run = live();
             let mut store = Queue::open(&path).unwrap();
-            classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap();
+            classify_records(
+                &Config::default(),
+                "review_ruleset.json",
+                &mut store,
+                &live_run,
+                None,
+            )
+            .unwrap();
             let queue = ReviewQueue::new(&mut store);
             let record = queue.find("default", "obs:123").unwrap();
             assert_eq!(record.status, "escalated");
@@ -46123,7 +46542,14 @@ mod tests {
         }
         {
             let mut store = Queue::open(&path).unwrap();
-            classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap();
+            classify_records(
+                &Config::default(),
+                "review_ruleset.json",
+                &mut store,
+                &live_run,
+                None,
+            )
+            .unwrap();
         }
         {
             let mut store = Queue::open(&path).unwrap();
@@ -47706,7 +48132,14 @@ mod tests {
         }
         {
             let mut store = Queue::open(&path).unwrap();
-            classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap();
+            classify_records(
+                &Config::default(),
+                "review_ruleset.json",
+                &mut store,
+                &live_run,
+                None,
+            )
+            .unwrap();
         }
         let ruleset = shipped_ruleset();
         let source = with_guard_answers(FakeSource::new(vec![]))
@@ -52289,7 +52722,14 @@ mod tests {
             );
             q.save(&live_run).unwrap();
         }
-        let report = classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap();
+        let report = classify_records(
+            &Config::default(),
+            "review_ruleset.json",
+            &mut store,
+            &live_run,
+            None,
+        )
+        .unwrap();
         assert_eq!(report.classified, 1);
         {
             let mut q = ReviewQueue::new(&mut store);
@@ -52308,7 +52748,14 @@ mod tests {
             assert_eq!(q.find("default", "obs:123").unwrap().status, "escalated");
             q.save(&live_run).unwrap();
         }
-        let report = classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap();
+        let report = classify_records(
+            &Config::default(),
+            "review_ruleset.json",
+            &mut store,
+            &live_run,
+            None,
+        )
+        .unwrap();
         assert_eq!(report.skipped_escalated, 1);
         assert_eq!(report.classified, 0);
         let q = ReviewQueue::new(&mut store);
@@ -52345,7 +52792,14 @@ mod tests {
         }
         // Never classified: the park cannot prove itself, so the
         // record re-opens and classifies.
-        let report = classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap();
+        let report = classify_records(
+            &Config::default(),
+            "review_ruleset.json",
+            &mut store,
+            &live_run,
+            None,
+        )
+        .unwrap();
         assert_eq!(report.skipped_escalated, 0);
         assert_eq!(report.classified, 1);
         {
@@ -52366,7 +52820,14 @@ mod tests {
             assert_eq!(report.parked, 1);
             q.save(&live_run).unwrap();
         }
-        let report = classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap();
+        let report = classify_records(
+            &Config::default(),
+            "review_ruleset.json",
+            &mut store,
+            &live_run,
+            None,
+        )
+        .unwrap();
         assert_eq!(report.skipped_escalated, 1);
         assert_eq!(report.classified, 0);
         let q = ReviewQueue::new(&mut store);

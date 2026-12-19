@@ -324,7 +324,14 @@ fn comment_stage_posts_once_across_runs() {
     }
     {
         let mut store = Queue::open(&path).unwrap();
-        classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap();
+        classify_records(
+            &Config::default(),
+            "review_ruleset.json",
+            &mut store,
+            &live_run,
+            None,
+        )
+        .unwrap();
     }
     let ruleset = Ruleset::load("review_ruleset.json").unwrap();
     let source = FakeSource::new(vec![]).with_show(
@@ -432,7 +439,14 @@ fn request_changes_stage_posts_once_across_runs() {
     }
     {
         let mut store = Queue::open(&path).unwrap();
-        classify_records(&ruleset_path, &mut store, &live_run, None).unwrap();
+        classify_records(
+            &Config::default(),
+            &ruleset_path,
+            &mut store,
+            &live_run,
+            None,
+        )
+        .unwrap();
     }
     let ruleset = Ruleset::load(&ruleset_path).unwrap();
     let mut show = PullRequest {

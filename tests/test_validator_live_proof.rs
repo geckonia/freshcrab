@@ -383,6 +383,7 @@ fn validator_live_proof() {
     eprintln!("refresh report: refreshed={}", report.refreshed);
     assert_eq!(report.refreshed, seeded.len());
     classify_records(
+        &Config::default(),
         "review_ruleset.json",
         &mut store,
         &DryRun::new(false),
