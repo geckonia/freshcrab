@@ -15,7 +15,7 @@ use freshcrab::api::{
     QueueRow, QueueSnapshot, Response, ScanCache, item_log, parse_query, route_api, state_dto,
 };
 use freshcrab::config::Config;
-use freshcrab::daemon::PollSummary;
+use freshcrab::daemon::{PollAttempt, PollState, PollSummary};
 use freshcrab::dispatcher::ForgeDispatchCounts;
 use freshcrab::dry_run::DryRun;
 use freshcrab::observer::{BudgetSnapshot, Observer, TokenAttribution};
@@ -1329,11 +1329,14 @@ fn dashboard_browser() {
     state.publish(
         &state.queue.lock().unwrap(),
         &state.observer.lock().unwrap(),
-        Some(PollSummary {
-            items: 17,
-            polled_forges: 1,
-            ..Default::default()
-        }),
+        Some(PollAttempt::succeeded(
+            1_700_000_000,
+            PollSummary {
+                items: 17,
+                polled_forges: 1,
+                ..Default::default()
+            },
+        )),
         CycleStatus::default(),
     );
     let live = DryRun::new(false);
@@ -1516,13 +1519,16 @@ fn budget_json_and_panel_carry_attribution() {
 fn dashboard_shows_cycle_and_poll_status() {
     let snapshot = canned_snapshot();
     let config = canned_config();
-    let poll = PollSummary {
-        items: 7,
-        polled_forges: 1,
-        skipped_wrong_response: 1,
-        skipped_out_of_scope: 7,
-        ..Default::default()
-    };
+    let poll = PollState::from_attempt(PollAttempt::succeeded(
+        1_700_000_300,
+        PollSummary {
+            items: 7,
+            polled_forges: 1,
+            skipped_wrong_response: 1,
+            skipped_out_of_scope: 7,
+            ..Default::default()
+        },
+    ));
     let html = freshcrab_ui::webui::render_dashboard(
         &snapshot,
         &canned_panel(&snapshot, &config),
@@ -1606,10 +1612,46 @@ fn dashboard_shows_cycle_and_poll_status() {
     );
     let html = html.split("<script>").next().unwrap();
     assert!(html.contains("No cycle completed yet."), "got: {html}");
-    assert!(
-        html.contains("No poll recorded for the last cycle."),
-        "got: {html}"
-    );
+    assert!(html.contains("No poll recorded yet."), "got: {html}");
+    // A failed, then skipped, attempt keeps the retained
+    // counters labelled with the success's own time.
+    for attempt in [
+        PollAttempt::Failed {
+            at: 1_700_000_900,
+            reason: "forge poll failed",
+        },
+        PollAttempt::Skipped {
+            at: 1_700_001_200,
+            reason: "kill switch on",
+        },
+    ] {
+        let mut retained = poll.clone();
+        retained.record(attempt);
+        let html = freshcrab_ui::webui::render_dashboard(
+            &snapshot,
+            &canned_panel(&snapshot, &config),
+            &config,
+            &ListQuery {
+                tab: Some("cycle"),
+                ..Default::default()
+            },
+            None,
+            &CycleStatus {
+                in_progress: false,
+                started_at: Some(1_700_001_200),
+                finished_at: Some(1_700_001_500),
+            },
+            Some(&retained),
+            &freshcrab::api_dto::ToolMetricsDto::default(),
+        );
+        let html = html.split("<script>").next().unwrap();
+        assert!(
+            html.contains("Latest poll failed") || html.contains("Latest poll skipped"),
+            "got: {html}"
+        );
+        assert!(html.contains("Last successful poll at"), "got: {html}");
+        assert!(html.contains("7 items from 1 forge"), "got: {html}");
+    }
 }
 
 #[test]

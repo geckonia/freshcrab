@@ -15,7 +15,7 @@ mod tests {
     use freshcrab::api::CycleStatus;
     use freshcrab::config::Priority;
     use freshcrab::config::PriorityOverride;
-    use freshcrab::daemon::PollSummary;
+    use freshcrab::daemon::{PollAttempt, PollState, PollSummary};
     use freshcrab::dispatcher::ForgeDispatchCounts;
     use freshcrab::filing_diff::Record as ComparisonRecord;
     use freshcrab::observer::BudgetSnapshot;
@@ -156,13 +156,16 @@ mod tests {
                 started_at: Some(1_700_000_600),
                 finished_at: Some(1_700_000_300),
             },
-            poll: Some(PollSummary {
-                items: 7,
-                polled_forges: 2,
-                skipped_down: 1,
-                upserted: 3,
-                ..PollSummary::default()
-            }),
+            poll: Some(PollState::from_attempt(PollAttempt::succeeded(
+                1_700_000_300,
+                PollSummary {
+                    items: 7,
+                    polled_forges: 2,
+                    skipped_down: 1,
+                    upserted: 3,
+                    ..PollSummary::default()
+                },
+            ))),
             config_view: ConfigViewDto {
                 kill_switch: false,
                 config_error: None,
@@ -268,18 +271,29 @@ mod tests {
     }
 
     #[test]
-    fn poll_summary_wire_form_omits_the_down_set() {
-        // The down set is dispatch-internal; no rendering reads
-        // it, so it never crosses the wire.
-        let poll = PollSummary {
-            items: 1,
-            polled_forges: 1,
-            skipped_down: 1,
-            ..PollSummary::default()
-        };
+    fn poll_state_wire_form_omits_the_down_set() {
+        // The down set is dispatch-internal; the published
+        // counters never carry it across the wire.
+        let mut poll = PollState::from_attempt(PollAttempt::succeeded(
+            1_700_000_000,
+            PollSummary {
+                items: 1,
+                polled_forges: 1,
+                skipped_down: 1,
+                ..PollSummary::default()
+            },
+        ));
+        poll.record(PollAttempt::Failed {
+            at: 1_700_000_600,
+            reason: "forge poll failed",
+        });
         let json = serde_json::to_value(&poll).expect("serialize");
         assert!(json.get("down").is_none());
-        let back: PollSummary = serde_json::from_value(json).expect("deserialize");
+        assert_eq!(json["latest"]["outcome"], "failed");
+        assert_eq!(json["latest"]["at"], 1_700_000_600);
+        assert_eq!(json["last_success"]["at"], 1_700_000_000);
+        assert_eq!(json["last_success"]["items"], 1);
+        let back: PollState = serde_json::from_value(json).expect("deserialize");
         assert_eq!(back, poll);
     }
 

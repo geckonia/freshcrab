@@ -29,7 +29,7 @@ use freshcrab::api::{
     utc_time,
 };
 use freshcrab::config::{Config, Priority};
-use freshcrab::daemon::PollSummary;
+use freshcrab::daemon::{PollCounters, PollState};
 use freshcrab::forward::ForwardVerdict;
 use freshcrab::notify::submission_url;
 use freshcrab::queue::{day_key, now_unix};
@@ -294,7 +294,7 @@ pub fn render_dashboard(
     query: &ListQuery,
     present: Option<&HashSet<String>>,
     cycle: &CycleStatus,
-    poll: Option<&PollSummary>,
+    poll: Option<&PollState>,
     tool_metrics: &ToolMetricsDto,
 ) -> String {
     let tab = query.tab.unwrap_or("queue");
@@ -373,9 +373,41 @@ pub fn render_dashboard(
     out
 }
 
+/// One retained-success counters line, labelled with the
+/// success's own time — never the latest cycle's.
+fn poll_counters_line(counters: &PollCounters, at: u64, latest: bool) -> String {
+    let forges = if counters.polled_forges == 1 {
+        "1 forge".to_string()
+    } else {
+        format!("{} forges", counters.polled_forges)
+    };
+    let label = if latest {
+        "Last poll".to_string()
+    } else {
+        format!(
+            "Last successful poll at {}",
+            escape_html(&format_cycle_time(&at.to_string()))
+        )
+    };
+    format!(
+        "<p>{label}: {} items from {} ({} down, {} unconfigured, {} truncated, {} malformed); ingest: {} new, {} updated, {} skipped, {} out of scope, {} marked terminal.</p>\n",
+        counters.items,
+        forges,
+        counters.skipped_down,
+        counters.skipped_not_configured,
+        counters.truncated_forges,
+        counters.skipped_wrong_response,
+        counters.upserted,
+        counters.updated,
+        counters.skipped_unknown,
+        counters.skipped_out_of_scope,
+        counters.marked_terminal
+    )
+}
+
 fn render_cycle(
     cycle: &CycleStatus,
-    poll: Option<&PollSummary>,
+    poll: Option<&PollState>,
     panel: &BudgetPanel,
     tool_metrics: &ToolMetricsDto,
 ) -> String {
@@ -419,28 +451,40 @@ fn render_cycle(
     out.push_str("</div><div id=\"poll-state\">");
     match poll {
         Some(poll) => {
-            let forges = if poll.polled_forges == 1 {
-                "1 forge".to_string()
-            } else {
-                format!("{} forges", poll.polled_forges)
-            };
-            out.push_str(&format!(
-                "<p>Last poll: {} items from {} ({} down, {} unconfigured, {} truncated, {} malformed); ingest: {} new, {} updated, {} skipped, {} out of scope, {} marked terminal.</p>\n",
-                poll.items,
-                forges,
-                poll.skipped_down,
-                poll.skipped_not_configured,
-                poll.truncated_forges,
-                poll.skipped_wrong_response,
-                poll.upserted,
-                poll.updated,
-                poll.skipped_unknown,
-                poll.skipped_out_of_scope,
-                poll.marked_terminal
-            ));
+            let latest = &poll.latest;
+            let at = escape_html(&format_cycle_time(&latest.at.to_string()));
+            match latest.outcome.as_str() {
+                "succeeded" => {
+                    out.push_str(&format!("<p>Last poll succeeded at {at}.</p>\n"));
+                }
+                "failed" => {
+                    out.push_str(&format!(
+                        "<p>Latest poll failed at {at}: {}.</p>\n",
+                        escape_html(latest.reason.as_deref().unwrap_or("forge poll failed"))
+                    ));
+                }
+                _ => {
+                    out.push_str(&format!(
+                        "<p>Latest poll skipped at {at}: {}.</p>\n",
+                        escape_html(latest.reason.as_deref().unwrap_or("skipped"))
+                    ));
+                }
+            }
+            match &poll.last_success {
+                Some(success) => {
+                    out.push_str(&poll_counters_line(
+                        &success.counters,
+                        success.at,
+                        latest.outcome == "succeeded",
+                    ));
+                }
+                None => {
+                    out.push_str("<p>No successful poll recorded yet.</p>\n");
+                }
+            }
         }
         None => {
-            out.push_str("<p>No poll recorded for the last cycle.</p>\n");
+            out.push_str("<p>No poll recorded yet.</p>\n");
         }
     }
     out.push_str("</div>");

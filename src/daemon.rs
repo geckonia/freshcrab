@@ -1256,6 +1256,131 @@ pub struct PollSummary {
     pub marked_terminal: usize,
 }
 
+/// The poll counters the dashboard publishes: the scalar fields
+/// of [`PollSummary`], without its `down` set. The down set is
+/// dispatch-internal; a published read never clones it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PollCounters {
+    pub items: usize,
+    pub polled_forges: usize,
+    pub skipped_down: usize,
+    pub skipped_not_configured: usize,
+    pub skipped_wrong_response: usize,
+    pub upserted: usize,
+    pub updated: usize,
+    pub skipped_unknown: usize,
+    pub truncated_forges: usize,
+    pub skipped_out_of_scope: usize,
+    pub marked_terminal: usize,
+}
+
+impl PollCounters {
+    pub fn from_summary(summary: &PollSummary) -> Self {
+        Self {
+            items: summary.items,
+            polled_forges: summary.polled_forges,
+            skipped_down: summary.skipped_down,
+            skipped_not_configured: summary.skipped_not_configured,
+            skipped_wrong_response: summary.skipped_wrong_response,
+            upserted: summary.upserted,
+            updated: summary.updated,
+            skipped_unknown: summary.skipped_unknown,
+            truncated_forges: summary.truncated_forges,
+            skipped_out_of_scope: summary.skipped_out_of_scope,
+            marked_terminal: summary.marked_terminal,
+        }
+    }
+}
+
+/// What one cycle's poll attempt did. Reasons are fixed labels,
+/// never the raw forge or config error: the dashboard read is
+/// unauthenticated, so error detail stays in the daemon log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PollAttempt {
+    Succeeded { at: u64, summary: PollSummary },
+    Failed { at: u64, reason: &'static str },
+    Skipped { at: u64, reason: &'static str },
+}
+
+impl PollAttempt {
+    pub fn succeeded(at: u64, summary: PollSummary) -> Self {
+        Self::Succeeded { at, summary }
+    }
+}
+
+/// The latest poll outcome, as published.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PollLatest {
+    /// `succeeded`, `failed`, or `skipped`.
+    pub outcome: String,
+    pub at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// The last successful poll: its counters with their own time,
+/// retained across later failed or skipped attempts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PollSuccess {
+    pub at: u64,
+    #[serde(flatten)]
+    pub counters: PollCounters,
+}
+
+/// The published poll state: the latest attempt outcome plus
+/// the retained last success, each with its own timestamp, so
+/// retained counters are never read as the latest cycle's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PollState {
+    pub latest: PollLatest,
+    pub last_success: Option<PollSuccess>,
+}
+
+impl PollState {
+    pub fn from_attempt(attempt: PollAttempt) -> Self {
+        let mut state = Self {
+            latest: PollLatest {
+                outcome: String::new(),
+                at: 0,
+                reason: None,
+            },
+            last_success: None,
+        };
+        state.record(attempt);
+        state
+    }
+
+    pub fn record(&mut self, attempt: PollAttempt) {
+        match attempt {
+            PollAttempt::Succeeded { at, summary } => {
+                self.latest = PollLatest {
+                    outcome: "succeeded".to_string(),
+                    at,
+                    reason: None,
+                };
+                self.last_success = Some(PollSuccess {
+                    at,
+                    counters: PollCounters::from_summary(&summary),
+                });
+            }
+            PollAttempt::Failed { at, reason } => {
+                self.latest = PollLatest {
+                    outcome: "failed".to_string(),
+                    at,
+                    reason: Some(reason.to_string()),
+                };
+            }
+            PollAttempt::Skipped { at, reason } => {
+                self.latest = PollLatest {
+                    outcome: "skipped".to_string(),
+                    at,
+                    reason: Some(reason.to_string()),
+                };
+            }
+        }
+    }
+}
+
 /// The poll scope for this cycle, from the config's watch list:
 /// the qualified `packages` entries (`project/package` on OBS,
 /// `owner/repo` on Gitea) are the repositories in scope. Jira
@@ -2409,7 +2534,7 @@ fn cycle(
     breaker: &mut AuthBreaker,
     fingerprint: &str,
     requested: bool,
-) -> (CycleOutcome, bool, Option<PollSummary>) {
+) -> (CycleOutcome, bool, Option<PollAttempt>) {
     // The observer caps reload every cycle: a tightened cap
     // applies from this cycle's budget gate, not from the next
     // restart. The ledger, reservations, and carried remainders
@@ -2422,7 +2547,14 @@ fn cycle(
     let now = now_unix();
     if config.kill_switch {
         eprintln!("kill switch is on: daemon paused, nothing polled or filed this cycle");
-        return (CycleOutcome::Paused, queue_clean, None);
+        return (
+            CycleOutcome::Paused,
+            queue_clean,
+            (!requested).then_some(PollAttempt::Skipped {
+                at: now,
+                reason: "kill switch on",
+            }),
+        );
     }
     // The budget gate runs every cycle, not just at startup: a
     // config reload that flips `report_only` off must not go live
@@ -2447,7 +2579,10 @@ fn cycle(
         return (
             CycleOutcome::StopFailed(format!("budget gate failed: {e}")),
             queue_clean,
-            None,
+            (!requested).then_some(PollAttempt::Skipped {
+                at: now,
+                reason: "budget gate refused the cycle",
+            }),
         );
     }
     if requested
@@ -2486,16 +2621,33 @@ fn cycle(
         Ok(BudgetDecision::Throttled { reason }) => {
             eprintln!("budget throttled: {reason}; cancellation collection only");
             let clean = reconcile(queue, observer);
-            return (CycleOutcome::Continue, queue_clean && clean, None);
+            return (
+                CycleOutcome::Continue,
+                queue_clean && clean,
+                (!requested).then_some(PollAttempt::Skipped {
+                    at: now,
+                    reason: "budget throttled",
+                }),
+            );
         }
         Ok(BudgetDecision::BudgetExhausted { reason }) => {
-            return (CycleOutcome::Stop(reason), queue_clean, None);
+            return (
+                CycleOutcome::Stop(reason),
+                queue_clean,
+                (!requested).then_some(PollAttempt::Skipped {
+                    at: now,
+                    reason: "budget exhausted",
+                }),
+            );
         }
         Err(e) => {
             return (
                 CycleOutcome::StopFailed(format!("budget check failed: {e}")),
                 queue_clean,
-                None,
+                (!requested).then_some(PollAttempt::Skipped {
+                    at: now,
+                    reason: "budget check failed",
+                }),
             );
         }
     }
@@ -2511,7 +2663,14 @@ fn cycle(
             AUTH_BREAKER_PROBE_SECONDS
         );
         let clean = reconcile(queue, observer);
-        return (CycleOutcome::Continue, queue_clean && clean, None);
+        return (
+            CycleOutcome::Continue,
+            queue_clean && clean,
+            (!requested).then_some(PollAttempt::Skipped {
+                at: now,
+                reason: "auth circuit breaker open",
+            }),
+        );
     }
     if requested {
         // Only a scheduled poll can probe and clear a tripped breaker.
@@ -2582,14 +2741,26 @@ fn cycle(
                 summary.skipped_out_of_scope
             );
             clear_breaker_after_poll(breaker);
-            (false, summary.down.clone(), Some(summary))
+            let down = summary.down.clone();
+            (
+                false,
+                down,
+                Some(PollAttempt::succeeded(now_unix(), summary)),
+            )
         }
         Err(PollError::AuthRejected(e)) => {
             eprintln!(
                 "forge poll failed ({e}): auth circuit breaker tripped; pipeline and cleanup skipped this cycle"
             );
             breaker.trip(now_unix(), fingerprint, e);
-            (true, DownSet::default(), None)
+            (
+                true,
+                DownSet::default(),
+                Some(PollAttempt::Failed {
+                    at: now_unix(),
+                    reason: "credentials rejected",
+                }),
+            )
         }
         Err(PollError::Other(e)) => {
             // Consume the probe only when the fingerprint is
@@ -2602,7 +2773,14 @@ fn cycle(
                 breaker.retrip(now_unix(), fingerprint);
             }
             eprintln!("forge poll failed ({e}): continuing with the queue as-is");
-            (true, DownSet::default(), None)
+            (
+                true,
+                DownSet::default(),
+                Some(PollAttempt::Failed {
+                    at: now_unix(),
+                    reason: "forge poll failed",
+                }),
+            )
         }
     };
     drop(poll_timer);
@@ -2761,6 +2939,7 @@ fn finish_cycle_without_obs_client(
     cycle_started: u64,
     auth_breaker: &AuthBreaker,
     breaker_path: &std::path::Path,
+    requested: bool,
 ) {
     {
         let observer = lock_observer(&api_state.observer);
@@ -2774,7 +2953,10 @@ fn finish_cycle_without_obs_client(
         api_state.publish(
             &queue,
             &observer,
-            None,
+            (!requested).then_some(PollAttempt::Skipped {
+                at: now_unix(),
+                reason: "OBS client unavailable",
+            }),
             CycleStatus {
                 in_progress: false,
                 started_at: Some(cycle_started),
@@ -3042,6 +3224,7 @@ pub fn run_daemon(
                     cycle_started,
                     &auth_breaker,
                     &breaker_path,
+                    requested,
                 );
                 if requested {
                     std::thread::sleep(interval.saturating_sub(last_poll.elapsed()));
@@ -3096,14 +3279,21 @@ pub fn run_daemon(
             // locks, so the dashboard always has a snapshot to
             // serve — even when no request ever lands between
             // cycles.
-            if let Some(summary) = poll.as_ref().filter(|_| {
-                !requested
-                    && dry_run.live()
-                    && !current.report_only
-                    && !current.kill_switch
-                    && !auth_breaker.is_tripped()
-                    && queue.entries().iter().any(crate::obs_build::active)
-            }) {
+            if let Some(summary) = poll
+                .as_ref()
+                .and_then(|attempt| match attempt {
+                    PollAttempt::Succeeded { summary, .. } => Some(summary),
+                    _ => None,
+                })
+                .filter(|_| {
+                    !requested
+                        && dry_run.live()
+                        && !current.report_only
+                        && !current.kill_switch
+                        && !auth_breaker.is_tripped()
+                        && queue.entries().iter().any(crate::obs_build::active)
+                })
+            {
                 // Keep both mutexes free during OBS I/O, then publish one coherent take.
                 drop(observer);
                 drop(queue);
@@ -3808,7 +3998,13 @@ mod tests {
         );
         assert!(matches!(outcome, CycleOutcome::Continue), "{outcome:?}");
         assert!(clean);
-        assert!(poll.is_none());
+        assert!(matches!(
+            poll,
+            Some(PollAttempt::Skipped {
+                reason: "auth circuit breaker open",
+                ..
+            })
+        ));
         assert!(breaker.is_tripped());
     }
 
@@ -4120,7 +4316,24 @@ mod tests {
                 matches!(outcome, CycleOutcome::Continue | CycleOutcome::Paused),
                 "{outcome:?}"
             );
-            assert!(clean && poll.is_none() && metrics.stage(STAGE_PIPELINE).is_none());
+            assert!(clean && metrics.stage(STAGE_PIPELINE).is_none());
+            // A scheduled cycle blocked before polling records
+            // the skipped attempt; a requested wake records none.
+            if requested {
+                assert!(poll.is_none(), "{poll:?}");
+            } else {
+                let reason = if kill {
+                    "kill switch on"
+                } else if throttle {
+                    "budget throttled"
+                } else {
+                    "auth circuit breaker open"
+                };
+                assert!(
+                    matches!(poll, Some(PollAttempt::Skipped { reason: r, .. }) if r == reason),
+                    "{poll:?}"
+                );
+            }
             let disk = Queue::open_read(path).unwrap();
             assert_eq!(
                 disk.update_checks[0].outcome,
@@ -9045,6 +9258,7 @@ mod tests {
                 cycle_started,
                 &auth_breaker,
                 &path,
+                false,
             );
             done.send(()).unwrap();
         });

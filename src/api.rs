@@ -72,7 +72,7 @@ use crate::api_dto::{
 };
 mod update_check;
 use crate::config::{Config, Priority, load_config, set_priority_override, valid_override_handle};
-use crate::daemon::{PollSummary, effective_dry_run};
+use crate::daemon::{PollAttempt, PollState, effective_dry_run};
 use crate::dry_run::DryRun;
 use crate::forward::ForwardVerdict;
 use crate::metrics::Metrics;
@@ -224,7 +224,7 @@ pub struct PublishedState {
     pub(crate) snapshot: Option<Arc<QueueSnapshot>>,
     pub(crate) budget: Option<Arc<BudgetTake>>,
     pub cycle: CycleStatus,
-    pub poll: Option<PollSummary>,
+    pub poll: Option<PollState>,
     pub tool_metrics: ToolMetricsDto,
 }
 
@@ -236,7 +236,7 @@ pub struct PublishedRead {
     pub snapshot: Arc<QueueSnapshot>,
     pub budget: Arc<BudgetTake>,
     pub cycle: CycleStatus,
-    pub poll: Option<PollSummary>,
+    pub poll: Option<PollState>,
     pub tool_metrics: ToolMetricsDto,
 }
 
@@ -307,7 +307,7 @@ impl ApiState {
         &self,
         queue: &Queue,
         observer: &Observer,
-        poll: Option<PollSummary>,
+        poll: Option<PollAttempt>,
         cycle: CycleStatus,
     ) {
         // Build the takes before the swap: the clones run while
@@ -329,12 +329,18 @@ impl ApiState {
             let mut next = (**current).clone();
             next.snapshot = Some(Arc::clone(&snapshot));
             next.budget = Some(Arc::clone(&budget));
-            // A cycle that recorded no poll (skipped, throttled,
-            // failed) keeps the last cycle's poll: the dashboard shows
-            // the last poll that ran, not a blank for a cycle that did
-            // not poll.
-            if let Some(poll) = &poll {
-                next.poll = Some(poll.clone());
+            // A failed or skipped attempt replaces the latest
+            // outcome and keeps the last success with its own
+            // timestamp; a cycle with no poll attempt (seed,
+            // requested wake) leaves the poll state untouched.
+            if let Some(attempt) = poll.clone() {
+                next.poll = Some(match next.poll.take() {
+                    Some(mut state) => {
+                        state.record(attempt);
+                        state
+                    }
+                    None => PollState::from_attempt(attempt),
+                });
             }
             next.cycle = cycle.clone();
             next.tool_metrics = tool_metrics.clone();
@@ -742,7 +748,7 @@ pub struct DashboardSnapshot {
     pub snapshot: Arc<QueueSnapshot>,
     pub budget: Arc<BudgetTake>,
     pub cycle: CycleStatus,
-    pub poll: Option<PollSummary>,
+    pub poll: Option<PollState>,
     pub tool_metrics: ToolMetricsDto,
 }
 
@@ -4107,19 +4113,7 @@ pub fn route_api(
                     "started_at": dashboard.cycle.started_at,
                     "finished_at": dashboard.cycle.finished_at,
                 },
-                "poll": dashboard.poll.as_ref().map(|poll| serde_json::json!({
-                    "items": poll.items,
-                    "polled_forges": poll.polled_forges,
-                    "skipped_down": poll.skipped_down,
-                    "skipped_not_configured": poll.skipped_not_configured,
-                    "truncated_forges": poll.truncated_forges,
-                    "skipped_wrong_response": poll.skipped_wrong_response,
-                    "upserted": poll.upserted,
-                    "updated": poll.updated,
-                    "skipped_unknown": poll.skipped_unknown,
-                    "skipped_out_of_scope": poll.skipped_out_of_scope,
-                    "marked_terminal": poll.marked_terminal,
-                })),
+                "poll": dashboard.poll,
             });
             Response::json(&body)
         }
@@ -6793,10 +6787,13 @@ mod tests {
         state.publish(
             &queue,
             &observer,
-            Some(PollSummary {
-                items: 7,
-                ..Default::default()
-            }),
+            Some(PollAttempt::succeeded(
+                1_700_000_000,
+                crate::daemon::PollSummary {
+                    items: 7,
+                    ..Default::default()
+                },
+            )),
             CycleStatus::default(),
         );
         let before = state.read_published().unwrap();
@@ -6818,7 +6815,7 @@ mod tests {
         assert!(during.cycle.in_progress);
         assert_eq!(during.cycle.started_at, Some(123));
         assert!(Arc::ptr_eq(&before.budget, &during.budget));
-        assert_eq!(during.poll.unwrap().items, 7);
+        assert_eq!(during.poll.unwrap().last_success.unwrap().counters.items, 7);
         let entry = during
             .snapshot
             .entries
@@ -7050,7 +7047,10 @@ mod tests {
                 state.publish(
                     &queue,
                     &observer,
-                    Some(PollSummary::default()),
+                    Some(PollAttempt::succeeded(
+                        1_700_000_001,
+                        crate::daemon::PollSummary::default(),
+                    )),
                     CycleStatus {
                         in_progress: false,
                         started_at: Some(1_700_000_000),
@@ -8508,12 +8508,15 @@ mod tests {
             metrics: Arc::new(crate::metrics::Metrics::new()),
         };
         assert!(state.read_published().is_none());
-        let poll = PollSummary {
-            items: 7,
-            polled_forges: 1,
-            skipped_out_of_scope: 7,
-            ..Default::default()
-        };
+        let poll = PollAttempt::succeeded(
+            1_700_000_300,
+            crate::daemon::PollSummary {
+                items: 7,
+                polled_forges: 1,
+                skipped_out_of_scope: 7,
+                ..Default::default()
+            },
+        );
         {
             let queue_guard = state.queue.lock().unwrap();
             let observer_guard = observer.lock().unwrap();
@@ -8532,14 +8535,24 @@ mod tests {
         assert!(!published.cycle.in_progress);
         assert_eq!(published.cycle.started_at, Some(1_700_000_000));
         assert_eq!(published.cycle.finished_at, Some(1_700_000_300));
-        assert_eq!(published.poll.as_ref().unwrap().items, 7);
-        assert_eq!(published.poll.as_ref().unwrap().skipped_out_of_scope, 7);
+        let poll = published.poll.as_ref().unwrap();
+        assert_eq!(poll.latest.outcome, "succeeded");
+        assert_eq!(poll.latest.at, 1_700_000_300);
+        assert_eq!(poll.last_success.as_ref().unwrap().counters.items, 7);
+        assert_eq!(
+            poll.last_success
+                .as_ref()
+                .unwrap()
+                .counters
+                .skipped_out_of_scope,
+            7
+        );
         state.mark_cycle_started(1_700_000_600);
         let published = state.read_published().expect("published state");
         assert!(published.cycle.in_progress);
         assert_eq!(published.cycle.started_at, Some(1_700_000_600));
         assert_eq!(published.cycle.finished_at, Some(1_700_000_300));
-        // A cycle that recorded no poll keeps the last one.
+        // A cycle with no poll attempt keeps the last state.
         state.publish(
             &state.queue.lock().unwrap(),
             &observer.lock().unwrap(),
@@ -8551,8 +8564,65 @@ mod tests {
             },
         );
         let published = state.read_published().expect("published state");
-        assert_eq!(published.poll.as_ref().unwrap().items, 7);
+        assert_eq!(
+            published
+                .poll
+                .as_ref()
+                .unwrap()
+                .last_success
+                .as_ref()
+                .unwrap()
+                .counters
+                .items,
+            7
+        );
         assert_eq!(published.cycle.finished_at, Some(1_700_001_200));
+        // A failed attempt replaces the latest outcome and
+        // retains the last success with its original time; a
+        // skipped attempt then does the same, and a recovery
+        // replaces both.
+        for attempt in [
+            PollAttempt::Failed {
+                at: 1_700_001_500,
+                reason: "forge poll failed",
+            },
+            PollAttempt::Skipped {
+                at: 1_700_001_800,
+                reason: "kill switch on",
+            },
+        ] {
+            state.publish(
+                &state.queue.lock().unwrap(),
+                &observer.lock().unwrap(),
+                Some(attempt),
+                CycleStatus::default(),
+            );
+            let published = state.read_published().expect("published state");
+            let poll = published.poll.as_ref().unwrap();
+            assert_ne!(poll.latest.outcome, "succeeded");
+            assert!(poll.latest.reason.is_some());
+            let success = poll.last_success.as_ref().unwrap();
+            assert_eq!(success.at, 1_700_000_300);
+            assert_eq!(success.counters.items, 7);
+        }
+        state.publish(
+            &state.queue.lock().unwrap(),
+            &observer.lock().unwrap(),
+            Some(PollAttempt::succeeded(
+                1_700_002_100,
+                crate::daemon::PollSummary {
+                    items: 9,
+                    ..Default::default()
+                },
+            )),
+            CycleStatus::default(),
+        );
+        let published = state.read_published().expect("published state");
+        let poll = published.poll.as_ref().unwrap();
+        assert_eq!(poll.latest.outcome, "succeeded");
+        assert_eq!(poll.latest.at, 1_700_002_100);
+        assert_eq!(poll.last_success.as_ref().unwrap().at, 1_700_002_100);
+        assert_eq!(poll.last_success.as_ref().unwrap().counters.items, 9);
     }
 
     /// Publish fills the tool metrics: the retained rpmcrab sum
@@ -8724,13 +8794,16 @@ mod tests {
             state.publish(
                 &queue_guard,
                 &observer_guard,
-                Some(PollSummary {
-                    items: 7,
-                    polled_forges: 1,
-                    skipped_wrong_response: 1,
-                    skipped_out_of_scope: 7,
-                    ..Default::default()
-                }),
+                Some(PollAttempt::succeeded(
+                    1_700_000_000,
+                    crate::daemon::PollSummary {
+                        items: 7,
+                        polled_forges: 1,
+                        skipped_wrong_response: 1,
+                        skipped_out_of_scope: 7,
+                        ..Default::default()
+                    },
+                )),
                 CycleStatus {
                     in_progress: true,
                     started_at: Some(1_700_000_000),
@@ -8768,9 +8841,12 @@ mod tests {
         let body = api.split("\r\n\r\n").nth(1).expect("api body");
         let json: serde_json::Value = serde_json::from_str(body).unwrap();
         assert_eq!(json["cycle"]["in_progress"], true);
-        assert_eq!(json["poll"]["items"], 7);
-        assert_eq!(json["poll"]["skipped_wrong_response"], 1);
-        assert_eq!(json["poll"]["skipped_out_of_scope"], 7);
+        assert_eq!(json["poll"]["latest"]["outcome"], "succeeded");
+        assert_eq!(json["poll"]["latest"]["at"], 1_700_000_000);
+        assert_eq!(json["poll"]["last_success"]["at"], 1_700_000_000);
+        assert_eq!(json["poll"]["last_success"]["items"], 7);
+        assert_eq!(json["poll"]["last_success"]["skipped_wrong_response"], 1);
+        assert_eq!(json["poll"]["last_success"]["skipped_out_of_scope"], 7);
     }
 
     /// The defensive path stays: a ApiState that was never seeded
