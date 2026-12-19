@@ -44,6 +44,7 @@ use crate::sources::{
     parse_failure_description,
 };
 use serde::Deserialize;
+use std::collections::HashSet;
 
 /// The credential variables the daemon reads for Jira. One spelling
 /// each, shared by the reader and the deployment checks.
@@ -446,6 +447,8 @@ impl ForgeSource for JiraSource<'_> {
         // use. Mirrors the Bugzilla poll's `limit + 1` page size.
         let limit = scope.effective_limit();
         let mut items: Vec<SourceItem> = Vec::new();
+        let mut seen_raw: HashSet<String> = HashSet::new();
+        let mut seen_kept: HashSet<String> = HashSet::new();
         let mut truncated = false;
         let mut next_page_token: Option<String> = None;
         let mut pages = 0;
@@ -475,6 +478,20 @@ impl ForgeSource for JiraSource<'_> {
                 if key.is_empty() || fields.project.key.is_empty() {
                     truncated = true;
                     continue;
+                }
+                // A repeated row (the offset windows shifted
+                // mid-poll) reports truncated: the raw count no
+                // longer proves complete enumeration, and a
+                // complete poll would sweep the rows never seen.
+                // A copy already kept is dropped before counting,
+                // so it neither duplicates the item nor consumes
+                // a limit slot; a copy dropped by the filters
+                // below does not poison a later valid copy.
+                if !seen_raw.insert(key.clone()) {
+                    truncated = true;
+                    if seen_kept.contains(&key) {
+                        continue;
+                    }
                 }
                 if !scope.admits(&fields.project.key) {
                     continue;
@@ -509,6 +526,7 @@ impl ForgeSource for JiraSource<'_> {
                 if !is_open_category_key(&fields.status.status_category.key) {
                     continue;
                 }
+                seen_kept.insert(key.clone());
                 items.push(SourceItem {
                     handle: jira_handle(&self.instance, &key),
                     forge: ForgeKind::Jira,
@@ -1282,5 +1300,26 @@ mod tests {
             source.describe().label,
             "jira (https://example.atlassian.net)"
         );
+    }
+
+    #[test]
+    fn poll_duplicate_issues_truncate_and_dedup() {
+        // A repeated row must not duplicate the item or consume
+        // a limit slot, and the poll reports truncated: the raw
+        // count no longer proves complete enumeration.
+        let body = page(
+            vec![
+                issue("FACTORY-1", "Open", "new", Some(account()), "FACTORY"),
+                issue("FACTORY-1", "Open", "new", Some(account()), "FACTORY"),
+                issue("FACTORY-2", "Open", "new", Some(account()), "FACTORY"),
+            ],
+            true,
+            None,
+        );
+        let http = FakeHttpClient::new().with(&expected_url(None, POLL_LIMIT), &body);
+        let source = configured_source(&http);
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert!(page.truncated);
+        assert_eq!(page.items.len(), 2);
     }
 }
