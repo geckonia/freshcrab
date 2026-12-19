@@ -1357,22 +1357,35 @@ impl<'a> Dispatcher<'a> {
         // The scan rotates past the cursor, so a persistent
         // gated/waiting/lock-skipped prefix cannot starve the tail
         // forever: each run resumes where the last scan stopped.
-        let batch: Vec<_> = queue
-            .pending_matching(self.config, now, batch_size, |entry| {
-                self.in_scope(queue, entry)
-            })
-            .into_iter()
-            .filter(|entry| {
-                !self.dry_run.live()
+        // Bound scope evaluations too: each can do live OBS
+        // reads, so an unbounded pending list must not mean
+        // unbounded reads per cycle. The cursor advances past
+        // the evaluated Routine prefix when the budget stops
+        // the scan, so an ineligible prefix cannot starve the
+        // tail or be re-read every cycle.
+        let max_evaluated = max_scanned.saturating_mul(8);
+        let (batch, last_evaluated) = queue.pending_matching_bounded(
+            self.config,
+            now,
+            batch_size,
+            max_evaluated,
+            max_scanned,
+            |entry| {
+                (!self.dry_run.live()
                     || observer.is_some()
                     || entry
                         .cancellation
                         .as_ref()
-                        .is_none_or(|c| c.phase != crate::queue::CancelPhase::Retried)
-            })
-            .take(max_scanned)
-            .cloned()
-            .collect();
+                        .is_none_or(|c| c.phase != crate::queue::CancelPhase::Retried))
+                    && self.in_scope(queue, entry)
+            },
+        );
+        let batch: Vec<_> = batch.into_iter().cloned().collect();
+        if batch.is_empty()
+            && let Some(last) = last_evaluated
+        {
+            queue.set_scan_cursor(Some(last));
+        }
         // The cursor advances to the last evaluated entry, not
         // the batch tail: a batch-full / cap-exhausted / budget
         // break leaves the tail unevaluated, and resuming after
