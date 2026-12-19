@@ -84,15 +84,22 @@ fn read_part_meta(path: &Path) -> Option<PartMeta> {
     serde_json::from_str(&body).ok()
 }
 
-fn write_part_meta(path: &Path, identity: &Option<String>) {
-    if let Some(identity) = identity {
-        let meta = PartMeta {
-            identity: Some(identity.clone()),
-        };
-        if let Ok(body) = serde_json::to_string(&meta) {
-            let _ = std::fs::write(path, body);
-        }
-    }
+/// Record the served identity beside the partial file, atomically:
+/// a torn or silently failed write leaves a resume with no (or a
+/// stale) identity to compare, and a resume after the rollover
+/// splices two dumps. The error propagates so the download fails
+/// instead of proceeding unrecorded.
+fn write_part_meta(path: &Path, identity: &Option<String>) -> Result<(), HttpError> {
+    let Some(identity) = identity else {
+        return Ok(());
+    };
+    let meta = PartMeta {
+        identity: Some(identity.clone()),
+    };
+    let body = serde_json::to_string(&meta)
+        .map_err(|e| HttpError::Other(format!("repology dump part meta encode failed: {e}")))?;
+    crate::atomic::atomic_write_private(path, &body)
+        .map_err(|e| HttpError::Other(format!("repology dump part meta write failed: {e}")))
 }
 
 /// A recorded identity that differs from the served one means the
@@ -756,7 +763,7 @@ impl<'a> RepologyDump<'a> {
         // identity served means no signal: drop any stale sidecar
         // instead of comparing against it later.
         match &identity {
-            Some(_) => write_part_meta(&part_meta_path, &identity),
+            Some(_) => write_part_meta(&part_meta_path, &identity)?,
             None => {
                 let _ = std::fs::remove_file(&part_meta_path);
             }
@@ -798,11 +805,8 @@ impl<'a> RepologyDump<'a> {
         };
         let body = serde_json::to_string(&meta)
             .map_err(|e| HttpError::Other(format!("repology dump meta encode failed: {e}")))?;
-        let tmp = meta_path.with_extension("json.tmp");
-        std::fs::write(&tmp, body)
+        crate::atomic::atomic_write_private(meta_path, &body)
             .map_err(|e| HttpError::Other(format!("repology dump meta write failed: {e}")))?;
-        std::fs::rename(&tmp, meta_path)
-            .map_err(|e| HttpError::Other(format!("repology dump meta rename failed: {e}")))?;
         Ok((file_path.to_path_buf(), today.to_string()))
     }
 }
@@ -1521,5 +1525,24 @@ mod tests {
             assert_eq!(dump.lookup("tmux").unwrap().unwrap().version, "3.8a");
             assert_eq!(http.gets().len(), 0);
         });
+    }
+
+    #[test]
+    fn part_meta_write_failure_is_an_error() {
+        // The recorded identity is what stops a resume splicing
+        // two dumps: a failed sidecar write must surface, never
+        // proceed unrecorded.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"x").unwrap();
+        let path = blocker.join(DUMP_PART_META_FILE);
+        assert!(write_part_meta(&path, &Some("etag-1".to_string())).is_err());
+        // And a writable sidecar round-trips.
+        let path = dir.path().join(DUMP_PART_META_FILE);
+        write_part_meta(&path, &Some("etag-1".to_string())).unwrap();
+        assert_eq!(
+            read_part_meta(&path).and_then(|meta| meta.identity),
+            Some("etag-1".to_string())
+        );
     }
 }
