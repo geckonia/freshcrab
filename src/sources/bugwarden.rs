@@ -36,6 +36,7 @@ use crate::sources::{
     SourceError, SourceHealth, SourceItem, bugzilla_handle, parse_failure_description,
 };
 use serde::Deserialize;
+use std::collections::HashSet;
 
 /// The Bugzilla host the source polls: the label the ingest maps
 /// to the bug record's instance alias, and the instance the bug
@@ -353,6 +354,8 @@ impl ForgeSource for BugwardenSource<'_> {
         let limit = scope.effective_limit();
         let page_size = limit.saturating_add(1);
         let mut items: Vec<SourceItem> = Vec::new();
+        let mut seen_raw: HashSet<u64> = HashSet::new();
+        let mut seen_kept: HashSet<u64> = HashSet::new();
         let mut offset: u32 = 0;
         let mut truncated = false;
         let mut pages = 0;
@@ -378,6 +381,20 @@ impl ForgeSource for BugwardenSource<'_> {
                 if target.is_empty() {
                     truncated = true;
                     continue;
+                }
+                // A repeated row (the offset windows shifted
+                // mid-poll) reports truncated: the raw count no
+                // longer proves complete enumeration, and a
+                // complete poll would sweep the rows never seen.
+                // A copy already kept is dropped before counting,
+                // so it neither duplicates the item nor consumes
+                // a limit slot; a copy dropped by the filters
+                // below does not poison a later valid copy.
+                if !seen_raw.insert(bug.id) {
+                    truncated = true;
+                    if seen_kept.contains(&bug.id) {
+                        continue;
+                    }
                 }
                 if !scope.admits(&target) {
                     continue;
@@ -407,6 +424,7 @@ impl ForgeSource for BugwardenSource<'_> {
                 if !is_open_status(&bug.status) {
                     continue;
                 }
+                seen_kept.insert(bug.id);
                 items.push(SourceItem {
                     handle: bugzilla_handle(BUGZILLA_HOST, bug.id),
                     forge: ForgeKind::Bugwarden,
@@ -1089,5 +1107,25 @@ mod tests {
         assert!(url.contains("&assigned_to=alice%40example.com"));
         assert!(url.contains("&assigned_to=bob%40example.com"));
         assert!(!search_url("foo", &[], POLL_LIMIT + 1).contains("&assigned_to="));
+    }
+
+    #[test]
+    fn poll_duplicate_bugs_truncate_and_dedup() {
+        // A repeated row (offset windows shifted mid-poll) must
+        // not duplicate the item or consume a limit slot, and
+        // the poll reports truncated: the raw count no longer
+        // proves the list was enumerated completely.
+        let search = "product:openSUSE Tumbleweed";
+        let body = r#"{"bugs": [
+            {"id": 1285892, "summary": "package fails to build", "status": "CONFIRMED", "creator": "alice@example.com", "assigned_to": "alice@example.com", "product": "openSUSE Tumbleweed", "component": "foo"},
+            {"id": 1285892, "summary": "package fails to build", "status": "CONFIRMED", "creator": "alice@example.com", "assigned_to": "alice@example.com", "product": "openSUSE Tumbleweed", "component": "foo"},
+            {"id": 914908, "summary": "outdated version", "status": "UNCONFIRMED", "creator": "bob@example.com", "assigned_to": "bob@example.com", "product": "openSUSE Tumbleweed", "component": "bar"}
+        ]}"#;
+        let http =
+            FakeHttpClient::new().with(&search_url(search, &assignees(), POLL_LIMIT + 1), body);
+        let source = BugwardenSource::new(&http, search, &assignees(), None);
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert!(page.truncated);
+        assert_eq!(page.items.len(), 2);
     }
 }

@@ -1154,6 +1154,8 @@ impl<'a> GitHubSource<'a> {
         let base_share = MAX_POLL_PAGES / repo_count;
         let extra_pages = MAX_POLL_PAGES % repo_count;
         let mut pending: Vec<PendingPull> = Vec::new();
+        let mut seen_raw: HashSet<(String, String, u64)> = HashSet::new();
+        let mut seen_kept: HashSet<(String, String, u64)> = HashSet::new();
         let mut foreign: usize = 0;
         let mut truncated = false;
         let mut pages: u32 = 0;
@@ -1221,6 +1223,26 @@ impl<'a> GitHubSource<'a> {
                 }
                 let exhausted = raw_rows < page_size as usize;
                 for pull in pulls {
+                    // A repeated row (the offset windows shifted
+                    // mid-poll, or a repo listed twice) reports
+                    // truncated: the raw count no longer proves
+                    // complete enumeration, and a complete poll
+                    // would sweep the rows never seen. A copy
+                    // already kept is dropped before counting, so
+                    // it neither duplicates the item nor inflates
+                    // the foreign count.
+                    let seen_key = (
+                        owner.to_ascii_lowercase(),
+                        name.to_ascii_lowercase(),
+                        pull.number,
+                    );
+                    if !seen_raw.insert(seen_key.clone()) {
+                        truncated = true;
+                        if seen_kept.contains(&seen_key) {
+                            continue;
+                        }
+                    }
+                    seen_kept.insert(seen_key);
                     // Without an identity every item counts foreign:
                     // the limit may truncate, and the next cycle
                     // re-polls — never a silent loss.
@@ -1967,7 +1989,11 @@ mod tests {
     }
 
     fn many_pulls_json(count: u64) -> String {
-        let pulls: Vec<String> = (1..=count)
+        many_pulls_json_from(1, count)
+    }
+
+    fn many_pulls_json_from(start: u64, count: u64) -> String {
+        let pulls: Vec<String> = (start..start + count)
             .map(|number| {
                 format!(
                     r#"{{"number": {number}, "title": "pr {number}", "state": "open", "user": {{"login": "author{number}"}}, "assignees": [], "requested_reviewers": [], "requested_teams": []}}"#
@@ -4592,7 +4618,13 @@ mod tests {
             } else {
                 pulls_url_page("geckonia", "freshcrab", GITHUB_MAX_PER_PAGE, page)
             };
-            http = http.with(&url, &many_pulls_json(GITHUB_MAX_PER_PAGE as u64));
+            http = http.with(
+                &url,
+                &many_pulls_json_from(
+                    1000 + u64::from(page - 1) * GITHUB_MAX_PER_PAGE as u64,
+                    GITHUB_MAX_PER_PAGE as u64,
+                ),
+            );
         }
         http = http.with(
             &pulls_url("geckonia", "geectl", GITHUB_MAX_PER_PAGE),
@@ -4603,7 +4635,7 @@ mod tests {
         assert_eq!(page.items.len(), 5 * GITHUB_MAX_PER_PAGE as usize + 2);
         assert_eq!(
             page.items[0].handle,
-            "github:github.com:geckonia/freshcrab#1"
+            "github:github.com:geckonia/freshcrab#1000"
         );
         assert_eq!(
             page.items[5 * GITHUB_MAX_PER_PAGE as usize].handle,
@@ -4650,7 +4682,13 @@ mod tests {
                 } else {
                     pulls_url_page("geckonia", &repo, GITHUB_MAX_PER_PAGE, page)
                 };
-                http = http.with(&url, &many_pulls_json(GITHUB_MAX_PER_PAGE as u64));
+                http = http.with(
+                    &url,
+                    &many_pulls_json_from(
+                        1000 + u64::from(page - 1) * GITHUB_MAX_PER_PAGE as u64,
+                        GITHUB_MAX_PER_PAGE as u64,
+                    ),
+                );
             }
             repos.push(format!("geckonia/{repo}"));
         }
@@ -4722,7 +4760,13 @@ mod tests {
             } else {
                 pulls_url_page("geckonia", "freshcrab", GITHUB_MAX_PER_PAGE, page)
             };
-            http = http.with(&url, &many_pulls_json(GITHUB_MAX_PER_PAGE as u64));
+            http = http.with(
+                &url,
+                &many_pulls_json_from(
+                    1000 + u64::from(page - 1) * GITHUB_MAX_PER_PAGE as u64,
+                    GITHUB_MAX_PER_PAGE as u64,
+                ),
+            );
         }
         http = http.with(
             &pulls_url_page("geckonia", "freshcrab", GITHUB_MAX_PER_PAGE, 5),
@@ -4786,7 +4830,13 @@ mod tests {
                 } else {
                     pulls_url_page("geckonia", repo, GITHUB_MAX_PER_PAGE, page)
                 };
-                http = http.with(&url, &many_pulls_json(GITHUB_MAX_PER_PAGE as u64));
+                http = http.with(
+                    &url,
+                    &many_pulls_json_from(
+                        1000 + u64::from(page - 1) * GITHUB_MAX_PER_PAGE as u64,
+                        GITHUB_MAX_PER_PAGE as u64,
+                    ),
+                );
             }
         }
         let source = new_source(
@@ -4843,7 +4893,13 @@ mod tests {
             } else {
                 pulls_url_page("geckonia", "geectl", GITHUB_MAX_PER_PAGE, page)
             };
-            http = http.with(&url, &many_pulls_json(GITHUB_MAX_PER_PAGE as u64));
+            http = http.with(
+                &url,
+                &many_pulls_json_from(
+                    1000 + u64::from(page - 1) * GITHUB_MAX_PER_PAGE as u64,
+                    GITHUB_MAX_PER_PAGE as u64,
+                ),
+            );
         }
         http = http.with(
             &pulls_url_page("geckonia", "geectl", GITHUB_MAX_PER_PAGE, 9),
@@ -5172,5 +5228,25 @@ mod tests {
             "source auth rejected: github token rejected"
         );
         assert!(!err.to_string().contains(TOKEN));
+    }
+
+    #[test]
+    fn poll_duplicate_pulls_truncate_and_dedup() {
+        // A repeated row must not duplicate the item or inflate
+        // the foreign count, and the poll reports truncated.
+        let body = r#"[
+            {"number": 12, "title": "fix the thing", "state": "open", "head": {"sha": "aaa1111"}, "user": {"login": "alice"}, "assignees": [], "requested_reviewers": [], "requested_teams": []},
+            {"number": 12, "title": "fix the thing", "state": "open", "head": {"sha": "aaa1111"}, "user": {"login": "alice"}, "assignees": [], "requested_reviewers": [], "requested_teams": []},
+            {"number": 13, "title": "another", "state": "open", "head": {"sha": "bbb2222"}, "user": {"login": "dave"}, "assignees": [], "requested_reviewers": [], "requested_teams": []}
+        ]"#;
+        let http = FakeHttpClient::new().with(&user_url(), user_json()).with(
+            &pulls_url("geckonia", "freshcrab", GITHUB_MAX_PER_PAGE),
+            body,
+        );
+        let repos = vec!["geckonia/freshcrab".to_string()];
+        let source = new_source(&http, &repos);
+        let page = source.poll_listing(&PollScope::default()).unwrap();
+        assert!(page.truncated);
+        assert_eq!(page.items.len(), 2);
     }
 }

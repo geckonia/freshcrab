@@ -33,6 +33,7 @@ use crate::sources::{
 };
 use serde::Deserialize;
 use std::cell::RefCell;
+use std::collections::HashSet;
 
 /// The most merge requests one list page asks for. GitLab caps
 /// `per_page` at 100 and silently serves 100 for a larger value,
@@ -315,6 +316,8 @@ impl ForgeSource for GitLabSource<'_> {
         let limit = scope.effective_limit();
         let page_size = limit.saturating_add(1).min(GITLAB_MAX_PER_PAGE);
         let mut items: Vec<SourceItem> = Vec::new();
+        let mut seen_raw: HashSet<(u64, u64)> = HashSet::new();
+        let mut seen_kept: HashSet<(u64, u64)> = HashSet::new();
         let mut foreign: usize = 0;
         let mut truncated = false;
         let mut pages: u32 = 0;
@@ -344,6 +347,20 @@ impl ForgeSource for GitLabSource<'_> {
                     truncated = true;
                     continue;
                 }
+                // A repeated row (the offset windows shifted
+                // mid-poll) reports truncated: the raw count no
+                // longer proves complete enumeration, and a
+                // complete poll would sweep the rows never seen.
+                // A copy already kept is dropped before counting,
+                // so it neither duplicates the item nor consumes
+                // a foreign-limit slot; a copy dropped by the filters
+                // below does not poison a later valid copy.
+                if !seen_raw.insert((mr.project_id, mr.iid)) {
+                    truncated = true;
+                    if seen_kept.contains(&(mr.project_id, mr.iid)) {
+                        continue;
+                    }
+                }
                 if !scope.admits(&target) {
                     continue;
                 }
@@ -355,6 +372,7 @@ impl ForgeSource for GitLabSource<'_> {
                 }) {
                     foreign += 1;
                 }
+                seen_kept.insert((mr.project_id, mr.iid));
                 items.push(SourceItem {
                     handle: gitlab_handle(&self.host, mr.project_id, mr.iid),
                     forge: ForgeKind::GitLab,
@@ -1143,5 +1161,23 @@ mod tests {
             GitLabSource::new(&http, "gitlab.example.com//api/v4", Some(TOKEN.to_string()));
         assert_eq!(source.api_base(), "https://gitlab.example.com/api/v4");
         assert_eq!(source.describe().instance, "gitlab.example.com");
+    }
+
+    #[test]
+    fn poll_duplicate_merge_requests_truncate_and_dedup() {
+        // A repeated row must not duplicate the item or inflate
+        // the foreign count, and the poll reports truncated.
+        let body = r#"[
+            {"iid": 7, "project_id": 42, "title": "fix the thing", "state": "opened", "author": {"username": "alice"}, "assignees": [], "reviewers": [], "references": {"short": "!7", "relative": "!7", "full": "group/project!7"}},
+            {"iid": 7, "project_id": 42, "title": "fix the thing", "state": "opened", "author": {"username": "alice"}, "assignees": [], "reviewers": [], "references": {"short": "!7", "relative": "!7", "full": "group/project!7"}},
+            {"iid": 8, "project_id": 42, "title": "another", "state": "opened", "author": {"username": "dave"}, "assignees": [], "reviewers": [], "references": {"short": "!8", "relative": "!8", "full": "group/project!8"}}
+        ]"#;
+        let http = FakeHttpClient::new()
+            .with(&user_url(), user_json())
+            .with(&mrs_url(GITLAB_MAX_PER_PAGE), body);
+        let source = new_source(&http);
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert!(page.truncated);
+        assert_eq!(page.items.len(), 2);
     }
 }
