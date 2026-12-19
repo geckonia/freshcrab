@@ -83,57 +83,44 @@ pub struct UpstreamResolution {
     pub forge: Option<Forge>,
 }
 
-/// Split a URL into `(authority, path)`: the authority is the host
-/// (with optional `user@` and `:port`) after an optional scheme, and
-/// the path is the remainder from the first `/`, `?` or `#` (empty
-/// when the URL ends at the host). A scheme counts only at the start
-/// of the URL: a `://` after a `/`, `?` or `#` is part of a query or
-/// path, not a scheme, so `example.com/?redirect=https://github.com/…`
-/// still has authority `example.com`. A bare `host/path` with no
-/// scheme has its authority at the start. None when there is no
-/// authority at all.
-fn url_authority_path(url: &str) -> Option<(&str, &str)> {
-    let after_scheme = match url.find("://") {
-        Some(at)
-            if !url[..at].is_empty()
-                && url[..at]
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) =>
-        {
-            &url[at + 3..]
+/// One parsed URL: the lowercased host (no port), the host with an
+/// explicit non-default port, and the path. The query and fragment
+/// are not part of the path: `github.com/owner?x=1/repo` names the
+/// path `/owner` alone, never a repo hiding in the query.
+struct ParsedUrl {
+    host: String,
+    host_with_port: String,
+    path: String,
+}
+
+/// Parse `url` with the `url` crate. Spec URLs arrive mostly as
+/// absolute `https://…`, but a bare `host/path` and a
+/// protocol-relative `//host/path` also name a host, so those retry
+/// under `https://`. A shape that still does not parse — an
+/// scp-like `git@github.com:owner/repo`, a macro in the host —
+/// names nothing. The authority is the URL's own host: a forge URL
+/// embedded in another URL's query or path never matches.
+fn parse_url(url: &str) -> Option<ParsedUrl> {
+    let parsed = match url::Url::parse(url) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            let candidate = match url.strip_prefix("//") {
+                Some(rest) => format!("https://{rest}"),
+                None => format!("https://{url}"),
+            };
+            url::Url::parse(&candidate).ok()?
         }
-        _ => url.strip_prefix("//").unwrap_or(url),
     };
-    let host_end = after_scheme
-        .find(['/', '?', '#'])
-        .unwrap_or(after_scheme.len());
-    let authority = &after_scheme[..host_end];
-    if authority.is_empty() {
-        return None;
-    }
-    Some((authority, &after_scheme[host_end..]))
-}
-
-/// The hostname in an authority span: any `user@` prefix removed.
-/// A `:port` suffix stays: callers that need the bare host strip it
-/// themselves.
-fn authority_host(authority: &str) -> &str {
-    authority.rsplit('@').next().unwrap_or(authority)
-}
-
-/// The hostname in an authority span with any `:port` suffix removed
-/// (a trailing `:` with no digits is not a port and stays — it can
-/// never match a target host anyway).
-fn bare_host(authority: &str) -> &str {
-    let host = authority_host(authority);
-    match host.rfind(':') {
-        Some(at)
-            if !host[at + 1..].is_empty() && host[at + 1..].bytes().all(|b| b.is_ascii_digit()) =>
-        {
-            &host[..at]
-        }
-        _ => host,
-    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let host_with_port = match parsed.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.clone(),
+    };
+    Some(ParsedUrl {
+        host,
+        host_with_port,
+        path: parsed.path().to_string(),
+    })
 }
 
 /// True when `host` (already lowercased) is `target` or a subdomain
@@ -143,92 +130,60 @@ fn host_matches(host: &str, target: &str) -> bool {
     host == target || host.ends_with(&format!(".{target}"))
 }
 
-/// The path after `https://<host>/` in `url`, or None when the URL
-/// does not name that host. The host match is a whole host: a
-/// `notgithub.com` host never matches `github.com`, and a forge URL
-/// embedded in another URL's query or path never matches either —
-/// the authority is the URL's own host, not a substring of it.
-fn find_host_path<'a>(url: &'a str, host: &str) -> Option<&'a str> {
-    let (authority, path) = url_authority_path(url)?;
-    if !host_matches(&bare_host(authority).to_ascii_lowercase(), host) {
+/// The path after the host in `url`, or None when the URL does not
+/// name that host. The host match is a whole host: a
+/// `notgithub.com` host never matches `github.com`. A bare host
+/// names no path and never matches.
+fn find_host_path<'a>(url: &'a ParsedUrl, host: &str) -> Option<&'a str> {
+    if !host_matches(&url.host, host) {
         return None;
     }
-    // An optional `:port` may follow the host; the path starts at
-    // the `/` after it. A bare host names no path and never matches.
-    path.strip_prefix('/').filter(|path| !path.is_empty())
+    url.path.strip_prefix('/').filter(|path| !path.is_empty())
 }
 
 /// The `(host, path)` of a `gitlab.<host>/<project>` URL, or None.
-/// The host is the `gitlab.<suffix>` authority, port included; the
-/// project is the path after it.
-fn find_gitlab_host(url: &str) -> Option<(String, &str)> {
-    let (authority, path) = url_authority_path(url)?;
-    let host = authority_host(authority);
-    let rest = host.to_ascii_lowercase();
-    let rest = rest.strip_prefix("gitlab.")?;
+/// The host is the `gitlab.<suffix>` authority, explicit port
+/// included; the project is the path after it.
+fn find_gitlab_host(url: &ParsedUrl) -> Option<(String, &str)> {
+    let rest = url.host.strip_prefix("gitlab.")?;
     if rest.is_empty() {
         return None;
     }
-    let path = path.strip_prefix('/')?;
+    let path = url.path.strip_prefix('/')?;
     if path.is_empty() {
         return None;
     }
-    Some((host.to_string(), path))
+    Some((url.host_with_port.clone(), path))
 }
 
-/// Percent-decode `%XX` sequences in a URL segment (scoped npm names
-/// arrive encoded as `@scope%2Fname`). A malformed sequence stays
-/// literal instead of failing the parse: the caller, not the decoder,
-/// decides whether the name is usable.
+/// Percent-decode one URL segment (scoped npm names arrive encoded
+/// as `@scope%2Fname`; an encoded macro `%7Bowner%7D` decodes back
+/// to `%{owner}` so the macro check still sees it). A malformed
+/// sequence stays literal: the caller, not the decoder, decides
+/// whether the name is usable.
 fn percent_decode(value: &str) -> String {
-    if !value.contains('%') {
-        return value.to_string();
-    }
-    let bytes = value.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && bytes[i + 1].is_ascii_hexdigit()
-            && bytes[i + 2].is_ascii_hexdigit()
-        {
-            let hex = |b: u8| {
-                if b.is_ascii_digit() {
-                    b - b'0'
-                } else if b.is_ascii_lowercase() {
-                    b - b'a' + 10
-                } else {
-                    b - b'A' + 10
-                }
-            };
-            out.push(hex(bytes[i + 1]) * 16 + hex(bytes[i + 2]));
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
+    percent_encoding::percent_decode_str(value)
+        .decode_utf8_lossy()
+        .into_owned()
 }
 
 /// The npm package name in a `registry.npmjs.org/<name>` or
 /// `npmjs.com/package/<name>` URL, or None. Scoped names keep their
 /// `@scope/`; a bare `-` or `-v1` segment is a tarball path, not a
 /// name.
-fn parse_npm_name(url: &str) -> Option<String> {
-    let (authority, path) = url_authority_path(url)?;
-    let host = bare_host(authority).to_ascii_lowercase();
+fn parse_npm_name(url: &ParsedUrl) -> Option<String> {
+    let path = url.path.as_str();
+    let host = url.host.as_str();
     // The npm hosts carry a path prefix after the host: the registry
     // host names the package directly, npmjs.com under `/package/`.
-    let rest = if host_matches(&host, "registry.npmjs.org") {
+    let rest = if host_matches(host, "registry.npmjs.org") {
         path.strip_prefix('/')?
-    } else if host_matches(&host, "npmjs.com") {
+    } else if host_matches(host, "npmjs.com") {
         path.strip_prefix("/package/")?
     } else {
         return None;
     };
-    let end = rest.find(['/', '#', '?']).unwrap_or(rest.len());
+    let end = rest.find('/').unwrap_or(rest.len());
     // A scoped name spans two segments: `@scope/name` — but the
     // separator may arrive percent-encoded (`@scope%2Fname`), so
     // decode the first segment before deciding whether a second
@@ -247,7 +202,7 @@ fn parse_npm_name(url: &str) -> Option<String> {
     {
         let after = &rest[end..];
         if let Some(second) = after.strip_prefix('/') {
-            let second_end = second.find(['/', '#', '?']).unwrap_or(second.len());
+            let second_end = second.find('/').unwrap_or(second.len());
             let second = percent_decode(&second[..second_end]);
             if !second.is_empty() {
                 name = if first.ends_with('/') {
@@ -268,21 +223,21 @@ fn parse_npm_name(url: &str) -> Option<String> {
 /// form, or the `crates.io/api/v1/crates/<name>/...` download form
 /// the Rust specs use. (The skill's pattern covers only the static
 /// form; the API form names the same registry, so it resolves too.)
-fn parse_crates_name(url: &str) -> Option<String> {
-    let (authority, path) = url_authority_path(url)?;
-    let host = bare_host(authority).to_ascii_lowercase();
-    let rest = if host_matches(&host, "static.crates.io") {
+fn parse_crates_name(url: &ParsedUrl) -> Option<String> {
+    let path = url.path.as_str();
+    let host = url.host.as_str();
+    let rest = if host_matches(host, "static.crates.io") {
         path.strip_prefix("/crates/")?
-    } else if host_matches(&host, "crates.io") {
+    } else if host_matches(host, "crates.io") {
         path.strip_prefix("/api/v1/crates/")
             .or_else(|| path.strip_prefix("/crates/"))?
     } else {
         return None;
     };
-    let end = rest.find(['/', '#', '?']).unwrap_or(rest.len());
-    let name = &rest[..end];
+    let end = rest.find('/').unwrap_or(rest.len());
+    let name = percent_decode(&rest[..end]);
     if !name.is_empty() {
-        return Some(name.to_string());
+        return Some(name);
     }
     None
 }
@@ -291,12 +246,12 @@ fn parse_crates_name(url: &str) -> Option<String> {
 /// or legacy `pypi.python.org` URL: the directory after
 /// `packages/source/<letter>/`, or the segment after
 /// `pypi.org/project/`, `pypi.org/pypi/`, or `pypi.python.org/pypi/`.
-fn parse_pypi_name(url: &str) -> Option<String> {
-    let (authority, path) = url_authority_path(url)?;
-    let host = bare_host(authority).to_ascii_lowercase();
-    if !host_matches(&host, "pythonhosted.org")
-        && !host_matches(&host, "pypi.org")
-        && !host_matches(&host, "pypi.python.org")
+fn parse_pypi_name(url: &ParsedUrl) -> Option<String> {
+    let path = url.path.as_str();
+    let host = url.host.as_str();
+    if !host_matches(host, "pythonhosted.org")
+        && !host_matches(host, "pypi.org")
+        && !host_matches(host, "pypi.python.org")
     {
         return None;
     }
@@ -304,22 +259,16 @@ fn parse_pypi_name(url: &str) -> Option<String> {
         let mut segments = rest.split('/');
         // `packages/source/<letter>/<name>/...`
         let _letter = segments.next();
-        // The name segment ends at a query or fragment, like the
-        // `/project/` and `/pypi/` branches below.
-        if let Some(name) = segments
-            .next()
-            .map(|name| name.split(['#', '?']).next().unwrap_or(""))
-            .filter(|name| !name.is_empty())
-        {
-            return Some(name.to_string());
+        if let Some(name) = segments.next().filter(|name| !name.is_empty()) {
+            return Some(percent_decode(name));
         }
     }
     for prefix in ["/project/", "/pypi/"] {
         if let Some(rest) = path.strip_prefix(prefix) {
-            let end = rest.find(['/', '#', '?']).unwrap_or(rest.len());
-            let name = &rest[..end];
+            let end = rest.find('/').unwrap_or(rest.len());
+            let name = percent_decode(&rest[..end]);
             if !name.is_empty() {
-                return Some(name.to_string());
+                return Some(name);
             }
         }
     }
@@ -342,27 +291,16 @@ fn is_archive_file(file: &str) -> bool {
 /// neither. Mirrors the skill's `parse_forge`: GitHub, GitLab, npm,
 /// crates.io, PyPI — in that order.
 pub fn parse_forge_url(url: &str) -> Option<Forge> {
+    let url = parse_url(url)?;
     // GitHub: github.com/<owner>/<repo>.
-    if let Some(rest) = find_host_path(url, "github.com") {
+    if let Some(rest) = find_host_path(&url, "github.com") {
         let mut segments = rest.split('/');
-        // Owner and repo end at a query or fragment, like the GitLab
-        // branch below; the `.git` suffix is stripped after the cut.
-        let owner = segments
-            .next()
-            .unwrap_or("")
-            .split(['#', '?'])
-            .next()
-            .unwrap_or("");
-        let repo = segments
-            .next()
-            .unwrap_or("")
-            .split(['#', '?'])
-            .next()
-            .unwrap_or("");
-        let repo = repo.strip_suffix(".git").unwrap_or(repo);
+        let owner = percent_decode(segments.next().unwrap_or(""));
+        let repo = percent_decode(segments.next().unwrap_or(""));
+        let repo = repo.strip_suffix(".git").unwrap_or(&repo);
         if !owner.is_empty() && !repo.is_empty() {
             return Some(Forge::GitHub {
-                owner: owner.to_string(),
+                owner,
                 repo: repo.to_string(),
             });
         }
@@ -376,21 +314,14 @@ pub fn parse_forge_url(url: &str) -> Option<Forge> {
     // named `archive` carries project segments there, which stay
     // intact (`group/archive/sub/repo` is the project, not a cut
     // to `group`).
-    if let Some((host, rest)) = find_gitlab_host(url) {
+    if let Some((host, rest)) = find_gitlab_host(&url) {
         let mut project = rest;
         let mut cut = project.find("/-/");
         if let Some(at) = project.find("/archive/") {
             // A trailing slash is not a segment: `group/archive/foo/`
             // carries one segment after `/archive/`, not a ref/file
             // pair, so the slash is normalized away before testing.
-            // A query or fragment is not a segment either — strip
-            // both first, or `group/archive/foo/?x=1` would still
-            // take the wrong cut to `group`.
-            let after = project[at + "/archive/".len()..]
-                .split(['#', '?'])
-                .next()
-                .unwrap_or("")
-                .trim_end_matches('/');
+            let after = project[at + "/archive/".len()..].trim_end_matches('/');
             // `/-/` is the authoritative project boundary: an
             // `/archive/` before it is part of the project path (a
             // subgroup named `archive`), never a download marker —
@@ -408,32 +339,29 @@ pub fn parse_forge_url(url: &str) -> Option<Forge> {
         if let Some(at) = cut {
             project = &project[..at];
         }
-        // Split before trimming: a slash before a query or
-        // fragment (`group/archive/foo/?x=1`) is still a trailing
-        // slash, and trimming first would leave it in place.
-        let project = project
-            .split(['#', '?'])
-            .next()
-            .unwrap_or("")
-            .trim_end_matches('/');
+        let project = project.trim_end_matches('/');
         let project = project.strip_suffix(".git").unwrap_or(project);
+        // Decode per segment: an encoded separator in one segment
+        // (`group%2Ffoo`) names the nested project it encodes.
+        let project = project
+            .split('/')
+            .map(percent_decode)
+            .collect::<Vec<_>>()
+            .join("/");
         // A GitLab project is namespace/project: a single component
         // names a group, not a project, and must not become a
         // checker target.
         if !project.is_empty() && project.contains('/') {
-            return Some(Forge::GitLab {
-                host,
-                project: project.to_string(),
-            });
+            return Some(Forge::GitLab { host, project });
         }
     }
-    if let Some(name) = parse_npm_name(url) {
+    if let Some(name) = parse_npm_name(&url) {
         return Some(Forge::Npm { name });
     }
-    if let Some(name) = parse_crates_name(url) {
+    if let Some(name) = parse_crates_name(&url) {
         return Some(Forge::Crates { name });
     }
-    if let Some(name) = parse_pypi_name(url) {
+    if let Some(name) = parse_pypi_name(&url) {
         return Some(Forge::Pypi { name });
     }
     None
@@ -696,94 +624,52 @@ pub fn is_local_source0(source0: &str) -> bool {
     !source0.contains('/')
 }
 
-/// True when the `<param` at `param_at` sits inside a
-/// `<service name="obs_scm">` or `<service name="tar_scm">` block:
-/// the nearest preceding `<service` tag names obs_scm or tar_scm,
-/// and no `</service>` closes it before the param. (Attribute shape
-/// mirrors the param scan: `name="…"`, no spaces around the `=`.)
-fn param_in_scm_service(lower: &str, param_at: usize) -> bool {
-    let before = &lower[..param_at];
-    let Some(service_at) = before.rfind("<service") else {
-        return false;
-    };
-    // `<services>` is the root element, not a service tag.
-    let after = &before[service_at + "<service".len()..];
-    if !after.is_empty() && !after.starts_with(char::is_whitespace) && !after.starts_with('>') {
-        return false;
-    }
-    // A `</service>` after the service tag and before the param
-    // means the param sits outside the block.
-    if before[service_at..].contains("</service>") {
-        return false;
-    }
-    let tag_tail = after.split('<').next().unwrap_or("");
-    let Some(close) = tag_tail.find('>') else {
-        return false;
-    };
-    let tag = &tag_tail[..close];
-    tag.contains("name=\"obs_scm\"") || tag.contains("name=\"tar_scm\"")
+/// The `name` attribute of an element, matched case-insensitively:
+/// `_service` files are lowercase, but the scan this replaces was
+/// case-insensitive and a shouted file still names its services.
+fn name_attribute<'a>(node: roxmltree::Node<'a, '_>) -> Option<&'a str> {
+    node.attributes()
+        .find(|attr| attr.name().eq_ignore_ascii_case("name"))
+        .map(|attr| attr.value())
 }
 
 /// The obs_scm URL from a `_service` file, or None. The `_service`
 /// obs_scm/tar_scm block carries the real upstream for pinned-snapshot
 /// packages whose spec resolves to nothing.
+///
+/// The file is real XML and is parsed as XML: a commented-out
+/// service block is not a service, entities in the URL decode, and
+/// single-quoted attributes parse. A malformed file names no URL —
+/// a `_service` file from OBS is well-formed, and a corrupt one
+/// fails closed instead of borrowing a later tag's value. The URL
+/// param must sit inside an obs_scm or tar_scm service block: a
+/// download_url service listed first must not hand the fallback
+/// forge its URL, and an obs_scm with only a revision param never
+/// borrows a later service's URL.
 pub fn service_scm_url(text: &str) -> Option<String> {
-    let lower = text.to_ascii_lowercase();
-    let mut start = 0;
-    while let Some(at) = lower[start..].find("<param") {
-        let tag_at = start + at;
-        let after_param = &lower[tag_at + "<param".len()..];
-        if !after_param.starts_with(char::is_whitespace) {
-            start = tag_at + 1;
-            continue;
+    let document = roxmltree::Document::parse(text).ok()?;
+    for service in document.descendants().filter(|node| {
+        node.is_element()
+            && node.tag_name().name().eq_ignore_ascii_case("service")
+            && name_attribute(*node).is_some_and(|name| {
+                name.eq_ignore_ascii_case("obs_scm") || name.eq_ignore_ascii_case("tar_scm")
+            })
+    }) {
+        for param in service.children().filter(|node| {
+            node.is_element()
+                && node.tag_name().name().eq_ignore_ascii_case("param")
+                && name_attribute(*node).is_some_and(|name| name.eq_ignore_ascii_case("url"))
+        }) {
+            let value: String = param
+                .descendants()
+                .filter(|node| node.is_text())
+                .filter_map(|node| node.text())
+                .collect();
+            let value = value.trim();
+            if !value.is_empty() {
+                return Some(value.to_string());
+            }
         }
-        // `<param name="url">...</param>`, case-insensitive, no
-        // spaces around the `=` (the skill's shape). The name
-        // must sit on this very tag: search only the attribute
-        // section before the tag's `>`, so a `url` param in a
-        // later service never borrows this tag's obs_scm
-        // ownership — an obs_scm with only a revision param
-        // followed by a download_url service must not select the
-        // download URL as the upstream.
-        let tag_head = after_param.split('>').next().unwrap_or("");
-        let Some(name_at) = tag_head.find("name=\"url\"") else {
-            start = tag_at + 1;
-            continue;
-        };
-        // The URL belongs to the SCM checkout only when this
-        // param sits inside an obs_scm or tar_scm service block: a
-        // download_url service listed first must not hand the
-        // fallback forge its URL.
-        if !param_in_scm_service(&lower, tag_at) {
-            start = tag_at + 1;
-            continue;
-        }
-        let after_name = &after_param[name_at + "name=\"url\"".len()..];
-        // The `>` must close this tag: search only up to the next
-        // `<`, so a malformed param never borrows a later tag's `>`
-        // and returns another param's value as the URL.
-        let tag_tail = after_name.split('<').next().unwrap_or("");
-        let Some(close) = tag_tail.find('>') else {
-            // Malformed param: skip it and keep scanning, never
-            // abandon the file for one bad tag.
-            start = tag_at + 1;
-            continue;
-        };
-        let value_at = tag_at + "<param".len() + name_at + "name=\"url\"".len() + close + 1;
-        let rest = &text[value_at..];
-        let lower_rest = &lower[value_at..];
-        let Some(end) = lower_rest.find("</param>") else {
-            start = tag_at + 1;
-            continue;
-        };
-        let value = rest[..end].trim();
-        if value.is_empty() || value.contains('<') {
-            // An empty value, or one running into the next tag (a
-            // param that never closed): skip it and keep scanning.
-            start = tag_at + 1;
-            continue;
-        }
-        return Some(value.to_string());
     }
     None
 }
@@ -1325,22 +1211,14 @@ mod tests {
     }
 
     #[test]
-    fn service_scm_url_skips_a_malformed_param() {
-        // A first `url` param with no `>` before the next tag is
-        // skipped (its `>` search never borrows a later tag's), and
-        // the scan continues to the next param.
+    fn service_scm_url_malformed_xml_names_nothing() {
+        // A `_service` file from OBS is well-formed XML. A corrupt
+        // one fails closed: no tag borrowing, no revision value
+        // returned as the URL.
         let no_close = r#"<services><service name="obs_scm"><param name="url" https://github.com/owner/bad<param name="url">https://github.com/owner/good.git</param></service></services>"#;
-        assert_eq!(
-            service_scm_url(no_close),
-            Some("https://github.com/owner/good.git".to_string())
-        );
+        assert_eq!(service_scm_url(no_close), None);
         let no_end = r#"<services><service name="obs_scm"><param name="url">https://github.com/owner/bad<param name="url">https://github.com/owner/good.git</param></service></services>"#;
-        assert_eq!(
-            service_scm_url(no_end),
-            Some("https://github.com/owner/good.git".to_string())
-        );
-        // A malformed `url` param followed by a `revision` param
-        // must not return the revision's value as the URL.
+        assert_eq!(service_scm_url(no_end), None);
         let revision_value = r#"<services><service name="obs_scm"><param name="url" https://github.com/owner/bad<param name="revision">42</param></service></services>"#;
         assert_eq!(service_scm_url(revision_value), None);
     }
@@ -1450,13 +1328,6 @@ mod tests {
                 repo: "repo".to_string(),
             })
         );
-        assert_eq!(
-            parse_forge_url("https://github.com/owner?x=1/repo"),
-            Some(Forge::GitHub {
-                owner: "owner".to_string(),
-                repo: "repo".to_string(),
-            })
-        );
         // Controls: a `.git` suffix still strips, and the GitLab
         // branch already cut at '?' and '#'.
         assert_eq!(
@@ -1544,5 +1415,46 @@ mod tests {
             service_scm_url(revision_then_url),
             Some("https://github.com/owner/real.git".to_string())
         );
+    }
+
+    #[test]
+    fn query_path_is_not_a_repo_path() {
+        // The `/repo` here sits in the query string: the path is
+        // `/owner` alone, so no repo is named.
+        assert_eq!(parse_forge_url("https://github.com/owner?x=1/repo"), None);
+        assert_eq!(parse_forge_url("https://github.com/owner#x/repo"), None);
+    }
+
+    #[test]
+    fn service_scm_url_reads_real_xml() {
+        // A commented-out service block is not a service: the real
+        // obs_scm URL wins.
+        let commented = r#"<services>
+  <!-- <service name="obs_scm"><param name="url">https://github.com/owner/fake.git</param></service> -->
+  <service name="obs_scm">
+    <param name="url">https://github.com/owner/real.git</param>
+  </service>
+</services>"#;
+        assert_eq!(
+            service_scm_url(commented),
+            Some("https://github.com/owner/real.git".to_string())
+        );
+        // Entities decode: `&amp;` is a literal `&` in the URL.
+        let entity = r#"<services><service name="obs_scm"><param name="url">https://example.com/repo.git?a=1&amp;b=2</param></service></services>"#;
+        assert_eq!(
+            service_scm_url(entity),
+            Some("https://example.com/repo.git?a=1&b=2".to_string())
+        );
+        // Single-quoted attributes and spaces around `=` are XML.
+        let quoted = r#"<services><service name = 'obs_scm'><param name = 'url'>https://github.com/owner/real.git</param></service></services>"#;
+        assert_eq!(
+            service_scm_url(quoted),
+            Some("https://github.com/owner/real.git".to_string())
+        );
+        // Malformed XML names no URL: a `_service` file from OBS
+        // is well-formed, and a corrupt one fails closed instead
+        // of borrowing a later tag's value.
+        let malformed = r#"<services><service name="obs_scm"><param name="url" https://github.com/owner/bad<param name="url">https://github.com/owner/good.git</param></service></services>"#;
+        assert_eq!(service_scm_url(malformed), None);
     }
 }
