@@ -37,6 +37,7 @@ use crate::factory::FACTORY_PROJECT;
 use crate::factory::FactoryClient;
 use crate::factory::parse_spec_version;
 use crate::forward::ForwardVerdict;
+mod cancellation;
 use crate::handover::{
     HANDOVER_STATE_COLLECTED, HANDOVER_STATE_COMPLETED, HANDOVER_STATE_FAILED,
     HANDOVER_STATE_REQUESTED, HANDOVER_STATE_REVOKED, HandoverExecutor, HandoverFile,
@@ -910,6 +911,23 @@ pub(crate) fn collect_finished_runs(
     inspector: &dyn ContainerInspector,
     now: u64,
 ) -> Result<DispatchReport, String> {
+    collect_runs(
+        queue, observer, config, dry_run, testing, worker, inspector, now, false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_runs(
+    queue: &mut Queue,
+    observer: &mut Option<&mut Observer>,
+    config: &Config,
+    dry_run: &DryRun,
+    testing: bool,
+    worker: &Worker<'_>,
+    inspector: &dyn ContainerInspector,
+    now: u64,
+    cancellations_only: bool,
+) -> Result<DispatchReport, String> {
     let mut report = DispatchReport {
         dispatched: 0,
         filed: 0,
@@ -926,6 +944,13 @@ pub(crate) fn collect_finished_runs(
         outcomes: Vec::new(),
     };
     let router = CollectRouter::new(config, dry_run, testing);
+    if dry_run.live() && !config.kill_switch {
+        finish_cancel_collection(queue, observer, dry_run, worker.metrics())?;
+        if let Some(obs) = observer.as_deref_mut() {
+            crate::dispatcher::finish_dispatch_charge(queue, obs, dry_run, None)
+                .map_err(|e| e.to_string())?;
+        }
+    }
     let max_run_secs = config
         .agent
         .as_ref()
@@ -941,16 +966,114 @@ pub(crate) fn collect_finished_runs(
         .iter()
         .filter(|entry| {
             entry.spawn_record.is_some()
+                && (!cancellations_only || entry.needs_cancel_collection())
                 && (entry.status == "pending" || entry.status == "in_progress")
         })
         .cloned()
         .collect();
     let mut cleared_any = false;
+    let mut receipts = Vec::new();
     for entry in &spawned {
         let spawn = entry
             .spawn_record
             .as_ref()
             .expect("filtered on spawn_record");
+        use crate::queue::CancelPhase;
+        let cancellation_run = entry.needs_cancel_collection();
+        if cancellation_run && (!dry_run.live() || config.kill_switch) {
+            continue;
+        }
+        let escalate_cancel = if entry.cancelling() {
+            if !cancellation_run {
+                continue;
+            }
+            let overdue = entry.cancellation.as_ref().is_some_and(|c| {
+                c.phase == CancelPhase::NeedsReview
+                    || now.saturating_sub(c.requested_at) >= max_run_secs
+            });
+            let alias = if spawn.backend.is_handover() {
+                worker
+                    .handover_alias(&entry.instance)
+                    .inspect_err(|e| {
+                        eprintln!(
+                            "cancel: {}: cannot resolve handover instance: {}",
+                            entry.package,
+                            strip_newlines(&e.to_string())
+                        );
+                    })
+                    .ok()
+            } else {
+                None
+            };
+            let mut phase = cancellation::inspect(
+                queue,
+                entry,
+                spawn,
+                inspector,
+                dry_run,
+                overdue,
+                alias.as_deref(),
+            )
+            .map_err(|e| format!("cancel: {e}"))?;
+            if overdue && phase == CancelPhase::Uncertain {
+                phase = CancelPhase::NeedsReview;
+            }
+            let changed = queue
+                .reconcile_cancel(entry, phase, now, dry_run)
+                .map_err(|e| e.to_string())?;
+            cleared_any |= changed;
+            if changed
+                && phase == CancelPhase::Cancelled
+                && let Some(alias) = alias
+            {
+                receipts.push((entry, spawn, alias));
+            }
+            if changed && phase == CancelPhase::NeedsReview {
+                eprintln!(
+                    "cancel: {} run {}: exit unconfirmed after {max_run_secs}s; check worker and watcher before retrying",
+                    entry.package, spawn.run_id
+                );
+            }
+            match phase {
+                CancelPhase::Escalated => true,
+                CancelPhase::Completed | CancelPhase::Failed => false,
+                _ => continue,
+            }
+        } else {
+            cancellation_run
+                && entry
+                    .cancellation
+                    .as_ref()
+                    .is_some_and(|c| c.phase == CancelPhase::Escalated)
+        };
+        if escalate_cancel {
+            let outcome = WorkerOutcome::Escalated {
+                reason: format!(
+                    "run {} stopped during cancellation; verify the outcome before resuming",
+                    spawn.run_id
+                ),
+                handoff: None,
+            };
+            route_and_clear_spawn(
+                queue,
+                &router,
+                observer,
+                entry,
+                outcome,
+                None,
+                &mut report,
+                dry_run,
+                worker.metrics(),
+            )
+            .map_err(|e| format!("cancel: {}: escalation failed: {e}", entry.package))?;
+            cleared_any = true;
+            continue;
+        }
+        // Worker::collect resolves the filing plan on the forge. Keep the spawn and
+        // terminal evidence until a normal cycle can route and settle it.
+        if cancellations_only {
+            continue;
+        }
         if spawn.backend.is_handover() {
             if collect_handover_entry(
                 queue,
@@ -1047,6 +1170,16 @@ pub(crate) fn collect_finished_runs(
                 }
             }
             ContainerState::Exited { exit_code: 0 } | ContainerState::Gone => None,
+            // A validated completion can win the race even if the kill receipt was lost.
+            ContainerState::Exited { .. }
+                if cancellation_run
+                    && queue
+                        .find_for(&entry.package, &entry.instance)
+                        .and_then(|e| e.cancellation.as_ref())
+                        .is_some_and(|c| c.phase == CancelPhase::Completed) =>
+            {
+                None
+            }
             ContainerState::Exited { exit_code } => {
                 Some(format!("container exited with code {exit_code}"))
             }
@@ -1118,6 +1251,7 @@ pub(crate) fn collect_finished_runs(
             entry,
             outcome,
             Some(&completion),
+            completion.has_tokens().then(|| completion.to_token_split()),
             &mut report,
             config,
             dry_run,
@@ -1132,9 +1266,30 @@ pub(crate) fn collect_finished_runs(
     // dispatch runs: a run that aborts after collect must not
     // re-collect — and re-record the spend — on the next cycle.
     if cleared_any {
-        queue
-            .save(dry_run)
+        let durable = queue
+            .save_with_durability(dry_run, !receipts.is_empty())
             .map_err(|e| format!("collect: queue save failed: {e}"))?;
+        if durable {
+            for (entry, spawn, alias) in receipts {
+                cancellation::retire_receipt(entry, spawn, &alias);
+            }
+        }
+    }
+    if dry_run.live() && !config.kill_switch && !queue.pending_marks.is_empty() {
+        let before = queue.pending_marks.len();
+        queue.pending_marks.retain(|mark| {
+            match mark_handover_collected(std::path::Path::new(&mark.path), &mark.run_id) {
+                Ok(MarkCollectedOutcome::Marked | MarkCollectedOutcome::Gone) => false,
+                Ok(MarkCollectedOutcome::NotCompleted) | Err(_) => {
+                    eprintln!("collect: handover acknowledgement deferred");
+                    report.save_failed = true;
+                    true
+                }
+            }
+        });
+        if before != queue.pending_marks.len() {
+            queue.save(dry_run).map_err(|e| e.to_string())?;
+        }
     }
     Ok(report)
 }
@@ -1234,6 +1389,7 @@ fn escalate_revoked_finished_run(
         entry,
         outcome,
         Some(&completion),
+        completion.has_tokens().then(|| completion.to_token_split()),
         report,
         config,
         dry_run,
@@ -1338,6 +1494,18 @@ fn collect_handover_entry(
     // read failure is corruption, not absence, and takes the
     // crash path like an unreadable completion.
     let mut handover = match HandoverFile::read_live(std::path::Path::new(handover_path)) {
+        Ok(handover)
+            if entry.needs_cancel_collection()
+                && !worker.handover_alias(&entry.instance).is_ok_and(|alias| {
+                    cancellation::matches_handover(entry, spawn, &alias, &handover)
+                }) =>
+        {
+            eprintln!(
+                "collect: {}: cancellation handover identity changed, leaving parked",
+                entry.package
+            );
+            return Ok(false);
+        }
         Ok(handover) => handover,
         Err(HandoverReadError::NotFound) => {
             // The handover is gone: the revoke removed it before a
@@ -1707,8 +1875,32 @@ fn collect_handover_entry(
     // fail-closed instead of filing on an unproven verdict.
     // Absent parks: the watcher spawns the delegate.
     let sidecar = match read_verdict_sidecar(workdir) {
+        Ok(None) if handover.state == HANDOVER_STATE_COMPLETED => {
+            Err("handover state is completed but the verdict sidecar is missing".to_string())
+        }
+        Ok(sidecar) => Ok(sidecar),
+        Err(e) => Err(format!("verdict file unreadable: {e}")),
+    };
+    let sidecar = match sidecar {
         Ok(sidecar) => sidecar,
-        Err(e) => {
+        Err(reason) => {
+            if spawn.backend == AgentBackend::External && completion.has_tokens() {
+                return route_collected_outcome(
+                    queue,
+                    router,
+                    observer,
+                    entry,
+                    crash_outcome(entry, &spawn.workdir, &reason),
+                    None,
+                    Some(completion.to_token_split()),
+                    report,
+                    config,
+                    dry_run,
+                    testing,
+                    now,
+                    worker.metrics(),
+                );
+            }
             route_crash_handoff(
                 queue,
                 router,
@@ -1716,32 +1908,13 @@ fn collect_handover_entry(
                 report,
                 entry,
                 &spawn.workdir,
-                &format!("verdict file unreadable: {e}"),
+                &reason,
                 dry_run,
                 worker.metrics(),
             )?;
             return Ok(true);
         }
     };
-    // A watcher-attested pair with no verdict sidecar is
-    // deletion/corruption like the missing-completion case:
-    // crash instead of parking a finished run the watcher
-    // already attested — the merge would park it, and the
-    // park heartbeats, so reclaim never clears it.
-    if sidecar.is_none() && handover.state == HANDOVER_STATE_COMPLETED {
-        route_crash_handoff(
-            queue,
-            router,
-            observer,
-            report,
-            entry,
-            &spawn.workdir,
-            "handover state is completed but the verdict sidecar is missing",
-            dry_run,
-            worker.metrics(),
-        )?;
-        return Ok(true);
-    }
     // The sidecar is only trusted once the watcher attested the
     // pair (handover state `completed`): the delegate is spawned
     // by the watcher, so a verdict present while the run is still
@@ -1848,6 +2021,8 @@ fn collect_handover_entry(
         entry,
         outcome,
         converted.as_ref(),
+        (spawn.backend == AgentBackend::External && completion.has_tokens())
+            .then(|| completion.to_token_split()),
         &mut *report,
         config,
         dry_run,
@@ -1855,7 +2030,7 @@ fn collect_handover_entry(
         now,
         worker.metrics(),
     )?;
-    if routed && dry_run.live() {
+    if routed && dry_run.live() && !entry.needs_cancel_collection() {
         // The daemon's own collect mark (design §2): the outcome
         // was routed, so the watcher archives the file and a
         // later cycle never collects the run twice. A mark
@@ -2012,24 +2187,153 @@ fn record_collected_run(
     entry: &QueueEntry,
     now: u64,
 ) {
+    record_run_metrics(
+        metrics,
+        (completion.started_at, completion.finished_at),
+        completion.rpmcrab_metrics.as_ref(),
+        &entry.package,
+        now,
+    );
+}
+
+fn record_run_metrics(
+    metrics: Option<&Metrics>,
+    (started, finished): (u64, u64),
+    reported: Option<&crate::api_dto::RpmcrabMetricsDto>,
+    package: &str,
+    now: u64,
+) {
     let Some(metrics) = metrics else {
         return;
     };
-    if let Some(reported) = &completion.rpmcrab_metrics {
+    if let Some(reported) = reported {
         metrics.record_rpmcrab(reported);
     }
-    match collected_run_timing(completion.started_at, completion.finished_at) {
+    match collected_run_timing(started, finished) {
         CollectedRunTiming::Record(duration_ms) => {
             metrics.record_observation(STAGE_WORKER_RUN, duration_ms, now);
         }
         CollectedRunTiming::SkipWithLog => {
             eprintln!(
                 "collect: {}: worker_run duration overflows milliseconds ({}-{}s); skipping",
-                entry.package, completion.finished_at, completion.started_at
+                package, finished, started
             );
         }
         CollectedRunTiming::SkipSilently => {}
     }
+}
+
+// Atomic replacement changes the inode. Bind to the configured destination, never a queue-supplied path.
+fn check_collection_ledger(observer: &Observer, key: &str) -> Result<(), String> {
+    let fingerprint = observer.ledger_fingerprint()?;
+    if key
+        .split_once(':')
+        .is_none_or(|(bound, _)| bound != fingerprint)
+    {
+        return Err("pending collection requires the original budget ledger".into());
+    }
+    Ok(())
+}
+
+fn retire_collection_charge(
+    queue: &mut Queue,
+    observer: &mut Option<&mut Observer>,
+    dry: &DryRun,
+) -> Result<(), String> {
+    let Some(key) = &queue.retire_charge else {
+        return Ok(());
+    };
+    let observer = observer
+        .as_deref_mut()
+        .ok_or("charge retirement requires budget ledger")?;
+    check_collection_ledger(observer, key)?;
+    observer
+        .retire_charge(key, dry)
+        .map_err(|e| e.to_string())?;
+    queue.retire_charge = None;
+    queue.save(dry).map_err(|e| e.to_string())
+}
+
+fn finish_cancel_collection(
+    queue: &mut Queue,
+    observer: &mut Option<&mut Observer>,
+    dry: &DryRun,
+    metrics: Option<&Metrics>,
+) -> Result<(), String> {
+    let Some(pending) = queue.pending_collection.clone() else {
+        if queue.retire_charge.is_some()
+            && !queue
+                .save_with_durability(dry, true)
+                .map_err(|e| e.to_string())?
+        {
+            return Err("collection acknowledgement directory sync failed".into());
+        }
+        return retire_collection_charge(queue, observer, dry);
+    };
+    // Also fsync on identical bytes after reopening a visible but uncertain rename.
+    queue.save(dry).map_err(|e| e.to_string())?;
+    let spawn = &pending.spawn;
+    if let Some(tokens) = pending.tokens {
+        let observer = observer
+            .as_deref_mut()
+            .ok_or("pending collection requires budget ledger")?;
+        check_collection_ledger(observer, &pending.charge_key)?;
+        let pricing = match pending.pricing {
+            Some(pricing) => pricing,
+            None => spawn
+                .dispatch_charge
+                .as_ref()
+                .ok_or("pending collection missing original pricing")?
+                .replay_pricing(observer)?,
+        };
+        observer
+            .record_attributed_once(
+                &pending.package,
+                &pending.step,
+                spawn.backend.as_str(),
+                &pricing,
+                tokens,
+                dry,
+                Some(&pending.charge_key),
+            )
+            .map_err(|e| e.to_string())?;
+        if !crate::atomic::sync_parent(observer.path()) {
+            return Err("collection ledger directory sync failed".into());
+        }
+    }
+    if let Some(path) = spawn
+        .handover_path
+        .as_deref()
+        .filter(|_| spawn.backend.is_handover())
+    {
+        queue.pending_marks.push(crate::queue::PendingMark {
+            path: path.into(),
+            run_id: spawn.run_id.clone(),
+        });
+    }
+    // Retire the shared-ledger key only after this queue can no longer replay the charge.
+    queue.retire_charge = pending.tokens.map(|_| pending.charge_key.clone());
+    queue.pending_collection = None;
+    if !queue
+        .save_with_durability(dry, true)
+        .map_err(|e| e.to_string())?
+    {
+        return Err("collection acknowledgement directory sync failed".into());
+    }
+    let now = now_unix();
+    if let Some(metrics) = metrics {
+        record_spawn_to_collect(metrics, spawn, &pending.package, now);
+    }
+    if let Some(times) = pending.timestamps {
+        record_run_metrics(
+            metrics,
+            times,
+            pending.rpmcrab_metrics.as_ref(),
+            &pending.package,
+            now,
+        );
+    }
+    retire_collection_charge(queue, observer, dry)
 }
 
 /// Route one collected outcome: the cap pre-check, the
@@ -2038,16 +2342,13 @@ fn record_collected_run(
 /// only in how the outcome was produced, never in what routing
 /// does with it. Returns `Ok(true)` when the spawn
 /// was cleared (routed) and `Ok(false)` when the entry stays
-/// parked with its spawn (cap-stopped). `completion` is the
-/// opencode completion, or the converted Muse one; `None` when
-/// the outcome carries no completion to meter (a merge-Escalated
-/// Muse outcome without a converted completion) — the metered
-/// block is skipped, the routing stands. The run timings and
-/// the reported rpmcrab counters record once per run, after
-/// the routing save landed: a cap-stopped collect re-collects
-/// the same run next cycle, so recording in `Worker::collect`
-/// would count one execution once per capped cycle. The worker
-/// run and the counters record here, from the completion, once
+/// parked with its spawn (cap-stopped). A rejected verdict can
+/// leave validated usage but no converted completion to time.
+/// The run timings and reported rpmcrab counters record
+/// once per run, after the routing save landed: a cap-stopped
+/// collect re-collects the same run next cycle, so recording in
+/// `Worker::collect` would count one execution once per capped
+/// cycle. The worker run records here, from the completion, once
 /// the routing save lands — except on a routing failure after
 /// mutation, where the retained clear records both inside
 /// `route_and_clear_spawn` instead (the caller exits on the
@@ -2062,6 +2363,7 @@ fn route_collected_outcome(
     entry: &QueueEntry,
     outcome: WorkerOutcome,
     completion: Option<&CompletionFile>,
+    tokens: Option<crate::observer::TokenSplit>,
     report: &mut DispatchReport,
     config: &Config,
     dry_run: &DryRun,
@@ -2069,6 +2371,24 @@ fn route_collected_outcome(
     now: u64,
     metrics: Option<&Metrics>,
 ) -> Result<bool, String> {
+    let dispatch = entry
+        .spawn_record
+        .as_ref()
+        .and_then(|s| s.dispatch_charge.as_ref());
+    let mut settlement = None;
+    if let Some(split) = tokens.filter(|_| entry.needs_cancel_collection() || dispatch.is_some()) {
+        // A one-shot pipeline has no ledger. Leave the spawn for the daemon.
+        let Some(observer) = observer.as_deref() else {
+            return Ok(false);
+        };
+        match observer.checked_collection_pricing(split, dispatch) {
+            Ok(bound) => settlement = Some(bound),
+            Err(error) => {
+                eprintln!("collect: {}: deferring settlement: {error}", entry.package);
+                return Ok(false);
+            }
+        }
+    }
     // Cap pre-check: a filing needs an SR slot, and the cap
     // is spent — cap-stop the entry instead of routing it.
     // Routing would reserve, fail, and abort the whole
@@ -2142,6 +2462,38 @@ fn route_collected_outcome(
     // save, so a crash or save failure can never leave a
     // routed-but-spawned entry behind for the next cycle to
     // re-collect.
+    if entry.needs_cancel_collection() {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        use sha2::{Digest, Sha256};
+        let spawn = entry.spawn_record.clone().expect("collecting spawn");
+        let identity = serde_json::to_vec(&(
+            queue.path(),
+            &entry.instance,
+            &entry.package,
+            entry.run_generation,
+            &spawn.run_id,
+        ))
+        .map_err(|e| e.to_string())?;
+        let mut charge_key = URL_SAFE_NO_PAD.encode(Sha256::digest(identity));
+        let pricing = settlement.take().map(|(ledger, pricing)| {
+            charge_key = format!("{ledger}:{charge_key}");
+            pricing
+        });
+        queue.pending_collection = Some(crate::queue::PendingCollection {
+            package: entry.package.clone(),
+            charge_key,
+            spawn,
+            step: entry
+                .lock
+                .as_ref()
+                .and_then(|l| l.step.clone())
+                .unwrap_or_else(|| "worker".into()),
+            tokens,
+            pricing,
+            timestamps: completion.map(|c| (c.started_at, c.finished_at)),
+            rpmcrab_metrics: completion.and_then(|c| c.rpmcrab_metrics.clone()),
+        });
+    }
     route_and_clear_spawn(
         queue,
         router,
@@ -2153,14 +2505,20 @@ fn route_collected_outcome(
         dry_run,
         metrics,
     )
-    .map_err(|e| format!("collect: {}: routing failed: {e}", entry.package))?;
-    // A merge-Escalated outcome without a converted
-    // completion carries no tokens to commit: routing
-    // already happened above, so the spawn is cleared
-    // either way.
-    let Some(completion) = completion else {
+    .map_err(|e| {
+        if entry.needs_cancel_collection()
+            && queue
+                .find_for(&entry.package, &entry.instance)
+                .is_some_and(|e| e.spawn_record.is_some())
+        {
+            queue.pending_collection = None;
+        }
+        format!("collect: {}: routing failed: {e}", entry.package)
+    })?;
+    if entry.needs_cancel_collection() {
+        finish_cancel_collection(queue, observer, dry_run, metrics)?;
         return Ok(true);
-    };
+    }
     // The worker run and its reported rpmcrab counters, recorded
     // once the routing save landed the routed + cleared entry:
     // the spawn is gone, so no later cycle re-collects this run
@@ -2173,7 +2531,9 @@ fn route_collected_outcome(
     // but the observation time is when the run was collected, not
     // when the pipeline started. The `now` param stays the decision
     // clock (cap-stop heartbeat above).
-    record_collected_run(metrics, completion, entry, now_unix());
+    if let Some(completion) = completion {
+        record_collected_run(metrics, completion, entry, now_unix());
+    }
     // Metered spend, from the completion file, recorded only
     // once the routing save landed the routed + cleared entry:
     // the dispatch estimate already stands, so only the
@@ -2190,10 +2550,10 @@ fn route_collected_outcome(
     // or no tokens: nothing to commit. The overshoot is priced
     // at the model the estimate was committed at, never the
     // agent-reported model from the completion.
-    if completion.has_tokens()
-        && let Some(observer) = observer.as_deref_mut()
-    {
-        let model = observer.action_unit_model().to_string();
+    if let Some((split, observer)) = tokens.zip(observer.as_deref_mut()) {
+        let pricing = settlement
+            .map(|(_, pricing)| pricing)
+            .unwrap_or_else(|| observer.collection_pricing(observer.action_unit_model()));
         let step = entry
             .lock
             .as_ref()
@@ -2204,10 +2564,15 @@ fn route_collected_outcome(
             .as_ref()
             .map(|spawn| spawn.backend.as_str())
             .unwrap_or("opencode");
-        let split = completion.to_token_split();
-        if let Err(e) =
-            observer.record_attributed(&entry.package, &step, backend, &model, split, dry_run)
-        {
+        if let Err(e) = observer.record_attributed_once(
+            &entry.package,
+            &step,
+            backend,
+            &pricing,
+            split,
+            dry_run,
+            None,
+        ) {
             eprintln!(
                 "collect: {}: metered spend not recorded: {e}; the estimate stands",
                 entry.package
@@ -2291,6 +2656,21 @@ fn route_and_clear_spawn(
     dry_run: &DryRun,
     metrics: Option<&Metrics>,
 ) -> Result<(), QueueError> {
+    let original = queue
+        .find_for(&entry.package, &entry.instance)
+        .cloned()
+        .map(|mut live| {
+            // Undo staged OCR evidence without undoing a cancellation reconciled since the snapshot.
+            if live.blocked_ocr.is_some() {
+                live.blocked_ocr.clone_from(&entry.blocked_ocr);
+                live.ocr_verdict.clone_from(&entry.ocr_verdict);
+                if live.cancellation == entry.cancellation {
+                    live.updated_at.clone_from(&entry.updated_at);
+                }
+            }
+            live
+        });
+    let metrics = metrics.filter(|_| queue.pending_collection.is_none());
     let spawn = queue.take_spawn_for(&entry.package, &entry.instance, dry_run)?;
     // The baseline is the post-clear state: the clear itself
     // takes the spawn and the revocation timestamp, so a
@@ -2332,14 +2712,16 @@ fn route_and_clear_spawn(
             // and records then.) The metered spend stays
             // uncommitted: it records only in the caller, after
             // the routing save lands.
-            if let (Some(metrics), Some(spawn)) = (metrics, &entry.spawn_record) {
+            if let (Some(metrics), Some(spawn)) = (metrics, &spawn) {
                 record_spawn_to_collect(metrics, spawn, &entry.package, now_unix());
             }
             if let Some(completion) = completion {
                 record_collected_run(metrics, completion, entry, now_unix());
             }
             finish();
-        } else if let Err(rollback) = queue.rollback_collect_spawn(entry, dry_run) {
+        } else if let Err(rollback) =
+            queue.rollback_collect_spawn(original.as_ref().unwrap_or(entry), dry_run)
+        {
             finish();
             eprintln!(
                 "collect: {}: could not roll back the spawn record after a routing failure: {rollback}",
@@ -2355,7 +2737,7 @@ fn route_and_clear_spawn(
     // clock: the timestamp is read fresh, per entry, so the
     // discovery and delta watch before this collect count toward
     // the dwell.
-    if let (Some(metrics), Some(spawn)) = (metrics, &entry.spawn_record) {
+    if let (Some(metrics), Some(spawn)) = (metrics, &spawn) {
         record_spawn_to_collect(metrics, spawn, &entry.package, now_unix());
     }
     finish();
@@ -2383,6 +2765,22 @@ fn route_crash_handoff(
     dry_run: &DryRun,
     metrics: Option<&Metrics>,
 ) -> Result<(), String> {
+    route_and_clear_spawn(
+        queue,
+        router,
+        observer,
+        entry,
+        crash_outcome(entry, workdir, reason),
+        None,
+        report,
+        dry_run,
+        metrics,
+    )
+    .map_err(|e| format!("collect: {}: crash routing failed: {e}", entry.package))?;
+    Ok(())
+}
+
+fn crash_outcome(entry: &QueueEntry, workdir: &str, reason: &str) -> WorkerOutcome {
     let step = entry
         .lock
         .as_ref()
@@ -2412,23 +2810,7 @@ fn route_crash_handoff(
         .as_ref()
         .filter(|spawn| spawn.workdir == workdir)
         .map(|spawn| spawn.run_id.clone());
-    route_and_clear_spawn(
-        queue,
-        router,
-        observer,
-        entry,
-        WorkerOutcome::Stuck { handoff },
-        None,
-        report,
-        dry_run,
-        metrics,
-    )
-    .map_err(|e| format!("collect: {}: crash routing failed: {e}", entry.package))?;
-    // No per-entry save here: the routing save inside route()
-    // already landed the routed + cleared entry, and the
-    // end-of-collect save persists the batch — a redundant save
-    // could spuriously abort a fully-landed entry.
-    Ok(())
+    WorkerOutcome::Stuck { handoff }
 }
 
 /// The stable crash class for a crash reason: the completion-file
@@ -2789,6 +3171,107 @@ fn auth_stop(auth_rejected: &mut Option<String>) -> Result<(), String> {
     }
 }
 
+fn cancellation_work(queue: &Queue) -> bool {
+    queue.pending_collection.is_some()
+        || queue.retire_charge.is_some()
+        || !queue.pending_marks.is_empty()
+        || queue
+            .entries()
+            .iter()
+            .any(QueueEntry::needs_cancel_collection)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn reconcile_cancellations_only(
+    geectl_http: &geectl::http::UreqClient,
+    obs: &geectl::obs::ObsClient,
+    config: &Config,
+    queue: &mut Queue,
+    observer: &mut Observer,
+    dry: &DryRun,
+    testing: bool,
+    metrics: &Metrics,
+) -> Result<bool, String> {
+    if !dry.live() || config.report_only || config.kill_switch || !cancellation_work(queue) {
+        return Ok(true);
+    }
+    queue.confirm_run_sync().map_err(|e| e.to_string())?;
+    let mut clients = Vec::new();
+    let mut alias = None;
+    if queue.entries().iter().any(|e| {
+        e.cancelling()
+            && e.needs_cancel_collection()
+            && e.spawn_record
+                .as_ref()
+                .is_some_and(|s| s.backend.is_handover())
+    }) {
+        let scan = enumerate_instances().map_err(|e| e.to_string())?;
+        let (url, _) = effective_obs_url_and_instances().map_err(|e| e.to_string())?;
+        alias = filing_alias_for(&scan.instances, &url);
+        for instance in &scan.instances {
+            if let Some(client) = instance_clients(geectl_http, instance).obs {
+                clients.push((instance.alias.clone(), instance.url.clone(), client));
+            }
+        }
+    }
+    let gateway = crate::obs_gateway::GeectlObsGateway::from_instance_clients(
+        obs,
+        clients
+            .iter()
+            .map(|(alias, url, client)| (alias.clone(), url.clone(), client)),
+        alias,
+        None,
+    );
+    let worker =
+        Worker::new(&gateway, &DryRunExecutor, &config.home_project, dry).with_metrics(metrics);
+    queue.reset_sr_reservations();
+    let _timer = metrics.timer(STAGE_COLLECT);
+    let report = collect_runs(
+        queue,
+        &mut Some(observer),
+        config,
+        dry,
+        testing,
+        &worker,
+        &PodmanInspector,
+        now_unix(),
+        true,
+    )?;
+    Ok(!report.save_failed)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn poll_or_reconcile(
+    poll: impl FnOnce(&mut Queue) -> Result<(Vec<crate::watcher::QueueEntry>, WatchCoverage), String>,
+    queue: &mut Queue,
+    observer: &mut Option<&mut Observer>,
+    config: &Config,
+    dry_run: &DryRun,
+    testing: bool,
+    worker: &Worker<'_>,
+    inspector: &dyn ContainerInspector,
+    now: u64,
+) -> Result<(Vec<crate::watcher::QueueEntry>, WatchCoverage), String> {
+    let active = dry_run.live() && !config.kill_switch && !config.report_only;
+    if active {
+        queue.confirm_run_sync().map_err(|e| e.to_string())?;
+    }
+    // Candidate dedup can reject OBS credentials even after a successful poll.
+    let result = poll(queue);
+    if let Err(error) = &result
+        && active
+        && cancellation_work(queue)
+    {
+        queue.reset_sr_reservations();
+        let _collect_timer = worker.metrics().map(|metrics| metrics.timer(STAGE_COLLECT));
+        collect_runs(
+            queue, observer, config, dry_run, testing, worker, inspector, now, true,
+        )
+        .map_err(|e| format!("{error}; cancellation collection failed: {e}"))?;
+    }
+    result
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run_pipeline_once(
     geectl_http: &geectl::http::UreqClient,
@@ -2820,15 +3303,7 @@ pub fn run_pipeline_once(
     // computed. "" when no client is configured — the Gitea arm
     // then stays unavailable, and an own Gitea filing keyed to
     // "" matches nothing.
-    // Auth rejections swallowed by the review stages below,
-    // propagated to the daemon's circuit breaker via the report.
-    let mut auth_rejected: Option<String> = None;
-    // A rejection noted before this run — the daemon's poll
-    // stage swallowing one into an Ok page, or the one-shot
-    // scope resolution — stops the pipeline before it presents
-    // the same credentials again. The note is this cycle's,
-    // never drained away as stale: every stage that notes one
-    // either stops on it or hands it here.
+    let mut auth_rejected = None;
     auth_stop(&mut auth_rejected)?;
     let pool_host = (!config.maintenance_gitea_host.is_empty())
         .then_some(config.maintenance_gitea_host.as_str());
@@ -2844,27 +3319,90 @@ pub fn run_pipeline_once(
         .as_ref()
         .map(|c| c.base_url().to_string())
         .unwrap_or_default();
-    // The maintained-only default resolves once per pass, before
-    // any candidate list is built: one membership list, never one
-    // read per package. `None` keeps the explicit scopes and the
-    // broad default exactly as they were.
-    let (entries, coverage) = discover_updates(
-        obs,
-        factory,
-        watcher,
-        config,
-        queue,
-        packages,
-        dry_run,
-        if observer.is_some() {
-            Sweep::Scheduled
-        } else {
-            Sweep::OneShot
+    let (filing_url, instance_urls) = effective_obs_url_and_instances().unwrap_or_else(|e| {
+        auth_rejected = crate::error::auth_rejection_reason(&e.to_string());
+        eprintln!(
+            "review queue: cannot read the effective OBS URL ({e}); own filings will not match"
+        );
+        (String::new(), Default::default())
+    });
+    let instance_scan = enumerate_instances();
+    let mut delta_obs = std::collections::HashMap::new();
+    let mut filing_alias = None;
+    match &instance_scan {
+        Ok(scan) => {
+            filing_alias = filing_alias_for(&scan.instances, &filing_url);
+            for instance in &scan.instances {
+                if let Some(obs_arm) = instance_clients(geectl_http, instance).obs {
+                    delta_obs
+                        .entry(instance.alias.clone())
+                        .or_insert((instance.url.clone(), obs_arm));
+                }
+            }
+        }
+        Err(e) => {
+            auth_rejected =
+                auth_rejected.or_else(|| crate::error::auth_rejection_reason(&e.to_string()));
+            eprintln!("delta watch: cannot enumerate instances for final-state reads: {e}");
+        }
+    }
+    let gateway = if delta_obs.is_empty() {
+        let mut gateway =
+            crate::obs_gateway::GeectlObsGateway::new(obs).with_obs_url(filing_url.clone());
+        if let Some(gitea) = gitea_client.as_ref() {
+            gateway = gateway.with_gitea(gitea);
+        }
+        gateway
+    } else {
+        crate::obs_gateway::GeectlObsGateway::from_instance_clients(
+            obs,
+            delta_obs
+                .iter()
+                .map(|(alias, (url, client))| (alias.clone(), url.clone(), client)),
+            filing_alias.clone(),
+            gitea_client.as_ref(),
+        )
+        .with_obs_url(filing_url.clone())
+    };
+    let collect_worker =
+        Worker::new(&gateway, &DryRunExecutor, &config.home_project, dry_run).with_metrics(metrics);
+    queue.retry_scope.clear();
+    let sweep = if observer.is_some() {
+        Sweep::Scheduled
+    } else {
+        Sweep::OneShot
+    };
+    let (entries, coverage) = poll_or_reconcile(
+        |queue| {
+            auth_stop(&mut auth_rejected)?;
+            discover_updates(
+                obs,
+                factory,
+                watcher,
+                config,
+                queue,
+                packages,
+                dry_run,
+                sweep,
+                gitea_client.as_ref(),
+                gitea_error.as_deref(),
+                scope_git_failures,
+            )
         },
-        gitea_client.as_ref(),
-        gitea_error.as_deref(),
-        scope_git_failures,
+        queue,
+        &mut observer,
+        config,
+        dry_run,
+        testing.enabled(),
+        &collect_worker,
+        &PodmanInspector,
+        now_unix(),
     )?;
+    if packages.is_none() && config.packages.is_empty() && !config.watch_all_packages {
+        queue
+            .retry_scope
+            .extend(coverage.packages.iter().map(|p| p.package.clone()));
+    }
 
     // Scope/watcher/devel/coverage auth stops here, before
     // discovery presents the same credentials again.
@@ -2884,15 +3422,6 @@ pub fn run_pipeline_once(
     // at open, but
     // a discovery failure or a malformed geectl config must not
     // break the update pipeline or its stdout JSON.
-    // The filing URL and the instance-URL map load together,
-    // so the map can never disagree with the URL across two
-    // reads; a failed load keys nothing (see `own_filings`).
-    let (filing_url, instance_urls) = effective_obs_url_and_instances().unwrap_or_else(|e| {
-        eprintln!(
-            "review queue: cannot read the effective OBS URL ({e}); own filings will not match"
-        );
-        (String::new(), Default::default())
-    });
     let own_filings = own_filings(queue.entries(), &filing_url, &instance_urls, &gitea_url);
     // One freshness token for this run, shared by the signal
     // refresh and the classification: only snapshots this run
@@ -2975,12 +3504,6 @@ pub fn run_pipeline_once(
     // A discovery failure is logged loudly and the run continues,
     // like the review queue steps above: the buckets inform the
     // gate, they never break the update pipeline.
-    // One instance enumeration for this run, shared by reviewer
-    // discovery and the delta watch below: enumerating twice reads
-    // the geectl config twice, and the two reads can disagree.
-    // On failure both stages log loudly and continue with no
-    // instances, like before.
-    let instance_scan = enumerate_instances();
     // The GitHub/GitLab sources for reviewer discovery, built
     // from the config's forges entries and the environment tokens
     // (see `github_discovery_sources`): one source per configured
@@ -3103,44 +3626,6 @@ pub fn run_pipeline_once(
     // records against the stored submission baseline and log NEW,
     // state-change and RESOLVE lines. A failure is logged loudly
     // and the run continues, like the review queue steps above.
-    // Per-instance OBS clients for the watch's final-state reads:
-    // an outgoing SR's final state is read on the instance it
-    // lives on, never on the filing instance's client.
-    let mut delta_obs: std::collections::HashMap<String, (String, geectl::obs::ObsClient<'_>)> =
-        std::collections::HashMap::new();
-    // The filing instance's alias: the enumerated instance whose
-    // URL is the effective OBS URL the pipeline files to. The
-    // dispatch gate needs it to scope the reviewer-role
-    // self-filter to the filing instance (see `gate_input`).
-    let mut filing_alias: Option<String> = None;
-    match &instance_scan {
-        Ok(scan) => {
-            filing_alias = filing_alias_for(&scan.instances, &filing_url);
-            for instance in &scan.instances {
-                let obs_arm = instance_clients(geectl_http, instance).obs;
-                if let Some(obs_arm) = obs_arm {
-                    // One OBS client per alias: the enumeration
-                    // rejects an alias naming two OBS URLs, so at
-                    // most one entry per alias carries an OBS
-                    // client — the two defaults share the alias
-                    // but only one carries OBS credentials. The
-                    // first entry in scan order wins as the
-                    // backstop, matching how `filing_alias` above
-                    // takes the first URL match, and the gate's
-                    // per-instance reads stay on the instance the
-                    // alias names.
-                    delta_obs
-                        .entry(instance.alias.clone())
-                        .or_insert((instance.url.clone(), obs_arm));
-                }
-            }
-        }
-        Err(e) => {
-            auth_rejected =
-                auth_rejected.or_else(|| crate::error::auth_rejection_reason(&e.to_string()));
-            eprintln!("delta watch: cannot enumerate instances for final-state reads: {e}");
-        }
-    }
     let delta_watch_timer = metrics.timer(STAGE_DELTA_WATCH);
     let delta_save_failed = run_delta_watch(
         &mut *queue,
@@ -3402,42 +3887,7 @@ pub fn run_pipeline_once(
     // parked runs alone — collect files and escalates, so it acts
     // only in live mode. The collect report folds into the
     // dispatch report after dispatch, below.
-    // The dispatch gateway for this run: one resolver for
-    // collect, execute, gate, and file, built from the delta
-    // watch's enumeration. With no scannable instances the
-    // gateway is the single default client; the resolver still
-    // fails closed for a tagged entry, so an empty scan never
-    // silently routes tagged work through the default client.
-    let gateway = if delta_obs.is_empty() {
-        let mut gateway =
-            crate::obs_gateway::GeectlObsGateway::new(obs).with_obs_url(filing_url.clone());
-        if let Some(gitea) = gitea_client.as_ref() {
-            gateway = gateway.with_gitea(gitea);
-        }
-        gateway
-    } else {
-        crate::obs_gateway::GeectlObsGateway::from_instance_clients(
-            obs,
-            delta_obs
-                .iter()
-                .map(|(alias, (url, client))| (alias.clone(), url.clone(), client)),
-            filing_alias.clone(),
-            gitea_client.as_ref(),
-        )
-        .with_obs_url(filing_url.clone())
-    };
     let collect_report = if dry_run.live() && !config.report_only {
-        // The collect worker keeps the dry-run executor: collect
-        // routes finished runs (`worker.collect`), it never
-        // executes update steps, so the executor selection is
-        // the dispatch site only.
-        let collect_executor = DryRunExecutor;
-        // Collect routes through the dispatch gateway: a
-        // collected run files on its entry's instance, never
-        // through the default client.
-        let collect_worker =
-            Worker::new(&gateway, &collect_executor, &config.home_project, dry_run)
-                .with_metrics(metrics);
         let collect = {
             let _collect_timer = metrics.timer(STAGE_COLLECT);
             collect_finished_runs(
@@ -8999,6 +9449,15 @@ mod delta_watch_tests {
     /// the decline once.
     #[test]
     fn delta_watch_retains_declined_tracked_filing_while_entry_in_progress() {
+        late_decline(false);
+    }
+
+    #[test]
+    fn late_decline_blocks_cancelled_retry() {
+        late_decline(true);
+    }
+
+    fn late_decline(cancel: bool) {
         let path = tmp_path();
         let mut queue = Queue::open(&path).unwrap();
         let dry_run = DryRun::new(false);
@@ -9114,11 +9573,39 @@ mod delta_watch_tests {
         let baseline = queue.submission_baseline().unwrap();
         assert!(baseline.incoming.contains_key("api::obs:1400001"));
         assert!(baseline.filing_unresolved("api", "1400001"));
-        // The worker finishes and the entry settles to pending:
-        // the next poll re-reads the decline and records it once.
-        queue
-            .set_status_for("foo", "", "pending", &dry_run)
-            .unwrap();
+        let retry = crate::queue::RunAction::Retry(1);
+        if cancel {
+            use crate::queue::{CancelPhase, RunAction, SpawnRecord};
+            queue
+                .record_spawn_for(
+                    "foo",
+                    "",
+                    SpawnRecord::new("run", "id", "name", "."),
+                    &dry_run,
+                )
+                .unwrap();
+            queue.save(&dry_run).unwrap();
+            let body = queue
+                .find("foo")
+                .unwrap()
+                .run_request(RunAction::Cancel)
+                .unwrap();
+            assert!(
+                queue
+                    .request_run_action(RunAction::Cancel, &body, &dry_run)
+                    .unwrap()
+            );
+            let entry = queue.find("foo").unwrap().clone();
+            queue
+                .reconcile_cancel(&entry, CancelPhase::Cancelled, now_unix(), &dry_run)
+                .unwrap();
+            queue.save(&dry_run).unwrap();
+            assert!(!queue.request_run_action(retry, &body, &dry_run).unwrap());
+        } else {
+            queue
+                .set_status_for("foo", "", "pending", &dry_run)
+                .unwrap();
+        }
         run_delta_watch(
             &mut queue,
             &identities,
@@ -9135,6 +9622,29 @@ mod delta_watch_tests {
             ]
         );
         let entry = queue.find("foo").unwrap();
+        if cancel {
+            assert_eq!(entry.status, "cancelled");
+            assert!(entry.run_request(retry).is_none());
+            assert_eq!(entry.declined_filing.as_ref().unwrap().sr_id, "1400001");
+            assert!(
+                !queue
+                    .submission_baseline()
+                    .unwrap()
+                    .incoming
+                    .contains_key("api::obs:1400001")
+            );
+            queue.save(&dry_run).unwrap();
+            assert!(
+                Queue::open_read(&path)
+                    .unwrap()
+                    .find("foo")
+                    .unwrap()
+                    .run_request(retry)
+                    .is_none()
+            );
+            let _ = std::fs::remove_file(&path);
+            return;
+        }
         assert_eq!(entry.status, "escalated");
         let declined = entry.declined_filing.as_ref().unwrap();
         assert_eq!(declined.sr_id, "1400001");
@@ -12049,6 +12559,120 @@ mod discovery_tests {
     }
 
     #[test]
+    fn update_check_preserves_worker_intent_across_guarded_writes() {
+        use crate::queue::{CancelPhase, DeclinedFiling, RunAction, SpawnRecord};
+        let dry = DryRun::new(false);
+        let config = Config {
+            packages: vec!["foo".into()],
+            report_only: false,
+            dry_run: false,
+            ..Config::default()
+        };
+        let instance = checks::instance_key(geectl::obs::OBS_API_BASE).unwrap();
+        let fake = recovery_http(false);
+        let obs = crate::test_support::test_obs_client(&fake);
+        let factory = FactoryClient::new(&obs);
+        let watcher = Watcher::new(&fake, factory, None, &dry);
+        for phase in [
+            CancelPhase::Requested,
+            CancelPhase::Cancelled,
+            CancelPhase::Retried,
+        ] {
+            let dir = crate::test_support::test_tempdir().unwrap();
+            let path = dir.path().join("queue.json");
+            let path = path.to_str().unwrap();
+            let mut queue = Queue::open(path).unwrap();
+            queue.check_instance = Some(instance.clone());
+            queue
+                .add(
+                    QueueEntry::new(
+                        "foo",
+                        "1.9",
+                        "2.0",
+                        "repology",
+                        &Target::Factory,
+                        UpdateKind::Routine,
+                    ),
+                    DedupChecks::none(),
+                    &dry,
+                )
+                .unwrap();
+            queue
+                .transition_to_working_for("foo", "", "worker", None, now_unix(), &dry)
+                .unwrap();
+            queue
+                .record_spawn_for("foo", "", SpawnRecord::new("run", "id", "name", "."), &dry)
+                .unwrap();
+            queue.save(&dry).unwrap();
+            let cancel = queue
+                .find("foo")
+                .unwrap()
+                .run_request(RunAction::Cancel)
+                .unwrap();
+            Queue::open_read(path)
+                .unwrap()
+                .request_check(&instance, "foo".into(), 5)
+                .unwrap();
+            assert!(
+                queue
+                    .request_run_action(RunAction::Cancel, &cancel, &dry)
+                    .unwrap()
+            );
+            if phase != CancelPhase::Requested {
+                let entry = queue.find("foo").unwrap().clone();
+                queue
+                    .reconcile_cancel(&entry, CancelPhase::Cancelled, now_unix(), &dry)
+                    .unwrap();
+                queue.save(&dry).unwrap();
+            }
+            if phase == CancelPhase::Retried {
+                let retry = RunAction::Retry(1);
+                let body = queue.find("foo").unwrap().run_request(retry).unwrap();
+                assert!(queue.request_run_action(retry, &body, &dry).unwrap());
+            }
+            let before = queue.find("foo").unwrap().clone();
+            discover_updates(
+                &obs,
+                &factory,
+                &watcher,
+                &config,
+                &mut queue,
+                None,
+                &dry,
+                Sweep::Requested,
+                None,
+                None,
+                &[],
+            )
+            .unwrap();
+            let disk = Queue::open_read(path).unwrap();
+            let after = disk.find("foo").unwrap();
+            assert_eq!(after.status, before.status);
+            assert_eq!(after.cancellation, before.cancellation);
+            assert_eq!(after.spawn_record, before.spawn_record);
+            assert_eq!(
+                disk.update_checks[0].outcome,
+                if phase == CancelPhase::Cancelled {
+                    Outcome::Deferred
+                } else {
+                    Outcome::InFlight
+                }
+            );
+            let mut declined = after.clone();
+            declined.declined_filing = Some(DeclinedFiling {
+                sr_id: "42".into(),
+                upstream_version: "2.0".into(),
+                decliner: "test".into(),
+                comment: "fix".into(),
+            });
+            assert_eq!(
+                declined.parks_decline("foo", "", "2.0", UpdateKind::Routine),
+                phase == CancelPhase::Retried
+            );
+        }
+    }
+
+    #[test]
     fn update_check_prior_filing_guard_only_restricts_requested_wakes() {
         let live = DryRun::new(false);
         let config = Config {
@@ -12622,7 +13246,7 @@ mod discovery_tests {
         }
     }
 
-    fn recovery_http(auth: bool) -> FakeHttpClient {
+    pub(super) fn recovery_http(auth: bool) -> FakeHttpClient {
         let mut fake = FakeHttpClient::new();
         for pkg in ["aaa", "bbb", "ccc", "current", "foo"] {
             let probe = FakeHttpClient::new();
@@ -20471,7 +21095,7 @@ pub(crate) mod tests {
             run_id: "run-1".to_string(),
             backend,
             package: "foo".to_string(),
-            instance: String::new(),
+            instance: "default".into(),
             factory_version: "1.9".to_string(),
             upstream_version: "2.0".to_string(),
             target: Target::Factory,
@@ -21402,6 +22026,52 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn malformed_ack_does_not_block_an_unrelated_completion() {
+        let (dir, mut queue, dry, workdir, completion) = valid_setup("unrelated-ack");
+        let bad = dir.join("old.json");
+        std::fs::write(&bad, b"{").unwrap();
+        queue.pending_marks.push(crate::queue::PendingMark {
+            path: bad.to_str().unwrap().into(),
+            run_id: "old".into(),
+        });
+        queue.save(&dry).unwrap();
+        write_completion(&workdir, &completion);
+        let gateway = leap_gateway();
+        let worker = Worker::new(&gateway, &DryRunExecutor, "home:test", &dry);
+        let inspector = FakeInspector::new();
+        inspector.state("c1", ContainerState::Exited { exit_code: 0 });
+        let config = Config {
+            report_only: false,
+            ..test_config()
+        };
+        for expected in [1, 0] {
+            let report = collect_finished_runs(
+                &mut queue,
+                &mut None,
+                &config,
+                &dry,
+                false,
+                &worker,
+                &inspector,
+                now_unix(),
+            )
+            .unwrap();
+            assert_eq!(
+                report
+                    .outcomes
+                    .iter()
+                    .filter(|o| o.outcome == "pending-filing")
+                    .count(),
+                expected
+            );
+            let disk = Queue::open_read(queue.path()).unwrap();
+            assert_eq!(disk.pending_marks.len(), 1);
+            assert!(disk.find("foo").unwrap().pending_filing.is_some());
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn collect_exited_zero_valid_files() {
         let (dir, mut queue, dry, workdir, completion) = valid_setup("exited-zero");
         write_completion(&workdir, &completion);
@@ -21557,7 +22227,7 @@ pub(crate) mod tests {
             run_id: "run-1".to_string(),
             backend,
             package: "foo".to_string(),
-            instance: String::new(),
+            instance: "default".into(),
             factory_version: "1.9".to_string(),
             upstream_version: "2.0".to_string(),
             target: Target::Leap {
@@ -21644,7 +22314,2008 @@ pub(crate) mod tests {
         std::fs::write(&path, serde_json::to_string(&value).unwrap()).unwrap();
     }
 
-    fn muse_collect(
+    fn request_cancel(queue: &mut Queue, dry: &DryRun) {
+        use crate::queue::RunAction;
+        queue.set_status("foo", "in_progress", dry).unwrap();
+        let body = queue
+            .find("foo")
+            .unwrap()
+            .run_request(RunAction::Cancel)
+            .unwrap();
+        queue.save(dry).unwrap();
+        assert!(
+            queue
+                .request_run_action(RunAction::Cancel, &body, dry)
+                .unwrap()
+        );
+        assert!(
+            queue
+                .request_run_action(RunAction::Cancel, &body, dry)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn stale_cli_claim_cannot_remove_a_handover_after_ui_cancel() {
+        let (dir, mut queue, dry, path) = muse_spawn_setup("cancel-stale-cli", 1000);
+        queue.save(&dry).unwrap();
+        let mut cli = Queue::open_read(queue.path()).unwrap();
+        assert!(
+            cli.find("foo")
+                .unwrap()
+                .lock
+                .as_ref()
+                .unwrap()
+                .reclaimable(now_unix())
+        );
+        request_cancel(&mut queue, &dry);
+        assert!(
+            cli.claim_entry_for("foo", "", "replacement", None, &dry)
+                .is_err()
+        );
+        assert!(
+            path.exists(),
+            "stale takeover removed the pending cancellation's handover"
+        );
+        drop(cli);
+        muse_collect(&mut queue, &dry, &mut None);
+        assert_eq!(queue.find("foo").unwrap().status, "cancelled");
+        assert!(!path.exists() && !path.with_extension("cancelled").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stale_cli_claim_commits_before_a_late_ui_cancel() {
+        let (dir, mut queue, dry, path) = muse_spawn_setup("claim-before-cancel", 1000);
+        queue.save(&dry).unwrap();
+        let cancel = crate::queue::RunAction::Cancel;
+        let body = queue.find("foo").unwrap().run_request(cancel).unwrap();
+        let mut cli = Queue::open_read(queue.path()).unwrap();
+        cli.claim_entry_for("foo", "", "replacement", None, &dry)
+            .unwrap();
+        assert!(!path.exists());
+        assert_eq!(
+            cli.save_if_unmodified(&dry).unwrap(),
+            crate::queue::GuardedSave::Written
+        );
+        assert!(!queue.request_run_action(cancel, &body, &dry).unwrap());
+        let disk = Queue::open_read(queue.path()).unwrap();
+        let stored = disk.find("foo").unwrap();
+        assert!(stored.spawn_record.is_none() && !stored.cancelling());
+        assert_eq!(stored.lock.as_ref().unwrap().locked_by, "replacement");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cancellation_of_queued_request_does_not_depend_on_watcher_age() {
+        let (dir, mut queue, _, dry) = hour_old_requested_setup("cancel-live-watcher");
+        let handover = dir.join("handover");
+        crate::handover::touch_watcher_liveness(&handover, AgentBackend::Muse).unwrap();
+        request_cancel(&mut queue, &dry);
+        muse_collect(&mut queue, &dry, &mut None);
+        assert_eq!(queue.find("foo").unwrap().status, "cancelled");
+        assert!(!handover.join("run-1.cancelled").exists());
+        assert!(crate::handover::watcher_liveness_fresh(
+            &handover,
+            AgentBackend::Muse,
+            now_unix(),
+            MUSE_CLAIM_WINDOW_SECS
+        ));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cancellation_survives_restart_and_waits_for_watcher_exit() {
+        use crate::queue::{CancelPhase, RunAction};
+        let (dir, mut queue, dry, path) = muse_spawn_setup("cancel-claimed", 1000);
+        let worktree = crate::handover::muse_worktree_path(&dir, "run-1");
+        let target = worktree.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(worktree.join("Cargo.toml"), "[package]").unwrap();
+        let claimed = path.with_extension("claimed.json");
+        std::fs::rename(&path, &claimed).unwrap();
+        request_cancel(&mut queue, &dry);
+        let store = queue.path().to_owned();
+        drop(queue);
+        let mut queue = Queue::open(&store).unwrap();
+        muse_collect(&mut queue, &dry, &mut None);
+        let mut file = read_muse_handover(&claimed);
+        assert_eq!(file.state, "revoked");
+        reclaim_for_cycle(&mut queue, now_unix(), &dry, &FakeInspector::new(), &|_| {
+            MUSE_CLAIM_WINDOW_SECS
+        })
+        .unwrap();
+        let entry = queue.find("foo").unwrap();
+        assert!(entry.spawn_record.is_some() && entry.lock.is_some());
+        assert!(entry.run_request(RunAction::Retry(1)).is_none());
+        assert_eq!(
+            entry.cancellation.as_ref().unwrap().phase,
+            CancelPhase::Uncertain
+        );
+        assert!(target.is_dir());
+        file.state = "failed".into();
+        std::fs::write(&claimed, serde_json::to_string(&file).unwrap()).unwrap();
+        muse_collect(&mut queue, &dry, &mut None);
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "cancelled");
+        assert!(entry.spawn_record.is_none() && entry.lock.is_none());
+        assert!(!target.exists() && worktree.join("Cargo.toml").is_file());
+        let retry = entry.run_request(RunAction::Retry(1)).unwrap();
+        assert!(
+            queue
+                .request_run_action(RunAction::Retry(1), &retry, &dry)
+                .unwrap()
+        );
+        assert!(
+            !queue
+                .request_run_action(RunAction::Retry(1), &retry, &dry)
+                .unwrap()
+        );
+        assert_eq!(queue.pending().len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cancellation_keeps_receipt_when_queue_rename_is_not_durable() {
+        use crate::atomic::FAIL_DIR_SYNC;
+        let (dir, mut queue, dry, path) = muse_spawn_setup("cancel-queue-sync", 1000);
+        let metrics = Metrics::new();
+        request_cancel(&mut queue, &dry);
+        let store = queue.path().to_owned();
+        let previous = std::fs::read(&store).unwrap();
+        let receipt = path.with_extension("cancelled");
+        FAIL_DIR_SYNC.replace(Some(store.clone().into()));
+        muse_collect_with_metrics(&mut queue, &dry, &mut None, &metrics);
+        assert!(FAIL_DIR_SYNC.take().is_none());
+        let visible = Queue::open_read(&store).unwrap();
+        assert_eq!(visible.find("foo").unwrap().status, "cancelled");
+        assert_eq!(queue.entries(), visible.entries());
+        assert!(!path.exists() && receipt.is_file());
+
+        // A crash can expose the previous directory entry despite a successful rename.
+        drop(queue);
+        std::fs::write(&store, previous).unwrap();
+        let mut recovered = Queue::open(&store).unwrap();
+        assert!(recovered.find("foo").unwrap().cancelling());
+        muse_collect_with_metrics(&mut recovered, &dry, &mut None, &metrics);
+        assert!(!receipt.exists());
+        assert!(metrics.stage(STAGE_SPAWN_TO_COLLECT).is_none());
+        assert!(metrics.stage(STAGE_WORKER_RUN).is_none());
+        let disk = Queue::open_read(&store).unwrap();
+        assert_eq!(disk.find("foo").unwrap().status, "cancelled");
+        assert!(disk.find("foo").unwrap().spawn_record.is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cancellation_retains_receipt_until_queue_save_succeeds() {
+        let (dir, mut queue, dry, path) = muse_spawn_setup("cancel-save-receipt", 1000);
+        request_cancel(&mut queue, &dry);
+        let receipt = path.with_extension("cancelled");
+        let mut read_only = Queue::open_read(queue.path()).unwrap();
+        let gateway = leap_gateway();
+        let worker = Worker::new(&gateway, &DryRunExecutor, "home:test", &dry);
+        let error = collect_finished_runs(
+            &mut read_only,
+            &mut None,
+            &test_config(),
+            &dry,
+            false,
+            &worker,
+            &FakeInspector::new(),
+            now_unix(),
+        )
+        .unwrap_err();
+        assert!(error.contains("queue save failed"), "{error}");
+        assert!(!path.exists() && receipt.is_file());
+        muse_collect(&mut queue, &dry, &mut None);
+        assert!(!receipt.exists());
+        let disk = Queue::open_read(queue.path()).unwrap();
+        assert_eq!(disk.find("foo").unwrap().status, "cancelled");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cancellation_requires_durable_receipt_on_removal_and_recovery() {
+        use crate::handover::FAIL_RECEIPT_SYNC;
+        use crate::queue::CancelPhase;
+
+        let (dir, mut queue, dry, path) = muse_spawn_setup("cancel-sync", 1000);
+        request_cancel(&mut queue, &dry);
+        let store = queue.path().to_owned();
+        let receipt = path.with_extension("cancelled");
+        for recovering in [false, true] {
+            assert_eq!(receipt.exists(), recovering);
+            FAIL_RECEIPT_SYNC.set(true);
+            muse_collect(&mut queue, &dry, &mut None);
+            assert!(!path.exists() && receipt.is_file());
+            drop(queue);
+            queue = Queue::open(&store).unwrap();
+            let entry = queue.find("foo").unwrap();
+            let cancel = entry.cancellation.as_ref().unwrap();
+            assert_eq!(cancel.phase, CancelPhase::Uncertain);
+            assert!(cancel.reconciled_at.is_none());
+            assert!(entry.spawn_record.is_some() && entry.lock.is_some());
+        }
+        muse_collect(&mut queue, &dry, &mut None);
+        drop(queue);
+        let queue = Queue::open(&store).unwrap();
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "cancelled");
+        assert!(entry.spawn_record.is_none() && entry.lock.is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cancellation_restart_between_unclaimed_removal_and_queue_save() {
+        let (dir, mut queue, dry, path) = muse_spawn_setup("cancel-recover", 1000);
+        request_cancel(&mut queue, &dry);
+        let store = queue.path().to_owned();
+        let entry = queue.find("foo").unwrap().clone();
+        let spawn = entry.spawn_record.as_ref().unwrap();
+        assert_eq!(
+            cancellation::inspect(
+                &mut queue,
+                &entry,
+                spawn,
+                &FakeInspector::new(),
+                &dry,
+                false,
+                Some("default")
+            )
+            .unwrap(),
+            crate::queue::CancelPhase::Cancelled
+        );
+        assert!(!path.exists());
+        drop(queue);
+        let mut queue = Queue::open(&store).unwrap();
+        let receipt = path.with_extension("cancelled");
+        let bytes = std::fs::read(&receipt).unwrap();
+        std::fs::remove_file(&receipt).unwrap();
+        muse_collect(&mut queue, &dry, &mut None);
+        assert!(queue.find("foo").unwrap().cancelling());
+        let mut unrelated: HandoverFile = serde_json::from_slice(&bytes).unwrap();
+        unrelated.run_id = "other".into();
+        std::fs::write(&receipt, serde_json::to_vec(&unrelated).unwrap()).unwrap();
+        muse_collect(&mut queue, &dry, &mut None);
+        assert!(queue.find("foo").unwrap().cancelling());
+        std::fs::write(&receipt, bytes).unwrap();
+        muse_collect(&mut queue, &dry, &mut None);
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "cancelled");
+        assert!(entry.spawn_record.is_none() && entry.lock.is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cancellation_unusable_sidecar_keeps_the_request_collectable() {
+        let (dir, mut queue, dry, path) = muse_spawn_setup("cancel-bad-sidecar", 1000);
+        let completion = read_muse_handover(&path).completion_path;
+        std::fs::create_dir(&completion).unwrap();
+        request_cancel(&mut queue, &dry);
+        muse_collect(&mut queue, &dry, &mut None);
+        assert!(path.is_file() && queue.find("foo").unwrap().cancelling());
+        std::fs::remove_dir(&completion).unwrap();
+        muse_collect(&mut queue, &dry, &mut None);
+        assert_eq!(queue.find("foo").unwrap().status, "cancelled");
+        assert!(!path.with_extension("cancelled").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cancellation_lone_sidecar_revokes_but_does_not_prove_exit() {
+        let (dir, mut queue, dry, workdir, completion, _) =
+            muse_valid_setup("cancel-sidecar", "requested", true);
+        let claimed = dir.join("handover/run-1.claimed.json");
+        std::fs::rename(dir.join("handover/run-1.json"), &claimed).unwrap();
+        write_muse_completion(&workdir, &completion);
+        request_cancel(&mut queue, &dry);
+        muse_collect(&mut queue, &dry, &mut None);
+        assert_eq!(read_muse_handover(&claimed).state, "revoked");
+        let overdue = now_unix()
+            + crate::handover::ATTESTATION_WINDOW_SECS
+            + test_config().agent.unwrap().max_run_secs
+            + 1;
+        muse_collect_at(&mut queue, &dry, &mut None, overdue);
+        assert_eq!(
+            queue
+                .find("foo")
+                .unwrap()
+                .cancellation
+                .as_ref()
+                .unwrap()
+                .phase,
+            crate::queue::CancelPhase::NeedsReview
+        );
+        reclaim_for_cycle(&mut queue, now_unix(), &dry, &FakeInspector::new(), &|_| {
+            MUSE_CLAIM_WINDOW_SECS
+        })
+        .unwrap();
+        let entry = queue.find("foo").unwrap();
+        assert!(entry.cancelling() && entry.lock.is_some() && entry.spawn_record.is_some());
+        assert!(entry.pending_filing.is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cancellation_reports_conflicting_receipt_on_stderr() {
+        let output = crate::test_support::run_child_test(
+            "pipeline::tests::cancellation_retries_an_incomplete_receipt_restore",
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(
+                "cancel: foo run run-1: handover revoke failed: conflicting cancellation receipt"
+            ),
+            "{stderr}"
+        );
+    }
+
+    #[test]
+    fn cancellation_retries_an_incomplete_receipt_restore() {
+        let (dir, mut queue, dry, path) = muse_spawn_setup("cancel-restore", 1000);
+        request_cancel(&mut queue, &dry);
+        let receipt = path.with_extension("cancelled");
+        std::fs::write(&receipt, b"unrelated").unwrap();
+        muse_collect(&mut queue, &dry, &mut None);
+        assert!(queue.find("foo").unwrap().cancelling());
+        assert_eq!(std::fs::read(&receipt).unwrap(), b"unrelated");
+        std::fs::remove_file(&receipt).unwrap();
+        std::fs::hard_link(&path, &receipt).unwrap();
+        muse_collect(&mut queue, &dry, &mut None);
+        assert!(!path.exists() && !receipt.exists());
+        assert_eq!(queue.find("foo").unwrap().status, "cancelled");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn collect_cancel_at(queue: &mut Queue, dry: &DryRun, inspector: &FakeInspector, now: u64) {
+        let gateway = leap_gateway();
+        let worker = Worker::new(&gateway, &DryRunExecutor, "home:test", dry);
+        collect_finished_runs(
+            queue,
+            &mut None,
+            &test_config(),
+            dry,
+            false,
+            &worker,
+            inspector,
+            now,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn cancellation_unsignalled_terminal_without_proof_uses_crash_routing() {
+        for state in [
+            ContainerState::Gone,
+            ContainerState::Exited { exit_code: 0 },
+        ] {
+            for invalid in [false, true] {
+                let (dir, mut queue, dry, workdir) = crashed_setup("cancel-exited");
+                request_cancel(&mut queue, &dry);
+                if invalid {
+                    std::fs::write(workdir.join("completion.json"), b"invalid").unwrap();
+                }
+                let inspector = FakeInspector::new();
+                inspector.state("c1", state);
+                collect_cancel_at(&mut queue, &dry, &inspector, now_unix());
+                let entry = queue.find("foo").unwrap();
+                assert_eq!(
+                    entry.cancellation.as_ref().unwrap().phase,
+                    crate::queue::CancelPhase::Failed
+                );
+                assert!(entry.spawn_record.is_none() && entry.handoff.is_some());
+                assert!(entry.pending_filing.is_none() && inspector.killed.borrow().is_empty());
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    #[test]
+    fn cancellation_dead_watcher_is_reported_once_and_remains_collectable() {
+        let (dir, mut queue, dry, path) = muse_spawn_setup("cancel-dead-watcher", 1000);
+        let claimed = path.with_extension("claimed.json");
+        std::fs::rename(path, &claimed).unwrap();
+        request_cancel(&mut queue, &dry);
+        let start = queue
+            .find("foo")
+            .unwrap()
+            .cancellation
+            .as_ref()
+            .unwrap()
+            .requested_at;
+        let overdue = start + test_config().agent.unwrap().max_run_secs + 1;
+        let inspector = FakeInspector::new();
+        collect_cancel_at(&mut queue, &dry, &inspector, start);
+        let first = queue.find("foo").unwrap().clone();
+        // A no-op poll must not even attempt a queue save.
+        let store = std::path::PathBuf::from(queue.path());
+        let backup = store.with_extension("backup");
+        std::fs::rename(&store, &backup).unwrap();
+        std::fs::create_dir(&store).unwrap();
+        collect_cancel_at(&mut queue, &dry, &inspector, start + 1);
+        std::fs::remove_dir(&store).unwrap();
+        std::fs::rename(backup, &store).unwrap();
+        assert_eq!(queue.find("foo").unwrap(), &first);
+        collect_cancel_at(&mut queue, &dry, &inspector, overdue);
+        let parked = queue.find("foo").unwrap().clone();
+        assert_eq!(
+            parked.cancellation.as_ref().unwrap().phase,
+            crate::queue::CancelPhase::NeedsReview
+        );
+        assert!(parked.cancelling() && parked.lock.is_some() && parked.spawn_record.is_some());
+        assert!(
+            parked
+                .cancellation
+                .as_ref()
+                .unwrap()
+                .reconciled_at
+                .is_none()
+        );
+        collect_cancel_at(&mut queue, &dry, &inspector, overdue + 1);
+        assert_eq!(queue.find("foo").unwrap(), &parked);
+        let mut file = read_muse_handover(&claimed);
+        file.state = "failed".into();
+        std::fs::write(claimed, serde_json::to_vec(&file).unwrap()).unwrap();
+        collect_cancel_at(&mut queue, &dry, &inspector, overdue + 2);
+        assert_eq!(queue.find("foo").unwrap().status, "cancelled");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cancellation_inspect_error_is_not_a_kill_attempt() {
+        let (dir, mut queue, dry, _) = crashed_setup("cancel-inspect-error");
+        request_cancel(&mut queue, &dry);
+        let gateway = leap_gateway();
+        let worker = Worker::new(&gateway, &DryRunExecutor, "home:test", &dry);
+        let mut collect = |inspector: &FakeInspector| {
+            collect_finished_runs(
+                &mut queue,
+                &mut None,
+                &test_config(),
+                &dry,
+                false,
+                &worker,
+                inspector,
+                now_unix(),
+            )
+            .unwrap();
+        };
+        let offline = FakeInspector::new();
+        offline.fail_inspect("unavailable");
+        collect(&offline);
+        let crashed = FakeInspector::new();
+        crashed.state("c1", ContainerState::Exited { exit_code: 1 });
+        collect(&crashed);
+        assert_eq!(
+            queue
+                .find("foo")
+                .unwrap()
+                .cancellation
+                .as_ref()
+                .unwrap()
+                .phase,
+            crate::queue::CancelPhase::Failed
+        );
+        assert!(crashed.killed.borrow().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cancellation_removes_only_unclaimed_matching_handover() {
+        let (dir, mut queue, dry, path) = muse_spawn_setup("cancel-requested", 1000);
+        request_cancel(&mut queue, &dry);
+        let mut file = read_muse_handover(&path);
+        file.run_id = "replacement".into();
+        std::fs::write(&path, serde_json::to_string(&file).unwrap()).unwrap();
+        muse_collect(&mut queue, &dry, &mut None);
+        assert!(path.exists() && queue.find("foo").unwrap().cancelling());
+        file.run_id = "run-1".into();
+        file.instance = "other".into();
+        std::fs::write(&path, serde_json::to_string(&file).unwrap()).unwrap();
+        muse_collect(&mut queue, &dry, &mut None);
+        assert!(path.exists() && queue.find("foo").unwrap().cancelling());
+        file.instance = "default".into();
+        file.heartbeat.instance = "other".into();
+        std::fs::write(&path, serde_json::to_string(&file).unwrap()).unwrap();
+        muse_collect(&mut queue, &dry, &mut None);
+        assert!(path.exists() && queue.find("foo").unwrap().cancelling());
+        file.heartbeat.instance.clear();
+        std::fs::write(&path, serde_json::to_string(&file).unwrap()).unwrap();
+        muse_collect(&mut queue, &dry, &mut None);
+        assert!(!path.exists());
+        assert_eq!(queue.find("foo").unwrap().status, "cancelled");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cancelled_handover_sidecars_cannot_override_watcher_failure() {
+        let (dir, mut queue, dry, workdir, completion, verdict) =
+            muse_valid_setup("cancel-failed-sidecars", "requested", false);
+        let path = dir.join("handover/run-1.claimed.json");
+        std::fs::rename(dir.join("handover/run-1.json"), &path).unwrap();
+        request_cancel(&mut queue, &dry);
+        let metrics = Metrics::new();
+        write_muse_completion(&workdir, &completion);
+        write_muse_verdict(&workdir, &verdict);
+        muse_collect_with_metrics(&mut queue, &dry, &mut None, &metrics);
+        let mut file = read_muse_handover(&path);
+        assert_eq!(file.state, "revoked");
+        assert!(queue.find("foo").unwrap().cancelling());
+        file.state = "failed".into();
+        std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+        muse_collect_with_metrics(&mut queue, &dry, &mut None, &metrics);
+        let entry = queue.find("foo").unwrap();
+        assert!(entry.cancelled() && entry.pending_filing.is_none());
+        assert!(metrics.stage(STAGE_WORKER_RUN).is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cancellation_collects_watcher_completion_before_or_after_revoke_once() {
+        for state in ["completed", "requested"] {
+            let (dir, mut queue, dry, workdir, completion, verdict) =
+                muse_valid_setup("cancel-finish", state, false);
+            let metrics = Metrics::new();
+            request_cancel(&mut queue, &dry);
+            let path = dir.join("handover/run-1.claimed.json");
+            std::fs::rename(dir.join("handover/run-1.json"), &path).unwrap();
+            if state == "requested" {
+                muse_collect_with_metrics(&mut queue, &dry, &mut None, &metrics);
+                assert_eq!(read_muse_handover(&path).state, "revoked");
+            }
+            write_muse_completion(&workdir, &completion);
+            write_muse_verdict(&workdir, &verdict);
+            let mut file = read_muse_handover(&path);
+            file.state = "completed".into();
+            file.instance = "other".into();
+            std::fs::write(&path, serde_json::to_string(&file).unwrap()).unwrap();
+            muse_collect_with_metrics(&mut queue, &dry, &mut None, &metrics);
+            assert!(queue.find("foo").unwrap().cancelling());
+            assert!(metrics.stage(STAGE_SPAWN_TO_COLLECT).is_none());
+            assert!(metrics.stage(STAGE_WORKER_RUN).is_none());
+            file.instance = "default".into();
+            std::fs::write(&path, serde_json::to_string(&file).unwrap()).unwrap();
+            muse_collect_with_metrics(&mut queue, &dry, &mut None, &metrics);
+            let entry = queue.find("foo").unwrap();
+            assert!(entry.spawn_record.is_none() && entry.pending_filing.is_some());
+            assert_eq!(
+                entry.cancellation.as_ref().unwrap().phase,
+                crate::queue::CancelPhase::Completed
+            );
+            let store = queue.path().to_owned();
+            drop(queue);
+            let mut queue = Queue::open(&store).unwrap();
+            assert!(
+                muse_collect_with_metrics(&mut queue, &dry, &mut None, &metrics)
+                    .outcomes
+                    .is_empty()
+            );
+            assert_eq!(metrics.stage(STAGE_SPAWN_TO_COLLECT).unwrap().count, 1);
+            assert_eq!(metrics.stage(STAGE_WORKER_RUN).unwrap().count, 1);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn dispatch_commit_failure_recovers_full_metered_spend() {
+        for interruption in ["before", "after", "visible", "lost", "retired"] {
+            interrupted_dispatch(interruption);
+        }
+    }
+
+    #[test]
+    fn one_shot_defers_charged_completion_until_dispatch_recovery() {
+        interrupted_dispatch("one-shot");
+    }
+
+    fn interrupted_dispatch(interruption: &str) {
+        let (dir, fixture, dry, workdir, mut completion, verdict) = muse_valid_setup_for(
+            AgentBackend::External,
+            "dispatch-interrupted",
+            "completed",
+            false,
+        );
+        let spawn = fixture.find("foo").unwrap().spawn_record.clone().unwrap();
+        let store = dir.join("dispatched.json");
+        let store = store.to_str().unwrap();
+        let mut queue = Queue::open(store).unwrap();
+        queue.add(leap_entry(), DedupChecks::none(), &dry).unwrap();
+        queue.save(&dry).unwrap();
+        let mut settings = ObserverSettings {
+            action_unit_model: "original".into(),
+            action_unit_estimate_input_tokens: 100,
+            ..Default::default()
+        };
+        settings.model_prices.insert(
+            "original".into(),
+            ModelPrice {
+                input_per_million_micros: 1_000_000,
+                output_per_million_micros: 0,
+            },
+        );
+        let mut observer = Observer::initialize(&settings, store, &dry).unwrap();
+        let ledger = observer.path().to_owned();
+        let backup = dir.join("before");
+        std::fs::rename(&ledger, &backup).unwrap();
+        std::fs::create_dir(&ledger).unwrap();
+        crate::dispatcher::tests::dispatch_spawn(&mut queue, &mut observer, spawn);
+        let parked = Queue::open_read(store).unwrap();
+        assert!(parked.pending_dispatch.is_some());
+        assert!(parked.find("foo").unwrap().spawn_record.is_some());
+        std::fs::remove_dir(&ledger).unwrap();
+        std::fs::rename(&backup, &ledger).unwrap();
+        completion.tokens_input = Some(150);
+        completion.tokens_cache_read = Some(0);
+        completion.tokens_out = Some(0);
+        write_muse_completion(&workdir, &completion);
+        write_muse_verdict(&workdir, &verdict);
+        if interruption == "one-shot" {
+            let key = queue.pending_dispatch.as_ref().unwrap().key.clone();
+            muse_collect(&mut queue, &dry, &mut None);
+            drop(queue);
+            queue = Queue::open(store).unwrap();
+            assert_eq!(queue.pending_dispatch.as_ref().unwrap().key, key);
+            assert_eq!(
+                queue.find("foo").unwrap().spawn_record,
+                parked.find("foo").unwrap().spawn_record
+            );
+            assert!(queue.find("foo").unwrap().pending_filing.is_none());
+        } else {
+            request_cancel(&mut queue, &dry);
+        }
+        drop(queue);
+        let mut queue = Queue::open(store).unwrap();
+        let pending = queue.pending_dispatch.clone().unwrap();
+        let mut other_settings = settings.clone();
+        other_settings.budget_file = dir.join("other.json").to_string_lossy().into_owned();
+        let mut other = Observer::initialize(&other_settings, store, &dry).unwrap();
+        let error = crate::dispatcher::finish_dispatch_charge(&mut queue, &mut other, &dry, None)
+            .unwrap_err();
+        assert!(error.to_string().contains("original budget ledger"));
+        assert_eq!(other.spent_in_current_month(), (0, 0));
+        if !matches!(interruption, "before" | "one-shot") {
+            let mut observer = Observer::load(&settings, store, &dry).unwrap();
+            observer.commit_dispatch(&pending, &dry).unwrap();
+            assert_eq!(observer.spent_in_current_month(), (100, 100));
+            if matches!(interruption, "visible" | "lost" | "retired") {
+                let before = std::fs::read(store).unwrap();
+                crate::atomic::FAIL_DIR_SYNC.replace(Some(store.into()));
+                let error =
+                    crate::dispatcher::acknowledge_dispatch(&mut queue, &mut observer, &dry)
+                        .unwrap_err();
+                assert!(error.to_string().contains("acknowledgement directory sync"));
+                assert!(crate::atomic::FAIL_DIR_SYNC.take().is_none());
+                if interruption == "lost" {
+                    std::fs::write(store, before).unwrap();
+                } else if interruption == "retired" {
+                    assert!(queue.save_with_durability(&dry, true).unwrap());
+                    observer.retire_charge(&pending.key, &dry).unwrap();
+                }
+            }
+        }
+        drop(queue);
+        settings.action_unit_estimate_input_tokens = 200;
+        settings.model_prices.clear();
+        for _ in 0..2 {
+            let mut queue = Queue::open(store).unwrap();
+            let mut observer = Observer::load(&settings, store, &dry).unwrap();
+            muse_collect(&mut queue, &dry, &mut Some(&mut observer));
+            assert_eq!(
+                observer.spent_in_current_month(),
+                (150, 150),
+                "{interruption}"
+            );
+            assert_eq!(observer.snapshot().attribution_today[0].input, 150);
+            if interruption == "one-shot" {
+                assert!(queue.find("foo").unwrap().pending_filing.is_some());
+            }
+            assert!(queue.pending_dispatch.is_none());
+            let saved: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&ledger).unwrap()).unwrap();
+            assert!(saved.get("pending_charges").is_none());
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cancelled_external_uses_dispatch_reservation_after_reload() {
+        dispatch_pricing_replay(false);
+    }
+
+    #[test]
+    fn legacy_collection_requires_verifiable_dispatch_pricing_after_restart() {
+        dispatch_pricing_replay(true);
+    }
+
+    fn dispatch_pricing_replay(legacy: bool) {
+        let (dir, fixture, dry, workdir, mut completion, verdict) =
+            muse_valid_setup_for(AgentBackend::External, "dispatch-price", "completed", false);
+        let spawn = fixture.find("foo").unwrap().spawn_record.clone().unwrap();
+        let store = dir.join("dispatched.json");
+        let store = store.to_str().unwrap();
+        let mut queue = Queue::open(store).unwrap();
+        queue.add(leap_entry(), DedupChecks::none(), &dry).unwrap();
+        queue.save(&dry).unwrap();
+        let mut settings = ObserverSettings {
+            action_unit_model: "original".into(),
+            action_unit_estimate_input_tokens: 100,
+            ..Default::default()
+        };
+        settings.model_prices.insert(
+            "original".into(),
+            ModelPrice {
+                input_per_million_micros: 1_000_000,
+                output_per_million_micros: 0,
+            },
+        );
+        let mut observer = Observer::initialize(&settings, store, &dry).unwrap();
+        crate::dispatcher::tests::dispatch_spawn(&mut queue, &mut observer, spawn);
+        assert_eq!(observer.spent_in_current_month(), (100, 100));
+        completion.tokens_input = Some(150);
+        completion.tokens_cache_read = Some(0);
+        completion.tokens_out = Some(0);
+        completion.model = Some("original".into());
+        write_muse_completion(&workdir, &completion);
+        write_muse_verdict(&workdir, &verdict);
+        request_cancel(&mut queue, &dry);
+        drop(queue);
+        settings.action_unit_estimate_input_tokens = 200;
+        settings.action_unit_model = "replacement".into();
+        settings.model_prices.clear();
+        settings.model_prices.insert(
+            "replacement".into(),
+            ModelPrice {
+                input_per_million_micros: 3_000_000,
+                output_per_million_micros: 0,
+            },
+        );
+        settings.budget_file = dir.join("other.json").to_string_lossy().into_owned();
+        {
+            let mut queue = Queue::open(store).unwrap();
+            let mut other = Observer::initialize(&settings, store, &dry).unwrap();
+            muse_collect(&mut queue, &dry, &mut Some(&mut other));
+            assert_eq!(other.spent_in_current_month(), (0, 0));
+            assert!(queue.find("foo").unwrap().spawn_record.is_some());
+            assert!(queue.pending_collection.is_none());
+        }
+        settings.budget_file.clear();
+        {
+            let mut queue = Queue::open(store).unwrap();
+            let mut observer = Observer::load(&settings, store, &dry).unwrap();
+            let gateway = leap_gateway();
+            let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry);
+            crate::atomic::FAIL_DIR_SYNC.replace(Some(store.into()));
+            let err = collect_finished_runs(
+                &mut queue,
+                &mut Some(&mut observer),
+                &test_config(),
+                &dry,
+                false,
+                &worker,
+                &FakeInspector::new(),
+                now_unix(),
+            )
+            .unwrap_err();
+            assert!(err.contains("sync failed"), "{err}");
+            queue.save(&dry).unwrap();
+            assert!(queue.pending_collection.is_some());
+            assert_eq!(observer.spent_in_current_month(), (100, 100));
+        }
+        settings.action_unit_estimate_input_tokens = 0;
+        if legacy {
+            settings.model_prices.insert(
+                "original".into(),
+                ModelPrice {
+                    input_per_million_micros: 4_000_000,
+                    output_per_million_micros: 0,
+                },
+            );
+            let mut queue = Queue::open(store).unwrap();
+            let pending = queue.pending_collection.as_mut().unwrap();
+            pending.pricing = None;
+            let charge = pending.spawn.dispatch_charge.take().unwrap();
+            queue.save(&dry).unwrap();
+            drop(queue);
+            let mut queue = Queue::open(store).unwrap();
+            let mut observer = Observer::load(&settings, store, &dry).unwrap();
+            assert!(
+                finish_cancel_collection(&mut queue, &mut Some(&mut observer), &dry, None)
+                    .unwrap_err()
+                    .contains("pricing")
+            );
+            assert_eq!(observer.spent_in_current_month(), (100, 100));
+            queue
+                .pending_collection
+                .as_mut()
+                .unwrap()
+                .spawn
+                .dispatch_charge = Some(charge);
+            queue.save(&dry).unwrap();
+        } else {
+            settings.model_prices.clear();
+        }
+        for _ in 0..2 {
+            let mut queue = Queue::open(store).unwrap();
+            let mut observer = Observer::load(&settings, store, &dry).unwrap();
+            muse_collect(&mut queue, &dry, &mut Some(&mut observer));
+            assert_eq!(observer.spent_in_current_month(), (150, 150));
+            assert_eq!(observer.snapshot().attribution_today[0].model, "original");
+            assert_eq!(observer.snapshot().attribution_today[0].input, 150);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unpriced_dispatch_recovers_only_missing_rates_not_a_new_estimate() {
+        let (dir, fixture, dry, workdir, completion, verdict) = muse_valid_setup_for(
+            AgentBackend::External,
+            "dispatch-unpriced",
+            "completed",
+            false,
+        );
+        let spawn = fixture.find("foo").unwrap().spawn_record.clone().unwrap();
+        let store = dir.join("dispatched.json");
+        let store = store.to_str().unwrap();
+        let mut queue = Queue::open(store).unwrap();
+        queue.add(leap_entry(), DedupChecks::none(), &dry).unwrap();
+        queue.save(&dry).unwrap();
+        let mut settings = ObserverSettings {
+            action_unit_model: "original".into(),
+            ..Default::default()
+        };
+        settings.model_prices.clear();
+        let mut observer = Observer::initialize(&settings, store, &dry).unwrap();
+        crate::dispatcher::tests::dispatch_spawn(&mut queue, &mut observer, spawn);
+        write_muse_completion(&workdir, &completion);
+        write_muse_verdict(&workdir, &verdict);
+        request_cancel(&mut queue, &dry);
+        drop(queue);
+        settings.action_unit_estimate_input_tokens = 1_000_000;
+        settings.action_unit_model = "replacement".into();
+        for model in ["replacement", "original"] {
+            settings.model_prices.insert(
+                model.into(),
+                ModelPrice {
+                    input_per_million_micros: 1000,
+                    output_per_million_micros: 5000,
+                },
+            );
+            let mut queue = Queue::open(store).unwrap();
+            let mut observer = Observer::load(&settings, store, &dry).unwrap();
+            muse_collect(&mut queue, &dry, &mut Some(&mut observer));
+            if model == "replacement" {
+                assert!(queue.find("foo").unwrap().spawn_record.is_some());
+                assert_eq!(observer.spent_in_current_month(), (0, 0));
+            } else {
+                assert_eq!(observer.spent_in_current_month(), (3_500_000, 5500));
+                assert_eq!(observer.snapshot().attribution_today[0].model, "original");
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn external_escalation_settles_only_validated_usage() {
+        for case in ["grader", "missing", "corrupt", "wrong-run"] {
+            let metrics = Metrics::new();
+            let (dir, mut queue, dry, workdir, mut completion, _) = muse_valid_setup_for(
+                AgentBackend::External,
+                "escalation-price",
+                "completed",
+                false,
+            );
+            if case == "wrong-run" {
+                completion.run_id = "another".into();
+            }
+            completion.rpmcrab_metrics = Some(crate::api_dto::RpmcrabMetricsDto {
+                checks_run: 12,
+                ..Default::default()
+            });
+            write_muse_completion(&workdir, &completion);
+            match case {
+                "missing" => (),
+                "corrupt" => std::fs::write(workdir.join("verdict.json"), "{").unwrap(),
+                _ => write_muse_verdict(&workdir, &muse_go_verdict(&completion.gate_stamp_tree)),
+            }
+            request_cancel(&mut queue, &dry);
+            let store = queue.path().to_owned();
+            if case != "wrong-run" {
+                muse_collect(&mut queue, &dry, &mut None);
+                drop(queue);
+                queue = Queue::open(&store).unwrap();
+                assert!(queue.find("foo").unwrap().spawn_record.is_some());
+            }
+            let mut settings = ObserverSettings {
+                action_unit_model: completion.model.unwrap(),
+                ..Default::default()
+            };
+            settings.model_prices.insert(
+                settings.action_unit_model.clone(),
+                ModelPrice {
+                    input_per_million_micros: 1000,
+                    output_per_million_micros: 5000,
+                },
+            );
+            for _ in 0..2 {
+                let mut observer = Observer::initialize(&settings, &store, &dry).unwrap();
+                muse_collect_with_metrics(&mut queue, &dry, &mut Some(&mut observer), &metrics);
+                assert_eq!(metrics.rpmcrab_metrics(), None, "{case}");
+                drop(queue);
+                queue = Queue::open(&store).unwrap();
+                let entry = queue.find("foo").unwrap();
+                assert!(entry.pending_filing.is_none());
+                if case != "wrong-run" {
+                    assert!(entry.handoff.is_some());
+                    assert!(entry.spawn_record.is_none());
+                    assert_eq!(observer.spent_in_current_month(), (3_500_000, 5500));
+                    assert_eq!(observer.snapshot().attribution_today[0].input, 1_000_000);
+                } else {
+                    assert_eq!(observer.spent_in_current_month(), (0, 0));
+                }
+            }
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn unpriced_cancel_waits_for_corrected_settings_without_blocking_collection() {
+        let (dir, mut queue, dry, workdir, completion, verdict) =
+            muse_valid_setup_for(AgentBackend::External, "unpriced", "completed", false);
+        write_muse_completion(&workdir, &completion);
+        write_muse_verdict(&workdir, &verdict);
+        request_cancel(&mut queue, &dry);
+        let store = queue.path().to_owned();
+        let spawn = queue.find("foo").unwrap().spawn_record.clone().unwrap();
+        let path = spawn.handover_path.as_ref().unwrap();
+        let evidence = std::fs::read(path).unwrap();
+        let mut next = leap_entry();
+        next.package = "next".into();
+        next.spawn_record = Some(SpawnRecord::new(
+            "next-run",
+            "c3",
+            "c3",
+            dir.to_str().unwrap(),
+        ));
+        queue.add(next, DedupChecks::none(), &dry).unwrap();
+        queue.set_status("next", "in_progress", &dry).unwrap();
+        queue.save(&dry).unwrap();
+        let gateway = leap_gateway();
+        let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry);
+        let inspector = FakeInspector::new();
+        inspector.state("c3", ContainerState::Exited { exit_code: 1 });
+        let mut settings = ObserverSettings::default();
+        settings.model_prices.clear();
+        for model in ["", "unpriced"] {
+            settings.action_unit_model = model.into();
+            let mut observer = Observer::initialize(&settings, &store, &dry).unwrap();
+            collect_finished_runs(
+                &mut queue,
+                &mut Some(&mut observer),
+                &test_config(),
+                &dry,
+                false,
+                &worker,
+                &inspector,
+                now_unix(),
+            )
+            .unwrap();
+            drop(queue);
+            queue = Queue::open(&store).unwrap();
+            assert!(queue.pending_collection.is_none());
+            assert!(queue.find("next").unwrap().spawn_record.is_none());
+            assert_eq!(
+                queue.find("foo").unwrap().spawn_record.as_ref(),
+                Some(&spawn)
+            );
+            assert!(queue.find("foo").unwrap().pending_filing.is_none());
+            assert_eq!(std::fs::read(path).unwrap(), evidence);
+            assert_eq!(observer.spent_in_current_month(), (0, 0));
+        }
+        settings.model_prices.insert(
+            "unpriced".into(),
+            ModelPrice {
+                input_per_million_micros: 1000,
+                output_per_million_micros: 5000,
+            },
+        );
+        for _ in 0..2 {
+            let mut observer = Observer::load(&settings, &store, &dry).unwrap();
+            muse_collect(&mut queue, &dry, &mut Some(&mut observer));
+            drop(queue);
+            queue = Queue::open(&store).unwrap();
+            assert!(queue.find("foo").unwrap().pending_filing.is_some());
+            assert_eq!(observer.spent_in_current_month(), (3_500_000, 5500));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn one_shot_leaves_metered_cancel_for_daemon() {
+        let (dir, mut queue, dry, workdir, completion, verdict) = muse_valid_setup_for(
+            AgentBackend::External,
+            "one-shot-cancel",
+            "completed",
+            false,
+        );
+        write_muse_completion(&workdir, &completion);
+        write_muse_verdict(&workdir, &verdict);
+        request_cancel(&mut queue, &dry);
+        let store = queue.path().to_owned();
+        let spawn = queue.find("foo").unwrap().spawn_record.clone().unwrap();
+        let path = spawn.handover_path.as_ref().unwrap();
+        let before = std::fs::read(path).unwrap();
+        muse_collect(&mut queue, &dry, &mut None);
+        drop(queue);
+        let mut queue = Queue::open(&store).unwrap();
+        assert_eq!(
+            queue.find("foo").unwrap().spawn_record.as_ref(),
+            Some(&spawn)
+        );
+        assert_eq!(std::fs::read(path).unwrap(), before);
+        let mut settings = ObserverSettings {
+            action_unit_model: completion.model.unwrap(),
+            ..Default::default()
+        };
+        settings.model_prices.insert(
+            settings.action_unit_model.clone(),
+            ModelPrice {
+                input_per_million_micros: 1000,
+                output_per_million_micros: 5000,
+            },
+        );
+        let mut observer = Observer::initialize(&settings, &store, &dry).unwrap();
+        for _ in 0..2 {
+            muse_collect(&mut queue, &dry, &mut Some(&mut observer));
+        }
+        assert_eq!(observer.spent_in_current_month(), (3_500_000, 5500));
+        assert!(queue.find("foo").unwrap().pending_filing.is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pending_collection_rejects_a_changed_budget_file_until_restored() {
+        for acknowledged in [false, true] {
+            let (dir, mut queue, dry, workdir, completion, verdict) =
+                muse_valid_setup_for(AgentBackend::External, "ledger-switch", "completed", false);
+            write_muse_completion(&workdir, &completion);
+            write_muse_verdict(&workdir, &verdict);
+            request_cancel(&mut queue, &dry);
+            let store = queue.path().to_owned();
+            let mut settings = ObserverSettings {
+                action_unit_model: completion.model.clone().unwrap(),
+                ..ObserverSettings::default()
+            };
+            settings.model_prices.insert(
+                settings.action_unit_model.clone(),
+                ModelPrice {
+                    input_per_million_micros: 1000,
+                    output_per_million_micros: 5000,
+                },
+            );
+            let mut original = Observer::initialize(&settings, &store, &dry).unwrap();
+            let gateway = leap_gateway();
+            let worker = Worker::new(&gateway, &DryRunExecutor, "home:test", &dry);
+            crate::atomic::FAIL_DIR_SYNC.replace(Some(store.clone().into()));
+            let err = collect_finished_runs(
+                &mut queue,
+                &mut Some(&mut original),
+                &test_config(),
+                &dry,
+                false,
+                &worker,
+                &FakeInspector::new(),
+                now_unix(),
+            )
+            .unwrap_err();
+            assert!(err.contains("sync failed"), "{err}");
+            queue.save(&dry).unwrap();
+            // Crash after the ledger commit, on either side of the queue acknowledgement.
+            let pending = queue.pending_collection.as_ref().unwrap();
+            original
+                .record_attributed_once(
+                    &pending.package,
+                    &pending.step,
+                    pending.spawn.backend.as_str(),
+                    pending.pricing.as_ref().unwrap(),
+                    pending.tokens.unwrap(),
+                    &dry,
+                    Some(&pending.charge_key),
+                )
+                .unwrap();
+            if acknowledged {
+                queue.retire_charge = Some(queue.pending_collection.take().unwrap().charge_key);
+                assert!(queue.save_with_durability(&dry, true).unwrap());
+            }
+            let original_bytes = std::fs::read(original.path()).unwrap();
+            drop(queue);
+            drop(original);
+            let mut queue = Queue::open(&store).unwrap();
+            settings.budget_file = dir.join("other.json").to_string_lossy().into_owned();
+            let mut other = Observer::initialize(&settings, &store, &dry).unwrap();
+            let clean = std::fs::read(other.path()).unwrap();
+            let result = finish_cancel_collection(&mut queue, &mut Some(&mut other), &dry, None);
+            assert_eq!(other.spent_in_current_month(), (0, 0));
+            assert!(result.unwrap_err().contains("ledger"));
+            assert_eq!(std::fs::read(other.path()).unwrap(), clean);
+            drop(queue);
+            settings.budget_file.clear();
+            let mut original = Observer::load(&settings, &store, &dry).unwrap();
+            assert_eq!(std::fs::read(original.path()).unwrap(), original_bytes);
+            let mut queue = Queue::open(&store).unwrap();
+            assert_eq!(queue.retire_charge.is_some(), acknowledged);
+            assert_eq!(queue.pending_collection.is_some(), !acknowledged);
+            for _ in 0..2 {
+                finish_cancel_collection(&mut queue, &mut Some(&mut original), &dry, None).unwrap();
+            }
+            assert_eq!(original.spent_in_current_month(), (3_500_000, 5500));
+            assert_eq!(original.snapshot().attribution_today[0].input, 1_000_000);
+            let ledger: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(original.path()).unwrap()).unwrap();
+            assert!(ledger.get("pending_charges").is_none());
+            let disk = Queue::open_read(&store).unwrap();
+            assert!(disk.pending_collection.is_none() && disk.retire_charge.is_none());
+            assert!(disk.find("foo").unwrap().pending_filing.is_some());
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn cancellation_fallback_defers_forge_reads_until_normal_collection() {
+        for auth_stop in [false, true] {
+            let (dir, mut queue, dry, workdir, completion, verdict) =
+                muse_valid_setup_for(AgentBackend::External, "local-only", "completed", false);
+            write_muse_completion(&workdir, &completion);
+            write_muse_verdict(&workdir, &verdict);
+            request_cancel(&mut queue, &dry);
+            let store = queue.path().to_owned();
+            let mut settings = ObserverSettings {
+                action_unit_model: completion.model.unwrap(),
+                ..Default::default()
+            };
+            settings.model_prices.insert(
+                settings.action_unit_model.clone(),
+                ModelPrice {
+                    input_per_million_micros: 1000,
+                    output_per_million_micros: 5000,
+                },
+            );
+            let mut observer = Observer::initialize(&settings, &store, &dry).unwrap();
+            let gateway = leap_gateway();
+            let inspector = FakeInspector::new();
+            let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry);
+            let config = Config {
+                report_only: false,
+                ..test_config()
+            };
+            let handover = dir.join("handover/run-1.json");
+            let evidence = std::fs::read(&handover).unwrap();
+            for _ in 0..2 {
+                if auth_stop {
+                    let err = poll_or_reconcile(
+                        |_| {
+                            crate::error::note_auth_rejection("rejected".into());
+                            super::auth_stop(&mut None)?;
+                            unreachable!()
+                        },
+                        &mut queue,
+                        &mut Some(&mut observer),
+                        &config,
+                        &dry,
+                        false,
+                        &worker,
+                        &inspector,
+                        now_unix(),
+                    )
+                    .unwrap_err();
+                    assert!(crate::error::auth_rejection_reason(&err).is_some());
+                    assert!(!crate::error::auth_rejection_noted());
+                } else {
+                    // The breaker and budget gates both enter this local-only pass.
+                    collect_runs(
+                        &mut queue,
+                        &mut Some(&mut observer),
+                        &config,
+                        &dry,
+                        false,
+                        &worker,
+                        &inspector,
+                        now_unix(),
+                        true,
+                    )
+                    .unwrap();
+                }
+                assert!(gateway.maintained_instances_calls().is_empty());
+                assert_eq!(std::fs::read(&handover).unwrap(), evidence);
+                assert_eq!(observer.spent_in_current_month(), (0, 0));
+                drop(queue);
+                queue = Queue::open(&store).unwrap();
+                assert!(queue.find("foo").unwrap().needs_cancel_collection());
+            }
+            for _ in 0..2 {
+                collect_finished_runs(
+                    &mut queue,
+                    &mut Some(&mut observer),
+                    &config,
+                    &dry,
+                    false,
+                    &worker,
+                    &inspector,
+                    now_unix(),
+                )
+                .unwrap();
+            }
+            assert!(!gateway.maintained_instances_calls().is_empty());
+            assert!(queue.find("foo").unwrap().pending_filing.is_some());
+            assert_eq!(observer.spent_in_current_month(), (3_500_000, 5500));
+            assert_eq!(read_muse_handover(&handover).state, "collected");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn cancellation_discovery_failure_resumes_capped_completion_after_restart() {
+        capped_fallback(None);
+    }
+
+    #[test]
+    fn cancellation_routing_sync_failure_recovers_visible_and_lost_rename() {
+        capped_fallback(Some(true));
+        capped_fallback(Some(false));
+    }
+
+    fn capped_fallback(landed: Option<bool>) {
+        use crate::atomic::FAIL_DIR_SYNC;
+        let (dir, mut queue, dry, workdir, mut completion, verdict) = muse_valid_setup_for(
+            AgentBackend::External,
+            "cancel-capped-poll",
+            "completed",
+            false,
+        );
+        let reported = crate::api_dto::RpmcrabMetricsDto {
+            checks_run: 7,
+            findings_warning: 3,
+            ..Default::default()
+        };
+        completion.rpmcrab_metrics = Some(reported.clone());
+        write_muse_completion(&workdir, &completion);
+        write_muse_verdict(&workdir, &verdict);
+        let mut other = leap_entry();
+        other.package = "unrelated".into();
+        other.spawn_record = Some(SpawnRecord::new("other", "c2", "c2", dir.to_str().unwrap()));
+        queue.add(other, DedupChecks::none(), &dry).unwrap();
+        let unrelated = queue.find("unrelated").unwrap().clone();
+        request_cancel(&mut queue, &dry);
+        let store = queue.path().to_owned();
+        let handover = queue
+            .find("foo")
+            .unwrap()
+            .spawn_record
+            .as_ref()
+            .unwrap()
+            .handover_path
+            .clone()
+            .unwrap();
+        let failure = std::cell::Cell::new(None::<&str>);
+        let mut settings = ObserverSettings {
+            action_unit_model: completion.model.clone().unwrap(),
+            ..ObserverSettings::default()
+        };
+        settings.model_prices.insert(
+            settings.action_unit_model.clone(),
+            ModelPrice {
+                input_per_million_micros: 1000,
+                output_per_million_micros: 5000,
+            },
+        );
+        let mut observer = Observer::initialize(&settings, &store, &dry).unwrap();
+        let gateway = leap_gateway();
+        let inspector = FakeInspector::new();
+        let metrics = Metrics::new();
+        inspector.state("c2", ContainerState::Running);
+        let poll =
+            |queue: &mut Queue, observer: &mut Observer, dry: &DryRun, cap, paused, report_only| {
+                let config = Config {
+                    daily_sr_cap: Some(cap),
+                    kill_switch: paused,
+                    report_only,
+                    ..test_config()
+                };
+                let worker =
+                    Worker::new(&gateway, &DryRunExecutor, "home:test", dry).with_metrics(&metrics);
+                if cap > 0
+                    && dry.live()
+                    && !paused
+                    && !report_only
+                    && queue.find("foo").unwrap().needs_cancel_collection()
+                {
+                    let _timer = metrics.timer(STAGE_COLLECT);
+                    let result = collect_finished_runs(
+                        queue,
+                        &mut Some(observer),
+                        &config,
+                        dry,
+                        false,
+                        &worker,
+                        &inspector,
+                        now_unix(),
+                    );
+                    if let Some(reason) = failure.get() {
+                        assert!(result.unwrap_err().contains(reason));
+                    } else {
+                        result.unwrap();
+                    }
+                    return;
+                }
+                let err = poll_or_reconcile(
+                    |_| Err(MAINTAINED_PACKAGES_LOOKUP_FAILED.into()),
+                    queue,
+                    &mut Some(observer),
+                    &config,
+                    dry,
+                    false,
+                    &worker,
+                    &inspector,
+                    now_unix(),
+                )
+                .unwrap_err();
+                if let Some(reason) = failure.get() {
+                    assert!(
+                        err.starts_with(MAINTAINED_PACKAGES_LOOKUP_FAILED) && err.contains(reason),
+                        "{err}"
+                    );
+                } else {
+                    assert_eq!(err, MAINTAINED_PACKAGES_LOOKUP_FAILED);
+                }
+                assert_eq!(queue.find("unrelated").unwrap(), &unrelated);
+            };
+        let worker = Worker::new(&gateway, &DryRunExecutor, "home:test", &dry);
+        let config = Config {
+            daily_sr_cap: Some(0),
+            report_only: false,
+            ..test_config()
+        };
+        let report = collect_finished_runs(
+            &mut queue,
+            &mut Some(&mut observer),
+            &config,
+            &dry,
+            false,
+            &worker,
+            &inspector,
+            now_unix(),
+        )
+        .unwrap();
+        assert_eq!(report.cap_stopped, 1);
+        poll(&mut queue, &mut observer, &dry, 0, false, false);
+        drop(queue);
+        let mut queue = Queue::open(&store).unwrap();
+        let capped = queue.find("foo").unwrap();
+        assert_eq!(
+            capped.cancellation.as_ref().unwrap().phase,
+            crate::queue::CancelPhase::Completed
+        );
+        assert!(capped.spawn_record.is_some() && capped.pending_filing.is_none());
+        let mut replaced = capped.clone();
+        replaced.run_generation += 1;
+        assert!(!replaced.needs_cancel_collection());
+        replaced = capped.clone();
+        replaced.spawn_record.as_mut().unwrap().run_id = "different".into();
+        assert!(!replaced.needs_cancel_collection());
+        poll(&mut queue, &mut observer, &dry, 0, false, false);
+        poll(&mut queue, &mut observer, &dry, 1, true, false);
+        poll(&mut queue, &mut observer, &dry, 1, false, true);
+        poll(
+            &mut queue,
+            &mut observer,
+            &DryRun::new(true),
+            1,
+            false,
+            false,
+        );
+        assert!(queue.find("foo").unwrap().spawn_record.is_some());
+        assert!(metrics.stage(STAGE_WORKER_RUN).is_none());
+        assert!(metrics.stage(STAGE_SPAWN_TO_COLLECT).is_none());
+        assert_eq!(metrics.rpmcrab_metrics(), None);
+        assert_eq!(observer.spent_in_current_month().0, 0);
+        if let Some(landed) = landed {
+            let before = std::fs::read(&store).unwrap();
+            failure.set(Some("sync failed"));
+            for attempt in 0..2 {
+                FAIL_DIR_SYNC.replace(Some(store.clone().into()));
+                poll(&mut queue, &mut observer, &dry, 1, false, false);
+                assert!(FAIL_DIR_SYNC.take().is_none());
+                assert_eq!(observer.spent_in_current_month().0, 0);
+                assert_eq!(
+                    read_muse_handover(std::path::Path::new(&handover)).state,
+                    "completed"
+                );
+                assert!(metrics.stage(STAGE_WORKER_RUN).is_none());
+                assert!(metrics.stage(STAGE_SPAWN_TO_COLLECT).is_none());
+                assert_eq!(metrics.rpmcrab_metrics(), None);
+                assert!(
+                    Queue::open_read(&store)
+                        .unwrap()
+                        .find("foo")
+                        .unwrap()
+                        .pending_filing
+                        .is_some()
+                );
+                drop(queue);
+                if !landed && attempt == 1 {
+                    std::fs::write(&store, &before).unwrap();
+                }
+                queue = Queue::open(&store).unwrap();
+            }
+            if landed {
+                let mut legacy =
+                    serde_json::to_value(queue.pending_collection.as_ref().unwrap()).unwrap();
+                legacy.as_object_mut().unwrap().remove("pricing").unwrap();
+                legacy
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("rpmcrab_metrics")
+                    .unwrap();
+                let prior: crate::queue::PendingCollection =
+                    serde_json::from_value(legacy).unwrap();
+                assert!(prior.pricing.is_none());
+                assert!(prior.rpmcrab_metrics.is_none());
+                settings.action_unit_model = "replacement".into();
+                settings.action_unit_estimate_input_tokens = 2_000_000;
+                settings.action_unit_estimate_output_tokens = 100_000;
+                settings.model_prices.clear();
+                settings.model_prices.insert(
+                    "replacement".into(),
+                    ModelPrice {
+                        input_per_million_micros: 9000,
+                        output_per_million_micros: 9000,
+                    },
+                );
+            }
+            observer = Observer::load(&settings, &store, &dry).unwrap();
+            if landed {
+                // An unreadable acknowledgement must not block a later cancellation.
+                let original = std::fs::read(&handover).unwrap();
+                std::fs::write(&handover, b"{").unwrap();
+                failure.set(None);
+                poll(&mut queue, &mut observer, &dry, 1, false, false);
+                assert_eq!(observer.spent_in_current_month(), (3_500_000, 5500));
+                let rows = observer.snapshot().attribution_today;
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].model, completion.model.as_deref().unwrap());
+                assert_eq!(rows[0].cost_micros, 5500);
+                let mut next = leap_entry();
+                next.package = "next".into();
+                next.spawn_record = Some(SpawnRecord::new(
+                    "next-run",
+                    "c3",
+                    "c3",
+                    dir.to_str().unwrap(),
+                ));
+                queue.add(next, DedupChecks::none(), &dry).unwrap();
+                queue.set_status("next", "in_progress", &dry).unwrap();
+                queue
+                    .lock_entry("next", "worker", now_unix(), &dry)
+                    .unwrap();
+                let cancel = crate::queue::RunAction::Cancel;
+                let body = queue.find("next").unwrap().run_request(cancel).unwrap();
+                queue.save(&dry).unwrap();
+                queue.request_run_action(cancel, &body, &dry).unwrap();
+                inspector.state("c3", ContainerState::Running);
+                for _ in 0..2 {
+                    poll(&mut queue, &mut observer, &dry, 1, false, false);
+                }
+                assert_eq!(&*inspector.killed.borrow(), &["c3"]);
+                drop(queue);
+                std::fs::write(&handover, original).unwrap();
+                queue = Queue::open(&store).unwrap();
+                observer = Observer::load(&settings, &store, &dry).unwrap();
+                for _ in 0..2 {
+                    assert_eq!(queue.pending_marks.len(), 1);
+                    FAIL_DIR_SYNC.replace(Some(handover.clone().into()));
+                    poll(&mut queue, &mut observer, &dry, 1, false, false);
+                    assert!(FAIL_DIR_SYNC.take().is_none());
+                    assert_eq!(
+                        read_muse_handover(std::path::Path::new(&handover)).state,
+                        "collected"
+                    );
+                    drop(queue);
+                    queue = Queue::open(&store).unwrap();
+                    assert_eq!(queue.pending_marks.len(), 1);
+                }
+            }
+            failure.set(None);
+        }
+        poll(&mut queue, &mut observer, &dry, 1, false, false);
+        drop(queue);
+        let mut queue = Queue::open(&store).unwrap();
+        let routed = queue.find("foo").unwrap().clone();
+        assert!(routed.spawn_record.is_none() && routed.pending_filing.is_some());
+        poll(&mut queue, &mut observer, &dry, 1, false, false);
+        assert_eq!(queue.find("foo").unwrap(), &routed);
+        assert_eq!(
+            metrics.stage(STAGE_COLLECT).unwrap().count,
+            match landed {
+                Some(true) => 11,
+                Some(false) => 5,
+                None => 3,
+            }
+        );
+        assert_eq!(
+            read_muse_handover(std::path::Path::new(&handover)).state,
+            "collected"
+        );
+        assert_eq!(metrics.stage(STAGE_WORKER_RUN).unwrap().count, 1);
+        assert_eq!(metrics.stage(STAGE_SPAWN_TO_COLLECT).unwrap().count, 1);
+        assert_eq!(metrics.rpmcrab_metrics(), Some(reported));
+        assert_eq!(observer.spent_in_current_month().0, 3_500_000);
+        assert!(queue.pending_collection.is_none());
+        assert!(queue.pending_marks.is_empty());
+        assert!(queue.retire_charge.is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn noted_poll_rejection_stops_dedup_but_reconciles_live_cancellation() {
+        let http = crate::http::FakeHttpClient::new();
+        let obs = crate::test_support::test_obs_client(&http);
+        let gateway = leap_gateway();
+        let (dir, mut queue, live, path) = muse_spawn_setup("cancel-partial-auth", 1000);
+        request_cancel(&mut queue, &live);
+        let config = Config {
+            report_only: false,
+            ..test_config()
+        };
+        for dry in [DryRun::new(true), live] {
+            let worker = Worker::new(&gateway, &DryRunExecutor, "home:test", &dry);
+            let watcher = Watcher::new(&http, FactoryClient::new(&obs), None, &dry);
+            let err = poll_or_reconcile(
+                |queue| {
+                    crate::error::note_auth_rejection("rejected".into());
+                    discover_updates(
+                        &obs,
+                        &FactoryClient::new(&obs),
+                        &watcher,
+                        &config,
+                        queue,
+                        Some(&["other".into()]),
+                        &dry,
+                        Sweep::Scheduled,
+                        None,
+                        None,
+                        &[],
+                    )
+                },
+                &mut queue,
+                &mut None,
+                &config,
+                &dry,
+                false,
+                &worker,
+                &FakeInspector::new(),
+                now_unix(),
+            )
+            .unwrap_err();
+            assert!(crate::error::auth_rejection_reason(&err).is_some());
+            assert!(!crate::error::auth_rejection_noted());
+            assert_eq!(path.exists(), !dry.live());
+            assert_eq!(
+                Queue::open_read(queue.path())
+                    .unwrap()
+                    .find("foo")
+                    .unwrap()
+                    .cancelled(),
+                dry.live()
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cancellation_survives_open_sr_auth_failure_after_successful_poll() {
+        let http = super::discovery_tests::recovery_http(true);
+        let obs = crate::test_support::test_obs_client(&http);
+        let gateway = leap_gateway();
+        let (dir, mut queue, dry, path) = muse_spawn_setup("cancel-open-sr-auth", 1000);
+        request_cancel(&mut queue, &dry);
+        let before = queue.find("foo").unwrap().clone();
+        let metrics = Metrics::new();
+        let inspector = FakeInspector::new();
+        let poll = |queue: &mut Queue, dry: &DryRun, kill_switch, report_only| {
+            let config = Config {
+                packages: vec!["bbb".into()],
+                kill_switch,
+                report_only,
+                ..test_config()
+            };
+            let worker =
+                Worker::new(&gateway, &DryRunExecutor, "home:test", dry).with_metrics(&metrics);
+            let watcher = Watcher::new(&http, FactoryClient::new(&obs), None, dry);
+            let err = poll_or_reconcile(
+                |queue| {
+                    discover_updates(
+                        &obs,
+                        &FactoryClient::new(&obs),
+                        &watcher,
+                        &config,
+                        queue,
+                        None,
+                        dry,
+                        Sweep::Scheduled,
+                        None,
+                        None,
+                        &[],
+                    )
+                },
+                queue,
+                &mut None,
+                &config,
+                dry,
+                false,
+                &worker,
+                &inspector,
+                now_unix(),
+            )
+            .expect_err("auth rejection must propagate");
+            assert!(crate::error::auth_rejection_reason(&err).is_some(), "{err}");
+            assert!(queue.find("bbb").is_none());
+        };
+        poll(&mut queue, &dry, true, false);
+        poll(&mut queue, &dry, false, true);
+        poll(&mut queue, &DryRun::new(true), false, false);
+        assert_eq!(queue.find("foo").unwrap(), &before);
+        assert!(path.exists() && metrics.stage(STAGE_COLLECT).is_none());
+        poll(&mut queue, &dry, false, false);
+        let disk = Queue::open_read(queue.path()).unwrap();
+        assert_eq!(disk.find("foo").unwrap().status, "cancelled");
+        assert!(!path.exists() && !path.with_extension("cancelled").exists());
+        assert_eq!(metrics.stage(STAGE_COLLECT).unwrap().count, 1);
+        assert!(metrics.stage(STAGE_WORKER_RUN).is_none());
+        assert!(metrics.stage(STAGE_SPAWN_TO_COLLECT).is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cancellation_survives_repeated_discovery_failures_and_respects_pause() {
+        use crate::queue::CancelPhase;
+        let http = crate::http::FakeHttpClient::new();
+        let obs = crate::test_support::test_obs_client(&http);
+        let factory = FactoryClient::new(&obs);
+        let gateway = leap_gateway();
+        for broad in [false, true] {
+            let (dir, mut queue, dry, path) = muse_spawn_setup("cancel-poll", 1000);
+            let mut other = leap_entry();
+            other.package = "unrelated".into();
+            other.spawn_record = Some(SpawnRecord::new("other", "c2", "c2", dir.to_str().unwrap()));
+            queue.add(other, DedupChecks::none(), &dry).unwrap();
+            let unrelated = queue.find("unrelated").unwrap().clone();
+            let claimed = path.with_extension("claimed.json");
+            std::fs::rename(&path, &claimed).unwrap();
+            request_cancel(&mut queue, &dry);
+            let before = queue.find("foo").unwrap().clone();
+            let start = before.cancellation.as_ref().unwrap().requested_at;
+            let inspector = FakeInspector::new();
+            let poll = |queue: &mut Queue, dry: &DryRun, paused, report_only, now| {
+                let config = Config {
+                    watch_all_packages: broad,
+                    kill_switch: paused,
+                    report_only,
+                    ..test_config()
+                };
+                let worker = Worker::new(&gateway, &DryRunExecutor, "home:test", dry);
+                let watcher = Watcher::new(&http, FactoryClient::new(&obs), None, dry);
+                let err = poll_or_reconcile(
+                    |queue| {
+                        discover_updates(
+                            &obs,
+                            &factory,
+                            &watcher,
+                            &config,
+                            queue,
+                            None,
+                            dry,
+                            Sweep::Scheduled,
+                            None,
+                            None,
+                            &[],
+                        )
+                    },
+                    queue,
+                    &mut None,
+                    &config,
+                    dry,
+                    false,
+                    &worker,
+                    &inspector,
+                    now,
+                )
+                .expect_err("discovery error must propagate");
+                if broad {
+                    assert!(err.starts_with("cannot list Factory packages:"), "{err}");
+                } else {
+                    assert_eq!(err, MAINTAINED_PACKAGES_LOOKUP_FAILED);
+                }
+            };
+            poll(&mut queue, &dry, true, false, start);
+            poll(&mut queue, &dry, false, true, start);
+            poll(&mut queue, &DryRun::new(true), false, false, start);
+            assert_eq!(queue.find("foo").unwrap(), &before);
+            assert_eq!(read_muse_handover(&claimed).state, "requested");
+            poll(&mut queue, &dry, false, false, start);
+            assert_eq!(read_muse_handover(&claimed).state, "revoked");
+            let overdue = start + test_config().agent.unwrap().max_run_secs + 1;
+            poll(&mut queue, &dry, false, false, overdue);
+            let parked = Queue::open_read(queue.path()).unwrap();
+            let entry = parked.find("foo").unwrap();
+            assert_eq!(
+                entry.cancellation.as_ref().unwrap().phase,
+                CancelPhase::NeedsReview
+            );
+            assert!(entry.spawn_record.is_some() && entry.lock.is_some());
+            let mut file = read_muse_handover(&claimed);
+            file.state = "failed".into();
+            std::fs::write(&claimed, serde_json::to_vec(&file).unwrap()).unwrap();
+            poll(&mut queue, &dry, false, false, overdue + 1);
+            assert_eq!(
+                Queue::open_read(queue.path())
+                    .unwrap()
+                    .find("foo")
+                    .unwrap()
+                    .status,
+                "cancelled"
+            );
+            assert_eq!(queue.find("unrelated").unwrap(), &unrelated);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn cancellation_signal_requires_durable_kill_checkpoints() {
+        use crate::atomic::FAIL_DIR_SYNC;
+        use crate::queue::KillProgress;
+        struct FailAfterKill<'a>(&'a FakeInspector, &'a str);
+        impl ContainerInspector for FailAfterKill<'_> {
+            fn inspect(&self, id: &str) -> Result<ContainerState, String> {
+                self.0.inspect(id)
+            }
+            fn kill(&self, id: &str) -> Result<(), String> {
+                self.0.kill(id)?;
+                FAIL_DIR_SYNC.replace(Some(self.1.into()));
+                Ok(())
+            }
+        }
+        let (dir, mut queue, dry, _) = crashed_setup("cancel-checkpoint-sync");
+        request_cancel(&mut queue, &dry);
+        let store = queue.path().to_owned();
+        let inspector = FakeInspector::new();
+        inspector.state("c1", ContainerState::Running);
+        let worker = FailAfterKill(&inspector, &store);
+        for (kill, count) in [
+            (KillProgress::Attempting, 0),
+            (KillProgress::Attempting, 0),
+            (KillProgress::Accepted, 1),
+        ] {
+            if count == 0 {
+                FAIL_DIR_SYNC.replace(Some(store.clone().into()));
+            }
+            let entry = queue.find("foo").unwrap().clone();
+            let result = cancellation::inspect(
+                &mut queue,
+                &entry,
+                entry.spawn_record.as_ref().unwrap(),
+                &worker,
+                &dry,
+                false,
+                None,
+            );
+            assert_eq!(inspector.killed.borrow().len(), count);
+            assert!(result.is_err() && FAIL_DIR_SYNC.take().is_none());
+            let disk = Queue::open_read(&store).unwrap();
+            assert_eq!(
+                disk.find("foo")
+                    .unwrap()
+                    .cancellation
+                    .as_ref()
+                    .unwrap()
+                    .kill,
+                kill
+            );
+            assert_eq!(queue.entries(), disk.entries());
+            drop(queue);
+            queue = Queue::open(&store).unwrap();
+        }
+        inspector.state("c1", ContainerState::Gone);
+        FAIL_DIR_SYNC.replace(Some(store.clone().into()));
+        let entry = queue.find("foo").unwrap().clone();
+        assert!(
+            cancellation::inspect(
+                &mut queue,
+                &entry,
+                entry.spawn_record.as_ref().unwrap(),
+                &worker,
+                &dry,
+                false,
+                None
+            )
+            .is_err()
+        );
+        assert!(queue.find("foo").unwrap().cancelling());
+        collect_cancel_at(&mut queue, &dry, &inspector, now_unix());
+        assert_eq!(queue.find("foo").unwrap().status, "cancelled");
+        assert_eq!(inspector.killed.borrow().len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    struct InterruptedKill<'a>(&'a FakeInspector, &'a str);
+    impl ContainerInspector for InterruptedKill<'_> {
+        fn inspect(&self, id: &str) -> Result<ContainerState, String> {
+            self.0.inspect(id)
+        }
+        fn kill(&self, id: &str) -> Result<(), String> {
+            let mut disk = Queue::open_read(self.1).unwrap();
+            assert_eq!(
+                disk.find("foo")
+                    .unwrap()
+                    .cancellation
+                    .as_ref()
+                    .unwrap()
+                    .kill,
+                crate::queue::KillProgress::Attempting
+            );
+            self.0.kill(id)?;
+            // Invalidate the acknowledgement save after the signal.
+            let dry = DryRun::new(false);
+            disk.heartbeat_entry_for(
+                "foo",
+                "",
+                None,
+                HandoffProgress::default(),
+                now_unix() + 60,
+                &dry,
+            )
+            .unwrap();
+            assert_eq!(
+                disk.save_if_unmodified(&dry).unwrap(),
+                crate::queue::GuardedSave::Written
+            );
+            Ok(())
+        }
+    }
+    #[test]
+    fn cancellation_restart_distinguishes_kill_attempt_from_acknowledgement() {
+        use crate::queue::CancelPhase;
+        for acknowledged in [false, true] {
+            let (dir, mut queue, dry, _) = crashed_setup("cancel-kill-restart");
+            request_cancel(&mut queue, &dry);
+            let store = queue.path().to_owned();
+            let entry = queue.find("foo").unwrap().clone();
+            let inspector = FakeInspector::new();
+            inspector.state("c1", ContainerState::Running);
+            if acknowledged {
+                let phase = cancellation::inspect(
+                    &mut queue,
+                    &entry,
+                    entry.spawn_record.as_ref().unwrap(),
+                    &inspector,
+                    &dry,
+                    false,
+                    None,
+                )
+                .unwrap();
+                assert_eq!(phase, CancelPhase::Uncertain);
+            } else {
+                assert!(
+                    cancellation::inspect(
+                        &mut queue,
+                        &entry,
+                        entry.spawn_record.as_ref().unwrap(),
+                        &InterruptedKill(&inspector, &store),
+                        &dry,
+                        false,
+                        None,
+                    )
+                    .is_err()
+                );
+            }
+            drop(queue);
+            let mut queue = Queue::open(&store).unwrap();
+            inspector.state("c1", ContainerState::Exited { exit_code: 137 });
+            let gateway = leap_gateway();
+            let worker = Worker::new(&gateway, &DryRunExecutor, "home:test", &dry);
+            collect_finished_runs(
+                &mut queue,
+                &mut None,
+                &test_config(),
+                &dry,
+                false,
+                &worker,
+                &inspector,
+                now_unix(),
+            )
+            .unwrap();
+            let entry = queue.find("foo").unwrap();
+            assert_eq!(inspector.killed.borrow().len(), 1);
+            assert_eq!(
+                entry.cancellation.as_ref().unwrap().phase,
+                if acknowledged {
+                    CancelPhase::Cancelled
+                } else {
+                    CancelPhase::Uncertain
+                }
+            );
+            assert_eq!(entry.spawn_record.is_some(), !acknowledged);
+            assert_eq!(entry.lock.is_some(), !acknowledged);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn cancellation_kill_failure_then_gone_is_ambiguous() {
+        let (dir, mut queue, dry, _) = crashed_setup("cancel-kill");
+        request_cancel(&mut queue, &dry);
+        let inspector = FakeInspector::new();
+        inspector.state("c1", ContainerState::Running);
+        inspector.fail_kill("unavailable");
+        let gateway = leap_gateway();
+        let worker = Worker::new(&gateway, &DryRunExecutor, "home:test", &dry);
+        let collect = |q: &mut Queue, mode: &DryRun| {
+            collect_finished_runs(
+                q,
+                &mut None,
+                &test_config(),
+                mode,
+                false,
+                &worker,
+                &inspector,
+                now_unix(),
+            )
+            .unwrap();
+        };
+        collect(&mut queue, &DryRun::new(true));
+        assert!(inspector.killed.borrow().is_empty());
+        collect(&mut queue, &dry);
+        reclaim_for_cycle(&mut queue, now_unix(), &dry, &inspector, &|_| {
+            MUSE_CLAIM_WINDOW_SECS
+        })
+        .unwrap();
+        assert_eq!(inspector.killed.borrow().len(), 1);
+        assert!(queue.find("foo").unwrap().cancelling());
+        inspector.state("c1", ContainerState::Gone);
+        collect(&mut queue, &dry);
+        assert!(queue.find("foo").unwrap().cancelling());
+        let overdue = now_unix() + test_config().agent.unwrap().max_run_secs + 1;
+        collect_cancel_at(&mut queue, &dry, &inspector, overdue);
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        assert!(entry.spawn_record.is_none() && entry.lock.is_none());
+        assert!(
+            entry
+                .run_request(crate::queue::RunAction::Retry(1))
+                .is_none()
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    pub(crate) fn completed_cancel_fixture() -> (std::path::PathBuf, Queue) {
+        let (dir, mut queue, dry, workdir, completion, verdict) =
+            muse_valid_setup("blocked-cycle", "completed", false);
+        write_muse_completion(&workdir, &completion);
+        write_muse_verdict(&workdir, &verdict);
+        request_cancel(&mut queue, &dry);
+        let entry = queue.find("foo").unwrap().clone();
+        queue
+            .reconcile_cancel(
+                &entry,
+                crate::queue::CancelPhase::Completed,
+                now_unix(),
+                &dry,
+            )
+            .unwrap();
+        queue.save(&dry).unwrap();
+        (dir, queue)
+    }
+
+    pub(crate) fn muse_collect(
         queue: &mut Queue,
         dry: &DryRun,
         observer: &mut Option<&mut Observer>,
@@ -22210,10 +24881,7 @@ pub(crate) mod tests {
 
     #[test]
     fn collect_merge_escalation_without_completion_records_spawn_to_collect_once() {
-        // A merge-Escalated outcome without a converted completion
-        // carries nothing to meter, but the spawn still clears:
-        // the dwell records once from the spawn record, and no
-        // worker run records — there is no completion to time.
+        // Metered usage alone does not attest a worker-run duration.
         let (dir, mut queue, dry, workdir, completion, verdict) = muse_valid_setup_for(
             AgentBackend::External,
             "external-no-grader-metrics",
@@ -23231,7 +25899,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn route_and_clear_spawn_rolls_back_on_routing_failure() {
+    fn route_rollback_preserves_worker_log_and_ocr() {
         // The spawn clears before routing so the route's save
         // lands the routed + cleared state in one save — but a
         // routing failure before any mutation must roll it back,
@@ -23404,6 +26072,144 @@ pub(crate) mod tests {
         assert_eq!(sample.events.back().map(|e| e.step), Some("build"));
         crate::worker_log::abandon("route-rollback-run");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn route_and_clear_spawn_rolls_back_on_routing_failure() {
+        let (dir, mut queue, dry, _) = crashed_setup("route-clear-rollback");
+        queue.set_status("foo", "in_progress", &dry).unwrap();
+        queue
+            .revoked_sidecar_wait_elapsed_secs("foo", "", 0, 4600, &dry)
+            .unwrap();
+        queue.save(&dry).unwrap();
+        let entry = queue.find("foo").unwrap().clone();
+        assert_eq!(entry.revoked_at.as_deref(), Some("4600"));
+        let action = crate::queue::RunAction::Cancel;
+        let body = entry.run_request(action).unwrap();
+        for _ in 0..2 {
+            abort_spawn_route(&mut queue, &entry, &dry);
+            assert_eq!(
+                queue.find("foo").unwrap().run_generation,
+                entry.run_generation
+            );
+        }
+        queue.save(&dry).unwrap();
+        assert!(queue.request_run_action(action, &body, &dry).unwrap());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn route_rollback_preserves_reconciled_cancellation() {
+        let (dir, mut queue, dry, _) = crashed_setup("route-cancel-rollback");
+        request_cancel(&mut queue, &dry);
+        let entry = queue.find("foo").unwrap().clone();
+        queue
+            .reconcile_cancel(
+                &entry,
+                crate::queue::CancelPhase::Completed,
+                now_unix(),
+                &dry,
+            )
+            .unwrap();
+        let reconciled = queue.find("foo").unwrap().clone();
+        abort_spawn_route(&mut queue, &entry, &dry);
+        queue.save(&dry).unwrap();
+        let disk = Queue::open_read(queue.path()).unwrap();
+        let stored = disk.find("foo").unwrap();
+        assert_eq!(stored.cancellation, reconciled.cancellation);
+        assert_eq!(stored, &reconciled);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn abort_spawn_route(queue: &mut Queue, entry: &QueueEntry, dry: &DryRun) {
+        // The spawn clears before routing so the route's save
+        // lands the routed + cleared state in one save — but a
+        // routing failure before any mutation must roll it back,
+        // or the entry strands cleared-but-unrouted (the
+        // cycle-end save would persist it, and no later step
+        // re-collects a spawnless entry). WorkerOutcome::Started
+        // fails routing before any mutation, which is the
+        // rollback case: a failure after mutation keeps the
+        // cleared spawn instead (see
+        // `collect_crash_route_save_failure_keeps_the_cleared_spawn`).
+        let config = test_config();
+        let router = CollectRouter::new(&config, dry, false);
+        let mut report = DispatchReport {
+            dispatched: 0,
+            filed: 0,
+            planned: 0,
+            skipped: 0,
+            cap_stopped: 0,
+            escalated: 0,
+            save_failed: false,
+            stuck: 0,
+            parked: 0,
+            held: 0,
+            cap_remaining: None,
+            dispatch_by_forge: std::collections::BTreeMap::new(),
+            outcomes: Vec::new(),
+        };
+        let metrics = Metrics::new();
+        let spawn = entry.spawn_record.clone().unwrap();
+        // A valid completion rides along: the rollback must record
+        // neither sample even when one is available — the next
+        // cycle re-collects the run and records then.
+        let completion = CompletionFile {
+            run_id: spawn.run_id.clone(),
+            package: "foo".to_string(),
+            steps: CompletedSteps::all(),
+            gate_stamp_tree: "tree".to_string(),
+            branch_project: "home:scarabeus_iv:branches:foo".to_string(),
+            pending_filing: None,
+            verdict: None,
+            tokens_input: None,
+            tokens_cache_read: None,
+            tokens_cache_write: None,
+            tokens_out: None,
+            started_at: 1000,
+            finished_at: 2000,
+            model: None,
+            rpmcrab_metrics: Some(crate::api_dto::RpmcrabMetricsDto {
+                checks_run: 1,
+                ..Default::default()
+            }),
+            log_tail: vec![],
+        };
+        let err = route_and_clear_spawn(
+            queue,
+            &router,
+            &None,
+            entry,
+            WorkerOutcome::Started { spawn },
+            Some(&completion),
+            &mut report,
+            dry,
+            Some(&metrics),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("collect returned Started"),
+            "unexpected error: {err}"
+        );
+        let stored = queue.find("foo").unwrap();
+        assert!(
+            stored.spawn_record.is_some(),
+            "a failed route must roll the spawn record back"
+        );
+        assert_eq!(
+            stored.revoked_at.as_deref(),
+            entry.revoked_at.as_deref(),
+            "a failed route must roll the original revocation timestamp back too, or the attestation deadline restarts"
+        );
+        assert!(
+            metrics.stage(STAGE_SPAWN_TO_COLLECT).is_none(),
+            "a rolled-back collect must not record the dwell — the next cycle re-collects the run and records then"
+        );
+        assert!(
+            metrics.stage(STAGE_WORKER_RUN).is_none(),
+            "a rolled-back collect must not record the worker run — the next cycle re-collects the run and records then"
+        );
+        assert_eq!(metrics.rpmcrab_metrics(), None);
     }
 
     #[test]
@@ -24385,7 +27191,7 @@ pub(crate) mod tests {
             run_id: run_id.to_string(),
             backend: AgentBackend::Muse,
             package: "foo".to_string(),
-            instance: String::new(),
+            instance: "default".into(),
             factory_version: "1.9".to_string(),
             upstream_version: "2.0".to_string(),
             target: Target::Factory,
@@ -24855,6 +27661,66 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn reclaim_content_silence_skips_outstanding_cancellation_and_continues() {
+        use crate::queue::CancelPhase;
+
+        for phase in [
+            CancelPhase::Requested,
+            CancelPhase::Uncertain,
+            CancelPhase::NeedsReview,
+            CancelPhase::Completed,
+            CancelPhase::Failed,
+            CancelPhase::Escalated,
+        ] {
+            let (dir, mut queue, dry, _) = muse_spawn_setup("cancel-frozen-progress", 1000);
+            let mut other = leap_entry();
+            other.package = "other".into();
+            queue.add(other, DedupChecks::none(), &dry).unwrap();
+            queue.set_status("other", "in_progress", &dry).unwrap();
+            queue.lock_entry("other", "worker-2", 1000, &dry).unwrap();
+            for package in ["foo", "other"] {
+                queue
+                    .heartbeat_entry_for(
+                        package,
+                        "",
+                        Some("validate".into()),
+                        HandoffProgress::default(),
+                        1000,
+                        &dry,
+                    )
+                    .unwrap();
+            }
+            request_cancel(&mut queue, &dry);
+            let requested = queue.find("foo").unwrap().clone();
+            if phase != CancelPhase::Requested {
+                queue
+                    .reconcile_cancel(&requested, phase, 4500, &dry)
+                    .unwrap();
+            }
+            for package in ["foo", "other"] {
+                queue
+                    .heartbeat_entry_for(package, "", None, HandoffProgress::default(), 4600, &dry)
+                    .unwrap();
+            }
+            let before = queue.find("foo").unwrap().clone();
+            assert!(before.spawn_record.is_some());
+            assert!(before.lock.as_ref().unwrap().content_silent_updater(4600));
+            let inspector = FakeInspector::new();
+            let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector, &|_| {
+                crate::config::DEFAULT_CLAIM_WINDOW_SECS
+            })
+            .unwrap_or_else(|e| panic!("{phase:?}: {e}"));
+            assert_eq!(summary.queue_content_silence, 1);
+            assert!(inspector.killed.borrow().is_empty());
+            assert_eq!(queue.find("foo").unwrap(), &before);
+            let disk = Queue::open_read(queue.path()).unwrap();
+            assert_eq!(disk.find("foo").unwrap(), &before);
+            assert_eq!(disk.find("other").unwrap().status, "escalated");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
     fn reclaim_escalates_unfinished_muse_run_for_content_silence() {
         // Control for the exemption above: an unfinished run with
         // the same fresh lock and frozen content still escalates
@@ -24932,6 +27798,306 @@ pub(crate) mod tests {
         assert_eq!(stored.status, "in_progress");
         assert!(stored.spawn_record.is_some());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interrupted_kill_preserves_validated_completion_across_restart() {
+        kill_completion_race(true);
+    }
+
+    #[test]
+    fn acknowledged_kill_preserves_validated_completion_across_restart() {
+        kill_completion_race(false);
+    }
+
+    fn kill_completion_race(interrupted: bool) {
+        use crate::queue::CancelPhase;
+        struct Race<'a> {
+            done: std::cell::Cell<bool>,
+            terminal: ContainerState,
+            workdir: &'a std::path::Path,
+            completion: &'a CompletionFile,
+        }
+        impl ContainerInspector for Race<'_> {
+            fn inspect(&self, _: &str) -> Result<ContainerState, String> {
+                Ok(if self.done.get() {
+                    self.terminal
+                } else {
+                    ContainerState::Running
+                })
+            }
+            fn kill(&self, _: &str) -> Result<(), String> {
+                assert!(!self.done.replace(true));
+                write_completion(self.workdir, self.completion);
+                Ok(())
+            }
+        }
+        for terminal in [
+            ContainerState::Exited { exit_code: 137 },
+            ContainerState::Gone,
+        ] {
+            for case in ["valid", "no-filing", "wrong-run"] {
+                let (dir, mut queue, dry, workdir, mut completion) = valid_setup("kill-completion");
+                queue.lock_entry("foo", "worker", now_unix(), &dry).unwrap();
+                request_cancel(&mut queue, &dry);
+                completion.tokens_input = Some(1_000_000);
+                completion.tokens_cache_read = Some(0);
+                completion.tokens_cache_write = Some(0);
+                completion.tokens_out = Some(50);
+                completion.model = Some("test-model".into());
+                if case == "no-filing" {
+                    completion.pending_filing = None;
+                }
+                if case == "wrong-run" {
+                    completion.run_id = "other".into();
+                }
+                let inspector = Race {
+                    done: false.into(),
+                    terminal,
+                    workdir: &workdir,
+                    completion: &completion,
+                };
+                let mut settings = ObserverSettings {
+                    action_unit_model: "test-model".into(),
+                    ..Default::default()
+                };
+                settings.model_prices.insert(
+                    "test-model".into(),
+                    ModelPrice {
+                        input_per_million_micros: 1000,
+                        output_per_million_micros: 5000,
+                    },
+                );
+                let store = queue.path().to_owned();
+                let mut observer = Observer::initialize(&settings, &store, &dry).unwrap();
+                let gateway = leap_gateway();
+                let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry);
+                let config = Config {
+                    report_only: false,
+                    ..test_config()
+                };
+                if interrupted {
+                    let fake = FakeInspector::new();
+                    fake.state("c1", ContainerState::Running);
+                    let entry = queue.find("foo").unwrap().clone();
+                    assert!(
+                        cancellation::inspect(
+                            &mut queue,
+                            &entry,
+                            entry.spawn_record.as_ref().unwrap(),
+                            &InterruptedKill(&fake, &store),
+                            &dry,
+                            false,
+                            None
+                        )
+                        .is_err()
+                    );
+                    assert_eq!(fake.killed.borrow().len(), 1);
+                    write_completion(&workdir, &completion);
+                    inspector.done.set(true);
+                    drop(queue);
+                    queue = Queue::open(&store).unwrap();
+                    assert_eq!(
+                        queue
+                            .find("foo")
+                            .unwrap()
+                            .cancellation
+                            .as_ref()
+                            .unwrap()
+                            .kill,
+                        crate::queue::KillProgress::Attempting
+                    );
+                }
+                collect_runs(
+                    &mut queue,
+                    &mut Some(&mut observer),
+                    &config,
+                    &dry,
+                    false,
+                    &worker,
+                    &inspector,
+                    now_unix(),
+                    true,
+                )
+                .unwrap();
+                drop(queue);
+                let mut queue = Queue::open(&store).unwrap();
+                let entry = queue.find("foo").unwrap();
+                assert_eq!(
+                    entry.cancellation.as_ref().unwrap().phase,
+                    if case == "wrong-run" {
+                        CancelPhase::Uncertain
+                    } else {
+                        CancelPhase::Completed
+                    }
+                );
+                assert!(entry.spawn_record.is_some());
+                assert!(gateway.maintained_instances_calls().is_empty());
+                for _ in 0..2 {
+                    collect_finished_runs(
+                        &mut queue,
+                        &mut Some(&mut observer),
+                        &config,
+                        &dry,
+                        false,
+                        &worker,
+                        &inspector,
+                        now_unix(),
+                    )
+                    .unwrap();
+                    drop(queue);
+                    queue = Queue::open(&store).unwrap();
+                    observer = Observer::load(&settings, &store, &dry).unwrap();
+                }
+                let entry = queue.find("foo").unwrap();
+                assert_eq!(entry.pending_filing.is_some(), case == "valid");
+                assert_eq!(entry.spawn_record.is_some(), case == "wrong-run");
+                assert_eq!(
+                    observer.spent_in_current_month(),
+                    if case == "wrong-run" {
+                        (0, 0)
+                    } else {
+                        (1_000_050, 1000)
+                    }
+                );
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    #[test]
+    fn cancellation_racing_container_completion_collects_spend_once() {
+        struct RacingInspector {
+            done: std::cell::Cell<bool>,
+            workdir: std::path::PathBuf,
+            completion: CompletionFile,
+        }
+        impl ContainerInspector for RacingInspector {
+            fn inspect(&self, id: &str) -> Result<ContainerState, String> {
+                assert_eq!(id, "c1");
+                Ok(if self.done.get() {
+                    ContainerState::Gone
+                } else {
+                    ContainerState::Running
+                })
+            }
+            fn kill(&self, _: &str) -> Result<(), String> {
+                write_completion(&self.workdir, &self.completion);
+                self.done.set(true);
+                Err("no such container".into())
+            }
+        }
+        let (dir, mut queue, dry, workdir, mut completion) = valid_setup("cancel-spend");
+        let before_downtime = now_unix() - 7200;
+        queue
+            .lock_entry("foo", "worker", before_downtime, &dry)
+            .unwrap();
+        request_cancel(&mut queue, &dry);
+        completion.tokens_input = Some(100);
+        completion.tokens_cache_read = Some(0);
+        completion.tokens_cache_write = Some(0);
+        completion.tokens_out = Some(50);
+        completion.model = Some("anthropic/claude-opus-4-1".into());
+        let mut settings = ObserverSettings {
+            action_unit_model: completion.model.clone().unwrap(),
+            ..ObserverSettings::default()
+        };
+        settings.model_prices.insert(
+            settings.action_unit_model.clone(),
+            ModelPrice {
+                input_per_million_micros: 1000,
+                output_per_million_micros: 5000,
+            },
+        );
+        let mut observer = Observer::initialize(&settings, queue.path(), &dry).unwrap();
+        let inspector = RacingInspector {
+            done: std::cell::Cell::new(false),
+            workdir,
+            completion,
+        };
+        let gateway = leap_gateway();
+        let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry);
+        let mut config = test_config();
+        config.report_only = false;
+        config.daily_sr_cap = Some(0);
+        collect_finished_runs(
+            &mut queue,
+            &mut Some(&mut observer),
+            &config,
+            &dry,
+            false,
+            &worker,
+            &inspector,
+            before_downtime,
+        )
+        .unwrap();
+        assert_eq!(observer.spent_in_current_month().0, 0);
+        let mut other = leap_entry();
+        other.package = "stale".into();
+        queue.add(other, DedupChecks::none(), &dry).unwrap();
+        queue.set_status("stale", "in_progress", &dry).unwrap();
+        queue
+            .lock_entry("stale", "worker", now_unix(), &dry)
+            .unwrap();
+        queue.save(&dry).unwrap();
+        let store = queue.path().to_owned();
+        drop(queue);
+        let mut queue = Queue::open(&store).unwrap();
+        let later = now_unix() + 86400;
+        let capped = queue.find("foo").unwrap().clone();
+        assert_eq!(
+            capped.cancellation.as_ref().unwrap().phase,
+            crate::queue::CancelPhase::Completed
+        );
+        assert!(capped.spawn_record.is_some());
+        assert!(capped.lock.as_ref().unwrap().reclaimable(now_unix()));
+        assert!(
+            queue
+                .claim_entry_for("foo", "", "replacement", Some("run-2"), &dry)
+                .is_err()
+        );
+        assert_eq!(queue.find("foo").unwrap(), &capped);
+        assert!(queue.reclaimable_spawns(later).is_empty());
+        let summary = crate::daemon::reclaim_at_startup(&mut queue, later, &dry, &|_| 0).unwrap();
+        assert_eq!(summary.queue_requeued, 1);
+        assert_eq!(queue.find("stale").unwrap().status, "pending");
+        assert_eq!(queue.find("foo").unwrap(), &capped);
+        assert!(!queue.pending().iter().any(|e| e.package == "foo"));
+        queue
+            .heartbeat_entry_for(
+                "foo",
+                "",
+                Some("validate".into()),
+                HandoffProgress::default(),
+                later,
+                &dry,
+            )
+            .unwrap();
+        let silent = later + 3600;
+        queue
+            .heartbeat_entry_for("foo", "", None, HandoffProgress::default(), silent, &dry)
+            .unwrap();
+        let frozen = queue.find("foo").unwrap().clone();
+        assert!(frozen.lock.as_ref().unwrap().content_silent_updater(silent));
+        let summary = crate::daemon::reclaim_at_startup(&mut queue, silent, &dry, &|_| 0).unwrap();
+        assert_eq!(summary.queue_content_silence, 0);
+        assert_eq!(queue.find("foo").unwrap(), &frozen);
+        for _ in 0..2 {
+            collect_finished_runs(
+                &mut queue,
+                &mut Some(&mut observer),
+                &test_config(),
+                &dry,
+                false,
+                &worker,
+                &inspector,
+                silent,
+            )
+            .unwrap();
+        }
+        assert_eq!(observer.spent_in_current_month().0, 150);
+        assert!(queue.find("foo").unwrap().pending_filing.is_some());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

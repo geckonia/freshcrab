@@ -76,20 +76,16 @@ thread_local! {
 /// and the queue save discard notifications for a landed save;
 /// a removal caller likewise has nothing left to retry.
 pub(crate) fn sync_parent_dir(path: &Path, action: &str, landed: &str, durability: &str) {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    if let Err(e) = std::fs::File::open(parent).and_then(|dir| dir.sync_all()) {
-        eprintln!(
-            "cannot fsync directory {parent:?} after {action} {path:?}: {e} ({landed}, durability of {durability} not confirmed)"
-        );
-    }
+    sync_directory(path, action, landed, durability);
 }
 
-/// Rename a tmp file over `path` and fsync the parent directory
-/// under the [`sync_parent_dir`] policy.
-fn rename_tmp_file(tmp: &Path, path: &Path) -> Result<(), String> {
+/// Rename a tmp file over `path` and fsync the parent directory. A
+/// parent-directory fsync failure is logged, not an error: the rename already
+/// landed and the file itself is fsynced, so the write succeeded, only the
+/// rename's durability is unconfirmed. Reporting failure after the write
+/// landed made the config writer exit 1 on a written config and the queue
+/// save discard notifications for a landed save.
+fn rename_tmp_file(tmp: &Path, path: &Path) -> Result<bool, String> {
     #[cfg(test)]
     FAIL_RENAME.with_borrow_mut(|target| {
         if target.as_deref() == Some(path) {
@@ -101,8 +97,36 @@ fn rename_tmp_file(tmp: &Path, path: &Path) -> Result<(), String> {
         let _ = std::fs::remove_file(tmp);
         return Err(format!("cannot replace file {path:?}: {e}"));
     }
-    sync_parent_dir(path, "replacing", "file written", "the rename");
-    Ok(())
+    Ok(sync_parent(path))
+}
+
+pub(crate) fn sync_parent(path: &Path) -> bool {
+    sync_directory(path, "replacing", "file written", "the rename")
+}
+
+fn sync_directory(path: &Path, action: &str, landed: &str, durability: &str) -> bool {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    if let Err(e) = std::fs::File::open(parent).and_then(|dir| {
+        #[cfg(test)]
+        if FAIL_DIR_SYNC.with_borrow_mut(|slot| slot.take_if(|target| target == path).is_some()) {
+            return Err(std::io::Error::other("injected directory sync failure"));
+        }
+        dir.sync_all()
+    }) {
+        eprintln!(
+            "cannot fsync directory {parent:?} after {action} {path:?}: {e} ({landed}, durability of {durability} not confirmed)"
+        );
+        return false;
+    }
+    true
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FAIL_DIR_SYNC: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Write `text` to `path` atomically: a unique tmp file in the same
@@ -121,6 +145,11 @@ fn rename_tmp_file(tmp: &Path, path: &Path) -> Result<(), String> {
 /// exit 1 on a written config and the queue save discard
 /// notifications for a landed save.
 pub fn atomic_write(path: &Path, text: &str) -> Result<(), String> {
+    atomic_write_with_durability(path, text).map(|_| ())
+}
+
+/// `Ok(false)` means the rename landed but its directory sync failed.
+pub(crate) fn atomic_write_with_durability(path: &Path, text: &str) -> Result<bool, String> {
     let tmp = write_tmp_file(path, text)?;
     rename_tmp_file(&tmp, path)
 }
@@ -408,6 +437,24 @@ pub(crate) fn atomic_write_if_unchanged(
     expected_hash: Option<u64>,
     max_bytes: Option<u64>,
 ) -> Result<bool, String> {
+    atomic_write_guarded(path, text, expected_mtime, expected_hash, max_bytes)
+        .map(|outcome| outcome != GuardedWrite::Changed)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum GuardedWrite {
+    Changed,
+    Renamed,
+    Durable,
+}
+
+pub(crate) fn atomic_write_guarded(
+    path: &Path,
+    text: &str,
+    expected_mtime: Option<std::time::SystemTime>,
+    expected_hash: Option<u64>,
+    max_bytes: Option<u64>,
+) -> Result<GuardedWrite, String> {
     atomic_write_if_unchanged_with_hooks(
         path,
         text,
@@ -429,7 +476,7 @@ pub(crate) fn atomic_write_if_unchanged_with_hooks(
     max_bytes: Option<u64>,
     lock: impl FnOnce(&Path) -> Result<std::fs::File, String>,
     before_rename: impl FnOnce(Option<&[u8]>),
-) -> Result<bool, String> {
+) -> Result<GuardedWrite, String> {
     let tmp = write_tmp_file(path, text)?;
     // The guard lock serializes check-plus-rename across writers: the
     // tmp write happens first (outside the lock, so a slow fsync does
@@ -463,11 +510,16 @@ pub(crate) fn atomic_write_if_unchanged_with_hooks(
     let current_hash = current_bytes.as_ref().map(|b| hash_bytes(b));
     if current_mtime != expected_mtime || current_hash != expected_hash {
         let _ = std::fs::remove_file(&tmp);
-        return Ok(false);
+        return Ok(GuardedWrite::Changed);
     }
     before_rename(current_bytes.as_deref());
-    rename_tmp_file(&tmp, path)?;
-    Ok(true)
+    rename_tmp_file(&tmp, path).map(|synced| {
+        if synced {
+            GuardedWrite::Durable
+        } else {
+            GuardedWrite::Renamed
+        }
+    })
 }
 
 #[cfg(test)]
@@ -764,7 +816,8 @@ mod tests {
                 |path| guard_lock_with_retry_hook(path, &mut release_on_second_window, &mut |_| {}),
                 |_| {},
             )
-            .unwrap(),
+            .unwrap()
+                == GuardedWrite::Durable,
             "guarded write must win once the holder releases"
         );
         assert!(

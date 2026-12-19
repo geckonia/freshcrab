@@ -364,6 +364,51 @@ pub(crate) fn release_reservation(
     }
 }
 
+pub(crate) fn finish_dispatch_charge(
+    queue: &mut Queue,
+    observer: &mut Observer,
+    dry: &DryRun,
+    reservation: Option<u64>,
+) -> Result<(), QueueError> {
+    let Some(pending) = &queue.pending_dispatch else {
+        return Ok(());
+    };
+    if let Some(id) = reservation {
+        observer.hold_dispatch(pending, id);
+    }
+    if !crate::atomic::sync_parent(std::path::Path::new(queue.path())) {
+        return Err(QueueError("dispatch directory sync failed".into()));
+    }
+    observer
+        .commit_dispatch(pending, dry)
+        .map_err(|e| QueueError(e.to_string()))?;
+    if !crate::atomic::sync_parent(observer.path()) {
+        return Err(QueueError("dispatch ledger directory sync failed".into()));
+    }
+    acknowledge_dispatch(queue, observer, dry)
+}
+
+pub(crate) fn acknowledge_dispatch(
+    queue: &mut Queue,
+    observer: &mut Observer,
+    dry: &DryRun,
+) -> Result<(), QueueError> {
+    // The receipt may disappear only after no restart can replay the estimate.
+    let pending = queue.pending_dispatch.as_mut().expect("committed dispatch");
+    pending.acknowledged = true;
+    let key = pending.key.clone();
+    if !queue.save_with_durability(dry, true)? {
+        return Err(QueueError(
+            "dispatch acknowledgement directory sync failed".into(),
+        ));
+    }
+    observer
+        .retire_charge(&key, dry)
+        .map_err(|e| QueueError(e.to_string()))?;
+    queue.pending_dispatch = None;
+    queue.save(dry)
+}
+
 /// The dispatcher. Holds the worker (which drives OBS through the gateway),
 /// the config (concurrency, daily SR cap), and the dry-run mode.
 /// The verdict kind as the operator reads it in the log and
@@ -490,11 +535,7 @@ fn route_handoff(
     handoff: HandoffRecord,
     report: &mut DispatchReport,
 ) -> Result<(), QueueError> {
-    let respawn = handoff.kind == HandoffKind::Llm
-        && handoff.attempt <= config.handoff_max_respawns
-        && handoff.time_remaining_secs != Some(0)
-        && handoff.tokens_remaining != Some(0)
-        && handoff.micros_remaining != Some(0);
+    let respawn = handoff.can_respawn(config.handoff_max_respawns);
     if respawn {
         queue.record_stuck_handoff_for(package, instance, handoff, dry_run)?;
         report.stuck += 1;
@@ -1205,6 +1246,12 @@ impl<'a> Dispatcher<'a> {
         // would never park. The one-shot path runs through the
         // same pipeline, so the pass covers it without a second
         // copy here.
+        let mut observer = observer;
+        if self.dry_run.live()
+            && let Some(obs) = observer.as_deref_mut()
+        {
+            finish_dispatch_charge(queue, obs, self.dry_run, None)?;
+        }
         let now = now_unix();
         // Crash recovery: entries stranded in `in_progress` by a
         // crashed earlier run go back to `pending` before the batch
@@ -1264,6 +1311,14 @@ impl<'a> Dispatcher<'a> {
         let batch: Vec<_> = queue
             .pending_prioritized_rotated(self.config, now, batch_size)
             .into_iter()
+            .filter(|entry| {
+                !self.dry_run.live()
+                    || observer.is_some()
+                    || entry
+                        .cancellation
+                        .as_ref()
+                        .is_none_or(|c| c.phase != crate::queue::CancelPhase::Retried)
+            })
             .take(max_scanned)
             .cloned()
             .collect();
@@ -1299,7 +1354,6 @@ impl<'a> Dispatcher<'a> {
             dispatch_by_forge: std::collections::BTreeMap::new(),
             outcomes: Vec::new(),
         };
-        let mut observer = observer;
         // LLM-backend outage guard: packages with LLM-kind
         // handoffs seen since the last declaration, seeded from
         // the store — the set accumulates across runs, so a batch
@@ -2190,7 +2244,7 @@ impl<'a> Dispatcher<'a> {
                             report.outcomes.last().expect("outcome just pushed"),
                         )?;
                     }
-                    WorkerOutcome::Started { spawn } => {
+                    WorkerOutcome::Started { mut spawn } => {
                         // Live: the update was handed to an agent
                         // backend (Muse handover file or opencode
                         // container). Record the spawn on the entry
@@ -2207,6 +2261,14 @@ impl<'a> Dispatcher<'a> {
                         // `record_spawn_for` refuses the spawn.
                         handover_path = spawn.handover_path.clone();
                         refused_spawn = Some(spawn.clone());
+                        if self.dry_run.live() {
+                            spawn.dispatch_charge = observer
+                                .as_deref()
+                                .zip(reservation.as_ref())
+                                .map(|(obs, res)| obs.dispatch_charge(res))
+                                .transpose()
+                                .map_err(QueueError)?;
+                        }
                         queue.record_spawn_for(
                             &entry.package,
                             &entry.instance,
@@ -2231,6 +2293,10 @@ impl<'a> Dispatcher<'a> {
                             self.dry_run,
                         )?;
                         report.parked += 1;
+                        if let Some(charge) = &spawn.dispatch_charge {
+                            queue.pending_dispatch =
+                                Some(charge.pending(queue.path(), &entry, &spawn.run_id));
+                        }
                         report.outcomes.push(DispatchEntryOutcome {
                             package: entry.package.clone(),
                             forge: ForgeKind::Obs.as_str().to_string(),
@@ -2244,10 +2310,14 @@ impl<'a> Dispatcher<'a> {
                             sr_id: None,
                             forward: false,
                         });
+                        let rollback = queue.started_rollback();
                         if let Err(e) = self.record_outcome(
                             queue,
                             report.outcomes.last().expect("outcome just pushed"),
                         ) {
+                            if spawn.dispatch_charge.is_some() {
+                                queue.pending_dispatch = None;
+                            }
                             // The spawn landed but the outcome save
                             // failed: the spawn record lives only in
                             // memory, so the next queue load has no
@@ -2279,6 +2349,7 @@ impl<'a> Dispatcher<'a> {
                             // funnel's terminality guard is the
                             // backstop, this order is the belt.
                             self.worker.stop_spawn(&spawn);
+                            refused_spawn = None;
                             if let Err(clear_err) =
                                 queue.clear_spawn_for(&entry.package, &entry.instance, self.dry_run)
                             {
@@ -2286,13 +2357,9 @@ impl<'a> Dispatcher<'a> {
                                     "failed to roll back spawn record for {} after outcome save failure ({e}): {clear_err}",
                                     entry.package
                                 );
-                            }
-                            if let Some(path) = &spawn.handover_path {
-                                remove_orphan_handover_file(
-                                    path,
-                                    self.dry_run,
-                                    &format!("after outcome save failure ({e})"),
-                                );
+                            } else {
+                                rollback(queue, &entry);
+                                keep_lock = false;
                             }
                             return Err(e);
                         }
@@ -2441,13 +2508,7 @@ impl<'a> Dispatcher<'a> {
                 if sr_slot_reserved {
                     queue.release_sr_slot(&entry);
                 }
-                // A landed spawn keeps its lock: `record_spawn_for`
-                // already persisted the spawn record, so unlocking
-                // here would orphan it — the lock releases while
-                // the spawn persists, blocking the next Started
-                // and aborting the batch. The parked
-                // entry keeps lock and spawn together until the
-                // collect step finishes it.
+                // Never unlock a spawn whose rollback failed.
                 if !keep_lock {
                     if let Err(unlock_err) =
                         queue.unlock_entry_for(&entry.package, &entry.instance, self.dry_run)
@@ -2494,25 +2555,23 @@ impl<'a> Dispatcher<'a> {
             // process restarts with a readable ledger.
             if let Some(res) = reservation
                 && let Some(obs) = observer.as_deref_mut()
-                && let Err(e) = obs.commit_estimate(res.id, self.dry_run)
             {
-                eprintln!("budget commit failed ({e}): stopping dispatch");
-                // The commit failed with the reservation still
-                // held: commit records the spend before dropping
-                // it, so a failed record leaves the hold in
-                // place — keep it. Releasing it would report
-                // zero spent and zero reserved for work that
-                // ran; the estimate stays counted until the
-                // reservation TTL expires instead.
-                // A parked Started run keeps its lock too: the
-                // spawn already landed, so unlocking here
-                // would orphan it — the commit
-                // failure stops the batch, it does not
-                // release the parked run.
-                if !keep_lock {
-                    queue.unlock_entry_for(&entry.package, &entry.instance, self.dry_run)?;
+                let result = if keep_lock && self.dry_run.live() {
+                    finish_dispatch_charge(queue, obs, self.dry_run, Some(res.id))
+                } else {
+                    obs.commit_estimate(res.id, self.dry_run)
+                        .map(|_| ())
+                        .map_err(|e| QueueError(e.to_string()))
+                };
+                if let Err(e) = result {
+                    eprintln!("budget commit failed ({e}): stopping dispatch");
+                    // The ledger owns the hold until commit; a later sync or
+                    // acknowledgement failure still leaves the spawn parked.
+                    if !keep_lock {
+                        queue.unlock_entry_for(&entry.package, &entry.instance, self.dry_run)?;
+                    }
+                    break;
                 }
-                break;
             }
             // Release the lock once the outcome is recorded: the
             // lock is the assignment marker while the worker runs,
@@ -2553,7 +2612,7 @@ impl<'a> Dispatcher<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::dry_run::DryRun;
     use crate::http::{FakeHttpClient, HttpClient, HttpError};
@@ -7881,6 +7940,28 @@ mod tests {
     /// double only names it, like the executor would.
     struct OpencodeStartedWorker;
 
+    pub(crate) fn dispatch_spawn(queue: &mut Queue, observer: &mut Observer, spawn: SpawnRecord) {
+        struct Started(SpawnRecord);
+        impl WorkerRunner for Started {
+            fn run(&self, _: &QueueEntry, _: &mut Queue) -> WorkerOutcome {
+                WorkerOutcome::Started {
+                    spawn: self.0.clone(),
+                }
+            }
+        }
+        let dry = DryRun::new(false);
+        let report = Dispatcher::new(
+            &Started(spawn),
+            &config(1, None),
+            &dry,
+            false,
+            &allow_gate(),
+        )
+        .dispatch(queue, Some(observer))
+        .unwrap();
+        assert_eq!(report.parked, 1);
+    }
+
     impl WorkerRunner for OpencodeStartedWorker {
         fn run(&self, entry: &QueueEntry, _queue: &mut Queue) -> WorkerOutcome {
             let _ = entry;
@@ -7902,11 +7983,19 @@ mod tests {
     /// on the outcome-save-failure path.
     struct RecordingOpencodeStartedWorker {
         killed: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+        obstruct_save: bool,
     }
 
     impl WorkerRunner for RecordingOpencodeStartedWorker {
-        fn run(&self, entry: &QueueEntry, _queue: &mut Queue) -> WorkerOutcome {
-            let _ = entry;
+        fn run(&self, _entry: &QueueEntry, queue: &mut Queue) -> WorkerOutcome {
+            if self.obstruct_save {
+                fs::rename(
+                    queue.path(),
+                    std::path::Path::new(queue.path()).with_extension("backup"),
+                )
+                .unwrap();
+                fs::create_dir(queue.path()).unwrap();
+            }
             WorkerOutcome::Started {
                 spawn: crate::queue::SpawnRecord::new(
                     "run-1",
@@ -7963,14 +8052,15 @@ mod tests {
             "orphan handover file was not removed: {err}"
         );
         let published = state.read_published().unwrap();
-        let parked = published
+        let rolled_back = published
             .snapshot
             .entries
             .iter()
-            .find(|e| e.lock.is_some())
+            .find(|e| e.package == "foo")
             .unwrap();
-        assert_eq!(parked.status, "in_progress");
-        assert!(parked.spawn_record.is_none());
+        assert_eq!(rolled_back.status, "pending");
+        assert!(rolled_back.lock.is_none());
+        assert!(rolled_back.spawn_record.is_none());
         assert_eq!(published.snapshot.entries, queue.entries());
         // The in-memory spawn record is rolled back with the file:
         // a rescue save must not persist a parked entry pointing
@@ -7979,6 +8069,174 @@ mod tests {
             queue.find("foo").unwrap().spawn_record.is_none(),
             "a failed outcome save rolls back the in-memory spawn record"
         );
+    }
+
+    #[test]
+    fn dispatch_hold_survives_queue_sync_failure_until_replay() {
+        dispatch_hold_failure("queue");
+    }
+
+    #[test]
+    fn dispatch_hold_survives_failed_ledger_write_without_phantom_spend() {
+        dispatch_hold_failure("write");
+    }
+
+    #[test]
+    fn dispatch_hold_released_before_ledger_sync_retry() {
+        dispatch_hold_failure("sync");
+    }
+
+    fn dispatch_hold_failure(failure: &str) {
+        let dir = observer_dir();
+        let live = DryRun::new(false);
+        let mut observer = observer_in(dir.path(), 300_000, 3_000_000_000, 100, 0);
+        let path = dir.path().join("queue.json");
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let item = entry("foo", UpdateKind::Routine);
+        queue.add(item.clone(), DedupChecks::none(), &live).unwrap();
+        let BudgetDecision::Proceed(res) = observer.check_action_unit().unwrap() else {
+            panic!("no budget")
+        };
+        let charge = observer.dispatch_charge(&res).unwrap();
+        queue.pending_dispatch = Some(charge.pending(queue.path(), &item, "run"));
+        queue.save(&live).unwrap();
+        match failure {
+            "queue" => crate::atomic::FAIL_DIR_SYNC.set(Some(path.clone())),
+            "write" => crate::atomic::FAIL_RENAME.set(Some(observer.path().to_owned())),
+            "sync" => {
+                // An existing receipt avoids consuming the sync fault in the atomic writer.
+                observer
+                    .commit_dispatch(queue.pending_dispatch.as_ref().unwrap(), &live)
+                    .unwrap();
+                crate::atomic::FAIL_DIR_SYNC.set(Some(observer.path().to_owned()));
+            }
+            _ => unreachable!(),
+        }
+        let err =
+            finish_dispatch_charge(&mut queue, &mut observer, &live, Some(res.id)).unwrap_err();
+        assert!(queue.pending_dispatch.is_some());
+        if failure == "sync" {
+            assert!(err.to_string().contains("ledger directory sync"));
+            assert_eq!(observer.reserved(), (0, 0));
+        } else {
+            assert_eq!(observer.reserved(), (100, 100));
+            assert_eq!(observer.spent_in_current_month(), (0, 0));
+        }
+        drop(queue);
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        if failure == "write" {
+            assert!(observer.degraded().is_some());
+            observer = observer_in(dir.path(), 300_000, 3_000_000_000, 100, 0);
+            assert!(matches!(
+                observer.check_action_unit().unwrap(),
+                BudgetDecision::Proceed(_)
+            ));
+        }
+        finish_dispatch_charge(&mut queue, &mut observer, &live, None).unwrap();
+        assert!(queue.pending_dispatch.is_none());
+        assert_eq!(observer.spent_in_current_month(), (100, 100));
+        assert_eq!(
+            observer.reserved(),
+            if failure == "write" {
+                (100, 100)
+            } else {
+                (0, 0)
+            }
+        );
+    }
+
+    #[test]
+    fn shared_ledger_distinguishes_dispatches_across_queues() {
+        let dir = observer_dir();
+        let live = DryRun::new(false);
+        let mut a = observer_in(dir.path(), 300_000, 3_000_000_000, 100, 0);
+        let mut b = observer_in(dir.path(), 300_000, 3_000_000_000, 100, 0);
+        let pending = |name: &str, obs: &mut Observer| {
+            let path = dir.path().join(name);
+            let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+            let item = entry("foo", UpdateKind::Routine);
+            queue.add(item.clone(), DedupChecks::none(), &live).unwrap();
+            let BudgetDecision::Proceed(res) = obs.check_action_unit().unwrap() else {
+                panic!("no budget")
+            };
+            let charge = obs.dispatch_charge(&res).unwrap();
+            queue.pending_dispatch = Some(charge.pending(queue.path(), &item, "same-run"));
+            queue.save(&live).unwrap();
+            queue
+        };
+        let mut first = pending("first.json", &mut a);
+        let mut second = pending("second.json", &mut b);
+        a.commit_dispatch(first.pending_dispatch.as_ref().unwrap(), &live)
+            .unwrap();
+        b.commit_dispatch(second.pending_dispatch.as_ref().unwrap(), &live)
+            .unwrap();
+        assert_eq!(b.spent_in_current_month(), (200, 200));
+        finish_dispatch_charge(&mut first, &mut a, &live, None).unwrap();
+        finish_dispatch_charge(&mut second, &mut b, &live, None).unwrap();
+        assert_eq!(b.spent_in_current_month(), (200, 200));
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(b.path()).unwrap()).unwrap();
+        assert!(saved.get("pending_charges").is_none());
+    }
+
+    fn prepare_retry(queue: &mut Queue) {
+        use crate::queue::{CancelPhase, RunAction};
+        let live = DryRun::new(false);
+        queue
+            .transition_to_working_for("foo", "", "worker", None, now_unix(), &live)
+            .unwrap();
+        queue
+            .record_spawn_for("foo", "", SpawnRecord::new("one", "id", "name", "."), &live)
+            .unwrap();
+        queue.save(&live).unwrap();
+        for action in [RunAction::Cancel, RunAction::Retry(1)] {
+            let body = queue.find("foo").unwrap().run_request(action).unwrap();
+            assert!(queue.request_run_action(action, &body, &live).unwrap());
+            if matches!(action, RunAction::Cancel) {
+                queue
+                    .reconcile_cancel(
+                        &queue.find("foo").unwrap().clone(),
+                        CancelPhase::Cancelled,
+                        now_unix(),
+                        &live,
+                    )
+                    .unwrap();
+                queue.save(&live).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn one_shot_defers_persisted_retry_but_dispatches_unrelated_work() {
+        for watch_all in [false, true] {
+            let dir = observer_dir();
+            queue_with_two(dir.path());
+            let path = dir.path().join("queue.json");
+            let path = path.to_str().unwrap();
+            let live = DryRun::new(false);
+            let mut queue = Queue::open(path).unwrap();
+            prepare_retry(&mut queue);
+            drop(queue);
+            let mut queue = Queue::open(path).unwrap();
+            let mut cfg = config(2, None);
+            cfg.watch_all_packages = watch_all;
+            if !watch_all {
+                cfg.packages = vec!["foo".into(), "bar".into()];
+            }
+            let gate = allow_gate();
+            let dispatcher = Dispatcher::new(&OpencodeStartedWorker, &cfg, &live, false, &gate);
+            let before = queue.find("foo").unwrap().clone();
+            dispatcher.dispatch(&mut queue, None).unwrap();
+            assert_eq!(queue.find("foo").unwrap().status, "pending");
+            assert_eq!(queue.find("foo").unwrap(), &before);
+            assert!(queue.find("bar").unwrap().spawn_record.is_some());
+            let mut observer = observer_in(dir.path(), 300_000, 3_000_000_000, 100, 0);
+            dispatcher
+                .dispatch(&mut queue, Some(&mut observer))
+                .unwrap();
+            assert!(queue.find("foo").unwrap().spawn_record.is_some());
+            assert_eq!(observer.spent_in_current_month(), (100, 100));
+        }
     }
 
     #[test]
@@ -8015,6 +8273,13 @@ mod tests {
         assert!(foo.lock.is_some());
         assert_eq!(foo.spawn_record.as_ref().unwrap().run_id, "run-1");
         assert_eq!(queue.find("bar").unwrap().status, "pending");
+        let key = queue.pending_dispatch.as_ref().unwrap().key.clone();
+        let parked = foo.clone();
+        dispatcher.dispatch(&mut queue, None).unwrap();
+        let disk = Queue::open_read(path.to_str().unwrap()).unwrap();
+        assert_eq!(disk.pending_dispatch.as_ref().unwrap().key, key);
+        assert_eq!(disk.find("foo").unwrap(), &parked);
+        assert!(disk.find("bar").unwrap().spawn_record.is_some());
     }
 
     #[test]
@@ -8949,14 +9214,11 @@ mod tests {
         let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let result = dispatcher.dispatch(&mut queue, None);
         assert!(result.is_err(), "the outcome save must fail: {result:?}");
-        // The spawn landed before the failed save, so the entry
-        // stays parked in memory with its lock held — but the
-        // spawn record is rolled back with the handover file:
-        // the outcome save failed, so the record lives only in
-        // memory, and keeping it would let the rescue save
-        // persist a parked entry pointing at a deleted file.
         let found = queue.find("foo").unwrap();
-        assert!(found.lock.is_some());
+        assert!(found.lock.is_none());
+        assert_eq!(found.status, "pending");
+        assert!(queue.pending_dispatch.is_none());
+        assert!(queue.decisions().is_empty());
         assert!(
             found.spawn_record.is_none(),
             "a failed outcome save rolls back the in-memory spawn record"
@@ -8974,18 +9236,12 @@ mod tests {
         // stops the container: with the spawn record
         // rolled back, no parked entry tracks the detached
         // container, so it would run to completion uncollected.
-        // Mirrors dispatch_failed_outcome_rolls_back_the_spawn_record,
-        // with an opencode spawn (container id, no handover file)
-        // instead of a Muse one. The directory name is its own:
-        // the Muse variant of this test uses the same process id,
-        // and the two run in one test process.
-        let dir =
-            crate::test_support::test_tmp_fixture_dir("freshcrab-dispatch-spawn-fail-opencode")
-                .unwrap();
-        let path = format!("{}/queue.json", dir.display());
-        let _ = fs::remove_file(&path);
-        let _ = fs::remove_file(format!("{path}.lock"));
-        let mut queue = Queue::open(&path).unwrap();
+        let dir = observer_dir();
+        let mut observer = observer_in(dir.path(), 300_000, 3_000_000_000, 100, 0);
+        let store = dir.path().join("queue.json");
+        let backup = store.with_extension("backup");
+        let path = store.to_str().unwrap();
+        let mut queue = Queue::open(path).unwrap();
         let live = DryRun::new(false);
         queue
             .add(
@@ -8994,36 +9250,33 @@ mod tests {
                 &live,
             )
             .unwrap();
-        queue.save(&live).unwrap();
-        drop(queue);
-
-        // The queue directory is gone: the outcome's save cannot
-        // create its tmp file, so the dispatch errors after the
-        // spawn landed. The lock file goes with the directory —
-        // the open Queue holds its flock on the unlinked file.
-        let mut queue = Queue::open(&path).unwrap();
-        let _ = fs::remove_file(&path);
-        let _ = fs::remove_file(format!("{path}.lock"));
-        let _ = fs::remove_file(format!("{path}.guard.lock"));
-        // The directory is marked at creation (see
-        // `test_tmp_fixture_dir`): drop the marker and the lock
-        // first, or remove_dir refuses a non-empty directory.
-        crate::test_support::test_tmp_unmark_owned(std::path::Path::new(&dir));
-        fs::remove_dir(&dir).unwrap();
+        prepare_retry(&mut queue);
+        let before = queue.find("foo").unwrap().clone();
         let killed = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let worker = RecordingOpencodeStartedWorker {
             killed: killed.clone(),
+            obstruct_save: true,
         };
-        let cfg = config(4, None);
+        let mut cfg = config(4, None);
+        cfg.packages = vec!["foo".into()];
         let gate = allow_gate();
         let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
-        let result = dispatcher.dispatch(&mut queue, None);
+        let result = dispatcher.dispatch(&mut queue, Some(&mut observer));
         assert!(result.is_err(), "the outcome save must fail: {result:?}");
-        // The spawn record is rolled back and the container
-        // stopped; the lock stays held until the next cycle's
-        // reset re-queues the entry.
+        assert_eq!(observer.reserved(), (0, 0));
+        assert!(queue.pending_dispatch.is_none());
+        fs::remove_dir(path).unwrap();
+        fs::rename(&backup, path).unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+        let mut queue = Queue::open(path).unwrap();
+        dispatcher.dispatch(&mut queue, None).unwrap();
         let found = queue.find("foo").unwrap();
-        assert!(found.lock.is_some());
+        assert_eq!(found.cancellation, before.cancellation);
+        assert_eq!(found.run_generation, before.run_generation);
+        assert!(found.lock.is_none());
+        assert_eq!(found.status, "pending");
+        assert!(queue.decisions().is_empty());
         assert!(
             found.spawn_record.is_none(),
             "a failed outcome save rolls back the in-memory spawn record"
@@ -9124,6 +9377,7 @@ mod tests {
         let killed = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let worker = RecordingOpencodeStartedWorker {
             killed: killed.clone(),
+            obstruct_save: false,
         };
         let cfg = config(4, None);
         let gate = allow_gate();

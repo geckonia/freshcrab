@@ -36,7 +36,10 @@ use freshcrab::api::{
     escape_html, is_api_target, is_json_content_type, mutation_authorized, parse_query,
     read_request, sanitize_for_log,
 };
-use freshcrab_api::{API_VERSION, EntryViewDto, StateDto, WorkerLogPageDto};
+use freshcrab_api::{
+    API_VERSION, EntryViewDto, StateDto, WORKER_CONTROL_HEADER, WORKER_CONTROL_PROTOCOL,
+    WorkerLogPageDto,
+};
 
 /// The daemon API endpoint the UI talks to: an `http://` base
 /// URL with a host (IP literal or name, resolved per request)
@@ -206,7 +209,7 @@ fn daemon_request(
     target: &str,
     content_type: Option<&str>,
     body: &[u8],
-    checked_update: bool,
+    authorized_mutation: bool,
 ) -> std::io::Result<RawResponse> {
     if let Some(content_type) = content_type
         && content_type.chars().any(|c| c.is_control())
@@ -227,8 +230,14 @@ fn daemon_request(
     if let Some(content_type) = content_type {
         head.push_str(&format!("Content-Type: {content_type}\r\n"));
     }
-    if checked_update {
+    if authorized_mutation && target.split('?').next() == Some("/api/update-check") {
         head.push_str("Freshcrab-Update-Check: v1\r\n");
+    } else if authorized_mutation
+        && freshcrab::api::is_worker_control(target.split('?').next().unwrap_or_default())
+    {
+        head.push_str(&format!(
+            "{WORKER_CONTROL_HEADER}: {WORKER_CONTROL_PROTOCOL}\r\n"
+        ));
     }
     head.push_str("\r\n");
     stream.write_all(head.as_bytes())?;
@@ -652,7 +661,7 @@ impl UiServer {
         state: &StateDto,
         stale_banner: Option<&str>,
     ) -> Response {
-        let (worker_log, entry_view) = if request.path == "/item" {
+        let (worker_log, entry_view) = if request.path == "/item" && stale_banner.is_none() {
             (
                 self.item_worker_log(request, state),
                 self.item_entry_view(request, state),
@@ -706,10 +715,12 @@ impl UiServer {
             return None;
         }
         let package = get("package")?;
-        let instance = get("instance").unwrap_or("");
-        state.snapshot.entries.iter().find(|entry| {
-            entry.package == package && (instance.is_empty() || entry.instance == instance)
-        })
+        let instance = get("instance");
+        let mut rows = state.snapshot.entries.iter().filter(|entry| {
+            entry.package == package && instance.is_none_or(|pin| entry.instance == pin)
+        });
+        let row = rows.next()?;
+        rows.next().is_none().then_some(row)
     }
 
     fn item_worker_log(&self, request: &HttpRequest, state: &StateDto) -> Option<WorkerLogPageDto> {
@@ -723,10 +734,14 @@ impl UiServer {
     }
 
     fn proxy(&self, request: &HttpRequest, remote: Option<SocketAddr>) -> RawResponse {
-        let mutation = matches!(
-            request.path.as_str(),
-            "/api/priority" | "/api/decide" | "/api/review-decide" | "/api/update-check"
-        ) && request.method == "POST";
+        let worker_control =
+            request.method == "POST" && freshcrab::api::is_worker_control(&request.path);
+        let mutation = worker_control
+            || (request.method == "POST"
+                && matches!(
+                    request.path.as_str(),
+                    "/api/priority" | "/api/decide" | "/api/review-decide" | "/api/update-check"
+                ));
         if mutation {
             let remote_str = remote
                 .map(|addr| addr.to_string())
@@ -753,7 +768,7 @@ impl UiServer {
             &target,
             request.content_type.as_deref(),
             &request.body,
-            mutation && request.path == "/api/update-check",
+            mutation,
         ) {
             Ok(response) => response,
             Err(e) => RawResponse::from_response(&Response::service_unavailable(

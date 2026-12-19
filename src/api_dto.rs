@@ -98,6 +98,10 @@ use std::collections::BTreeSet;
 /// rejects the duplicate rather than collapsing it last-wins.
 pub const API_VERSION: u32 = 3;
 
+/// Older UI proxies forward JSON but cannot attest to a worker-control peer check.
+pub const WORKER_CONTROL_HEADER: &str = "Freshcrab-Worker-Control";
+pub const WORKER_CONTROL_PROTOCOL: &str = "1";
+
 /// The published state as one DTO: what `GET /api/state`
 /// serves and what the UI renders every page from. Per-entry
 /// OCR/comparison views are not in here: the item page fetches
@@ -178,8 +182,27 @@ pub struct UpdateCheckDto {
 pub struct EntryViewDto {
     pub package: String,
     pub instance: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_control: Option<WorkerControlDto>,
     pub ocr: OcrViewDto,
     pub comparison: ComparisonViewDto,
+}
+
+/// Only the daemon can check eligibility against the unscrubbed spawn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerControlDto {
+    Cancel(RunRequest),
+    Retry(RunRequest),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunRequest {
+    pub instance: String,
+    pub package: String,
+    pub expected_run_id: String,
+    pub expected_generation: u64,
 }
 
 /// The OCR view as the item page and `/api/item` serve it
