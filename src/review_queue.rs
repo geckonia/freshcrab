@@ -1114,13 +1114,13 @@ pub fn credential_ref_for(
         "obs" => obs_credential_source(instance, alias_configured, is_set),
         "gitea" => gitea_credential_source(instance, alias_configured, is_set),
         "github" => forge_token_source(
-            "GITHUB_TOKEN",
+            crate::sources::github::TOKEN_ENV,
             crate::sources::github::DEFAULT_HOST,
             instance,
             is_set,
         ),
         "gitlab" => forge_token_source(
-            "GITLAB_TOKEN",
+            crate::sources::gitlab::TOKEN_ENV,
             crate::sources::gitlab::DEFAULT_HOST,
             instance,
             is_set,
@@ -7799,7 +7799,7 @@ pub fn discover(
         dry_run,
         scan,
         &queued,
-        crate::sources::env_token("BUGZILLA_API_KEY"),
+        crate::sources::env_token(crate::sources::bugwarden::API_KEY_ENV),
     )?;
     report.unresolved_devel_packages = unresolved_devel_packages;
     Ok(report)

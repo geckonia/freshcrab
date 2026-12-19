@@ -46,6 +46,11 @@ const GITHUB_CLOUD_BASE: &str = "https://api.github.com";
 /// The default host: the cloud host, served by the plain `GITHUB_TOKEN`.
 pub(crate) const DEFAULT_HOST: &str = "github.com";
 
+/// The plain token variable serving the default host; a non-default
+/// host reads the host-suffixed form (`token_var_for_host`). One
+/// spelling, shared by every reader and the deployment checks.
+pub(crate) const TOKEN_ENV: &str = "GITHUB_TOKEN";
+
 /// The most review pages one detail read fetches. Reviews
 /// arrive oldest first, so the collapse needs the tail: pages run
 /// until a short page, capped here — past it the read reports
@@ -406,7 +411,7 @@ impl<'a> GitHubSource<'a> {
     fn no_token_reason(&self) -> String {
         format!(
             "no {} configured",
-            crate::sources::token_var_for_host("GITHUB_TOKEN", DEFAULT_HOST, &self.host)
+            crate::sources::token_var_for_host(TOKEN_ENV, DEFAULT_HOST, &self.host)
         )
     }
 

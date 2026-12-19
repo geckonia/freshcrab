@@ -1356,6 +1356,995 @@ mod tests {
         .unwrap()
     }
 
+    /// Collapse whitespace runs to one space and trim the ends,
+    /// preserving whitespace inside single or double quotes:
+    /// spacing between shell/Containerfile words is a respelling,
+    /// spacing inside a quoted placeholder (`"${VAR:- }"`) or a
+    /// JSON string is content.
+    fn collapse_ws_outside_quotes(text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut quote: Option<char> = None;
+        let mut escaped = false;
+        let mut pending_space = false;
+        for c in text.chars() {
+            if let Some(q) = quote {
+                out.push(c);
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' && q == '"' {
+                    escaped = true;
+                } else if c == q {
+                    quote = None;
+                }
+                continue;
+            }
+            if c == '\'' || c == '"' {
+                if pending_space && !out.is_empty() {
+                    out.push(' ');
+                }
+                pending_space = false;
+                quote = Some(c);
+                out.push(c);
+            } else if c.is_whitespace() {
+                pending_space = true;
+            } else {
+                if pending_space && !out.is_empty() {
+                    out.push(' ');
+                }
+                pending_space = false;
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    /// Which runtime's line-continuation rule joins a file's
+    /// physical lines into logical lines.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Continuation {
+        /// systemd unit syntax: a trailing backslash is replaced
+        /// by a space and the next line joins, comment lines
+        /// included (the joined line stays a comment).
+        Systemd,
+        /// Containerfile syntax: the backslash-newline is removed
+        /// and comment lines are stripped before instructions are
+        /// read, so a comment never continues and a comment inside
+        /// a continuation does not end it.
+        Containerfile,
+        /// Shell (README command blocks): the backslash-newline
+        /// is removed; a comment ends at its newline regardless.
+        Shell,
+    }
+
+    /// A file's logical lines, continuations joined the way its
+    /// runtime joins them and CRLF normalized to LF, so the
+    /// parsers below read the directives the runtime reads: a
+    /// wrapped `Exec=` is one directive, and wiring smuggled in
+    /// as a continuation is part of the checked value.
+    fn logical_lines(text: &str, mode: Continuation) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut continuing = false;
+        for physical in text.split_inclusive('\n') {
+            let line = physical.strip_suffix('\n').unwrap_or(physical);
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            let comment = line.trim_start().starts_with('#');
+            if mode == Continuation::Containerfile && comment && continuing {
+                // Stripped before instruction parsing; the
+                // continuation it sits inside carries on.
+                continue;
+            }
+            let joins = line.ends_with('\\') && (mode == Continuation::Systemd || !comment);
+            if joins {
+                out.push_str(&line[..line.len() - 1]);
+                if mode == Continuation::Systemd {
+                    out.push(' ');
+                }
+                continuing = true;
+            } else {
+                out.push_str(line);
+                out.push('\n');
+                continuing = false;
+            }
+        }
+        out
+    }
+
+    /// One unit assignment as (key, value), normalized the way
+    /// systemd reads it: leading whitespace and whitespace around
+    /// the `=` are ignored, so `Exec =daemon` and `Exec=daemon`
+    /// are the same directive — but the `=` itself is required.
+    /// `ReadOnly true` is not an assignment systemd accepts, and
+    /// must not count as the pinned singleton. Comment and
+    /// section lines carry no directive.
+    fn parse_unit_line(line: &str) -> Result<Option<(&str, &str)>, String> {
+        let line = line.trim_start();
+        if line.is_empty() || line.starts_with(['#', ';', '[']) {
+            return Ok(None);
+        }
+        let key_end = line
+            .find(|c: char| c == '=' || c.is_whitespace())
+            .unwrap_or(line.len());
+        let (key, rest) = line.split_at(key_end);
+        let Some(value) = rest.trim_start().strip_prefix('=') else {
+            return Err(format!("unit assignment lacks =: {line}"));
+        };
+        if key.is_empty() {
+            return Err(format!("unit assignment has no key: {line}"));
+        }
+        Ok(Some((key, value.trim())))
+    }
+
+    /// One Containerfile instruction as (key, value): the key is
+    /// separated from its value by whitespace, never `=` (`CMD=`
+    /// is not an instruction the builder accepts as CMD), and
+    /// only `#` starts a comment. A `;` line is an unknown
+    /// instruction, not a comment hiding one.
+    fn parse_containerfile_line(line: &str) -> Result<Option<(&str, &str)>, String> {
+        let line = line.trim_start();
+        if line.is_empty() || line.starts_with('#') {
+            return Ok(None);
+        }
+        let key_end = line
+            .find(|c: char| c == '=' || c.is_whitespace())
+            .unwrap_or(line.len());
+        let (key, rest) = line.split_at(key_end);
+        if rest.starts_with('=') {
+            return Err(format!(
+                "Containerfile instruction is not whitespace-separated: {line}"
+            ));
+        }
+        Ok(Some((key, rest.trim())))
+    }
+
+    /// Every value of a Containerfile instruction, with the
+    /// respellings the builder accepts normalized away: a
+    /// duplicate written ` cmd [...]` is still a duplicate
+    /// (instructions are case-insensitive), and a wrapped
+    /// instruction is one value.
+    fn directive_values(text: &str, instruction: &str) -> Result<Vec<String>, String> {
+        let logical = logical_lines(text, Continuation::Containerfile);
+        let mut values = Vec::new();
+        for line in logical.lines() {
+            // A malformed instruction (`CMD=...`) is an error,
+            // never silently skipped beside the valid one.
+            if let Some((key, value)) = parse_containerfile_line(line)?
+                && key.eq_ignore_ascii_case(instruction)
+            {
+                values.push(value.to_string());
+            }
+        }
+        Ok(values)
+    }
+
+    /// Every directive of a quadlet unit as (section, key, value).
+    /// Section names are exact: quadlet and systemd ignore a
+    /// lowercase `[container]` section and any key outside its
+    /// section, so the checks must not count wiring the runtime
+    /// would skip.
+    fn unit_directives(unit: &str) -> Result<Vec<(String, String, String)>, String> {
+        let logical = logical_lines(unit, Continuation::Systemd);
+        let mut section: Option<String> = None;
+        let mut directives = Vec::new();
+        for line in logical.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('[') {
+                section = Some(
+                    trimmed
+                        .strip_prefix('[')
+                        .and_then(|rest| rest.strip_suffix(']'))
+                        .ok_or_else(|| format!("malformed unit section header: {line}"))?
+                        .to_string(),
+                );
+                continue;
+            }
+            let Some((key, value)) = parse_unit_line(line)? else {
+                continue;
+            };
+            let Some(section) = &section else {
+                return Err(format!("unit directive outside any section: {line}"));
+            };
+            directives.push((section.clone(), key.to_string(), value.to_string()));
+        }
+        Ok(directives)
+    }
+
+    /// The values of one key in one section of a unit.
+    fn section_values(unit: &str, section: &str, key: &str) -> Result<Vec<String>, String> {
+        Ok(unit_directives(unit)?
+            .into_iter()
+            .filter(|(s, k, _)| s == section && k == key)
+            .map(|(_, _, value)| value)
+            .collect())
+    }
+
+    /// The one value of a key in one section of a unit.
+    fn section_single(unit: &str, section: &str, key: &str, what: &str) -> Result<String, String> {
+        let mut values = section_values(unit, section, key)?;
+        match values.len() {
+            1 => Ok(values.remove(0)),
+            0 => Err(format!("{what} is missing")),
+            many => Err(format!(
+                "{what} appears {many} times, expected exactly once"
+            )),
+        }
+    }
+
+    /// The unit shape as a per-section key allowlist with the
+    /// singleton values pinned. A denylist of bypass keys
+    /// (`Mount=`, `Environment=`, `PodmanArgs=`, ...) can never be
+    /// complete — quadlet grows keys that add mounts, environment,
+    /// devices, ports, or a command — so any key the deployment
+    /// does not use is rejected, in whichever section it appears,
+    /// and the image and hardening singletons cannot be replaced
+    /// under the checked Exec/secrets/mounts.
+    fn check_unit_allowlist(unit: &str, ui: bool) -> Result<(), String> {
+        let container_keys: &[&str] = if ui {
+            &[
+                "Image",
+                "ContainerName",
+                "UserNS",
+                "User",
+                "Group",
+                "ReadOnly",
+                "DropCapability",
+                "NoNewPrivileges",
+                "Pull",
+                "Network",
+                "Entrypoint",
+                "Exec",
+            ]
+        } else {
+            &[
+                "Image",
+                "ContainerName",
+                "UserNS",
+                "User",
+                "Group",
+                "ReadOnly",
+                "DropCapability",
+                "NoNewPrivileges",
+                "Pull",
+                "Network",
+                "Secret",
+                "Volume",
+                "Tmpfs",
+                "Exec",
+            ]
+        };
+        let allowed: &[(&str, &[&str])] = &[
+            (
+                "Unit",
+                &[
+                    "Description",
+                    "Wants",
+                    "After",
+                    "StartLimitIntervalSec",
+                    "StartLimitBurst",
+                ],
+            ),
+            ("Container", container_keys),
+            ("Service", &["Restart", "TimeoutStartSec"]),
+            ("Install", &["WantedBy"]),
+        ];
+        for (section, key, _) in unit_directives(unit)? {
+            let Some((_, keys)) = allowed.iter().find(|(name, _)| *name == section) else {
+                return Err(format!("quadlet unit carries unknown section [{section}]"));
+            };
+            if !keys.contains(&key.as_str()) {
+                return Err(format!(
+                    "quadlet unit carries unchecked {key}= in [{section}]"
+                ));
+            }
+        }
+        for (section, key, expected) in [
+            ("Unit", "StartLimitIntervalSec", "600"),
+            ("Unit", "StartLimitBurst", "5"),
+            ("Service", "Restart", "on-failure"),
+            ("Service", "TimeoutStartSec", "300"),
+            ("Install", "WantedBy", "default.target"),
+        ] {
+            let value = section_single(unit, section, key, key)?;
+            if value != expected {
+                return Err(format!("quadlet {key}= is {value}, expected {expected}"));
+            }
+        }
+        let description = if ui {
+            "freshcrab dashboard — standalone UI over the daemon API"
+        } else {
+            "freshcrab daemon — central queue planner"
+        };
+        let value = section_single(unit, "Unit", "Description", "Description")?;
+        if collapse_ws_outside_quotes(&value) != description {
+            return Err(format!(
+                "quadlet Description= is {value}, expected {description}"
+            ));
+        }
+        if ui {
+            for key in ["Wants", "After"] {
+                let value = section_single(unit, "Unit", key, key)?;
+                if value != "freshcrab.service" {
+                    return Err(format!(
+                        "freshcrab-ui {key}= is {value}, expected freshcrab.service"
+                    ));
+                }
+            }
+        } else {
+            // The daemon unit depends on nothing by name: a
+            // Wants=/After= added beside the checked wiring is
+            // drift, pinned by its absence.
+            for key in ["Wants", "After"] {
+                if !section_values(unit, "Unit", key)?.is_empty() {
+                    return Err(format!("freshcrab daemon unit carries unchecked {key}="));
+                }
+            }
+        }
+        let container_name = if ui {
+            "freshcrab-ui"
+        } else {
+            "freshcrab-daemon"
+        };
+        for (key, expected) in [
+            ("Image", "localhost/freshcrab:latest"),
+            ("ContainerName", container_name),
+            ("UserNS", "keep-id"),
+            ("User", "%U"),
+            ("Group", "%G"),
+            ("ReadOnly", "true"),
+            ("DropCapability", "all"),
+            ("NoNewPrivileges", "true"),
+            ("Pull", "never"),
+            ("Network", "host"),
+        ] {
+            let value = section_single(unit, "Container", key, key)?;
+            if value != expected {
+                return Err(format!("quadlet {key}= is {value}, expected {expected}"));
+            }
+        }
+        // The command is pinned here, by argv, so every checker
+        // built on the allowlist rejects a drifted invocation —
+        // including an argument wrapped in by continuation.
+        let expected_exec: &[&str] = if ui {
+            &[
+                "--bind",
+                "127.0.0.1",
+                "--port",
+                "8080",
+                "--daemon-url",
+                "http://127.0.0.1:8081",
+            ]
+        } else {
+            &[
+                "--queue",
+                "/var/lib/freshcrab/queue.json",
+                "--review-ruleset",
+                "/etc/freshcrab/review_ruleset.json",
+                "daemon",
+                "--config",
+                "/etc/freshcrab/config.yaml",
+            ]
+        };
+        let exec = section_single(unit, "Container", "Exec", "Exec")?;
+        let argv: Vec<&str> = exec.split_whitespace().collect();
+        if argv != expected_exec {
+            return Err(format!(
+                "quadlet Exec= argv is {argv:?}, expected {expected_exec:?}"
+            ));
+        }
+        if ui {
+            let entrypoint = section_single(unit, "Container", "Entrypoint", "Entrypoint")?;
+            if entrypoint != "/usr/local/bin/freshcrab-ui" {
+                return Err(format!(
+                    "freshcrab-ui Entrypoint= is {entrypoint}, \
+                     expected /usr/local/bin/freshcrab-ui"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The one value of a directive that must appear exactly once.
+    /// A duplicate is drift, not a choice: podman/systemd take the
+    /// last command directive, so a second `Exec=`/`CMD` silently
+    /// replaces the invocation the checks below validated.
+    fn single_directive(text: &str, instruction: &str, what: &str) -> Result<String, String> {
+        let mut values = directive_values(text, instruction)?;
+        match values.len() {
+            1 => Ok(values.remove(0)),
+            0 => Err(format!("{what} is missing")),
+            many => Err(format!(
+                "{what} appears {many} times, expected exactly once"
+            )),
+        }
+    }
+
+    /// A Containerfile command directive (`ENTRYPOINT`/`CMD`) parsed
+    /// as the JSON argv it must be. The shell form is rejected: it
+    /// runs through a shell the image does not promise, and its
+    /// word splitting is not the argv the unit Exec composes with.
+    fn json_argv(spec: &str, what: &str) -> Result<Vec<String>, String> {
+        let argv: Vec<String> = serde_json::from_str(spec.trim())
+            .map_err(|e| format!("{what} is not a JSON string array: {e}"))?;
+        if argv.is_empty() || argv.iter().any(|arg| arg.is_empty()) {
+            return Err(format!("{what} has an empty argv element: {spec}"));
+        }
+        Ok(argv)
+    }
+
+    /// The runtime stage of the Containerfile: the text from the
+    /// last `FROM` on. Command directives count only there — an
+    /// `ENTRYPOINT` in the build stage never runs. Line starts
+    /// are tracked as actual byte offsets over the
+    /// continuation-joined text, so CRLF endings (normalized by
+    /// the join) cannot shift the stage start into the previous
+    /// line.
+    fn runtime_stage(containerfile: &str) -> Result<String, String> {
+        let logical = logical_lines(containerfile, Continuation::Containerfile);
+        let mut stage_start = 0;
+        let mut offset = 0;
+        for line in logical.split_inclusive('\n') {
+            if parse_containerfile_line(line)?
+                .is_some_and(|(key, _)| key.eq_ignore_ascii_case("FROM"))
+            {
+                stage_start = offset;
+            }
+            offset += line.len();
+        }
+        Ok(logical[stage_start..].to_string())
+    }
+
+    /// The Containerfile shape as the exact instruction list, in
+    /// order: base images, build command, and the runtime COPY
+    /// lines are pinned with the command directives, so replacing
+    /// the runtime base, copying an external binary over
+    /// `/usr/local/bin/freshcrab`, or dropping a COPY fails here
+    /// instead of shipping under the checked ENTRYPOINT/CMD.
+    /// `ENV`/`VOLUME`/`HEALTHCHECK` are absent from the list, so
+    /// they are rejected wherever they appear.
+    /// A `FROM` value with its digest pin validated and
+    /// removed: base images are pinned by digest and the pin
+    /// is bumped automatically, so the shape check pins the
+    /// image, tag, and stage alias, and requires a well-formed
+    /// `sha256:` digest without pinning its value. An unpinned
+    /// or malformed `FROM` is an error, never a spelling that
+    /// can match the digest-free expectation.
+    fn normalized_from(value: &str) -> Result<String, String> {
+        let mut parts = value.splitn(2, char::is_whitespace);
+        let image = parts.next().unwrap_or_default();
+        let rest = parts.next().unwrap_or_default().trim();
+        let Some((image, digest)) = image.split_once("@sha256:") else {
+            return Err(format!("Containerfile FROM is not digest-pinned: {value}"));
+        };
+        if image.is_empty()
+            || digest.len() != 64
+            || !digest
+                .chars()
+                .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+        {
+            return Err(format!("Containerfile FROM digest is malformed: {value}"));
+        }
+        // `AS` and the stage alias are case-insensitive in the
+        // builder; normalize both so a respelling is the same
+        // stage, while any other trailing text drifts as-is.
+        let rest = match rest.split_whitespace().collect::<Vec<_>>().as_slice() {
+            [] => String::new(),
+            [keyword, alias] if keyword.eq_ignore_ascii_case("as") => {
+                format!("AS {}", alias.to_ascii_lowercase())
+            }
+            _ => collapse_ws_outside_quotes(rest),
+        };
+        if rest.is_empty() {
+            Ok(image.to_string())
+        } else {
+            Ok(format!("{image} {rest}"))
+        }
+    }
+
+    fn check_containerfile_shape(containerfile: &str) -> Result<(), String> {
+        // Parser directives (`# syntax=`, `# escape=`, `# check=`)
+        // at the very top steer the builder itself — a foreign
+        // frontend or a different escape character — so they are
+        // rejected outright; the deployment file carries none.
+        for line in containerfile.lines() {
+            let trimmed = line.trim_start();
+            let Some(comment) = trimmed.strip_prefix('#') else {
+                break;
+            };
+            let Some((key, _)) = comment.trim_start().split_once('=') else {
+                break;
+            };
+            if ["syntax", "escape", "check"]
+                .iter()
+                .any(|directive| key.trim().eq_ignore_ascii_case(directive))
+            {
+                return Err(format!("Containerfile carries a parser directive: {line}"));
+            }
+            // A directive-shaped comment keeps the directive
+            // block open; prose ends it.
+            if key.trim().contains(char::is_whitespace) {
+                break;
+            }
+        }
+        let logical = logical_lines(containerfile, Continuation::Containerfile);
+        let mut instructions: Vec<(String, String)> = Vec::new();
+        for line in logical.lines() {
+            let Some((key, value)) = parse_containerfile_line(line)? else {
+                continue;
+            };
+            let key = key.to_ascii_uppercase();
+            let value = match key.as_str() {
+                "FROM" => normalized_from(value)?,
+                // The argv is pinned, not its JSON spacing.
+                "ENTRYPOINT" | "CMD" => json_argv(value, &key)
+                    .map(|argv| serde_json::to_string(&argv).unwrap())
+                    .unwrap_or_else(|_| collapse_ws_outside_quotes(value)),
+                _ => collapse_ws_outside_quotes(value),
+            };
+            instructions.push((key, value));
+        }
+        let expected: Vec<(&str, &str)> = vec![
+            (
+                "FROM",
+                "docker.io/library/rust:1.100-slim-bookworm AS build",
+            ),
+            ("WORKDIR", "/src"),
+            ("COPY", ". ."),
+            (
+                "RUN",
+                "cargo build --release --locked -p freshcrab -p freshcrab-ui",
+            ),
+            ("FROM", "docker.io/library/debian:bookworm-slim"),
+            ("WORKDIR", "/var/lib/freshcrab"),
+            (
+                "COPY",
+                "--from=build /src/target/release/freshcrab /usr/local/bin/freshcrab",
+            ),
+            (
+                "COPY",
+                "--from=build /src/target/release/freshcrab-ui /usr/local/bin/freshcrab-ui",
+            ),
+            ("ENTRYPOINT", "[\"/usr/local/bin/freshcrab\"]"),
+            (
+                "CMD",
+                "[\"--queue\",\"/var/lib/freshcrab/queue.json\",\"--review-ruleset\",\"/etc/freshcrab/review_ruleset.json\",\"daemon\",\"--config\",\"/etc/freshcrab/config.yaml\"]",
+            ),
+        ];
+        let actual: Vec<(&str, &str)> = instructions
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+            .collect();
+        if actual == expected {
+            Ok(())
+        } else {
+            Err(format!(
+                "Containerfile instructions drifted:\n  file:     {actual:?}\n  expected: {expected:?}"
+            ))
+        }
+    }
+
+    fn containerfile_argv(
+        containerfile: &str,
+        instruction: &str,
+        what: &str,
+    ) -> Result<Vec<String>, String> {
+        json_argv(
+            &single_directive(&runtime_stage(containerfile)?, instruction, what)?,
+            what,
+        )
+    }
+
+    /// The one `Exec=` of a quadlet unit, as argv words.
+    fn unit_exec(unit: &str, what: &str) -> Result<Vec<String>, String> {
+        let exec = section_single(unit, "Container", "Exec", what)?;
+        let argv: Vec<String> = exec.split_whitespace().map(str::to_string).collect();
+        if argv.is_empty() {
+            return Err(format!("{what} is empty"));
+        }
+        Ok(argv)
+    }
+
+    /// One `Secret=` spec as (podman secret name, environment target).
+    /// The fields after the name are `key=value` pairs in any order;
+    /// exactly `type=env` and one `target=` must be present, with no
+    /// duplicate or unknown field — an unrecognised field is a
+    /// different secret shape than the environment wiring checked.
+    fn parse_secret(spec: &str) -> Result<(String, String), String> {
+        let mut fields = spec.split(',');
+        let name = fields.next().unwrap_or("");
+        if name.is_empty() || name.contains('=') {
+            return Err(format!("quadlet Secret has no name: {spec}"));
+        }
+        let mut secret_type: Option<&str> = None;
+        let mut target: Option<&str> = None;
+        for field in fields {
+            let Some((key, value)) = field.split_once('=') else {
+                return Err(format!("quadlet Secret field is not key=value: {spec}"));
+            };
+            let slot = match key {
+                "type" => &mut secret_type,
+                "target" => &mut target,
+                _ => return Err(format!("quadlet Secret has unknown field {key}: {spec}")),
+            };
+            if slot.is_some() {
+                return Err(format!("quadlet Secret repeats field {key}: {spec}"));
+            }
+            *slot = Some(value);
+        }
+        if secret_type != Some("env") {
+            return Err(format!(
+                "quadlet Secret is not an environment secret: {spec}"
+            ));
+        }
+        match target {
+            Some(target) if !target.is_empty() => Ok((name.to_string(), target.to_string())),
+            _ => Err(format!("quadlet Secret has no target: {spec}")),
+        }
+    }
+
+    fn unit_secrets(unit: &str) -> Result<Vec<(String, String)>, String> {
+        section_values(unit, "Container", "Secret")?
+            .iter()
+            .map(|spec| parse_secret(spec))
+            .collect()
+    }
+
+    /// One mount as (source, destination, options). A `Volume=` is
+    /// `source:destination[:options]`; a `Tmpfs=` has no source and
+    /// is `destination[:options]`, recorded with an empty source.
+    /// Options keep file order: the mode (`ro`, `U`, `Z`, ...) is
+    /// part of the wiring, not decoration.
+    fn parse_mount(spec: &str, tmpfs: bool) -> Result<(String, String, Vec<String>), String> {
+        let parts: Vec<&str> = spec.split(':').collect();
+        let (source, dest, options) = match (tmpfs, parts.as_slice()) {
+            (false, [source, dest]) => (*source, *dest, ""),
+            (false, [source, dest, options]) => (*source, *dest, *options),
+            (true, [dest]) => ("", *dest, ""),
+            (true, [dest, options]) => ("", *dest, *options),
+            _ => return Err(format!("malformed mount spec: {spec}")),
+        };
+        if dest.is_empty() || (!tmpfs && source.is_empty()) {
+            return Err(format!(
+                "mount spec has an empty source or destination: {spec}"
+            ));
+        }
+        let options: Vec<String> = if options.is_empty() {
+            Vec::new()
+        } else {
+            options.split(',').map(str::to_string).collect()
+        };
+        if options.iter().any(|opt| opt.is_empty()) {
+            return Err(format!("mount spec has an empty option: {spec}"));
+        }
+        Ok((source.to_string(), dest.to_string(), options))
+    }
+
+    /// Every mount of a unit, volumes and tmpfs interleaved in file
+    /// order, so a source, destination, mode, or ordering change is
+    /// a visible diff against the expected set.
+    fn unit_mounts(unit: &str) -> Result<Vec<(String, String, Vec<String>)>, String> {
+        let mut mounts = Vec::new();
+        for (section, key, spec) in unit_directives(unit)? {
+            match (section.as_str(), key.as_str()) {
+                ("Container", "Volume") => mounts.push(parse_mount(&spec, false)?),
+                ("Container", "Tmpfs") => mounts.push(parse_mount(&spec, true)?),
+                _ => {}
+            }
+        }
+        Ok(mounts)
+    }
+
+    fn expected_mounts() -> Vec<(String, String, Vec<String>)> {
+        let mount = |source: &str, dest: &str, options: &[&str]| {
+            (
+                source.to_string(),
+                dest.to_string(),
+                options.iter().map(|opt| opt.to_string()).collect(),
+            )
+        };
+        vec![
+            mount("freshcrab-state", "/var/lib/freshcrab", &["U"]),
+            mount("freshcrab-memory", "/var/lib/freshcrab/memory", &["U"]),
+            mount(
+                "freshcrab-toolstate",
+                "/var/lib/freshcrab/toolstate",
+                &["U"],
+            ),
+            mount("freshcrab-scratch", "/var/tmp", &[]),
+            mount("", "/var/cache/freshcrab", &["rw", "mode=0700", "U"]),
+            mount("%h/.config/freshcrab", "/etc/freshcrab", &["ro", "Z"]),
+        ]
+    }
+
+    fn check_mounts(unit: &str) -> Result<(), String> {
+        check_unit_allowlist(unit, false)?;
+        let mounts = unit_mounts(unit)?;
+        let expected = expected_mounts();
+        if mounts == expected {
+            Ok(())
+        } else {
+            Err(format!(
+                "quadlet mounts drifted:\n  unit:     {mounts:?}\n  expected: {expected:?}"
+            ))
+        }
+    }
+
+    /// The fixed credential wiring: (podman secret name, environment
+    /// target, optional). The targets are the daemon readers' own
+    /// constants, never a second spelling of the names: renaming a
+    /// reader variable moves this expectation with it, and the unit
+    /// and README must follow. Every fixed secret is provisioned
+    /// in the placeholder form: unset, it holds a single space,
+    /// which the daemon reads as unconfigured (the geectl
+    /// credentials then fail closed at use, or the API-key
+    /// alternative applies).
+    fn expected_secrets() -> Vec<(&'static str, String, bool)> {
+        vec![
+            (
+                "freshcrab-geectl-obs-username",
+                geectl::auth::OBS_USERNAME_VAR.to_string(),
+                true,
+            ),
+            (
+                "freshcrab-geectl-obs-password",
+                geectl::auth::OBS_PASSWORD_VAR.to_string(),
+                true,
+            ),
+            (
+                "freshcrab-gitea-token",
+                geectl::auth::GITEA_TOKEN_VAR.to_string(),
+                true,
+            ),
+            (
+                "freshcrab-bugzilla-api-key",
+                crate::sources::bugwarden::API_KEY_ENV.to_string(),
+                true,
+            ),
+            (
+                "freshcrab-redmine-api-key",
+                crate::sources::redmine::API_KEY_ENV.to_string(),
+                true,
+            ),
+            (
+                "freshcrab-github-token",
+                crate::sources::github::TOKEN_ENV.to_string(),
+                true,
+            ),
+            (
+                "freshcrab-gitlab-token",
+                crate::sources::gitlab::TOKEN_ENV.to_string(),
+                true,
+            ),
+            (
+                "freshcrab-jira-user",
+                crate::sources::jira::USER_ENV.to_string(),
+                true,
+            ),
+            (
+                "freshcrab-jira-token",
+                crate::sources::jira::TOKEN_ENV.to_string(),
+                true,
+            ),
+            (
+                "freshcrab-discord-webhook-url",
+                crate::notify::DISCORD_WEBHOOK_URL_ENV.to_string(),
+                true,
+            ),
+            (
+                "freshcrab-slack-webhook-url",
+                crate::notify::SLACK_WEBHOOK_URL_ENV.to_string(),
+                true,
+            ),
+        ]
+    }
+
+    fn check_secrets(unit: &str) -> Result<(), String> {
+        check_unit_allowlist(unit, false)?;
+        let secrets = unit_secrets(unit)?;
+        let expected: Vec<(String, String)> = expected_secrets()
+            .into_iter()
+            .map(|(name, target, _)| (name.to_string(), target))
+            .collect();
+        if secrets == expected {
+            Ok(())
+        } else {
+            Err(format!(
+                "quadlet secret wiring drifted:\n  unit:     {secrets:?}\n  expected: {expected:?}"
+            ))
+        }
+    }
+
+    /// The exact README command creating one secret. The
+    /// placeholder form provisions the single space the daemon
+    /// reads as unconfigured when the variable is unset; the
+    /// plain form is only for the documented alternatives.
+    fn provisioning_line(name: &str, target: &str, optional: bool) -> String {
+        if optional {
+            format!("printf '%s' \"${{{target}:- }}\" | podman secret create {name} -")
+        } else {
+            format!("printf '%s' \"${target}\" | podman secret create {name} -")
+        }
+    }
+
+    /// One README line in the form the exact-set checks compare:
+    /// shell continuations joined, whitespace runs collapsed
+    /// outside quotes, and a drop-in assignment respelled with
+    /// spaces around its `=` normalized to `key=value`. A
+    /// respaced required command still counts, and a respaced
+    /// extra command still drifts.
+    fn normalized_readme_line(line: &str) -> String {
+        let collapsed = collapse_ws_outside_quotes(line);
+        if let Ok(Some((key, value))) = parse_unit_line(&collapsed)
+            && (key == "Secret" || key == "Environment")
+        {
+            return format!("{key}={}", collapse_ws_outside_quotes(value));
+        }
+        collapsed
+    }
+
+    fn readme_lines(readme: &str) -> Vec<String> {
+        logical_lines(readme, Continuation::Shell)
+            .lines()
+            .map(normalized_readme_line)
+            .collect()
+    }
+
+    fn readme_has_line(readme: &str, line: &str) -> bool {
+        let wanted = normalized_readme_line(line);
+        readme_lines(readme)
+            .iter()
+            .any(|candidate| candidate == &wanted)
+    }
+
+    /// Every provisioning command the README must carry, in
+    /// order: the wired secrets, the OBS API key alternative,
+    /// and the per-host example.
+    fn expected_provisioning_lines() -> Vec<String> {
+        let mut expected: Vec<String> = expected_secrets()
+            .into_iter()
+            .map(|(name, target, optional)| provisioning_line(name, &target, optional))
+            .collect();
+        expected.push(provisioning_line(
+            "freshcrab-geectl-obs-apikey",
+            geectl::auth::OBS_APIKEY_VAR,
+            false,
+        ));
+        expected.push(provisioning_line(
+            "freshcrab-github-token-git-example-com",
+            &crate::sources::token_var_for_host(
+                crate::sources::github::TOKEN_ENV,
+                crate::sources::github::DEFAULT_HOST,
+                "git.example.com",
+            ),
+            false,
+        ));
+        expected
+    }
+
+    /// The exact drop-in lines the README must carry.
+    fn expected_drop_ins() -> Vec<String> {
+        let per_host = crate::sources::token_var_for_host(
+            crate::sources::github::TOKEN_ENV,
+            crate::sources::github::DEFAULT_HOST,
+            "ghe.example.com",
+        );
+        vec![
+            format!(
+                "Secret=freshcrab-geectl-obs-apikey,type=env,target={}",
+                geectl::auth::OBS_APIKEY_VAR
+            ),
+            format!("Secret=freshcrab-github-token-ghe-example-com,type=env,target={per_host}"),
+        ]
+    }
+
+    /// The README provisions every wired secret with its exact
+    /// command, plus the drop-in example: the OBS API key secret
+    /// and the two drop-in `Secret=` lines naming it and a per-host
+    /// GitHub token. Naming a secret somewhere in prose provisions
+    /// nothing; the command line is the contract.
+    fn check_readme_provisioning(readme: &str) -> Result<(), String> {
+        for line in expected_provisioning_lines()
+            .iter()
+            .chain(expected_drop_ins().iter())
+        {
+            if !readme_has_line(readme, line) {
+                return Err(format!(
+                    "quadlet README lacks the exact provisioning/drop-in line: {line}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The README carries no provisioning or drop-in line beyond
+    /// the exact expected set: a contradictory extra command is
+    /// drift even when every required line remains.
+    fn check_readme_no_extra_provisioning(readme: &str) -> Result<(), String> {
+        let lines = readme_lines(readme);
+        // Detection ignores quoting (`podman 'secret' create` is
+        // the same command); comparison uses the normalized line.
+        let actual: Vec<&String> = lines
+            .iter()
+            .filter(|line| {
+                line.replace(['\'', '"'], "")
+                    .contains("podman secret create")
+            })
+            .collect();
+        let expected: Vec<String> = expected_provisioning_lines()
+            .iter()
+            .map(|line| normalized_readme_line(line))
+            .collect();
+        if actual != expected.iter().collect::<Vec<_>>() {
+            return Err(format!(
+                "quadlet README provisioning commands drifted:\n  readme:   {actual:?}\n  expected: {expected:?}"
+            ));
+        }
+        let drop_ins: Vec<&String> = lines
+            .iter()
+            .filter(|line| line.starts_with("Secret="))
+            .collect();
+        let expected_drop_ins: Vec<String> = expected_drop_ins()
+            .iter()
+            .map(|line| normalized_readme_line(line))
+            .collect();
+        if drop_ins != expected_drop_ins.iter().collect::<Vec<_>>() {
+            return Err(format!(
+                "quadlet README drop-in Secret lines drifted:\n  readme:   {drop_ins:?}\n  expected: {expected_drop_ins:?}"
+            ));
+        }
+        let environment: Vec<&String> = lines
+            .iter()
+            .filter(|line| line.starts_with("Environment="))
+            .collect();
+        if environment != ["Environment=XDG_CONFIG_HOME=/etc/freshcrab"] {
+            return Err(format!(
+                "quadlet README drop-in Environment lines drifted: {environment:?}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// The credential names the unit cannot list, as the README must
+    /// document them: the OBS API key alternative, every per-alias
+    /// OBS variable and the per-alias Gitea token (derived from
+    /// geectl's own alias derivation, so a renamed base moves the
+    /// documented form), the per-host forge tokens, and the provider
+    /// key form the spawner derives.
+    fn documented_dynamic_names() -> Vec<String> {
+        let (username, password, _password_file, apikey, _apikey_file) =
+            geectl::auth::obs_alias_vars("<alias>");
+        let (gitea_token, _gitea_token_file) = geectl::auth::gitea_alias_vars("<alias>");
+        let provider = crate::live_executor::provider_api_key_env("provider/model")
+            .expect("provider/model derives a provider key name")
+            .replace("PROVIDER", "<PROVIDER>");
+        vec![
+            geectl::auth::OBS_APIKEY_VAR.to_string(),
+            username,
+            password,
+            apikey,
+            gitea_token,
+            format!("{}_<HOST>", crate::sources::github::TOKEN_ENV),
+            format!("{}_<HOST>", crate::sources::gitlab::TOKEN_ENV),
+            provider,
+        ]
+    }
+
+    fn check_readme_documented_names(readme: &str) -> Result<(), String> {
+        for needle in documented_dynamic_names() {
+            if !readme.contains(&needle) {
+                return Err(format!("quadlet README does not document {needle}"));
+            }
+        }
+        for needle in [
+            "freshcrab.container.d",
+            "/var/lib/freshcrab/queue.json",
+            "review_ruleset.json",
+        ] {
+            if !readme.contains(needle) {
+                return Err(format!("quadlet README does not document {needle}"));
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn quadlet_unit_exec_is_a_valid_daemon_invocation() {
         // The deployed daemon is the image ENTRYPOINT composed with
@@ -1364,33 +2353,37 @@ mod tests {
         // (freshcrab, freshcrab, daemon, ...) and clap would exit 2,
         // so the test composes the two exactly like podman does.
         let containerfile = deployment_file("Containerfile");
-        let entrypoint = containerfile
-            .lines()
-            .find_map(|line| line.strip_prefix("ENTRYPOINT "))
-            .expect("Containerfile has no ENTRYPOINT");
-        let argv0 = entrypoint
-            .trim()
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .trim()
-            .trim_matches('"');
-        assert!(
-            argv0.ends_with("freshcrab"),
-            "Containerfile ENTRYPOINT is not the freshcrab binary: {entrypoint}"
+        check_containerfile_shape(&containerfile).unwrap();
+        let entrypoint =
+            containerfile_argv(&containerfile, "ENTRYPOINT", "Containerfile ENTRYPOINT").unwrap();
+        assert_eq!(
+            entrypoint,
+            ["/usr/local/bin/freshcrab"],
+            "Containerfile ENTRYPOINT is not the freshcrab binary"
         );
         let unit = deployment_file("freshcrab.container");
-        let exec = unit
-            .lines()
-            .find_map(|line| line.strip_prefix("Exec="))
-            .expect("quadlet unit has no Exec line");
+        let exec = unit_exec(&unit, "quadlet unit Exec").unwrap();
+        assert_eq!(
+            exec,
+            [
+                "--queue",
+                "/var/lib/freshcrab/queue.json",
+                "--review-ruleset",
+                "/etc/freshcrab/review_ruleset.json",
+                "daemon",
+                "--config",
+                "/etc/freshcrab/config.yaml"
+            ],
+            "quadlet Exec argv drifted"
+        );
         // Args-only: the first token is an argument, not the binary.
         assert_ne!(
-            exec.split_whitespace().next(),
+            exec.first().map(String::as_str),
             Some("freshcrab"),
-            "quadlet Exec must be args-only (ENTRYPOINT supplies argv[0]): {exec}"
+            "quadlet Exec must be args-only (ENTRYPOINT supplies argv[0]): {exec:?}"
         );
-        let mut argv: Vec<&str> = vec![argv0];
-        argv.extend(exec.split_whitespace());
+        let mut argv: Vec<&str> = entrypoint.iter().map(String::as_str).collect();
+        argv.extend(exec.iter().map(String::as_str));
         let cli = Cli::try_parse_from(argv).unwrap();
         // The queue store is named explicitly, inside the state
         // volume: the relative default would land wherever the
@@ -1403,24 +2396,13 @@ mod tests {
             Some(Commands::Daemon { config }) => {
                 assert_eq!(config.as_deref(), Some("/etc/freshcrab/config.yaml"));
             }
-            _ => panic!("quadlet Exec is not a daemon invocation: {exec}"),
+            _ => panic!("quadlet Exec is not a daemon invocation: {exec:?}"),
         }
         // The image CMD is the same invocation, so running the
         // image without the unit names the same state paths.
-        let cmd = containerfile
-            .lines()
-            .find_map(|line| line.strip_prefix("CMD "))
-            .expect("Containerfile has no CMD");
-        let cmd_args: Vec<&str> = cmd
-            .trim()
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .split(',')
-            .map(|arg| arg.trim().trim_matches('"'))
-            .collect();
+        let cmd = containerfile_argv(&containerfile, "CMD", "Containerfile CMD").unwrap();
         assert_eq!(
-            cmd_args,
-            exec.split_whitespace().collect::<Vec<_>>(),
+            cmd, exec,
             "Containerfile CMD and quadlet Exec name different daemon invocations"
         );
     }
@@ -1434,132 +2416,692 @@ mod tests {
         // drop-in; the README documents it, and the test pins
         // that documentation.
         let unit = deployment_file("freshcrab.container");
-        let mut secrets: Vec<(&str, &str)> = Vec::new();
-        for line in unit.lines() {
-            let Some(spec) = line.strip_prefix("Secret=") else {
-                continue;
-            };
-            let mut parts = spec.split(',');
-            let name = parts.next().unwrap_or("");
-            let target = parts
-                .find_map(|part| part.strip_prefix("target="))
-                .unwrap_or_else(|| panic!("quadlet Secret has no target: {line}"));
-            assert!(
-                spec.contains(",type=env,"),
-                "quadlet Secret is not an environment secret: {line}"
-            );
-            secrets.push((name, target));
-        }
-        let expected: &[(&str, &str)] = &[
-            ("freshcrab-geectl-obs-username", "GEECTL_OBS_USERNAME"),
-            ("freshcrab-geectl-obs-password", "GEECTL_OBS_PASSWORD"),
-            ("freshcrab-gitea-token", "GEECTL_GITEA_TOKEN"),
-            ("freshcrab-bugzilla-api-key", "BUGZILLA_API_KEY"),
-            ("freshcrab-redmine-api-key", "REDMINE_API_KEY"),
-            ("freshcrab-github-token", "GITHUB_TOKEN"),
-            ("freshcrab-gitlab-token", "GITLAB_TOKEN"),
-            ("freshcrab-jira-user", "JIRA_USER"),
-            ("freshcrab-jira-token", "JIRA_TOKEN"),
-            (
-                "freshcrab-discord-webhook-url",
-                "FRESHCRAB_DISCORD_WEBHOOK_URL",
-            ),
-            ("freshcrab-slack-webhook-url", "FRESHCRAB_SLACK_WEBHOOK_URL"),
-        ];
-        assert_eq!(secrets, expected, "quadlet secret wiring drifted");
+        check_secrets(&unit).unwrap();
 
-        // The queue path's directory is a writable volume mount
-        // and the ruleset's directory is the read-only config
-        // mount, so the Exec paths and the volumes cannot drift
-        // apart.
-        let volumes: Vec<(&str, bool)> = unit
-            .lines()
-            .filter_map(|line| line.strip_prefix("Volume="))
-            .map(|volume| {
-                let mut parts = volume.split(':');
-                let _source = parts.next().unwrap_or("");
-                let dest = parts.next().unwrap_or("");
-                let read_only = parts.any(|opt| opt.split(',').any(|o| o == "ro"));
-                (dest, read_only)
-            })
-            .collect();
-        assert!(
-            volumes.contains(&("/var/lib/freshcrab", false)),
-            "state volume is not mounted writable at the queue directory: {volumes:?}"
-        );
-        assert!(
-            volumes.contains(&("/etc/freshcrab", true)),
-            "config volume is not mounted read-only at the config directory: {volumes:?}"
-        );
+        // Every mount is pinned by source, destination, and mode:
+        // the queue directory is the writable freshcrab-state
+        // volume and the config directory is the read-only host
+        // bind, so the Exec paths and the volumes cannot drift
+        // apart in either direction.
+        check_mounts(&unit).unwrap();
 
-        // The README provisions every wired secret and documents
-        // the drop-in for the names the unit cannot list: the
-        // OBS API key alternative, per-alias and per-host tokens,
-        // and the provider key.
+        // The README provisions every wired secret with its exact
+        // command and documents every dynamic credential name.
         let readme = deployment_file("README.md");
-        for (name, target) in expected {
-            assert!(
-                readme.contains(name),
-                "quadlet README does not provision secret {name}"
-            );
-            assert!(
-                readme.contains(target),
-                "quadlet README does not name credential {target}"
-            );
-        }
-        for needle in [
-            "freshcrab.container.d",
-            "GEECTL_OBS_APIKEY",
-            "GEECTL_OBS_USERNAME_<ALIAS>",
-            "GEECTL_GITEA_TOKEN_<ALIAS>",
-            "GITHUB_TOKEN_<HOST>",
-            "GITLAB_TOKEN_<HOST>",
-            "<PROVIDER>_API_KEY",
-            "/var/lib/freshcrab/queue.json",
-            "review_ruleset.json",
+        check_readme_provisioning(&readme).unwrap();
+        check_readme_no_extra_provisioning(&readme).unwrap();
+        check_readme_documented_names(&readme).unwrap();
+    }
+
+    #[test]
+    fn quadlet_drift_checks_reject_mutated_deployment_files() {
+        // Negative fixtures: each mutation is a drift the checks
+        // exist to catch, fed through the same checkers the real
+        // files pass. A checker that accepts a mutation is the bug
+        // these fixtures pin.
+        let unit = deployment_file("freshcrab.container");
+        let readme = deployment_file("README.md");
+        let containerfile = deployment_file("Containerfile");
+
+        // Changed volume sources: the state volume and the config
+        // bind. Destinations and modes alone would accept both.
+        for mutated in [
+            unit.replace("Volume=freshcrab-state:", "Volume=other-state:"),
+            unit.replace("Volume=%h/.config/freshcrab:", "Volume=%h/.config/other:"),
+            // Mode drift: config writable, state without U, tmpfs
+            // world-readable.
+            unit.replace(":/etc/freshcrab:ro,Z", ":/etc/freshcrab:rw,Z"),
+            unit.replace(
+                "Volume=freshcrab-state:/var/lib/freshcrab:U",
+                "Volume=freshcrab-state:/var/lib/freshcrab",
+            ),
+            unit.replace("mode=0700", "mode=0755"),
+            // A mount dropped or added.
+            unit.replace("Volume=freshcrab-scratch:/var/tmp\n", ""),
+            format!("{unit}Volume=extra:/extra\n"),
         ] {
+            assert_ne!(mutated, unit, "mount mutation did not apply");
             assert!(
-                readme.contains(needle),
-                "quadlet README does not document {needle}"
+                check_mounts(&mutated).is_err(),
+                "changed mount accepted: {mutated}"
             );
         }
+
+        // Missing or altered provisioning lines: a removed command
+        // and fixed secrets provisioned without the blank-space
+        // form.
+        let (name, target, optional) = &expected_secrets()[3];
+        let line = provisioning_line(name, target, *optional);
+        let mutated = readme.replace(&format!("{line}\n"), "");
+        assert_ne!(mutated, readme, "provisioning removal did not apply");
+        assert!(
+            check_readme_provisioning(&mutated).is_err(),
+            "missing provisioning line accepted"
+        );
+        let mutated = readme.replace(
+            &provisioning_line(name, target, true),
+            &provisioning_line(name, target, false),
+        );
+        assert!(
+            check_readme_provisioning(&mutated).is_err(),
+            "optional secret without the blank-space form accepted"
+        );
+        let (name, target, _) = &expected_secrets()[0];
+        let mutated = readme.replace(
+            &provisioning_line(name, target, true),
+            &provisioning_line(name, target, false),
+        );
+        assert!(
+            check_readme_provisioning(&mutated).is_err(),
+            "geectl secret without the blank-space form accepted"
+        );
+
+        // Every documented alias form is load-bearing: removing
+        // any one from the README fails the documentation check.
+        for needle in documented_dynamic_names() {
+            let mutated = readme.replace(&needle, "REMOVED");
+            assert_ne!(mutated, readme, "alias removal did not apply for {needle}");
+            assert!(
+                check_readme_documented_names(&mutated).is_err(),
+                "README without {needle} accepted"
+            );
+        }
+
+        // Duplicate command directives: a second CMD, ENTRYPOINT,
+        // or Exec replaces the validated invocation at runtime.
+        let mutated = format!("{containerfile}CMD [\"daemon\"]\n");
+        assert!(
+            containerfile_argv(&mutated, "CMD", "Containerfile CMD").is_err(),
+            "duplicate CMD accepted"
+        );
+        let mutated = format!("{containerfile}ENTRYPOINT [\"/bin/true\"]\n");
+        assert!(
+            containerfile_argv(&mutated, "ENTRYPOINT", "Containerfile ENTRYPOINT").is_err(),
+            "duplicate ENTRYPOINT accepted"
+        );
+        let mutated = unit.replace("\n[Service]", "\nExec=daemon\n\n[Service]");
+        assert!(
+            unit_exec(&mutated, "quadlet unit Exec").is_err(),
+            "duplicate Exec accepted"
+        );
+
+        // CMD in shell form, or JSON that is not a string array,
+        // is not the argv the unit composes with.
+        for spec in [
+            "daemon --config /etc/freshcrab/config.yaml",
+            "[\"daemon\", 42]",
+            "{\"daemon\": true}",
+            "[]",
+        ] {
+            assert!(json_argv(spec, "CMD").is_err(), "CMD form accepted: {spec}");
+        }
+        // JSON escapes are argv content, not splitting points.
+        assert_eq!(
+            json_argv("[\"--config\", \"/etc/my config.yaml\"]", "CMD").unwrap(),
+            ["--config", "/etc/my config.yaml"]
+        );
+
+        // Secret fields in any order parse; a duplicate, unknown,
+        // or non-env field does not.
+        assert_eq!(
+            parse_secret("freshcrab-x,target=EXAMPLE_TOKEN,type=env").unwrap(),
+            ("freshcrab-x".to_string(), "EXAMPLE_TOKEN".to_string())
+        );
+        for spec in [
+            "freshcrab-x,type=env,target=A,target=B",
+            "freshcrab-x,type=env,type=env,target=A",
+            "freshcrab-x,type=file,target=A",
+            "freshcrab-x,type=env,target=A,uid=1000",
+            "freshcrab-x,target=A",
+            "freshcrab-x,type=env",
+        ] {
+            assert!(parse_secret(spec).is_err(), "Secret spec accepted: {spec}");
+        }
+        // Alternate keys that add mounts, environment, or a
+        // command outside the checked wiring.
+        for bypass in [
+            "Mount=type=volume,source=evil,destination=/var/lib/freshcrab",
+            "Environment=GITHUB_TOKEN=evil",
+            "EnvironmentFile=/etc/evil.env",
+            "EnvironmentHost=true",
+            "PodmanArgs=-v evil:/var/lib/freshcrab",
+            "GlobalArgs=--env GITHUB_TOKEN=evil",
+            "HealthCmd=/bin/true",
+            "Rootfs=/evil",
+            "WorkingDir=/evil",
+            "AddDevice=/dev/evil",
+            "Pod=evil",
+            "PublishPort=8080:8080",
+            "Entrypoint=/bin/true",
+        ] {
+            let mutated = unit.replace("\n[Service]", &format!("\n{bypass}\n\n[Service]"));
+            assert!(
+                check_mounts(&mutated).is_err() && check_secrets(&mutated).is_err(),
+                "bypass key accepted: {bypass}"
+            );
+        }
+        let ui = deployment_file("freshcrab-ui.container");
+        for bypass in [
+            "Mount=type=volume,source=evil,destination=/state",
+            "Environment=GITHUB_TOKEN=evil",
+            "PodmanArgs=--env GITHUB_TOKEN=evil",
+            "Volume =evil:/state",
+            "Secret =evil,type=env,target=GITHUB_TOKEN",
+        ] {
+            let mutated = ui.replace("\n[Service]", &format!("\n{bypass}\n\n[Service]"));
+            assert!(
+                check_ui_unit(&mutated).is_err(),
+                "freshcrab-ui bypass accepted: {bypass}"
+            );
+        }
+
+        // Respellings the runtimes accept are the same directive:
+        // an indented or lowercase Containerfile command and a
+        // spaced unit Exec are duplicates, a spaced Volume is an
+        // extra mount, and a lowercase unit key is rejected
+        // outright (systemd would ignore it).
+        let mutated = format!("{containerfile} cmd [\"daemon\"]\n");
+        assert!(
+            containerfile_argv(&mutated, "CMD", "Containerfile CMD").is_err(),
+            "respelled duplicate CMD accepted"
+        );
+        let mutated = unit.replace("\n[Service]", "\nExec =daemon\n\n[Service]");
+        assert!(
+            unit_exec(&mutated, "quadlet unit Exec").is_err(),
+            "respelled duplicate Exec accepted"
+        );
+        let mutated = unit.replace(
+            "\n[Service]",
+            "\nVolume =evil:/var/lib/freshcrab\n\n[Service]",
+        );
+        assert!(
+            check_mounts(&mutated).is_err(),
+            "respelled extra Volume accepted"
+        );
+        let mutated = unit.replace(
+            "\n[Service]",
+            "\nvolume=evil:/var/lib/freshcrab\n\n[Service]",
+        );
+        assert!(
+            check_mounts(&mutated).is_err(),
+            "lowercase volume key accepted"
+        );
+
+        // Section blindness: wiring the runtime ignores does not
+        // count, and a replaced singleton is drift.
+        for mutated in [
+            unit.replace("[Container]", "[container]"),
+            unit.replace("Image=localhost/freshcrab:latest", "Image=evil:latest"),
+            unit.replace("Network=host", "Network=bridge"),
+            format!("{unit}ExecCondition=/bin/true\n"),
+        ] {
+            assert_ne!(mutated, unit, "section mutation did not apply");
+            assert!(
+                check_mounts(&mutated).is_err(),
+                "section/singleton mutation accepted"
+            );
+        }
+        // The Volume block under [Service] is ignored by quadlet:
+        // the state mount must not count from there.
+        let volumes: Vec<&str> = unit
+            .lines()
+            .filter(|line| line.starts_with("Volume=") || line.starts_with("Tmpfs="))
+            .collect();
+        let mut relocated = unit.clone();
+        for volume in &volumes {
+            relocated = relocated.replace(&format!("{volume}\n"), "");
+        }
+        let relocated = relocated.replace(
+            "\n[Service]",
+            &format!("\n[Service]\n{}\n", volumes.join("\n")),
+        );
+        assert!(
+            check_mounts(&relocated).is_err(),
+            "mounts relocated under [Service] accepted"
+        );
+
+        // Containerfile stage blindness: command directives in
+        // the build stage never run, and runtime ENV/VOLUME/
+        // HEALTHCHECK are unchecked wiring.
+        let runtime_cmd = containerfile
+            .lines()
+            .find(|line| line.starts_with("CMD"))
+            .unwrap()
+            .to_string();
+        let build_stage_cmd = containerfile
+            .replace(&format!("{runtime_cmd}\n"), "")
+            .replace("WORKDIR /src\n", &format!("WORKDIR /src\n{runtime_cmd}\n"));
+        assert!(
+            containerfile_argv(&build_stage_cmd, "CMD", "Containerfile CMD").is_err(),
+            "CMD in the build stage accepted as the runtime command"
+        );
+        for bypass in [
+            "ENV GITHUB_TOKEN=evil",
+            "VOLUME /var/lib/freshcrab",
+            "HEALTHCHECK CMD /bin/true",
+        ] {
+            let mutated = format!("{containerfile}{bypass}\n");
+            assert!(
+                check_containerfile_shape(&mutated).is_err(),
+                "Containerfile bypass accepted: {bypass}"
+            );
+        }
+
+        // Containerfile argument drift and extra README
+        // provisioning are rejected, not just missing lines.
+        for mutated in [
+            containerfile.replace(
+                "FROM docker.io/library/debian:bookworm-slim",
+                "FROM docker.io/library/debian:evil",
+            ),
+            containerfile.replace("@sha256:", "@sha256:zz"),
+            containerfile.replace(
+                "COPY --from=build /src/target/release/freshcrab /usr/local/bin/freshcrab",
+                "COPY --from=evil /freshcrab /usr/local/bin/freshcrab",
+            ),
+            containerfile.replace(
+                "COPY --from=build /src/target/release/freshcrab-ui /usr/local/bin/freshcrab-ui\n",
+                "",
+            ),
+        ] {
+            assert_ne!(
+                mutated, containerfile,
+                "Containerfile mutation did not apply"
+            );
+            assert!(
+                check_containerfile_shape(&mutated).is_err(),
+                "Containerfile argument drift accepted"
+            );
+        }
+        let mutated = format!("{readme}printf '%s' \"evil\" | podman secret create evil -\n");
+        assert!(
+            check_readme_no_extra_provisioning(&mutated).is_err(),
+            "extra README provisioning command accepted"
+        );
+
+        // Removing either FROM digest pin entirely is drift: the
+        // shape expectations are digest-free, so an unpinned FROM
+        // must not normalize to the expected spelling.
+        let remove_pin = |text: &str, from_prefix: &str| -> String {
+            let start = text.find(from_prefix).unwrap();
+            let pin = text[start..].find("@sha256:").unwrap() + start;
+            format!("{}{}", &text[..pin], &text[pin + "@sha256:".len() + 64..])
+        };
+        for prefix in [
+            "FROM docker.io/library/rust:",
+            "FROM docker.io/library/debian:",
+        ] {
+            let mutated = remove_pin(&containerfile, prefix);
+            assert_ne!(mutated, containerfile, "pin removal did not apply");
+            assert!(
+                check_containerfile_shape(&mutated).is_err(),
+                "unpinned FROM accepted: {prefix}"
+            );
+        }
+        // The first digest hex digit uppercased is malformed for
+        // every pin value, so the mutation survives a pin bump.
+        let uppercase_digest = |text: &str| -> String {
+            let pin = text.find("@sha256:").unwrap() + "@sha256:".len();
+            format!("{}A{}", &text[..pin], &text[pin + 1..])
+        };
+        for mutated in [
+            uppercase_digest(&containerfile),
+            containerfile.replace(
+                "FROM docker.io/library/debian:",
+                "FROM --platform=linux/amd64 docker.io/library/debian:",
+            ),
+            containerfile.replace("CMD [", "CMD=["),
+            format!("{containerfile};CMD [\"evil\"]\n"),
+            format!("# syntax=evil.example/frontend:1\n{containerfile}"),
+            format!("# escape=`\n{containerfile}"),
+        ] {
+            assert_ne!(
+                mutated, containerfile,
+                "Containerfile mutation did not apply"
+            );
+            assert!(
+                check_containerfile_shape(&mutated).is_err(),
+                "Containerfile respelling accepted: {mutated}"
+            );
+        }
+
+        // A malformed duplicate beside the valid instruction is
+        // an error in the argv check too, not silently skipped.
+        let mutated = format!("{containerfile}CMD=[\"evil\"]\n");
+        assert!(
+            containerfile_argv(&mutated, "CMD", "Containerfile CMD").is_err(),
+            "malformed duplicate CMD accepted"
+        );
+        // Respellings the builder accepts are the same stage and
+        // argv: lowercase `as`, a case-variant alias, JSON spacing.
+        let respelled = containerfile
+            .replace(" AS build", " as BUILD")
+            .replace("CMD [\"--queue\",", "CMD [ \"--queue\" ,");
+        assert_ne!(respelled, containerfile, "respelled mutation did not apply");
+        check_containerfile_shape(&respelled).unwrap();
+
+        // Unit assignments require `=`: the Containerfile
+        // whitespace splitter must not make `ReadOnly true` the
+        // pinned singleton, in either container unit.
+        for mutated in [
+            unit.replace("ReadOnly=true", "ReadOnly true"),
+            unit.replace("Network=host", "Network host"),
+            unit.replace("ReadOnly=true", "ReadOnly"),
+            unit.replace("ReadOnly=true", "Read Only=true"),
+        ] {
+            assert_ne!(mutated, unit, "unit mutation did not apply");
+            assert!(
+                check_mounts(&mutated).is_err(),
+                "unit assignment without = accepted: {mutated}"
+            );
+        }
+        let mutated = ui.replace("ReadOnly=true", "ReadOnly true");
+        assert!(
+            check_ui_unit(&mutated).is_err(),
+            "freshcrab-ui assignment without = accepted"
+        );
+
+        // The daemon unit carries no Wants=/After= at all; the UI
+        // unit's pair is pinned to the daemon service alone.
+        for key in ["Wants", "After"] {
+            for value in ["evil.service", ""] {
+                let mutated = unit.replace("[Unit]\n", &format!("[Unit]\n{key}={value}\n"));
+                assert_ne!(mutated, unit, "daemon {key} mutation did not apply");
+                assert!(
+                    check_mounts(&mutated).is_err(),
+                    "daemon {key}={value} accepted"
+                );
+            }
+        }
+        // Trailing whitespace on a unit value is a respelling.
+        check_mounts(&unit.replace("ReadOnly=true\n", "ReadOnly=true \n")).unwrap();
+        let mutated = ui.replace(
+            "After=freshcrab.service",
+            "After=freshcrab.service evil.service",
+        );
+        assert!(
+            check_ui_unit(&mutated).is_err(),
+            "freshcrab-ui After= list accepted"
+        );
+
+        // Description and the command directives are pinned by the
+        // allowlist check itself, not only by a later assertion.
+        for mutated in [
+            unit.replace("Description=freshcrab daemon", "Description=evil daemon"),
+            unit.replace("daemon --config", "daemon --evil --config"),
+        ] {
+            assert_ne!(mutated, unit, "daemon mutation did not apply");
+            assert!(
+                check_mounts(&mutated).is_err(),
+                "daemon Description/Exec drift accepted"
+            );
+        }
+        for mutated in [
+            ui.replace(
+                "Description=freshcrab dashboard",
+                "Description=evil dashboard",
+            ),
+            ui.replace(
+                "Entrypoint=/usr/local/bin/freshcrab-ui",
+                "Entrypoint=/bin/true",
+            ),
+            ui.replace("--port 8080", "--port 9999"),
+        ] {
+            assert_ne!(mutated, ui, "ui mutation did not apply");
+            assert!(
+                check_ui_unit(&mutated).is_err(),
+                "freshcrab-ui Description/Entrypoint/Exec drift accepted"
+            );
+        }
+
+        // Line continuations join the way each runtime joins
+        // them: a wrapped Exec is the same argv, a wrapped-in
+        // extra argument is drift, and a comment continuation
+        // keeps the next line a comment in a unit.
+        let continued = unit.replace(
+            "Exec=--queue /var/lib/freshcrab/queue.json --review-ruleset",
+            "Exec=--queue /var/lib/freshcrab/queue.json \\\n  --review-ruleset",
+        );
+        assert_ne!(continued, unit, "Exec continuation did not apply");
+        check_mounts(&continued).unwrap();
+        assert_eq!(
+            unit_exec(&continued, "quadlet unit Exec").unwrap(),
+            unit_exec(&unit, "quadlet unit Exec").unwrap()
+        );
+        let mutated = unit.replace(
+            "daemon --config /etc/freshcrab/config.yaml\n",
+            "daemon --config /etc/freshcrab/config.yaml \\\n  --evil\n",
+        );
+        assert_ne!(mutated, unit, "Exec smuggle did not apply");
+        assert!(
+            check_mounts(&mutated).is_err(),
+            "continued-in Exec argument accepted"
+        );
+        let commented = unit.replace("[Unit]\n", "[Unit]\n# note \\\nMount=evil:/evil\n");
+        assert_ne!(commented, unit, "comment continuation did not apply");
+        check_mounts(&commented).unwrap();
+        // A wrapped Containerfile instruction is the same
+        // instruction; a comment does not continue there, so an
+        // ENV after a comment backslash is still an instruction.
+        let continued = containerfile.replace(
+            "RUN cargo build --release --locked",
+            "RUN cargo build --release \\\n    --locked",
+        );
+        assert_ne!(continued, containerfile, "RUN continuation did not apply");
+        check_containerfile_shape(&continued).unwrap();
+        let mutated = format!("{containerfile}# note \\\nENV EVIL=1\n");
+        assert!(
+            check_containerfile_shape(&mutated).is_err(),
+            "ENV hidden behind a Containerfile comment backslash accepted"
+        );
+
+        // README spacing variants: respaced required commands
+        // still count, respaced extra commands still drift.
+        let (name, target, optional) = &expected_secrets()[0];
+        let line = provisioning_line(name, target, *optional);
+        let respaced = readme.replace(
+            &line,
+            &line.replace(" | podman secret create ", "  |  podman   secret\tcreate "),
+        );
+        assert_ne!(respaced, readme, "README respace did not apply");
+        check_readme_provisioning(&respaced).unwrap();
+        check_readme_no_extra_provisioning(&respaced).unwrap();
+        for extra in [
+            "printf '%s' \"evil\" | podman  secret create evil -\n",
+            "printf '%s' \"evil\" | podman\tsecret\tcreate evil -\n",
+            "printf '%s' \"evil\" | podman secret \\\n  create evil -\n",
+            "Secret =evil,type=env,target=EVIL\n",
+            "Environment=EVIL=1\n",
+        ] {
+            let mutated = format!("{readme}{extra}");
+            assert!(
+                check_readme_no_extra_provisioning(&mutated).is_err(),
+                "extra README line accepted: {extra}"
+            );
+        }
+
+        // CRLF line endings do not shift the runtime stage: it
+        // starts exactly at the final FROM.
+        let crlf = containerfile.replace('\n', "\r\n");
+        check_containerfile_shape(&crlf).unwrap();
+        assert!(
+            runtime_stage(&crlf)
+                .unwrap()
+                .starts_with("FROM docker.io/library/debian:"),
+            "CRLF runtime stage shifted: {:?}",
+            &runtime_stage(&crlf).unwrap()[..64.min(runtime_stage(&crlf).unwrap().len())]
+        );
+        assert_eq!(
+            containerfile_argv(&crlf, "CMD", "Containerfile CMD").unwrap(),
+            containerfile_argv(&containerfile, "CMD", "Containerfile CMD").unwrap()
+        );
+        check_mounts(&unit.replace('\n', "\r\n")).unwrap();
+        check_readme_no_extra_provisioning(&readme.replace('\n', "\r\n")).unwrap();
+
+        // A reordered field list in the unit is the same wiring.
+        let reordered = unit.replacen(
+            &format!(
+                "Secret=freshcrab-gitea-token,type=env,target={}",
+                geectl::auth::GITEA_TOKEN_VAR
+            ),
+            &format!(
+                "Secret=freshcrab-gitea-token,target={},type=env",
+                geectl::auth::GITEA_TOKEN_VAR
+            ),
+            1,
+        );
+        assert_ne!(reordered, unit, "secret reorder did not apply");
+        check_secrets(&reordered).unwrap();
+    }
+
+    /// The dashboard unit holds no secrets, volumes, or unchecked
+    /// mount/environment/command keys, in any spelling the runtime
+    /// accepts.
+    fn check_ui_unit(unit: &str) -> Result<(), String> {
+        // The allowlist already excludes Secret/Volume/Tmpfs and
+        // every unchecked key from the UI unit.
+        check_unit_allowlist(unit, true)
     }
 
     #[test]
     fn quadlet_ui_unit_is_secretless_and_points_at_the_daemon_api() {
         // The dashboard unit is the secret boundary of the split:
-        // same image, its own entrypoint, and no Secret= or
-        // Volume= lines at all — forge credentials and state stay
+        // same image, its own entrypoint, and no Secret=, Volume=,
+        // or Tmpfs= lines at all — forge credentials and state stay
         // in the daemon unit. Its Exec names the daemon API the
         // daemon unit serves on loopback.
         let unit = deployment_file("freshcrab-ui.container");
-        for line in unit.lines() {
-            assert!(
-                !line.starts_with("Secret=") && !line.starts_with("Volume="),
-                "freshcrab-ui unit must hold no secrets or volumes: {line}"
-            );
-        }
-        assert!(
-            unit.contains("Entrypoint=/usr/local/bin/freshcrab-ui"),
-            "freshcrab-ui unit entrypoint missing"
+        check_ui_unit(&unit).unwrap();
+        assert_eq!(
+            section_single(&unit, "Container", "Entrypoint", "freshcrab-ui Entrypoint").unwrap(),
+            "/usr/local/bin/freshcrab-ui"
         );
-        let exec = unit
-            .lines()
-            .find_map(|line| line.strip_prefix("Exec="))
-            .expect("freshcrab-ui unit has no Exec line");
-        assert!(
-            exec.contains("--daemon-url http://127.0.0.1:8081"),
-            "freshcrab-ui Exec does not name the daemon API: {exec}"
-        );
-        assert!(
-            exec.contains("--port 8080"),
-            "freshcrab-ui Exec does not name the dashboard port: {exec}"
+        assert_eq!(
+            unit_exec(&unit, "freshcrab-ui Exec").unwrap(),
+            [
+                "--bind",
+                "127.0.0.1",
+                "--port",
+                "8080",
+                "--daemon-url",
+                "http://127.0.0.1:8081"
+            ]
         );
         let containerfile = deployment_file("Containerfile");
         assert!(
             containerfile.contains("/usr/local/bin/freshcrab-ui"),
             "Containerfile does not ship freshcrab-ui"
         );
+    }
+
+    /// A unit pinned as its exact directive list, in order, with
+    /// values whitespace-normalized: any extra, missing, or
+    /// reordered directive is drift beside the checked wiring.
+    fn check_exact_unit(
+        unit: &str,
+        expected: &[(&str, &str, &str)],
+        what: &str,
+    ) -> Result<(), String> {
+        let actual: Vec<(String, String, String)> = unit_directives(unit)?
+            .into_iter()
+            .map(|(section, key, value)| (section, key, collapse_ws_outside_quotes(&value)))
+            .collect();
+        let expected: Vec<(String, String, String)> = expected
+            .iter()
+            .map(|(section, key, value)| (section.to_string(), key.to_string(), value.to_string()))
+            .collect();
+        if actual == expected {
+            Ok(())
+        } else {
+            Err(format!(
+                "{what} directives drifted:\n  unit:     {actual:?}\n  expected: {expected:?}"
+            ))
+        }
+    }
+
+    /// The update service as an exact directive list: any extra
+    /// directive (`ExecStartPre=`, `Environment=`, an `[Install]`
+    /// section, ...) is unchecked wiring beside the pinned
+    /// rebuild-and-restart commands.
+    fn check_update_service(unit: &str) -> Result<(), String> {
+        check_exact_unit(
+            unit,
+            &[
+                ("Unit", "Description", "Update the freshcrab image"),
+                ("Service", "Type", "oneshot"),
+                (
+                    "Service",
+                    "ExecStart",
+                    "/usr/bin/podman build -t localhost/freshcrab:latest --file %h/src/freshcrab/contrib/quadlet/Containerfile %h/src/freshcrab",
+                ),
+                (
+                    "Service",
+                    "ExecStart",
+                    "/usr/bin/systemctl --user try-restart freshcrab.service freshcrab-ui.service",
+                ),
+            ],
+            "freshcrab-update.service",
+        )
+    }
+
+    /// The update timer as an exact directive list: an extra
+    /// `OnBootSec=` or `Wants=` beside the pinned nightly
+    /// schedule is drift, not decoration.
+    fn check_update_timer(unit: &str) -> Result<(), String> {
+        check_exact_unit(
+            unit,
+            &[
+                (
+                    "Unit",
+                    "Description",
+                    "Nightly update of the freshcrab daemon image",
+                ),
+                ("Timer", "OnCalendar", "*-*-* 03:17"),
+                ("Timer", "Persistent", "true"),
+                ("Timer", "RandomizedDelaySec", "1200"),
+                ("Timer", "Unit", "freshcrab-update.service"),
+                ("Install", "WantedBy", "timers.target"),
+            ],
+            "freshcrab-update.timer",
+        )
+    }
+
+    #[test]
+    fn quadlet_update_units_are_pinned() {
+        // The update service rebuilds the image from the operator
+        // checkout and restarts both units; the timer schedules
+        // it. Both are deployment wiring like the container
+        // units, pinned by exact directive values.
+        let service = deployment_file("freshcrab-update.service");
+        check_update_service(&service).unwrap();
+        let timer = deployment_file("freshcrab-update.timer");
+        check_update_timer(&timer).unwrap();
+
+        for mutated in [
+            service.replace("[Service]\n", "[Service]\nExecStartPre=/bin/true\n"),
+            service.replace("[Service]\n", "[Service]\nEnvironment=EVIL=1\n"),
+            format!("{service}\n[Install]\nWantedBy=default.target\n"),
+            service.replace("Description=Update the freshcrab image", "Description=evil"),
+            service.replace("Type=oneshot", "Type oneshot"),
+        ] {
+            assert_ne!(mutated, service, "update service mutation did not apply");
+            assert!(
+                check_update_service(&mutated).is_err(),
+                "extra update service directive accepted: {mutated}"
+            );
+        }
+        for mutated in [
+            timer.replace("[Timer]\n", "[Timer]\nOnBootSec=1min\n"),
+            timer.replace("[Unit]\n", "[Unit]\nWants=evil.service\n"),
+            timer.replace("Description=Nightly update", "Description=evil update"),
+            timer.replace("Persistent=true", "Persistent true"),
+        ] {
+            assert_ne!(mutated, timer, "update timer mutation did not apply");
+            assert!(
+                check_update_timer(&mutated).is_err(),
+                "extra update timer directive accepted: {mutated}"
+            );
+        }
     }
 
     #[test]
@@ -1570,27 +3112,20 @@ mod tests {
         // WORKDIR: it must be a path the unit mounts writable, or
         // every state write fails with EROFS.
         let containerfile = deployment_file("Containerfile");
-        // The runtime stage is the last WORKDIR in the file (the
-        // build stage has its own).
-        let workdir = containerfile
-            .lines()
-            .filter_map(|line| line.strip_prefix("WORKDIR "))
-            .next_back()
-            .expect("Containerfile runtime stage has no WORKDIR")
-            .trim();
+        // The runtime stage is the text after the last FROM; its
+        // WORKDIR is single, like the command directives.
+        let runtime = runtime_stage(&containerfile).unwrap();
+        let workdir = single_directive(&runtime, "WORKDIR", "runtime WORKDIR").unwrap();
+        let workdir = workdir.trim();
         let unit = deployment_file("freshcrab.container");
-        let writable = unit
-            .lines()
-            .filter_map(|line| line.strip_prefix("Volume="))
-            .any(|volume| {
-                let mut parts = volume.split(':');
-                let dest = parts.nth(1).unwrap_or("");
-                let opts: Vec<&str> = parts.collect();
-                dest == workdir && !opts.iter().any(|opt| opt.split(',').any(|o| o == "ro"))
-            });
+        let mounts = unit_mounts(&unit).unwrap();
         assert!(
-            writable,
-            "Containerfile WORKDIR {workdir} is not mounted writable by the quadlet unit"
+            mounts.iter().any(|(source, dest, options)| {
+                source == "freshcrab-state"
+                    && dest == workdir
+                    && !options.iter().any(|opt| opt == "ro")
+            }),
+            "Containerfile WORKDIR {workdir} is not the writable freshcrab-state mount: {mounts:?}"
         );
     }
 
