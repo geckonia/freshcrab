@@ -649,6 +649,19 @@ pub trait HttpClient {
         self.get(url)
     }
 
+    /// A GET with one caller-named credential header (Redmine's
+    /// `X-Redmine-API-Key`). The default refuses: a client that
+    /// cannot send the header must say so instead of reading
+    /// unauthenticated — an anonymous read of a credentialed
+    /// endpoint is never the fallback. The value is never logged
+    /// and never appears in an error.
+    fn get_header(&self, url: &str, name: &str, value: &str) -> Result<String, HttpError> {
+        let _ = (url, name, value);
+        Err(HttpError::Other(
+            "header reads are not supported by this client".to_string(),
+        ))
+    }
+
     /// A POST with a body. `auth` is an optional (username, password)
     /// for HTTP Basic auth; None sends no `Authorization` header.
     /// Returns the response body as a string.
@@ -1033,6 +1046,25 @@ impl HttpClient for UreqClient {
         credentialed_body(resp)
     }
 
+    fn get_header(&self, url: &str, name: &str, value: &str) -> Result<String, HttpError> {
+        let resp = self
+            .agent
+            .get(url)
+            .header("User-Agent", USER_AGENT)
+            .header(name, value)
+            .config()
+            // ureq forwards custom headers across redirects: a
+            // redirect would deliver the credential header to
+            // the target host. Refuse to follow; a 3xx maps
+            // through `credentialed_body` as an error.
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .build()
+            .call()
+            .map_err(map_ureq_auth_error)?;
+        credentialed_body(resp)
+    }
+
     fn post(&self, url: &str, body: &str, auth: Option<(&str, &str)>) -> Result<String, HttpError> {
         let mut req = self
             .agent
@@ -1124,6 +1156,13 @@ pub struct FakeHttpClient {
     /// is stored — a presented token is never recorded, so nothing
     /// a caller sends can leak into test output.
     bearer_required: Mutex<HashMap<String, String>>,
+    /// (url, header name) pairs fetched with a credential header,
+    /// in order. The header value is never recorded.
+    header_gets: Mutex<Vec<(String, String)>>,
+    /// URLs whose header read requires one (name, value) pair: the
+    /// fixture a test supplies for that URL. Only the fixture is
+    /// stored — a presented value is never recorded.
+    header_required: Mutex<HashMap<String, (String, String)>>,
     gets: Mutex<Vec<String>>,
     puts: Mutex<Vec<(String, String)>>,
     deletes: Mutex<Vec<String>>,
@@ -1175,6 +1214,19 @@ impl FakeHttpClient {
             .lock()
             .unwrap()
             .insert(url.to_string(), token.to_string());
+        self.with(url, body)
+    }
+
+    /// Add a canned response served only to the credential header
+    /// `name: value`: any other header reads an auth rejection
+    /// (401), the way the real forge rejects a key that does not
+    /// belong to it. The required pair is a fixture value the test
+    /// supplies, never a presented value recorded from a request.
+    pub fn with_header(self, url: &str, name: &str, value: &str, body: &str) -> Self {
+        self.header_required
+            .lock()
+            .unwrap()
+            .insert(url.to_string(), (name.to_string(), value.to_string()));
         self.with(url, body)
     }
 
@@ -1248,6 +1300,25 @@ impl FakeHttpClient {
                     HttpError::Other(message)
                 })
             }
+            _ => Ok(()),
+        }
+    }
+
+    /// Reject a read of a header-required URL that does not
+    /// present the required (name, value) pair: the canned body
+    /// serves only that pair, on every GET path — a plain or
+    /// differently-credentialed read of the URL is an auth
+    /// rejection, never the body.
+    fn check_header_required(
+        &self,
+        url: &str,
+        presented: Option<(&str, &str)>,
+    ) -> Result<(), HttpError> {
+        let required = self.header_required.lock().unwrap().get(url).cloned();
+        match required {
+            Some((name, value)) if presented != Some((name.as_str(), value.as_str())) => Err(
+                HttpError::AuthRejected(format!("http status: 401 for {url}")),
+            ),
             _ => Ok(()),
         }
     }
@@ -1348,6 +1419,13 @@ impl FakeHttpClient {
     /// never calls it.
     pub fn bearer_gets(&self) -> Vec<String> {
         self.bearer_gets.lock().unwrap().clone()
+    }
+
+    /// The (url, header name) pairs fetched with a credential
+    /// header, in order. Only the name is recorded, never the
+    /// value. Tests assert on this; production never calls it.
+    pub fn header_gets(&self) -> Vec<(String, String)> {
+        self.header_gets.lock().unwrap().clone()
     }
 
     /// The URLs fetched with plain GETs, in order. Tests assert on
@@ -1478,6 +1556,7 @@ impl HttpClient for FakeHttpClient {
     fn get(&self, url: &str) -> Result<String, HttpError> {
         self.stall_if_stalled(url);
         self.gets.lock().unwrap().push(url.to_string());
+        self.check_header_required(url, None)?;
         self.check_bearer_required(url, None, false)?;
         canned(&self.responses, url, "no canned response", false)
     }
@@ -1485,6 +1564,7 @@ impl HttpClient for FakeHttpClient {
     fn get_keyed(&self, url: &str) -> Result<String, HttpError> {
         self.stall_if_stalled(url);
         self.gets.lock().unwrap().push(url.to_string());
+        self.check_header_required(url, None)?;
         self.check_bearer_required(url, None, true)?;
         canned(&self.responses, url, "no canned response", true)
     }
@@ -1492,6 +1572,7 @@ impl HttpClient for FakeHttpClient {
     fn get_stream(&self, url: &str, range_from: Option<u64>) -> Result<StreamedGet, HttpError> {
         self.stall_if_stalled(url);
         self.gets.lock().unwrap().push(url.to_string());
+        self.check_header_required(url, None)?;
         self.check_bearer_required(url, None, false)?;
         // The status mapping mirrors `canned`, so a test that cans a
         // 400 or a 429 exercises the same variant production reads —
@@ -1541,6 +1622,7 @@ impl HttpClient for FakeHttpClient {
         let _ = (username, password);
         self.stall_if_stalled(url);
         self.authed_gets.lock().unwrap().push(url.to_string());
+        self.check_header_required(url, None)?;
         self.check_bearer_required(url, None, true)?;
         canned(&self.responses, url, "no canned response", true)
     }
@@ -1555,7 +1637,22 @@ impl HttpClient for FakeHttpClient {
         // supplied, not a presented token recorded here.
         self.stall_if_stalled(url);
         self.bearer_gets.lock().unwrap().push(url.to_string());
+        self.check_header_required(url, None)?;
         self.check_bearer_required(url, Some(token), true)?;
+        canned(&self.responses, url, "no canned response", true)
+    }
+
+    fn get_header(&self, url: &str, name: &str, value: &str) -> Result<String, HttpError> {
+        // Only the (url, header name) pair is recorded, never the
+        // value: the value is a credential. The canned status
+        // mapping is the credentialed one, like `get_auth`.
+        self.stall_if_stalled(url);
+        self.header_gets
+            .lock()
+            .unwrap()
+            .push((url.to_string(), name.to_string()));
+        self.check_header_required(url, Some((name, value)))?;
+        self.check_bearer_required(url, None, true)?;
         canned(&self.responses, url, "no canned response", true)
     }
 
@@ -2481,6 +2578,23 @@ mod tests {
         assert!(!requests[3].contains("if-"));
         assert!(requests[4].contains("if-none-match: \"b\""));
         assert!(!requests[5].contains("if-"));
+    }
+
+    #[test]
+    fn get_header_refuses_redirects() {
+        // ureq forwards custom headers across redirects, so a
+        // credential header read must never follow one: the
+        // 302 surfaces as an error and no second request is
+        // made to the redirect target.
+        let requests = scripted_gets(&["302 Found\r\nLocation: /other\r\n\r\n"], |client, url| {
+            let error = client
+                .get_header(url, "X-Redmine-API-Key", "key-9")
+                .unwrap_err();
+            assert!(error.to_string().contains("302"), "error was: {error}");
+            assert!(!error.to_string().contains("key-9"));
+        });
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].contains("x-redmine-api-key: key-9"));
     }
 
     #[test]

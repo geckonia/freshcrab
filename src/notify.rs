@@ -230,7 +230,8 @@ fn item_page_path_updater(package: &str, instance: &str) -> String {
 /// instance label, which for GitHub/GitLab records is the normalized
 /// host the registry polls. An empty or `default` label names the
 /// cloud host, like the legacy rule above. A Jira issue links to
-/// its browse page on the Jira base: the stored instance URL when
+/// its browse page on the Jira base, and a Redmine issue to its
+/// issue page on the Redmine base: the stored instance URL when
 /// one is present, else the instance label when it names a host.
 /// Parse an owner/repo `#number` reference into the validated
 /// (repo, number) pair, or None. The one owner/repo validation
@@ -341,6 +342,34 @@ pub fn submission_url(reference: &str, instance: &str, instance_url: &str) -> Op
             return None;
         };
         return Some(format!("{web}/browse/{key}"));
+    }
+    if let Some(id) = reference.strip_prefix("redmine:") {
+        // The id is digits only: anything else links nothing — a
+        // malformed id must never produce a link to a wrong
+        // issue.
+        if id.is_empty() || !id.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        // The Redmine base is the site root: the stored instance
+        // URL when one is present, else the instance label when
+        // it names a host. The default label is the forge name,
+        // not a host, so it links nothing.
+        let web = if !instance_url.is_empty() {
+            let base = instance_url.trim_end_matches('/');
+            if !is_http_base(base) {
+                return None;
+            }
+            base.to_string()
+        } else if !instance.is_empty() && instance != "default" && instance.contains('.') {
+            let base = format!("https://{instance}");
+            if !is_http_base(&base) {
+                return None;
+            }
+            base
+        } else {
+            return None;
+        };
+        return Some(format!("{web}/issues/{id}"));
     }
     None
 }
@@ -1665,6 +1694,27 @@ pub(crate) mod tests {
         assert_eq!(submission_url("gitlab:!3", "gitlab.com", ""), None);
         assert_eq!(
             submission_url("gitlab:group with space/project!3", "gitlab.com", ""),
+            None
+        );
+    }
+
+    #[test]
+    fn submission_url_redmine_links_issue_page() {
+        assert_eq!(
+            submission_url("redmine:12345", "redmine", "https://progress.example.org"),
+            Some("https://progress.example.org/issues/12345".to_string())
+        );
+        assert_eq!(
+            submission_url("redmine:12345", "progress.example.org", ""),
+            Some("https://progress.example.org/issues/12345".to_string())
+        );
+        assert_eq!(submission_url("redmine:12345", "redmine", ""), None);
+        assert_eq!(
+            submission_url("redmine:12x45", "redmine", "https://progress.example.org"),
+            None
+        );
+        assert_eq!(
+            submission_url("redmine:", "redmine", "https://progress.example.org"),
             None
         );
     }

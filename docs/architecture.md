@@ -5,10 +5,11 @@ a long-running daemon over one coherent queue across forges. It
 plans and runs the work: the updater queue (watch upstream releases,
 bump, build, validate), the reviewer queue (triage submissions through a ruleset), the submitter queue (file
 submissions), a hotfix queue, and cleanups (hygiene sweeps). A
-central observer controls token budget and cost, and item locking. Sources span OBS, Gitea, GitHub, GitLab, bugwarden bugs, and
-Jira; targets span Factory updates and Leap maintenance.
+central observer controls token budget and cost, and item locking. Sources span OBS, Gitea, GitHub, GitLab, bugwarden bugs,
+Jira, and Redmine; targets span Factory updates and Leap maintenance.
 Forge access goes through geectl's library for the forges it covers;
-GitHub, GitLab, and Bugzilla plug in directly as `ForgeSource`
+GitHub, GitLab, Bugzilla, Jira, and Redmine plug in directly
+as `ForgeSource`
 implementations over the shared HTTP client, and freshcrab
 implements no forge logic of its own for a geectl-covered forge.
 
@@ -25,6 +26,7 @@ flowchart TD
         GHGL[GitHub / GitLab]
         BW[bugwarden — bugs from Bugzilla]
         Jira[Jira]
+        Redmine[Redmine — progress tasks]
     end
 
     Queue["One coherent queue<br/>single store — one item per forge"]
@@ -467,7 +469,23 @@ flowchart TD
   carries the Jira status, refreshed on re-poll, and an issue
   absent from a complete poll is swept terminal. `freshcrab
   status` shows the Jira source health and the configured
-  projects. Priorities are
+  projects.
+  Redmine is a queue source the same way: the daemon polls
+  Redmine (progress.opensuse.org, the instance ruprogress-mcp
+  serves) for open issues assigned to the configured user ids,
+  like a forge. Redmine is not geectl-covered, so the source
+  reads it directly over the shared HTTP client
+  (`GET /issues.json`, one leg per assignee id, API key in the
+  `X-Redmine-API-Key` header from `REDMINE_API_KEY`; no key, no
+  poll — there is no anonymous read). Assignee-only: unassigned
+  issues never enter, and every matching issue enters for
+  overview and triage. A task becomes a review record like any
+  other bug: backend `redmine`, reference
+  `redmine:<id>`, binding-less and triage-only. The
+  open backstop reads `closed_on`, never the workflow-defined
+  status name, and a task absent from a complete poll is swept
+  terminal. `freshcrab status` shows the Redmine source health
+  and the configured assignee ids. Priorities are
   adjustable at runtime: a human can tell the daemon to prioritise
   CVEs, or cleanups, as they see fit, by config file or command,
   stored as an override in app config — the daemon picks it up
@@ -486,7 +504,8 @@ flowchart TD
   working, not stuck.
 - Forge assignment: an item's forge is where it was discovered — an
   OBS SR is OBS, a bug is bugwarden, and so on. All forges feed the
-  same one queue: OBS, Gitea, bugwarden, Jira, GitHub, GitLab, any
+  same one queue: OBS, Gitea, bugwarden, Jira, Redmine, GitHub,
+  GitLab, any
   forge. One shared pool: the dispatcher composes the batch across
   all forges in one global priority order; the observer gates it on
   budget and assigns nothing. An item does not move forges; work
