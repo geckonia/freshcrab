@@ -74,7 +74,7 @@ md5 = "0.8"
 # SHA-1 for the same check on the Gitea arm: the branch listing
 # carries git blob SHAs (sha1 0.10 is already in the lock via
 # geectl).
-sha1 = "0.10"
+sha1 = "0.11"
 # Base64 for the HTTP Basic auth header.
 base64 = "0.23"
 # zstd streaming decompression for the Repology database dump fallback
