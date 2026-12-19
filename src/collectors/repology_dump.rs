@@ -438,13 +438,9 @@ fn dump_identity(path: &Path) -> Option<DumpIdentity> {
 /// corruption cleanup (`invalidate_dump_with_hook`): both hold it while
 /// they decide what the dump paths belong to.
 fn lock_dump(dir: &Path) -> Result<std::fs::File, HttpError> {
-    // The lock file is never written, only locked: the open
-    // states that explicitly.
-    let lock_file = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(dir.join(DUMP_LOCK_FILE))
+    // The lock file is never written, only locked, and is
+    // created `0600`.
+    let lock_file = crate::atomic::open_lock_file(&dir.join(DUMP_LOCK_FILE))
         .map_err(|e| HttpError::Other(format!("repology dump lock failed: {e}")))?;
     lock_file
         .lock_exclusive()
@@ -877,6 +873,22 @@ mod tests {
     fn scan_rejects_missing_column() {
         let sql = "COPY public.packages (repo, effname, version) FROM stdin;\n\\.\n";
         assert!(scan_dump(std::io::Cursor::new(sql)).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dump_lock_file_is_created_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let _lock = lock_dump(dir.path()).unwrap();
+        assert_eq!(
+            std::fs::metadata(dir.path().join(DUMP_LOCK_FILE))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
     }
 
     #[test]
@@ -1453,12 +1465,7 @@ mod tests {
         let path = dir.path().to_path_buf();
         // Hold the publication lock: the stale reader pauses on it
         // after its scan fails, before it can invalidate anything.
-        let lock_file = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(path.join(DUMP_LOCK_FILE))
-            .unwrap();
+        let lock_file = crate::atomic::open_lock_file(&path.join(DUMP_LOCK_FILE)).unwrap();
         lock_file.lock_exclusive().unwrap();
         std::thread::scope(|s| {
             // The invalidate hook signals once the reader's scan has

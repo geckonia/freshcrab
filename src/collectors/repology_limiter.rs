@@ -127,7 +127,7 @@ fn read_counter(dir: &Path) -> Result<Option<CounterFile>, HttpError> {
         .map_err(|e| HttpError::RateLimited(format!("repology daily count is malformed: {e}")))
 }
 
-/// Persist the counter atomically via the shared `atomic_write`:
+/// Persist the counter atomically via the shared private atomic write:
 /// a unique tmp file, fsync, rename over the target. A failure
 /// here fails the reservation — the caller must not count a
 /// request it could not save.
@@ -135,7 +135,7 @@ fn write_counter(dir: &Path, counter: &CounterFile) -> Result<(), HttpError> {
     let body = serde_json::to_string(counter).map_err(|e| {
         HttpError::RateLimited(format!("repology daily count could not be saved: {e}"))
     })?;
-    crate::atomic::atomic_write(&dir.join(COUNTER_FILE), &body).map_err(|e| {
+    crate::atomic::atomic_write_private(&dir.join(COUNTER_FILE), &body).map_err(|e| {
         HttpError::RateLimited(format!("repology daily count could not be saved: {e}"))
     })
 }
@@ -211,16 +211,11 @@ impl LimiterState {
             self.count += 1;
             return Ok(());
         };
-        // The lock file is never written, only locked: the
-        // open states that explicitly.
-        let lock_file = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(dir.join(LOCK_FILE))
-            .map_err(|e| {
-                HttpError::RateLimited(format!("repology daily count could not be reserved: {e}"))
-            })?;
+        // The lock file is never written, only locked, and is
+        // created `0600`.
+        let lock_file = crate::atomic::open_lock_file(&dir.join(LOCK_FILE)).map_err(|e| {
+            HttpError::RateLimited(format!("repology daily count could not be reserved: {e}"))
+        })?;
         lock_file.lock_exclusive().map_err(|e| {
             HttpError::RateLimited(format!("repology daily count could not be reserved: {e}"))
         })?;
@@ -290,12 +285,7 @@ impl LimiterState {
         // A write failure leaves the in-memory block in place for
         // this process; the request already failed with the 429,
         // so there is nothing to fail closed here.
-        let Ok(lock_file) = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(dir.join(LOCK_FILE))
-        else {
+        let Ok(lock_file) = crate::atomic::open_lock_file(&dir.join(LOCK_FILE)) else {
             return;
         };
         if lock_file.lock_exclusive().is_err() {
@@ -442,6 +432,30 @@ mod tests {
         let limiter = RepologyLimiter::new(Duration::ZERO, 3, Some(path));
         assert!(limiter.acquire().is_ok());
         assert!(matches!(limiter.acquire(), Err(HttpError::RateLimited(_))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn limiter_creates_its_lock_file_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+        for record_only in [false, true] {
+            let dir = crate::test_support::test_tempdir().unwrap();
+            let limiter = RepologyLimiter::new(Duration::ZERO, 500, Some(dir.path().to_path_buf()));
+            if record_only {
+                limiter.record_rate_limited();
+            } else {
+                assert!(limiter.acquire().is_ok());
+            }
+            assert_eq!(
+                std::fs::metadata(dir.path().join(LOCK_FILE))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600,
+                "record_only={record_only}"
+            );
+        }
     }
 
     #[test]

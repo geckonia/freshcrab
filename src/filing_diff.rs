@@ -498,7 +498,7 @@ pub(crate) fn stage(queue: &str, current: Option<&[u8]>, text: &str, entries: &m
             .filter_map(|e| e.comparison.as_deref().cloned())
             .collect(),
     };
-    let _ = crate::atomic::atomic_write(
+    let _ = crate::atomic::atomic_write_private(
         &pending_path(queue),
         &serde_json::to_string(&pending).unwrap(),
     );
@@ -510,7 +510,7 @@ pub(crate) fn store(queue: &str, text: &str, entries: &mut [QueueEntry]) -> bool
         return false;
     };
     if reconcile(queue, entries, pending).is_err()
-        || crate::atomic::atomic_write(&cache_path(queue), &encode(entries)).is_err()
+        || crate::atomic::atomic_write_private(&cache_path(queue), &encode(entries)).is_err()
     {
         return false;
     }

@@ -14,13 +14,45 @@ use std::path::{Path, PathBuf};
 
 use fs2::FileExt;
 
+/// The mode a landed atomic write carries. `Preserve` keeps an
+/// existing regular file's mode (the config writer rewrites a
+/// user-owned file) and creates a new file `0600`. `Private`
+/// always lands `0600`, tightening a state file an older
+/// umask-default write left group/world-readable. The tmp file
+/// is created `0600` and the contents are written under that
+/// mode; the landed mode is set on the tmp file after the write
+/// and before the rename, so a `Preserve` write briefly exposes
+/// the tmp file at the existing file's wider mode, in the same
+/// directory the landed file carries that mode in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModePolicy {
+    Preserve,
+    Private,
+}
+
+/// The mode `policy` lands on `path`: `0600` for `Private` and
+/// for a new file; the existing regular file's permission bits
+/// for `Preserve`. A symlink target never lends its mode: the
+/// rename replaces the link, and the landed file is new.
+#[cfg(unix)]
+fn landed_mode(path: &Path, policy: ModePolicy) -> u32 {
+    use std::os::unix::fs::PermissionsExt as _;
+    if policy == ModePolicy::Private {
+        return 0o600;
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => meta.permissions().mode() & 0o777,
+        _ => 0o600,
+    }
+}
+
 /// Allocate a unique tmp file next to `path`, write `text` into it and fsync it,
 /// and return the tmp path: the caller renames it (or removes it when the write
 /// is refused). The tmp name is built from the target as a `PathBuf`, never
 /// through `display()`: a non-UTF8 target keeps its exact bytes in the tmp
 /// name instead of a lossy replacement. Any failure removes the tmp file
 /// instead of leaving an orphan behind.
-fn write_tmp_file(path: &Path, text: &str) -> Result<PathBuf, String> {
+fn write_tmp_file(path: &Path, text: &str, policy: ModePolicy) -> Result<PathBuf, String> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -34,7 +66,14 @@ fn write_tmp_file(path: &Path, text: &str) -> Result<PathBuf, String> {
         tmp = path.to_path_buf();
         tmp.as_mut_os_string()
             .push(format!(".{pid}.{nanos}.{attempt}.tmp"));
-        match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&tmp) {
             Ok(f) => {
                 file = Some(f);
                 break;
@@ -53,6 +92,21 @@ fn write_tmp_file(path: &Path, text: &str) -> Result<PathBuf, String> {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("cannot write file {tmp:?}: {e}"));
     }
+    // Set the landed mode on the tmp file before the rename, so
+    // the target never exists under the tmp's creation mode when
+    // `Preserve` owes it a different one, and a `Private` write
+    // tightens a legacy wider mode in the same rename.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = landed_mode(path, policy);
+        if let Err(e) = file.set_permissions(std::fs::Permissions::from_mode(mode)) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("cannot set mode on file {tmp:?}: {e}"));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = policy;
     if let Err(e) = file.sync_all() {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("cannot fsync file {tmp:?}: {e}"));
@@ -114,6 +168,10 @@ fn rename_tmp_file(tmp: &Path, path: &Path) -> Result<(), String> {
 /// callers that need a trailing newline add it. Any failure removes
 /// the tmp file instead of leaving an orphan behind.
 ///
+/// The landed mode preserves an existing regular file's mode
+/// and is `0600` for a new file; state writers use
+/// [`atomic_write_private`] to always land `0600`.
+///
 /// A parent-directory fsync failure is logged, not an error: the
 /// rename already landed and the file itself is fsynced, so the
 /// write succeeded — only the rename's durability is unconfirmed.
@@ -121,7 +179,18 @@ fn rename_tmp_file(tmp: &Path, path: &Path) -> Result<(), String> {
 /// exit 1 on a written config and the queue save discard
 /// notifications for a landed save.
 pub fn atomic_write(path: &Path, text: &str) -> Result<(), String> {
-    let tmp = write_tmp_file(path, text)?;
+    let tmp = write_tmp_file(path, text, ModePolicy::Preserve)?;
+    rename_tmp_file(&tmp, path)
+}
+
+/// [`atomic_write`] for daemon state: the landed file is always
+/// `0600` on Unix, tightening a state file an older
+/// umask-default write left wider — on write: a state file no
+/// save has rewritten yet keeps its legacy mode until the next
+/// save lands. State carries queue, ledger, handover, and
+/// credential-fingerprint material no other local user needs.
+pub fn atomic_write_private(path: &Path, text: &str) -> Result<(), String> {
+    let tmp = write_tmp_file(path, text, ModePolicy::Private)?;
     rename_tmp_file(&tmp, path)
 }
 
@@ -320,6 +389,23 @@ const GUARD_TIMEOUT_RETRY_ATTEMPTS: usize = 5;
 const GUARD_LOCK_TOTAL_ATTEMPTS: usize =
     (GUARD_TIMEOUT_RETRY_ATTEMPTS + 1) * GUARD_LOCK_RETRY_ATTEMPTS;
 
+/// Open the lock file at `path`, creating it `0600` on Unix: a
+/// lock file holds an flock and no contents, and it sits beside
+/// state no other local user needs to see. The mode applies at
+/// creation; a lock file an older umask-default open left wider
+/// keeps its mode until it is removed and recreated. The open
+/// never truncates: the file is locked, not written.
+pub(crate) fn open_lock_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = OpenOptions::new();
+    options.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
 /// The sidecar lock serializing compare-and-replace across writers of
 /// `path`: `{path}.guard.lock`. Built as a `PathBuf`, never through
 /// `display()`, so a non-UTF8 target keeps its exact bytes in the lock
@@ -363,17 +449,12 @@ fn guard_lock_with_retry_hook(
     sleep: &mut dyn FnMut(std::time::Duration),
 ) -> Result<std::fs::File, String> {
     let lock_path = guard_lock_path(path);
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&lock_path)
-        .map_err(|e| {
-            format!(
-                "cannot write {}: cannot open guard lock {lock_path:?}: {e}",
-                path.display()
-            )
-        })?;
+    let file = open_lock_file(&lock_path).map_err(|e| {
+        format!(
+            "cannot write {}: cannot open guard lock {lock_path:?}: {e}",
+            path.display()
+        )
+    })?;
     // A timeout is transient, not a failure: a scheduling delay
     // under load can hold the lock for a whole window, so the
     // acquisition retries across further windows on the same lock
@@ -401,14 +482,17 @@ fn guard_lock_with_retry_hook(
     ))
 }
 
-pub(crate) fn atomic_write_if_unchanged(
+/// The guarded atomic write for state: lands `0600` (see
+/// [`atomic_write_private`]), so the guarded state writers
+/// (queue, ledger, handover) tighten a legacy wider mode on save.
+pub(crate) fn atomic_write_if_unchanged_private(
     path: &Path,
     text: &str,
     expected_mtime: Option<std::time::SystemTime>,
     expected_hash: Option<u64>,
     max_bytes: Option<u64>,
 ) -> Result<bool, String> {
-    atomic_write_if_unchanged_with_hooks(
+    atomic_write_if_unchanged_with_hooks_private_inner(
         path,
         text,
         expected_mtime,
@@ -419,9 +503,10 @@ pub(crate) fn atomic_write_if_unchanged(
     )
 }
 
-/// Tests inject a no-wait guard to exercise the retry budget.
+/// [`atomic_write_if_unchanged_private`] with test hooks: tests
+/// inject a no-wait guard to exercise the retry budget.
 /// `before_rename` runs only after a successful comparison, under the guard.
-pub(crate) fn atomic_write_if_unchanged_with_hooks(
+pub(crate) fn atomic_write_if_unchanged_with_hooks_private(
     path: &Path,
     text: &str,
     expected_mtime: Option<std::time::SystemTime>,
@@ -430,7 +515,28 @@ pub(crate) fn atomic_write_if_unchanged_with_hooks(
     lock: impl FnOnce(&Path) -> Result<std::fs::File, String>,
     before_rename: impl FnOnce(Option<&[u8]>),
 ) -> Result<bool, String> {
-    let tmp = write_tmp_file(path, text)?;
+    atomic_write_if_unchanged_with_hooks_private_inner(
+        path,
+        text,
+        expected_mtime,
+        expected_hash,
+        max_bytes,
+        lock,
+        before_rename,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn atomic_write_if_unchanged_with_hooks_private_inner(
+    path: &Path,
+    text: &str,
+    expected_mtime: Option<std::time::SystemTime>,
+    expected_hash: Option<u64>,
+    max_bytes: Option<u64>,
+    lock: impl FnOnce(&Path) -> Result<std::fs::File, String>,
+    before_rename: impl FnOnce(Option<&[u8]>),
+) -> Result<bool, String> {
+    let tmp = write_tmp_file(path, text, ModePolicy::Private)?;
     // The guard lock serializes check-plus-rename across writers: the
     // tmp write happens first (outside the lock, so a slow fsync does
     // not block other writers), then the guard read, the mtime/hash
@@ -509,7 +615,7 @@ mod tests {
             assert_eq!(bytes[slot], b'0');
             bytes[slot] = b'1';
             let text = std::str::from_utf8(&bytes).unwrap();
-            if atomic_write_if_unchanged(path, text, Some(mtime), Some(hash), cap)? {
+            if atomic_write_if_unchanged_private(path, text, Some(mtime), Some(hash), cap)? {
                 return Ok(());
             }
             *conflicts += 1;
@@ -679,6 +785,81 @@ mod tests {
         assert!(tmp_files(dir.path()).is_empty());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_new_file_is_private_and_replace_preserves_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        atomic_write(&path, "one\n").unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        atomic_write(&path, "two\n").unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        atomic_write(&path, "three\n").unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_private_tightens_a_wider_existing_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        std::fs::write(&path, "one\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        atomic_write_private(&path, "two\n").unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        // The guarded private write tightens the same way.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let (bytes, mtime) = read_guarded_bytes(&path, None).unwrap().unwrap();
+        assert!(
+            atomic_write_if_unchanged_private(
+                &path,
+                "three\n",
+                Some(mtime),
+                Some(hash_bytes(&bytes)),
+                None
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_over_a_symlink_lands_private_not_the_link_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::write(&target, "one\n").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        atomic_write(&link, "two\n").unwrap();
+        assert_eq!(
+            std::fs::metadata(&link).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "one\n");
+    }
+
     #[test]
     fn atomic_write_if_unchanged_serializes_overlapping_writers() {
         // Finding 2: the guard check and the rename were separate,
@@ -707,7 +888,7 @@ mod tests {
                 let path = path.clone();
                 handles.push(std::thread::spawn(move || {
                     barrier.wait();
-                    atomic_write_if_unchanged(&path, &text, Some(mtime), Some(hash), None)
+                    atomic_write_if_unchanged_private(&path, &text, Some(mtime), Some(hash), None)
                 }));
             }
             let mut written = 0;
@@ -755,7 +936,7 @@ mod tests {
             }
         };
         assert!(
-            atomic_write_if_unchanged_with_hooks(
+            atomic_write_if_unchanged_with_hooks_private(
                 &path,
                 "v1",
                 Some(mtime),
@@ -796,7 +977,7 @@ mod tests {
         let _holder = guard_lock(&path).unwrap();
         let mut would_blocks = 0usize;
         let mut count_would_block = || would_blocks += 1;
-        let err = atomic_write_if_unchanged_with_hooks(
+        let err = atomic_write_if_unchanged_with_hooks_private(
             &path,
             "v1",
             Some(mtime),
@@ -872,7 +1053,8 @@ mod tests {
         let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
         let hash = hash_bytes(b"one\n");
         assert!(
-            atomic_write_if_unchanged(&path, "two\n", Some(mtime), Some(hash), Some(1024)).unwrap()
+            atomic_write_if_unchanged_private(&path, "two\n", Some(mtime), Some(hash), Some(1024))
+                .unwrap()
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "two\n");
         assert!(tmp_files(dir.path()).is_empty());
@@ -896,8 +1078,14 @@ mod tests {
             .set_times(std::fs::FileTimes::new().set_modified(mtime))
             .unwrap();
         assert!(
-            !atomic_write_if_unchanged(&path, "three\n", Some(mtime), Some(hash), Some(1024))
-                .unwrap()
+            !atomic_write_if_unchanged_private(
+                &path,
+                "three\n",
+                Some(mtime),
+                Some(hash),
+                Some(1024)
+            )
+            .unwrap()
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "two\n");
         assert!(tmp_files(dir.path()).is_empty());
@@ -918,8 +1106,14 @@ mod tests {
         let subdir = dir.path().join("unreadable");
         std::fs::create_dir(&subdir).unwrap();
         assert!(
-            atomic_write_if_unchanged(&subdir, "two\n", Some(mtime), Some(hash), Some(1024))
-                .is_err()
+            atomic_write_if_unchanged_private(
+                &subdir,
+                "two\n",
+                Some(mtime),
+                Some(hash),
+                Some(1024)
+            )
+            .is_err()
         );
         assert!(tmp_files(dir.path()).is_empty());
     }
@@ -928,10 +1122,12 @@ mod tests {
     fn atomic_write_if_unchanged_writes_when_the_target_was_absent() {
         let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json");
-        assert!(atomic_write_if_unchanged(&path, "one\n", None, None, Some(1024)).unwrap());
+        assert!(atomic_write_if_unchanged_private(&path, "one\n", None, None, Some(1024)).unwrap());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\n");
         // ...but not when the file appeared after the load.
-        assert!(!atomic_write_if_unchanged(&path, "two\n", None, None, Some(1024)).unwrap());
+        assert!(
+            !atomic_write_if_unchanged_private(&path, "two\n", None, None, Some(1024)).unwrap()
+        );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\n");
         assert!(tmp_files(dir.path()).is_empty());
     }
@@ -950,8 +1146,9 @@ mod tests {
         std::os::unix::fs::symlink(&target, &link).unwrap();
         let mtime = std::fs::metadata(&target).unwrap().modified().unwrap();
         let hash = hash_bytes(b"one\n");
-        let err = atomic_write_if_unchanged(&link, "two\n", Some(mtime), Some(hash), Some(1024))
-            .unwrap_err();
+        let err =
+            atomic_write_if_unchanged_private(&link, "two\n", Some(mtime), Some(hash), Some(1024))
+                .unwrap_err();
         assert!(err.contains("not a regular file"), "error was: {err}");
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "one\n");
         assert!(tmp_files(dir.path()).is_empty());
@@ -988,7 +1185,8 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success(), "mkfifo failed: {status}");
-        let err = atomic_write_if_unchanged(&path, "two\n", None, None, Some(1024)).unwrap_err();
+        let err =
+            atomic_write_if_unchanged_private(&path, "two\n", None, None, Some(1024)).unwrap_err();
         assert!(err.contains("not a regular file"), "error was: {err}");
         assert!(tmp_files(dir.path()).is_empty());
     }
@@ -1005,8 +1203,9 @@ mod tests {
         let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
         let hash = hash_bytes(b"one\n");
         std::fs::write(&path, "one\ntwo\nthree\n").unwrap();
-        let err = atomic_write_if_unchanged(&path, "two\n", Some(mtime), Some(hash), Some(10))
-            .unwrap_err();
+        let err =
+            atomic_write_if_unchanged_private(&path, "two\n", Some(mtime), Some(hash), Some(10))
+                .unwrap_err();
         assert!(err.contains("over the 10-byte cap"), "error was: {err}");
         assert!(tmp_files(dir.path()).is_empty());
     }
@@ -1025,7 +1224,10 @@ mod tests {
         atomic_write(&path, "one\ntwo\nthree\n").unwrap();
         let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
         let hash = hash_bytes(b"one\ntwo\nthree\n");
-        assert!(atomic_write_if_unchanged(&path, "two\n", Some(mtime), Some(hash), None).unwrap());
+        assert!(
+            atomic_write_if_unchanged_private(&path, "two\n", Some(mtime), Some(hash), None)
+                .unwrap()
+        );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "two\n");
         assert!(tmp_files(dir.path()).is_empty());
     }

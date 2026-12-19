@@ -51,7 +51,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::path::Path;
 
 pub const STATUSES: &[&str] = &["pending", "in_progress", "done", "blocked", "escalated"];
@@ -3309,12 +3309,9 @@ impl Queue {
         // LOCK_RETRY_ATTEMPTS): a second writer errors out after the
         // bounded wait instead of hanging behind the first.
         let lock_path = format!("{path}.lock");
-        // The lock file holds the flock only — it is opened without truncation.
-        let lock_file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(&lock_path)
+        // The lock file holds the flock only: created `0600`,
+        // opened without truncation.
+        let lock_file = crate::atomic::open_lock_file(Path::new(&lock_path))
             .map_err(|e| QueueError(format!("cannot open queue lock file {lock_path}: {e}")))?;
         let mut attempt = 0;
         loop {
@@ -4433,7 +4430,7 @@ impl Queue {
         results: &[(u64, Outcome)],
         now: u64,
     ) -> Result<(), QueueError> {
-        self.save_with_writer(dry_run, results, now, crate::atomic::atomic_write)
+        self.save_with_writer(dry_run, results, now, crate::atomic::atomic_write_private)
     }
 
     fn save_with_writer(
@@ -4457,7 +4454,7 @@ impl Queue {
         }
         // Serialize the merge-plus-write against guarded saves: the
         // CLI's guarded save takes the same guard lock inside
-        // `atomic_write_if_unchanged`, so no CLI write can land
+        // the guarded private atomic write, so no CLI write can land
         // between the merge's disk read and the rename below — the
         // merge always reads the current disk state, and the file it
         // writes is the merged one. The lock is held until the
@@ -4609,7 +4606,7 @@ impl Queue {
         );
         self.outcomes.retain(now_unix());
         let text = self.serialize_for_save()?;
-        let written = crate::atomic::atomic_write_if_unchanged_with_hooks(
+        let written = crate::atomic::atomic_write_if_unchanged_with_hooks_private(
             Path::new(&self.path),
             &text,
             self.loaded_mtime,
@@ -11123,6 +11120,20 @@ mod tests {
         assert_eq!(reader.loaded_reviews.len(), 1);
         assert!(!Path::new(&format!("{path}.lock")).exists());
         fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn queue_open_creates_its_lock_file_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let _queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let lock = dir.path().join("queue.json.lock");
+        assert_eq!(
+            fs::metadata(&lock).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 
     #[test]
