@@ -90,11 +90,6 @@ percent-encoding = "2"
 # userinfo, ports), so the scheme/authority split is the library's
 # job, not string splits. bstr is its input type (`&BStr`); it is
 # already in the tree via gix-url, the direct dependency pins it.
-# Footprint: gix-url depends on the `url` crate directly, so the
-# lock gains 33 crates (gix-* plus the url/idna/ICU stack) — all
-# MIT OR Apache-2.0 / Unicode-3.0, already allowed by deny.toml,
-# and no existing crate version moves. That is the price of git's
-# own URL grammar instead of hand-rolled splits.
 gix-url = "0.41"
 bstr = "1"
 # URL parsing (src/url.rs, src/config.rs, src/http.rs): the
