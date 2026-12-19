@@ -83,7 +83,7 @@
 
 use crate::api::CycleStatus;
 use crate::config::PriorityOverride;
-use crate::daemon::PollSummary;
+use crate::daemon::PollState;
 use crate::filing_diff::Record as ComparisonRecord;
 use crate::observer::BudgetSnapshot;
 use crate::queue::{LastCycleDispatch, QueueEntry};
@@ -105,7 +105,7 @@ use std::collections::BTreeSet;
 /// cannot mask a mismatch as an unreachable daemon. A
 /// repeated `api_version` is a mismatch too: the probe
 /// rejects the duplicate rather than collapsing it last-wins.
-pub const API_VERSION: u32 = 3;
+pub const API_VERSION: u32 = 4;
 
 /// Older UI proxies forward JSON but cannot attest to a worker-control peer check.
 pub const WORKER_CONTROL_HEADER: &str = "Freshcrab-Worker-Control";
@@ -133,9 +133,10 @@ pub struct StateDto {
     pub snapshot: SnapshotDto,
     pub budget: BudgetDto,
     pub cycle: CycleStatus,
-    /// The last cycle's poll summary; `None` before the first
-    /// poll that recorded one.
-    pub poll: Option<PollSummary>,
+    /// The poll state: latest attempt outcome plus the
+    /// retained last success, each timestamped. `None` before
+    /// the first poll attempt.
+    pub poll: Option<PollState>,
     pub config_view: ConfigViewDto,
     pub instances: InstancesDto,
     pub tool_metrics: ToolMetricsDto,
