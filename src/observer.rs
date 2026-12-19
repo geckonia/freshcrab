@@ -2268,7 +2268,7 @@ impl Observer {
     }
 
     /// Persist the ledger atomically (see
-    /// `crate::atomic::atomic_write`). In dry-run the guard records
+    /// private guarded atomic write). In dry-run the guard records
     /// the would-do and
     /// nothing is written. A failed save degrades the observer:
     /// later checks fail closed until the process restarts with a
@@ -2306,7 +2306,7 @@ impl Observer {
         let text = serde_json::to_string_pretty(&self.ledger)
             .map_err(|e| BudgetError(format!("cannot serialize budget ledger: {e}")))?;
         let written_text = format!("{text}\n");
-        let written = crate::atomic::atomic_write_if_unchanged(
+        let written = crate::atomic::atomic_write_if_unchanged_private(
             &self.ledger_path,
             &written_text,
             self.loaded_mtime,

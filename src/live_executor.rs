@@ -18,7 +18,7 @@
 //! env is skipped, never passed empty.
 
 use crate::api_dto::RpmcrabMetricsDto;
-use crate::atomic::atomic_write;
+use crate::atomic::atomic_write_private;
 use crate::config::{AgentBackend, AgentSettings};
 use crate::dry_run::DryRun;
 use crate::handover::{new_run_id_with_prefix, strip_handover_variant_appendices};
@@ -1286,7 +1286,7 @@ impl UpdateExecutor for LiveExecutor {
         std::fs::create_dir_all(&workdir)
             .map_err(|e| format!("cannot create run workdir {}: {e}", workdir.display()))?;
         let brief_text = render_opencode_brief(WORKER_BRIEF_MD, plan, &run_id, &resolved.alias);
-        atomic_write(&workdir.join(BRIEF_FILE), &brief_text)?;
+        atomic_write_private(&workdir.join(BRIEF_FILE), &brief_text)?;
         let context = WorkerContext {
             run_id: run_id.clone(),
             package: plan.package.clone(),
@@ -1306,7 +1306,7 @@ impl UpdateExecutor for LiveExecutor {
         };
         let text = serde_json::to_string_pretty(&context)
             .map_err(|e| format!("cannot serialize worker context for {run_id}: {e}"))?;
-        atomic_write(&workdir.join(CONTEXT_FILE), &text)?;
+        atomic_write_private(&workdir.join(CONTEXT_FILE), &text)?;
         let mut spec = self.build_spec(agent, &run_id, &workdir, &resolved)?;
         // The socket buffers early reports; failed launches never consume a slot.
         let reports = crate::worker_log::bind(&workdir);

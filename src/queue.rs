@@ -4433,7 +4433,7 @@ impl Queue {
         results: &[(u64, Outcome)],
         now: u64,
     ) -> Result<(), QueueError> {
-        self.save_with_writer(dry_run, results, now, crate::atomic::atomic_write)
+        self.save_with_writer(dry_run, results, now, crate::atomic::atomic_write_private)
     }
 
     fn save_with_writer(
@@ -4457,7 +4457,7 @@ impl Queue {
         }
         // Serialize the merge-plus-write against guarded saves: the
         // CLI's guarded save takes the same guard lock inside
-        // `atomic_write_if_unchanged`, so no CLI write can land
+        // the guarded private atomic write, so no CLI write can land
         // between the merge's disk read and the rename below — the
         // merge always reads the current disk state, and the file it
         // writes is the merged one. The lock is held until the
@@ -4609,7 +4609,7 @@ impl Queue {
         );
         self.outcomes.retain(now_unix());
         let text = self.serialize_for_save()?;
-        let written = crate::atomic::atomic_write_if_unchanged_with_hooks(
+        let written = crate::atomic::atomic_write_if_unchanged_with_hooks_private(
             Path::new(&self.path),
             &text,
             self.loaded_mtime,
