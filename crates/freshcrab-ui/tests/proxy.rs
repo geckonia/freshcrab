@@ -438,6 +438,7 @@ fn worker_controls_forward_only_the_worker_protocol() {
         let request = freshcrab::api::read_request(
             &mut wire.as_bytes(),
             std::time::Instant::now() + std::time::Duration::from_secs(5),
+            loopback(),
         )
         .unwrap();
         assert_eq!(server.handle(&request, None).status, 403);
