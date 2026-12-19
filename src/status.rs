@@ -59,6 +59,7 @@ use crate::review_queue::{
     format_cap, format_cap_with, instance_clients, parked_follow_up_intent, today_action_usage,
 };
 use crate::sources::jira::{JiraSource, jira_credentials};
+use crate::sources::redmine::{RedmineSource, redmine_api_key};
 use crate::sources::{ForgeKind, SourceHealth};
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::pull_request::{
@@ -603,6 +604,7 @@ pub fn run_status_on_with_search_deadline(
     out.push_str(&last_cycle_dispatch_section(&data));
     out.push_str(&budget_section(&data));
     out.push_str(&jira_source_section(&data));
+    out.push_str(&redmine_source_section(&data));
     out.push_str(&unknown_items_section(&data));
     Ok(out)
 }
@@ -1388,6 +1390,54 @@ fn render_jira_source_section(config: &Config, credentials: &Option<(String, Str
     out
 }
 
+/// The Redmine source section: the Redmine source health and
+/// the configured assignee user ids, from the loaded config and
+/// the `REDMINE_API_KEY` credential — a config read, never a
+/// poll, so the view stays read-only and a down or unconfigured
+/// Redmine never fails it. The health read is the source's own
+/// (`RedmineSource::health_for`), so the view and the poll
+/// cannot disagree about what counts as configured. The section
+/// renders always, configured or not, like the Jira section: a
+/// missing Redmine reads as its reason, never as a missing
+/// section.
+fn redmine_source_section(data: &StatusData) -> String {
+    render_redmine_source_section(&data.config, &redmine_api_key())
+}
+
+/// The Redmine source section, rendered from the config and the
+/// key directly: the pure shape the tests pin, so no test has
+/// to set environment variables.
+fn render_redmine_source_section(config: &Config, api_key: &Option<String>) -> String {
+    let mut out = String::new();
+    out.push_str("== redmine ==\n");
+    let health =
+        RedmineSource::health_for(&config.redmine_assignees, &config.redmine_base_url, api_key);
+    match health {
+        // "configured", not "up": the health read is a pure
+        // config check that never contacts Redmine, so "up"
+        // would claim a reachability the view never verifies.
+        SourceHealth::Up => out.push_str("health: configured\n"),
+        SourceHealth::Down { reason } => {
+            out.push_str(&format!("health: down ({})\n", strip_newlines(&reason)))
+        }
+        SourceHealth::NotConfigured { reason } => out.push_str(&format!(
+            "health: not configured ({})\n",
+            strip_newlines(&reason)
+        )),
+    }
+    if config.redmine_assignees.is_empty() {
+        out.push_str("assignees: none\n");
+    } else {
+        let ids: Vec<String> = config
+            .redmine_assignees
+            .iter()
+            .map(|id| id.to_string())
+            .collect();
+        out.push_str(&format!("assignees: {}\n", ids.join(", ")));
+    }
+    out
+}
+
 /// The gate verdict for a held filing, judged from the store
 /// alone: the entry's gate stamp names the filing's tree and
 /// carries a GREEN build and a PASS review, and the recorded OCR
@@ -2040,6 +2090,42 @@ mod tests {
     }
 
     #[test]
+    fn redmine_source_section_shows_health_and_assignees_when_configured() {
+        let config = Config {
+            redmine_assignees: vec![7, 9],
+            redmine_base_url: "https://progress.example.org".to_string(),
+            ..Config::default()
+        };
+        let section = render_redmine_source_section(&config, &Some("key".to_string()));
+        assert!(
+            section.contains("== redmine ==\n"),
+            "section was: {section}"
+        );
+        assert!(
+            section.contains("health: configured\n"),
+            "section was: {section}"
+        );
+        assert!(
+            section.contains("assignees: 7, 9\n"),
+            "section was: {section}"
+        );
+    }
+
+    #[test]
+    fn redmine_source_section_names_the_first_missing_piece() {
+        let config = Config::default();
+        let section = render_redmine_source_section(&config, &None);
+        assert!(
+            section.contains("health: not configured (no redmine_assignees configured)\n"),
+            "section was: {section}"
+        );
+        assert!(
+            section.contains("assignees: none\n"),
+            "section was: {section}"
+        );
+    }
+
+    #[test]
     fn jira_source_section_names_the_first_missing_piece() {
         // No search configured: the reason names it, whatever the
         // environment holds — the search check runs before the
@@ -2220,7 +2306,7 @@ mod tests {
             &missing_config_path(),
         )
         .unwrap();
-        // Seventeen lines: the live header, its credential-source
+        // Twenty lines: the live header, its credential-source
         // row (unknown: the missing store names no source), the
         // held-filings, held-forwards, escalated-entries,
         // in-progress, parked, and orphaned sections (all
@@ -2231,10 +2317,12 @@ mod tests {
         // budget warning line (no ledger beside the missing
         // store), the Jira section (header, health, projects —
         // not configured: no Jira selection in the missing
-        // config), and the config warning twice — once for the
+        // config), the Redmine section (header, health,
+        // assignees — not configured likewise), and the config
+        // warning twice — once for the
         // default caps, once for the default budget (no config
         // file, so both sections warn).
-        assert_eq!(view.lines().count(), 17, "view was: {view}");
+        assert_eq!(view.lines().count(), 20, "view was: {view}");
         assert!(
             view.contains("== badalias (https://example.invalidforged): 0 row(s)"),
             "view was: {view}"

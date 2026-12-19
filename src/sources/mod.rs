@@ -23,8 +23,13 @@
 //! HTTP client the same way. Jira is not geectl-covered either,
 //! so its source reads it directly over the shared HTTP client
 //! against `GET/POST /rest/api/3/search/jql`, Basic auth via
-//! `get_auth` — no client crate (see `jira.rs`). An unconfigured
-//! Jira instance reports NotConfigured and polls nothing.
+//! `get_auth` — no client crate (see `jira.rs`). Redmine
+//! (progress.opensuse.org, the instance ruprogress-mcp serves) is
+//! not geectl-covered either, so its source reads it directly over
+//! the shared HTTP client the same way, API key in the
+//! `X-Redmine-API-Key` header (see `redmine.rs`). An unconfigured
+//! Jira or Redmine instance reports NotConfigured and polls
+//! nothing.
 //!
 //! These modules compute and describe; they do not persist. The
 //! daemon core wires polled items into the single queue store
@@ -34,6 +39,7 @@ pub mod bugwarden;
 pub mod github;
 pub mod gitlab;
 pub mod jira;
+pub mod redmine;
 pub mod registry;
 
 use std::collections::HashMap;
@@ -60,6 +66,10 @@ pub enum ForgeKind {
     /// (Jira is not geectl-covered). Direct REST, no client
     /// crate — see `jira.rs`.
     Jira,
+    /// Redmine: polled directly over the shared HTTP client
+    /// (Redmine is not geectl-covered). Direct REST, no client
+    /// crate — see `redmine.rs`.
+    Redmine,
 }
 
 impl ForgeKind {
@@ -67,13 +77,14 @@ impl ForgeKind {
     /// iterates. Hand-maintained — a new variant must be added
     /// here too; nothing enforces it, and an omission silently
     /// narrows `has_handle_prefix`.
-    pub const ALL: [ForgeKind; 6] = [
+    pub const ALL: [ForgeKind; 7] = [
         ForgeKind::Obs,
         ForgeKind::Gitea,
         ForgeKind::GitHub,
         ForgeKind::GitLab,
         ForgeKind::Bugwarden,
         ForgeKind::Jira,
+        ForgeKind::Redmine,
     ];
 
     /// The config spelling (`forges:` in `config.yaml`).
@@ -85,6 +96,7 @@ impl ForgeKind {
             ForgeKind::GitHub => "github",
             ForgeKind::GitLab => "gitlab",
             ForgeKind::Jira => "jira",
+            ForgeKind::Redmine => "redmine",
         }
     }
 
@@ -102,6 +114,7 @@ impl ForgeKind {
             ForgeKind::GitLab => "gitlab:",
             ForgeKind::Bugwarden => "bugzilla:",
             ForgeKind::Jira => "jira:",
+            ForgeKind::Redmine => "redmine:",
         }
     }
 
@@ -126,7 +139,7 @@ impl ForgeKind {
 
     /// True for the forges whose records the terminal sweep retires
     /// when a complete poll did not list them: GitHub, GitLab,
-    /// Bugwarden, and Jira. OBS and Gitea re-check their records
+    /// Bugwarden, Jira, and Redmine. OBS and Gitea re-check their records
     /// through `discover()` instead, so absence from a poll never
     /// retires one. Both the complete-poll filter and the sweep
     /// itself read this one predicate, so the covered set cannot
@@ -134,7 +147,11 @@ impl ForgeKind {
     pub fn is_swept_on_absence(&self) -> bool {
         matches!(
             self,
-            ForgeKind::GitHub | ForgeKind::GitLab | ForgeKind::Bugwarden | ForgeKind::Jira
+            ForgeKind::GitHub
+                | ForgeKind::GitLab
+                | ForgeKind::Bugwarden
+                | ForgeKind::Jira
+                | ForgeKind::Redmine
         )
     }
 
@@ -206,8 +223,9 @@ impl FromStr for ForgeKind {
             "github" => Ok(ForgeKind::GitHub),
             "gitlab" => Ok(ForgeKind::GitLab),
             "jira" => Ok(ForgeKind::Jira),
+            "redmine" => Ok(ForgeKind::Redmine),
             _ => Err(format!(
-                "unknown forge {input:?}: expected one of obs, gitea, bugwarden, github, gitlab, jira"
+                "unknown forge {input:?}: expected one of obs, gitea, bugwarden, github, gitlab, jira, redmine"
             )),
         }
     }
@@ -252,7 +270,7 @@ impl SourceHealth {
 pub enum ItemKind {
     /// A submission: an OBS submit request or a Gitea pull request.
     Submission,
-    /// A bug, polled from Bugzilla or Jira.
+    /// A bug, polled from Bugzilla, Jira, or Redmine.
     Bug,
 }
 
@@ -307,7 +325,8 @@ pub struct SourceCheck {
 
 /// One item a forge source polled. The `handle` is the queue key:
 /// `obs:<instance>:<id>`, `gitea:<instance>:<owner>/<repo>#<number>`,
-/// `bugzilla:<instance>:<id>`, `jira:<instance>:<key>` — one record
+/// `bugzilla:<instance>:<id>`, `jira:<instance>:<key>`,
+/// `redmine:<instance>:<id>` — one record
 /// per ref, keyed by instance, so re-discovery updates the record
 /// in place and never duplicates it. No cross-forge dedup: the same
 /// logical change on two forges is two items, one per forge.
@@ -321,7 +340,8 @@ pub struct SourceItem {
     /// The instance the item was discovered on.
     pub instance: String,
     /// The forge instance base URL the item was polled from, when
-    /// the source carries one (Jira: its `base_url`); empty when
+    /// the source carries one (Jira and Redmine: their
+    /// `base_url`); empty when
     /// the poll carries none. Ingest stamps the record's instance
     /// URL from it, forge-agnostically, instead of re-reading the
     /// config per forge.
@@ -329,17 +349,19 @@ pub struct SourceItem {
     /// The title (request title, bug summary).
     pub title: String,
     /// The creator (OBS) / author login (Gitea) / reporter
-    /// (Bugzilla) / reporter accountId (Jira), when known.
+    /// (Bugzilla) / reporter accountId (Jira) / author user id
+    /// (Redmine), when known.
     pub author: String,
     /// What the item is.
     pub kind: ItemKind,
     /// The forge-native state spelling (`open`, `opened` on
     /// GitLab, `merged`, …), the Bugzilla status (`CONFIRMED`,
-    /// …), or the Jira status category key (`new`,
-    /// `indeterminate`, `done`).
+    /// …), the Jira status category key (`new`,
+    /// `indeterminate`, `done`), or `open` on Redmine.
     pub status: String,
     /// Where the change goes to: `project/package` on OBS,
-    /// `owner/repo` on Gitea, `product/component` on Bugzilla.
+    /// `owner/repo` on Gitea, `product/component` on Bugzilla,
+    /// the project name on Redmine.
     pub target: String,
     /// The logins assigned to the item, when the poll carries them
     /// (GitHub `assignees`); empty when the poll does not carry
@@ -725,7 +747,7 @@ impl PollScope {
 
     /// The concrete per-page cap for a poll: the configured limit,
     /// saturated to `u32::MAX`, or `POLL_LIMIT` when the scope
-    /// names none. The one place the resolution lives; all four
+    /// names none. The one place the resolution lives; all five
     /// REST polls read it, so a saturation or default change
     /// lands once.
     pub fn effective_limit(&self) -> u32 {
@@ -898,6 +920,11 @@ pub fn jira_handle(instance: &str, key: &str) -> String {
     format!("{}{instance}:{key}", ForgeKind::Jira.handle_prefix())
 }
 
+/// The queue handle for a Redmine issue on `instance`.
+pub fn redmine_handle(instance: &str, id: u64) -> String {
+    format!("{}{instance}:{id}", ForgeKind::Redmine.handle_prefix())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -931,6 +958,7 @@ mod tests {
             ("github", ForgeKind::GitHub),
             ("gitlab", ForgeKind::GitLab),
             ("jira", ForgeKind::Jira),
+            ("redmine", ForgeKind::Redmine),
         ] {
             assert_eq!(kind.as_str(), name);
             assert_eq!(name.parse::<ForgeKind>().unwrap(), kind);
@@ -956,6 +984,7 @@ mod tests {
         ));
         assert!(ForgeKind::has_handle_prefix("bugzilla:production:123"));
         assert!(ForgeKind::has_handle_prefix("jira:production:KEY-1"));
+        assert!(ForgeKind::has_handle_prefix("redmine:production:123"));
         assert!(!ForgeKind::has_handle_prefix("unscannable"));
         assert!(!ForgeKind::has_handle_prefix("obsolete:1"));
         assert!(!ForgeKind::has_handle_prefix("production:obs:1"));
@@ -974,6 +1003,7 @@ mod tests {
         assert_eq!(ForgeKind::GitHub.handle_prefix(), "github:");
         assert_eq!(ForgeKind::GitLab.handle_prefix(), "gitlab:");
         assert_eq!(ForgeKind::Jira.handle_prefix(), "jira:");
+        assert_eq!(ForgeKind::Redmine.handle_prefix(), "redmine:");
     }
 
     #[test]
@@ -985,11 +1015,12 @@ mod tests {
     }
 
     #[test]
-    fn swept_on_absence_covers_github_gitlab_bugwarden_and_jira() {
+    fn swept_on_absence_covers_github_gitlab_bugwarden_jira_and_redmine() {
         assert!(ForgeKind::GitHub.is_swept_on_absence());
         assert!(ForgeKind::GitLab.is_swept_on_absence());
         assert!(ForgeKind::Bugwarden.is_swept_on_absence());
         assert!(ForgeKind::Jira.is_swept_on_absence());
+        assert!(ForgeKind::Redmine.is_swept_on_absence());
         assert!(!ForgeKind::Obs.is_swept_on_absence());
         assert!(!ForgeKind::Gitea.is_swept_on_absence());
     }
@@ -1002,6 +1033,7 @@ mod tests {
         assert_eq!(ForgeKind::GitLab.normalize_login("SomeOne"), "someone");
         assert_eq!(ForgeKind::Bugwarden.normalize_login("SomeOne"), "SomeOne");
         assert_eq!(ForgeKind::Jira.normalize_login("SomeOne"), "SomeOne");
+        assert_eq!(ForgeKind::Redmine.normalize_login("SomeOne"), "SomeOne");
         assert_eq!(ForgeKind::GitHub.normalize_login("someone"), "someone");
         assert_eq!(ForgeKind::Obs.normalize_login("someone"), "someone");
         assert!(ForgeKind::GitHub.logins_equal("SomeOne", "someone"));
@@ -1068,6 +1100,10 @@ mod tests {
         assert_eq!(
             jira_handle("jira.opensuse.org", "OBS-123"),
             "jira:jira.opensuse.org:OBS-123"
+        );
+        assert_eq!(
+            redmine_handle("progress.opensuse.org", 12345),
+            "redmine:progress.opensuse.org:12345"
         );
     }
 

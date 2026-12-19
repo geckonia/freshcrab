@@ -30,7 +30,7 @@ published image.
 
 ## Secrets
 
-Create the four podman secrets before the first start. They are
+Create the five podman secrets before the first start. They are
 scoped to the daemon's executor process only (environment of the
 daemon process); no secret is mounted into any worker sandbox.
 
@@ -39,6 +39,7 @@ printf '%s' "$GEECTL_OBS_USERNAME" | podman secret create freshcrab-geectl-obs-u
 printf '%s' "$GEECTL_OBS_PASSWORD" | podman secret create freshcrab-geectl-obs-password -
 printf '%s' "$GEECTL_GITEA_TOKEN" | podman secret create freshcrab-gitea-token -
 printf '%s' "$BUGZILLA_API_KEY" | podman secret create freshcrab-bugzilla-api-key -
+printf '%s' "$REDMINE_API_KEY" | podman secret create freshcrab-redmine-api-key -
 ```
 
 The skill's human-run `secrets` subcommand ("run it yourself,
