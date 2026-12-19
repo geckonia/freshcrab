@@ -28,10 +28,11 @@
 //! credentials: without them the calls fail closed instead of
 //! reading anonymously or reporting an unchecked result.
 //!
-//! The package list comes from geectl's public read, so a project
-//! that is not publicly visible cannot be listed: the sweep fails
-//! instead of reporting an unchecked result. A private home project
-//! is not swept until geectl grows an authenticated listing.
+//! The package list comes from geectl's authenticated read, so a
+//! project that is not publicly visible lists as the credentials
+//! see it and is swept like any other. A project the credentials
+//! cannot see fails the sweep instead of reporting an unchecked
+//! result.
 
 use crate::factory::FACTORY_PROJECT;
 use geectl::auth::Credentials;
@@ -2322,6 +2323,37 @@ mod tests {
             resolve_hygiene_projects(&cfg, &[], Some("bob"), &empty)
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    /// A project that is not publicly visible is swept: the
+    /// package listing is geectl's authenticated read, so the
+    /// listing URL is fetched with credentials, not anonymously.
+    #[test]
+    fn sweep_lists_a_private_project_with_credentials() {
+        let http = crate::http::FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/source/home:bob/_meta",
+                "<project name=\"home:bob\"><title>home:bob</title></project>",
+            )
+            .with(
+                "https://api.opensuse.org/source/home:bob",
+                "<directory name=\"home:bob\"><entry name=\"foo\"/></directory>",
+            )
+            .with(
+                "https://api.opensuse.org/build/home:bob/_result?multibuild=1&locallink=1",
+                "<resultlist state=\"abc\"></resultlist>",
+            );
+        let obs = crate::test_support::test_obs_client_as(&http, "bob");
+        let broken = sweep_long_broken(&obs, "home:bob", &HashSet::new(), 1_700_000_000)
+            .expect("a private project lists and sweeps");
+        assert!(broken.is_empty());
+        assert!(
+            http.authed_gets()
+                .iter()
+                .any(|url| url == "https://api.opensuse.org/source/home:bob"),
+            "the package listing must carry credentials: {:?}",
+            http.authed_gets()
         );
     }
 
