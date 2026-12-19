@@ -1066,8 +1066,10 @@ every submission).
 
 ## Secrets
 
-Credentials live outside the repo. OBS credentials and the
-GitHub and GitLab tokens are injected via environment variables
+Credentials live outside the repo. The OBS and Gitea credentials,
+the GitHub and GitLab tokens, the Bugzilla/Redmine/Jira source
+keys, the webhook URLs and the agent provider key are injected
+via environment variables
 (GitHub Actions secrets in CI, podman secrets in the container). Every run,
 report-only included, needs OBS credentials: since geectl 0.4.0 no anonymous
 OBS client is built, so the Factory and devel-project reads are authenticated
@@ -1096,9 +1098,15 @@ never logged.
   secrets, separate volumes for state, memory, toolstate and scratch,
   restart on failure, and a nightly update timer the operator enables
   deliberately.
-- Forge credentials are delivered process/sidecar-scoped to the
-  deterministic executor only; no secret is mounted into an agent or
-  worker sandbox.
+- Credentials enter the daemon process as its environment. The
+  live executor passes the OBS login/API key (plain names for
+  the default instance, per-instance alias names for any
+  other) and the agent provider key on to worker containers as
+  environment variables; the GitHub/GitLab tokens (plain and
+  per-host names), the Gitea token, the
+  Bugzilla/Redmine/Jira source keys and the webhook URLs stay
+  daemon-only — no forge token passes to a worker. No secret
+  is mounted as a file into an agent or worker sandbox.
 
 ## Web UI
 

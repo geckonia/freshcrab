@@ -1429,9 +1429,10 @@ mod tests {
     fn quadlet_unit_wires_daemon_secrets_and_state_volume() {
         // Every fixed credential name the daemon reads is wired
         // as a podman secret targeting that environment name.
-        // The dynamic names (per-alias, per-host, provider) cannot
-        // be listed in the unit; the README documents the drop-in
-        // that adds them, and the test pins that documentation.
+        // The names the unit cannot list (the OBS API key, the
+        // per-alias, per-host and provider names) are added by
+        // drop-in; the README documents it, and the test pins
+        // that documentation.
         let unit = deployment_file("freshcrab.container");
         let mut secrets: Vec<(&str, &str)> = Vec::new();
         for line in unit.lines() {
@@ -1563,10 +1564,11 @@ mod tests {
 
     #[test]
     fn containerfile_workdir_is_a_writable_state_mount() {
-        // The unit runs ReadOnly, and the state files default to
-        // relative paths (queue.json, budget.json, review_ruleset.json),
-        // so they land in the image WORKDIR: it must be a path the
-        // unit mounts writable, or every state write fails with EROFS.
+        // The unit runs ReadOnly and names the queue store and
+        // review ruleset absolutely; the state beside the queue
+        // file and any relative-path default land in the image
+        // WORKDIR: it must be a path the unit mounts writable, or
+        // every state write fails with EROFS.
         let containerfile = deployment_file("Containerfile");
         // The runtime stage is the last WORKDIR in the file (the
         // build stage has its own).
