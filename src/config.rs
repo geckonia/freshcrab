@@ -2640,6 +2640,12 @@ pub fn set_priority_override(
             "invalid handle {handle:?}: must be non-empty with no whitespace"
         )));
     }
+    // Read before the guard: a missing config (including a
+    // non-UTF-8 name APFS cannot hold) reports as unreadable,
+    // not as a guard-lock failure on a derived sidecar name.
+    // The authoritative text is re-read under the guard.
+    read_editable_config(path)
+        .map_err(|e| ConfigError(format!("cannot read config file {path:?}: {e}")))?;
     let _guard = crate::atomic::guard_lock(path).map_err(ConfigError)?;
     let text = read_editable_config(path)
         .map_err(|e| ConfigError(format!("cannot read config file {path:?}: {e}")))?;
@@ -2697,6 +2703,29 @@ fn require_plain_permissions(file: &fs::File) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Extended attributes of an open file, excluding the POSIX
+/// ACL attributes `require_plain_permissions` already refuses.
+fn extended_attributes(file: &fs::File) -> std::io::Result<Vec<(String, Vec<u8>)>> {
+    let size = rustix::fs::flistxattr_query(file)?;
+    let mut names = vec![0u8; size];
+    let len = rustix::fs::flistxattr(file, &mut names[..])?;
+    names.truncate(len);
+    let mut attributes = Vec::new();
+    for name in names.split(|byte| *byte == 0).filter(|n| !n.is_empty()) {
+        let name = String::from_utf8_lossy(name).into_owned();
+        if name == "system.posix_acl_access" || name == "system.posix_acl_default" {
+            continue;
+        }
+        let size = rustix::fs::fgetxattr_query(file, &name)?;
+        let mut value = vec![0u8; size];
+        let len = rustix::fs::fgetxattr(file, &name, &mut value[..])?;
+        value.truncate(len);
+        attributes.push((name, value));
+    }
+    attributes.sort();
+    Ok(attributes)
+}
+
 /// Caller holds guard_lock from before reading `original` through replacement.
 pub(crate) fn replace_config(
     path: &std::path::Path,
@@ -2733,6 +2762,15 @@ fn replace_config_with(
         file.sync_all()?;
         let current = open_config_file(path, false, false)?;
         require_plain_permissions(&current)?;
+        // The rename drops any extended attribute or MAC label
+        // the replacement does not carry; refuse instead of
+        // silently losing it, as with extended ACLs.
+        if extended_attributes(&current)? != extended_attributes(&file)? {
+            return Err(Error::new(
+                ErrorKind::PermissionDenied,
+                "config replacement cannot preserve extended attributes",
+            ));
+        }
         let identity = |m: &fs::Metadata| (m.dev(), m.ino(), m.mode(), m.nlink(), m.uid(), m.gid());
         if identity(&current.metadata()?) != identity(&meta)
             || std::io::read_to_string(current)? != original
@@ -6178,6 +6216,26 @@ mod tests {
                 .unwrap()
                 .contains("vim:urgent")
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn replace_config_refuses_to_drop_extended_attributes() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::write(&path, "packages: []\n").unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        rustix::fs::fsetxattr(
+            &file,
+            "user.freshcrab_test",
+            b"kept",
+            rustix::fs::XattrFlags::empty(),
+        )
+        .unwrap();
+        drop(file);
+        let err = replace_config(&path, "packages: []\n", "packages: [foo]\n").unwrap_err();
+        assert!(err.to_string().contains("extended attributes"), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "packages: []\n");
     }
 
     #[cfg(target_os = "macos")]
