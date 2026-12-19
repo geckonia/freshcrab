@@ -8231,12 +8231,19 @@ impl Queue {
     /// after its no-entry forward fallback: a decision for a
     /// package with no entry may answer a held forward, so the
     /// prelude errors only when nothing answers.
-    fn decidable_entry(&mut self, package: &str, kind: &str) -> Result<usize, QueueError> {
+    fn decidable_entry(
+        &mut self,
+        package: &str,
+        instance: Option<&str>,
+        kind: &str,
+    ) -> Result<usize, QueueError> {
         let at = self
             .entries
             .iter()
-            .position(|e| e.package == package)
-            .ok_or_else(|| Self::no_entry_error(package, ""))?;
+            .position(|e| {
+                e.package == package && instance.is_none_or(|instance| e.instance == instance)
+            })
+            .ok_or_else(|| Self::no_entry_error(package, instance.unwrap_or_default()))?;
         if self.entries[at].kind == UpdateKind::Hotfix {
             return Err(Self::refuse_hotfix_decision(package, kind));
         }
@@ -8317,6 +8324,20 @@ impl Queue {
         decision: HandoffDecision,
         dry_run: &DryRun,
     ) -> Result<bool, QueueError> {
+        self.record_handoff_decision_for(package, None, decision, dry_run)
+    }
+
+    /// `record_handoff_decision` bound to one entry instance:
+    /// the decision lands on the (package, instance) entry the
+    /// caller named, never the first package match. `None`
+    /// keeps the package-only lookup.
+    pub fn record_handoff_decision_for(
+        &mut self,
+        package: &str,
+        instance: Option<&str>,
+        decision: HandoffDecision,
+        dry_run: &DryRun,
+    ) -> Result<bool, QueueError> {
         // The entry existence, Hotfix kind, and fingerprint checks
         // run before the dry-run gate, so a dry-run decision for a
         // missing, Hotfix, or mismatched entry errors like the live
@@ -8325,13 +8346,16 @@ impl Queue {
         // review record — a forward has no queue entry to
         // decide on — so the forward lookup runs before the entry
         // prelude errors.
-        if !self.entries.iter().any(|e| e.package == package)
+        if !self
+            .entries
+            .iter()
+            .any(|e| e.package == package && instance.is_none_or(|instance| e.instance == instance))
             && let Some(changed) =
-                self.try_record_forward_testing_decision(package, &decision, dry_run)?
+                self.try_record_forward_testing_decision(package, instance, &decision, dry_run)?
         {
             return Ok(changed);
         }
-        let at = self.decidable_entry(package, "handoff")?;
+        let at = self.decidable_entry(package, instance, "handoff")?;
         // Testing-review path: a pending testing-held entry answers
         // a `testing-review` decision for its held filing's tree.
         // The fingerprint must match exactly — a decision for
@@ -8350,7 +8374,7 @@ impl Queue {
                 // before erroring, like the no-decidable-state
                 // tail below.
                 if let Some(changed) =
-                    self.try_record_forward_testing_decision(package, &decision, dry_run)?
+                    self.try_record_forward_testing_decision(package, instance, &decision, dry_run)?
                 {
                     return Ok(changed);
                 }
@@ -8432,9 +8456,9 @@ impl Queue {
                     // review record instead: try the forward
                     // fallback before erroring, like the
                     // no-decidable-state tail below.
-                    if let Some(changed) =
-                        self.try_record_forward_testing_decision(package, &decision, dry_run)?
-                    {
+                    if let Some(changed) = self.try_record_forward_testing_decision(
+                        package, instance, &decision, dry_run,
+                    )? {
                         return Ok(changed);
                     }
                     return Err(Self::fingerprint_mismatch_error(
@@ -8525,7 +8549,7 @@ impl Queue {
         // The entry is in no decidable state: the decision may
         // answer a held forward on a review record.
         if let Some(changed) =
-            self.try_record_forward_testing_decision(package, &decision, dry_run)?
+            self.try_record_forward_testing_decision(package, instance, &decision, dry_run)?
         {
             return Ok(changed);
         }
@@ -8557,14 +8581,17 @@ impl Queue {
     fn try_record_forward_testing_decision(
         &mut self,
         package: &str,
+        instance: Option<&str>,
         decision: &HandoffDecision,
         dry_run: &DryRun,
     ) -> Result<Option<bool>, QueueError> {
-        let Some(i) = self
-            .reviews
-            .iter()
-            .position(|record| record.answers_forward_decision(package, &decision.fingerprint))
-        else {
+        // A named instance binds the fallback too: only that
+        // instance's record answers, never another instance's
+        // forward with a colliding fingerprint.
+        let Some(i) = self.reviews.iter().position(|record| {
+            instance.is_none_or(|instance| record.instance == instance)
+                && record.answers_forward_decision(package, &decision.fingerprint)
+        }) else {
             return Ok(None);
         };
         let reference = self.reviews[i].reference.clone();
@@ -8609,7 +8636,20 @@ impl Queue {
         threshold: Option<u32>,
         dry_run: &DryRun,
     ) -> Result<bool, QueueError> {
-        let at = self.decidable_entry(package, "graduation")?;
+        self.record_graduation_decision_for(package, None, decision, threshold, dry_run)
+    }
+
+    /// `record_graduation_decision` bound to one entry
+    /// instance, like `record_handoff_decision_for`.
+    pub fn record_graduation_decision_for(
+        &mut self,
+        package: &str,
+        instance: Option<&str>,
+        decision: HandoffDecision,
+        threshold: Option<u32>,
+        dry_run: &DryRun,
+    ) -> Result<bool, QueueError> {
+        let at = self.decidable_entry(package, instance, "graduation")?;
         let expected = self.entries[at].testing_graduation_fingerprint();
         if decision.fingerprint != expected {
             return Err(Self::fingerprint_mismatch_error(
@@ -15566,6 +15606,32 @@ mod tests {
                 &live(),
             )
             .unwrap()
+        );
+        assert!(q.reviews()[0].testing_review_approved());
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn record_handoff_decision_for_binds_the_forward_instance() {
+        // A decide naming an instance lands only on that
+        // instance's held forward; another instance's record
+        // with a colliding fingerprint never answers.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        q.reviews_mut().push(held_forward_record());
+        let fingerprint = q.reviews()[0]
+            .testing_review_fingerprint()
+            .expect("held with a snapshot");
+        let decision = || HandoffDecision::new(&fingerprint, "approve", "tom", None, None);
+        assert!(
+            q.record_handoff_decision_for("foo", Some("other"), decision(), &live())
+                .is_err()
+        );
+        assert!(!q.reviews()[0].testing_review_approved());
+        assert!(
+            !q.record_handoff_decision_for("foo", Some("default"), decision(), &live())
+                .unwrap()
         );
         assert!(q.reviews()[0].testing_review_approved());
         drop(q);

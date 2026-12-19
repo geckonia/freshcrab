@@ -273,6 +273,28 @@ pub struct EntryViewDto {
     pub worker_control: Option<WorkerControlDto>,
     pub ocr: OcrViewDto,
     pub comparison: ComparisonViewDto,
+    /// Present only for an escalated entry carrying a handoff:
+    /// the interactive-review binding. `None` exposes no
+    /// decision actions for the entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<DecisionViewDto>,
+}
+
+/// The interactive-review binding for one escalated entry,
+/// computed daemon-side. The raw handoff fingerprint never
+/// crosses the wire — the served record scrubs it when it
+/// carries withheld evidence — so the decision binds by the
+/// fingerprint's SHA-256 hex digest instead: the daemon
+/// resolves the digest back to the current handoff and runs
+/// the same recorder path as a fingerprint decide. Options
+/// and the escalation reason are scrubbed exactly as the
+/// served record scrubs them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecisionViewDto {
+    pub fingerprint_hash: String,
+    pub options: Vec<String>,
+    pub escalation_reason: Option<String>,
+    pub escalated_at: Option<String>,
 }
 
 /// Only the daemon can check eligibility against the unscrubbed spawn.
@@ -539,12 +561,22 @@ pub struct PriorityResponse {
 }
 
 /// `POST /api/decide` request: record a human decision on an
-/// updater entry. The approval-evidence pair travels together;
+/// updater entry. Exactly one of `fingerprint` (the CLI form)
+/// and `fingerprint_hash` (the interactive-review binding,
+/// see `DecisionViewDto`) is present; both or neither is
+/// malformed. The approval-evidence pair travels together;
 /// one without the other is malformed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DecideRequest {
     pub package: String,
-    pub fingerprint: String,
+    /// The entry instance the decision binds to; required
+    /// with `fingerprint_hash`, optional with `fingerprint`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint_hash: Option<String>,
     pub decision: String,
     pub decided_by: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -559,7 +591,13 @@ pub struct DecideRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DecideResponse {
     pub package: String,
-    pub fingerprint: String,
+    /// Echoed only when the request presented the raw
+    /// fingerprint; a hash-bound decide never gets the raw
+    /// fingerprint back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint_hash: Option<String>,
     pub decision: String,
     pub decided_by: String,
     pub outcome: String,
