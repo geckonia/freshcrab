@@ -3,13 +3,14 @@
 # Dependabot's docker ecosystem only tracks FROM image tags, not a
 # git-clone branch (verified against dependabot-core's docker file
 # parser, which only matches ^FROM lines), so it cannot bump the skill
-# tag. This workflow does the equivalent job: weekly, it checks the
-# latest tagged release of openSUSE/openSUSE-packaging-skill and, when
-# a new tag exists, opens a PR updating the tag (and the pinned commit
-# SHA, which the Dockerfile build verifies the clone against) in the
-# Dockerfile and the docs that name it. A PR opened with GITHUB_TOKEN
-# starts no workflows, so the branch is pushed and the PR opened with
-# a fine-grained PAT (secrets.SKILL_TAG_BUMP_PAT): events the PAT
+# tag. The shared pin-bump action does the equivalent job: weekly, it
+# checks the latest tagged release of
+# openSUSE/openSUSE-packaging-skill and, when a new tag exists, opens
+# a PR updating the tag (and the pinned commit SHA, which the
+# Dockerfile build verifies the clone against) in the Dockerfile and
+# the docs that name it. A PR opened with GITHUB_TOKEN starts no
+# workflows, so the branch is pushed and the PR opened with a
+# fine-grained PAT (secrets.SKILL_TAG_BUMP_PAT): events the PAT
 # creates trigger workflows, so the PR goes through the same CI +
 # review gate as any other change. A re-run reuses the branch and PR
 # a previous run left behind.
@@ -35,164 +36,40 @@ jobs:
   bump:
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    env:
-      # The default branch, for the PR base. Never hardcode `main`.
-      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # No persisted credential: the PAT must not sit in
-          # .git/config. The PR step authenticates git with the
-          # PAT itself, only for the push.
+          # .git/config where a third-party action could read it.
           persist-credentials: false
-
-      - name: Check bump token is configured
-        env:
-          BUMP_TOKEN: ${{ secrets.SKILL_TAG_BUMP_PAT }}
-        run: |
-          if [ -z "${BUMP_TOKEN}" ]; then
-            echo "::error::secrets.SKILL_TAG_BUMP_PAT is not set. Create a fine-grained PAT with contents:write and pull-requests:write on ${{ github.repository }} and store it as SKILL_TAG_BUMP_PAT."
-            exit 1
-          fi
-
-      - name: Check latest skill tag
-        id: check
-        timeout-minutes: 5
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          latest=$(gh api repos/openSUSE/openSUSE-packaging-skill/tags --paginate --jq '.[].name' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
-          current=$(grep -oP '^ARG PACKAGING_SKILL_TAG=\K.*' Dockerfile)
-          # Fail loudly when either side is empty: an empty latest (a
-          # failed tag listing) would otherwise compare unequal to the
-          # current tag and open a PR that deletes the tag everywhere.
-          if [ -z "${latest}" ]; then echo "could not determine latest skill tag" >&2; exit 1; fi
-          if [ -z "${current}" ]; then echo "could not determine current skill tag" >&2; exit 1; fi
-          # Resolve the commit the new tag points to (peeling an
-          # annotated tag): the Dockerfile pins the SHA alongside the
-          # tag, and the build verifies the clone matches it.
-          ref_json=$(gh api "repos/openSUSE/openSUSE-packaging-skill/git/refs/tags/${latest}")
-          tag_sha=$(printf '%s' "${ref_json}" | jq -r '.object.sha')
-          tag_type=$(printf '%s' "${ref_json}" | jq -r '.object.type')
-          # The tag object must be a 40-hex SHA: a failed `gh api` call
-          # (or a JSON error body) makes `jq -r` print the literal
-          # string "null", which an empty check would pass.
-          if ! [[ "${tag_sha}" =~ ^[0-9a-f]{40}$ ]]; then echo "could not determine tag object for ${latest} (got: ${tag_sha})" >&2; exit 1; fi
-          if [ "${tag_type}" = "tag" ]; then
-            sha=$(gh api "repos/openSUSE/openSUSE-packaging-skill/git/tags/${tag_sha}" --jq '.object.sha')
-          else
-            sha="${tag_sha}"
-          fi
-          # The SHA must be a 40-hex commit: without this, a "null"
-          # from `jq -r` would be written to GITHUB_OUTPUT and the
-          # workflow would open a PR pinning SHA=null.
-          if ! [[ "${sha}" =~ ^[0-9a-f]{40}$ ]]; then echo "could not determine commit for tag ${latest} (got: ${sha})" >&2; exit 1; fi
-          {
-            echo "latest=${latest}"
-            echo "current=${current}"
-            echo "sha=${sha}"
-          } >> "${GITHUB_OUTPUT}"
-          echo "latest tag: ${latest} (${sha}), current tag: ${current}"
-
-      - name: Open PR for new tag
-        if: steps.check.outputs.latest != steps.check.outputs.current
-        # Worst case is ~20 s of fixed sleeps (pr-list retries 2x10 s)
-        # plus a handful of gh calls. The job timeout is 15 minutes,
-        # so there is room.
-        timeout-minutes: 5
-        env:
-          # gh authenticates with the PAT in this step, so the PR it
-          # opens triggers workflows like any other change.
-          GH_TOKEN: ${{ secrets.SKILL_TAG_BUMP_PAT }}
-        run: |
-          set -euo pipefail
-          # The PR base must never be empty: an empty base opens the
-          # PR against the wrong branch. Fail fast, like the
-          # lockfile workflows' probe guard.
-          if [ -z "${DEFAULT_BRANCH}" ]; then echo "::error::DEFAULT_BRANCH is not set; set it from github.event.repository.default_branch in the job env." >&2; exit 1; fi
-          # Authenticate git with the PAT for this step only (release.yml
-          # precedent): the checkout persisted no credential, so the push
-          # below needs it.
-          gh auth setup-git --hostname github.com
-          latest="${{ steps.check.outputs.latest }}"
-          current="${{ steps.check.outputs.current }}"
-          sha="${{ steps.check.outputs.sha }}"
-          # Re-validate the SHA the check step resolved: never pin a
-          # non-commit value into the Dockerfile.
-          if ! [[ "${sha}" =~ ^[0-9a-f]{40}$ ]]; then echo "refusing to pin non-SHA value: ${sha}" >&2; exit 1; fi
-          branch="skill-tag-bump/${latest}"
-          # Escape dots for the anchored Dockerfile greps below: an
-          # unescaped `.` in the tag would match any character.
-          latest_esc=$(printf '%s' "${latest}" | sed 's/[.[\*^$]/\\&/g')
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          # Idempotency: a previous run may have pushed this branch and
-          # opened the PR. Re-running must reuse that branch and PR, not
-          # die on checkout -b / push / pr create. The branch name carries the
-          # tag, so an existing branch of this name is this bump — but
-          # verify it pins this tag and SHA before trusting it, and leave
-          # it otherwise untouched (a maintainer's fix on the open PR is
-          # never overwritten). Mirrors release.yml's branch/PR reuse.
-          # ls-remote --exit-code: 0 = exists, 2 = absent, anything else
-          # is a real failure that must not read as "absent".
-          rc=0
-          git ls-remote --exit-code --heads origin "${branch}" >/dev/null || rc=$?
-          case "${rc}" in
-            0)
-              echo "branch ${branch} already exists; reusing it"
-              git fetch origin "${branch}"
-              git checkout "${branch}"
-              grep -q "^ARG PACKAGING_SKILL_TAG=${latest_esc}$" Dockerfile || { echo "existing branch ${branch} does not pin tag ${latest}; refusing to reuse it (delete ${branch} to re-create it)" >&2; exit 1; }
-              grep -q "^ARG PACKAGING_SKILL_SHA=${sha}$" Dockerfile || { echo "existing branch ${branch} does not pin SHA ${sha}; refusing to reuse it (delete ${branch} to re-create it)" >&2; exit 1; }
-              grep -F -q "tag ${latest} of openSUSE/openSUSE-packaging-skill" README.md || { echo "existing branch ${branch} does not update the README tag; refusing to reuse it (delete ${branch} to re-create it)" >&2; exit 1; }
-              grep -F -q "tag ${latest} of openSUSE/openSUSE-packaging-skill" docs/runbook.md || { echo "existing branch ${branch} does not update the runbook tag; refusing to reuse it (delete ${branch} to re-create it)" >&2; exit 1; }
-              grep -F -q "(fetched at build time, tag ${latest})" docs/runbook.md || { echo "existing branch ${branch} does not update the runbook skill phrase; refusing to reuse it (delete ${branch} to re-create it)" >&2; exit 1; }
-              ;;
-            2)
-              git checkout -b "${branch}"
-              # Anchor the replacements: the Dockerfile ARG lines only (not
-              # every occurrence of the tag), and the "tag <version>" mention
-              # in the docs (not arbitrary occurrences).
-              current_esc=$(printf '%s' "${current}" | sed 's/[.[\*^$]/\\&/g')
-              sed -i "s/^ARG PACKAGING_SKILL_TAG=${current_esc}$/ARG PACKAGING_SKILL_TAG=${latest}/" Dockerfile
-              sed -i "s/^ARG PACKAGING_SKILL_SHA=[0-9a-f]*$/ARG PACKAGING_SKILL_SHA=${sha}/" Dockerfile
-              # Scope the docs replacements to the two live tag mentions
-              # (the "tag <version> of openSUSE/openSUSE-packaging-skill"
-              # phrase and the "(fetched at build time, tag <version>)"
-              # phrase): a global `s/tag X/tag Y/g` would also rewrite other
-              # mentions of the current tag.
-              sed -i "s|tag ${current_esc} of openSUSE/openSUSE-packaging-skill|tag ${latest} of openSUSE/openSUSE-packaging-skill|g" README.md docs/runbook.md
-              sed -i "s|(fetched at build time, tag ${current_esc})|(fetched at build time, tag ${latest})|" docs/runbook.md
-              grep -q "^ARG PACKAGING_SKILL_TAG=${latest_esc}$" Dockerfile || { echo "tag update failed" >&2; exit 1; }
-              grep -q "^ARG PACKAGING_SKILL_SHA=${sha}$" Dockerfile || { echo "SHA update failed" >&2; exit 1; }
-              grep -F -q "tag ${latest} of openSUSE/openSUSE-packaging-skill" README.md || { echo "README tag update failed" >&2; exit 1; }
-              grep -F -q "tag ${latest} of openSUSE/openSUSE-packaging-skill" docs/runbook.md || { echo "runbook tag update failed" >&2; exit 1; }
-              grep -F -q "(fetched at build time, tag ${latest})" docs/runbook.md || { echo "runbook skill-phrase update failed" >&2; exit 1; }
-              git add Dockerfile README.md docs/runbook.md
-              git commit -m "chore: bump opensuse-packaging-skill to ${latest}"
-              git push origin "${branch}"
-              ;;
-            *) echo "::error::git ls-remote failed (${rc})" >&2; exit 1 ;;
-          esac
-          # Reuse the PR for this branch if one exists, else open it.
-          # --head matches fork PRs by branch name too: only this repo's
-          # own branch may be reused.
-          # The list is a read, so retry it: a transient API error here
-          # must not fail the step (and a failed list must never read
-          # as "no PR exists").
-          pr=""
-          pr_list_ok=""
-          for attempt in 1 2 3; do
-            if pr=$(gh pr list --head "${branch}" --json number,isCrossRepository --jq 'map(select(.isCrossRepository | not)) | .[0].number // empty'); then pr_list_ok=1; break; fi
-            if [ "${attempt}" -lt 3 ]; then echo "pr-list attempt ${attempt} failed; retrying..." >&2; sleep 10; fi
-          done
-          if [ -z "${pr_list_ok}" ]; then echo "failed to list PRs for ${branch} after 3 attempts" >&2; exit 1; fi
-          if [ -z "${pr}" ]; then
-            pr_url=$(gh pr create --base "${DEFAULT_BRANCH}" --title "chore: bump opensuse-packaging-skill to ${latest}" --body "New tagged release ${latest} of openSUSE/openSUSE-packaging-skill.")
-            echo "opened PR: ${pr_url}"
-          else
-            echo "reusing PR #${pr}"
-          fi
-          # The branch was pushed and the PR opened with the PAT, so
-          # the PR triggers the suite like any other change.
+          fetch-depth: 0
+      - uses: geckonia/shared-ci-actions/pin-bump@4d0a0e4103b73cb1abb7954ac7e07ff6bc475bca # v1.4.0
+        with:
+          token: ${{ secrets.SKILL_TAG_BUMP_PAT }}
+          token-name: SKILL_TAG_BUMP_PAT
+          upstream: openSUSE/openSUSE-packaging-skill
+          current-command: grep -oP '^ARG PACKAGING_SKILL_TAG=\K.*' Dockerfile
+          # Anchor the replacements: the Dockerfile ARG lines only
+          # (not every occurrence of the tag), and the "tag <version>"
+          # mentions in the docs (not arbitrary occurrences). LATEST,
+          # CURRENT and SHA arrive in the environment.
+          update-command: |
+            set -euo pipefail
+            latest_esc=$(printf '%s' "$LATEST" | sed 's/[.[\*^$]/\\&/g')
+            current_esc=$(printf '%s' "$CURRENT" | sed 's/[.[\*^$]/\\&/g')
+            sed -i "s/^ARG PACKAGING_SKILL_TAG=${current_esc}$/ARG PACKAGING_SKILL_TAG=${LATEST}/" Dockerfile
+            sed -i "s/^ARG PACKAGING_SKILL_SHA=[0-9a-f]*$/ARG PACKAGING_SKILL_SHA=${SHA}/" Dockerfile
+            sed -i "s|tag ${current_esc} of openSUSE/openSUSE-packaging-skill|tag ${LATEST} of openSUSE/openSUSE-packaging-skill|g" README.md docs/runbook.md
+            sed -i "s|(fetched at build time, tag ${current_esc})|(fetched at build time, tag ${LATEST})|" docs/runbook.md
+            grep -q "^ARG PACKAGING_SKILL_TAG=${latest_esc}$" Dockerfile
+            grep -q "^ARG PACKAGING_SKILL_SHA=${SHA}$" Dockerfile
+            grep -F -q "tag ${LATEST} of openSUSE/openSUSE-packaging-skill" README.md
+            grep -F -q "tag ${LATEST} of openSUSE/openSUSE-packaging-skill" docs/runbook.md
+            grep -F -q "(fetched at build time, tag ${LATEST})" docs/runbook.md
+          paths: |
+            Dockerfile
+            README.md
+            docs/runbook.md
+          branch: skill-tag-bump
+          title: "chore: bump opensuse-packaging-skill to {latest}"
+          body: "New tagged release {latest} of openSUSE/openSUSE-packaging-skill."
