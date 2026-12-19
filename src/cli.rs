@@ -1792,14 +1792,6 @@ mod tests {
         Ok(logical[stage_start..].to_string())
     }
 
-    /// The Containerfile shape as the exact instruction list, in
-    /// order: base images, build command, and the runtime COPY
-    /// lines are pinned with the command directives, so replacing
-    /// the runtime base, copying an external binary over
-    /// `/usr/local/bin/freshcrab`, or dropping a COPY fails here
-    /// instead of shipping under the checked ENTRYPOINT/CMD.
-    /// `ENV`/`VOLUME`/`HEALTHCHECK` are absent from the list, so
-    /// they are rejected wherever they appear.
     /// A `FROM` value with its digest pin validated and
     /// removed: base images are pinned by digest and the pin
     /// is bumped automatically, so the shape check pins the
@@ -1839,6 +1831,14 @@ mod tests {
         }
     }
 
+    /// The Containerfile shape as the exact instruction list, in
+    /// order: base images, build command, and the runtime COPY
+    /// lines are pinned with the command directives, so replacing
+    /// the runtime base, copying an external binary over
+    /// `/usr/local/bin/freshcrab`, or dropping a COPY fails here
+    /// instead of shipping under the checked ENTRYPOINT/CMD.
+    /// `ENV`/`VOLUME`/`HEALTHCHECK` are absent from the list, so
+    /// they are rejected wherever they appear.
     fn check_containerfile_shape(containerfile: &str) -> Result<(), String> {
         // Parser directives (`# syntax=`, `# escape=`, `# check=`)
         // at the very top steer the builder itself — a foreign
@@ -2254,19 +2254,337 @@ mod tests {
         Ok(())
     }
 
+    /// README lines with whether each sits in a fenced code
+    /// block. Fenced lines are executable/documented commands;
+    /// prose outside a fence may still carry a bare command line,
+    /// but an inline-code example there is only an example. A
+    /// fence closes only on the same marker character at least
+    /// as long as the opener, so a nested example fence inside
+    /// a longer outer fence stays example text.
+    fn readme_lines_with_fences(readme: &str) -> Vec<(String, bool)> {
+        let mut fence: Option<(char, usize)> = None;
+        readme_lines(readme)
+            .into_iter()
+            .filter_map(|line| {
+                let trimmed = line.trim_start();
+                let marker = trimmed.chars().next().filter(|c| *c == '`' || *c == '~');
+                if let Some(marker) = marker {
+                    let run = trimmed.chars().take_while(|c| *c == marker).count();
+                    if run >= 3 {
+                        match fence {
+                            None => {
+                                fence = Some((marker, run));
+                                return None;
+                            }
+                            Some((open, len)) if marker == open && run >= len => {
+                                fence = None;
+                                return None;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Some((line, fence.is_some()))
+            })
+            .collect()
+    }
+
+    /// A line outside a fence with its inline-code spans
+    /// removed: an example in backticks provisions and names
+    /// nothing, while a bare command line that merely contains
+    /// a command substitution still counts. Inside a fence the
+    /// line is executable as written.
+    fn executable_readme_text(line: &str, in_fence: bool) -> String {
+        if in_fence {
+            return line.to_string();
+        }
+        let mut out = String::with_capacity(line.len());
+        let mut rest = line;
+        while let Some(open) = rest.find('`') {
+            let run = rest[open..].chars().take_while(|c| *c == '`').count();
+            let ticks = &rest[open..open + run];
+            match rest[open + run..].find(ticks) {
+                Some(close) => {
+                    out.push_str(&rest[..open]);
+                    out.push(' ');
+                    rest = &rest[open + run + close + run..];
+                }
+                None => break,
+            }
+        }
+        out.push_str(rest);
+        out
+    }
+
+    fn is_assignment(token: &str) -> bool {
+        token.split_once('=').is_some_and(|(name, _)| {
+            !name.is_empty()
+                && !name.chars().next().is_some_and(|c| c.is_ascii_digit())
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+    }
+
+    /// Flags of a command prefix, skipped generically: a flag
+    /// token, plus its value when the flag is one that takes
+    /// the next token (`-u user`, `--user root`, combined
+    /// `-Eu root`); `--flag=value` carries its own.
+    fn skip_prefix_flags(tokens: &[String], mut skip: usize) -> usize {
+        const VALUE_FLAGS: [&str; 28] = [
+            "-u",
+            "-g",
+            "-h",
+            "-C",
+            "-T",
+            "-D",
+            "-n",
+            "-a",
+            "-k",
+            "-R",
+            "-o",
+            "-i",
+            "-e",
+            "-L",
+            "--user",
+            "--group",
+            "--host",
+            "--prompt",
+            "--unset",
+            "--adjustment",
+            "--chdir",
+            "--chroot",
+            "--signal",
+            "--log-level",
+            "--connection",
+            "--url",
+            "--identity",
+            "--ssh",
+        ];
+        while let Some(flag) = tokens.get(skip).map(String::as_str) {
+            if flag == "--" {
+                return skip + 1;
+            }
+            if !flag.starts_with('-') || flag == "-" {
+                break;
+            }
+            skip += 1;
+            let takes_value = VALUE_FLAGS.contains(&flag)
+                || (flag.starts_with('-')
+                    && !flag.starts_with("--")
+                    && flag[1..].chars().last().is_some_and(|last| {
+                        VALUE_FLAGS
+                            .iter()
+                            .any(|f| f.len() == 2 && f.ends_with(last))
+                    }));
+            if takes_value && tokens.get(skip).is_some() {
+                skip += 1;
+            }
+        }
+        skip
+    }
+
+    /// One shell segment with common command prefixes removed:
+    /// `command`, `sudo`, `doas`, `pkexec`, `env`, `exec`,
+    /// `builtin`, `time`, `nice`, `nohup`, `timeout`, `eval`,
+    /// a shell `-c`, leading assignments, and negation,
+    /// subshell, group, keyword, list, quote, and prompt
+    /// openers. The command behind them is the command that
+    /// runs; wrappers may be path-qualified.
+    fn strip_command_prefixes(segment: &str) -> Vec<String> {
+        let segment = segment.replace("$(", " ").replace('`', " ");
+        let mut tokens: Vec<String> = segment
+            .split_whitespace()
+            .map(|token| {
+                token
+                    .trim_start_matches(['!', '(', '{', '$', '>', '"', '\''])
+                    .trim_end_matches([')', '}', ';'])
+                    .replace(['\'', '"'], "")
+            })
+            .filter(|token| !token.is_empty() && token != "-")
+            .collect();
+        loop {
+            let Some(first) = tokens.first().cloned() else {
+                return tokens;
+            };
+            let base = first.rsplit('/').next().unwrap_or(&first);
+            let skip = match base {
+                "command" | "builtin" | "exec" | "nohup" | "sudo" | "doas" | "pkexec" | "time"
+                | "nice" | "eval" | "xargs" | "stdbuf" | "setsid" | "runuser" | "systemd-run"
+                | "coproc" => skip_prefix_flags(&tokens, 1),
+                "ssh" | "su" => {
+                    // Flags, then the host/user operand, then the
+                    // command (behind `-c` for `su`).
+                    let mut skip = skip_prefix_flags(&tokens, 1);
+                    if tokens.get(skip).is_some() {
+                        skip += 1;
+                    }
+                    skip_prefix_flags(&tokens, skip)
+                }
+                "env" => {
+                    let mut skip = skip_prefix_flags(&tokens, 1);
+                    while tokens.get(skip).is_some_and(|t| is_assignment(t)) {
+                        skip += 1;
+                    }
+                    skip
+                }
+                "timeout" => {
+                    let skip = skip_prefix_flags(&tokens, 1);
+                    // The duration operand precedes the command.
+                    if tokens.get(skip).is_some() {
+                        skip + 1
+                    } else {
+                        skip
+                    }
+                }
+                "bash" | "sh" | "zsh" => {
+                    let skip = skip_prefix_flags(&tokens, 1);
+                    // `-c` was consumed as a flag; the next token
+                    // starts the command string.
+                    skip
+                }
+                "then" | "do" | "else" | "elif" | "if" | "while" | "until" => 1,
+                _ if first.starts_with(['<', '>'])
+                    || first
+                        .trim_start_matches(|c: char| c.is_ascii_digit())
+                        .starts_with('>') =>
+                {
+                    // A leading redirection, with its target as
+                    // a separate token when it is not attached.
+                    if first.trim_matches(['<', '>', '&']).is_empty()
+                        || first
+                            .trim_start_matches(|c: char| c.is_ascii_digit())
+                            .trim_matches(['<', '>', '&'])
+                            .is_empty()
+                    {
+                        2
+                    } else {
+                        1
+                    }
+                }
+                _ if is_assignment(&first) => 1,
+                _ => return tokens,
+            };
+            if skip == 0 || skip >= tokens.len() {
+                return Vec::new();
+            }
+            tokens.drain(..skip);
+        }
+    }
+
+    /// Shell segments of a line with the operator before each,
+    /// split on `|`, `;`, and `&` outside quotes and escapes,
+    /// so a quoted or escaped mention is one segment and a
+    /// comment ends the line.
+    fn shell_segments(line: &str) -> Vec<(String, Option<char>)> {
+        let mut segments = Vec::new();
+        let mut current = String::new();
+        let mut separator: Option<char> = None;
+        let mut quote: Option<char> = None;
+        let mut escaped = false;
+        for c in line.chars() {
+            if escaped {
+                current.push(c);
+                escaped = false;
+                continue;
+            }
+            match quote {
+                Some(q) => {
+                    current.push(c);
+                    if c == q {
+                        quote = None;
+                    } else if c == '\\' && q == '"' {
+                        escaped = true;
+                    }
+                }
+                None if c == '\\' => {
+                    current.push(c);
+                    escaped = true;
+                }
+                None if c == '\'' || c == '"' => {
+                    quote = Some(c);
+                    current.push(c);
+                }
+                None if c == '#'
+                    && (current.is_empty() || current.ends_with(char::is_whitespace)) =>
+                {
+                    break;
+                }
+                None if matches!(c, '|' | ';' | '&') => {
+                    segments.push((std::mem::take(&mut current), separator));
+                    separator = Some(c);
+                }
+                None => current.push(c),
+            }
+        }
+        segments.push((current, separator));
+        segments
+    }
+
+    /// A README line provisions a secret only when
+    /// `podman secret create` sits in command position: at the
+    /// start of the line or of a shell segment, behind any
+    /// common command prefix and podman's own global flags.
+    /// Naming the command in prose provisions nothing and is
+    /// not drift; an inline-code example in prose is not an
+    /// executable line, and a prose line outside a fence only
+    /// counts when it opens with a command at all. Detection
+    /// ignores quoting (`podman 'secret' create` is the same
+    /// command); the line is already continuation-joined and
+    /// whitespace-collapsed.
+    fn is_provisioning_command(line: &str, in_fence: bool) -> bool {
+        let text = executable_readme_text(line, in_fence);
+        let segments = shell_segments(&text);
+        if !in_fence {
+            // A bare command line opens with a command; a prose
+            // sentence that later names the command does not.
+            let opener = segments
+                .first()
+                .map(|(segment, _)| strip_command_prefixes(segment))
+                .unwrap_or_default();
+            let opens_with_command = opener.first().is_some_and(|first| {
+                let base = first.rsplit('/').next().unwrap_or(first);
+                matches!(
+                    base,
+                    "podman" | "printf" | "echo" | "true" | "false" | "test" | "["
+                ) || strip_command_prefixes(&text)
+                    .first()
+                    .is_some_and(|t| t.rsplit('/').next() == Some("podman"))
+            });
+            // A pipe or `&&`/`||` segment is command position
+            // whatever opened the line (`cat token | podman …`);
+            // only a semicolon can be prose punctuation.
+            let piped_command = segments.iter().skip(1).any(|(segment, separator)| {
+                matches!(separator, Some('|' | '&'))
+                    && strip_command_prefixes(segment)
+                        .first()
+                        .is_some_and(|t| t.rsplit('/').next() == Some("podman"))
+            });
+            if !opens_with_command && !piped_command {
+                return false;
+            }
+        }
+        segments.iter().any(|(segment, _)| {
+            if segment.trim_start().starts_with('#') {
+                return false;
+            }
+            let tokens = strip_command_prefixes(segment);
+            if tokens.first().map(|t| t.rsplit('/').next()) != Some(Some("podman")) {
+                return false;
+            }
+            let rest = skip_prefix_flags(&tokens, 1);
+            tokens.get(rest).map(String::as_str) == Some("secret")
+                && tokens.get(rest + 1).map(String::as_str) == Some("create")
+        })
+    }
+
     /// The README carries no provisioning or drop-in line beyond
     /// the exact expected set: a contradictory extra command is
     /// drift even when every required line remains.
     fn check_readme_no_extra_provisioning(readme: &str) -> Result<(), String> {
-        let lines = readme_lines(readme);
-        // Detection ignores quoting (`podman 'secret' create` is
-        // the same command); comparison uses the normalized line.
+        let lines = readme_lines_with_fences(readme);
         let actual: Vec<&String> = lines
             .iter()
-            .filter(|line| {
-                line.replace(['\'', '"'], "")
-                    .contains("podman secret create")
-            })
+            .filter(|(line, in_fence)| is_provisioning_command(line, *in_fence))
+            .map(|(line, _)| line)
             .collect();
         let expected: Vec<String> = expected_provisioning_lines()
             .iter()
@@ -2279,7 +2597,14 @@ mod tests {
         }
         let drop_ins: Vec<&String> = lines
             .iter()
-            .filter(|line| line.starts_with("Secret="))
+            .filter(|(line, in_fence)| {
+                executable_readme_text(line, *in_fence)
+                    .trim_start()
+                    .trim_start_matches(['-', '>'])
+                    .trim_start()
+                    .starts_with("Secret=")
+            })
+            .map(|(line, _)| line)
             .collect();
         let expected_drop_ins: Vec<String> = expected_drop_ins()
             .iter()
@@ -2292,7 +2617,14 @@ mod tests {
         }
         let environment: Vec<&String> = lines
             .iter()
-            .filter(|line| line.starts_with("Environment="))
+            .filter(|(line, in_fence)| {
+                executable_readme_text(line, *in_fence)
+                    .trim_start()
+                    .trim_start_matches(['-', '>'])
+                    .trim_start()
+                    .starts_with("Environment=")
+            })
+            .map(|(line, _)| line)
             .collect();
         if environment != ["Environment=XDG_CONFIG_HOME=/etc/freshcrab"] {
             return Err(format!(
@@ -2718,6 +3050,53 @@ mod tests {
             check_readme_no_extra_provisioning(&mutated).is_err(),
             "extra README provisioning command accepted"
         );
+
+        // A prose mention of the command provisions nothing: only
+        // `podman secret create` in command position counts, so
+        // naming it in a sentence is not an extra command. An
+        // actual extra command still drifts in bare, chained, and
+        // quoted spellings.
+        let prose = format!(
+            "{readme}\nThe `podman secret create` commands above provision each \
+             secret; run podman secret create only as shown.\n"
+        );
+        check_readme_no_extra_provisioning(&prose).unwrap();
+        // An inline-code pipeline in prose is an example, not an
+        // executable line; the same pipeline in a fenced block is.
+        let inline = format!(
+            "{readme}\nFor example `printf x | podman secret create NAME -`              creates one, and `Secret=evil,type=env,target=EVIL` names it.\n"
+        );
+        check_readme_no_extra_provisioning(&inline).unwrap();
+        let prose =
+            format!("{readme}\nSecrets first; podman secret create is then run for each.\n");
+        check_readme_no_extra_provisioning(&prose).unwrap();
+        for extra in [
+            "podman secret create evil -\n",
+            "true && podman secret create evil -\n",
+            "podman 'secret' create evil -\n",
+            "command podman secret create evil -\n",
+            "sudo podman secret create evil -\n",
+            "sudo -E env FOO=bar command podman secret create evil -\n",
+            "printf '%s' \"evil\" | sudo podman secret create evil -\n",
+            "```sh\ncommand podman secret create evil -\n```\n",
+            "(podman secret create evil -)\n",
+            "! podman secret create evil -\n",
+            "- sudo -Eu root podman --remote secret create evil -\n",
+            "timeout 10 podman secret create evil -\n",
+            "printf '%s' `cat x` | podman secret create evil -\n",
+            "Secret=evil,type=env,target=EVIL`\n",
+            "cat token | podman secret create evil -\n",
+            "command -p podman secret create evil -\n",
+            "podman --connection prod secret create evil -\n",
+            "if podman secret create evil -; then true; fi\n",
+            "- Secret=evil,type=env,target=EVIL\n",
+        ] {
+            let mutated = format!("{readme}{extra}");
+            assert!(
+                check_readme_no_extra_provisioning(&mutated).is_err(),
+                "extra README provisioning command accepted: {extra}"
+            );
+        }
 
         // Removing either FROM digest pin entirely is drift: the
         // shape expectations are digest-free, so an unpinned FROM
