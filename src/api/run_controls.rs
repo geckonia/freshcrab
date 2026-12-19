@@ -86,7 +86,10 @@ fn validate(request: &HttpRequest, remote: Option<SocketAddr>) -> Result<RunRequ
     if request.method != "POST" {
         return Err(Response::method_not_allowed_post(true));
     }
-    if !mutation_authorized(remote) {
+    // Worker-control is loopback-only: no bearer token opens
+    // it, and a presented header fails closed rather than
+    // being laundered by a loopback proxy hop.
+    if mutation_authorized(remote, request.authorization.as_deref(), None).is_none() {
         return Err(Response::forbidden(true));
     }
     if !is_json_content_type(request.content_type.as_deref()) {

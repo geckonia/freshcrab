@@ -56,7 +56,12 @@ fn post(
         return Response::method_not_allowed_post(true);
     }
     // A loopback connection alone does not establish that the UI checked its caller.
-    if !mutation_authorized(remote) || !request.update_check_v1 {
+    // Update-check is loopback-only: no bearer token opens it,
+    // and a presented header fails closed rather than being
+    // laundered by a loopback proxy hop.
+    if mutation_authorized(remote, request.authorization.as_deref(), None).is_none()
+        || !request.update_check_v1
+    {
         return Response::forbidden(true);
     }
     if !is_json_content_type(request.content_type.as_deref()) {
@@ -225,6 +230,7 @@ mod tests {
             "Freshcrab-Update-Check: v2\r\n",
             "Freshcrab-Update-Check: v1\r\nfreshcrab-update-check: v1\r\n",
             "Freshcrab-Update-Check: v1\r\nOrigin: https://other.example\r\n",
+            "Freshcrab-Update-Check: v1\r\nAuthorization: Bearer 0123456789abcdef0123456789abcdef\r\n",
         ] {
             assert_eq!(send_with(BODY, local, headers).status, 403, "{headers:?}");
         }

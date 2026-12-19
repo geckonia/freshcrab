@@ -17,14 +17,18 @@
 //! (`POST /api/priority`, `/api/decide`, `/api/review-decide`,
 //! `/api/update-check`, `/api/item/cancel`, `/api/item/retry`,
 //! `/api/scope/preview`, `/api/scope/apply`)
-
-//! with their loopback-only peer rule, `application/json`
+//! with their peer rules (loopback-or-bearer-token for
+//! priority/decide/review-decide, loopback-only for
+//! update-check, worker-control and scope), `application/json`
 //! requirement, audit lines, and 503 while a cycle holds the
-//! queue lock. Every mutation parse rejects a browser `Origin`
-//! that is not this loopback UI and any `Sec-Fetch-Site` other
-//! than `same-origin`; a client with no `Origin` (the CLI, the
-//! UI proxy hop) passes that gate and still faces the loopback
-//! peer rule. Browser reads from a loopback peer face the same
+//! queue lock. Every mutation parse rejects any
+//! `Sec-Fetch-Site` other than `same-origin` and a browser
+//! `Origin` that is not the UI's own: a loopback peer must
+//! name this loopback UI, a non-loopback token mutation must
+//! be same-origin (`Origin` matching `Host`), and scope
+//! additionally requires a local `Host`. A client with no
+//! `Origin` (the CLI, the UI proxy hop) passes that gate and
+//! still faces the peer/token rule. Browser reads from a loopback peer face the same
 //! origin rule, so a DNS-rebound site cannot read state through
 //! the victim's browser; reads from a non-loopback peer keep the
 //! documented unauthenticated LAN/bridge behaviour. The
@@ -282,6 +286,10 @@ pub struct ApiState {
     /// The daemon's metrics store, shared with the cycle: the
     /// publish path reads the retained rpmcrab sum from it.
     pub metrics: Arc<Metrics>,
+    /// The configured mutation token (`FRESHCRAB_API_TOKEN`
+    /// at daemon startup), or `None` for loopback-only
+    /// mutations. Never served, never logged.
+    pub mutation_token: Option<String>,
 }
 
 impl ApiState {
@@ -811,6 +819,10 @@ pub struct HttpRequest {
     /// edge.
     pub content_type: Option<String>,
     pub update_check_v1: bool,
+    /// The `Authorization` header value, if one was sent
+    /// (trimmed). Mutations read it for the bearer-token rule;
+    /// the value is never logged.
+    pub authorization: Option<String>,
 }
 
 /// Why a request could not be parsed: malformed (a bad request
@@ -988,6 +1000,7 @@ fn read_request_at<R: Read>(
         content_type,
         update_check_v1,
         scope_protocol,
+        authorization,
     } = parse_head(&head[..head_end], daemon, peer)?;
 
     if content_length > MAX_BODY_BYTES {
@@ -1021,6 +1034,7 @@ fn read_request_at<R: Read>(
             body,
             content_type,
             update_check_v1,
+            authorization,
         },
         scope_protocol,
     ))
@@ -1033,6 +1047,7 @@ struct RequestHead {
     content_type: Option<String>,
     update_check_v1: bool,
     scope_protocol: bool,
+    authorization: Option<String>,
 }
 
 #[cfg(test)]
@@ -1185,6 +1200,7 @@ fn parse_head(
     let read = matches!(method, "GET" | "HEAD");
     let gated = mutation || worker_control || read || scope_post;
     let mut protocol = None;
+    let mut authorization: Option<String> = None;
     let (mut host, mut origin, mut site) = (None, None, None);
     for line in lines {
         if line.is_empty() && !gated {
@@ -1220,6 +1236,11 @@ fn parse_head(
                 return Err(ParseError::Malformed(Some(target.to_string())));
             }
             content_type = Some(value.trim().to_string());
+        } else if name.eq_ignore_ascii_case("authorization") {
+            if authorization.is_some() {
+                return Err(ParseError::Malformed(Some(target.to_string())));
+            }
+            authorization = Some(value.trim().to_string());
         } else if update_check && name.eq_ignore_ascii_case("Freshcrab-Update-Check") {
             if update_check_v1 || value.trim_matches([' ', '\t']) != "v1" {
                 return Err(ParseError::Forbidden);
@@ -1256,9 +1277,24 @@ fn parse_head(
             && site.is_none_or(|value| matches!(value, "same-origin" | "none"))
             && origin.is_none_or(|o| o.strip_prefix("http://") == host)
     } else if scope_post {
+        // Scope is loopback-only: no bearer token opens it, so
+        // it never takes the token mutation origin allowance.
         local_host(host) && local_origin(host, origin, site)
-    } else if mutation || worker_control {
+    } else if worker_control || update_check {
         local_origin(host, origin, site)
+    } else if mutation {
+        // A token-authorized mutation from a non-loopback
+        // browser carries that UI's own origin (origin ==
+        // host, same-origin fetch); the bearer check still
+        // decides. A loopback peer keeps the loopback-UI
+        // origin rule, so a DNS-rebound site cannot ride the
+        // no-token loopback path.
+        local_origin(host, origin, site)
+            || (peer.is_some_and(|addr| !addr.ip().is_loopback())
+                && site.is_none_or(|value| value == "same-origin")
+                && origin.is_some_and(|origin| {
+                    host.is_some_and(|host| origin.strip_prefix("http://") == Some(host))
+                }))
     } else if read {
         read_origin_allowed(host, origin, site, peer)
     } else {
@@ -1286,6 +1322,7 @@ fn parse_head(
         content_type,
         update_check_v1,
         scope_protocol: scope_protocol == Some("1"),
+        authorization,
     })
 }
 
@@ -1491,8 +1528,7 @@ impl Response {
         )
     }
 
-    /// A 403 for a mutation refused by the auth rule: loopback
-    /// only, nothing else.
+    /// A 403 for a mutation refused by the auth rule.
     pub fn forbidden(json: bool) -> Self {
         Self::error(
             403,
@@ -1555,12 +1591,135 @@ fn respond<W: Write>(writer: &mut W, response: &Response) {
     let _ = writer.flush();
 }
 
-/// Whether a mutation request is authorized (§2.7): loopback
-/// only. There is no token: a non-loopback peer is refused
-/// whatever it presents, and an unknown peer (None) counts as
-/// non-loopback.
-pub fn mutation_authorized(remote: Option<SocketAddr>) -> bool {
-    remote.is_some_and(|addr| addr.ip().is_loopback())
+/// How a mutation was authorized, for the audit line. The
+/// token value itself is never logged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MutationAuth {
+    Loopback,
+    Token,
+}
+
+impl MutationAuth {
+    pub fn label(self) -> &'static str {
+        match self {
+            MutationAuth::Loopback => "loopback",
+            MutationAuth::Token => "token",
+        }
+    }
+}
+
+/// The bearer token an `Authorization` header carries, if it is
+/// exactly `Bearer <token>` with a plausible token shape. Any
+/// other shape is no token, never a guess.
+pub fn bearer_token(authorization: Option<&str>) -> Option<&str> {
+    let value = authorization?;
+    let (scheme, token) = value.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer")
+        || token.is_empty()
+        || token.chars().count() > 512
+        || token.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    Some(token)
+}
+
+/// Whether a configured mutation token is acceptable: at least
+/// 32 characters, no whitespace or control characters. A weak
+/// or malformed configured token fails startup, never silently
+/// authorizes.
+pub fn valid_mutation_token(token: &str) -> bool {
+    (32..=512).contains(&token.chars().count())
+        && !token.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// The mutation token from the environment:
+/// `FRESHCRAB_API_TOKEN`, or `FRESHCRAB_API_TOKEN_FILE` naming
+/// a file whose trimmed contents are the token. Both set, an
+/// unreadable file, or an invalid token is an error — the
+/// daemon fails closed at startup rather than serving
+/// mutations under a token the operator did not intend.
+pub fn mutation_token_from_env() -> Result<Option<String>, String> {
+    let direct = env_string("FRESHCRAB_API_TOKEN")?;
+    let file = env_string("FRESHCRAB_API_TOKEN_FILE")?;
+    mutation_token_from(direct.as_deref(), file.as_deref())
+}
+
+/// One environment variable as a string: unset is `None`, a
+/// set-but-non-UTF-8 value is an error, never silently unset.
+fn env_string(name: &str) -> Result<Option<String>, String> {
+    match std::env::var(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(format!("{name} is not valid UTF-8")),
+    }
+}
+
+fn mutation_token_from(direct: Option<&str>, file: Option<&str>) -> Result<Option<String>, String> {
+    let token = match (direct, file) {
+        (Some(_), Some(_)) => {
+            return Err(
+                "FRESHCRAB_API_TOKEN and FRESHCRAB_API_TOKEN_FILE are both set".to_string(),
+            );
+        }
+        (Some(token), None) => Some(token.to_string()),
+        (None, Some(path)) => Some(
+            std::fs::read_to_string(path)
+                .map_err(|e| format!("cannot read FRESHCRAB_API_TOKEN_FILE: {e}"))?
+                .trim()
+                .to_string(),
+        ),
+        (None, None) => None,
+    };
+    match token {
+        Some(token) if valid_mutation_token(&token) => Ok(Some(token)),
+        Some(_) => Err("mutation token must be 32-512 characters with no whitespace".to_string()),
+        None => Ok(None),
+    }
+}
+
+/// Constant-time token equality over SHA-256 digests, so the
+/// comparison leaks neither length nor prefix.
+fn token_matches(presented: &str, configured: &str) -> bool {
+    use sha2::{Digest, Sha256};
+    let presented = Sha256::digest(presented.as_bytes());
+    let configured = Sha256::digest(configured.as_bytes());
+    presented
+        .iter()
+        .zip(configured.iter())
+        .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+        == 0
+}
+
+/// Whether a mutation request is authorized. A presented
+/// `Authorization` header must validate against the configured
+/// mutation token even on a loopback peer: the UI forwards a
+/// remote browser's header over its own loopback hop, so
+/// loopback must never launder a wrong token — or any token
+/// when none is configured. Without a presented header, a
+/// loopback peer authorizes and every other peer (unknown
+/// included) is refused. Fail-closed on every other shape.
+pub fn mutation_authorized(
+    remote: Option<SocketAddr>,
+    authorization: Option<&str>,
+    configured_token: Option<&str>,
+) -> Option<MutationAuth> {
+    if authorization.is_some() {
+        let presented = bearer_token(authorization)?;
+        let configured = configured_token?;
+        return token_matches(presented, configured).then_some(MutationAuth::Token);
+    }
+    remote
+        .is_some_and(|addr| addr.ip().is_loopback())
+        .then_some(MutationAuth::Loopback)
+}
+
+/// Whether a mutation may pass the UI edge: a loopback peer,
+/// or a well-formed bearer header for the daemon to validate.
+/// The UI holds no credential, so it cannot validate the token
+/// itself; it forwards it transiently and the daemon decides.
+pub fn mutation_edge_authorized(remote: Option<SocketAddr>, authorization: Option<&str>) -> bool {
+    remote.is_some_and(|addr| addr.ip().is_loopback()) || bearer_token(authorization).is_some()
 }
 
 /// Parse the priority body: `{"handle": ..., "priority": ...}`
@@ -1618,7 +1777,8 @@ fn priority_default_for(
 /// {handle, priority}` stores a priority override through the
 /// same `config::set_priority_override` the CLI uses — one path,
 /// not two. Auth (§2.7) runs before the body is parsed: loopback
-/// only, else 403 + log. After auth, a POST whose
+/// without a presented header, or the configured bearer token,
+/// else 403 + log. After auth, a POST whose
 /// `Content-Type` is not `application/json` is refused with 415,
 /// before the body is parsed: a cross-origin text/plain body can
 /// never land the mutation. The handle is looked up against the
@@ -1641,14 +1801,18 @@ fn handle_priority(
     config: &Config,
     config_path: &str,
     remote: Option<SocketAddr>,
+    mutation_token: Option<&str>,
 ) -> Response {
     let remote_str = remote
         .map(|addr| addr.to_string())
         .unwrap_or_else(|| "unknown".to_string());
-    if !mutation_authorized(remote) {
-        eprintln!("freshcrab-api: refused priority mutation from {remote_str} (not loopback)");
+    let Some(auth) = mutation_authorized(remote, request.authorization.as_deref(), mutation_token)
+    else {
+        eprintln!(
+            "freshcrab-api: refused priority mutation from {remote_str} (not loopback, no valid token)"
+        );
         return Response::forbidden(true);
-    }
+    };
     if !is_json_content_type(request.content_type.as_deref()) {
         eprintln!(
             "freshcrab-api: refused priority mutation from {remote_str} (content type is not application/json)"
@@ -1717,9 +1881,10 @@ fn handle_priority(
         body["warning"] = serde_json::json!("no current item matches this handle");
     }
     eprintln!(
-        "freshcrab-api: priority {}: {old} -> {} from {remote_str}{}",
+        "freshcrab-api: priority {}: {old} -> {} from {remote_str} via {}{}",
         sanitize_for_log(&handle),
         stored.as_str(),
+        auth.label(),
         if unknown {
             " (unknown handle: no current item matches)"
         } else {
@@ -1827,14 +1992,18 @@ fn handle_decide(
     config: &Config,
     dry_run_override: Option<bool>,
     remote: Option<SocketAddr>,
+    mutation_token: Option<&str>,
 ) -> Response {
     let remote_str = remote
         .map(|addr| addr.to_string())
         .unwrap_or_else(|| "unknown".to_string());
-    if !mutation_authorized(remote) {
-        eprintln!("freshcrab-api: refused decide mutation from {remote_str} (not loopback)");
+    let Some(auth) = mutation_authorized(remote, request.authorization.as_deref(), mutation_token)
+    else {
+        eprintln!(
+            "freshcrab-api: refused decide mutation from {remote_str} (not loopback, no valid token)"
+        );
         return Response::forbidden(true);
-    }
+    };
     if !is_json_content_type(request.content_type.as_deref()) {
         eprintln!(
             "freshcrab-api: refused decide mutation from {remote_str} (content type is not application/json)"
@@ -1977,9 +2146,10 @@ fn handle_decide(
     }
     let recorded = !dry_run.enabled();
     eprintln!(
-        "freshcrab-api: decide {}: {} ({outcome}) from {remote_str}{}",
+        "freshcrab-api: decide {}: {} ({outcome}) from {remote_str} via {}{}",
         sanitize_for_log(&body.package),
         sanitize_for_log(&body.decision),
+        auth.label(),
         if recorded {
             ""
         } else {
@@ -2038,14 +2208,18 @@ fn handle_review_decide(
     config: &Config,
     dry_run_override: Option<bool>,
     remote: Option<SocketAddr>,
+    mutation_token: Option<&str>,
 ) -> Response {
     let remote_str = remote
         .map(|addr| addr.to_string())
         .unwrap_or_else(|| "unknown".to_string());
-    if !mutation_authorized(remote) {
-        eprintln!("freshcrab-api: refused review-decide mutation from {remote_str} (not loopback)");
+    let Some(auth) = mutation_authorized(remote, request.authorization.as_deref(), mutation_token)
+    else {
+        eprintln!(
+            "freshcrab-api: refused review-decide mutation from {remote_str} (not loopback, no valid token)"
+        );
         return Response::forbidden(true);
-    }
+    };
     if !is_json_content_type(request.content_type.as_deref()) {
         eprintln!(
             "freshcrab-api: refused review-decide mutation from {remote_str} (content type is not application/json)"
@@ -2091,10 +2265,11 @@ fn handle_review_decide(
             return Response::not_found(true);
         }
         eprintln!(
-            "freshcrab-api: review-decide {} on {}: {} (would-record, dry-run: not recorded) from {remote_str}",
+            "freshcrab-api: review-decide {} on {}: {} (would-record, dry-run: not recorded) from {remote_str} via {}",
             sanitize_for_log(&reference),
             sanitize_for_log(&instance),
-            sanitize_for_log(&decision)
+            sanitize_for_log(&decision),
+            auth.label()
         );
         return Response::json(&serde_json::json!({
             "instance": instance,
@@ -2128,10 +2303,11 @@ fn handle_review_decide(
             }
             refresh_published_snapshot(published, &locked);
             eprintln!(
-                "freshcrab-api: review-decide {} on {}: {} (recorded) from {remote_str}",
+                "freshcrab-api: review-decide {} on {}: {} (recorded) from {remote_str} via {}",
                 sanitize_for_log(&reference),
                 sanitize_for_log(&instance),
-                sanitize_for_log(&decision)
+                sanitize_for_log(&decision),
+                auth.label()
             );
             Response::json(&serde_json::json!({
                 "instance": instance,
@@ -3852,6 +4028,7 @@ fn route_connection(
         &state.published,
         state.dry_run_override,
         stream.peer_addr().ok(),
+        state.mutation_token.as_deref(),
     ))
 }
 
@@ -3977,6 +4154,7 @@ pub fn state_dto(
     config_error: Option<&str>,
     scan_cache: &mut ScanCache,
     dry_run_override: Option<bool>,
+    mutation_token_configured: bool,
 ) -> StateDto {
     let snapshot = &dashboard.snapshot;
     let instances = match scan_cache.current() {
@@ -4039,6 +4217,7 @@ pub fn state_dto(
         instances,
         tool_metrics: dashboard.tool_metrics.clone(),
         efficiency_metrics: dashboard.efficiency_metrics.clone(),
+        mutation_token_configured,
     }
 }
 
@@ -4058,6 +4237,7 @@ pub fn route_api(
     published: &ArcSwap<PublishedState>,
     dry_run_override: Option<bool>,
     remote: Option<SocketAddr>,
+    mutation_token: Option<&str>,
 ) -> Response {
     if request.path == update_check::PATH {
         return update_check::handle(
@@ -4104,19 +4284,43 @@ pub fn route_api(
         if request.method != "POST" {
             return Response::method_not_allowed_post(true);
         }
-        return handle_priority(request, snapshot, queue, config, config_path, remote);
+        return handle_priority(
+            request,
+            snapshot,
+            queue,
+            config,
+            config_path,
+            remote,
+            mutation_token,
+        );
     }
     if request.path == "/api/decide" {
         if request.method != "POST" {
             return Response::method_not_allowed_post(true);
         }
-        return handle_decide(request, queue, published, config, dry_run_override, remote);
+        return handle_decide(
+            request,
+            queue,
+            published,
+            config,
+            dry_run_override,
+            remote,
+            mutation_token,
+        );
     }
     if request.path == "/api/review-decide" {
         if request.method != "POST" {
             return Response::method_not_allowed_post(true);
         }
-        return handle_review_decide(request, queue, published, config, dry_run_override, remote);
+        return handle_review_decide(
+            request,
+            queue,
+            published,
+            config,
+            dry_run_override,
+            remote,
+            mutation_token,
+        );
     }
     if request.method != "GET" {
         return Response::method_not_allowed(true);
@@ -4129,6 +4333,7 @@ pub fn route_api(
                 config_error,
                 scan_cache,
                 dry_run_override,
+                mutation_token.is_some(),
             );
             if request
                 .query
@@ -4243,6 +4448,7 @@ mod tests {
             published,
             dry_run_override,
             remote,
+            None,
         )
     }
 
@@ -4559,6 +4765,7 @@ mod tests {
         };
         HttpRequest {
             update_check_v1: false,
+            authorization: None,
             method: "GET".to_string(),
             path: path.to_string(),
             query: parse_query(query),
@@ -4573,6 +4780,7 @@ mod tests {
     fn post_priority(body: &str) -> HttpRequest {
         HttpRequest {
             update_check_v1: false,
+            authorization: None,
             method: "POST".to_string(),
             path: "/api/priority".to_string(),
             query: Vec::new(),
@@ -4586,6 +4794,7 @@ mod tests {
     fn post_priority_content_type(body: &str, content_type: Option<&str>) -> HttpRequest {
         HttpRequest {
             update_check_v1: false,
+            authorization: None,
             method: "POST".to_string(),
             path: "/api/priority".to_string(),
             query: Vec::new(),
@@ -4829,6 +5038,7 @@ mod tests {
             config_path: "config.yaml".to_string(),
             dry_run_override: None,
             metrics: Arc::new(crate::metrics::Metrics::new()),
+            mutation_token: None,
         });
         assert!(state.read_published().is_none());
         state.metrics.begin_cycle();
@@ -6141,6 +6351,7 @@ mod tests {
     fn post_decide(path: &str, body: &str) -> HttpRequest {
         HttpRequest {
             update_check_v1: false,
+            authorization: None,
             method: "POST".to_string(),
             path: path.to_string(),
             query: Vec::new(),
@@ -6154,6 +6365,7 @@ mod tests {
     fn post_decide_content_type(path: &str, body: &str, content_type: Option<&str>) -> HttpRequest {
         HttpRequest {
             update_check_v1: false,
+            authorization: None,
             method: "POST".to_string(),
             path: path.to_string(),
             query: Vec::new(),
@@ -6961,6 +7173,7 @@ mod tests {
             config_path: "config.yaml".to_string(),
             dry_run_override: None,
             metrics: Arc::new(crate::metrics::Metrics::new()),
+            mutation_token: None,
         });
         {
             let queue_guard = state.queue.lock().unwrap();
@@ -7222,6 +7435,7 @@ mod tests {
         let get = route_decide_published_test(
             &HttpRequest {
                 update_check_v1: false,
+                authorization: None,
                 method: "GET".to_string(),
                 path: "/api/queue".to_string(),
                 query: Vec::new(),
@@ -7268,6 +7482,7 @@ mod tests {
         let get = route_decide_published_test(
             &HttpRequest {
                 update_check_v1: false,
+                authorization: None,
                 method: "GET".to_string(),
                 path: "/api/queue".to_string(),
                 query: Vec::new(),
@@ -7494,6 +7709,7 @@ mod tests {
         let get = route_decide_published_test(
             &HttpRequest {
                 update_check_v1: false,
+                authorization: None,
                 method: "GET".to_string(),
                 path: "/api/queue".to_string(),
                 query: Vec::new(),
@@ -7560,6 +7776,7 @@ mod tests {
         let get = route_decide_published_test(
             &HttpRequest {
                 update_check_v1: false,
+                authorization: None,
                 method: "GET".to_string(),
                 path: "/api/queue".to_string(),
                 query: Vec::new(),
@@ -7722,6 +7939,7 @@ mod tests {
             config_path: "config.yaml".to_string(),
             dry_run_override: None,
             metrics: Arc::new(crate::metrics::Metrics::new()),
+            mutation_token: None,
         };
         let _tick = crate::observer::PinnedEpochTick::arm(2);
         {
@@ -7943,11 +8161,11 @@ mod tests {
 
     #[test]
     fn review_decide_auth_refuses_a_remote_client() {
-        // The third mutation handler has the same loopback-only
-        // rule: a bearer <redacted> from a remote peer is refused
-        // like any other non-loopback request. The header arrives
-        // through the real parser, so the test pins the whole path,
-        // not just the rule fn.
+        // The third mutation handler has the same rule: with no
+        // token configured, a bearer header from a remote peer
+        // is refused like any other non-loopback request. The
+        // header arrives through the real parser, so the test
+        // pins the whole path, not just the rule fn.
         let (queue, _dir, _path) = decide_test_queue();
         let body = r#"{"instance":"default","reference":"obs:9","decision":"approved"}"#;
         let raw = format!(
@@ -7963,17 +8181,13 @@ mod tests {
 
     #[test]
     fn decide_auth_refuses_a_remote_client_even_with_a_token() {
-        // There is no token: a bearer header from a remote peer is
-        // refused like any other non-loopback request. The header
-        // arrives through the real parser, so the test pins the
-        // whole path, not just the rule fn.
-        // The token value is the dropped FRESHCRAB_UI_TOKEN's
-        // shape: no code reads that variable (auth is
-        // loopback-only, with no env token path), so a stale
-        // one in the environment grants nothing either. The
-        // test never sets it: mutating the process environment
-        // is `unsafe` in edition 2024 (this crate forbids
-        // `unsafe`) and races the parallel test threads besides.
+        // No token is configured in this harness: a bearer
+        // header from a remote peer grants nothing on its own
+        // and is refused like any other non-loopback request.
+        // The header arrives through the real parser, so the
+        // test pins the whole path, not just the rule fn. The
+        // configured-token path is pinned by
+        // mutation_auth_loopback_or_token.
         let (queue, _dir, _path) = decide_test_queue();
         let body = r#"{"package":"esc-pkg","fingerprint":"build:why?","decision":"retry","decided_by":"tom"}"#;
         let raw = format!(
@@ -8001,6 +8215,67 @@ mod tests {
             Some(remote_addr()),
         );
         assert_eq!(response.status, 403);
+    }
+
+    #[test]
+    fn decide_remote_with_configured_token_records_wrong_token_refused() {
+        let token = "0123456789abcdef0123456789abcdef";
+        let (queue, _dir, _path) = decide_test_queue();
+        let published = ArcSwap::from_pointee(PublishedState::default());
+        let body = r#"{"package":"esc-pkg","fingerprint":"build:why?","decision":"retry","decided_by":"tom"}"#;
+        // Wrong token: refused, nothing recorded.
+        let mut request = post_decide("/api/decide", body);
+        request.authorization = Some("Bearer wrong".to_string());
+        let response = handle_decide(
+            &request,
+            &queue,
+            &published,
+            &live_config(),
+            None,
+            Some(remote_addr()),
+            Some(token),
+        );
+        assert_eq!(response.status, 403);
+        // The same wrong token arriving over a loopback peer —
+        // the UI proxying a remote browser from the same host —
+        // is refused too, as is any token when none is
+        // configured: loopback never launders a presented
+        // header.
+        let response = handle_decide(
+            &request,
+            &queue,
+            &published,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+            Some(token),
+        );
+        assert_eq!(response.status, 403);
+        let response = handle_decide(
+            &request,
+            &queue,
+            &published,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+            None,
+        );
+        assert_eq!(response.status, 403);
+        // Correct token from a remote peer: records like loopback.
+        request.authorization = Some(format!("Bearer {token}"));
+        let response = handle_decide(
+            &request,
+            &queue,
+            &published,
+            &live_config(),
+            None,
+            Some(remote_addr()),
+            Some(token),
+        );
+        assert_eq!(response.status, 200, "{}", response.body);
+        let locked = queue.lock().unwrap();
+        let entry = locked.find("esc-pkg").unwrap();
+        assert!(entry.handoff_decision.is_some(), "{entry:?}");
     }
 
     #[test]
@@ -8063,33 +8338,145 @@ mod tests {
     }
 
     #[test]
-    fn priority_auth_loopback_only() {
-        // Loopback is authorized; anything else is refused, and
-        // an unknown peer counts as non-loopback. There is no
-        // token to present.
-        assert!(mutation_authorized(Some(loopback_addr())));
-        assert!(!mutation_authorized(Some(remote_addr())));
-        assert!(!mutation_authorized(None));
+    fn mutation_auth_loopback_or_token() {
+        let token = "0123456789abcdef0123456789abcdef";
+        let header = format!("Bearer {token}");
+        // Loopback without a presented header is authorized
+        // with or without a configured token.
+        assert_eq!(
+            mutation_authorized(Some(loopback_addr()), None, None),
+            Some(MutationAuth::Loopback)
+        );
+        assert_eq!(
+            mutation_authorized(Some(loopback_addr()), None, Some(token)),
+            Some(MutationAuth::Loopback)
+        );
+        // A presented header must validate even on loopback:
+        // the UI forwards a remote browser's header over its
+        // loopback hop, so a wrong token — or any token when
+        // none is configured — is refused, never laundered.
+        assert_eq!(
+            mutation_authorized(Some(loopback_addr()), Some(&header), Some(token)),
+            Some(MutationAuth::Token)
+        );
+        for (authorization, configured) in [
+            (Some("Bearer wrong"), Some(token)),
+            (Some(header.as_str()), None),
+            (Some("Bearer anything"), None),
+            (Some("Basic abc"), Some(token)),
+            (Some(""), None),
+        ] {
+            assert_eq!(
+                mutation_authorized(Some(loopback_addr()), authorization, configured),
+                None,
+                "{authorization:?} / {configured:?}"
+            );
+        }
+        // Non-loopback needs the configured token, exactly.
+        assert_eq!(
+            mutation_authorized(Some(remote_addr()), Some(&header), Some(token)),
+            Some(MutationAuth::Token)
+        );
+        assert_eq!(
+            mutation_authorized(None, Some(&header), Some(token)),
+            Some(MutationAuth::Token)
+        );
+        for (authorization, configured) in [
+            (None, Some(token)),
+            (Some("Bearer wrong"), Some(token)),
+            (Some(header.as_str()), None),
+            (Some(token), Some(token)),
+            (Some("Bearer"), Some(token)),
+            (Some("Basic abc"), Some(token)),
+        ] {
+            assert_eq!(
+                mutation_authorized(Some(remote_addr()), authorization, configured),
+                None,
+                "{authorization:?} / {configured:?}"
+            );
+        }
+        // The UI edge forwards a well-formed bearer header for
+        // the daemon to validate; anything else is refused.
+        assert!(mutation_edge_authorized(Some(remote_addr()), Some(&header)));
+        assert!(!mutation_edge_authorized(Some(remote_addr()), None));
+        assert!(!mutation_edge_authorized(
+            Some(remote_addr()),
+            Some("Basic abc")
+        ));
+        // Configured-token validation fails closed.
+        assert!(valid_mutation_token(token));
+        assert!(!valid_mutation_token("short"));
+        // Length counts characters, not bytes: 16 two-byte
+        // characters are 32 bytes but below the minimum, and
+        // 32 of them are a valid token a bearer header carries.
+        assert!(!valid_mutation_token(&"\u{e9}".repeat(16)));
+        assert!(valid_mutation_token(&"\u{e9}".repeat(32)));
+        assert!(bearer_token(Some(&format!("Bearer {}", "\u{e9}".repeat(512)))).is_some());
+        assert!(!valid_mutation_token("0123456789abcdef 0123456789abcdef"));
+        assert_eq!(mutation_token_from(None, None).unwrap(), None);
+        assert_eq!(
+            mutation_token_from(Some(token), None).unwrap().as_deref(),
+            Some(token)
+        );
+        assert!(mutation_token_from(Some("short"), None).is_err());
+        assert!(mutation_token_from(Some(token), Some("/tmp/token")).is_err());
+        assert!(mutation_token_from(None, Some("/nonexistent/token")).is_err());
     }
 
     #[test]
-    fn priority_parser_ignores_the_authorization_header() {
-        // The header is no longer captured: a request carrying
-        // one parses like any other, and a duplicate is not
-        // ambiguous — there is nothing to disambiguate.
-        let request = parse_request(
-            b"POST /api/priority HTTP/1.1\r\nAuthorization: Bearer <redacted>\r\nContent-Length: 2\r\n\r\n{}",
-        )
-        .unwrap();
-        assert_eq!(request.method, "POST");
-        assert_eq!(request.path, "/api/priority");
-        let request = parse_request(
-            b"POST /api/priority HTTP/1.1\r\nAuthorization: Bearer <redacted>\r\nAuthorization: Bearer <redacted>\r\nContent-Length: 2\r\n\r\n{}",
-        )
-        .unwrap();
-        assert_eq!(request.method, "POST");
+    fn parser_origin_gate_admits_remote_same_origin_mutation_only() {
+        // A non-loopback browser on the UI's own origin parses
+        // (the bearer check still decides); the same origin
+        // from a loopback peer is a DNS-rebound site and is
+        // refused, as is a cross-origin remote post.
+        let raw = b"POST /api/decide HTTP/1.1\r\nHost: 192.168.1.50:8080\r\nOrigin: http://192.168.1.50:8080\r\nSec-Fetch-Site: same-origin\r\nAuthorization: Bearer x\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+        let mut reader: &[u8] = raw;
+        assert!(
+            read_request(
+                &mut reader,
+                Instant::now() + Duration::from_secs(60),
+                Some(remote_addr()),
+            )
+            .is_ok()
+        );
+        let mut reader: &[u8] = raw;
+        assert!(
+            read_request(
+                &mut reader,
+                Instant::now() + Duration::from_secs(60),
+                Some(loopback_addr()),
+            )
+            .is_err()
+        );
+        let raw = b"POST /api/decide HTTP/1.1\r\nHost: 192.168.1.50:8080\r\nOrigin: http://evil.example\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+        let mut reader: &[u8] = raw;
+        assert!(
+            read_request(
+                &mut reader,
+                Instant::now() + Duration::from_secs(60),
+                Some(remote_addr()),
+            )
+            .is_err()
+        );
     }
 
+    #[test]
+    fn parser_captures_the_authorization_header() {
+        // The bearer header is captured for the mutation auth
+        // rule; a duplicate is ambiguous and malformed, never
+        // resolved by picking one.
+        let request = parse_request(
+            b"POST /api/priority HTTP/1.1\r\nAuthorization: Bearer abc\r\nContent-Length: 2\r\n\r\n{}",
+        )
+        .unwrap();
+        assert_eq!(request.authorization.as_deref(), Some("Bearer abc"));
+        assert!(
+            parse_request(
+                b"POST /api/priority HTTP/1.1\r\nAuthorization: Bearer abc\r\nAuthorization: Bearer def\r\nContent-Length: 2\r\n\r\n{}",
+            )
+            .is_err()
+        );
+    }
     #[test]
     fn priority_round_trip_stores_through_the_shared_fn() {
         let (response, text, _dir) = post_priority_on_temp_config(
@@ -8267,7 +8654,8 @@ mod tests {
             Some(remote_addr()),
         );
         assert_eq!(response.status, 403);
-        // A bearer header does not open it: there is no token.
+        // A bearer header does not open it: no token is
+        // configured in this harness.
         // The header arrives through the real parser, so the test
         // pins the whole path, not just the rule fn.
         let body = r#"{"handle":"alpha","priority":"security"}"#;
@@ -8892,6 +9280,7 @@ mod tests {
             config_path: "config.yaml".to_string(),
             dry_run_override: None,
             metrics: Arc::new(crate::metrics::Metrics::new()),
+            mutation_token: None,
         };
         assert!(state.read_published().is_none());
         let poll = PollAttempt::succeeded(
@@ -9038,6 +9427,7 @@ mod tests {
             config_path: "config.yaml".to_string(),
             dry_run_override: None,
             metrics: Arc::new(crate::metrics::Metrics::new()),
+            mutation_token: None,
         };
         let reported = crate::api_dto::RpmcrabMetricsDto {
             checks_run: 10,
@@ -9138,6 +9528,7 @@ mod tests {
             dry_run_override: None,
             published: ArcSwap::from_pointee(PublishedState::default()),
             metrics: Arc::new(crate::metrics::Metrics::new()),
+            mutation_token: None,
         });
         {
             let queue_guard = state.queue.lock().unwrap();
@@ -9200,6 +9591,7 @@ mod tests {
             config_path: path.to_str().unwrap().to_string() + ".missing-config.yaml",
             dry_run_override: None,
             metrics: Arc::new(crate::metrics::Metrics::new()),
+            mutation_token: None,
         });
         {
             let queue_guard = state.queue.lock().unwrap();
@@ -9280,6 +9672,7 @@ mod tests {
             config_path: path.to_str().unwrap().to_string() + ".missing-config.yaml",
             dry_run_override: None,
             metrics: Arc::new(crate::metrics::Metrics::new()),
+            mutation_token: None,
         });
         let (_server, port) = spawn_api_on_free_port(Arc::clone(&state), "127.0.0.1");
         let _held = state.queue.lock().unwrap();
@@ -9782,6 +10175,7 @@ mod tests {
             dry_run_override: None,
             published: ArcSwap::from_pointee(PublishedState::default()),
             metrics: Arc::new(crate::metrics::Metrics::new()),
+            mutation_token: None,
         };
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -9864,6 +10258,7 @@ mod tests {
             dry_run_override: None,
             published: ArcSwap::from_pointee(PublishedState::default()),
             metrics: Arc::new(crate::metrics::Metrics::new()),
+            mutation_token: None,
         });
         let (_server, port) = spawn_api_on_free_port(Arc::clone(&state), "127.0.0.1");
         let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
@@ -9939,6 +10334,7 @@ mod tests {
             dry_run_override: None,
             published: ArcSwap::from_pointee(PublishedState::default()),
             metrics: Arc::new(crate::metrics::Metrics::new()),
+            mutation_token: None,
         });
         let port = {
             let listener = TcpListener::bind("0.0.0.0:0").unwrap();
@@ -9992,6 +10388,7 @@ mod tests {
             dry_run_override: None,
             published: ArcSwap::from_pointee(PublishedState::default()),
             metrics: Arc::new(crate::metrics::Metrics::new()),
+            mutation_token: None,
         });
         let (_server, port) = spawn_api_on_free_port(Arc::clone(&state), "::1");
         let mut stream = TcpStream::connect((std::net::Ipv6Addr::LOCALHOST, port)).unwrap();
@@ -10036,6 +10433,7 @@ mod tests {
             dry_run_override: None,
             published: ArcSwap::from_pointee(PublishedState::default()),
             metrics: Arc::new(crate::metrics::Metrics::new()),
+            mutation_token: None,
         });
         let (_server, port) = spawn_api_on_free_port(Arc::clone(&state), "127.0.0.1");
         let request = |raw: &[u8]| -> String {
@@ -11222,6 +11620,7 @@ mod tests {
             &published,
             Some(true),
             None,
+            None,
         );
         assert_eq!(response.status, 200);
         let state: crate::api_dto::StateDto = serde_json::from_str(&response.body).unwrap();
@@ -11321,6 +11720,7 @@ mod tests {
                 &published,
                 None,
                 None,
+                None,
             );
             assert_eq!(response.status, 200, "{path}");
             assert_eq!(response.content_type, "application/json", "{path}");
@@ -11337,6 +11737,7 @@ mod tests {
                 "config.yaml",
                 &queue,
                 &published,
+                None,
                 None,
                 None,
             );
@@ -11368,6 +11769,7 @@ mod tests {
             &published,
             None,
             Some(remote_addr()),
+            None,
         );
         assert_eq!(response.status, 403);
     }

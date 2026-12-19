@@ -2,7 +2,8 @@
 //! the `/api/*` proxy, and mutation auth at the UI edge.
 
 use freshcrab::api::{
-    BudgetTake, CycleStatus, DashboardSnapshot, HttpRequest, QueueSnapshot, ScanCache, state_dto,
+    BudgetTake, CycleStatus, DashboardSnapshot, HttpRequest, QueueSnapshot, ScanCache,
+    mutation_authorized, state_dto,
 };
 use freshcrab::config::Config;
 use freshcrab::observer::BudgetSnapshot;
@@ -61,6 +62,7 @@ fn state_response(api_version: u32, activity: bool) -> String {
         None,
         &mut ScanCache::default(),
         None,
+        false,
     );
     dto.api_version = api_version;
     if activity {
@@ -152,6 +154,7 @@ fn canned_daemon(
 fn get(path: &str) -> HttpRequest {
     HttpRequest {
         update_check_v1: false,
+        authorization: None,
         method: "GET".to_string(),
         path: path.to_string(),
         query: Vec::new(),
@@ -502,12 +505,15 @@ fn scope_protocol_is_set_only_for_authorized_posts() {
         let wire = format!(
             "POST /api/scope/{action} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nX-Freshcrab-Scope: 1\r\nContent-Length: 2\r\n\r\n{{}}"
         );
-        let request = freshcrab::api::read_request(
+        let mut request = freshcrab::api::read_request(
             &mut wire.as_bytes(),
             std::time::Instant::now() + std::time::Duration::from_secs(5),
             loopback(),
         )
         .unwrap();
+        // A bearer token does not open scope at the edge, and
+        // a loopback scope post never carries one onward.
+        request.authorization = Some("Bearer 0123456789abcdef0123456789abcdef".into());
         let remote = Some("192.0.2.1:1234".parse().unwrap());
         assert_eq!(server.handle(&request, remote).status, 403);
         assert_eq!(server.handle(&request, loopback()).status, 200);
@@ -518,6 +524,7 @@ fn scope_protocol_is_set_only_for_authorized_posts() {
     for post in &seen[1..] {
         assert_eq!(post.matches("X-Freshcrab-Scope: 1\r\n").count(), 1);
         assert!(!post.contains("Freshcrab-Update-Check"));
+        assert!(!post.contains("Authorization:"), "{post}");
     }
 }
 
@@ -579,6 +586,67 @@ fn assert_mutation_edge(path: &str) {
     request.content_type = Some("application/json".to_string());
     let response = server.handle(&request, loopback());
     assert_eq!(response.status, 503);
+}
+
+#[test]
+fn mutation_edge_forwards_bearer_token_on_mutations_only() {
+    let (daemon, seen, handle) = canned_daemon(
+        vec![("/api/decide", 200, "application/json", "{}\n".to_string())],
+        2,
+    );
+    let mut server = UiServer::new(daemon);
+    let remote: Option<SocketAddr> = Some("192.168.1.50:12345".parse().unwrap());
+    // Remote mutation with a bearer header: forwarded intact
+    // for the daemon to validate; the UI holds no credential.
+    let mut request = get("/api/decide");
+    request.method = "POST".to_string();
+    request.content_type = Some("application/json".to_string());
+    request.body = b"{}".to_vec();
+    request.authorization = Some("Bearer abc".to_string());
+    let response = server.handle(&request, remote);
+    assert_eq!(response.status, 200);
+    // A read never forwards a credential it does not need.
+    let mut read = get("/api/decide");
+    read.authorization = Some("Bearer abc".to_string());
+    let response = server.handle(&read, remote);
+    assert_eq!(response.status, 200);
+    handle.join().unwrap();
+    let seen = seen.lock().unwrap();
+    assert!(seen[0].contains("Authorization: Bearer abc"), "{}", seen[0]);
+    // Combined hops: the forwarded wrong token reaches the
+    // daemon over a loopback peer (same host / host
+    // networking) and must still be refused there — with a
+    // different token configured, and with none configured.
+    let forwarded = seen[0]
+        .lines()
+        .find_map(|line| line.strip_prefix("Authorization: "))
+        .expect("forwarded authorization");
+    let daemon_peer: Option<SocketAddr> = Some("127.0.0.1:12345".parse().unwrap());
+    let configured = "0123456789abcdef0123456789abcdef";
+    assert_eq!(
+        mutation_authorized(daemon_peer, Some(forwarded), Some(configured)),
+        None
+    );
+    assert_eq!(
+        mutation_authorized(daemon_peer, Some(forwarded), None),
+        None
+    );
+    assert!(!seen[1].contains("Authorization:"), "{}", seen[1]);
+    // Update-check stays loopback-only: a bearer header does
+    // not open it at the edge.
+    let mut wake = get("/api/update-check");
+    wake.method = "POST".to_string();
+    wake.content_type = Some("application/json".to_string());
+    wake.body = b"{}".to_vec();
+    wake.authorization = Some("Bearer abc".to_string());
+    let response = server.handle(&wake, remote);
+    assert_eq!(response.status, 403);
+    // A malformed bearer header is refused at the edge.
+    let daemon = DaemonUrl::parse("http://127.0.0.1:1").unwrap();
+    let mut server = UiServer::new(daemon);
+    request.authorization = Some("Basic abc".to_string());
+    let response = server.handle(&request, remote);
+    assert_eq!(response.status, 403);
 }
 
 #[test]

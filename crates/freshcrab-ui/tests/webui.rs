@@ -61,6 +61,7 @@ fn route_test_with_budget(
             &published,
             None,
             None,
+            None,
         );
     }
     let state = if request.path == "/activity" {
@@ -69,7 +70,14 @@ fn route_test_with_budget(
         let response = route_test_with_budget(&projection, snapshot, budget, config);
         serde_json::from_str(&response.body).unwrap()
     } else {
-        state_dto(&dashboard, config, None, &mut ScanCache::default(), None)
+        state_dto(
+            &dashboard,
+            config,
+            None,
+            &mut ScanCache::default(),
+            None,
+            false,
+        )
     };
     let worker_log = snapshot
         .entries
@@ -115,6 +123,7 @@ fn route_decide_published_test(
         &state.published,
         dry_run_override,
         remote,
+        state.mutation_token.as_deref(),
     )
 }
 
@@ -288,6 +297,7 @@ fn get(path: &str) -> HttpRequest {
     };
     HttpRequest {
         update_check_v1: false,
+        authorization: None,
         method: "GET".to_string(),
         path: path.to_string(),
         query: parse_query(query),
@@ -439,6 +449,7 @@ fn test_observer(queue_path: &str) -> Arc<Mutex<Observer>> {
 fn post_decide(path: &str, body: &str) -> HttpRequest {
     HttpRequest {
         update_check_v1: false,
+        authorization: None,
         method: "POST".to_string(),
         path: path.to_string(),
         query: Vec::new(),
@@ -499,6 +510,7 @@ fn seed_state(queue: Mutex<Queue>, path: &std::path::Path) -> Arc<ApiState> {
         config_path: "config.yaml".to_string(),
         dry_run_override: None,
         metrics: Arc::new(freshcrab::metrics::Metrics::new()),
+        mutation_token: None,
     });
     {
         let queue_guard = state.queue.lock().unwrap();
@@ -1320,6 +1332,7 @@ fn dashboard_browser() {
     let config = live_config();
     let request = HttpRequest {
         update_check_v1: false,
+        authorization: None,
         method: "GET".into(),
         path: "/api/queue".into(),
         query: parse_query("q=pkg&page=1"),
