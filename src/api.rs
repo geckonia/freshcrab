@@ -7122,28 +7122,43 @@ mod tests {
         client
             .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
-        let mut server_stream = listener.accept().unwrap().0;
+        let server_stream = listener.accept().unwrap().0;
         client
             .write_all(b"GET /api/queue HTTP/1.1\r\n\r\n")
             .unwrap();
         // Both live locks held across the GET, like a cycle in
         // flight: the GET is handled only after the locks are
         // held, so the 200 proves the seeded publication serves
-        // under contention.
-        let _queue_held = state.queue.lock().unwrap();
-        let _observer_held = state.observer.lock().unwrap();
-        let mut config = live_config();
-        handle_connection(
-            &mut server_stream,
-            &state,
-            &mut FallbackCache::default(),
-            &mut config,
-            &mut ConfigCache::default(),
-            &mut ScanCache::default(),
+        // under contention. The handler runs on a worker and
+        // the wait for it is bounded while the guards are still
+        // held: a blocking-lock regression fails this test
+        // instead of hanging it.
+        let queue_held = state.queue.lock().unwrap();
+        let observer_held = state.observer.lock().unwrap();
+        let worker_state = Arc::clone(&state);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let mut stream = server_stream;
+            let mut config = live_config();
+            handle_connection(
+                &mut stream,
+                &worker_state,
+                &mut FallbackCache::default(),
+                &mut config,
+                &mut ConfigCache::default(),
+                &mut ScanCache::default(),
+            );
+            drop(stream);
+            let _ = done_tx.send(());
+        });
+        let finished = done_rx.recv_timeout(Duration::from_secs(10));
+        drop(queue_held);
+        drop(observer_held);
+        worker.join().expect("seeded GET worker");
+        assert!(
+            finished.is_ok(),
+            "seeded GET blocked on a live lock instead of serving the publication"
         );
-        drop(server_stream);
-        drop(_queue_held);
-        drop(_observer_held);
         let mut response = String::new();
         client.read_to_string(&mut response).unwrap();
         assert!(
@@ -7294,6 +7309,65 @@ mod tests {
     }
 
     #[test]
+    fn competing_cycle_start_and_queue_refresh_preserve_both() {
+        // A cycle-start marker and a queue refresh racing on
+        // the publication: neither RCU update may clobber the
+        // other. The refresh carries a queue change the seeded
+        // snapshot does not have, so a lost refresh is visible;
+        // a lost marker leaves the cycle not in progress.
+        let (state, _dir, _path) = decide_test_state();
+        {
+            let mut queue = state.queue.lock().unwrap();
+            queue
+                .add(
+                    test_entry("race-pkg", UpdateKind::Routine),
+                    DedupChecks::none(),
+                    &DryRun::new(false),
+                )
+                .unwrap();
+        }
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let mut workers = Vec::new();
+        for marker in [true, false] {
+            let state = Arc::clone(&state);
+            let barrier = Arc::clone(&barrier);
+            let done_tx = done_tx.clone();
+            workers.push(std::thread::spawn(move || {
+                barrier.wait();
+                if marker {
+                    state.mark_cycle_started(1_700_000_000);
+                } else {
+                    let queue = state.queue.lock().unwrap();
+                    refresh_published_snapshot(&state.published, &queue);
+                }
+                let _ = done_tx.send(());
+            }));
+        }
+        drop(done_tx);
+        barrier.wait();
+        for _ in 0..2 {
+            done_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("competing publication update finished");
+        }
+        for worker in workers {
+            worker.join().expect("publication worker");
+        }
+        let published = state.read_published().expect("published state");
+        assert!(published.cycle.in_progress);
+        assert_eq!(published.cycle.started_at, Some(1_700_000_000));
+        assert!(
+            published
+                .snapshot
+                .entries
+                .iter()
+                .any(|entry| entry.package == "race-pkg"),
+            "queue refresh was clobbered by the cycle marker"
+        );
+    }
+
+    #[test]
     fn snapshot_stamp_and_filed_sr_day_come_from_one_instant() {
         // The snapshot's filed-SR count and its stamp derive
         // from one captured timestamp: with the clock pinned to
@@ -7332,25 +7406,66 @@ mod tests {
     fn publish_stamps_both_halves_from_one_instant() {
         // The publication's two halves share one captured
         // instant: with the clock pinned a second before
-        // midnight UTC and ticking two seconds per `today_utc`
-        // read, a publish that re-read the clock for the budget
-        // half would stamp it on the next day — the queue half's
-        // SR count and the budget half's spend keyed to different
-        // days. The one `now` in `publish` closes that straddle.
-        let (state, _dir, _path) = decide_test_state();
+        // midnight UTC and the epoch ticking two seconds per
+        // `now_unix` read, a publish that re-read the epoch for
+        // either half would stamp it on the next day. The spend
+        // and the filed-SR count are distinguishable across the
+        // boundary — both belong to the pinned day and read as
+        // zero on the next — so a second epoch read anywhere in
+        // the publish is caught, not just a stamp mismatch.
         let _clock = crate::observer::PinnedToday::pin_at_instant(1_797_465_599);
-        let _tick = crate::observer::PinnedTick::arm(2);
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                test_entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.mark_filed("foo", "1400001", &live).unwrap();
+        let mut settings = canned_config().observer;
+        settings.model_prices.insert(
+            "test-model".into(),
+            crate::config::ModelPrice {
+                input_per_million_micros: 1_000_000,
+                output_per_million_micros: 2_000_000,
+            },
+        );
+        let mut observer =
+            Observer::initialize(&settings, path.to_str().unwrap(), &DryRun::new(true)).unwrap();
+        observer
+            .record_spend(
+                crate::observer::BudgetClient::Obs,
+                "test-model",
+                crate::observer::TokenUsage {
+                    input: 10,
+                    output: 5,
+                },
+                &DryRun::new(true),
+            )
+            .unwrap();
+        let state = ApiState {
+            queue: Arc::new(Mutex::new(queue)),
+            observer: Arc::new(Mutex::new(observer)),
+            published: ArcSwap::from_pointee(PublishedState::default()),
+            config_path: "config.yaml".to_string(),
+            dry_run_override: None,
+            metrics: Arc::new(crate::metrics::Metrics::new()),
+        };
+        let _tick = crate::observer::PinnedEpochTick::arm(2);
         {
             let queue_guard = state.queue.lock().unwrap();
             let observer_guard = state.observer.lock().unwrap();
             state.publish(&queue_guard, &observer_guard, None, CycleStatus::default());
         }
         let published = state.read_published().expect("published state");
-        assert_eq!(published.budget.at, published.snapshot.snapshot_at);
-        assert_eq!(
-            day_of_epoch(published.budget.at),
-            day_of_epoch(1_797_465_599)
-        );
+        assert_eq!(published.snapshot.snapshot_at, 1_797_465_599);
+        assert_eq!(published.budget.at, 1_797_465_599);
+        assert_eq!(published.snapshot.srs_filed_today, 1);
+        assert_eq!(published.budget.snapshot.spent_today, (15, 20));
     }
 
     #[test]
