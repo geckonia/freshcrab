@@ -1509,7 +1509,12 @@ fn confirmation_rechecks_forward_reference_and_binding_with_identical_impact() {
     assert_eq!(after["impact"], rebound["impact"]);
     f.call("/apply", replacement, 409);
     assert_eq!(fs::read_to_string(&f.path).unwrap(), text);
+    // Cooldown state is part of the confirmed identity: work
+    // dispatching or clearing between preview and apply stales
+    // the confirmation.
     f.queue.lock().unwrap().reviews_mut()[0].submitter_retry_after = None;
+    f.call("/apply", fresh, 409);
+    let (fresh, _) = f.propose(json!({"add_exclusion":"bar"}));
     f.call("/apply", fresh, 200);
 }
 
@@ -1660,4 +1665,101 @@ fn strict_browser_posts_only() {
     let _busy = f.queue.lock().unwrap();
     f.call("/apply", apply, 503);
     assert_eq!(fs::read_to_string(&f.path).unwrap(), "");
+}
+
+#[test]
+fn scope_change_refuses_positional_json() {
+    let f = Fixture::new("packages:\n  - foo\n");
+    for (action, body) in [
+        ("/preview", json!(["revision", {"add_package": "bar"}])),
+        (
+            "/apply",
+            json!([{"revision": "x", "edit": {"add_package": "bar"}}, "c", true]),
+        ),
+        (
+            "/apply",
+            json!({"proposal": ["x", {"add_package": "bar"}], "confirmation": "c", "confirm_expansion": true}),
+        ),
+    ] {
+        f.call(action, body, 400);
+    }
+}
+
+#[test]
+fn preview_binds_entry_and_forward_state_and_surfaces_escalated_forwards() {
+    // Entry attempts/sr_id/action_intent moving between preview
+    // and apply stales the confirmation.
+    let f = Fixture::new("packages:\n  - foo\n  - bar\n");
+    f.enqueue("foo", "pending");
+    let (apply, preview) = f.propose(json!({"remove_package": "foo"}));
+    assert_eq!(preview["impact"].as_array().unwrap().len(), 1);
+    {
+        f.queue.lock().unwrap().save(&DryRun::new(false)).unwrap();
+        let path = f.queue.lock().unwrap().path().to_string();
+        let mut disk: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        disk["entries"][0]["attempts"] = json!(1);
+        fs::write(&path, serde_json::to_string(&disk).unwrap()).unwrap();
+    }
+    f.call("/apply", apply, 409);
+
+    let f = Fixture::new("packages:\n  - foo\n  - bar\n");
+    f.enqueue("foo", "pending");
+    let (apply, _) = f.propose(json!({"remove_package": "foo"}));
+    {
+        f.queue.lock().unwrap().save(&DryRun::new(false)).unwrap();
+        let path = f.queue.lock().unwrap().path().to_string();
+        let mut disk: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        disk["entries"][0]["sr_id"] = json!("123");
+        fs::write(&path, serde_json::to_string(&disk).unwrap()).unwrap();
+    }
+    f.call("/apply", apply, 409);
+
+    // Escalated own-change forward appears in the preview when
+    // widening would make it forward-eligible, and its status
+    // is bound into the confirmation.
+    let f = Fixture::new("packages:\n  - baz\n");
+    f.defer_forward();
+    f.queue.lock().unwrap().reviews_mut()[0].status = "escalated".into();
+    let (apply, preview) = f.propose(json!({"add_package": "bar"}));
+    assert!(
+        preview["impact"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["status"] == "Factory forward"),
+        "{preview}"
+    );
+    f.queue.lock().unwrap().reviews_mut()[0].status = "open".into();
+    f.call("/apply", apply, 409);
+}
+
+#[test]
+fn preview_surfaces_contributor_review_records_leaving_scope() {
+    let f = Fixture::new("packages:\n  - foo\n  - bar\n");
+    f.enqueue("foo", "pending");
+    let mut record = ReviewRecord::new(
+        "obs:42",
+        "default",
+        "obs",
+        "contributor",
+        "title",
+        Some(crate::review_queue::ReviewBinding {
+            target_repository: "devel:tools/foo".into(),
+            ..Default::default()
+        }),
+    );
+    record.verdict_role = "contributor".into();
+    record.status = "open".into();
+    f.queue.lock().unwrap().reviews_mut().push(record);
+    let (_, preview) = f.propose(json!({"remove_package": "foo"}));
+    assert!(
+        preview["impact"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["status"] == "Review record"
+                && row["before"] == "in scope"
+                && row["after"] == "out of scope"),
+        "{preview}"
+    );
 }

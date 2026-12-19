@@ -328,7 +328,7 @@ fn impact(
                 .rev()
                 .find(|event| event.event == "claimed" && event.agent == lock.locked_by)
                 .and_then(|event| event.next.as_deref());
-            (&lock.locked_by, &lock.locked_at, entry.attempts, run)
+            (&lock.locked_by, &lock.locked_at, run)
         });
         Some((
             json!({"package":entry.package, "instance":entry.instance, "status":entry.status,
@@ -347,7 +347,14 @@ fn impact(
                 entry.handoff_decision,
                 entry.spawn_record.as_ref().map(|spawn| &spawn.run_id),
                 claim,
-                filing
+                filing,
+                entry.status,
+                entry.attempts,
+                entry.sr_id,
+                entry.filed_at,
+                entry.action_intent,
+                entry.escalation_reason,
+                entry.handoff.as_ref().map(|h| &h.fingerprint),
             ]),
         ))
     });
@@ -356,7 +363,7 @@ fn impact(
     let mut unrestricted_before = HashSet::new();
     let mut unrestricted_after = HashSet::new();
     let forwards = queue.reviews().iter().filter_map(|record| {
-        let (project, package) = crate::submitter::forward_source(record)?;
+        let (project, package) = crate::submitter::forward_source_any_status(record)?;
         let target = format!("{project}/{package}");
         let verdict = record.forward_factory_package.as_deref();
         let testing = record.testing_factory_package.as_deref();
@@ -435,11 +442,10 @@ fn impact(
                 record.reference,
                 record.binding,
                 record.head,
-                record.lock.as_ref().map(|lock| (
-                    &lock.locked_by,
-                    &lock.locked_at,
-                    record.attempts
-                )),
+                record
+                    .lock
+                    .as_ref()
+                    .map(|lock| (&lock.locked_by, &lock.locked_at)),
                 record.forward_fingerprint(),
                 record.testing_held,
                 record.testing_hold_refused,
@@ -447,12 +453,63 @@ fn impact(
                 record.testing_review_decision,
                 record.testing_refusals_by_destination,
                 record.testing_review_approved(),
-                record.testing_review_declined()
+                record.testing_review_declined(),
+                record.status,
+                record.verdict,
+                record.verdict_role,
+                record.action,
+                record.tier,
+                record.cooldown_until,
+                record.submitter_retry_after,
+                record.human_decision,
+                record.self_filed,
+                record.hotfix,
+                record.attempts
             ]);
             (row, identity)
         })
     });
-    let (rows, identities) = entries.chain(forwards).unzip();
+    let reviews = queue.reviews().iter().filter_map(|record| {
+        // Own-change forwards surface above; contributor records
+        // surface here when acting eligibility changes.
+        if crate::submitter::forward_source_any_status(record).is_some() {
+            return None;
+        }
+        let old = crate::review_queue::review_action_in_scope(before, queue.entries(), record);
+        let new = crate::review_queue::review_action_in_scope(after, queue.entries(), record);
+        if old == new {
+            return None;
+        }
+        let target = record
+            .binding
+            .as_ref()
+            .map(|binding| binding.target_repository.as_str())
+            .unwrap_or_default();
+        let package = crate::ident::last_segment_package(target);
+        let row = json!({"package":package, "instance":record.instance,
+            "status":"Review record",
+            "before":if old {"in scope"} else {"out of scope"},
+            "after":if new {"in scope"} else {"out of scope"}});
+        let identity = json!([
+            record.instance_url,
+            record.reference,
+            record.binding,
+            record.head,
+            record.status,
+            record.verdict,
+            record.verdict_role,
+            record.action,
+            record.tier,
+            record.cooldown_until,
+            record.attempts,
+            record
+                .lock
+                .as_ref()
+                .map(|lock| (&lock.locked_by, &lock.locked_at)),
+        ]);
+        Some((row, identity))
+    });
+    let (rows, identities) = entries.chain(forwards).chain(reviews).unzip();
     // Unknown aliases can inherit graduation. Hash each destination once across all forwards.
     let mut graduations = Sha256::new();
     for entry in queue.entries() {
@@ -508,6 +565,17 @@ fn change(
     replaced: &mut bool,
 ) -> Result<Response, Response> {
     let applying = request.path == "/api/scope/apply";
+    // Serde derives accept positional arrays for structs; the
+    // wire shape is an object, nested proposal included.
+    let object_shaped = request.body.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'{')
+        && (!applying
+            || serde_json::from_slice::<Value>(&request.body)
+                .ok()
+                .and_then(|body| body.get("proposal").cloned())
+                .is_some_and(|proposal| proposal.is_object()));
+    if !object_shaped {
+        return Err(Response::bad_request(true));
+    }
     let (proposal, confirmation) = if applying {
         let body: Apply =
             serde_json::from_slice(&request.body).map_err(|_| Response::bad_request(true))?;
