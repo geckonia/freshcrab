@@ -95,7 +95,7 @@ percent-encoding = "2"
 # MIT OR Apache-2.0 / Unicode-3.0, already allowed by deny.toml,
 # and no existing crate version moves. That is the price of git's
 # own URL grammar instead of hand-rolled splits.
-gix-url = "0.31"
+gix-url = "0.41"
 bstr = "1"
 # URL parsing (src/url.rs, src/config.rs, src/http.rs): the
 # hand-rolled scheme/authority splits are replaced by the WHATWG
