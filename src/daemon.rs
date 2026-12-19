@@ -3076,6 +3076,22 @@ pub fn run_daemon(
     testing_override: Option<bool>,
 ) -> std::process::ExitCode {
     use std::process::ExitCode;
+    // Operator configuration validates before any startup side
+    // effect: a malformed mutation token refuses startup
+    // before the queue opens or the reclaim mutates and
+    // notifies, never after.
+    let mutation_token = match crate::api::mutation_token_from_env() {
+        Ok(token) => token,
+        Err(e) => {
+            eprintln!("cannot configure the API mutation token ({e})");
+            return ExitCode::from(1);
+        }
+    };
+    if mutation_token.is_some() {
+        eprintln!(
+            "freshcrab-daemon: API mutations accept loopback peers without a presented token, or the configured bearer token"
+        );
+    }
     eprintln!(
         "freshcrab daemon starting: poll interval {}s",
         config.planner.poll_interval_seconds
@@ -3169,6 +3185,7 @@ pub fn run_daemon(
         config_path: config_path.to_string(),
         dry_run_override,
         metrics: Arc::clone(&metrics),
+        mutation_token,
     });
     // Seed the published API state from the freshly loaded
     // queue and observer, so the first request already renders the
@@ -3451,6 +3468,7 @@ mod tests {
             config_path: dir.join("config.yaml").to_str().unwrap().to_string(),
             dry_run_override: None,
             metrics: Arc::new(crate::metrics::Metrics::new()),
+            mutation_token: None,
         })
     }
 
@@ -9280,6 +9298,7 @@ mod tests {
             config_path: "config.yaml".to_string(),
             dry_run_override: None,
             metrics: Arc::new(crate::metrics::Metrics::new()),
+            mutation_token: None,
         });
         // Seed a prior successful poll: the OBS-unavailable
         // cycle below must retain its counters, not clear them.

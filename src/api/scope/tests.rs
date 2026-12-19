@@ -26,6 +26,7 @@ impl Fixture {
     fn call(&self, action: &str, body: Value, status: u16) -> Value {
         let request = HttpRequest {
             update_check_v1: false,
+            authorization: None,
             path: format!("/api/scope{action}"),
             method: if action.is_empty() { "GET" } else { "POST" }.into(),
             query: vec![],
@@ -120,6 +121,7 @@ fn api_fixture(f: Fixture) -> (Arc<ApiState>, Config, crate::test_support::TestT
         config_path: f.path.clone(),
         dry_run_override: None,
         published: ArcSwap::from_pointee(PublishedState::default()),
+        mutation_token: None,
     });
     state.publish(
         &state.queue.lock().unwrap(),
@@ -1317,6 +1319,7 @@ fn graduation_without_a_filing_invalidates_forward_confirmation() {
             "api" => {
                 let request = HttpRequest {
                     update_check_v1: false,
+                    authorization: None,
                     method: "POST".into(), path: "/api/decide".into(), query: vec![],
                     content_type: Some("application/json".into()),
                     body: serde_json::to_vec(&json!({"package":"alias", "fingerprint":key, "decision":"approve", "decided_by":"secret-reviewer"})).unwrap(),
@@ -1328,6 +1331,7 @@ fn graduation_without_a_filing_invalidates_forward_confirmation() {
                     &Config::default(),
                     Some(false),
                     Some("127.0.0.1:1234".parse().unwrap()),
+                    None,
                 );
                 assert_eq!(response.status, 200, "{}", response.body);
                 assert_eq!(
@@ -1464,6 +1468,7 @@ fn large_scope_preview_shares_forward_candidates() {
     });
     let request = HttpRequest {
         update_check_v1: false,
+        authorization: None,
         method: "POST".into(),
         path: "/api/scope/preview".into(),
         query: vec![],
@@ -1592,6 +1597,28 @@ fn scope_get_requires_a_loopback_peer() {
         assert!(!response.body.contains("foo"));
     }
     f.call("", Value::Null, 200);
+}
+
+#[test]
+fn scope_bearer_token_does_not_open_scope() {
+    // Scope is loopback-only: a presented bearer token is
+    // refused even on a loopback peer, never laundered by the
+    // UI proxy hop, and never opens scope to a remote peer.
+    let f = Fixture::new("packages:\n  - foo\n");
+    let mut request = parse_request(b"GET /api/scope HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+    request.authorization = Some("Bearer 0123456789abcdef0123456789abcdef".into());
+    for peer in [
+        Some("127.0.0.1:1234".parse().unwrap()),
+        Some("192.0.2.1:1234".parse().unwrap()),
+        None,
+    ] {
+        for action in ["", "/preview", "/apply"] {
+            request.path = format!("/api/scope{action}");
+            let response = handle(&request, &f.path, &f.queue, peer, &mut false);
+            assert_eq!(response.status, 403, "{action} {peer:?}");
+            assert!(!response.body.contains("foo"));
+        }
+    }
 }
 
 #[test]

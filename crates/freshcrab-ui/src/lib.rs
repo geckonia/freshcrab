@@ -4,14 +4,19 @@
 //! validating the update-check caller, and the worker-control
 //! protocol header only after validating a cancel/retry
 //! caller. The shared request parser rejects browser origins
-//! that are not this loopback UI on every mutation and on
-//! browser reads from a loopback peer.
+//! that are not the UI's own on every mutation (loopback UI
+//! for a loopback peer, same-origin for a non-loopback token
+//! mutation, local `Host` for scope) and on browser reads
+//! from a loopback peer.
 //!
 //! This process holds no credentials, no queue file, and no
 //! config file. The daemon is the only writer: mutations are
-//! authorized at this edge (loopback peer, JSON content type)
-//! before proxying, and the daemon re-checks its own peer — no
-//! `X-Forwarded-For` trust anywhere. When the daemon is
+//! authorized at this edge (loopback peer or a well-formed
+//! bearer header, JSON content type) before proxying, the
+//! bearer header is forwarded transiently on mutations only,
+//! and the daemon validates it against its configured token
+//! (or its own loopback peer) — no `X-Forwarded-For` trust
+//! anywhere. When the daemon is
 //! unreachable, HTML routes render the last successful state
 //! under a stale banner, or a 503 unreachable page naming the
 //! daemon URL when no state was ever fetched; proxied `/api/*`
@@ -20,13 +25,19 @@
 //! stale cache, and never a shape this build does not
 //! understand.
 //!
-//! Mutations require a loopback peer at this edge and again
-//! at the daemon, so they work only when browser, UI, and
-//! daemon share loopback (same host or network namespace,
-//! e.g. host networking). On a bridge/container network the
-//! deployment is read-only: mutations answer 403 at the
-//! first non-loopback hop. There is no token; an auth model
-//! for that topology is undecided.
+//! Priority/decide/review-decide mutations require a
+//! loopback peer or the daemon's bearer token at both hops;
+//! update-check, worker-control and scope stay loopback-only
+//! at both hops and never carry a token onward. Shared loopback (same host or network
+//! namespace, e.g. host networking) needs no token; on a
+//! bridge/container network the browser presents the token
+//! and this process forwards it without holding it. A
+//! presented token must validate at the daemon even when this
+//! process reaches it over loopback — the forwarded header is
+//! never laundered by the loopback hop, and with no token
+//! configured on the daemon any presented token is refused.
+//! With no token configured, off-loopback mutations answer
+//! 403 and the deployment is read-only.
 
 pub mod webui;
 
@@ -37,8 +48,8 @@ use std::time::{Duration, Instant};
 
 use freshcrab::api::{
     CONNECTION_TIMEOUT_SECS, DeadlineReader, HttpRequest, ParseError, Response, encode_query_value,
-    escape_html, is_api_target, is_json_content_type, mutation_authorized, parse_query,
-    read_request, sanitize_for_log,
+    escape_html, is_api_target, is_json_content_type, mutation_authorized,
+    mutation_edge_authorized, parse_query, read_request, sanitize_for_log,
 };
 use freshcrab_api::{
     API_VERSION, EntryViewDto, StateDto, WORKER_CONTROL_HEADER, WORKER_CONTROL_PROTOCOL,
@@ -219,6 +230,7 @@ fn daemon_request(
     content_type: Option<&str>,
     body: &[u8],
     authorized_mutation: bool,
+    authorization: Option<&str>,
 ) -> std::io::Result<RawResponse> {
     if let Some(content_type) = content_type
         && content_type.chars().any(|c| c.is_control())
@@ -250,6 +262,17 @@ fn daemon_request(
             )),
             _ => {}
         }
+    }
+    // Forwarded transiently for mutations only: the UI holds
+    // no credential, the daemon validates the token.
+    if let Some(authorization) = authorization {
+        if authorization.chars().any(|c| c.is_control()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "authorization contains control characters",
+            ));
+        }
+        head.push_str(&format!("Authorization: {authorization}\r\n"));
     }
     head.push_str("\r\n");
     stream.write_all(head.as_bytes())?;
@@ -417,7 +440,7 @@ pub fn fetch_state(daemon: &DaemonUrl) -> Result<StateDto, StateError> {
 }
 
 fn fetch_state_at(daemon: &DaemonUrl, target: &str) -> Result<StateDto, StateError> {
-    let response = daemon_request(daemon, "GET", target, None, &[], false)
+    let response = daemon_request(daemon, "GET", target, None, &[], false, None)
         .map_err(|e| StateError::Unreachable(e.to_string()))?;
     if response.status != 200 {
         return Err(StateError::Unreachable(format!(
@@ -579,7 +602,7 @@ pub fn fetch_worker_log(
         encode_query_value(instance),
         encode_query_value(created_at)
     );
-    let response = daemon_request(daemon, "GET", &target, None, &[], false).ok()?;
+    let response = daemon_request(daemon, "GET", &target, None, &[], false, None).ok()?;
     if response.status != 200 {
         return None;
     }
@@ -604,7 +627,7 @@ pub fn fetch_entry_view(
         encode_query_value(instance),
         encode_query_value(created_at)
     );
-    let response = daemon_request(daemon, "GET", &target, None, &[], false).ok()?;
+    let response = daemon_request(daemon, "GET", &target, None, &[], false, None).ok()?;
     if response.status != 200 {
         return None;
     }
@@ -770,7 +793,7 @@ impl UiServer {
             request.path.as_str(),
             "/api/scope" | "/api/scope/preview" | "/api/scope/apply"
         );
-        if scope && !mutation_authorized(remote) {
+        if scope && mutation_authorized(remote, None, None).is_none() {
             freshcrab::api::audit_scope_request("freshcrab-ui", Some(&request.path), remote, 403);
             return RawResponse::from_response(&Response::forbidden(true));
         }
@@ -779,9 +802,23 @@ impl UiServer {
             let remote_str = remote
                 .map(|addr| addr.to_string())
                 .unwrap_or_else(|| "unknown".to_string());
-            if !mutation_authorized(remote) {
+            // Update-check, worker-control and scope stay
+            // loopback-only at this edge: the bearer token
+            // authorizes priority/decide/review-decide, not the
+            // wake, cancel/retry or scope endpoints, and the
+            // daemon would otherwise see this process as its
+            // loopback peer.
+            let edge_authorized = if scope
+                || request.path == "/api/update-check"
+                || freshcrab::api::is_worker_control(&request.path)
+            {
+                remote.is_some_and(|addr| addr.ip().is_loopback())
+            } else {
+                mutation_edge_authorized(remote, request.authorization.as_deref())
+            };
+            if !edge_authorized {
                 eprintln!(
-                    "freshcrab-ui: refused mutation {} from {remote_str} (not loopback)",
+                    "freshcrab-ui: refused mutation {} from {remote_str} (not loopback, no bearer token)",
                     sanitize_for_log(&request.path)
                 );
                 return RawResponse::from_response(&Response::forbidden(true));
@@ -811,6 +848,17 @@ impl UiServer {
             request.content_type.as_deref(),
             &request.body,
             mutation,
+            // Only token-authorized mutations carry the token
+            // onward; a read never forwards a credential it does
+            // not need, and the loopback-only routes
+            // (update-check, worker-control, scope) never carry
+            // one.
+            (mutation
+                && !scope
+                && request.path != "/api/update-check"
+                && !freshcrab::api::is_worker_control(&request.path))
+            .then_some(request.authorization.as_deref())
+            .flatten(),
         ) {
             Ok(response) => response,
             Err(_) if scope => {
@@ -889,7 +937,7 @@ pub fn serve(daemon: DaemonUrl, bind: &str, port: u16) -> std::io::Result<()> {
     let addr = listener.local_addr()?;
     if !ip.is_loopback() {
         eprintln!(
-            "freshcrab-ui: WARNING: listening on {addr}, which is not loopback — the dashboard has no authentication, so anyone who can reach it can read the queue, and mutations from non-loopback peers are refused 403"
+            "freshcrab-ui: WARNING: listening on {addr}, which is not loopback — the dashboard has no authentication, so anyone who can reach it can read the queue, and mutations from non-loopback peers need the daemon bearer token"
         );
     }
     eprintln!(

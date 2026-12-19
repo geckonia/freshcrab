@@ -158,15 +158,24 @@ podman run --rm --network host --entrypoint freshcrab-ui freshcrab \
 On a bridge network instead, set `api_bind: 0.0.0.0` in the
 daemon config, run the UI with `--bind 0.0.0.0` and a
 `--daemon-url` naming the daemon container, and publish only the
-dashboard port (`-p 127.0.0.1:8080:8080`). That deployment is
-read-only: mutations require a loopback peer at the UI edge
-and again at the daemon, and on a bridge neither hop sees
-loopback (the browser arrives via the bridge gateway, the UI
-via its container address), so priority/decide/review-decide
-answer 403. Mutations work only when browser, UI, and daemon
-share loopback — host networking or one network namespace.
-There is no mutation token; an auth model for the bridge
-topology is undecided. Daemon down, the UI
+dashboard port (`-p 127.0.0.1:8080:8080`). On a bridge
+neither mutation hop sees loopback (the browser arrives via
+the bridge gateway, the UI via its container address), so
+mutations there need the daemon's bearer token: set
+`FRESHCRAB_API_TOKEN` (32+ characters, no whitespace) or
+`FRESHCRAB_API_TOKEN_FILE` (a file whose trimmed contents are
+the token) in the daemon's environment — never in the UI
+container, which holds no credential and only forwards the
+browser's `Authorization: Bearer <token>` header on mutation
+requests for the daemon to validate. A presented token must
+validate even when the UI reaches the daemon over loopback:
+a wrong token is refused, and with no token configured any
+presented token is refused. Without a configured token that
+deployment is read-only and priority/decide/review-decide
+answer 403 off loopback.
+`POST /api/update-check` stays loopback-only either way.
+Reads are unauthenticated: publish the dashboard port on
+loopback or a trusted network only. Daemon down, the UI
 serves its last snapshot under a stale banner (or a 503
 unreachable page when it never fetched one) and proxied `/api/*`
 answers 503 JSON. `ui_bind`/`ui_port` in an existing daemon
@@ -179,8 +188,10 @@ The dashboard is a read-first view of the queue
 (docs/architecture.md); the writes it offers are the priority
 override, [updater scope](#change-updater-scope) and human decisions (`POST /api/decide` and `POST
 /api/review-decide`, the same decisions as the `freshcrab decide`
-CLI), all loopback-only at the UI edge and again daemon-side. In
-dry-run the decisions validate and report would-do instead of
+CLI), authorized by a loopback peer or the daemon bearer
+token at both hops; updater scope stays loopback-only at
+both hops and a bearer token does not open it. In dry-run
+the decisions validate and report would-do instead of
 writing.
 
 Open **Package Spend** at `/budget` and select **Today** or **This Month**.
@@ -1662,7 +1673,13 @@ review-queue landing, the escalation, the cooldown expiry, and
 the hotfix arrival. Without either URL the run sends no
 notifications.
 
-There is no UI mutation token: mutations are loopback-only.
+The API mutation token is a daemon credential like the
+others: `FRESHCRAB_API_TOKEN` or `FRESHCRAB_API_TOKEN_FILE`
+in the daemon environment only (see the bridge deployment
+above). A malformed token refuses daemon startup; the token
+is never configured or stored in the UI process (it only
+forwards the browser header transiently), and never reaches
+worker containers, responses, or logs. Unset means mutations are loopback-only.
 
 ## Run the tests
 

@@ -1153,9 +1153,10 @@ live in the daemon alone, so the dashboard unit is secret-less.
   address. A published port cannot reach a loopback-bound server;
   on a bridge network instead, bind the daemon API and the UI to
   the container interface (`api_bind: 0.0.0.0`, `--bind 0.0.0.0`)
-  and publish the dashboard port — that topology is read-only:
-  neither mutation hop sees a loopback peer there, so mutations
-  answer 403 (see Auth below). `ui_bind`/`ui_port` in the
+  and publish the dashboard port — neither mutation hop sees
+  a loopback peer there, so mutations need the daemon bearer
+  token and answer 403 without one (see Auth below).
+  `ui_bind`/`ui_port` in the
   daemon config are deprecated and ignored for one release (one
   startup warning naming them); the dashboard bind is the
   UI process's own flags now.
@@ -1234,29 +1235,46 @@ live in the daemon alone, so the dashboard unit is secret-less.
   shows the recorded decision afterwards.
 - Auth: reads are open to anyone who can reach the dashboard or
   the daemon API — the same trust boundary as the container's
-  shell. Mutations are loopback-only at both hops (the UI edge
-  and the daemon re-checks its own peer; no forwarded-for header
-  is trusted anywhere); there is no token. That makes the
-  bridge/container-network deployment read-only — mutations
-  403 at the first non-loopback hop — until an auth model for
-  that topology is decided; shared loopback (host networking,
-  one namespace) is the supported mutation topology. Anything else is
-  refused with 403 and logged. A non-loopback bind logs a warning
-  at startup: neither surface has authentication, so anyone who
-  can reach it can read the queue.
-  For every mutation, both hops reject a supplied `Origin`
-  unless it matches `http://` plus the loopback `Host`, and a
-  supplied `Sec-Fetch-Site` unless it is `same-origin`; a
-  client with no `Origin` passes that gate and still faces
-  the loopback peer rule. Browser reads from a loopback peer
-  face the same origin rule, so a DNS-rebound site cannot
-  read state through the victim's browser; non-loopback reads
-  keep the unauthenticated behaviour above. After validating
-  the caller, the UI adds `Freshcrab-Update-Check: v1` for
-  update checks and the worker-control protocol header for
-  cancel/retry. The daemon requires exactly one such header
-  on each of those routes, including from direct clients, so
-  older proxies cannot skip the UI checks.
+  shell. Mutations (priority, decide, review-decide) are
+  authorized by a loopback peer or by the daemon's bearer
+  token: the operator configures `FRESHCRAB_API_TOKEN` or
+  `FRESHCRAB_API_TOKEN_FILE` in the daemon environment at
+  startup (32–512 characters, no whitespace; malformed refuses
+  startup; unset means loopback-only). The browser presents
+  `Authorization: Bearer <token>`; the UI edge allows a
+  loopback peer or a well-formed bearer header and forwards
+  the header transiently on those mutations only — the UI holds
+  no credential — and the daemon validates it in constant time
+  against its configured token. A presented header must
+  validate even when the UI reaches the daemon over loopback
+  (same host / host networking): the loopback hop never
+  launders a wrong token, and with no token configured any
+  presented token is refused. `POST /api/update-check`,
+  worker-control cancel/retry and scope preview/apply stay
+  loopback-only at both hops; a bearer token does not open
+  them. No forwarded-for header is
+  trusted anywhere. Anything else is refused with 403 and
+  logged; audit logs name the auth method, never the token.
+  The state DTO carries only whether a token is configured.
+  That makes the bridge/container-network deployment writable
+  with a token and read-only without one. A non-loopback bind
+  logs a warning at startup: reads have no authentication, so
+  anyone who can reach it can read the queue.
+  For every mutation, both hops reject a supplied
+  `Sec-Fetch-Site` other than `same-origin` and a browser
+  `Origin` that is not the UI's own: a loopback peer must name
+  this loopback UI (so a DNS-rebound site cannot ride the
+  no-token loopback path), a non-loopback token mutation must
+  be same-origin (`Origin` matching `Host`). A client with no
+  `Origin` passes that gate and still faces the peer/token
+  rule. Browser reads from a loopback peer face the loopback
+  origin rule; non-loopback reads keep the unauthenticated
+  behaviour above. After validating the caller, the UI adds
+  `Freshcrab-Update-Check: v1` for update checks and the
+  worker-control protocol header for cancel/retry. The daemon
+  requires exactly one such header on each of those routes,
+  including from direct clients, so older proxies cannot skip
+  the UI checks.
 - The notification link: with `ui_base_url` configured,
   notifications carry a second link line to the item's dashboard
   page after the forge link; unset means no UI line. The UI link

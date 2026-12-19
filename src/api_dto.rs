@@ -22,21 +22,34 @@
 //!
 //! Mutation authorization is part of this contract, not an
 //! implementation detail of the proxy: mutations authorize
-//! on the TCP peer (loopback only, unknown peer refused, no
-//! token). The UI enforces that rule at its own edge before
-//! proxying a mutation, and the daemon re-checks its peer; no
+//! on the TCP peer (loopback) or on the daemon-configured
+//! bearer token (`FRESHCRAB_API_TOKEN[_FILE]`, unset means
+//! loopback-only; an unknown peer is non-loopback) for
+//! priority/decide/review-decide; update-check, worker-control
+//! cancel/retry and scope preview/apply are loopback-only and
+//! a bearer token does not open them. The UI enforces the edge
+//! half before proxying a mutation — loopback peer or a
+//! well-formed bearer header, forwarded transiently, never
+//! held — and the daemon validates a presented token against
+//! its own configuration even on a loopback peer, so the UI's
+//! loopback hop never launders a wrong token; no
 //! `X-Forwarded-For` trust anywhere. Without the UI-edge check
 //! the daemon would see the UI process as a loopback peer for
 //! every browser and the rule would silently widen to anyone
-//! who can reach the UI bind. Audit lines log the peer each hop
-//! actually saw. For every mutation (`POST /api/priority`,
-//! `/api/decide`, `/api/review-decide`, `/api/update-check`,
+//! who can reach the UI bind. Audit lines log the peer and
+//! auth method each hop actually saw, never the token. The
+//! state DTO carries only whether a token is configured. For
+//! every mutation (`POST /api/priority`, `/api/decide`,
+//! `/api/review-decide`, `/api/update-check`,
 //! `/api/item/cancel`, `/api/item/retry`, `/api/scope/preview`,
-//! `/api/scope/apply`), both hops also
-//! reject a browser `Origin` that is not this loopback UI and
-//! any `Sec-Fetch-Site` other than `same-origin`; a client
-//! with no `Origin` passes that gate. Browser reads from a
-//! loopback peer face the same origin rule. The UI adds
+//! `/api/scope/apply`), both hops also reject a supplied
+//! `Sec-Fetch-Site` other than `same-origin` and a browser
+//! `Origin` that is not the UI's own (loopback UI for a
+//! loopback peer, same-origin `Origin`/`Host` for a
+//! non-loopback token mutation); scope additionally requires
+//! a local `Host` at both hops. A client with no `Origin`
+//! passes that gate. Browser reads from a loopback peer face
+//! the same origin rule. The UI adds
 //! `Freshcrab-Update-Check: v1` after validating an
 //! update-check caller and the worker-control protocol header
 //! after validating a cancel/retry caller; the daemon
@@ -143,6 +156,11 @@ pub struct StateDto {
     /// Stage timings at publish time; the cycle tab renders
     /// them and `GET /api/metrics` serves the same shape.
     pub efficiency_metrics: EfficiencyMetricsDto,
+    /// Whether the daemon has a mutation token configured:
+    /// the UI offers the token field only then, and says why
+    /// mutations are read-only on a non-loopback deployment
+    /// without one. The token itself never crosses the wire.
+    pub mutation_token_configured: bool,
 }
 
 /// Efficiency metrics: the daemon's stage-timing store as

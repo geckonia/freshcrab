@@ -1815,7 +1815,8 @@ mod tests {
         // therefore never pass, for the default instance or a
         // named one — and neither does any other daemon secret:
         // the Gitea, Bugzilla, Redmine, and Jira tokens and the
-        // notification webhooks stay in the daemon.
+        // notification webhooks and the API mutation token stay
+        // in the daemon.
         let env = [
             "GITHUB_TOKEN".to_string(),
             "GITLAB_TOKEN".to_string(),
@@ -1829,6 +1830,8 @@ mod tests {
             "GEECTL_OBS_SSH_KEY_SUSE".to_string(),
             "FRESHCRAB_DISCORD_WEBHOOK_URL".to_string(),
             "FRESHCRAB_SLACK_WEBHOOK_URL".to_string(),
+            "FRESHCRAB_API_TOKEN".to_string(),
+            "FRESHCRAB_API_TOKEN_FILE".to_string(),
         ];
         for resolved in [
             ResolvedInstance {
