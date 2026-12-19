@@ -2213,6 +2213,7 @@ pub struct FakeObsGateway {
     /// the queried package pin it here instead of the single
     /// canned answer.
     pub devel_project_by_key: BTreeMap<String, (String, String)>,
+    pub devel_project_calls: std::cell::RefCell<Vec<String>>,
     /// Staged `devel_project` answers, consumed in call order
     /// before the canned answer: a test that needs the mapping to
     /// change mid-check stages the pre-change answers first and
@@ -2252,6 +2253,7 @@ pub struct FakeObsGateway {
     pub open_requests_for_package: Result<Vec<String>, GeectlError>,
     pub search_requests: Result<Vec<Request>, GeectlError>,
     pub factory_packages_for_devel: Result<Vec<String>, GeectlError>,
+    pub factory_packages_for_devel_calls: std::cell::Cell<usize>,
     /// Whether a canned declined revision still carries the
     /// current tree. Defaults to carrying: a test that does not
     /// set it reads the decline as unfixed, like production
@@ -2401,6 +2403,7 @@ impl FakeObsGateway {
         FakeObsGateway {
             devel_project: Ok(None),
             devel_project_by_key: BTreeMap::new(),
+            devel_project_calls: Default::default(),
             devel_project_staged: std::cell::RefCell::new(std::collections::VecDeque::new()),
             devel_version: Ok(None),
             resolve_changelog_target_server: Ok(None),
@@ -2418,6 +2421,7 @@ impl FakeObsGateway {
             open_requests_for_package: Ok(Vec::new()),
             search_requests: Ok(Vec::new()),
             factory_packages_for_devel: Ok(Vec::new()),
+            factory_packages_for_devel_calls: Default::default(),
             source_revision_carries_current: Ok(true),
             package_log: Ok(Vec::new()),
             package_log_calls: std::cell::RefCell::new(Vec::new()),
@@ -2697,6 +2701,7 @@ impl ObsGateway for FakeObsGateway {
         _project: &str,
         package: &str,
     ) -> Result<Option<(String, String)>, GeectlError> {
+        self.devel_project_calls.borrow_mut().push(package.into());
         if let Some(staged) = self.devel_project_staged.borrow_mut().pop_front() {
             return Ok(staged);
         }
@@ -2793,10 +2798,21 @@ impl ObsGateway for FakeObsGateway {
 
     fn factory_packages_for_devel(
         &self,
-        _devel_project: &str,
-        _devel_package: &str,
+        project: &str,
+        package: &str,
     ) -> Result<Vec<String>, GeectlError> {
-        self.factory_packages_for_devel.clone()
+        self.factory_packages_for_devel_calls
+            .set(self.factory_packages_for_devel_calls.get() + 1);
+        let mut names = self.factory_packages_for_devel.clone()?;
+        names.extend(
+            self.devel_project_by_key
+                .iter()
+                .filter(|(_, (p, n))| p == project && n == package)
+                .map(|(name, _)| name.clone()),
+        );
+        names.sort();
+        names.dedup();
+        Ok(names)
     }
 
     fn source_file(

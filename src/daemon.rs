@@ -2558,8 +2558,10 @@ fn persist_auth_breaker(auth_breaker: &AuthBreaker, breaker_path: &std::path::Pa
 /// save retries, as its failure log promises. The queue-clean
 /// flag is untouched: no save ran, so a dirty queue stays
 /// dirty and its reload stays skipped.
+#[allow(clippy::too_many_arguments)]
 fn finish_cycle_without_obs_client(
     api_state: &Arc<ApiState>,
+    mut queue: std::sync::MutexGuard<'_, Queue>,
     queue_clean: bool,
     dry_run: &DryRun,
     ui_base_url: Option<String>,
@@ -2568,7 +2570,6 @@ fn finish_cycle_without_obs_client(
     breaker_path: &std::path::Path,
 ) {
     {
-        let mut queue = lock_queue(&api_state.queue);
         let observer = lock_observer(&api_state.observer);
         let reloaded = maybe_reload_queue(&mut queue, queue_clean, dry_run);
         queue.check_instance = None;
@@ -2588,6 +2589,7 @@ fn finish_cycle_without_obs_client(
             },
         );
     }
+    drop(queue);
     persist_auth_breaker(auth_breaker, breaker_path);
 }
 
@@ -2777,6 +2779,8 @@ pub fn run_daemon(
     let mut interval = Duration::ZERO;
     let mut config_current;
     loop {
+        // Scope Apply holds this same lock through replacement.
+        let mut queue = lock_queue(&shared_queue);
         match load_config(config_path) {
             Ok(reloaded) => {
                 current = reloaded;
@@ -2840,6 +2844,7 @@ pub fn run_daemon(
                 );
                 finish_cycle_without_obs_client(
                     &api_state,
+                    queue,
                     queue_clean,
                     dry_run,
                     current.ui_base_url.clone(),
@@ -2857,7 +2862,6 @@ pub fn run_daemon(
             }
         };
         let (outcome, clean) = {
-            let mut queue = lock_queue(&shared_queue);
             let mut observer = lock_observer(&shared_observer);
             let reloaded = maybe_reload_queue(&mut queue, queue_clean, dry_run);
             queue.check_instance = verified_check_instance(
@@ -2912,6 +2916,7 @@ pub fn run_daemon(
             );
             (outcome, clean)
         };
+        drop(queue);
         queue_clean = clean;
         persist_auth_breaker(&auth_breaker, &breaker_path);
         match outcome {
@@ -8338,15 +8343,27 @@ mod tests {
         auth_breaker.trip(cycle_started, 42, "rejected".to_string());
         assert!(!breaker_path.exists());
 
-        finish_cycle_without_obs_client(
-            &state,
-            true,
-            &live(),
-            None,
-            cycle_started,
-            &auth_breaker,
-            &breaker_path,
-        );
+        let (done, finished) = std::sync::mpsc::channel();
+        let worker = Arc::clone(&state);
+        let path = breaker_path.clone();
+        let cycle = std::thread::spawn(move || {
+            let queue = lock_queue(&worker.queue);
+            finish_cycle_without_obs_client(
+                &worker,
+                queue,
+                true,
+                &live(),
+                None,
+                cycle_started,
+                &auth_breaker,
+                &path,
+            );
+            done.send(()).unwrap();
+        });
+        finished
+            .recv_timeout(Duration::from_secs(5))
+            .expect("failed cycle deadlocked");
+        cycle.join().unwrap();
 
         let published = state.read_published().unwrap();
         assert!(!published.cycle.in_progress);
@@ -8362,6 +8379,14 @@ mod tests {
         assert!(lock_queue(&state.queue).find("external").is_some());
         assert!(breaker_path.exists());
         assert!(AuthBreaker::load(&breaker_path, cycle_started, 42).is_tripped());
+        let mut queue = state
+            .queue
+            .try_lock()
+            .expect("next cycle can take the queue");
+        state.mark_cycle_started(cycle_started + 1);
+        state.watch_cycle(&mut queue, true);
+        assert!(queue.on_progress.is_some());
+        assert!(state.read_published().unwrap().cycle.in_progress);
     }
 
     /// The `now` for the hygiene wiring tests.

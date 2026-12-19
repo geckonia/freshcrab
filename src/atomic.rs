@@ -21,6 +21,15 @@ use fs2::FileExt;
 /// name instead of a lossy replacement. Any failure removes the tmp file
 /// instead of leaving an orphan behind.
 fn write_tmp_file(path: &Path, text: &str) -> Result<PathBuf, String> {
+    write_tmp_file_mode(path, text, 0o666).map(|(tmp, _)| tmp)
+}
+
+pub(crate) fn write_tmp_file_mode(
+    path: &Path,
+    text: &str,
+    mode: u32,
+) -> Result<(PathBuf, std::fs::File), String> {
+    use std::os::unix::fs::OpenOptionsExt;
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -34,7 +43,12 @@ fn write_tmp_file(path: &Path, text: &str) -> Result<PathBuf, String> {
         tmp = path.to_path_buf();
         tmp.as_mut_os_string()
             .push(format!(".{pid}.{nanos}.{attempt}.tmp"));
-        match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+        match OpenOptions::new()
+            .mode(mode)
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
             Ok(f) => {
                 file = Some(f);
                 break;
@@ -57,8 +71,7 @@ fn write_tmp_file(path: &Path, text: &str) -> Result<PathBuf, String> {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("cannot fsync file {tmp:?}: {e}"));
     }
-    drop(file);
-    Ok(tmp)
+    Ok((tmp, file))
 }
 
 #[cfg(test)]
@@ -89,7 +102,7 @@ pub(crate) fn sync_parent_dir(path: &Path, action: &str, landed: &str, durabilit
 
 /// Rename a tmp file over `path` and fsync the parent directory
 /// under the [`sync_parent_dir`] policy.
-fn rename_tmp_file(tmp: &Path, path: &Path) -> Result<(), String> {
+pub(crate) fn rename_tmp_file(tmp: &Path, path: &Path) -> Result<(), String> {
     #[cfg(test)]
     FAIL_RENAME.with_borrow_mut(|target| {
         if target.as_deref() == Some(path) {
@@ -363,10 +376,12 @@ fn guard_lock_with_retry_hook(
     sleep: &mut dyn FnMut(std::time::Duration),
 ) -> Result<std::fs::File, String> {
     let lock_path = guard_lock_path(path);
+    use std::os::unix::fs::OpenOptionsExt;
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
         .open(&lock_path)
         .map_err(|e| {
             format!(
@@ -374,6 +389,9 @@ fn guard_lock_with_retry_hook(
                 path.display()
             )
         })?;
+    if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+        return Err(format!("not a regular guard lock: {lock_path:?}"));
+    }
     // A timeout is transient, not a failure: a scheduling delay
     // under load can hold the lock for a whole window, so the
     // acquisition retries across further windows on the same lock

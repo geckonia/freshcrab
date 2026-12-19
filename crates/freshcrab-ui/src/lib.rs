@@ -206,7 +206,7 @@ fn daemon_request(
     target: &str,
     content_type: Option<&str>,
     body: &[u8],
-    checked_update: bool,
+    checked_mutation: bool,
 ) -> std::io::Result<RawResponse> {
     if let Some(content_type) = content_type
         && content_type.chars().any(|c| c.is_control())
@@ -227,8 +227,14 @@ fn daemon_request(
     if let Some(content_type) = content_type {
         head.push_str(&format!("Content-Type: {content_type}\r\n"));
     }
-    if checked_update {
-        head.push_str("Freshcrab-Update-Check: v1\r\n");
+    if checked_mutation {
+        match target.split('?').next() {
+            Some("/api/update-check") => head.push_str("Freshcrab-Update-Check: v1\r\n"),
+            Some("/api/scope/preview" | "/api/scope/apply") => {
+                head.push_str("X-Freshcrab-Scope: 1\r\n")
+            }
+            _ => {}
+        }
     }
     head.push_str("\r\n");
     stream.write_all(head.as_bytes())?;
@@ -611,7 +617,7 @@ impl UiServer {
         }
         if !matches!(
             request.path.as_str(),
-            "/" | "/budget" | "/item" | "/activity"
+            "/" | "/budget" | "/item" | "/activity" | "/scope"
         ) {
             return RawResponse::from_response(&Response::not_found_route(false));
         }
@@ -725,7 +731,12 @@ impl UiServer {
     fn proxy(&self, request: &HttpRequest, remote: Option<SocketAddr>) -> RawResponse {
         let mutation = matches!(
             request.path.as_str(),
-            "/api/priority" | "/api/decide" | "/api/review-decide" | "/api/update-check"
+            "/api/priority"
+                | "/api/decide"
+                | "/api/review-decide"
+                | "/api/update-check"
+                | "/api/scope/preview"
+                | "/api/scope/apply"
         ) && request.method == "POST";
         if mutation {
             let remote_str = remote
@@ -753,7 +764,7 @@ impl UiServer {
             &target,
             request.content_type.as_deref(),
             &request.body,
-            mutation && request.path == "/api/update-check",
+            mutation,
         ) {
             Ok(response) => response,
             Err(e) => RawResponse::from_response(&Response::service_unavailable(
@@ -858,13 +869,26 @@ fn handle_connection(stream: &mut TcpStream, server: &mut UiServer) {
     let deadline = Instant::now() + Duration::from_secs(CONNECTION_TIMEOUT_SECS);
     let response = match read_request(&mut DeadlineReader::new(stream, deadline), deadline) {
         Ok(request) => server.handle(&request, stream.peer_addr().ok()),
-        Err(ParseError::Oversized(target)) => RawResponse::from_response(
-            &Response::payload_too_large(is_api_target(target.as_deref())),
-        ),
-        Err(ParseError::Malformed(target)) => {
+        Err(ParseError::Oversized(target)) => {
+            freshcrab::api::audit_scope_request(
+                "freshcrab-ui",
+                target.as_deref(),
+                stream.peer_addr().ok(),
+                413,
+            );
+            RawResponse::from_response(&Response::payload_too_large(is_api_target(
+                target.as_deref(),
+            )))
+        }
+        Err(ParseError::Malformed(target) | ParseError::Incomplete(target)) => {
+            freshcrab::api::audit_scope_request(
+                "freshcrab-ui",
+                target.as_deref(),
+                stream.peer_addr().ok(),
+                400,
+            );
             RawResponse::from_response(&Response::bad_request(is_api_target(target.as_deref())))
         }
-        Err(ParseError::Incomplete) => RawResponse::from_response(&Response::bad_request(false)),
         Err(ParseError::Forbidden) => RawResponse::from_response(&Response::forbidden(true)),
     };
     let _ = stream.write_all(&response.render());

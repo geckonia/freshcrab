@@ -1542,6 +1542,12 @@ impl DeclinedFiling {
     }
 }
 
+enum EntryScope<'a> {
+    Package,
+    Repository(&'a str),
+    StaleFix,
+}
+
 /// One queued update.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QueueEntry {
@@ -1561,6 +1567,9 @@ pub struct QueueEntry {
     /// The collector that confirmed the upstream version.
     #[serde(default)]
     pub source: String,
+    /// The same review reference can be rebound while its old fix is queued.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix_work_origin: Option<String>,
     pub status: String,
     /// The distribution this update is for.
     #[serde(default)]
@@ -2020,6 +2029,7 @@ impl QueueEntry {
             factory_version: factory_version.to_string(),
             upstream_version: upstream_version.to_string(),
             source: source.to_string(),
+            fix_work_origin: None,
             status: "pending".to_string(),
             target: target.clone(),
             kind,
@@ -3564,6 +3574,19 @@ impl Queue {
         self.merge_disk_state().map(|(merged, _)| merged)
     }
 
+    // Scope reads need the daemon's merge rules, but must not advance its save baseline.
+    pub(crate) fn merged_scope_view(&self, disk: &StatusQueue) -> Result<StatusQueue, QueueError> {
+        let mut view = Self::empty(&self.path, None);
+        view.entries.clone_from(&self.entries);
+        view.reviews.clone_from(&self.reviews);
+        view.loaded_entries.clone_from(&self.loaded_entries);
+        view.loaded_reviews.clone_from(&self.loaded_reviews);
+        view.entry_locks_taken.clone_from(&self.entry_locks_taken);
+        view.record_locks_taken.clone_from(&self.record_locks_taken);
+        view.merge_from_disk(disk)?;
+        Ok(StatusQueue(view))
+    }
+
     fn merge_disk_state(&mut self) -> Result<(bool, Option<String>), QueueError> {
         // One read: this text is both the existence check and the
         // parse input, so the merge can never approve one version of
@@ -3586,11 +3609,16 @@ impl Queue {
             );
             return Ok((false, None));
         }
+        let merged = self.merge_from_disk(&disk)?;
+        Ok((merged, Some(text)))
+    }
+
+    fn merge_from_disk(&mut self, disk: &Self) -> Result<bool, QueueError> {
         self.comparisons_dirty |= disk.comparisons_dirty;
         let mut merged = false;
         // Only guarded writers append; cycle outcomes apply by ID after this merge.
         if self.update_checks != disk.update_checks {
-            self.update_checks = disk.update_checks;
+            self.update_checks.clone_from(&disk.update_checks);
             merged = true;
         }
         // One clock reading for the whole merge: staleness is
@@ -3738,7 +3766,7 @@ impl Queue {
             self.loaded_mtime = disk.loaded_mtime;
             self.loaded_hash = disk.loaded_hash;
         }
-        Ok((merged, Some(text)))
+        Ok(merged)
     }
 
     /// Merge the disk lock into the in-memory lock with the load-time
@@ -5202,6 +5230,7 @@ impl Queue {
             existing.factory_version = entry.factory_version;
             existing.upstream_version = entry.upstream_version;
             existing.source = entry.source;
+            existing.fix_work_origin = entry.fix_work_origin;
             existing.target = entry.target;
             existing.kind = entry.kind;
             // The refresh carries the incoming identity: a Hotfix
@@ -5349,20 +5378,118 @@ impl Queue {
         now: u64,
         urgent_cap: usize,
     ) -> Vec<&QueueEntry> {
+        self.pending_in_scope(config, now, urgent_cap, None)
+    }
+
+    fn entry_scope(&self, entry: &QueueEntry) -> EntryScope<'_> {
+        if entry.kind == UpdateKind::Hotfix {
+            let record = self.find_review(&entry.instance, &entry.source);
+            // Legacy fixes remain review work even if their review disappeared.
+            if entry.fix_work_origin.is_some()
+                || record.is_some()
+                || entry.source.starts_with("obs:")
+                || entry.source.starts_with("gitea:")
+                || entry.source.starts_with("github:")
+                || entry.source.starts_with("gitlab:")
+            {
+                return record
+                    .and_then(|r| r.routed_fix_target(entry))
+                    .map_or(EntryScope::StaleFix, EntryScope::Repository);
+            }
+        }
+        EntryScope::Package
+    }
+
+    pub(crate) fn watches_entry(
+        &self,
+        config: &crate::config::Config,
+        entry: &QueueEntry,
+        membership: Option<&BTreeSet<String>>,
+    ) -> bool {
+        if membership.is_some_and(|names| !names.contains(&entry.package)) {
+            return false;
+        }
+        match self.entry_scope(entry) {
+            EntryScope::Package => config.watched(&entry.package),
+            EntryScope::Repository(target) => {
+                config.repository_in_scope(target, Some(&entry.package))
+            }
+            EntryScope::StaleFix => false,
+        }
+    }
+
+    pub(crate) fn escalate_stale_fixes(&mut self, dry_run: &DryRun) -> Result<usize, QueueError> {
+        let stale: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|entry| {
+                entry.status == "pending"
+                    && entry.lock.is_none()
+                    && entry.spawn_record.is_none()
+                    && matches!(self.entry_scope(entry), EntryScope::StaleFix)
+            })
+            .map(|entry| {
+                (
+                    entry.package.clone(),
+                    entry.instance.clone(),
+                    entry
+                        .fix_work_origin
+                        .is_none()
+                        .then(|| entry.source.clone()),
+                    entry.action_intent.clone(),
+                )
+            })
+            .collect();
+        for (package, instance, legacy, intent) in &stale {
+            let reason =
+                "Hotfix review provenance missing or stale; recheck the review before retrying";
+            if let Some(intent) = intent {
+                // Escalation consumes the intent. Keep the routed grade: the action may have landed.
+                self.escalate_for(
+                    package,
+                    instance,
+                    &format!("{reason}; unreconciled action intent: {intent}"),
+                    dry_run,
+                )?;
+                continue;
+            }
+            self.escalate_for(package, instance, reason, dry_run)?;
+            if dry_run.live()
+                && let Some(record) = legacy
+                    .as_ref()
+                    .and_then(|source| self.find_review_mut(instance, source))
+                && record.routed_grade_target(package).is_some()
+            {
+                record.fix_work_routed_key = None;
+            }
+        }
+        Ok(stale.len())
+    }
+
+    pub(crate) fn pending_in_scope(
+        &self,
+        config: &crate::config::Config,
+        now: u64,
+        urgent_cap: usize,
+        membership: Option<&BTreeSet<String>>,
+    ) -> Vec<&QueueEntry> {
         // A zero cap would invert urgency: every urgent entry
         // would trail Routine (see the split below). The only
         // caller passes a batch size clamped to at least 1;
         // clamp here too so a future zero-cap caller cannot
         // invert.
         let urgent_cap = urgent_cap.max(1);
-        let pending = self.pending_prioritized(config, now);
-        let (urgent, routine): (Vec<&QueueEntry>, Vec<&QueueEntry>) =
-            pending.into_iter().partition(|e| {
-                config
-                    .effective_priority(&e.package, e.kind.default_priority())
-                    .rank()
-                    < Priority::Routine.rank()
-            });
+        // An excluded urgent entry must not spend a slot ahead of eligible security work.
+        let pending = self
+            .pending_prioritized(config, now)
+            .into_iter()
+            .filter(|e| self.watches_entry(config, e, membership));
+        let (urgent, routine): (Vec<&QueueEntry>, Vec<&QueueEntry>) = pending.partition(|e| {
+            config
+                .effective_priority(&e.package, e.kind.default_priority())
+                .rank()
+                < Priority::Routine.rank()
+        });
         // Cap the urgent prefix per scan at `urgent_cap` (the
         // dispatcher batch size): the urgent entries past the
         // cap go behind the rotated Routine tail, so a persistent
@@ -5621,6 +5748,21 @@ impl Queue {
                     .map(|(_, package)| package.to_string())
             })
             .collect()
+    }
+
+    pub(crate) fn learn_fix_pins(&mut self, pins: &std::collections::HashMap<String, String>) {
+        if pins.is_empty() {
+            return;
+        }
+        for entry in &mut self.entries {
+            if let Some(pinned) = entry
+                .fix_work_origin
+                .as_ref()
+                .and_then(|origin| pins.get(origin))
+            {
+                entry.fix_work_origin = Some(pinned.clone());
+            }
+        }
     }
 
     /// The review records, mutably. The review queue
@@ -11942,6 +12084,112 @@ mod tests {
         let entry = q.find("qux").unwrap();
         assert!(entry.pending_filing.is_some());
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn legacy_maintenance_forge_orphans_never_dispatch() {
+        for source in ["github:owner/foo#42", "gitlab:group/sub/foo!42"] {
+            let mut q = Queue::open(&tmp_path()).unwrap();
+            let entry =
+                QueueEntry::new("foo", "", "", source, &Target::Factory, UpdateKind::Hotfix);
+            q.add(entry, DedupChecks::none(), &live()).unwrap();
+            let cfg = crate::config::Config {
+                packages: vec!["foo".into()],
+                ..Default::default()
+            };
+            assert!(q.pending_in_scope(&cfg, 0, 1, None).is_empty());
+            assert_eq!(q.escalate_stale_fixes(&live()).unwrap(), 1);
+            assert_eq!(q.find("foo").unwrap().status, "escalated");
+        }
+    }
+
+    #[test]
+    fn stale_fix_preserves_a_revoked_workers_collect_path() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let mut q = crate::test_support::tmp_queue(dir.path());
+        let handover = write_test_handover(dir.path(), "run-1.json", "run-1", "revoked");
+        fs::write(dir.path().join("work/run-1/completion.json"), "{}").unwrap();
+        let entry = QueueEntry::new(
+            "foo",
+            "",
+            "",
+            "obs:42",
+            &Target::Factory,
+            UpdateKind::Hotfix,
+        );
+        q.add(entry, DedupChecks::none(), &live()).unwrap();
+        q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new_muse(
+                "run-1",
+                handover.to_str().unwrap(),
+                dir.path().to_str().unwrap(),
+            ),
+            &live(),
+        )
+        .unwrap();
+        for attested in [false, true] {
+            if attested {
+                write_test_handover(dir.path(), "run-1.json", "run-1", "completed");
+            }
+            q.reclaim_stale(4600, &live(), &|_| crate::config::DEFAULT_CLAIM_WINDOW_SECS)
+                .unwrap();
+            assert_eq!(q.escalate_stale_fixes(&live()).unwrap(), 0);
+            let entry = q.find("foo").unwrap();
+            assert!(entry.spawn_record.is_some());
+            assert_eq!(entry.muse_spawn_finished(), attested);
+        }
+    }
+
+    #[test]
+    fn stale_fix_escalates_residual_intent_only_after_unlock() {
+        let mut q = Queue::open(&tmp_path()).unwrap();
+        let mut entry = QueueEntry::new(
+            "foo",
+            "",
+            "",
+            "obs:42",
+            &Target::Factory,
+            UpdateKind::Hotfix,
+        );
+        entry.fix_work_origin = Some("old".into());
+        entry.pending_filing = Some(pending_filing());
+        q.add(entry, DedupChecks::none(), &live()).unwrap();
+        q.lock_entry("foo", "submitter", now_unix(), &live())
+            .unwrap();
+        q.record_action_intent("foo", "file SR for foo", &live())
+            .unwrap();
+        assert_eq!(q.escalate_stale_fixes(&live()).unwrap(), 0);
+        q.unlock_entry("foo", &live()).unwrap();
+        assert!(q.find("foo").unwrap().action_intent.is_some());
+        assert_eq!(q.escalate_stale_fixes(&live()).unwrap(), 1);
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        assert!(entry.action_intent.is_none());
+        assert!(entry.pending_filing.is_none());
+    }
+
+    #[test]
+    fn stale_fix_with_deferred_filing_escalates() {
+        let mut q = Queue::open(&tmp_path()).unwrap();
+        let mut entry = QueueEntry::new(
+            "foo",
+            "",
+            "",
+            "obs:42",
+            &Target::Factory,
+            UpdateKind::Hotfix,
+        );
+        entry.fix_work_origin = Some("old".into());
+        entry.pending_filing = Some(pending_filing());
+        q.add(entry, DedupChecks::none(), &live()).unwrap();
+        assert!(q.find("foo").unwrap().pending_filing.is_some());
+        assert_eq!(q.escalate_stale_fixes(&live()).unwrap(), 1);
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        assert!(entry.pending_filing.is_none());
     }
 
     #[test]
