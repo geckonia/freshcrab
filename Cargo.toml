@@ -72,8 +72,7 @@ sha2 = "0.11"
 # them (md5 0.8 is already in the lock via geectl).
 md5 = "0.8"
 # SHA-1 for the same check on the Gitea arm: the branch listing
-# carries git blob SHAs (sha1 0.10 is already in the lock via
-# geectl).
+# carries git blob SHAs.
 sha1 = "0.11"
 # Base64 for the HTTP Basic auth header.
 base64 = "0.23"

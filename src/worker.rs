@@ -4332,7 +4332,11 @@ pub(crate) fn gitea_blob_sha(content: &str) -> String {
     let mut hasher = Sha1::new();
     hasher.update(format!("blob {}\0", content.len()).as_bytes());
     hasher.update(content.as_bytes());
-    format!("{:x}", hasher.finalize())
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 /// The first snapshot file whose bytes do not match the tree listing
@@ -4565,6 +4569,18 @@ mod tests {
                 files: target_files,
             },
         )
+    }
+
+    #[test]
+    fn gitea_blob_sha_matches_git_blob_id() {
+        assert_eq!(
+            gitea_blob_sha("hello\n"),
+            "ce013625030ba8dba906f756967f9e9ca394464a"
+        );
+        assert_eq!(
+            gitea_blob_sha(""),
+            "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+        );
     }
 
     #[test]
