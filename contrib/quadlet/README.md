@@ -6,7 +6,7 @@ packaging skill's `contrib/container/` skeleton (issue #44).
 
 | File | What it is |
 |---|---|
-| `freshcrab.container` | the daemon unit: `freshcrab daemon --config /etc/freshcrab/config.yaml`, secrets + state |
+| `freshcrab.container` | the daemon unit: queue store in the state volume, config and review ruleset in the config volume, secrets as the daemon environment |
 | `freshcrab-ui.container` | the dashboard unit: `freshcrab-ui` against the daemon API, no secrets, no volumes |
 | `freshcrab-update.service` | rebuilds the image once, restarts both units |
 | `freshcrab-update.timer` | nightly update, enabled deliberately |
@@ -15,10 +15,25 @@ packaging skill's `contrib/container/` skeleton (issue #44).
 ## Install
 
 ```sh
-mkdir -p ~/.config/containers/systemd
+mkdir -p ~/.config/containers/systemd ~/.config/freshcrab
 cp contrib/quadlet/freshcrab.* ~/.config/containers/systemd/
+cp config.yaml review_ruleset.json ~/.config/freshcrab/
 systemctl --user daemon-reload
 ```
+
+Edit `~/.config/freshcrab/config.yaml` for the deployment. The
+unit mounts that directory read-only at `/etc/freshcrab` and
+runs the daemon as
+`freshcrab --queue /var/lib/freshcrab/queue.json --review-ruleset /etc/freshcrab/review_ruleset.json daemon --config /etc/freshcrab/config.yaml`.
+Without `review_ruleset.json` beside the config, review-queue
+classification fails (the cycle still runs, but nothing
+classifies).
+
+An existing deployment creates the secrets it does not have yet
+and copies `review_ruleset.json` into `~/.config/freshcrab/`
+before restarting on the updated unit: a missing secret stops
+the unit starting, and the ruleset is read from the config
+volume, not the state volume.
 
 The daemon needs a checkout to build from until its image is
 published: keep one at `~/src/freshcrab` (the path the update
@@ -30,17 +45,73 @@ published image.
 
 ## Secrets
 
-Create the five podman secrets before the first start. They are
-scoped to the daemon's executor process only (environment of the
-daemon process); no secret is mounted into any worker sandbox.
+Create every podman secret the unit names before the first
+start: a missing secret stops the unit starting, and podman
+secrets cannot be empty. The secrets are scoped to the daemon
+process only (its environment); no secret is mounted into any
+worker sandbox.
+
+The OBS login and the Gitea token are required and must hold
+real values — geectl rejects a blank credential:
 
 ```sh
 printf '%s' "$GEECTL_OBS_USERNAME" | podman secret create freshcrab-geectl-obs-username -
 printf '%s' "$GEECTL_OBS_PASSWORD" | podman secret create freshcrab-geectl-obs-password -
 printf '%s' "$GEECTL_GITEA_TOKEN" | podman secret create freshcrab-gitea-token -
-printf '%s' "$BUGZILLA_API_KEY" | podman secret create freshcrab-bugzilla-api-key -
-printf '%s' "$REDMINE_API_KEY" | podman secret create freshcrab-redmine-api-key -
 ```
+
+The source keys and the notification webhook URLs are optional:
+the daemon reads a blank value as unconfigured, so an unused
+one is created holding a single space. The `${VAR:- }` form
+below does that automatically when the variable is unset or
+empty, and uses the real value when it is set. The Jira pair is
+both-or-neither: a half-configured pair reads as no credential.
+
+```sh
+printf '%s' "${BUGZILLA_API_KEY:- }" | podman secret create freshcrab-bugzilla-api-key -
+printf '%s' "${REDMINE_API_KEY:- }" | podman secret create freshcrab-redmine-api-key -
+printf '%s' "${GITHUB_TOKEN:- }" | podman secret create freshcrab-github-token -
+printf '%s' "${GITLAB_TOKEN:- }" | podman secret create freshcrab-gitlab-token -
+printf '%s' "${JIRA_USER:- }" | podman secret create freshcrab-jira-user -
+printf '%s' "${JIRA_TOKEN:- }" | podman secret create freshcrab-jira-token -
+printf '%s' "${FRESHCRAB_DISCORD_WEBHOOK_URL:- }" | podman secret create freshcrab-discord-webhook-url -
+printf '%s' "${FRESHCRAB_SLACK_WEBHOOK_URL:- }" | podman secret create freshcrab-slack-webhook-url -
+```
+
+### Credentials the unit cannot list
+
+Some credential names depend on the deployment, so the unit
+cannot name them: the OBS API key alternative
+(`GEECTL_OBS_APIKEY`, which takes precedence over the
+username/password pair when both are set), the per-instance
+alias variables (`GEECTL_OBS_USERNAME_<ALIAS>`,
+`GEECTL_OBS_PASSWORD_<ALIAS>`, `GEECTL_OBS_APIKEY_<ALIAS>`,
+`GEECTL_GITEA_TOKEN_<ALIAS>`), the per-host forge tokens
+(`GITHUB_TOKEN_<HOST>`, `GITLAB_TOKEN_<HOST>`, host uppercased
+with dots and dashes as underscores), and the agent provider
+key (`<PROVIDER>_API_KEY`, from the configured model). Add each
+one the deployment uses as a quadlet drop-in: create the
+podman secret, then name it in
+`~/.config/containers/systemd/freshcrab.container.d/10-credentials.conf`:
+
+```ini
+[Container]
+Secret=freshcrab-geectl-obs-apikey,type=env,target=GEECTL_OBS_APIKEY
+Secret=freshcrab-github-token-ghe-example-com,type=env,target=GITHUB_TOKEN_GHE_EXAMPLE_COM
+```
+
+```sh
+printf '%s' "$GEECTL_OBS_APIKEY" | podman secret create freshcrab-geectl-obs-apikey -
+systemctl --user daemon-reload
+systemctl --user restart freshcrab.service
+```
+
+Only add a drop-in secret that holds a real value: a blank
+geectl credential (`GEECTL_OBS_APIKEY`, the alias variables) is
+rejected, not read as unconfigured. The `_FILE` credential
+variants name host paths and are not used in the container;
+the secret is the file's content, delivered as the plain
+variable.
 
 The skill's human-run `secrets` subcommand ("run it yourself,
 never from an agent") does not transfer: provisioning is the
@@ -51,18 +122,19 @@ unencrypted under the home directory (mode 0600).
 
 | Volume | In the container | What it holds |
 |---|---|---|
-| `freshcrab-state` | `/var/lib/freshcrab` | queue store and daemon state |
+| `freshcrab-state` | `/var/lib/freshcrab` | the queue store (`/var/lib/freshcrab/queue.json`) and the state beside it: budget ledger, auth-breaker state, comparison cache |
 | `freshcrab-memory` | `/var/lib/freshcrab/memory` | durable observer memory |
 | `freshcrab-toolstate` | `/var/lib/freshcrab/toolstate` | tool state (geectl working state) |
 | `freshcrab-scratch` | `/var/tmp` | scratch |
 | tmpfs | `/var/cache/freshcrab` | cache, gone on stop |
-| `%h/.config/freshcrab` (ro) | `/etc/freshcrab` | `config.yaml` |
+| `%h/.config/freshcrab` (ro) | `/etc/freshcrab` | `config.yaml` and `review_ruleset.json` |
+
+The queue path is named in the unit's `Exec=` (and the image
+`CMD`), not left to the relative `queue.json` default in the
+image workdir: the state volume is the queue store's home
+regardless of the image's workdir.
 
 ## Run
-
-The daemon entry point exists: the unit runs the daemon as
-`freshcrab daemon --config /etc/freshcrab/config.yaml`, reading
-`config.yaml` from the read-only config volume:
 
 ```sh
 systemctl --user enable --now freshcrab.service freshcrab-ui.service
@@ -91,14 +163,16 @@ update runs from the start.
 ## What changed from the skill shape
 
 - The `opencode serve` process, the socat relay service and the
-  host workdir mount are gone: the unit runs the daemon binary as
-  `freshcrab daemon --config /etc/freshcrab/config.yaml` (it reads
-  `config.yaml` from the read-only config volume).
+  host workdir mount are gone: the unit runs the daemon binary
+  with the queue store in the state volume and the config and
+  review ruleset in the read-only config volume.
 - The six agent secrets (oscrc, tea config, GitHub hosts, Bugzilla
-  API key, SSH key, agent password) are four executor-scoped ones
-  (OBS login, Gitea token, Bugzilla API key). The SSH key, tea
-  config, GitHub hosts and agent password were the interactive
-  agent's, not the daemon's.
+  API key, SSH key, agent password) are the daemon's own
+  credentials: the OBS login, the Gitea token, the source keys
+  and the webhook URLs above. The SSH key, tea config, GitHub
+  hosts and agent password were the interactive agent's, not the
+  daemon's.
 - No relay, no drop-ins for relay/teardown, no per-instance
   templating: the daemon is a single unit, not a per-instance
-  agent server.
+  agent server. A drop-in adds deployment-specific credentials
+  only (see Secrets).

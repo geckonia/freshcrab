@@ -22,6 +22,8 @@ WORKDIR /var/lib/freshcrab
 COPY --from=build /src/target/release/freshcrab /usr/local/bin/freshcrab
 COPY --from=build /src/target/release/freshcrab-ui /usr/local/bin/freshcrab-ui
 ENTRYPOINT ["/usr/local/bin/freshcrab"]
-# Default args: the daemon. The unit Exec overrides this with the
-# same args; Exec is args-only because the ENTRYPOINT supplies argv[0].
-CMD ["daemon", "--config", "/etc/freshcrab/config.yaml"]
+# Default args: the daemon, with the queue store named in the
+# state volume and the review ruleset in the config volume. The
+# unit Exec overrides this with the same args; Exec is args-only
+# because the ENTRYPOINT supplies argv[0].
+CMD ["--queue", "/var/lib/freshcrab/queue.json", "--review-ruleset", "/etc/freshcrab/review_ruleset.json", "daemon", "--config", "/etc/freshcrab/config.yaml"]
