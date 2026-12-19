@@ -9,16 +9,24 @@
 //! `GET /api/worker-log` (the item page's initial
 //! worker-activity page), the existing
 //! `/api/queue`, `/api/item`, `/api/item/log`, `/api/budget` and
-//! `/api/activity` JSON handlers, and four mutations
+//! `/api/activity` JSON handlers, and the mutations
 //! (`POST /api/priority`, `/api/decide`, `/api/review-decide`,
-//! `POST /api/update-check`)
+//! `/api/update-check`, `/api/item/cancel`, `/api/item/retry`)
 //! with their loopback-only peer rule, `application/json`
 //! requirement, audit lines, and 503 while a cycle holds the
-//! queue lock. The `freshcrab-ui` process renders HTML from
-//! `/api/state` and proxies `/api/*` here, adding
-//! `Freshcrab-Update-Check: v1` after validating update-check
-//! callers. It holds no
-//! credentials, queue file, or config file.
+//! queue lock. Every mutation parse rejects a browser `Origin`
+//! that is not this loopback UI and any `Sec-Fetch-Site` other
+//! than `same-origin`; a client with no `Origin` (the CLI, the
+//! UI proxy hop) passes that gate and still faces the loopback
+//! peer rule. Browser reads from a loopback peer face the same
+//! origin rule, so a DNS-rebound site cannot read state through
+//! the victim's browser; reads from a non-loopback peer keep the
+//! documented unauthenticated LAN/bridge behaviour. The
+//! `freshcrab-ui` process renders HTML from `/api/state` and
+//! proxies `/api/*` here, adding `Freshcrab-Update-Check: v1`
+//! after validating update-check callers and the worker-control
+//! protocol header after validating cancel/retry callers. It
+//! holds no credentials, queue file, or config file.
 //!
 //! Reads render from the daemon-published snapshot, never the
 //! live queue: `ArcSwap<PublishedState>` seeded at startup,
@@ -880,13 +888,17 @@ fn read_chunk<R: Read>(
 /// and the response write run after the read, the write under
 /// its own CONNECTION_TIMEOUT_SECS socket timeout. Generic over
 /// `Read` so tests feed byte slices instead of binding a socket.
-pub fn read_request<R: Read>(reader: &mut R, deadline: Instant) -> Result<HttpRequest, ParseError> {
-    let result = read_request_at(reader, deadline, false);
+pub fn read_request<R: Read>(
+    reader: &mut R,
+    deadline: Instant,
+    peer: Option<SocketAddr>,
+) -> Result<HttpRequest, ParseError> {
+    let result = read_request_at(reader, deadline, false, peer);
     if let Err(ParseError::Malformed(Some(target)) | ParseError::Oversized(Some(target))) = &result
         && let Some(path) = target
             .split('?')
             .next()
-            .filter(|path| is_worker_control(path))
+            .filter(|path| is_mutation_path(path))
     {
         eprintln!("freshcrab-ui: refused mutation {path}");
     }
@@ -897,6 +909,7 @@ fn read_request_at<R: Read>(
     reader: &mut R,
     deadline: Instant,
     daemon: bool,
+    peer: Option<SocketAddr>,
 ) -> Result<HttpRequest, ParseError> {
     let mut head: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -922,7 +935,7 @@ fn read_request_at<R: Read>(
         method,
         content_type,
         update_check_v1,
-    } = parse_head(&head[..head_end], daemon)?;
+    } = parse_head(&head[..head_end], daemon, peer)?;
     if content_length > MAX_BODY_BYTES {
         return Err(ParseError::Oversized(Some(target.clone())));
     }
@@ -965,7 +978,21 @@ struct RequestHead {
 
 #[cfg(test)]
 fn parse_request(mut bytes: &[u8]) -> Result<HttpRequest, ParseError> {
-    read_request(&mut bytes, Instant::now() + Duration::from_secs(60))
+    read_request(
+        &mut bytes,
+        Instant::now() + Duration::from_secs(60),
+        Some("127.0.0.1:12345".parse().unwrap()),
+    )
+}
+
+fn local_host(host: Option<&str>) -> bool {
+    let Some(host) = host else { return false };
+    host.parse::<SocketAddr>()
+        .is_ok_and(|addr| addr.ip().is_loopback())
+        || matches!(host, "localhost" | "127.0.0.1" | "[::1]")
+        || host
+            .strip_prefix("localhost:")
+            .is_some_and(|port| port.parse::<u16>().is_ok())
 }
 
 // CLI clients need no Origin. Browser mutations must come from this loopback UI.
@@ -974,15 +1001,40 @@ fn local_origin(host: Option<&str>, origin: Option<&str>, site: Option<&str>) ->
         return false;
     }
     let Some(origin) = origin else { return true };
-    let Some(host) = host else { return false };
-    let local = host
-        .parse::<SocketAddr>()
-        .is_ok_and(|addr| addr.ip().is_loopback())
-        || matches!(host, "localhost" | "127.0.0.1" | "[::1]")
-        || host
-            .strip_prefix("localhost:")
-            .is_some_and(|port| port.parse::<u16>().is_ok());
-    local && origin.strip_prefix("http://") == Some(host)
+    local_host(host) && origin.strip_prefix("http://") == host
+}
+
+/// Browser reads: a loopback (or unknown) peer carrying browser
+/// headers must name this loopback UI, or a DNS-rebound site
+/// reads state through the victim's browser. A non-loopback
+/// peer keeps the unauthenticated LAN/bridge read behaviour,
+/// and a headerless client (CLI, the UI's daemon fetch) passes.
+fn read_origin_allowed(
+    host: Option<&str>,
+    origin: Option<&str>,
+    site: Option<&str>,
+    peer: Option<SocketAddr>,
+) -> bool {
+    if peer.is_some_and(|addr| !addr.ip().is_loopback()) {
+        return true;
+    }
+    if origin.is_some() {
+        return local_origin(host, origin, site);
+    }
+    match site {
+        None => true,
+        Some("same-origin" | "none") => local_host(host),
+        Some(_) => false,
+    }
+}
+
+/// Every POST mutation path: the one set the origin gate, the
+/// UI proxy edge, and the audit lines all name.
+pub fn is_mutation_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/api/priority" | "/api/decide" | "/api/review-decide" | update_check::PATH
+    ) || is_worker_control(path)
 }
 
 /// Parse the request line and the headers of one head (including
@@ -998,7 +1050,11 @@ fn local_origin(host: Option<&str>, origin: Option<&str>, site: Option<&str>) ->
 /// target, and Content-Type to the daemon verbatim, so a
 /// control byte accepted here would be a forged request line
 /// or header there.
-fn parse_head(bytes: &[u8], daemon: bool) -> Result<RequestHead, ParseError> {
+fn parse_head(
+    bytes: &[u8],
+    daemon: bool,
+    peer: Option<SocketAddr>,
+) -> Result<RequestHead, ParseError> {
     let text = std::str::from_utf8(bytes).map_err(|_| ParseError::Malformed(None))?;
     let mut lines = text
         .strip_suffix("\r\n")
@@ -1048,11 +1104,15 @@ fn parse_head(bytes: &[u8], daemon: bool) -> Result<RequestHead, ParseError> {
     let mut content_length: Option<usize> = None;
     let mut content_type: Option<String> = None;
     let mut update_check_v1 = false;
-    let worker_control = is_worker_control(target.split('?').next().unwrap_or_default());
+    let path = target.split('?').next().unwrap_or_default();
+    let worker_control = is_worker_control(path);
+    let mutation = method == "POST" && is_mutation_path(path);
+    let read = matches!(method, "GET" | "HEAD");
+    let gated = mutation || worker_control || read;
     let mut protocol = None;
     let (mut host, mut origin, mut site) = (None, None, None);
     for line in lines {
-        if line.is_empty() && !worker_control && !update_check {
+        if line.is_empty() && !gated {
             // The blank line terminates the headers.
             break;
         }
@@ -1084,7 +1144,7 @@ fn parse_head(bytes: &[u8], daemon: bool) -> Result<RequestHead, ParseError> {
                 return Err(ParseError::Forbidden);
             }
             update_check_v1 = true;
-        } else if worker_control || update_check {
+        } else if gated {
             let slot = if name.eq_ignore_ascii_case("host") {
                 &mut host
             } else if name.eq_ignore_ascii_case("origin") {
@@ -1107,7 +1167,14 @@ fn parse_head(bytes: &[u8], daemon: bool) -> Result<RequestHead, ParseError> {
             }
         }
     }
-    if (worker_control || update_check) && !local_origin(host, origin, site) {
+    let origin_allowed = if mutation || worker_control {
+        local_origin(host, origin, site)
+    } else if read {
+        read_origin_allowed(host, origin, site, peer)
+    } else {
+        true
+    };
+    if !origin_allowed {
         if update_check {
             eprintln!("refused cross-origin update check");
             return Err(ParseError::Forbidden);
@@ -3523,8 +3590,13 @@ fn handle_connection(
     scan_cache: &mut ScanCache,
 ) {
     let deadline = Instant::now() + Duration::from_secs(CONNECTION_TIMEOUT_SECS);
-    let response = match read_request_at(&mut DeadlineReader::new(stream, deadline), deadline, true)
-    {
+    let peer = stream.peer_addr().ok();
+    let response = match read_request_at(
+        &mut DeadlineReader::new(stream, deadline),
+        deadline,
+        true,
+        peer,
+    ) {
         Ok(request) => {
             if request.path == "/api/item/log" {
                 if stream.set_nonblocking(true).is_err() {
@@ -3606,13 +3678,14 @@ fn handle_connection(
 }
 
 fn refused_request(stream: &TcpStream, target: Option<&str>, response: Response) -> Response {
-    let action = match target.and_then(|t| t.split('?').next()) {
-        Some(run_controls::CANCEL) => "Cancel",
-        Some(run_controls::RETRY) => "Retry",
-        _ => return response,
+    let Some(path) = target
+        .and_then(|t| t.split('?').next())
+        .filter(|path| is_mutation_path(path))
+    else {
+        return response;
     };
     eprintln!(
-        "freshcrab-api: {action} refused request peer={:?} status={}",
+        "freshcrab-api: refused mutation {path} peer={:?} status={}",
         stream.peer_addr().ok(),
         response.status
     );
@@ -5914,6 +5987,70 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn all_mutations_and_browser_reads_refuse_rebound_origins() {
+        for path in ["/api/priority", "/api/decide", "/api/review-decide"] {
+            for headers in [
+                "Host: evil.example\r\nOrigin: http://evil.example",
+                "Host: localhost:8765\r\nOrigin: https://other.example",
+                "Host: localhost:8765\r\nSec-Fetch-Site: cross-site",
+                "Host: localhost:8765\r\nHost: localhost:8765",
+                "Host: localhost:8765\r\nOrigin: http://localhost:8765\r\nOrigin: http://localhost:8765",
+            ] {
+                let wire = format!("POST {path} HTTP/1.1\r\n{headers}\r\n\r\n");
+                assert!(parse_request(wire.as_bytes()).is_err(), "{path} {headers}");
+            }
+            for headers in [
+                "Host: localhost:8765\r\nOrigin: http://localhost:8765",
+                "Host: daemon:8081",
+            ] {
+                let wire = format!("POST {path} HTTP/1.1\r\n{headers}\r\n\r\n");
+                assert!(parse_request(wire.as_bytes()).is_ok(), "{path} {headers}");
+            }
+        }
+        for path in ["/api/state", "/api/entry-view?package=foo", "/"] {
+            for headers in [
+                "Host: evil.example\r\nOrigin: http://evil.example\r\nSec-Fetch-Site: same-origin",
+                "Host: evil.example\r\nSec-Fetch-Site: none",
+                "Host: localhost:8765\r\nOrigin: https://other.example",
+                "Host: localhost:8765\r\nSec-Fetch-Site: cross-site",
+            ] {
+                let wire = format!("GET {path} HTTP/1.1\r\n{headers}\r\n\r\n");
+                assert!(parse_request(wire.as_bytes()).is_err(), "{path} {headers}");
+            }
+            for headers in [
+                "Host: localhost:8765\r\nOrigin: http://localhost:8765\r\nSec-Fetch-Site: same-origin",
+                "Host: localhost:8765\r\nSec-Fetch-Site: none",
+                "Host: daemon:8081",
+            ] {
+                let wire = format!("GET {path} HTTP/1.1\r\n{headers}\r\n\r\n");
+                assert!(parse_request(wire.as_bytes()).is_ok(), "{path} {headers}");
+            }
+        }
+    }
+
+    #[test]
+    fn browser_read_gate_keeps_lan_reads_and_refuses_unknown_peer_origins() {
+        let wire = "GET /api/state HTTP/1.1\r\nHost: 192.168.1.5:8080\r\nOrigin: http://192.168.1.5:8080\r\nSec-Fetch-Site: same-origin\r\n\r\n";
+        let lan: Option<SocketAddr> = Some("192.168.1.9:12345".parse().unwrap());
+        assert!(
+            read_request(
+                &mut wire.as_bytes(),
+                Instant::now() + Duration::from_secs(60),
+                lan,
+            )
+            .is_ok()
+        );
+        assert!(
+            read_request(
+                &mut wire.as_bytes(),
+                Instant::now() + Duration::from_secs(60),
+                None,
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -8693,7 +8830,8 @@ mod tests {
     fn read_request_reads_a_head_and_body_one_byte_at_a_time() {
         let raw = b"GET /?q=a+b HTTP/1.1\r\nContent-Length: 3\r\n\r\nxyz";
         let mut reader = OneByteReader { bytes: raw, pos: 0 };
-        let request = read_request(&mut reader, Instant::now() + Duration::from_secs(60)).unwrap();
+        let request =
+            read_request(&mut reader, Instant::now() + Duration::from_secs(60), None).unwrap();
         assert_eq!(request.path, "/");
         assert_eq!(request.query, vec![("q".to_string(), "a b".to_string())]);
         assert_eq!(request.body, b"xyz");
@@ -8705,7 +8843,7 @@ mod tests {
         raw.extend(std::iter::repeat_n(b'a', MAX_REQUEST_BYTES));
         let mut reader = raw.as_slice();
         assert_eq!(
-            read_request(&mut reader, Instant::now() + Duration::from_secs(60)),
+            read_request(&mut reader, Instant::now() + Duration::from_secs(60), None),
             Err(ParseError::Oversized(None))
         );
     }
@@ -8718,7 +8856,7 @@ mod tests {
         let raw = b"GET / HTTP/1.1\r\n\r\n";
         let mut reader = raw.as_slice();
         assert_eq!(
-            read_request(&mut reader, Instant::now() - Duration::from_secs(1)),
+            read_request(&mut reader, Instant::now() - Duration::from_secs(1), None),
             Err(ParseError::Incomplete)
         );
     }
@@ -8747,6 +8885,7 @@ mod tests {
                     deadline,
                 },
                 deadline,
+                None,
             );
             (result, started.elapsed())
         });
@@ -8795,7 +8934,7 @@ mod tests {
         let mut reader =
             FailOnceReader::new(std::io::ErrorKind::TimedOut, b"GET / HTTP/1.1\r\n\r\n");
         assert_eq!(
-            read_request(&mut reader, Instant::now() + Duration::from_secs(60)),
+            read_request(&mut reader, Instant::now() + Duration::from_secs(60), None),
             Err(ParseError::Incomplete)
         );
     }
@@ -8805,7 +8944,7 @@ mod tests {
         let mut reader =
             FailOnceReader::new(std::io::ErrorKind::WouldBlock, b"GET / HTTP/1.1\r\n\r\n");
         assert_eq!(
-            read_request(&mut reader, Instant::now() + Duration::from_secs(60)),
+            read_request(&mut reader, Instant::now() + Duration::from_secs(60), None),
             Err(ParseError::Incomplete)
         );
     }
@@ -8814,7 +8953,7 @@ mod tests {
     fn read_request_retries_an_interrupted_read() {
         let mut reader =
             FailOnceReader::new(std::io::ErrorKind::Interrupted, b"GET / HTTP/1.1\r\n\r\n");
-        let request = read_request(&mut reader, Instant::now() + Duration::from_secs(60))
+        let request = read_request(&mut reader, Instant::now() + Duration::from_secs(60), None)
             .expect("an interrupted read is retried");
         assert_eq!(request.method, "GET");
         assert_eq!(request.path, "/");

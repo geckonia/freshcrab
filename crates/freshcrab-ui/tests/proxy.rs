@@ -382,6 +382,7 @@ fn update_check_checks_the_browser_peer_before_proxying() {
         freshcrab::api::read_request(
             &mut wire.as_bytes(),
             std::time::Instant::now() + std::time::Duration::from_secs(5),
+            loopback(),
         )
     };
     let body = r#"{"instance":"obs/https/api.opensuse.org","package":"curl","target":"factory"}"#;

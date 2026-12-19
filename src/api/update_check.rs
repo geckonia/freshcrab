@@ -202,6 +202,7 @@ mod tests {
             let request = match read_request(
                 &mut wire.as_bytes(),
                 Instant::now() + Duration::from_secs(5),
+                Some(peer.parse().unwrap()),
             ) {
                 Ok(request) => request,
                 Err(ParseError::Forbidden) => return Response::forbidden(true),
