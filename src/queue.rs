@@ -5900,7 +5900,7 @@ impl Queue {
         let mut pending: Vec<&QueueEntry> = self
             .entries
             .iter()
-            .filter(|e| e.status == "pending" && !e.needs_cancel_collection())
+            .filter(|e| e.status == "pending" && !e.cancelling() && !e.needs_cancel_collection())
             .filter(|e| {
                 e.cancellation
                     .as_ref()
@@ -27024,6 +27024,30 @@ third"
         assert_eq!(order, vec!["attempted", "fresh"]);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn pending_prioritized_excludes_cancelling_entries() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let mut q = crate::test_support::tmp_queue(dir.path());
+        add_entry(&mut q, "foo", UpdateKind::Routine);
+        add_entry(&mut q, "bar", UpdateKind::Routine);
+        q.entries[0].status = "pending".into();
+        q.entries[0].cancellation = Some(crate::queue::Cancellation {
+            run_id: "run-1".into(),
+            generation: 0,
+            requested_at: 1,
+            updated_at: 1,
+            phase: crate::queue::CancelPhase::Requested,
+            reconciled_at: None,
+            kill: crate::queue::KillProgress::Unsent,
+        });
+        let names: Vec<_> = q
+            .pending_prioritized(&crate::config::Config::default(), now_unix())
+            .iter()
+            .map(|e| e.package.as_str())
+            .collect();
+        assert_eq!(names, ["bar"]);
     }
 
     #[test]
