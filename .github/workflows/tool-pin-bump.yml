@@ -50,7 +50,7 @@ jobs:
       - name: Check default branch is set
         run: |
           if [ -z "${DEFAULT_BRANCH:-}" ]; then
-            echo "::error::github.event.repository.default_branch is empty; cannot pin the checkout to the default branch." >&2
+            echo "::error::github.event.repository.default_branch is empty; cannot reset to the default branch." >&2
             exit 1
           fi
       # The shared pat-check action probes the PAT (liveness, push
