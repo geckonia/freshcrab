@@ -2693,6 +2693,8 @@ pub(crate) mod tests {
             revoked_at: None,
             obs_build: None,
             obs_submission: None,
+            run_generation: 0,
+            cancellation: None,
             events: Vec::new(),
             escalation_notified: None,
             escalation_pending: None,

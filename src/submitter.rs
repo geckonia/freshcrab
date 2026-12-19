@@ -342,7 +342,7 @@ fn run_direct_filings(
     let pending: Vec<(String, String, PendingFiling)> = queue
         .entries()
         .iter()
-        .filter(|entry| entry.status == "pending")
+        .filter(|entry| entry.status == "pending" && !entry.cancelling())
         .filter_map(|entry| {
             entry
                 .pending_filing

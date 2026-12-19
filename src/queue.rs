@@ -54,7 +54,50 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
-pub const STATUSES: &[&str] = &["pending", "in_progress", "done", "blocked", "escalated"];
+pub const STATUSES: &[&str] = &[
+    "pending",
+    "in_progress",
+    "done",
+    "blocked",
+    "escalated",
+    "cancelled",
+];
+
+mod cancellation;
+pub(crate) use crate::api_dto::RunRequest;
+pub use cancellation::{CancelPhase, Cancellation};
+pub(crate) use cancellation::{KillProgress, RunAction};
+
+// Saved with the cleared spawn; a visible rename alone cannot release these effects.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct PendingCollection {
+    pub package: String,
+    pub charge_key: String,
+    pub spawn: SpawnRecord,
+    pub step: String,
+    pub tokens: Option<crate::observer::TokenSplit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pricing: Option<crate::observer::CollectionPricing>,
+    pub timestamps: Option<(u64, u64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rpmcrab_metrics: Option<crate::api_dto::RpmcrabMetricsDto>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct PendingMark {
+    pub path: String,
+    pub run_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct PendingReceipt {
+    pub path: String,
+    pub run_id: String,
+    pub backend: AgentBackend,
+    pub package: String,
+    pub instance: String,
+    pub alias: String,
+}
 
 /// The board phases of the skill's batch board (`batch-status.py`,
 /// #632): the phase vocabulary an external orchestrator records
@@ -1120,6 +1163,14 @@ pub struct HandoffRecord {
 }
 
 impl HandoffRecord {
+    pub(crate) fn can_respawn(&self, max_respawns: u32) -> bool {
+        self.kind == HandoffKind::Llm
+            && self.attempt <= max_respawns
+            && self.time_remaining_secs != Some(0)
+            && self.tokens_remaining != Some(0)
+            && self.micros_remaining != Some(0)
+    }
+
     /// Attach the decision options an ask offers (#632): the
     /// choices the human picks between. Capped at
     /// `EVENT_OPTIONS_CAP`; the text cap applies per option, like
@@ -1352,6 +1403,10 @@ pub struct SpawnRecord {
         deserialize_with = "crate::obs_build::stored_target"
     )]
     pub(crate) build_target: Option<crate::obs_build::Target>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) dispatch_charge: Option<Box<crate::observer::DispatchCharge>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) settlement_deferred: bool,
     /// The run id: the agent session id, shared by the brief file,
     /// the completion file, and the container name.
     pub run_id: String,
@@ -1387,6 +1442,8 @@ impl SpawnRecord {
     pub fn new(run_id: &str, container_id: &str, container_name: &str, workdir: &str) -> Self {
         SpawnRecord {
             build_target: None,
+            dispatch_charge: None,
+            settlement_deferred: false,
             run_id: run_id.to_string(),
             backend: AgentBackend::Opencode,
             container_id: Some(container_id.to_string()),
@@ -1402,6 +1459,8 @@ impl SpawnRecord {
     pub fn new_muse(run_id: &str, handover_path: &str, workdir: &str) -> Self {
         SpawnRecord {
             build_target: None,
+            dispatch_charge: None,
+            settlement_deferred: false,
             run_id: run_id.to_string(),
             backend: AgentBackend::Muse,
             container_id: None,
@@ -1418,6 +1477,8 @@ impl SpawnRecord {
     pub fn new_external(run_id: &str, handover_path: &str, workdir: &str) -> Self {
         SpawnRecord {
             build_target: None,
+            dispatch_charge: None,
+            settlement_deferred: false,
             run_id: run_id.to_string(),
             backend: AgentBackend::External,
             container_id: None,
@@ -1812,6 +1873,10 @@ pub struct QueueEntry {
     pub(crate) obs_build: Option<crate::obs_build::Observation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) obs_submission: Option<crate::obs_build::Submission>,
+    #[serde(default)]
+    pub run_generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancellation: Option<Cancellation>,
     /// The append-only per-entry event journal (#632): board
     /// transitions recorded through `freshcrab event`, escalations,
     /// decisions, and claims, oldest first, capped at
@@ -2114,6 +2179,8 @@ impl QueueEntry {
             revoked_at: None,
             obs_build: None,
             obs_submission: None,
+            run_generation: 0,
+            cancellation: None,
             events: Vec::new(),
             escalation_notified: None,
             escalation_pending: None,
@@ -2130,11 +2197,8 @@ impl QueueEntry {
     /// with no instance matches any entry for the package. Two
     /// Hotfix entries for the same package with different
     /// non-empty instances are different work items and never
-    /// collide. This is the enqueue / pre-check / load identity:
-    /// `Queue::add`, the fix-work router pre-check, and `compact`
-    /// all key on it, so a second instance's fix work never
-    /// refreshes away the first's, and a Routine entry never
-    /// coexists with fix work for the same package.
+    /// collide. This is the enqueue / pre-check rule, not the
+    /// identity of a stored run.
     pub fn matches_work_item(&self, package: &str, instance: &str) -> bool {
         self.package == package
             && (self.instance.is_empty() || instance.is_empty() || self.instance == instance)
@@ -2148,6 +2212,8 @@ impl QueueEntry {
         kind: UpdateKind,
     ) -> bool {
         self.matches_work_item(package, instance)
+            && !self.cancelling()
+            && !self.cancelled()
             && !(self.kind == UpdateKind::Hotfix && kind == UpdateKind::Hotfix)
             && self.declined_filing.as_ref().is_some_and(|declined| {
                 compare_evr(&declined.upstream_version, version) == Ordering::Equal
@@ -2161,6 +2227,12 @@ impl QueueEntry {
     /// only entries with no instance.
     pub fn matches_identity(&self, package: &str, instance: &str) -> bool {
         self.package == package && self.instance == instance
+    }
+
+    fn settlement_deferred(&self) -> bool {
+        self.spawn_record
+            .as_ref()
+            .is_some_and(|s| s.settlement_deferred)
     }
 
     /// True when this entry's handover run finished with a
@@ -2657,6 +2729,7 @@ pub type OpenSrCheck<'a> = dyn Fn(&str) -> Result<bool, GeectlError> + 'a;
 
 /// The dedup checkers for `Queue::add`. All are optional; a missing
 /// checker skips that check.
+#[derive(Clone, Copy)]
 pub struct DedupChecks<'a> {
     pub devel_version: Option<&'a DevelVersionCheck<'a>>,
     pub devel_package: Option<&'a DevelPackageCheck<'a>>,
@@ -2706,20 +2779,30 @@ pub enum GuardedSave {
 /// write refreshes it, including a sweep recording a source state
 /// on a `done` entry, so a swept `done` duplicate can be the kept
 /// entry; on equal `updated_at` the later file position wins,
-/// whatever the entries' statuses. Order follows first appearance,
+/// except that run history belongs to an exact instance even
+/// after Retry. Order follows first appearance,
 /// so a compacted file stays stable. A dropped duplicate's
 /// lock-carried action intent moves onto the kept entry when the
 /// kept entry has no intent of its own (see `carry_lock_intent`).
 fn compact(entries: Vec<QueueEntry>) -> Vec<QueueEntry> {
     let mut kept: Vec<QueueEntry> = Vec::new();
-    // An empty instance matches the first slot, and replacement can change its instance.
+    // Legacy rows may have been re-stamped. A new spawn clears cancellation but retains its generation.
+    let legacy =
+        |e: &QueueEntry| e.run_generation == 0 && e.cancellation.is_none() && !e.cancelled();
     let mut slots = std::collections::HashMap::<String, Vec<usize>>::new();
     for entry in entries {
         let candidates = slots.entry(entry.package.clone()).or_default();
         let at = candidates
             .iter()
             .copied()
-            .find(|&i| kept[i].matches_work_item(&entry.package, &entry.instance));
+            .find(|&i| kept[i].matches_identity(&entry.package, &entry.instance))
+            .or_else(|| {
+                candidates.iter().copied().find(|&i| {
+                    legacy(&entry)
+                        && legacy(&kept[i])
+                        && kept[i].matches_work_item(&entry.package, &entry.instance)
+                })
+            });
         match at {
             Some(at) => {
                 let prev = kept[at].updated_at.parse::<u64>().unwrap_or(0);
@@ -2908,6 +2991,16 @@ struct QueueStoreFile<Entries = Vec<QueueEntry>, Reviews = Vec<ReviewRecord>> {
     /// without the field load with none (scan from the start).
     #[serde(default)]
     scan_cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_collection: Option<PendingCollection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_dispatch: Option<crate::observer::PendingDispatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retire_charge: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending_marks: Vec<PendingMark>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending_receipts: Vec<PendingReceipt>,
     /// When each hygiene entry first qualified and what it was
     /// notified with (see `Queue::hygiene_first_seen`): the key is
     /// `pkg:<project>/<package>` or
@@ -3067,6 +3160,7 @@ pub struct Queue {
     /// one tick), so the hash is what catches a same-tick change. `None` when
     /// the file did not exist at load. Kept in step with `loaded_mtime`.
     loaded_hash: Option<u64>,
+    run_sync_pending: bool,
     /// The entries as loaded (or as last successfully saved): the
     /// "did the daemon touch this field?" oracle for the disk merge
     /// in `save` (see `merge_disk_changes`). Keyed by the entry
@@ -3125,6 +3219,11 @@ pub struct Queue {
     /// at, or None before the first scan. Persisted with the store
     /// (see `QueueStoreFile`).
     scan_cursor: Option<String>,
+    pub(crate) pending_collection: Option<PendingCollection>,
+    pub(crate) pending_dispatch: Option<crate::observer::PendingDispatch>,
+    pub(crate) retire_charge: Option<String>,
+    pub(crate) pending_marks: Vec<PendingMark>,
+    pub(crate) pending_receipts: Vec<PendingReceipt>,
     /// When each hygiene entry first qualified and what it was
     /// notified with, or absent when it never qualified or stopped
     /// qualifying. Persisted with the store (see `QueueStoreFile`).
@@ -3154,11 +3253,14 @@ pub struct Queue {
     /// the submitter releases each reservation as it decides the
     /// filing — a run's reservations never outlive the run.
     reserved_sr_slots: u32,
+    // Maintained-only membership is proven by the current poll, never by a stored row.
+    pub(crate) retry_scope: std::collections::HashSet<String>,
     /// The lock file, held open for the Queue's lifetime. It is never
     /// read — it exists only to hold the flock — so the dead-code lint
     /// is silenced.
     #[allow(dead_code)]
     lock_file: Option<std::fs::File>,
+    takeover_guard: Option<std::fs::File>,
     /// The notification sink for escalations. The store carries it
     /// so every view over the store (`ReviewQueue`) notifies from
     /// the same sink — and the same dedup set — without threading a
@@ -3335,6 +3437,13 @@ impl Queue {
         let mut queue = Self::empty(path, Some(lock_file));
         if Path::new(path).exists() {
             queue.load()?;
+            // A previous process may have exited after rename but before directory sync.
+            queue.run_sync_pending = queue.entries.iter().any(|e| {
+                e.cancelling()
+                    || e.cancellation
+                        .as_ref()
+                        .is_some_and(|c| c.phase == CancelPhase::Retried)
+            });
         }
         Ok(queue)
     }
@@ -3377,6 +3486,7 @@ impl Queue {
             comparisons_dirty: false,
             loaded_mtime: None,
             loaded_hash: None,
+            run_sync_pending: false,
             loaded_entries: std::collections::HashMap::new(),
             merged_away_spawns: Default::default(),
             loaded_reviews: std::collections::HashMap::new(),
@@ -3393,6 +3503,11 @@ impl Queue {
             submission_baseline: None,
             decisions: Vec::new(),
             scan_cursor: None,
+            pending_collection: None,
+            pending_dispatch: None,
+            retire_charge: None,
+            pending_marks: Vec::new(),
+            pending_receipts: Vec::new(),
             cleanup_hygiene_first_seen: BTreeMap::new(),
             llm_backend_outage: None,
             llm_outage_packages: std::collections::HashSet::new(),
@@ -3403,7 +3518,9 @@ impl Queue {
             check_wake: None,
             outcomes: Default::default(),
             reserved_sr_slots: 0,
+            retry_scope: Default::default(),
             lock_file,
+            takeover_guard: None,
             notifier: Notifier::disabled(),
         }
     }
@@ -3477,6 +3594,11 @@ impl Queue {
                 submission_baseline: None,
                 decisions: Vec::new(),
                 scan_cursor: None,
+                pending_collection: None,
+                pending_dispatch: None,
+                retire_charge: None,
+                pending_marks: Vec::new(),
+                pending_receipts: Vec::new(),
                 cleanup_hygiene_first_seen: BTreeMap::new(),
                 llm_backend_outage: None,
                 llm_outage_packages: std::collections::HashSet::new(),
@@ -3561,6 +3683,11 @@ impl Queue {
         self.submission_baseline = store.submission_baseline;
         self.decisions = store.decisions;
         self.scan_cursor = store.scan_cursor;
+        self.pending_collection = store.pending_collection;
+        self.pending_dispatch = store.pending_dispatch;
+        self.retire_charge = store.retire_charge;
+        self.pending_marks = store.pending_marks;
+        self.pending_receipts = store.pending_receipts;
         self.cleanup_hygiene_first_seen = store.cleanup_hygiene_first_seen;
         self.llm_backend_outage = store.llm_backend_outage;
         self.llm_outage_packages = store.llm_outage_packages;
@@ -3705,12 +3832,21 @@ impl Queue {
             );
             return Ok((false, None));
         }
+        let merged = self.merge_loaded_state(&disk)?;
+        if merged {
+            self.loaded_mtime = disk.loaded_mtime;
+            self.loaded_hash = disk.loaded_hash;
+        }
+        Ok((merged, Some(text)))
+    }
+
+    fn merge_loaded_state(&mut self, disk: &Self) -> Result<bool, QueueError> {
         self.comparisons_dirty |= disk.comparisons_dirty;
         let mut merged =
             self.loaded_hash != disk.loaded_hash && self.outcomes.merge_disk(&disk.outcomes);
         // Only guarded writers append; cycle outcomes apply by ID after this merge.
         if self.update_checks != disk.update_checks {
-            self.update_checks = disk.update_checks;
+            self.update_checks.clone_from(&disk.update_checks);
             merged = true;
         }
         // One clock reading for the whole merge: staleness is
@@ -3727,14 +3863,20 @@ impl Queue {
             }
             index
         }
-        fn first_match<'a>(
+        fn matching_row<'a>(
             candidates: &[&'a QueueEntry],
             entry: &QueueEntry,
         ) -> Option<&'a QueueEntry> {
             candidates
                 .iter()
                 .copied()
-                .find(|e| e.matches_work_item(&entry.package, &entry.instance))
+                .find(|e| e.matches_identity(&entry.package, &entry.instance))
+                .or_else(|| {
+                    candidates
+                        .iter()
+                        .copied()
+                        .find(|e| e.matches_work_item(&entry.package, &entry.instance))
+                })
         }
         // Disk-only entries and records are adopted wholesale: the
         // daemon never saw them, so nothing in memory conflicts.
@@ -3750,7 +3892,7 @@ impl Queue {
             // work item, and the next load's compact would
             // drop the refreshed entry on an updated_at tie.
             let candidates = memory.entry(&disk_entry.package).or_default();
-            if first_match(candidates, disk_entry).is_none() {
+            if matching_row(candidates, disk_entry).is_none() {
                 candidates.push(disk_entry);
                 additions.push(disk_entry.clone());
                 self.merge_baselines.insert(
@@ -3807,7 +3949,7 @@ impl Queue {
         for entry in self.entries.iter_mut() {
             let Some(disk_entry) = on_disk
                 .get(entry.package.as_str())
-                .and_then(|candidates| first_match(candidates, entry))
+                .and_then(|candidates| matching_row(candidates, entry))
             else {
                 continue;
             };
@@ -3948,11 +4090,7 @@ impl Queue {
                 merged = true;
             }
         }
-        if merged {
-            self.loaded_mtime = disk.loaded_mtime;
-            self.loaded_hash = disk.loaded_hash;
-        }
-        Ok((merged, Some(text)))
+        Ok(merged)
     }
 
     /// Merge the disk lock into the in-memory lock with the load-time
@@ -4430,7 +4568,33 @@ impl Queue {
         results: &[(u64, Outcome)],
         now: u64,
     ) -> Result<(), QueueError> {
-        self.save_with_writer(dry_run, results, now, crate::atomic::atomic_write_private)
+        let routing = self.pending_collection.is_some() && dry_run.live();
+        if !self.save_with_writer(
+            dry_run,
+            results,
+            now,
+            routing,
+            crate::atomic::atomic_write_private_with_durability,
+        )? && routing
+        {
+            return Err(QueueError("collection directory sync failed".into()));
+        }
+        Ok(())
+    }
+
+    /// Only a confirmed directory sync permits discarding recovery evidence.
+    pub(crate) fn save_with_durability(
+        &mut self,
+        dry_run: &DryRun,
+        sync_unchanged: bool,
+    ) -> Result<bool, QueueError> {
+        self.save_with_writer(
+            dry_run,
+            &[],
+            now_unix(),
+            sync_unchanged,
+            crate::atomic::atomic_write_private_with_durability,
+        )
     }
 
     fn save_with_writer(
@@ -4438,8 +4602,9 @@ impl Queue {
         dry_run: &DryRun,
         results: &[(u64, Outcome)],
         now: u64,
-        write: impl FnOnce(&Path, &str) -> Result<(), String>,
-    ) -> Result<(), QueueError> {
+        sync_unchanged: bool,
+        write: impl FnOnce(&Path, &str) -> Result<bool, String>,
+    ) -> Result<bool, QueueError> {
         // A read-only queue (`open_read`) holds no lock: refusing
         // the save keeps a read from racing a writer's
         // read-modify-write. The guarded save (`save_if_unmodified`)
@@ -4450,7 +4615,7 @@ impl Queue {
             ));
         }
         if !dry_run.allow(&format!("write queue state file {}", self.path)) {
-            return Ok(());
+            return Ok(false);
         }
         // Serialize the merge-plus-write against guarded saves: the
         // CLI's guarded save takes the same guard lock inside
@@ -4483,7 +4648,7 @@ impl Queue {
                 check.completed_at = Some(now);
             }
         }
-        let text = (|| {
+        let (text, durable) = (|| {
             let comparisons = crate::filing_diff::cache_update(
                 &mut self.entries,
                 self.loaded_entries.values(),
@@ -4493,7 +4658,7 @@ impl Queue {
 
             // Compare the final bytes under the guard, including pruning and migrations.
             // Replace symlinks as before: guarded writers require a regular file.
-            if disk.as_deref() != Some(text.as_str())
+            let durable = if disk.as_deref() != Some(text.as_str())
                 || !fs::symlink_metadata(&self.path).is_ok_and(|m| m.is_file())
             {
                 if comparisons {
@@ -4504,13 +4669,15 @@ impl Queue {
                         &mut self.entries,
                     );
                 }
-                write(Path::new(&self.path), &text).map_err(QueueError)?;
-            }
+                write(Path::new(&self.path), &text).map_err(QueueError)?
+            } else {
+                sync_unchanged && crate::atomic::sync_parent(Path::new(&self.path))
+            };
             if comparisons {
                 self.comparisons_dirty =
                     !crate::filing_diff::store(&self.path, &text, &mut self.entries);
             }
-            Ok(text)
+            Ok((text, durable))
         })()
         .inspect_err(|_: &QueueError| self.update_checks = previous)?;
 
@@ -4523,7 +4690,7 @@ impl Queue {
         drop(_guard);
         self.report_progress();
 
-        Ok(())
+        Ok(durable)
     }
 
     /// Serialize the store for a save: the entries plus the review records
@@ -4557,6 +4724,11 @@ impl Queue {
             submission_baseline: self.submission_baseline.clone(),
             decisions: self.decisions.clone(),
             scan_cursor: self.scan_cursor.clone(),
+            pending_collection: self.pending_collection.clone(),
+            pending_dispatch: self.pending_dispatch.clone(),
+            retire_charge: self.retire_charge.clone(),
+            pending_marks: self.pending_marks.clone(),
+            pending_receipts: self.pending_receipts.clone(),
             cleanup_hygiene_first_seen: self.cleanup_hygiene_first_seen.clone(),
             llm_backend_outage: self.llm_backend_outage.clone(),
             llm_outage_packages: self.llm_outage_packages.clone(),
@@ -4592,8 +4764,19 @@ impl Queue {
     /// copy is held); the no-follow, nonblocking and regular-file checks
     /// still apply.
     pub fn save_if_unmodified(&mut self, dry_run: &DryRun) -> Result<GuardedSave, QueueError> {
+        self.save_guarded(dry_run).map(|outcome| match outcome {
+            crate::atomic::GuardedWrite::Changed => GuardedSave::Changed,
+            _ => GuardedSave::Written,
+        })
+    }
+
+    fn save_guarded(
+        &mut self,
+        dry_run: &DryRun,
+    ) -> Result<crate::atomic::GuardedWrite, QueueError> {
+        use crate::atomic::GuardedWrite;
         if !dry_run.allow(&format!("write queue state file {}", self.path)) {
-            return Ok(GuardedSave::Written);
+            return Ok(GuardedWrite::Renamed);
         }
         // Persist deliveries from earlier flushes first (see
         // `save`): the guarded save writes the delivered
@@ -4612,7 +4795,10 @@ impl Queue {
             self.loaded_mtime,
             self.loaded_hash,
             None,
-            crate::atomic::guard_lock,
+            |path| match self.takeover_guard.take() {
+                Some(guard) => Ok(guard),
+                None => crate::atomic::guard_lock(path),
+            },
             |current| {
                 if comparisons {
                     crate::filing_diff::stage(&self.path, current, &text, &mut self.entries);
@@ -4620,7 +4806,7 @@ impl Queue {
             },
         )
         .map_err(QueueError)?;
-        if written {
+        if written != GuardedWrite::Changed {
             if comparisons {
                 self.comparisons_dirty =
                     !crate::filing_diff::store_if_current(&self.path, &text, &mut self.entries);
@@ -4630,10 +4816,8 @@ impl Queue {
                 .ok();
             self.loaded_hash = Some(crate::atomic::hash_bytes(text.as_bytes()));
             self.refresh_loaded_snapshots();
-            Ok(GuardedSave::Written)
-        } else {
-            Ok(GuardedSave::Changed)
         }
+        Ok(written)
     }
 
     /// Persist the store, then notify for what landed (the stage
@@ -4945,6 +5129,14 @@ impl Queue {
             .iter()
             .find(|e| e.matches_identity(package, instance))
         {
+            Some(entry) if entry.cancelling() || entry.needs_cancel_collection() => {
+                return Err(QueueError("cancellation pending".into()));
+            }
+            Some(entry) if entry.settlement_deferred() => {
+                return Err(QueueError(format!(
+                    "cannot take over {package}: settlement pending"
+                )));
+            }
             Some(entry) => match &entry.lock {
                 Some(lock) if lock.locked_by != worker && lock.reclaimable(now) => (
                     true,
@@ -5025,6 +5217,17 @@ impl Queue {
             return Ok(());
         }
         if let Some(path) = self.spawn_handover_path_for(package, instance) {
+            // CLI claims bypass the cycle lock. Serialize removal through the guarded save.
+            if self.lock_file.is_none() && self.takeover_guard.is_none() {
+                let guard = crate::atomic::guard_lock(Path::new(&self.path)).map_err(QueueError)?;
+                if self.loaded_hash != Some(crate::atomic::hash_bytes(self.read_text()?.as_bytes()))
+                {
+                    return Err(QueueError(format!(
+                        "cannot take over {package}: queue changed"
+                    )));
+                }
+                self.takeover_guard = Some(guard);
+            }
             let reason = "reclaimed for takeover by a new claim";
             let run_id = self.spawn_run_id_for(package, instance).unwrap_or_default();
             let outcome =
@@ -5219,6 +5422,14 @@ impl Queue {
             .iter_mut()
             .find(|e| e.matches_identity(package, instance))
             .ok_or_else(|| Self::no_entry_error(package, instance))?;
+        if entry.cancelling() && status != entry.status {
+            return Err(QueueError("cancellation pending".into()));
+        }
+        if entry.cancelled() && status != "cancelled" {
+            return Err(QueueError(
+                "cancelled update requires explicit retry".into(),
+            ));
+        }
         entry.status = status.to_string();
         // A terminal transition drops the pending filing: an
         // escalated, done, or blocked entry must never file past
@@ -5284,6 +5495,11 @@ impl Queue {
             ));
             return Ok(None);
         }
+        let cancellation_park = self.entries.iter().any(|e| {
+            e.matches_work_item(&entry.package, &entry.instance)
+                && (e.cancelling()
+                    || (e.cancelled() && !is_newer(&entry.upstream_version, &e.upstream_version)))
+        });
         // An escalated entry is parked: the same update (same upstream
         // version) skips the dedup API calls and the re-escalation on
         // every run. A newer
@@ -5333,11 +5549,18 @@ impl Queue {
                 entry.kind,
             )
         };
-        let declined_pending = parked.is_some()
+        let declined_pending = (cancellation_park || parked.is_some())
             && self
                 .entries
                 .iter()
                 .any(|e| e.status != "escalated" && declined(e));
+        if cancellation_park && !declined_pending {
+            dry_run.note(&format!(
+                "would-skip {}: update cancelled or cancellation pending",
+                entry.package
+            ));
+            return Ok(None);
+        }
         if let Some(existing) = parked
             && !declined_pending
         {
@@ -5557,7 +5780,8 @@ impl Queue {
         if let Some(existing) = self
             .entries
             .iter_mut()
-            .find(|e| e.matches_work_item(&entry.package, &entry.instance))
+            .filter(|e| e.matches_work_item(&entry.package, &entry.instance))
+            .min_by_key(|e| !e.matches_identity(&entry.package, &entry.instance))
         {
             if !dry_run.allow(&format!(
                 "update {} {} -> {} (source: {}){kind_suffix}",
@@ -5570,6 +5794,7 @@ impl Queue {
             if existing.ocr_evidence_sensitive() || entry.ocr_evidence_sensitive() {
                 existing.ocr_verdict = None;
             }
+            existing.cancellation = None;
             existing.factory_version = entry.factory_version;
             existing.upstream_version = entry.upstream_version;
             existing.source = entry.source;
@@ -5675,7 +5900,13 @@ impl Queue {
         let mut pending: Vec<&QueueEntry> = self
             .entries
             .iter()
-            .filter(|e| e.status == "pending")
+            .filter(|e| e.status == "pending" && !e.needs_cancel_collection())
+            .filter(|e| {
+                e.cancellation
+                    .as_ref()
+                    .is_none_or(|c| c.phase != CancelPhase::Retried)
+                    || (self.retry_watched(config, &e.package) && !self.retry_filing_blocked(e))
+            })
             .filter(|e| {
                 e.wait
                     .as_ref()
@@ -6191,7 +6422,7 @@ impl Queue {
     /// wasted OBS read per poll forever (#766, OCR on d2be2d2).
     pub fn has_filed_filing_in_progress(&self, instance: &str, sr_id: &str, package: &str) -> bool {
         self.entries.iter().any(|e| {
-            e.status == "in_progress"
+            (e.status == "in_progress" || e.needs_cancel_collection())
                 && e.filed_filing.as_ref().is_some_and(|f| {
                     f.sr_id == sr_id && f.instance == instance && f.package == package
                 })
@@ -6216,7 +6447,10 @@ impl Queue {
         // decline (#766), and an SR-id match would let equal
         // numeric ids on another instance cross-match.
         let at = self.entries.iter().position(|e| {
-            (e.status == "done" || e.status == "pending" || e.status == "blocked")
+            matches!(
+                e.status.as_str(),
+                "done" | "pending" | "blocked" | "cancelled"
+            ) && !e.needs_cancel_collection()
                 && e.filed_filing.as_ref().is_some_and(|f| {
                     f.sr_id == sr_id && f.instance == instance && f.package == package
                 })
@@ -6361,6 +6595,9 @@ impl Queue {
             filing.validator_refusal_rule = Some(rule.clone());
             filing.validator_refusal_count = existing.validator_refusal_count;
         }
+        if entry.cancelling() || entry.cancelled() {
+            return Err(QueueError("run cancelled or stopping".into()));
+        }
         entry.pending_filing = Some(filing);
         // The filing is ready for the submitter, which files only
         // pending entries: set the status, don't just leave it.
@@ -6480,22 +6717,19 @@ impl Queue {
         if !dry_run.allow(&format!("record spawn for {package}")) {
             return Ok(());
         }
-        let entry = self
-            .entries
-            .iter_mut()
-            .find(|e| e.matches_identity(package, instance))
-            .ok_or_else(|| Self::no_entry_error(package, instance))?;
-        if let Some(existing) = &entry.spawn_record {
-            // The instance rides the error like `no_entry_error`:
-            // a bare package is ambiguous when two instances of
-            // one package are queued.
-            return Err(QueueError(format!(
-                "cannot record spawn for {package:?} (instance {instance:?}): a live spawn already exists (run {})",
-                existing.run_id
-            )));
+        let at = self.vacant_spawn(package, instance)?;
+        let entry = &mut self.entries[at];
+        if entry.cancelling() || entry.cancelled() {
+            return Err(QueueError(
+                "worker cancellation pending or awaiting retry".into(),
+            ));
         }
+        entry.run_generation = entry
+            .run_generation
+            .checked_add(1)
+            .ok_or_else(|| QueueError("run generation exhausted".into()))?;
+        entry.cancellation = None;
         entry.blocked_ocr = None;
-        // A failed route reinstates the same run after collecting its final sample.
         if entry
             .obs_submission
             .as_ref()
@@ -6513,11 +6747,51 @@ impl Queue {
         self.outcomes
             .run(package, instance, &spawn, crate::outcomes::Run::Pending);
         entry.spawn_record = Some(spawn);
-        // A fresh spawn supersedes any earlier revoke: its window
-        // starts from its own revoke, never from a previous run's.
         entry.revoked_at = None;
         entry.updated_at = now_iso();
         Ok(())
+    }
+
+    pub(crate) fn started_rollback(&self) -> impl FnOnce(&mut Self, &QueueEntry) + use<> {
+        let first =
+            (self.decisions.len() == DECISION_LEDGER_CAP).then(|| self.decisions[0].clone());
+        move |queue, before| {
+            queue.decisions.pop();
+            if let Some(first) = first {
+                queue.decisions.insert(0, first);
+            }
+            if let Some(row) = queue
+                .entries
+                .iter_mut()
+                .find(|row| row.matches_identity(&before.package, &before.instance))
+            {
+                row.status = "pending".into();
+                row.run_generation = before.run_generation;
+                row.cancellation.clone_from(&before.cancellation);
+                row.obs_build.clone_from(&before.obs_build);
+                row.obs_submission.clone_from(&before.obs_submission);
+                row.blocked_ocr.clone_from(&before.blocked_ocr);
+                row.revoked_at.clone_from(&before.revoked_at);
+            }
+        }
+    }
+
+    fn vacant_spawn(&self, package: &str, instance: &str) -> Result<usize, QueueError> {
+        let at = self
+            .entries
+            .iter()
+            .position(|e| e.matches_identity(package, instance))
+            .ok_or_else(|| Self::no_entry_error(package, instance))?;
+        if let Some(existing) = &self.entries[at].spawn_record {
+            // The instance rides the error like `no_entry_error`:
+            // a bare package is ambiguous when two instances of
+            // one package are queued.
+            return Err(QueueError(format!(
+                "cannot record spawn for {package:?} (instance {instance:?}): a live spawn already exists (run {})",
+                existing.run_id
+            )));
+        }
+        Ok(at)
     }
 
     /// Restore a spawn record taken by `take_spawn_for_route` after
@@ -6538,22 +6812,55 @@ impl Queue {
         revoked_at: Option<String>,
         dry_run: &DryRun,
     ) -> Result<(), QueueError> {
+        self.restore_spawn_for_at(package, instance, spawn, revoked_at, now_iso(), dry_run)
+    }
+
+    pub(crate) fn restore_spawn_for_at(
+        &mut self,
+        package: &str,
+        instance: &str,
+        spawn: SpawnRecord,
+        revoked_at: Option<String>,
+        updated_at: String,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
         if !dry_run.allow(&format!("restore spawn for {package}")) {
             return Ok(());
         }
-        let cleanup = (spawn.backend == AgentBackend::Muse).then(|| spawn.run_id.clone());
-        self.record_spawn_for(package, instance, spawn, dry_run)?;
-        if let Some(run_id) = cleanup {
-            self.pending_target_cleanups.retain(|c| c.run_id != run_id);
+        let at = self.vacant_spawn(package, instance)?;
+        if spawn.backend == AgentBackend::Muse {
+            self.pending_target_cleanups
+                .retain(|c| c.run_id != spawn.run_id);
         }
-        if let Some(revoked_at) = revoked_at {
-            let entry = self
+        self.outcomes
+            .run(package, instance, &spawn, crate::outcomes::Run::Pending);
+        let entry = &mut self.entries[at];
+        entry.spawn_record = Some(spawn);
+        entry.revoked_at = revoked_at;
+        entry.updated_at = updated_at;
+        Ok(())
+    }
+
+    pub(crate) fn defer_settlement(
+        &mut self,
+        original: &QueueEntry,
+        dry: &DryRun,
+    ) -> Result<(), QueueError> {
+        // A heartbeat alone would turn a stale lock into a content-silent one.
+        if dry.live()
+            && let Some(spawn) = self
                 .entries
                 .iter_mut()
-                .find(|e| e.matches_identity(package, instance))
-                .ok_or_else(|| Self::no_entry_error(package, instance))?;
-            entry.revoked_at = Some(revoked_at);
-            entry.updated_at = now_iso();
+                .find(|e| {
+                    e.matches_identity(&original.package, &original.instance)
+                        && e.spawn_record == original.spawn_record
+                })
+                .and_then(|e| e.spawn_record.as_mut())
+            && !spawn.backend.is_handover()
+            && !spawn.settlement_deferred
+        {
+            spawn.settlement_deferred = true;
+            self.save(dry)?;
         }
         Ok(())
     }
@@ -6644,6 +6951,9 @@ impl Queue {
             .iter_mut()
             .find(|e| e.matches_identity(package, instance))
             .ok_or_else(|| Self::no_entry_error(package, instance))?;
+        if entry.cancelling() {
+            return Err(QueueError("cancellation pending".into()));
+        }
         let Some(spawn) = entry.spawn_record.take() else {
             return Ok(None);
         };
@@ -6695,6 +7005,13 @@ impl Queue {
         // pre-handover record loads with None; `new_muse`
         // always records a path.
         if spawn.backend == AgentBackend::Muse {
+            if self
+                .pending_collection
+                .as_ref()
+                .is_some_and(|p| p.spawn.run_id == spawn.run_id)
+            {
+                return;
+            }
             self.pending_target_cleanups
                 .retain(|c| c.run_id != spawn.run_id);
             let terminal = spawn.handover_path.as_deref().is_some_and(|path| {
@@ -6830,7 +7147,7 @@ impl Queue {
     /// through the `allow` gate, like every other queue mutator;
     /// in dry-run nothing is deleted and nothing leaves the list.
     pub(crate) fn sweep_pending_target_cleanups(&mut self, dry_run: &DryRun) {
-        if self.pending_target_cleanups.is_empty() {
+        if self.pending_target_cleanups.is_empty() || self.pending_collection.is_some() {
             return;
         }
         if !dry_run.allow("sweep deferred run worktree target cleanups") {
@@ -6858,7 +7175,16 @@ impl Queue {
             })
             .collect();
         for cleanup in pending {
-            if provisional.contains(cleanup.run_id.as_str()) {
+            if provisional.contains(cleanup.run_id.as_str())
+                || self
+                    .pending_collection
+                    .as_ref()
+                    .is_some_and(|p| p.spawn.run_id == cleanup.run_id)
+                || self
+                    .pending_marks
+                    .iter()
+                    .any(|mark| mark.run_id == cleanup.run_id && mark.path == cleanup.handover_path)
+            {
                 kept.push(cleanup);
                 continue;
             }
@@ -7043,11 +7369,12 @@ impl Queue {
         let staged = self
             .find_for(&original.package, &original.instance)
             .is_some_and(|e| e.blocked_ocr.is_some());
-        self.restore_spawn_for(
+        self.restore_spawn_for_at(
             &original.package,
             &original.instance,
             spawn,
             revoked_at,
+            original.updated_at.clone(),
             dry_run,
         )?;
         if !staged || !dry_run.live() {
@@ -7387,6 +7714,14 @@ impl Queue {
         let at = at.ok_or_else(|| Self::no_entry_error(package, instance))?;
         let from = Self::board_phase(&self.entries[at]);
         let entry = &mut self.entries[at];
+        if entry.cancelling() {
+            return Err(QueueError("cancellation pending".into()));
+        }
+        if entry.cancelled() {
+            return Err(QueueError(
+                "cancelled update requires explicit retry".into(),
+            ));
+        }
         self.outcomes
             .finish_claim(entry, crate::outcomes::Run::Failed);
         if let Some(spawn) = &entry.spawn_record {
@@ -7513,6 +7848,14 @@ impl Queue {
             .iter_mut()
             .find(|e| e.matches_identity(package, instance))
             .ok_or_else(|| Self::no_entry_error(package, instance))?;
+        if entry.cancelling() {
+            return Err(QueueError("cancellation pending".into()));
+        }
+        if entry.cancelled() {
+            return Err(QueueError(
+                "cancelled update requires explicit retry".into(),
+            ));
+        }
         entry.status = "pending".to_string();
         self.outcomes
             .finish_claim(entry, crate::outcomes::Run::Failed);
@@ -8357,6 +8700,12 @@ impl Queue {
                     "cannot create {package}: a queued event for an unknown item needs --factory-version and --upstream-version"
                 )));
             }
+            Some(at) if self.entries[at].cancelled() => {
+                return Err(QueueError(format!(
+                    "cannot record {} for {package}: cancelled update requires explicit retry",
+                    event.to
+                )));
+            }
             Some(at) if event.to == "queued" => {
                 // Skipped work projects no phase: the refusal
                 // reads the entry status instead of an empty
@@ -8948,6 +9297,9 @@ impl Queue {
             .iter_mut()
             .find(|e| e.matches_identity(package, instance))
             .ok_or_else(|| Self::no_entry_error(package, instance))?;
+        if entry.cancelling() {
+            return Err(QueueError("cancellation pending".into()));
+        }
         self.outcomes
             .finish_claim(entry, crate::outcomes::Run::Unknown);
         entry.lock = None;
@@ -9034,6 +9386,9 @@ impl Queue {
                 "cannot record action intent for {package}: already recorded: {existing}"
             )));
         }
+        if entry.cancelling() {
+            return Err(QueueError("cancellation pending".into()));
+        }
         entry.action_intent = Some(intent.to_string());
         entry.updated_at = now_iso();
         Ok(())
@@ -9100,6 +9455,9 @@ impl Queue {
     pub fn reclaimable_entries(&self, now: u64) -> impl Iterator<Item = &QueueEntry> {
         self.entries.iter().filter(move |e| {
             (e.status == "in_progress" || e.status == "pending")
+                && !e.cancelling()
+                && !e.needs_cancel_collection()
+                && !e.settlement_deferred()
                 && e.lock.as_ref().is_some_and(|lock| lock.reclaimable(now))
         })
     }
@@ -9510,7 +9868,12 @@ impl Queue {
             // it, and escalating would park it out of collect's
             // reach until human triage. An unattested sidecar
             // is not a finish, so such a run still escalates.
-            .filter(|e| !e.muse_spawn_finished())
+            .filter(|e| {
+                !e.cancelling()
+                    && !e.needs_cancel_collection()
+                    && !e.settlement_deferred()
+                    && !e.muse_spawn_finished()
+            })
             .filter_map(|e| {
                 e.lock
                     .as_ref()
@@ -13500,7 +13863,7 @@ mod tests {
             )
             .unwrap();
         let error = queue
-            .save_with_writer(&live(), &[], now_unix(), |_, text| {
+            .save_with_writer(&live(), &[], now_unix(), false, |_, text| {
                 let mut merged = Queue::empty(path, None);
                 merged.load_from_text(text).unwrap();
                 let foo = merged.find("foo").unwrap();
@@ -18198,6 +18561,348 @@ mod tests {
         let _ = fs::remove_file(&path);
     }
 
+    fn sibling_candidate(instance: &str, version: &str) -> QueueEntry {
+        let mut entry = QueueEntry::new(
+            "foo",
+            "1",
+            version,
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        entry.instance = instance.into();
+        entry
+    }
+
+    fn wildcard_with_cancelled_sibling(q: &mut Queue) -> RunRequest {
+        for instance in ["b", "a"] {
+            q.add(
+                sibling_candidate(instance, "2"),
+                DedupChecks::none(),
+                &live(),
+            )
+            .unwrap();
+        }
+        q.set_status_for("foo", "b", "done", &live()).unwrap();
+        q.set_status_for("foo", "a", "in_progress", &live())
+            .unwrap();
+        q.lock_entry_for("foo", "a", "worker", 1000, &live())
+            .unwrap();
+        q.record_spawn_for(
+            "foo",
+            "a",
+            SpawnRecord::new("run-a", "id", "name", "."),
+            &live(),
+        )
+        .unwrap();
+        q.save(&live()).unwrap();
+        let body = q
+            .find_for("foo", "a")
+            .unwrap()
+            .run_request(RunAction::Cancel)
+            .unwrap();
+        assert!(
+            q.request_run_action(RunAction::Cancel, &body, &live())
+                .unwrap()
+        );
+        let requested = q.find_for("foo", "a").unwrap().clone();
+        q.reconcile_cancel(&requested, CancelPhase::Cancelled, now_unix(), &live())
+            .unwrap();
+        q.save(&live()).unwrap();
+        let cancelled = q.find_for("foo", "a").unwrap().clone();
+        q.add(sibling_candidate("", "3"), DedupChecks::none(), &live())
+            .unwrap();
+        assert_eq!(q.pending().len(), 1);
+        assert_eq!(q.pending()[0].instance, "");
+        q.entries[0].updated_at.clone_from(&cancelled.updated_at);
+        q.save(&live()).unwrap();
+        body
+    }
+
+    #[test]
+    fn newer_tagged_refresh_prefers_exact_cancelled_row_over_filed_wildcard() {
+        for tagged_first in [false, true] {
+            let dir = crate::test_support::test_tempdir().unwrap();
+            let path = dir.path().join("queue.json");
+            let store = path.to_str().unwrap();
+            let mut q = Queue::open(store).unwrap();
+            let cancel = wildcard_with_cancelled_sibling(&mut q);
+            if tagged_first {
+                q.entries.reverse();
+            }
+            assert!(
+                q.add(sibling_candidate("a", "4"), DedupChecks::none(), &live())
+                    .unwrap()
+                    .is_none()
+            );
+            q.mark_filed_for("foo", "", "1470001", "api", "foo", &live())
+                .unwrap();
+            q.save(&live()).unwrap();
+            let filed = q.find_for("foo", "").unwrap().clone();
+            q.add(sibling_candidate("a", "4"), DedupChecks::none(), &live())
+                .unwrap()
+                .unwrap();
+            assert_eq!(q.find_for("foo", ""), Some(&filed));
+            assert_eq!(q.entries.iter().filter(|e| e.instance == "a").count(), 1);
+            for entry in &mut q.entries {
+                entry.updated_at.clone_from(&filed.updated_at);
+            }
+            q.save(&live()).unwrap();
+            drop(q);
+            let mut q = Queue::open(store).unwrap();
+            assert_eq!(q.find_for("foo", ""), Some(&filed));
+            let tagged = q.find_for("foo", "a").unwrap();
+            assert_eq!(tagged.upstream_version, "4");
+            assert_eq!(tagged.status, "pending");
+            assert!(tagged.cancellation.is_none());
+            assert!(
+                !q.request_run_action(RunAction::Retry(1), &cancel, &live())
+                    .unwrap()
+            );
+            assert!(
+                q.add(sibling_candidate("", "5"), DedupChecks::none(), &live())
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn retry_and_wildcard_filing_survive_compaction_in_either_order() {
+        for tagged_first in [true, false] {
+            for tied in [true, false] {
+                let dir = crate::test_support::test_tempdir().unwrap();
+                let store = dir.path().join("queue.json");
+                let store = store.to_str().unwrap();
+                let mut q = Queue::open(store).unwrap();
+                let body = wildcard_with_cancelled_sibling(&mut q);
+                q.mark_filed_for("foo", "", "1470001", "api", "foo", &live())
+                    .unwrap();
+                if tagged_first {
+                    q.entries.reverse();
+                }
+                q.save(&live()).unwrap();
+                assert!(
+                    q.request_run_action(RunAction::Retry(1), &body, &live())
+                        .unwrap()
+                );
+                for entry in &mut q.entries {
+                    entry.updated_at = if tied || entry.instance.is_empty() {
+                        "100"
+                    } else {
+                        "101"
+                    }
+                    .into();
+                }
+                q.save(&live()).unwrap();
+                drop(q);
+                let mut q = Queue::open(store).unwrap();
+                assert_eq!(q.pending().len(), 1, "{tagged_first:?} {tied:?}");
+                assert_eq!(q.pending()[0].instance, "a");
+                assert_eq!(
+                    q.pending()[0].cancellation.as_ref().unwrap().phase,
+                    CancelPhase::Retried
+                );
+                let filed = q.find_for("foo", "").unwrap();
+                assert_eq!(filed.status, "done");
+                assert_eq!(filed.filed_filing.as_ref().unwrap().sr_id, "1470001");
+                q.record_spawn_for(
+                    "foo",
+                    "a",
+                    SpawnRecord::new("retry-a", "id2", "name2", "."),
+                    &live(),
+                )
+                .unwrap();
+                q.save(&live()).unwrap();
+                drop(q);
+                let q = Queue::open(store).unwrap();
+                assert_eq!(
+                    q.find_for("foo", "a")
+                        .unwrap()
+                        .spawn_record
+                        .as_ref()
+                        .unwrap()
+                        .run_id,
+                    "retry-a"
+                );
+                assert_eq!(
+                    q.find_for("foo", "").unwrap().sr_id.as_deref(),
+                    Some("1470001")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn merge_keeps_wildcard_and_cancelled_journals_separate() {
+        for tagged_first in [false, true] {
+            let dir = crate::test_support::test_tempdir().unwrap();
+            let mut daemon = Queue::open(dir.path().join("queue.json").to_str().unwrap()).unwrap();
+            wildcard_with_cancelled_sibling(&mut daemon);
+            let mut cli = Queue::open_read(daemon.path()).unwrap();
+            if tagged_first {
+                cli.entries.reverse();
+            }
+            for entry in &mut cli.entries {
+                entry.attempts = if entry.instance.is_empty() { 2 } else { 7 };
+                entry.events.push(QueueEvent::now(
+                    "foo",
+                    &entry.instance,
+                    "updating",
+                    "blocked",
+                    "progress",
+                    "worker",
+                ));
+            }
+            assert_eq!(
+                cli.save_if_unmodified(&live()).unwrap(),
+                GuardedSave::Written
+            );
+            daemon.save(&live()).unwrap();
+            let disk = Queue::open_read(daemon.path()).unwrap();
+            for (instance, attempts) in [("", 2), ("a", 7)] {
+                let row = disk.find_for("foo", instance).unwrap();
+                assert_eq!(row.attempts, attempts);
+                assert_eq!(row.events.len(), 1);
+                assert_eq!(row.events[0].instance, instance);
+            }
+        }
+    }
+
+    #[test]
+    fn retry_rejects_wildcard_refresh_but_allows_distinct_tagged_work() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let mut q = Queue::open(dir.path().join("queue.json").to_str().unwrap()).unwrap();
+        let body = wildcard_with_cancelled_sibling(&mut q);
+        let cancelled = q.find_for("foo", "a").unwrap().clone();
+        let store = q.path().to_owned();
+        drop(q);
+        let mut q = Queue::open(&store).unwrap();
+        assert_eq!(q.pending().len(), 1);
+        assert_eq!(q.pending()[0].upstream_version, "3");
+        assert_eq!(q.find_for("foo", "a").unwrap(), &cancelled);
+        for status in ["pending", "in_progress"] {
+            q.set_status_for("foo", "", status, &live()).unwrap();
+            q.save(&live()).unwrap();
+            let before = fs::read(q.path()).unwrap();
+            assert!(
+                !q.request_run_action(RunAction::Retry(1), &body, &live())
+                    .unwrap()
+            );
+            assert_eq!(q.find_for("foo", "a").unwrap(), &cancelled);
+            assert_eq!(fs::read(q.path()).unwrap(), before);
+        }
+        q.set_status_for("foo", "", "done", &live()).unwrap();
+        q.add(sibling_candidate("b", "4"), DedupChecks::none(), &live())
+            .unwrap();
+        q.save(&live()).unwrap();
+        assert_eq!(q.find_for("foo", "b").unwrap().status, "pending");
+        assert!(
+            q.request_run_action(RunAction::Retry(1), &body, &live())
+                .unwrap()
+        );
+        assert_eq!(q.pending().len(), 2);
+    }
+
+    #[test]
+    fn cancelled_sibling_does_not_hide_a_declined_filing() {
+        let candidate = |instance: &str| {
+            let mut entry = QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            );
+            entry.instance = instance.into();
+            entry
+        };
+        for order in [["a", "b"], ["b", "a"]] {
+            for discovery in ["", "b"] {
+                let dir = crate::test_support::test_tempdir().unwrap();
+                let mut q = Queue::open(dir.path().join("queue.json").to_str().unwrap()).unwrap();
+                for instance in order {
+                    q.add(candidate(instance), DedupChecks::none(), &live())
+                        .unwrap();
+                }
+                q.mark_filed_for("foo", "b", "1400001", "api", "foo", &live())
+                    .unwrap();
+                assert!(
+                    q.record_declined_filing(
+                        "foo",
+                        "api",
+                        "1400001",
+                        "carol",
+                        "please fix the spec",
+                        &live()
+                    )
+                    .unwrap()
+                );
+                q.set_status_for("foo", "a", "in_progress", &live())
+                    .unwrap();
+                q.lock_entry_for("foo", "a", "worker", 1000, &live())
+                    .unwrap();
+                q.record_spawn_for(
+                    "foo",
+                    "a",
+                    SpawnRecord::new("run-a", "id", "name", "."),
+                    &live(),
+                )
+                .unwrap();
+                q.save(&live()).unwrap();
+                let body = q
+                    .find_for("foo", "a")
+                    .unwrap()
+                    .run_request(RunAction::Cancel)
+                    .unwrap();
+                assert!(
+                    q.request_run_action(RunAction::Cancel, &body, &live())
+                        .unwrap()
+                );
+                let requested = q.find_for("foo", "a").unwrap().clone();
+                q.reconcile_cancel(&requested, CancelPhase::Cancelled, now_unix(), &live())
+                    .unwrap();
+                q.save(&live()).unwrap();
+                let cancelled = q.find_for("foo", "a").unwrap().clone();
+                let hook = "https://discord.example/hook";
+                let client = Arc::new(FakeHttpClient::new().with_post(hook, ""));
+                q.set_notifier(Notifier::with_urls(Some(hook.into()), None, client.clone()));
+                assert!(
+                    q.add(candidate("a"), DedupChecks::none(), &live())
+                        .unwrap()
+                        .is_none()
+                );
+                assert_eq!(q.find_for("foo", "b").unwrap().status, "done");
+                assert_eq!(q.notifier().pending_len(), 0);
+                for instance in [discovery, discovery, "", "a", "b"] {
+                    assert!(
+                        q.add(candidate(instance), DedupChecks::none(), &live())
+                            .unwrap()
+                            .is_none()
+                    );
+                    q.save_and_flush_last(&live()).unwrap();
+                    assert_eq!(q.find_for("foo", "a").unwrap(), &cancelled);
+                    let declined = q.find_for("foo", "b").unwrap();
+                    assert_eq!(declined.status, "escalated", "{order:?} {instance:?}");
+                    let mut events = declined.events.iter().filter(|e| e.event == "escalated");
+                    let event = events.next().unwrap();
+                    assert_eq!(event.to, "waiting-user");
+                    assert!(event.blocker.as_deref().unwrap().contains("1400001"));
+                    assert!(events.next().is_none());
+                    assert_eq!(client.posted().len(), 1);
+                    assert!(q.pending().is_empty());
+                }
+                assert!(
+                    q.request_run_action(RunAction::Retry(1), &body, &live())
+                        .unwrap()
+                );
+                assert_eq!(q.pending()[0].instance, "a");
+                assert_eq!(q.find_for("foo", "b").unwrap().status, "escalated");
+            }
+        }
+    }
+
     #[test]
     fn add_refresh_parks_declined_entry_shadowed_by_another_instance() {
         // #766 (OCR F3): the refresh gate scans every entry for
@@ -19370,6 +20075,8 @@ third"
             "",
             SpawnRecord {
                 build_target: None,
+                dispatch_charge: None,
+                settlement_deferred: false,
                 run_id: "run-1".to_string(),
                 backend: AgentBackend::Muse,
                 container_id: None,
@@ -23483,7 +24190,7 @@ third"
                 GuardedSave::Written
             );
             let err = daemon
-                .save_with_writer(&live(), &[], now_unix(), |_, text| {
+                .save_with_writer(&live(), &[], now_unix(), false, |_, text| {
                     let store: QueueStoreFile = serde_json::from_str(text).unwrap();
                     assert!(store.entries[0].spawn_record.is_some());
                     assert!(store.pending_target_cleanups.is_empty());
@@ -23556,7 +24263,7 @@ third"
         complete_replacement(&mut cli, "blocked");
         daemon.entries[0].cves.push("CVE-2026-5678".into());
         let err = daemon
-            .save_with_writer(&live(), &[], now_unix(), |_, text| {
+            .save_with_writer(&live(), &[], now_unix(), false, |_, text| {
                 let store: QueueStoreFile = serde_json::from_str(text).unwrap();
                 let entry = &store.entries[0];
                 assert_eq!(entry.status, "blocked");
@@ -23652,7 +24359,7 @@ third"
             );
             if fail_again {
                 let err = daemon
-                    .save_with_writer(&live(), &[], now_unix(), |_, _| {
+                    .save_with_writer(&live(), &[], now_unix(), false, |_, _| {
                         Err("second write failure".into())
                     })
                     .unwrap_err();
@@ -23753,7 +24460,7 @@ third"
                     GuardedSave::Written
                 );
                 let err = daemon
-                    .save_with_writer(&live(), &[], now_unix(), |_, _| {
+                    .save_with_writer(&live(), &[], now_unix(), false, |_, _| {
                         Err("second write failure".into())
                     })
                     .unwrap_err();
@@ -23877,7 +24584,7 @@ third"
             );
             daemon.entries[0].cves.push("CVE-2026-1234".into());
             let err = daemon
-                .save_with_writer(&live(), &[], now_unix(), |_, _| {
+                .save_with_writer(&live(), &[], now_unix(), false, |_, _| {
                     Err("failed adoption".into())
                 })
                 .unwrap_err();
@@ -24060,7 +24767,7 @@ third"
 
     fn fail_after_claim_merge(daemon: &mut Queue) {
         let err = daemon
-            .save_with_writer(&live(), &[], now_unix(), |_, text| {
+            .save_with_writer(&live(), &[], now_unix(), false, |_, text| {
                 let store: QueueStoreFile = serde_json::from_str(text).unwrap();
                 let entry = &store.entries[0];
                 assert_eq!(entry.status, "in_progress");
@@ -25120,6 +25827,600 @@ third"
         assert!(entry.pending_filing.is_none());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn cancellation_revalidates_after_disk_run_replacement() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut daemon = Queue::open(path.to_str().unwrap()).unwrap();
+        add_entry(&mut daemon, "foo", UpdateKind::Routine);
+        daemon.set_status("foo", "in_progress", &live()).unwrap();
+        daemon.lock_entry("foo", "worker", 1000, &live()).unwrap();
+        daemon
+            .record_spawn_for(
+                "foo",
+                "",
+                SpawnRecord::new("one", "id", "name", "."),
+                &live(),
+            )
+            .unwrap();
+        daemon.save(&live()).unwrap();
+        let stale = daemon.entries[0].run_request(RunAction::Cancel).unwrap();
+        let baseline = daemon.loaded_entries.clone();
+        let stamps = (daemon.loaded_mtime, daemon.loaded_hash);
+        let mut cli = Queue::open_read(path.to_str().unwrap()).unwrap();
+        cli.clear_spawn_for("foo", "", &live()).unwrap();
+        cli.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new("two", "other", "name", "."),
+            &live(),
+        )
+        .unwrap();
+        assert_eq!(
+            cli.save_if_unmodified(&live()).unwrap(),
+            GuardedSave::Written
+        );
+        assert!(
+            !daemon
+                .request_run_action(RunAction::Cancel, &stale, &live())
+                .unwrap()
+        );
+        assert_eq!(daemon.loaded_entries, baseline);
+        assert_eq!((daemon.loaded_mtime, daemon.loaded_hash), stamps);
+        assert_eq!(
+            daemon.entries[0].run_request(RunAction::Cancel),
+            Some(stale)
+        );
+        assert!(daemon.entries[0].cancellation.is_none());
+        let second = cli.entries[0].run_request(RunAction::Cancel).unwrap();
+        cli.clear_spawn_for("foo", "", &live()).unwrap();
+        cli.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new("three", "third", "name", "."),
+            &live(),
+        )
+        .unwrap();
+        cli.heartbeat_entry_for("foo", "", None, HandoffProgress::default(), 2000, &live())
+            .unwrap();
+        assert_eq!(
+            cli.save_if_unmodified(&live()).unwrap(),
+            GuardedSave::Written
+        );
+        let third = cli.entries[0].run_request(RunAction::Cancel).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(
+            !daemon
+                .request_run_action(RunAction::Cancel, &second, &live())
+                .unwrap()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(daemon.loaded_entries, baseline);
+        assert!(
+            daemon
+                .request_run_action(RunAction::Cancel, &third, &live())
+                .unwrap()
+        );
+        assert_eq!(daemon.entries[0].spawn_record, cli.entries[0].spawn_record);
+        assert_eq!(daemon.entries[0].lock, cli.entries[0].lock);
+        let disk = Queue::open_read(path.to_str().unwrap()).unwrap();
+        assert_eq!(
+            disk.entries[0].cancellation.as_ref().unwrap().run_id,
+            "three"
+        );
+        assert_eq!(disk.entries[0].lock, cli.entries[0].lock);
+    }
+
+    #[test]
+    fn cancellation_merge_preserves_intent_and_late_heartbeat() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let path = path.to_str().unwrap();
+        let mut q = Queue::open(path).unwrap();
+        add_entry(&mut q, "foo", UpdateKind::Routine);
+        q.save(&live()).unwrap();
+        let unparked = fs::read(path).unwrap();
+        q.lock_entry("foo", "worker", 1000, &live()).unwrap();
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new("one", "id", "name", "."),
+            &live(),
+        )
+        .unwrap();
+        q.set_status_for("foo", "", "in_progress", &live()).unwrap();
+        assert_eq!(fs::read(path).unwrap(), unparked);
+        q.save(&live()).unwrap();
+        let body = q
+            .find("foo")
+            .unwrap()
+            .run_request(RunAction::Cancel)
+            .unwrap();
+        let mut cli = Queue::open_read(path).unwrap();
+        cli.heartbeat_entry_for("foo", "", None, HandoffProgress::default(), 1500, &live())
+            .unwrap();
+        assert_eq!(
+            cli.save_if_unmodified(&live()).unwrap(),
+            GuardedSave::Written
+        );
+        assert!(
+            q.request_run_action(RunAction::Cancel, &body, &live())
+                .unwrap()
+        );
+        assert_eq!(
+            Queue::open_read(path).unwrap().find("foo").unwrap().lock,
+            cli.find("foo").unwrap().lock
+        );
+        let mut late = Queue::open_read(path).unwrap();
+        q.entries[0].attempts += 1;
+        late.heartbeat_entry_for("foo", "", None, HandoffProgress::default(), 1800, &live())
+            .unwrap();
+        assert_eq!(
+            late.save_if_unmodified(&live()).unwrap(),
+            GuardedSave::Written
+        );
+        let original = fs::File::open(path).unwrap();
+        use std::os::unix::fs::MetadataExt;
+        let entries = q.entries.clone();
+        let reviews = q.reviews.clone();
+        let baseline = q.loaded_entries.clone();
+        let stamps = (q.loaded_mtime, q.loaded_hash);
+        crate::atomic::FAIL_DIR_SYNC.replace(Some(path.into()));
+        assert!(
+            q.request_run_action(RunAction::Cancel, &body, &live())
+                .is_err()
+        );
+        assert_eq!(q.entries, entries);
+        assert_eq!(q.reviews, reviews);
+        assert_eq!(q.loaded_entries, baseline);
+        assert_eq!((q.loaded_mtime, q.loaded_hash), stamps);
+        assert!(
+            q.request_run_action(RunAction::Cancel, &body, &live())
+                .unwrap()
+        );
+        assert_eq!(
+            original.metadata().unwrap().ino(),
+            fs::metadata(path).unwrap().ino()
+        );
+        assert_eq!(q.loaded_entries, late.loaded_entries);
+        assert_eq!(q.entries[0].lock, late.entries[0].lock);
+        assert_eq!(q.entries[0].attempts, late.entries[0].attempts + 1);
+        late.heartbeat_entry_for("foo", "", None, HandoffProgress::default(), 2000, &live())
+            .unwrap();
+        assert_eq!(
+            late.save_if_unmodified(&live()).unwrap(),
+            GuardedSave::Written
+        );
+        q.merge_disk_changes().unwrap();
+        let e = q.find("foo").unwrap();
+        assert!(e.cancelling());
+        assert_eq!(e.lock, late.find("foo").unwrap().lock);
+        assert!(q.reclaimable_spawns(10000).is_empty());
+        assert!(q.unlock_entry("foo", &live()).is_err());
+        q.save(&live()).unwrap();
+        let saved = Queue::open_read(path).unwrap();
+        assert_eq!(saved.entries[0].lock, late.entries[0].lock);
+        assert_eq!(saved.entries[0].attempts, late.entries[0].attempts + 1);
+    }
+
+    #[test]
+    fn retry_discards_blocked_ocr_and_dry_controls_never_checkpoint() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let mut q = crate::test_support::tmp_queue(dir.path());
+        let entry = stamped_entry_with_verdict();
+        let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
+        q.add(entry.clone(), DedupChecks::none(), &live()).unwrap();
+        q.transition_to_working_for("foo", "", "worker", None, now_unix(), &live())
+            .unwrap();
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new("one", "id", "name", "."),
+            &live(),
+        )
+        .unwrap();
+        q.remember_blocked_ocr(&entry, &no_go_verdict(&tree), &tree, &live())
+            .unwrap();
+        q.save(&live()).unwrap();
+        let preview = DryRun::new(true);
+        for action in [RunAction::Cancel, RunAction::Retry(1)] {
+            let before = q.entries[0].clone();
+            let bytes = fs::read(q.path()).unwrap();
+            let body = before.run_request(action).unwrap();
+            assert!(!q.request_run_action(action, &body, &preview).unwrap());
+            assert!(!q.run_sync_pending);
+            assert_eq!(fs::read(q.path()).unwrap(), bytes);
+            assert_eq!(q.entries[0], before);
+            assert!(q.request_run_action(action, &body, &live()).unwrap());
+            if matches!(action, RunAction::Cancel) {
+                let active = q.entries[0].clone();
+                assert!(
+                    q.save_kill_progress(&active, KillProgress::Attempting, &preview)
+                        .is_err()
+                );
+                assert!(!q.run_sync_pending);
+                assert_eq!(q.entries[0], active);
+                q.reconcile_cancel(&active, CancelPhase::Cancelled, now_unix(), &live())
+                    .unwrap();
+                q.save(&live()).unwrap();
+                assert!(q.entries[0].blocked_ocr.is_some());
+            }
+        }
+        let disk = Queue::open_read(q.path()).unwrap();
+        let retried = disk.find("foo").unwrap();
+        assert!(retried.gate_stamp.is_none() && retried.ocr_verdict.is_none());
+        assert!(retried.blocked_ocr.is_none());
+    }
+
+    #[test]
+    fn cancellation_retry_keeps_valid_handoff_context_and_decision() {
+        for kind in [HandoffKind::Llm, HandoffKind::Human] {
+            let dir = crate::test_support::test_tempdir().unwrap();
+            let mut q = Queue::open(dir.path().join("queue.json").to_str().unwrap()).unwrap();
+            add_entry(&mut q, "foo", UpdateKind::Routine);
+            let h = HandoffRecord::new(
+                kind,
+                "build",
+                HandoffProgress::default(),
+                vec![],
+                "which target?",
+                "",
+                1,
+                "worker",
+                Some(60),
+            );
+            let decision =
+                HandoffDecision::new(&h.fingerprint, "use Factory", "operator", None, None);
+            q.entries[0].handoff = Some(h.clone());
+            q.set_status("foo", "in_progress", &live()).unwrap();
+            q.lock_entry("foo", "worker", 1000, &live()).unwrap();
+            q.record_spawn_for(
+                "foo",
+                "",
+                SpawnRecord::new("one", "id", "name", "."),
+                &live(),
+            )
+            .unwrap();
+            q.save(&live()).unwrap();
+            let body = q.entries[0].run_request(RunAction::Cancel).unwrap();
+            assert!(
+                q.request_run_action(RunAction::Cancel, &body, &live())
+                    .unwrap()
+            );
+            q.reconcile_cancel(
+                &q.entries[0].clone(),
+                CancelPhase::Cancelled,
+                now_unix(),
+                &live(),
+            )
+            .unwrap();
+            assert!(q.entries[0].run_request(RunAction::Retry(0)).is_none());
+            if h.kind == HandoffKind::Human {
+                assert!(q.entries[0].run_request(RunAction::Retry(1)).is_none());
+                q.entries[0].handoff_decision =
+                    Some(HandoffDecision::new("other", "yes", "operator", None, None));
+                assert!(q.entries[0].run_request(RunAction::Retry(1)).is_none());
+                q.entries[0].handoff_decision = Some(decision.clone());
+            }
+            q.save(&live()).unwrap();
+            assert!(
+                q.request_run_action(RunAction::Retry(1), &body, &live())
+                    .unwrap()
+            );
+            assert_eq!(q.entries[0].handoff.as_ref(), Some(&h));
+            if h.kind == HandoffKind::Human {
+                assert_eq!(q.entries[0].handoff_decision, Some(decision));
+            }
+        }
+    }
+
+    #[test]
+    fn cancellation_kill_progress_stamps_and_rolls_back() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut q = Queue::open(path.to_str().unwrap()).unwrap();
+        add_entry(&mut q, "foo", UpdateKind::Routine);
+        q.set_status("foo", "in_progress", &live()).unwrap();
+        q.lock_entry("foo", "worker", 1000, &live()).unwrap();
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new("one", "id", "name", "."),
+            &live(),
+        )
+        .unwrap();
+        q.save(&live()).unwrap();
+        let body = q.entries[0].run_request(RunAction::Cancel).unwrap();
+        assert!(
+            q.request_run_action(RunAction::Cancel, &body, &live())
+                .unwrap()
+        );
+        for progress in [KillProgress::Attempting, KillProgress::Accepted] {
+            q.entries[0].cancellation.as_mut().unwrap().updated_at = 1;
+            q.entries[0].updated_at = "1".into();
+            let before = q.entries[0].clone();
+            let bytes = std::fs::read(&path).unwrap();
+            std::fs::write(&path, b"changed").unwrap();
+            assert!(q.save_kill_progress(&before, progress, &live()).is_err());
+            assert_eq!(q.entries[0], before);
+            std::fs::write(&path, bytes).unwrap();
+            q.save(&live()).unwrap();
+            q.save_kill_progress(&before, progress, &live()).unwrap();
+            let disk = Queue::open_read(path.to_str().unwrap()).unwrap();
+            let c = disk.entries[0].cancellation.as_ref().unwrap();
+            assert_eq!(c.kill, progress);
+            assert!(c.updated_at > 1);
+            assert_eq!(disk.entries[0].updated_at, c.updated_at.to_string());
+        }
+    }
+
+    #[test]
+    fn cancelled_update_rejects_delayed_blocked_event_until_explicit_retry() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let mut q = Queue::open(dir.path().join("queue.json").to_str().unwrap()).unwrap();
+        add_entry(&mut q, "foo", UpdateKind::Routine);
+        let update = q.entries[0].clone();
+        q.set_status("foo", "in_progress", &live()).unwrap();
+        q.lock_entry("foo", "worker", 1000, &live()).unwrap();
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new("one", "id", "name", "."),
+            &live(),
+        )
+        .unwrap();
+        q.save(&live()).unwrap();
+        let body = q.entries[0].run_request(RunAction::Cancel).unwrap();
+        assert!(
+            q.request_run_action(RunAction::Cancel, &body, &live())
+                .unwrap()
+        );
+        q.reconcile_cancel(
+            &q.entries[0].clone(),
+            CancelPhase::Cancelled,
+            now_unix(),
+            &live(),
+        )
+        .unwrap();
+        q.save(&live()).unwrap();
+        let cancelled = q.entries[0].clone();
+        let event = board_event("blocked");
+        let delayed = q.record_external_event("foo", "", &event, &live());
+        q.add(update.clone(), DedupChecks::none(), &live()).unwrap();
+        assert!(q.pending().is_empty());
+        assert!(delayed.is_err());
+        assert!(
+            q.record_external_event("foo", "", &event, &DryRun::new(true))
+                .is_err()
+        );
+        assert!(q.set_status("foo", "blocked", &live()).is_err());
+        assert_eq!(q.entries[0], cancelled);
+        // A wildcard refresh must see the cancelled sibling behind a finished one.
+        let mut sibling = update.clone();
+        sibling.instance = "other".into();
+        sibling.status = "done".into();
+        q.entries.insert(0, sibling);
+        assert!(
+            q.add(update.clone(), DedupChecks::none(), &live())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(q.entries.remove(0).status, "done");
+        // A delayed event may already have changed the status on an older daemon.
+        q.entries[0].status = "blocked".into();
+        assert!(
+            q.add(update, DedupChecks::none(), &live())
+                .unwrap()
+                .is_none()
+        );
+        assert!(q.pending().is_empty());
+        q.entries[0] = cancelled;
+        assert!(
+            q.request_run_action(RunAction::Retry(1), &body, &live())
+                .unwrap()
+        );
+        assert_eq!(q.pending().len(), 1);
+    }
+
+    #[test]
+    fn record_spawn_requires_retry_but_allows_cancellation_rollback() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut q = Queue::open(path.to_str().unwrap()).unwrap();
+        add_entry(&mut q, "foo", UpdateKind::Routine);
+        q.transition_to_working_for("foo", "", "worker", None, now_unix(), &live())
+            .unwrap();
+        let spawn = SpawnRecord::new("one", "id", "name", ".");
+        q.record_spawn_for("foo", "", spawn.clone(), &live())
+            .unwrap();
+        q.save(&live()).unwrap();
+        let cancel = q.entries[0].run_request(RunAction::Cancel).unwrap();
+        assert!(
+            q.request_run_action(RunAction::Cancel, &cancel, &live())
+                .unwrap()
+        );
+        let mut newer = QueueEntry::new(
+            "foo",
+            "1.9",
+            "3.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        newer.instance.clone_from(&q.entries[0].instance);
+        let active = q.entries[0].clone();
+        q.entries[0].status = "pending".into();
+        assert!(q.entries[0].needs_cancel_collection());
+        assert!(
+            q.pending_prioritized(&crate::config::Config::default(), now_unix())
+                .is_empty()
+        );
+        q.entries[0] = active.clone();
+        assert!(
+            q.add(newer, DedupChecks::none(), &live())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(q.entries[0], active);
+        q.entries[0].spawn_record = None;
+        let vacant = q.entries[0].clone();
+        let next = SpawnRecord::new("two", "id2", "name", ".");
+        assert!(
+            q.record_spawn_for("foo", "", next.clone(), &live())
+                .is_err()
+        );
+        assert_eq!(q.entries[0], vacant);
+        q.restore_spawn_for("foo", "", spawn, None, &live())
+            .unwrap();
+        q.reconcile_cancel(&active, CancelPhase::Cancelled, now_unix(), &live())
+            .unwrap();
+        q.save(&live()).unwrap();
+        let parked = q.entries[0].clone();
+        assert!(
+            q.record_spawn_for("foo", "", next.clone(), &live())
+                .is_err()
+        );
+        assert_eq!(q.entries[0], parked);
+        let retry = RunAction::Retry(1);
+        assert!(
+            q.request_run_action(retry, &parked.run_request(retry).unwrap(), &live())
+                .unwrap()
+        );
+        q.record_spawn_for("foo", "", next, &live()).unwrap();
+        assert_eq!(q.entries[0].run_generation, parked.run_generation + 1);
+        assert!(q.entries[0].cancellation.is_none());
+    }
+
+    #[test]
+    fn cancellation_retry_requires_reconciled_identity_and_no_submission() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut q = Queue::open(path.to_str().unwrap()).unwrap();
+        add_entry(&mut q, "foo", UpdateKind::Routine);
+        q.set_status("foo", "in_progress", &live()).unwrap();
+        q.lock_entry("foo", "worker", 1000, &live()).unwrap();
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new("one", "id", "name", "."),
+            &live(),
+        )
+        .unwrap();
+        q.save(&live()).unwrap();
+        let body = q.entries[0].run_request(RunAction::Cancel).unwrap();
+        assert!(
+            q.request_run_action(RunAction::Cancel, &body, &live())
+                .unwrap()
+        );
+        q.reconcile_cancel(
+            &q.entries[0].clone(),
+            CancelPhase::Cancelled,
+            now_unix(),
+            &live(),
+        )
+        .unwrap();
+        assert!(q.entries[0].run_request(RunAction::Retry(1)).is_some());
+        let preview = DryRun::new(true);
+        let mut update = q.entries[0].clone();
+        update.status = "pending".into();
+        update.cancellation = None;
+        assert!(
+            q.add(update, DedupChecks::none(), &preview)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            preview.plan(),
+            vec!["[dry-run] would-skip foo: update cancelled or cancellation pending"]
+        );
+        q.save(&live()).unwrap();
+        q.entries[0].sr_id = Some("123".into());
+        assert!(
+            !q.request_run_action(RunAction::Retry(1), &body, &live())
+                .unwrap()
+        );
+        q.entries[0].sr_id = None;
+        q.entries[0].action_intent = Some("filing".into());
+        assert!(
+            !q.request_run_action(RunAction::Retry(1), &body, &live())
+                .unwrap()
+        );
+        q.entries[0].action_intent = None;
+        q.entries[0].cancellation = None;
+        assert!(
+            !q.request_run_action(RunAction::Retry(1), &body, &live())
+                .unwrap()
+        );
+        assert!(q.pending().is_empty());
+    }
+
+    #[test]
+    fn cancellation_rejects_pending_filing_stale_generation_and_failed_save() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut q = Queue::open(path.to_str().unwrap()).unwrap();
+        add_entry(&mut q, "foo", UpdateKind::Routine);
+        q.set_status("foo", "in_progress", &live()).unwrap();
+        q.lock_entry("foo", "worker", 1000, &live()).unwrap();
+        let spawn = SpawnRecord::new("one", "id", "name", ".");
+        q.record_spawn_for("foo", "", spawn.clone(), &live())
+            .unwrap();
+        q.save(&live()).unwrap();
+        let stale = q.entries[0].run_request(RunAction::Cancel).unwrap();
+        q.clear_spawn_for("foo", "", &live()).unwrap();
+        q.record_spawn_for("foo", "", spawn, &live()).unwrap();
+        assert!(
+            !q.request_run_action(RunAction::Cancel, &stale, &live())
+                .unwrap()
+        );
+        let body = q.entries[0].run_request(RunAction::Cancel).unwrap();
+        // Same run ID, but only memory has advanced to the new generation.
+        assert!(
+            !q.request_run_action(RunAction::Cancel, &body, &live())
+                .unwrap()
+        );
+        q.save(&live()).unwrap();
+        q.entries[0].pending_filing = Some(pending_filing());
+        assert!(
+            !q.request_run_action(RunAction::Cancel, &body, &live())
+                .unwrap()
+        );
+        q.entries[0].pending_filing = None;
+        q.save(&live()).unwrap();
+        let before = q.entries[0].clone();
+        let baseline = q.loaded_entries.clone();
+        let mut cli = Queue::open_read(path.to_str().unwrap()).unwrap();
+        cli.entries[0].attempts += 1;
+        assert_eq!(
+            cli.save_if_unmodified(&live()).unwrap(),
+            GuardedSave::Written
+        );
+        let failed = Queue::with_failed_run_save(&path, CancelPhase::Requested, || {
+            q.request_run_action(RunAction::Cancel, &body, &live())
+        });
+        assert!(failed.is_err());
+        assert_eq!(q.loaded_entries, baseline);
+        assert_eq!(q.entries[0], before);
+        cancellation::RACE_RUN_SAVE.set(true);
+        assert!(
+            !q.request_run_action(RunAction::Cancel, &body, &live())
+                .unwrap()
+        );
+        assert_eq!(q.loaded_entries, baseline);
+        assert_eq!(q.entries[0], before);
+        let mut cli = Queue::open_read(path.to_str().unwrap()).unwrap();
+        cli.entries[0].attempts += 1;
+        assert_eq!(
+            cli.save_if_unmodified(&live()).unwrap(),
+            GuardedSave::Written
+        );
+        q.save(&live()).unwrap();
+        assert_eq!(
+            Queue::open_read(path.to_str().unwrap()).unwrap().entries[0],
+            cli.entries[0]
+        );
     }
 
     #[test]

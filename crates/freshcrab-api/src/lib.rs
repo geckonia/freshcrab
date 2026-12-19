@@ -72,6 +72,7 @@ mod tests {
 
     fn entry_view() -> EntryViewDto {
         EntryViewDto {
+            worker_control: None,
             package: "tmux".to_string(),
             instance: "default".to_string(),
             ocr: OcrViewDto {

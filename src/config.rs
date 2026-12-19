@@ -130,7 +130,7 @@ pub const MICROS_PER_MILLION: u64 = 1_000_000;
 /// The price of one model, in micro-dollars per 1,000,000 tokens,
 /// split by token type: input (prompt) and output (completion).
 /// Prices differ per model and token type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct ModelPrice {
     pub input_per_million_micros: u64,
     pub output_per_million_micros: u64,

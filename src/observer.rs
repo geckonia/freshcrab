@@ -62,7 +62,7 @@ use crate::config::{MICROS_PER_MILLION, ModelPrice, ObserverSettings};
 use crate::dry_run::DryRun;
 use crate::queue::{GuardedSave, HEARTBEAT_SAVE_RETRY_DELAY, now_unix};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -78,6 +78,9 @@ pub const BUDGET_LEDGER_VERSION: u32 = 1;
 /// `record-tokens` CLI reload and re-apply when the ledger moved
 /// under them, like the queue heartbeat's save retry.
 pub const OBSERVER_SAVE_ATTEMPTS: u32 = 10;
+
+// Abandoned queues cannot acknowledge their charges; never evict a replay key.
+const MAX_PENDING_CHARGES: usize = 4096;
 
 /// Error raised when the budget cannot be read, enforced, or saved.
 /// Every variant fails closed: the caller stops new mutations.
@@ -153,6 +156,64 @@ impl BudgetClient {
             BudgetClient::PyPI,
             BudgetClient::Distrowatch,
         ]
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct CollectionPricing {
+    model: String,
+    estimate: TokenUsage,
+    price: Option<ModelPrice>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DispatchCharge {
+    ledger: String,
+    pricing: CollectionPricing,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct PendingDispatch {
+    pub(crate) key: String,
+    charge: DispatchCharge,
+    pub(crate) acknowledged: bool,
+}
+
+impl DispatchCharge {
+    pub(crate) fn replay_pricing(&self, observer: &Observer) -> Result<CollectionPricing, String> {
+        if self.ledger != observer.ledger_fingerprint()?
+            || self.pricing.model.is_empty()
+            || self.pricing.price.is_none()
+        {
+            return Err("cannot verify original dispatch pricing".into());
+        }
+        Ok(self.pricing.clone())
+    }
+
+    pub(crate) fn pending(
+        &self,
+        queue: &str,
+        entry: &crate::queue::QueueEntry,
+        run: &str,
+    ) -> PendingDispatch {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        use sha2::{Digest, Sha256};
+        let identity = serde_json::to_vec(&(
+            queue,
+            &entry.instance,
+            &entry.package,
+            entry.run_generation,
+            run,
+        ))
+        .expect("dispatch identity contains only strings and integers");
+        PendingDispatch {
+            key: format!(
+                "dispatch:{}",
+                URL_SAFE_NO_PAD.encode(Sha256::digest(identity))
+            ),
+            charge: self.clone(),
+            acknowledged: false,
+        }
     }
 }
 
@@ -600,6 +661,9 @@ struct BudgetLedger {
     /// on ledgers written before the carry moved here.
     #[serde(default)]
     carries: BTreeMap<String, u64>,
+    // At most one unacknowledged charge per queue sharing this ledger.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pending_charges: BTreeSet<String>,
 }
 
 impl BudgetLedger {
@@ -609,6 +673,7 @@ impl BudgetLedger {
             month: month.to_string(),
             days: BTreeMap::new(),
             carries: BTreeMap::new(),
+            pending_charges: BTreeSet::new(),
         }
     }
 
@@ -1030,6 +1095,8 @@ pub struct Observer {
     loaded_mtime: Option<std::time::SystemTime>,
     loaded_hash: Option<u64>,
     reservations: Vec<Reservation>,
+    // Reservation IDs restart at one; only this observer can release a replayed hold.
+    dispatch_holds: HashMap<String, u64>,
     next_reservation: u64,
     /// Set when a ledger save fails: the observer can no longer
     /// prove the spend it records, so later checks fail closed.
@@ -1091,6 +1158,7 @@ impl Observer {
             ledger_path: path.to_path_buf(),
             ledger,
             reservations: Vec::new(),
+            dispatch_holds: HashMap::new(),
             next_reservation: 1,
             degraded: None,
             loaded_mtime,
@@ -1255,6 +1323,7 @@ impl Observer {
                 ledger_path: path,
                 ledger: BudgetLedger::new(&month_key(year, month)),
                 reservations: Vec::new(),
+                dispatch_holds: HashMap::new(),
                 next_reservation: 1,
                 degraded: None,
                 loaded_mtime: None,
@@ -1544,13 +1613,154 @@ impl Observer {
         self.settings.model_prices.get(model).copied()
     }
 
+    pub(crate) fn collection_pricing(&self, model: &str) -> CollectionPricing {
+        CollectionPricing {
+            model: model.to_owned(),
+            estimate: self.action_unit_estimate(),
+            price: self.price_for(model),
+        }
+    }
+
+    pub(crate) fn ensure_live_ledger(&mut self, dry: &DryRun) -> Result<(), BudgetError> {
+        // A dry-run initialization may have simulated spend but never created a ledger.
+        if dry.live() && self.loaded_hash.is_none() && self.loaded_mtime.is_none() {
+            let (year, month, _) = today_utc();
+            self.ledger = BudgetLedger::new(&month_key(year, month));
+            if matches!(self.save_if_unmodified(dry)?, GuardedSave::Changed) {
+                self.reload_ledger()?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn ledger_fingerprint(&self) -> Result<String, String> {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        use sha2::{Digest, Sha256};
+        let path = self
+            .path()
+            .canonicalize()
+            .map_err(|e| format!("cannot identify budget ledger: {e}"))?;
+        Ok(URL_SAFE_NO_PAD.encode(Sha256::digest(path.as_os_str().as_encoded_bytes())))
+    }
+
+    pub(crate) fn dispatch_charge(
+        &self,
+        reservation: &Reservation,
+    ) -> Result<DispatchCharge, String> {
+        Ok(DispatchCharge {
+            ledger: self.ledger_fingerprint()?,
+            pricing: CollectionPricing {
+                model: reservation.model.clone(),
+                estimate: reservation.estimate,
+                price: self.price_for(&reservation.model),
+            },
+        })
+    }
+
+    pub(crate) fn hold_dispatch(&mut self, pending: &PendingDispatch, id: u64) {
+        self.dispatch_holds
+            .retain(|_, held| self.reservations.iter().any(|r| r.id == *held));
+        self.dispatch_holds.insert(pending.key.clone(), id);
+    }
+
+    pub(crate) fn commit_dispatch(
+        &mut self,
+        pending: &PendingDispatch,
+        dry: &DryRun,
+    ) -> Result<(), BudgetError> {
+        self.record_dispatch(pending, dry)?;
+        if let Some(id) = self.dispatch_holds.remove(&pending.key) {
+            self.release(id);
+        }
+        Ok(())
+    }
+
+    fn record_dispatch(
+        &mut self,
+        pending: &PendingDispatch,
+        dry: &DryRun,
+    ) -> Result<(), BudgetError> {
+        if pending.charge.ledger != self.ledger_fingerprint().map_err(BudgetError)? {
+            return Err(BudgetError(
+                "dispatch requires the original budget ledger".into(),
+            ));
+        }
+        if pending.acknowledged {
+            return Ok(());
+        }
+        if let Some(error) = &self.degraded {
+            return Err(error.clone());
+        }
+        let pricing = &pending.charge.pricing;
+        for _ in 0..OBSERVER_SAVE_ATTEMPTS {
+            self.reload_ledger()?;
+            if self.ledger.pending_charges.contains(&pending.key) {
+                return Ok(());
+            }
+            if self.ledger.pending_charges.len() >= MAX_PENDING_CHARGES {
+                return Err(BudgetError("too many unacknowledged charges".into()));
+            }
+            let before = self.ledger.clone();
+            let result = (|| {
+                let cost = self.try_record_spend_inner_at(
+                    BudgetClient::Obs,
+                    pricing,
+                    pricing.estimate.into(),
+                    today_utc(),
+                )?;
+                Self::require_cost(&pricing.model, cost)?;
+                self.ledger.pending_charges.insert(pending.key.clone());
+                self.save_if_unmodified(dry)
+            })();
+            match result {
+                Ok(GuardedSave::Written) => return Ok(()),
+                Ok(GuardedSave::Changed) => self.ledger = before,
+                Err(error) => {
+                    self.ledger = before;
+                    return Err(error);
+                }
+            }
+            std::thread::sleep(HEARTBEAT_SAVE_RETRY_DELAY);
+        }
+        Err(BudgetError("budget ledger changed during dispatch".into()))
+    }
+
+    pub(crate) fn checked_collection_pricing(
+        &self,
+        split: TokenSplit,
+        dispatch: Option<&DispatchCharge>,
+    ) -> Result<(String, CollectionPricing), BudgetError> {
+        let ledger = self.ledger_fingerprint().map_err(BudgetError)?;
+        let mut pricing = if let Some(charge) = dispatch {
+            if charge.ledger != ledger {
+                return Err(BudgetError(
+                    "collection requires the original budget ledger".into(),
+                ));
+            }
+            charge.pricing.clone()
+        } else {
+            // Legacy spawns predate reservation snapshots.
+            self.collection_pricing(self.action_unit_model())
+        };
+        if pricing.model.is_empty() {
+            pricing.model = self.action_unit_model().to_owned();
+            pricing.price = None;
+        }
+        if pricing.price.is_none() {
+            pricing.price = self.price_for(&pricing.model);
+        }
+        // A zero estimate never exercised the model or its rates at reservation time.
+        // Validate rates here; only settlement knows the overshoot and records overflow.
+        Self::cost_of_with_carry(&pricing.model, pricing.price, split.priced_usage(), 0)?;
+        Ok((ledger, pricing))
+    }
+
     /// The monetary cost of `tokens` at `model`'s price. Zero
     /// tokens cost nothing and need no price (collectors record no
     /// LLM tokens); a nonzero spend for an unpriced model, or an
     /// empty model name, is an error.
     fn cost_of(&self, model: &str, tokens: TokenUsage) -> Result<u64, BudgetError> {
-        let cost = self
-            .cost_of_with_carry(model, tokens.into(), 0)?
+        let cost = Self::cost_of_with_carry(model, self.price_for(model), tokens.into(), 0)?
             .map(|(whole, _)| whole);
         Self::require_cost(model, cost)
     }
@@ -1568,8 +1778,8 @@ impl Observer {
     /// the new remainder. Zero-token records cost nothing and leave
     /// the carry untouched. Only numeric overflow returns `Ok(None)`.
     fn cost_of_with_carry(
-        &self,
         model: &str,
+        price: Option<ModelPrice>,
         tokens: PricedUsage,
         carry: u64,
     ) -> Result<Option<(u64, u64)>, BudgetError> {
@@ -1581,7 +1791,7 @@ impl Observer {
                 "cannot account token spend without a model name".to_string(),
             ));
         }
-        let Some(price) = self.price_for(model) else {
+        let Some(price) = price else {
             return Err(BudgetError(format!(
                 "no price configured for model {model:?}: price every model the daemon uses, or the spend cannot be accounted"
             )));
@@ -2017,36 +2227,73 @@ impl Observer {
         split: TokenSplit,
         dry_run: &DryRun,
     ) -> Result<u64, BudgetError> {
+        self.record_attributed_once(
+            package,
+            step,
+            backend,
+            &self.collection_pricing(model),
+            split,
+            dry_run,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_attributed_once(
+        &mut self,
+        package: &str,
+        step: &str,
+        backend: &str,
+        pricing: &CollectionPricing,
+        split: TokenSplit,
+        dry_run: &DryRun,
+        collection: Option<&str>,
+    ) -> Result<u64, BudgetError> {
         if let Some(error) = &self.degraded {
             return Err(error.clone());
         }
         let today = today_utc();
-        let mut cost;
         for attempt in 1..=OBSERVER_SAVE_ATTEMPTS {
-            if attempt > 1 {
+            if attempt > 1 || collection.is_some() {
                 self.reload_ledger()?;
             }
+            if let Some(key) = collection {
+                if self.ledger.pending_charges.contains(key) {
+                    return Ok(0);
+                }
+                if self.ledger.pending_charges.len() >= MAX_PENDING_CHARGES {
+                    return Err(BudgetError(
+                        "too many unacknowledged collection charges".into(),
+                    ));
+                }
+            }
             self.prune_expired_reservations(now_unix());
-            let estimate = self.action_unit_estimate();
+            let estimate = pricing.estimate;
             let actual = split.priced_usage();
             let overshoot = PricedUsage {
                 input: actual.input.saturating_sub(estimate.input.into()),
                 output: actual.output.saturating_sub(estimate.output),
             };
-            cost = Some(0);
-            if overshoot.input != 0 || overshoot.output != 0 {
-                cost =
-                    self.try_record_spend_inner_at(BudgetClient::Obs, model, overshoot, today)?;
-            }
-            self.record_attribution_inner_at(package, step, backend, model, split, today)?;
-            match self.save_if_unmodified(dry_run)? {
-                GuardedSave::Written => return Self::require_cost(model, cost),
-                GuardedSave::Changed => {
-                    if attempt == OBSERVER_SAVE_ATTEMPTS {
-                        break;
-                    }
-                    std::thread::sleep(HEARTBEAT_SAVE_RETRY_DELAY);
+            if let Some(cost) = self.save_metered_attempt(&pricing.model, dry_run, |obs| {
+                let mut cost = Some(0);
+                if overshoot.input != 0 || overshoot.output != 0 {
+                    cost = obs.try_record_spend_inner_at(
+                        BudgetClient::Obs,
+                        pricing,
+                        overshoot,
+                        today,
+                    )?;
                 }
+                obs.record_attribution_inner_at(package, step, backend, pricing, split, today)?;
+                if let Some(key) = collection {
+                    obs.ledger.pending_charges.insert(key.into());
+                }
+                Ok(cost)
+            })? {
+                return Ok(cost);
+            }
+            if attempt < OBSERVER_SAVE_ATTEMPTS {
+                std::thread::sleep(HEARTBEAT_SAVE_RETRY_DELAY);
             }
         }
         Err(BudgetError(
@@ -2075,32 +2322,55 @@ impl Observer {
             return Err(error.clone());
         }
         let today = today_utc();
-        let mut cost;
         for attempt in 1..=OBSERVER_SAVE_ATTEMPTS {
             if attempt > 1 {
                 self.reload_ledger()?;
             }
             self.prune_expired_reservations(now_unix());
-            cost = self.try_record_spend_inner_at(
-                BudgetClient::Obs,
-                model,
-                split.priced_usage(),
-                today,
-            )?;
-            self.record_attribution_inner_at(package, step, backend, model, split, today)?;
-            match self.save_if_unmodified(dry_run)? {
-                GuardedSave::Written => return Self::require_cost(model, cost),
-                GuardedSave::Changed => {
-                    if attempt == OBSERVER_SAVE_ATTEMPTS {
-                        break;
-                    }
-                    std::thread::sleep(HEARTBEAT_SAVE_RETRY_DELAY);
-                }
+            let pricing = self.collection_pricing(model);
+            if let Some(cost) = self.save_metered_attempt(model, dry_run, |obs| {
+                let cost = obs.try_record_spend_inner_at(
+                    BudgetClient::Obs,
+                    &pricing,
+                    split.priced_usage(),
+                    today,
+                )?;
+                obs.record_attribution_inner_at(package, step, backend, &pricing, split, today)?;
+                Ok(cost)
+            })? {
+                return Ok(cost);
+            }
+            if attempt < OBSERVER_SAVE_ATTEMPTS {
+                std::thread::sleep(HEARTBEAT_SAVE_RETRY_DELAY);
             }
         }
         Err(BudgetError(
             "budget ledger changed concurrently, retries exhausted".to_string(),
         ))
+    }
+
+    /// None means the guarded write lost a race; retry against a fresh ledger.
+    fn save_metered_attempt(
+        &mut self,
+        model: &str,
+        dry_run: &DryRun,
+        apply: impl FnOnce(&mut Self) -> Result<Option<u64>, BudgetError>,
+    ) -> Result<Option<u64>, BudgetError> {
+        let before = self.ledger.clone();
+        let result =
+            apply(self).and_then(|cost| self.save_if_unmodified(dry_run).map(|save| (save, cost)));
+        match result {
+            // A published overflow row is evidence, even when the cost cannot be returned.
+            Ok((GuardedSave::Written, cost)) => Self::require_cost(model, cost).map(Some),
+            Ok((GuardedSave::Changed, _)) => {
+                self.ledger = before;
+                Ok(None)
+            }
+            Err(error) => {
+                self.ledger = before;
+                Err(error)
+            }
+        }
     }
 
     /// Merge one metered split into today's attribution rows
@@ -2115,7 +2385,7 @@ impl Observer {
         package: &str,
         step: &str,
         backend: &str,
-        model: &str,
+        pricing: &CollectionPricing,
         split: TokenSplit,
         today: (u32, u32, u32),
     ) -> Result<(), BudgetError> {
@@ -2129,7 +2399,8 @@ impl Observer {
         self.maybe_rollover_at(today)?;
         let (year, month, day) = today;
         let key = day_key_from_civil(year, month, day);
-        let priced = self.cost_of_with_carry(model, split.priced_usage(), 0)?;
+        let model = pricing.model.as_str();
+        let priced = Self::cost_of_with_carry(model, pricing.price, split.priced_usage(), 0)?;
         let overflow = Some(priced.is_none());
         let cost = priced.map_or(u64::MAX, |(whole, _)| whole);
         let day = self.ledger.days.entry(key).or_default();
@@ -2226,7 +2497,12 @@ impl Observer {
     ) -> Result<u64, BudgetError> {
         Self::require_cost(
             model,
-            self.try_record_spend_inner_at(client, model, tokens.into(), today)?,
+            self.try_record_spend_inner_at(
+                client,
+                &self.collection_pricing(model),
+                tokens.into(),
+                today,
+            )?,
         )
     }
 
@@ -2235,7 +2511,7 @@ impl Observer {
     fn try_record_spend_inner_at(
         &mut self,
         client: BudgetClient,
-        model: &str,
+        pricing: &CollectionPricing,
         tokens: PricedUsage,
         today: (u32, u32, u32),
     ) -> Result<Option<u64>, BudgetError> {
@@ -2247,7 +2523,9 @@ impl Observer {
         // across days — instead of truncating to zero each time.
         // The carry is ledger state, so it survives a restart.
         let carry = self.ledger.carries.get(client.name()).copied().unwrap_or(0);
-        let Some((cost, carry)) = self.cost_of_with_carry(model, tokens, carry)? else {
+        let Some((cost, carry)) =
+            Self::cost_of_with_carry(&pricing.model, pricing.price, tokens, carry)?
+        else {
             return Ok(None);
         };
         let entry = self
@@ -2327,6 +2605,27 @@ impl Observer {
         } else {
             Ok(GuardedSave::Changed)
         }
+    }
+
+    pub(crate) fn retire_charge(&mut self, key: &str, dry: &DryRun) -> Result<(), BudgetError> {
+        for _ in 0..OBSERVER_SAVE_ATTEMPTS {
+            self.reload_ledger()?;
+            if !self.ledger.pending_charges.remove(key)
+                || self.save_if_unmodified(dry)? == GuardedSave::Written
+            {
+                return if crate::atomic::sync_parent(self.path()) {
+                    Ok(())
+                } else {
+                    Err(BudgetError(
+                        "charge retirement directory sync failed".into(),
+                    ))
+                };
+            }
+            std::thread::sleep(HEARTBEAT_SAVE_RETRY_DELAY);
+        }
+        Err(BudgetError(
+            "budget ledger changed during charge retirement".into(),
+        ))
     }
 }
 
@@ -2410,7 +2709,7 @@ mod tests {
                         &packages[(i / 2) as usize],
                         "build",
                         "local",
-                        "test-model",
+                        &obs.collection_pricing("test-model"),
                         split,
                         day(i),
                     )
@@ -3569,6 +3868,7 @@ mod tests {
             month: "2026-13".to_string(),
             days: BTreeMap::new(),
             carries: BTreeMap::new(),
+            pending_charges: BTreeSet::new(),
         };
         fs::write(
             observer.path(),
@@ -5069,6 +5369,78 @@ mod tests {
     }
 
     #[test]
+    fn full_charge_set_allows_replay_and_retirement_without_eviction() {
+        let (_dir, mut observer) = observer_with_estimate(0, 0);
+        let dry = DryRun::new(false);
+        observer.ledger.pending_charges = (0..MAX_PENDING_CHARGES).map(|i| i.to_string()).collect();
+        observer.save(&dry).unwrap();
+        let charge = |observer: &mut Observer, key| {
+            observer.record_attributed_once(
+                "foo",
+                "build",
+                "opencode",
+                &observer.collection_pricing("test-model"),
+                TokenSplit {
+                    input: 1,
+                    ..Default::default()
+                },
+                &dry,
+                Some(key),
+            )
+        };
+        assert!(charge(&mut observer, "new").is_err());
+        assert_eq!(charge(&mut observer, "0").unwrap(), 0);
+        observer.retire_charge("1", &dry).unwrap();
+        assert_eq!(charge(&mut observer, "new").unwrap(), 1);
+        assert_eq!(observer.ledger.pending_charges.len(), MAX_PENDING_CHARGES);
+        assert_eq!(observer.spent_today(), (1, 1));
+    }
+
+    #[test]
+    fn shared_ledger_replays_only_unacknowledged_charges() {
+        let dir = tmpdir();
+        let dry = DryRun::new(false);
+        let mut settings = settings(u64::MAX / 2, u64::MAX / 2);
+        settings.action_unit_estimate_input_tokens = 1000;
+        settings.action_unit_estimate_output_tokens = 500;
+        let a = dir.path().join("a.json");
+        let b = dir.path().join("b.json");
+        let a = a.to_str().unwrap();
+        let b = b.to_str().unwrap();
+        let mut first = Observer::initialize(&settings, a, &dry).unwrap();
+        let mut second = Observer::load(&settings, b, &dry).unwrap();
+        let charge = |observer: &mut Observer, key| {
+            observer
+                .record_attributed_once(
+                    "foo",
+                    "build",
+                    "opencode",
+                    &observer.collection_pricing("test-model"),
+                    TokenSplit {
+                        input: 1500,
+                        output: 600,
+                        ..Default::default()
+                    },
+                    &dry,
+                    Some(key),
+                )
+                .unwrap()
+        };
+        assert_eq!(charge(&mut first, "a"), 700);
+        drop(first);
+        assert_eq!(charge(&mut second, "b"), 700);
+        let mut first = Observer::load(&settings, a, &dry).unwrap();
+        assert_eq!(charge(&mut first, "a"), 0);
+        assert_eq!(first.spent_today(), (1200, 1400));
+        first.retire_charge("a", &dry).unwrap();
+        assert_eq!(charge(&mut second, "b"), 0);
+        second.retire_charge("b", &dry).unwrap();
+        let ledger = Observer::load(&settings, a, &dry).unwrap();
+        assert!(ledger.ledger.pending_charges.is_empty());
+        assert_eq!(ledger.spent_today(), (1200, 1400));
+    }
+
+    #[test]
     fn record_attributed_records_full_split_and_overshoot_only_spend() {
         // The collect path (#632): the attribution row carries
         // the full metered split, while the ledger spend is only
@@ -5312,6 +5684,79 @@ mod tests {
     }
 
     #[test]
+    fn failed_collection_write_restores_spend_attribution_and_receipt() {
+        let (_dir, mut obs) = observer_with_estimate(0, 0);
+        let live = DryRun::new(false);
+        let pricing = obs.collection_pricing("test-model");
+        let split = TokenSplit {
+            input: 17,
+            ..Default::default()
+        };
+        obs.save(&live).unwrap();
+        crate::atomic::FAIL_RENAME.set(Some(obs.ledger_path.clone()));
+        assert!(
+            obs.record_attributed_once("pkg", "build", "z", &pricing, split, &live, Some("run"))
+                .is_err()
+        );
+        assert!(obs.degraded.is_some());
+        assert_eq!(obs.spent_today(), (0, 0));
+        assert!(obs.snapshot().attribution_today.is_empty());
+        assert!(!obs.ledger.pending_charges.contains("run"));
+        obs.reload_ledger().unwrap();
+        assert_eq!(obs.spent_today(), (0, 0));
+    }
+
+    #[test]
+    fn failed_external_write_restores_prior_ledger() {
+        let (_dir, mut obs) = observer_with_estimate(0, 0);
+        let live = DryRun::new(false);
+        let split = TokenSplit {
+            input: 17,
+            ..Default::default()
+        };
+        obs.record_external_metered("prior", "build", "z", "test-model", split, &live)
+            .unwrap();
+        let before = serde_json::to_value(&obs.ledger).unwrap();
+        crate::atomic::FAIL_RENAME.set(Some(obs.ledger_path.clone()));
+        assert!(
+            obs.record_external_metered("pkg", "build", "z", "test-model", split, &live)
+                .is_err()
+        );
+        assert!(obs.degraded.is_some());
+        assert_eq!(serde_json::to_value(&obs.ledger).unwrap(), before);
+    }
+
+    #[test]
+    fn pricing_failure_does_not_publish_rollover() {
+        let (_dir, mut obs) = observer_with_estimate(100, 0);
+        let live = DryRun::new(false);
+        let split = TokenSplit {
+            input: 17,
+            ..Default::default()
+        };
+        obs.record_external_metered("prior", "build", "z", "test-model", split, &live)
+            .unwrap();
+        obs.ledger.month = "2001-01".into();
+        let before = serde_json::to_value(&obs.ledger).unwrap();
+        assert!(
+            obs.record_attributed("pkg", "build", "z", "missing", split, &live)
+                .is_err()
+        );
+        assert_eq!(serde_json::to_value(&obs.ledger).unwrap(), before);
+        assert!(
+            obs.record_external_metered("pkg", "build", "z", "missing", split, &live)
+                .is_err()
+        );
+        assert_eq!(serde_json::to_value(&obs.ledger).unwrap(), before);
+        obs.save(&live).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&std::fs::read(&obs.ledger_path).unwrap())
+                .unwrap(),
+            before
+        );
+    }
+
+    #[test]
     fn rejected_metered_cost_keeps_overflow_evidence_without_charging_the_ledger() {
         let dir = tmpdir();
         let mut config = settings(u64::MAX, u64::MAX);
@@ -5482,8 +5927,15 @@ mod tests {
             input: u64::MAX - 1,
             ..lossy
         };
-        obs.record_attribution_inner_at("exact", "build", "z", "test-model", exact, today)
-            .unwrap();
+        obs.record_attribution_inner_at(
+            "exact",
+            "build",
+            "z",
+            &obs.collection_pricing("test-model"),
+            exact,
+            today,
+        )
+        .unwrap();
         // A pre-existing zero-cost row isolates pricing loss from counter overflow.
         let existing = &mut obs
             .ledger
@@ -5495,8 +5947,15 @@ mod tests {
         existing.cache_read = 0;
         existing.cost_micros = 0;
         existing.overflow = Some(false);
-        obs.record_attribution_inner_at("new", "build", "z", "test-model", lossy, today)
-            .unwrap();
+        obs.record_attribution_inner_at(
+            "new",
+            "build",
+            "z",
+            &obs.collection_pricing("test-model"),
+            lossy,
+            today,
+        )
+        .unwrap();
         let snapshot = obs.snapshot();
         let PackageTotals {
             exact: totals,

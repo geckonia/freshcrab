@@ -1,0 +1,34 @@
+<style>
+#worker-control {background:var(--panel,#15252a);color:var(--text,#f1f6f5);padding:12px;border:1px solid var(--line,#304349);border-radius:8px;overflow-wrap:anywhere;font:1rem/1.5 system-ui,sans-serif}
+#worker-control button {font:inherit;font-weight:600;min-height:44px;padding:8px 16px;border:1px solid #63797e;border-radius:8px;background:transparent;color:var(--green,#99d956);cursor:pointer;touch-action:manipulation}
+#worker-control button[data-action="cancel"] {color:var(--red,#ff9b94)}
+#worker-control button:hover {border-color:var(--mint,#73e0d0);background:#20383e}
+#worker-control button:focus-visible {outline:3px solid var(--mint,#73e0d0);outline-offset:3px}
+#worker-control button:active {background:var(--line,#304349)}
+#worker-control button:disabled {color:var(--muted,#b1c6c9);cursor:default}
+</style>
+<script>
+(() => {
+  const panel = document.getElementById('worker-control');
+  const button = panel.querySelector('button');
+  const status = panel.querySelector('[role=status]');
+  button.addEventListener('click', async () => {
+    const {action, request} = button.dataset;
+    if (action === 'cancel' && !confirm('Request cancellation of this worker? A completed run may still file.')) return;
+    button.disabled = true;
+    status.textContent = 'Saving…';
+    try {
+      const response = await fetch('/api/item/' + action, {
+        method: 'POST', headers: {'Content-Type': 'application/json'}, body: request
+      });
+      if (response.ok) {
+        status.textContent = action === 'cancel' ? 'Cancellation requested. Refresh after the next cycle.' : 'Update queued. Refresh to see progress.';
+      } else {
+        status.textContent = response.status === 409 ? 'Run changed or no longer eligible. Refresh this page.' : 'Request failed. Check planner status and refresh.';
+      }
+    } catch {
+      status.textContent = 'Could not confirm the request. Refresh to check the run.';
+    }
+  });
+})();
+</script>

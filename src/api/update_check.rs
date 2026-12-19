@@ -3,39 +3,6 @@ use crate::queue::checks::{self, Admission};
 
 pub(super) const PATH: &str = "/api/update-check";
 
-pub(super) fn same_origin<'a>(headers: impl Iterator<Item = &'a str>) -> bool {
-    let mut origin = None;
-    let mut host = None;
-    for line in headers {
-        let Some((name, value)) = line.split_once(':') else {
-            continue;
-        };
-        let value = value.trim();
-        if name.eq_ignore_ascii_case("origin") {
-            if origin.replace(value).is_some() {
-                return false;
-            }
-        } else if name.eq_ignore_ascii_case("host") {
-            if host.replace(value).is_some() {
-                return false;
-            }
-        } else if name.eq_ignore_ascii_case("sec-fetch-site") && value != "same-origin" {
-            return false;
-        }
-    }
-    origin.is_none_or(|o| {
-        host.is_some_and(|h| {
-            let local = h
-                .parse::<SocketAddr>()
-                .is_ok_and(|addr| addr.ip().is_loopback())
-                || matches!(h, "localhost" | "127.0.0.1" | "[::1]")
-                || h.strip_prefix("localhost:")
-                    .is_some_and(|port| port.parse::<u16>().is_ok());
-            local && o.strip_prefix("http://") == Some(h)
-        })
-    })
-}
-
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
@@ -176,16 +143,35 @@ mod tests {
         r#"{"instance":"obs/https/api.opensuse.org","target":"factory","package":"foo"}"#;
 
     #[test]
+    fn ambiguous_update_checks_are_audited() {
+        let output = crate::test_support::run_child_test(
+            "api::update_check::tests::update_check_rejects_foreign_or_ambiguous_origins",
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            stderr.matches("refused cross-origin update check").count(),
+            6,
+            "{stderr}"
+        );
+        assert!(!stderr.contains("other.example"));
+    }
+
+    #[test]
     fn update_check_rejects_foreign_or_ambiguous_origins() {
         for (header, allowed) in [
             ("Origin: http://localhost:8080", true),
             ("Origin: http://localhost:8081", false),
             ("Origin: null", false),
+            ("Host: localhost:8080", false),
             (
                 "Origin: http://localhost:8080\r\nOrigin: https://other.example",
                 false,
             ),
             ("Sec-Fetch-Site: cross-site", false),
+            (
+                "Sec-Fetch-Site: same-origin\r\nSec-Fetch-Site: same-origin",
+                false,
+            ),
         ] {
             let wire = format!(
                 "POST {PATH} HTTP/1.1\r\nHost: localhost:8080\r\nFreshcrab-Update-Check: v1\r\n{header}\r\n\r\n"
@@ -234,6 +220,7 @@ mod tests {
         let local = "127.0.0.1:1234";
         for headers in [
             "",
+            "Freshcrab-Worker-Control: 1\r\n",
             "Freshcrab-Update-Check: v2\r\n",
             "Freshcrab-Update-Check: v1\r\nfreshcrab-update-check: v1\r\n",
             "Freshcrab-Update-Check: v1\r\nOrigin: https://other.example\r\n",
