@@ -92,6 +92,16 @@ podman run --rm \
   --live --testing --config /app/config.yaml --queue /app/state/queue.json daemon
 ```
 
+The example passes the minimal credential set. A deployment
+using the other sources also passes, each with its own `-e` and
+value pre-exported: `GITLAB_TOKEN`, `GEECTL_GITEA_TOKEN`,
+`BUGZILLA_API_KEY`, `REDMINE_API_KEY`, `JIRA_USER` / `JIRA_TOKEN`,
+the `FRESHCRAB_DISCORD_WEBHOOK_URL` / `FRESHCRAB_SLACK_WEBHOOK_URL`
+notification URLs, and the deployment-specific names (the
+`GEECTL_OBS_APIKEY` alternative, per-instance alias and per-host
+variables, the agent provider key) — the full set and its
+blank-value semantics are in `docs/runbook.md` (Credentials).
+
 `--live --testing` does the real work and files nothing. `--network host`
 shares the host's loopback with the container, which is what makes the
 loopback-bound daemon API (`127.0.0.1:8081`) reachable from the host.
@@ -133,8 +143,9 @@ open-submit-request dedup check uses the OBS search API, which has no
 public equivalent — without OBS credentials the check fails and the
 package is skipped (fail-closed) instead of being queued on an
 unchecked dedup. The credentials are read from the `GEECTL_OBS_USERNAME` /
-`GEECTL_OBS_PASSWORD` environment variables; filing a submit request needs
-them too (the OBS API accepts HTTP Basic auth).
+`GEECTL_OBS_PASSWORD` environment variables, or from `GEECTL_OBS_APIKEY`
+when that is set instead (the key takes precedence); filing a submit
+request needs them too.
 
 ## Tools in the container
 

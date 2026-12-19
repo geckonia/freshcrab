@@ -15,9 +15,12 @@ COPY . .
 RUN cargo build --release --locked -p freshcrab -p freshcrab-ui
 
 FROM docker.io/library/debian:bookworm-slim
-# State files default to relative paths (queue.json, budget.json,
-# review_ruleset.json), and the unit runs ReadOnly: the workdir is
-# the state volume the unit mounts writable, never the read-only /.
+# The unit runs ReadOnly and names the queue store and review
+# ruleset absolutely; the state beside the queue file (queue
+# lock, budget ledger, auth-breaker state, comparison cache,
+# Repology limiter/dump cache) and any
+# relative-path default land in the workdir, so it is the state
+# volume the unit mounts writable, never the read-only /.
 WORKDIR /var/lib/freshcrab
 COPY --from=build /src/target/release/freshcrab /usr/local/bin/freshcrab
 COPY --from=build /src/target/release/freshcrab-ui /usr/local/bin/freshcrab-ui
