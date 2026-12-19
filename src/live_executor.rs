@@ -698,51 +698,26 @@ pub fn render_opencode_brief(
     )
 }
 
-/// The credential env vars the spawner passes through to the
-/// worker container, when present in the daemon's environment
-/// (runbook "Credentials"): the OBS pair (geectl's variables, which
-/// the daemon and the worker's geectl both read) and the API key the worker's geectl reads, plus the forge
-/// tokens the worker's collectors use. `_FILE` variants are host
-/// paths, meaningless inside the container, so they are never passed.
+/// The fixed credential env vars the spawner passes through to
+/// the worker container, when present in the daemon's
+/// environment (runbook "Credentials"): the plain OBS variables
+/// geectl reads. These are the default instance's credentials;
+/// a named instance's worker receives that alias's variables
+/// instead (see [`per_instance_obs_names`]), and the provider
+/// key for the configured model passes alongside (see
+/// [`provider_api_key_env`]). No other daemon secret passes:
+/// the worker task is an OBS package update, no brief step
+/// reads a GitHub, GitLab, Gitea, Bugzilla, Redmine, or Jira token
+/// or a notification webhook, forge polling runs in the
+/// daemon, and the plan names no forge host a token could be
+/// scoped to — an unscoped token is withheld, never passed
+/// for every host. `_FILE` variants are host paths,
+/// meaningless inside the container, so they are never passed.
 const CREDENTIAL_ENV: &[&str] = &[
     geectl::auth::OBS_USERNAME_VAR,
     geectl::auth::OBS_PASSWORD_VAR,
     geectl::auth::OBS_APIKEY_VAR,
-    "GITHUB_TOKEN",
-    "GITLAB_TOKEN",
 ];
-
-/// The per-host forge tokens present in the daemon's environment:
-/// every `GITHUB_TOKEN_<HOST>` / `GITLAB_TOKEN_<HOST>` name in
-/// `env_names`, where `<HOST>` is the host suffix the daemon's
-/// poll path reads (`host_suffix`: uppercased, dots and dashes to
-/// underscores). The spawner cannot know the configured hosts —
-/// it holds no config — so it passes what the daemon has, and the
-/// worker's collectors pick per host; a token for an unconfigured
-/// host is inert. Sorted, deduplicated: the passthrough order is
-/// deterministic. The plain token is already in
-/// [`CREDENTIAL_ENV`], so it never appears here.
-fn per_host_token_names(env_names: &[String]) -> Vec<String> {
-    let mut names: Vec<String> = env_names
-        .iter()
-        .filter(|name| {
-            let Some(suffix) = name
-                .strip_prefix("GITHUB_TOKEN_")
-                .or_else(|| name.strip_prefix("GITLAB_TOKEN_"))
-            else {
-                return false;
-            };
-            !suffix.is_empty()
-                && suffix
-                    .chars()
-                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
-        })
-        .cloned()
-        .collect();
-    names.sort();
-    names.dedup();
-    names
-}
 
 /// The per-instance OBS credential variables for the selected
 /// instance only: the username, password, and API-key names
@@ -779,34 +754,35 @@ fn per_instance_obs_names(env_names: &[String], alias: &str) -> Vec<String> {
     names
 }
 
-/// The plain OBS credential names in [`CREDENTIAL_ENV`]: the
-/// geectl pair and API key, named by geectl's `OBS_*_VAR`
-/// constants. They are the default instance's credentials.
-fn is_obs_credential_name(name: &str) -> bool {
-    [
-        geectl::auth::OBS_USERNAME_VAR,
-        geectl::auth::OBS_PASSWORD_VAR,
-        geectl::auth::OBS_APIKEY_VAR,
-    ]
-    .contains(&name)
-}
-
 /// The fixed credential env names for one resolved instance:
 /// the whole [`CREDENTIAL_ENV`] list for the default instance;
-/// for any other instance the forge tokens only — the plain OBS
-/// vars are the default instance's credentials and never pass
-/// to another instance's worker. The test is
-/// `resolved.is_default`, never the alias string: a view
-/// literally named `default` on another URL is not the default
-/// instance, so its worker receives the alias's own variables
-/// and never the plain pair.
+/// for any other instance none of it — the plain OBS vars are
+/// the default instance's credentials and never pass to
+/// another instance's worker, which receives its alias's
+/// variables instead. The test is `resolved.is_default`,
+/// never the alias string: a view literally named `default`
+/// on another URL is not the default instance, so its worker
+/// receives the alias's own variables and never the plain
+/// pair.
 fn fixed_credential_names(resolved: &ResolvedInstance) -> Vec<String> {
-    CREDENTIAL_ENV
-        .iter()
-        .filter(|name| resolved.is_default || !is_obs_credential_name(name))
-        .map(|n| n.to_string())
-        .collect()
+    if resolved.is_default {
+        CREDENTIAL_ENV.iter().map(|n| n.to_string()).collect()
+    } else {
+        Vec::new()
+    }
 }
+
+/// Daemon-only `*_API_KEY` env names: credentials the daemon
+/// itself reads (Bugzilla and Redmine polling) that must never
+/// pass to a worker. The derived provider key is the one
+/// passthrough name the model string controls, so a model
+/// prefix of `bugzilla` or `redmine` would otherwise select
+/// the daemon's own key as the worker's provider key. Every
+/// daemon credential spelled `*_API_KEY` belongs here; the
+/// other daemon secrets (`*_TOKEN`, webhooks, the OBS
+/// `GEECTL_OBS_APIKEY*` names) cannot collide with the
+/// `<PROVIDER>_API_KEY` derivation.
+const DAEMON_ONLY_API_KEY_ENV: &[&str] = &["BUGZILLA_API_KEY", "REDMINE_API_KEY"];
 
 /// The provider credential's env name for a model, on opencode's
 /// `<PROVIDER>_API_KEY` convention: the provider is the part
@@ -817,7 +793,11 @@ fn fixed_credential_names(resolved: &ResolvedInstance) -> Vec<String> {
 /// provider key and the agent fails loudly at its first LLM call,
 /// instead of running on a guessed credential. A provider whose
 /// key name breaks the convention carries the key under the
-/// derived name in the deployment environment.
+/// derived name in the deployment environment. A derived name
+/// colliding with a daemon-only credential
+/// ([`DAEMON_ONLY_API_KEY_ENV`]) is rejected the same way:
+/// `None`, no provider key passes, and the agent fails loudly
+/// instead of running on the daemon's Bugzilla or Redmine key.
 pub fn provider_api_key_env(model: &str) -> Option<String> {
     if !model.contains('/') {
         return None;
@@ -839,7 +819,11 @@ pub fn provider_api_key_env(model: &str) -> Option<String> {
     if upper.trim_matches('_').is_empty() {
         return None;
     }
-    Some(format!("{upper}_API_KEY"))
+    let name = format!("{upper}_API_KEY");
+    if DAEMON_ONLY_API_KEY_ENV.contains(&name.as_str()) {
+        return None;
+    }
+    Some(name)
 }
 
 /// Whether an env name is passed through to the worker container:
@@ -867,12 +851,13 @@ fn env_value_present_and_nonblank(value: Option<&std::ffi::OsStr>) -> bool {
 }
 
 /// Every credential env name the spawner passes through for a
-/// model and one resolved OBS instance: the fixed list for that
-/// instance, the per-host forge tokens and the selected
-/// instance's OBS credential variables present in the daemon's
-/// environment, plus the provider key. A worker receives only
-/// its own instance's OBS credentials — never the plain default
-/// pair for a named instance, never another alias's variables.
+/// model and one resolved OBS instance: the fixed list for
+/// that instance, the selected instance's OBS credential
+/// variables present in the daemon's environment, plus the
+/// provider key. A worker receives only its own instance's
+/// OBS credentials — never the plain default pair for a named
+/// instance, never another alias's variables, and no forge
+/// token: the plan names no forge host to scope one to.
 /// `resolved` is the gateway resolution for the entry (see
 /// `ObsGateway::resolve_instance`), never the raw entry label:
 /// the worker URL and its credentials select together from it.
@@ -895,11 +880,6 @@ fn credential_env_names_in(
     resolved: &ResolvedInstance,
 ) -> Vec<String> {
     let mut names: Vec<String> = fixed_credential_names(resolved);
-    for per_host in per_host_token_names(env_names) {
-        if !names.contains(&per_host) {
-            names.push(per_host);
-        }
-    }
     for per_instance in per_instance_obs_names(env_names, &resolved.alias) {
         if !names.contains(&per_instance) {
             names.push(per_instance);
@@ -1550,13 +1530,63 @@ mod tests {
         assert_eq!(provider_api_key_env("anthropic"), None);
         assert_eq!(provider_api_key_env("/model"), None);
         assert_eq!(provider_api_key_env("!!!/model"), None);
+        // Daemon-only `*_API_KEY` names are reserved: a model
+        // prefix colliding with one names no provider key, so
+        // the daemon's Bugzilla/Redmine credential never passes
+        // to a worker as its provider key.
+        assert_eq!(provider_api_key_env("bugzilla/model"), None);
+        assert_eq!(provider_api_key_env("redmine/model"), None);
+        assert_eq!(provider_api_key_env("Bugzilla/model"), None);
+    }
+
+    #[test]
+    fn credential_env_names_rejects_daemon_only_provider_keys() {
+        // The derived provider key is the one passthrough name
+        // the model string controls: a `bugzilla/…` or
+        // `redmine/…` model must not select the daemon's
+        // Bugzilla/Redmine API key for the worker, for the
+        // default instance or a named one. A valid provider
+        // still passes its own key.
+        let env = [
+            "BUGZILLA_API_KEY".to_string(),
+            "REDMINE_API_KEY".to_string(),
+            "ANTHROPIC_API_KEY".to_string(),
+        ];
+        for resolved in [
+            ResolvedInstance {
+                alias: "default".to_string(),
+                is_default: true,
+                url: String::new(),
+            },
+            ResolvedInstance {
+                alias: "suse".to_string(),
+                is_default: false,
+                url: String::new(),
+            },
+        ] {
+            for model in ["bugzilla/model", "redmine/model"] {
+                let names = credential_env_names_in(model, &env, &resolved);
+                assert!(
+                    !names
+                        .iter()
+                        .any(|name| name == "BUGZILLA_API_KEY" || name == "REDMINE_API_KEY"),
+                    "{model} must not pass a daemon-only key: {names:?}"
+                );
+            }
+            let names = credential_env_names_in("anthropic/claude-opus-4-1", &env, &resolved);
+            assert!(
+                names.iter().any(|name| name == "ANTHROPIC_API_KEY"),
+                "valid provider key must pass: {names:?}"
+            );
+        }
     }
 
     #[test]
     fn credential_env_names_lists_fixed_plus_provider() {
         // A named instance receives only its own OBS vars: the
         // plain default pair and every other alias's vars stay
-        // out; the forge tokens and the provider key still pass.
+        // out; with no alias vars present, only the provider
+        // key passes.
         let names = credential_env_names_in(
             "anthropic/claude-opus-4-1",
             &[],
@@ -1568,7 +1598,7 @@ mod tests {
         );
         assert_eq!(
             names,
-            vec!["GITHUB_TOKEN", "GITLAB_TOKEN", "ANTHROPIC_API_KEY",]
+            vec!["ANTHROPIC_API_KEY",]
                 .into_iter()
                 .map(|n| n.to_string())
                 .collect::<Vec<_>>()
@@ -1601,8 +1631,6 @@ mod tests {
                 "GEECTL_OBS_USERNAME",
                 "GEECTL_OBS_PASSWORD",
                 "GEECTL_OBS_APIKEY",
-                "GITHUB_TOKEN",
-                "GITLAB_TOKEN",
                 "GEECTL_OBS_APIKEY_DEFAULT",
                 "GEECTL_OBS_PASSWORD_DEFAULT",
                 "GEECTL_OBS_USERNAME_DEFAULT",
@@ -1618,8 +1646,8 @@ mod tests {
     fn credential_env_names_default_alias_on_another_url_gets_no_plain_pair() {
         // A view literally named `default` on another URL is not
         // the default instance: its worker receives the alias's
-        // own `_DEFAULT` variables and the forge tokens, never
-        // the plain default pair.
+        // own `_DEFAULT` variables, never the plain default
+        // pair.
         let env = [
             "GEECTL_OBS_USERNAME_DEFAULT".to_string(),
             "GEECTL_OBS_PASSWORD_DEFAULT".to_string(),
@@ -1639,8 +1667,6 @@ mod tests {
                 },
             ),
             vec![
-                "GITHUB_TOKEN",
-                "GITLAB_TOKEN",
                 "GEECTL_OBS_APIKEY_DEFAULT",
                 "GEECTL_OBS_PASSWORD_DEFAULT",
                 "GEECTL_OBS_USERNAME_DEFAULT",
@@ -1679,8 +1705,6 @@ mod tests {
                 "GEECTL_OBS_USERNAME",
                 "GEECTL_OBS_PASSWORD",
                 "GEECTL_OBS_APIKEY",
-                "GITHUB_TOKEN",
-                "GITLAB_TOKEN",
                 "GEECTL_OBS_APIKEY_SUSE",
                 "GEECTL_OBS_PASSWORD_SUSE",
                 "GEECTL_OBS_USERNAME_SUSE",
@@ -1717,8 +1741,6 @@ mod tests {
                 },
             ),
             vec![
-                "GITHUB_TOKEN",
-                "GITLAB_TOKEN",
                 "GEECTL_OBS_APIKEY_FILE",
                 "GEECTL_OBS_PASSWORD_FILE",
                 "GEECTL_OBS_USERNAME_FILE",
@@ -1747,8 +1769,6 @@ mod tests {
                 },
             ),
             vec![
-                "GITHUB_TOKEN",
-                "GITLAB_TOKEN",
                 "GEECTL_OBS_APIKEY_FILE_SUSE",
                 "GEECTL_OBS_PASSWORD_FILE_SUSE",
                 "GEECTL_OBS_USERNAME_FILE_SUSE",
@@ -1761,59 +1781,45 @@ mod tests {
     }
 
     #[test]
-    fn per_host_token_names_scans_suffixed_names() {
+    fn credential_env_names_never_passes_unscoped_secrets() {
+        // The worker task is an OBS package update: no brief step
+        // reads a GitHub or GitLab token, forge polling runs in
+        // the daemon, and the plan names no forge host a token
+        // could be scoped to. Plain and per-host forge tokens
+        // therefore never pass, for the default instance or a
+        // named one — and neither does any other daemon secret:
+        // the Gitea, Bugzilla, Redmine, and Jira tokens and the
+        // notification webhooks stay in the daemon.
         let env = [
-            "GITHUB_TOKEN",
-            "GITHUB_TOKEN_GHE_EXAMPLE_COM",
-            "GITLAB_TOKEN_GITLAB_EXAMPLE_ORG",
-            "GITHUB_TOKEN_",
-            "GITHUB_TOKEN_lower",
-            "GITHUB_TOKEN_FOO_BAR",
-            "GITLAB_TOKEN",
-            "GITHUB_TOKEN_GHE_EXAMPLE_COM",
-            "SOME_OTHER_VAR",
-        ]
-        .into_iter()
-        .map(|n| n.to_string())
-        .collect::<Vec<_>>();
-        assert_eq!(
-            per_host_token_names(&env),
-            vec![
-                "GITHUB_TOKEN_FOO_BAR",
-                "GITHUB_TOKEN_GHE_EXAMPLE_COM",
-                "GITLAB_TOKEN_GITLAB_EXAMPLE_ORG",
-            ]
-            .into_iter()
-            .map(|n| n.to_string())
-            .collect::<Vec<_>>()
-        );
-    }
-
-    #[test]
-    fn credential_env_names_includes_per_host_tokens() {
-        let env = ["GITHUB_TOKEN_GHE_EXAMPLE_COM".to_string()];
-        // A named instance still gets the per-host forge tokens
-        // and the provider key, but not the plain OBS pair.
-        assert_eq!(
-            credential_env_names_in(
-                "anthropic/claude-opus-4-1",
-                &env,
-                &ResolvedInstance {
-                    alias: "suse".to_string(),
-                    is_default: false,
-                    url: String::new(),
-                },
-            ),
-            vec![
-                "GITHUB_TOKEN",
-                "GITLAB_TOKEN",
-                "GITHUB_TOKEN_GHE_EXAMPLE_COM",
-                "ANTHROPIC_API_KEY",
-            ]
-            .into_iter()
-            .map(|n| n.to_string())
-            .collect::<Vec<_>>()
-        );
+            "GITHUB_TOKEN".to_string(),
+            "GITLAB_TOKEN".to_string(),
+            "GITHUB_TOKEN_GHE_EXAMPLE_COM".to_string(),
+            "GITLAB_TOKEN_GITLAB_EXAMPLE_ORG".to_string(),
+            "GEECTL_GITEA_TOKEN".to_string(),
+            "BUGZILLA_API_KEY".to_string(),
+            "REDMINE_API_KEY".to_string(),
+            "JIRA_TOKEN".to_string(),
+            "FRESHCRAB_DISCORD_WEBHOOK_URL".to_string(),
+            "FRESHCRAB_SLACK_WEBHOOK_URL".to_string(),
+        ];
+        for resolved in [
+            ResolvedInstance {
+                alias: "default".to_string(),
+                is_default: true,
+                url: String::new(),
+            },
+            ResolvedInstance {
+                alias: "suse".to_string(),
+                is_default: false,
+                url: String::new(),
+            },
+        ] {
+            let names = credential_env_names_in("anthropic/claude-opus-4-1", &env, &resolved);
+            assert!(
+                names.iter().all(|name| !env.contains(name)),
+                "unscoped secrets must not pass to the worker: {names:?}"
+            );
+        }
     }
 
     #[test]
@@ -1843,8 +1849,6 @@ mod tests {
                 },
             ),
             vec![
-                "GITHUB_TOKEN",
-                "GITLAB_TOKEN",
                 "GEECTL_OBS_APIKEY_SUSE",
                 "GEECTL_OBS_PASSWORD_SUSE",
                 "GEECTL_OBS_USERNAME_SUSE",

@@ -28,8 +28,10 @@
 # The commit SHA is pinned alongside the tag and the build verifies the
 # clone matches it, so a mutable tag that moves fails the build.
 #
-# Secrets stay outside the image. OBS credentials and the
-# GitHub token are injected at run time via environment variables.
+# Secrets stay outside the image. Credentials are injected at
+# run time via environment variables: the daemon holds the forge
+# tokens, the worker container receives only its OBS instance's
+# credentials and the model provider key.
 
 # --- Pinned validator tooling ----------------------------------------------
 # Exact pins from crates.io/PyPI, not distro packages: a Tumbleweed
