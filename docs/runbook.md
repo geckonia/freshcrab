@@ -1288,7 +1288,9 @@ cannot judge maintainership for an unknown caller.
 ## Change updater scope
 
 Open **Updater Scope** (`/scope`) in `freshcrab-ui`. Reading scope, previewing
-and applying changes require loopback connections at both the UI and daemon.
+and applying changes require loopback connections at both the UI and daemon,
+and a local `Host` (`localhost`, `127.0.0.1` or `[::1]`, with optional port):
+a DNS-rebound site reaching loopback under its own name is refused.
 **Apply Change writes the config file even in dry-run mode.** Use **Preview
 Change** to inspect the impact without writing. For example, choose
 **Add Exclusion**, enter `vim`, and select **Preview Change**. Check the
@@ -1319,8 +1321,13 @@ Reload and preview again after a 409. A busy cycle or writer, invalid
 config or failed save can return 503; check disk state before retrying.
 Browser writes require the same HTTP origin; use the local listener.
 
-Preview checks queued entries and Factory forward sources, including
-deferred reviews. A forward's possible destinations combine its
+Preview checks queued entries, Factory forward sources (including
+deferred, escalated and terminal own-change records) and contributor
+review records whose acting eligibility changes. Narrowing the scope
+stops classification, verdict recording, handover dispatch, fix
+routing and comment/accept actions on records that leave scope;
+discovery and refresh stay visible for the gate. A forward's possible
+destinations combine its
 `before_candidates` or `after_candidates` with `shared_candidates` when
 `before_shared` or `after_shared` is true for that side. The next cycle resolves maintainer and renamed-package
 mappings against OBS; preview makes no live lookups.
@@ -1342,7 +1349,9 @@ the real file path so both writers lock the same file. Mount a writable
 config directory for editing. A read-only file, a single
 bind-mounted file that cannot be replaced, links or incompatible ownership
 prevent replacement. Writers refuse extended ACLs on the original or
-inherited by the replacement. They check POSIX access ACLs on Linux and
+inherited by the replacement, and refuse when the replacement would
+drop extended attributes or a MAC label the original carries. They check
+POSIX access ACLs on Linux and
 native ACLs on macOS. An unsupported or unreadable ACL probe blocks
 replacement because mode bits alone cannot establish equivalent access.
 Scope and priority writers share `<config>.guard.lock`
