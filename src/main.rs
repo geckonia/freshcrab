@@ -1977,8 +1977,9 @@ fn main() -> ExitCode {
     // is geectl's, on its own HTTP client: the freshcrab client keeps
     // the freshcrab User-Agent the collectors need, and the OBS client
     // gets geectl's bounded timeouts. It is built before the watcher:
-    // the Factory reads (spec, package list) are geectl public reads
-    // through this same client, so they inherit the same transport:
+    // the Factory reads (spec, package list) are geectl
+    // authenticated reads through this same client, so they
+    // inherit the same transport:
     // bounded timeouts with retries, and a 10 MiB body cap (far above
     // any spec or listing). The HTTP client is built here, after the
     // kill-switch check above: a construction failure must not break
