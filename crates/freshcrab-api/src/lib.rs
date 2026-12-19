@@ -190,6 +190,24 @@ mod tests {
                 ])),
                 warning: None,
             },
+            efficiency_metrics: EfficiencyMetricsDto {
+                cycle: 2,
+                started_unix: 1_700_000_000,
+                cycle_started_unix: 1_700_000_600,
+                stages: BTreeMap::from([(
+                    "poll".to_string(),
+                    StageStatsDto {
+                        count: 2,
+                        total_ms: 500,
+                        avg_ms: 250,
+                        max_ms: 300,
+                        min_ms: 200,
+                        last_ms: 300,
+                        last_unix: 1_700_000_600,
+                        cycle_max_ms: 300,
+                    },
+                )]),
+            },
             tool_metrics: ToolMetricsDto {
                 geectl: GeectlMetricsDto {
                     http_requests: 100,

@@ -90,7 +90,7 @@ use crate::queue::{LastCycleDispatch, QueueEntry};
 use crate::review_queue::ReviewRecord;
 use crate::worker::OcrFinding;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The wire-contract version. Same-repo lockstep releases make
 /// skew a deployment error, not a compatibility surface: on a
@@ -140,6 +140,62 @@ pub struct StateDto {
     pub config_view: ConfigViewDto,
     pub instances: InstancesDto,
     pub tool_metrics: ToolMetricsDto,
+    /// Stage timings at publish time; the cycle tab renders
+    /// them and `GET /api/metrics` serves the same shape.
+    pub efficiency_metrics: EfficiencyMetricsDto,
+}
+
+/// Efficiency metrics: the daemon's stage-timing store as
+/// published. In-memory only — a daemon restart resets it, and
+/// `started_unix` says since when the numbers accumulate.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EfficiencyMetricsDto {
+    pub cycle: u64,
+    pub started_unix: u64,
+    pub cycle_started_unix: u64,
+    pub stages: BTreeMap<String, StageStatsDto>,
+}
+
+/// One stage's rolling record.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageStatsDto {
+    pub count: u64,
+    pub total_ms: u64,
+    pub avg_ms: u64,
+    pub max_ms: u64,
+    pub min_ms: u64,
+    pub last_ms: u64,
+    pub last_unix: u64,
+    pub cycle_max_ms: u64,
+}
+
+impl From<&crate::metrics::MetricsSnapshot> for EfficiencyMetricsDto {
+    fn from(snapshot: &crate::metrics::MetricsSnapshot) -> Self {
+        Self {
+            cycle: snapshot.cycle,
+            started_unix: snapshot.started_unix,
+            cycle_started_unix: snapshot.cycle_started_unix,
+            stages: snapshot
+                .stages
+                .iter()
+                .map(|(stage, stats)| {
+                    (
+                        stage.clone(),
+                        StageStatsDto {
+                            count: stats.count,
+                            total_ms: stats.total_ms,
+                            avg_ms: stats.avg_ms(),
+                            max_ms: stats.max_ms,
+                            min_ms: stats.min_ms,
+                            last_ms: stats.last_ms,
+                            last_unix: stats.last_unix,
+                            cycle_max_ms: stats.cycle_max_ms,
+                        },
+                    )
+                })
+                .collect(),
+        }
+    }
 }
 
 /// The queue-store snapshot half of the published state: the

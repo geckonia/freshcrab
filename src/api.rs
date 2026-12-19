@@ -7,7 +7,10 @@
 //! DTO, see `crate::api_dto`), `GET /api/entry-view` (one
 //! entry's OCR/comparison view for the item page),
 //! `GET /api/worker-log` (the item page's initial
-//! worker-activity page), the existing
+//! worker-activity page), `GET /api/metrics` (the efficiency
+//! metrics as of the last publish — the same shape the cycle
+//! tab renders, so `api_request` counts lag until the next
+//! publish), the existing
 //! `/api/queue`, `/api/item`, `/api/item/log`, `/api/budget` and
 //! `/api/activity` JSON handlers, `GET /api/scope`, and the mutations
 //! (`POST /api/priority`, `/api/decide`, `/api/review-decide`,
@@ -67,8 +70,8 @@ use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode
 use serde::{Deserialize, Serialize};
 
 use crate::api_dto::{
-    API_VERSION, BudgetDto, ComparisonViewDto, ConfigViewDto, EntryViewDto, GeectlMetricsDto,
-    InstancesDto, OcrViewDto, SnapshotDto, StateDto, ToolMetricsDto,
+    API_VERSION, BudgetDto, ComparisonViewDto, ConfigViewDto, EfficiencyMetricsDto, EntryViewDto,
+    GeectlMetricsDto, InstancesDto, OcrViewDto, SnapshotDto, StateDto, ToolMetricsDto,
 };
 mod update_check;
 use crate::config::{Config, Priority, load_config, set_priority_override, valid_override_handle};
@@ -226,6 +229,7 @@ pub struct PublishedState {
     pub cycle: CycleStatus,
     pub poll: Option<PollState>,
     pub tool_metrics: ToolMetricsDto,
+    pub efficiency_metrics: EfficiencyMetricsDto,
 }
 
 /// The read half of a published state: the snapshot and budget
@@ -238,6 +242,7 @@ pub struct PublishedRead {
     pub cycle: CycleStatus,
     pub poll: Option<PollState>,
     pub tool_metrics: ToolMetricsDto,
+    pub efficiency_metrics: EfficiencyMetricsDto,
 }
 
 /// The state the server thread shares with the daemon: the
@@ -325,6 +330,10 @@ impl ApiState {
         let snapshot = Arc::new(QueueSnapshot::from_queue_at(queue, now));
         let budget = Arc::new(take_budget_at(observer, now));
         let tool_metrics = tool_metrics(&self.metrics);
+        let efficiency_metrics = EfficiencyMetricsDto::from(&self.metrics.snapshot());
+        // Counters before the RCU: the closure may retry, and
+        // cloning the record must never clone the down set.
+        let poll = poll.map(PollAttempt::into_record);
         self.published.rcu(|current| {
             let mut next = (**current).clone();
             next.snapshot = Some(Arc::clone(&snapshot));
@@ -336,14 +345,15 @@ impl ApiState {
             if let Some(attempt) = poll.clone() {
                 next.poll = Some(match next.poll.take() {
                     Some(mut state) => {
-                        state.record(attempt);
+                        state.record_published(attempt);
                         state
                     }
-                    None => PollState::from_attempt(attempt),
+                    None => PollState::from_record(attempt),
                 });
             }
             next.cycle = cycle.clone();
             next.tool_metrics = tool_metrics.clone();
+            next.efficiency_metrics = efficiency_metrics.clone();
             Arc::new(next)
         });
     }
@@ -382,6 +392,7 @@ impl ApiState {
             cycle: published.cycle.clone(),
             poll: published.poll.clone(),
             tool_metrics: published.tool_metrics.clone(),
+            efficiency_metrics: published.efficiency_metrics.clone(),
         })
     }
 }
@@ -646,6 +657,7 @@ impl FallbackCache {
             cycle: CycleStatus::default(),
             poll: None,
             tool_metrics: tool_metrics(&state.metrics),
+            efficiency_metrics: EfficiencyMetricsDto::from(&state.metrics.snapshot()),
         })
     }
 }
@@ -750,6 +762,7 @@ pub struct DashboardSnapshot {
     pub cycle: CycleStatus,
     pub poll: Option<PollState>,
     pub tool_metrics: ToolMetricsDto,
+    pub efficiency_metrics: EfficiencyMetricsDto,
 }
 
 /// The tool counters as of now: geectl's process-wide snapshot
@@ -3707,6 +3720,10 @@ fn handle_connection(
             response
         }
         Ok((request, _)) => {
+            // Per-request stage timing: parsed request to routed
+            // response, recorded quietly — the aggregates on the
+            // cycle tab carry it, not a log line per request.
+            let _request_timer = state.metrics.timer_quiet(crate::metrics::STAGE_API_REQUEST);
             if request.path == "/api/item/log" {
                 if stream.set_nonblocking(true).is_err() {
                     return;
@@ -3748,6 +3765,7 @@ fn handle_connection(
                     cycle: published.cycle,
                     poll: published.poll,
                     tool_metrics: published.tool_metrics,
+                    efficiency_metrics: published.efficiency_metrics,
                 },
                 None => match fallback.take(state, now_unix()) {
                     Ok(dashboard) => dashboard,
@@ -3981,6 +3999,7 @@ pub fn state_dto(
         },
         instances,
         tool_metrics: dashboard.tool_metrics.clone(),
+        efficiency_metrics: dashboard.efficiency_metrics.clone(),
     }
 }
 
@@ -4028,6 +4047,7 @@ pub fn route_api(
     if !matches!(
         request.path.as_str(),
         "/api/state"
+            | "/api/metrics"
             | "/api/entry-view"
             | "/api/worker-log"
             | "/api/queue"
@@ -4080,6 +4100,7 @@ pub fn route_api(
             }
             Response::json(&state)
         }
+        "/api/metrics" => Response::json(&dashboard.efficiency_metrics),
         "/api/entry-view" => handle_entry_view(snapshot, request, config, controls_enabled, queue),
         "/api/worker-log" => item_log::handle_initial(snapshot, request),
         "/api/queue" => {
@@ -4700,6 +4721,122 @@ mod tests {
         assert_eq!(route_test(&request, &snapshot, &config).status, 403);
     }
 
+    #[test]
+    fn metrics_route_serves_the_published_shape_and_rejects_non_get() {
+        let snapshot = canned_snapshot();
+        let config = canned_config();
+        let mut dashboard = dashboard_for(&snapshot, &canned_budget());
+        dashboard.efficiency_metrics = EfficiencyMetricsDto {
+            cycle: 3,
+            started_unix: 1_700_000_000,
+            cycle_started_unix: 1_700_000_100,
+            stages: BTreeMap::from([(
+                "collect".to_string(),
+                crate::api_dto::StageStatsDto {
+                    count: 2,
+                    total_ms: 30,
+                    avg_ms: 15,
+                    max_ms: 20,
+                    min_ms: 10,
+                    last_ms: 20,
+                    last_unix: 1_700_000_100,
+                    cycle_max_ms: 20,
+                },
+            )]),
+        };
+        let panel = BudgetPanel::from_snapshots(&dashboard, &config, None);
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let queue = Mutex::new(Queue::open(path.to_str().unwrap()).unwrap());
+        let published = ArcSwap::from_pointee(PublishedState::default());
+        let route = |request: &HttpRequest| {
+            route_dispatch(
+                request,
+                &dashboard,
+                &panel,
+                &config,
+                &mut ScanCache::default(),
+                "config.yaml",
+                &queue,
+                &published,
+                None,
+                None,
+            )
+        };
+        let response = route(&get("/api/metrics"));
+        assert_eq!(response.status, 200);
+        let body: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(body["cycle"], 3);
+        assert_eq!(body["started_unix"], 1_700_000_000);
+        assert_eq!(body["stages"]["collect"]["count"], 2);
+        assert_eq!(body["stages"]["collect"]["avg_ms"], 15);
+        assert_eq!(body["stages"]["collect"]["cycle_max_ms"], 20);
+        let mut post = get("/api/metrics");
+        post.method = "POST".into();
+        assert_eq!(route(&post).status, 405);
+    }
+
+    #[test]
+    fn connection_records_api_request_stage_that_never_wins_slowest_step() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        let (state, _dir, _path) = decide_test_state();
+        state.metrics.begin_cycle();
+        state
+            .metrics
+            .record_observation(crate::metrics::STAGE_COLLECT, 5, now_unix());
+        state
+            .metrics
+            .record_observation(crate::metrics::STAGE_API_REQUEST, 999_999, now_unix());
+        {
+            let queue = state.queue.lock().unwrap();
+            let observer = state.observer.lock().unwrap();
+            state.publish(&queue, &observer, None, CycleStatus::default());
+        }
+        let request = |raw: &[u8]| -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut client = TcpStream::connect(addr).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            client.write_all(raw).unwrap();
+            let (mut server_stream, _) = listener.accept().unwrap();
+            let mut config = live_config();
+            handle_connection(
+                &mut server_stream,
+                &state,
+                &mut FallbackCache::default(),
+                &mut config,
+                &mut ConfigCache::default(),
+                &mut ScanCache::default(),
+            );
+            drop(server_stream);
+            let mut response = String::new();
+            client.read_to_string(&mut response).unwrap();
+            response
+        };
+        let response = request(b"GET /api/metrics HTTP/1.1\r\n\r\n");
+        assert!(response.starts_with("HTTP/1.1 200"), "response: {response}");
+        // Published-state lag is the design: the body carries
+        // the api_request count as of the last publish (1), not
+        // including this request.
+        let body: serde_json::Value =
+            serde_json::from_str(response.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body["stages"]["api_request"]["count"], 1);
+        let response = request(b"POST /api/metrics HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
+        assert!(response.starts_with("HTTP/1.1 405"), "response: {response}");
+        // Both requests recorded the quiet stage on top of the
+        // seeded observation, and it never wins slowest-step
+        // despite dwarfing the genuine step.
+        let snapshot = state.metrics.snapshot();
+        assert_eq!(snapshot.stages[crate::metrics::STAGE_API_REQUEST].count, 3);
+        assert_eq!(
+            snapshot.slowest_step(),
+            Some((crate::metrics::STAGE_COLLECT.to_string(), 5))
+        );
+    }
+
     pub(crate) fn get_for_test(path: &str, snapshot: &QueueSnapshot) -> String {
         route_test(&get(path), snapshot, &canned_config()).body
     }
@@ -4764,6 +4901,7 @@ mod tests {
             cycle: CycleStatus::default(),
             poll: None,
             tool_metrics: ToolMetricsDto::default(),
+            efficiency_metrics: EfficiencyMetricsDto::default(),
         }
     }
 
@@ -6655,6 +6793,7 @@ mod tests {
                 cycle: published.cycle,
                 poll: published.poll,
                 tool_metrics: published.tool_metrics,
+                efficiency_metrics: published.efficiency_metrics,
             })
             .unwrap_or_else(|| dashboard_for(&canned_snapshot(), &canned_budget()));
         let panel = BudgetPanel::from_snapshots(&dashboard, config, None);
@@ -8654,7 +8793,10 @@ mod tests {
         assert_eq!(published.cycle.started_at, Some(1_700_000_000));
         assert_eq!(published.cycle.finished_at, Some(1_700_000_300));
         let poll = published.poll.as_ref().unwrap();
-        assert_eq!(poll.latest.outcome, "succeeded");
+        assert_eq!(
+            poll.latest.outcome,
+            crate::daemon::PollLatestOutcome::Succeeded
+        );
         assert_eq!(poll.latest.at, 1_700_000_300);
         assert_eq!(poll.last_success.as_ref().unwrap().counters.items, 7);
         assert_eq!(
@@ -8717,7 +8859,10 @@ mod tests {
             );
             let published = state.read_published().expect("published state");
             let poll = published.poll.as_ref().unwrap();
-            assert_ne!(poll.latest.outcome, "succeeded");
+            assert_ne!(
+                poll.latest.outcome,
+                crate::daemon::PollLatestOutcome::Succeeded
+            );
             assert!(poll.latest.reason.is_some());
             let success = poll.last_success.as_ref().unwrap();
             assert_eq!(success.at, 1_700_000_300);
@@ -8737,7 +8882,10 @@ mod tests {
         );
         let published = state.read_published().expect("published state");
         let poll = published.poll.as_ref().unwrap();
-        assert_eq!(poll.latest.outcome, "succeeded");
+        assert_eq!(
+            poll.latest.outcome,
+            crate::daemon::PollLatestOutcome::Succeeded
+        );
         assert_eq!(poll.latest.at, 1_700_002_100);
         assert_eq!(poll.last_success.as_ref().unwrap().at, 1_700_002_100);
         assert_eq!(poll.last_success.as_ref().unwrap().counters.items, 9);
@@ -8793,6 +8941,24 @@ mod tests {
         assert!(geectl.http_errors <= snapshot.http_errors);
         assert!(geectl.cache_hits <= snapshot.cache_hits);
         assert!(geectl.cache_misses <= snapshot.cache_misses);
+        // The efficiency half publishes the stage store as-is.
+        state.metrics.begin_cycle();
+        state
+            .metrics
+            .record_observation(crate::metrics::STAGE_POLL, 250, 1_700_000_000);
+        state.publish(
+            &state.queue.lock().unwrap(),
+            &observer.lock().unwrap(),
+            None,
+            CycleStatus::default(),
+        );
+        let published = state.read_published().expect("published state");
+        assert_eq!(published.efficiency_metrics.cycle, 1);
+        let poll = &published.efficiency_metrics.stages[crate::metrics::STAGE_POLL];
+        assert_eq!(poll.count, 1);
+        assert_eq!(poll.total_ms, 250);
+        assert_eq!(poll.avg_ms, 250);
+        assert_eq!(poll.last_unix, 1_700_000_000);
     }
 
     /// One HTTP GET over a fresh connection, read to close: the
