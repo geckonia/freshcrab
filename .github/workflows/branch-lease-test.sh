@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# The grep patterns below are literal workflow text: no
+# expansion wanted.
+# shellcheck disable=SC2016
 # Tests for the explicit branch lease in tool-pin-bump.yml, the
 # in-repo automation workflow that reuses a branch.
 # lockfile-refresh.yml delegates to the shared lockfile-refresh
@@ -16,26 +19,23 @@ set -euo pipefail
 
 fail() { echo "FAIL: $1" >&2; exit 1; }
 
-# The grep patterns are literal workflow text: no expansion wanted.
-# shellcheck disable=SC2016
-for workflow in tool-pin-bump; do
-  file=".github/workflows/${workflow}.yml"
-  grep -Fq 'verified_sha=$(git rev-parse HEAD)' "${file}" \
-    || fail "${file}: verified SHA is not saved before reset"
-  grep -Fq 'git push --force-with-lease="refs/heads/${branch}:${verified_sha}" origin --delete "${branch}"' "${file}" \
-    || fail "${file}: branch delete does not lease against the verified SHA"
-  grep -Fq 'git push --force-with-lease="refs/heads/${branch}:${verified_sha}" origin "${branch}"' "${file}" \
-    || fail "${file}: branch update does not lease against the verified SHA"
-  if grep -Fq 'git push origin --delete' "${file}"; then
-    fail "${file}: unconditional branch delete is back"
-  fi
-  # Ordering: the SHA must be saved before the reset discards it.
-  save_line=$(grep -n -F 'verified_sha=$(git rev-parse HEAD)' "${file}" | cut -d: -f1)
-  reset_line=$(grep -n -F 'git reset --hard' "${file}" | cut -d: -f1)
-  [ "${save_line}" -lt "${reset_line}" ] \
-    || fail "${file}: verified SHA saved after reset (line ${save_line} >= ${reset_line})"
-  echo "ok: ${file} leases update and delete against the verified SHA"
-done
+workflow=tool-pin-bump
+file=".github/workflows/${workflow}.yml"
+grep -Fq 'verified_sha=$(git rev-parse HEAD)' "${file}" \
+  || fail "${file}: verified SHA is not saved before reset"
+grep -Fq 'git push --force-with-lease="refs/heads/${branch}:${verified_sha}" origin --delete "${branch}"' "${file}" \
+  || fail "${file}: branch delete does not lease against the verified SHA"
+grep -Fq 'git push --force-with-lease="refs/heads/${branch}:${verified_sha}" origin "${branch}"' "${file}" \
+  || fail "${file}: branch update does not lease against the verified SHA"
+if grep -Fq 'git push origin --delete' "${file}"; then
+  fail "${file}: unconditional branch delete is back"
+fi
+# Ordering: the SHA must be saved before the reset discards it.
+save_line=$(grep -n -F 'verified_sha=$(git rev-parse HEAD)' "${file}" | cut -d: -f1)
+reset_line=$(grep -n -F 'git reset --hard' "${file}" | cut -d: -f1)
+[ "${save_line}" -lt "${reset_line}" ] \
+  || fail "${file}: verified SHA saved after reset (line ${save_line} >= ${reset_line})"
+echo "ok: ${file} leases update and delete against the verified SHA"
 
 tmp=$(mktemp -d)
 trap 'rm -rf "${tmp}"' EXIT
