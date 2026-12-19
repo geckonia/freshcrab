@@ -30,6 +30,11 @@ fn scrub(text: &mut String) {
     }
 }
 
+/// One text scrubbed exactly as the served record scrubs it.
+pub(crate) fn scrubbed(text: &str) -> String {
+    safe_reason(text).to_owned()
+}
+
 // Match the UUID and numeric fallback from new_run_id_with_prefix.
 fn generated_run_id(run: &str) -> bool {
     if run.len() == 36

@@ -92,6 +92,12 @@ mod tests {
                 status: "unavailable".to_string(),
                 reason: "Comparison missing or evicted".to_string(),
             },
+            decision: Some(DecisionViewDto {
+                fingerprint_hash: "a".repeat(64),
+                options: vec!["retry".to_string()],
+                escalation_reason: Some("content silence".to_string()),
+                escalated_at: Some("1700000200".to_string()),
+            }),
         }
     }
 
@@ -431,7 +437,9 @@ mod tests {
 
         let decide = DecideRequest {
             package: "tmux".to_string(),
-            fingerprint: "fp".to_string(),
+            instance: Some(String::new()),
+            fingerprint: Some("fp".to_string()),
+            fingerprint_hash: None,
             decision: "approve".to_string(),
             decided_by: "tom".to_string(),
             review_event_id: None,
@@ -454,7 +462,8 @@ mod tests {
         assert_eq!(round_trip(&warned), warned);
         let decide_response = DecideResponse {
             package: "tmux".to_string(),
-            fingerprint: "fp".to_string(),
+            fingerprint: Some("fp".to_string()),
+            fingerprint_hash: None,
             decision: "approve".to_string(),
             decided_by: "tom".to_string(),
             outcome: "would-record".to_string(),
