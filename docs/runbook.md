@@ -1450,18 +1450,26 @@ forges still poll.
 Host resolution and worker passthrough are different steps. On the host,
 the daemon resolves the default instance's credentials through the
 per-URL resolver above and constructs the shared OBS client with them.
-The live executor does not re-resolve credentials in the worker: it
-passes the same set of credential names into the worker container —
-the fixed `GEECTL_OBS_*` / `GITHUB_TOKEN` / `GITLAB_TOKEN`
-names, every per-host `GITHUB_TOKEN_<HOST>` /
-`GITLAB_TOKEN_<HOST>` present in the daemon's environment, and
-the provider key derived from the configured model
-(`<PROVIDER>_API_KEY`). Only names present with a non-blank
-value are passed; credential values never leave the daemon's
-environment except through podman's `-e NAME` passthrough. The
-worker re-resolves from the plain names in its own environment, pinned
-to the URL the daemon resolved, as an explicit
-`GEECTL_OBS_URL` value on the container.
+The live executor passes only the credentials the worker task reads
+into the worker container: the resolved instance's OBS credential
+names (the plain `GEECTL_OBS_*` names for the default instance, the
+alias's `GEECTL_OBS_*_<ALIAS>` names for a named one — never another
+instance's) and the provider key derived from the configured model
+(`<PROVIDER>_API_KEY`). No forge token passes: the worker task is an
+OBS package update, forge polling runs in the daemon, and the plan
+names no forge host a GitHub or GitLab token could be scoped to, so
+plain and per-host forge tokens stay in the daemon. The Gitea,
+Bugzilla, and Redmine tokens and the notification webhooks stay in
+the daemon the same way — including when the model prefix would
+derive `BUGZILLA_API_KEY` or `REDMINE_API_KEY` as the provider key:
+those names are reserved, no provider key passes, and the agent
+fails at its first LLM call instead of running on a daemon
+credential. Only names present with a non-blank value
+are passed; credential values never leave the daemon's environment
+except through podman's `-e NAME` passthrough. The worker
+re-resolves from the names in its own environment, pinned to the URL
+the daemon resolved, as an explicit `GEECTL_OBS_URL` value on the
+container.
 
 Notification webhooks are credentials too: pass the Discord and
 Slack webhook URLs with `-e` (`FRESHCRAB_DISCORD_WEBHOOK_URL`,
