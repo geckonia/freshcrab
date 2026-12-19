@@ -323,6 +323,10 @@ def check_reorder(browser, fixtures, width, zoom, control):
     rows = [dict(worker, handle=f"pkg-{i:02}") for i in range(60)]
     data.update(rows=rows, shown=len(rows), total=len(rows))
     tick, _ = load(page, fixtures / "queue.html", "", lambda: data)
+    # Exercise horizontal scrolling even when the offline fixture omits Pico CSS.
+    page.add_style_tag(
+        content="#queue .overflow-auto { overflow: auto } #queue table { min-width: 48rem }"
+    )
     page.evaluate("zoom => document.body.style.zoom = zoom", zoom)
 
     def offsets():

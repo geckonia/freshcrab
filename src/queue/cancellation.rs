@@ -1,0 +1,461 @@
+use super::*;
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static RACE_RUN_SAVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_RUN_SAVE: std::cell::Cell<Option<CancelPhase>> = const { std::cell::Cell::new(None) };
+}
+
+// Active -> Requested -> Uncertain (keep collecting) | Completed (normal
+// routing) | Cancelled (parked until explicit Retry) -> Retried (pending).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CancelPhase {
+    Requested,
+    Uncertain,
+    NeedsReview,
+    Escalated,
+    Completed,
+    Failed,
+    Cancelled,
+    Retried,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cancellation {
+    pub run_id: String,
+    pub generation: u64,
+    pub phase: CancelPhase,
+    pub requested_at: u64,
+    pub reconciled_at: Option<u64>,
+    pub updated_at: u64,
+    #[serde(default)]
+    pub(crate) kill: KillProgress,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum KillProgress {
+    #[default]
+    Unsent,
+    Attempting,
+    Accepted,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RunAction {
+    Cancel,
+    Retry(u32),
+}
+
+impl QueueEntry {
+    fn answered_handoff(&self) -> bool {
+        self.handoff.as_ref().is_some_and(|handoff| {
+            handoff.step != OCR_REVIEW_STEP
+                && self.handoff_decision.as_ref().is_some_and(|answer| {
+                    answer.fingerprint == truncate_handoff_text(&handoff.fingerprint)
+                        && !answer.decision.trim().is_empty()
+                })
+        })
+    }
+
+    pub(crate) fn cancelled(&self) -> bool {
+        self.status == "cancelled"
+            || self
+                .cancellation
+                .as_ref()
+                .is_some_and(|c| c.phase == CancelPhase::Cancelled)
+    }
+
+    // Reconciliation can finish before routing: a cap stop retains the original spawn.
+    pub(crate) fn needs_cancel_collection(&self) -> bool {
+        let (Some(c), Some(spawn)) = (&self.cancellation, &self.spawn_record) else {
+            return false;
+        };
+        matches!(self.status.as_str(), "pending" | "in_progress")
+            && c.run_id == spawn.run_id
+            && c.generation == self.run_generation
+            && (self.cancelling()
+                || (c.reconciled_at.is_some()
+                    && matches!(
+                        c.phase,
+                        CancelPhase::Completed | CancelPhase::Failed | CancelPhase::Escalated
+                    )))
+    }
+
+    pub(crate) fn cancelling(&self) -> bool {
+        self.cancellation.as_ref().is_some_and(|c| {
+            matches!(
+                c.phase,
+                CancelPhase::Requested | CancelPhase::Uncertain | CancelPhase::NeedsReview
+            )
+        })
+    }
+
+    pub(crate) fn run_request(&self, action: RunAction) -> Option<RunRequest> {
+        if self.sr_id.is_some()
+            || self.filed_at.is_some()
+            || self.action_intent.is_some()
+            || self.pending_filing.is_some()
+            || self.testing
+            || self.escalation_reason.is_some()
+        {
+            return None;
+        }
+        let run_id = match action {
+            RunAction::Cancel if self.status == "in_progress" && self.lock.is_some() => {
+                let spawn = self.spawn_record.as_ref()?;
+                if self.cancellation.as_ref().is_some_and(|c| {
+                    !self.cancelling()
+                        || c.run_id != spawn.run_id
+                        || c.generation != self.run_generation
+                }) {
+                    return None;
+                }
+                if !(spawn.backend.is_handover() && spawn.handover_path.is_some()
+                    || spawn.backend == AgentBackend::Opencode
+                        && spawn
+                            .container_id
+                            .as_deref()
+                            .is_some_and(|id| !id.is_empty()))
+                {
+                    return None;
+                }
+                &spawn.run_id
+            }
+            RunAction::Retry(max_respawns)
+                if self.status == "cancelled"
+                    && self.declined_filing.as_ref().is_none_or(|d| {
+                        compare_evr(&d.upstream_version, &self.upstream_version) != Ordering::Equal
+                    })
+                    && self.lock.is_none()
+                    && self.spawn_record.is_none()
+                    && self
+                        .handoff
+                        .as_ref()
+                        .is_none_or(|h| h.can_respawn(max_respawns) || self.answered_handoff())
+                    && self
+                        .wait
+                        .as_ref()
+                        .is_none_or(|wait| wait.next_check_at <= now_unix()) =>
+            {
+                let c = self.cancellation.as_ref()?;
+                if c.phase != CancelPhase::Cancelled
+                    || c.reconciled_at.is_none()
+                    || c.generation != self.run_generation
+                {
+                    return None;
+                }
+                &c.run_id
+            }
+            _ => return None,
+        };
+        if run_id.trim().is_empty() {
+            return None;
+        }
+        Some(RunRequest {
+            instance: self.instance.clone(),
+            package: self.package.clone(),
+            expected_run_id: run_id.clone(),
+            expected_generation: self.run_generation,
+        })
+    }
+}
+
+impl Queue {
+    pub(crate) fn confirm_run_sync(&mut self) -> Result<(), QueueError> {
+        if self.run_sync_pending {
+            if !crate::atomic::sync_parent(Path::new(&self.path)) {
+                return Err(QueueError("run checkpoint directory sync failed".into()));
+            }
+            self.run_sync_pending = false;
+        }
+        Ok(())
+    }
+
+    fn save_run_checkpoint(
+        &mut self,
+        dry: &DryRun,
+        rollback: impl FnOnce(&mut Self),
+    ) -> Result<bool, QueueError> {
+        use crate::atomic::GuardedWrite;
+        match self.save_guarded(dry) {
+            Ok(GuardedWrite::Durable) => {
+                self.run_sync_pending = false;
+                Ok(true)
+            }
+            Ok(GuardedWrite::Renamed) => {
+                // The new bytes are visible; rolling them back would diverge from disk.
+                self.run_sync_pending = true;
+                Err(QueueError(
+                    "run checkpoint renamed but directory sync failed".into(),
+                ))
+            }
+            other => {
+                rollback(self);
+                other.map(|_| false)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_failed_run_save<T>(
+        path: &Path,
+        expected: CancelPhase,
+        action: impl FnOnce() -> T,
+    ) -> T {
+        FAIL_RUN_SAVE.set(Some(expected));
+        let result = action();
+        assert!(
+            FAIL_RUN_SAVE.take().is_none(),
+            "mutation never reached the guarded save"
+        );
+        fs::remove_dir(path).unwrap();
+        fs::rename(path.with_extension("backup"), path).unwrap();
+        result
+    }
+
+    pub(crate) fn retry_watched(&self, config: &crate::config::Config, package: &str) -> bool {
+        config.watched(package)
+            && (config.watch_all_packages
+                || !config.packages.is_empty()
+                || self.retry_scope.contains(package))
+    }
+
+    pub(super) fn retry_filing_blocked(&self, entry: &QueueEntry) -> bool {
+        entry.filed_filing.as_ref().is_some_and(|f| {
+            self.submission_baseline()
+                .is_some_and(|b| b.filing_unresolved(&f.instance, &f.sr_id))
+        }) || self.entries.iter().any(|other| {
+            other.matches_work_item(&entry.package, &entry.instance)
+                && other.declined_filing.as_ref().is_some_and(|d| {
+                    compare_evr(&d.upstream_version, &entry.upstream_version) == Ordering::Equal
+                })
+        })
+    }
+
+    pub(crate) fn retry_eligible(&self, action: RunAction, body: &RunRequest) -> bool {
+        !self.in_flight_for(&body.package, &body.instance)
+            && self
+                .find_for(&body.package, &body.instance)
+                .is_some_and(|entry| {
+                    !self.retry_filing_blocked(entry)
+                        && entry.run_request(action).as_ref() == Some(body)
+                })
+    }
+
+    pub(crate) fn request_run_action(
+        &mut self,
+        action: RunAction,
+        body: &RunRequest,
+        dry: &DryRun,
+    ) -> Result<bool, QueueError> {
+        if !dry.live() {
+            return Ok(false);
+        }
+        // A rejected click can still adopt a CLI replacement. Advance the
+        // merge baseline from the same bytes as the CAS, never dirty memory.
+        let mut disk = Self::open_read(&self.path)?;
+        if disk.loaded_hash.is_none() {
+            return Ok(false);
+        }
+        let rollback = self.decision_rollback();
+        let checks = self.update_checks.clone();
+        let cleanups = self.pending_target_cleanups.len();
+        let parked = self.merged_away_spawns.clone();
+        let dirty = self.comparisons_dirty;
+        let mut published = false;
+        let result = self.apply_run_action(&mut disk, action, body, dry, &mut published);
+        // A visible rename is authoritative even when its directory sync failed.
+        if !published {
+            rollback(self);
+            self.update_checks = checks;
+            self.pending_target_cleanups.truncate(cleanups);
+            self.merged_away_spawns = parked;
+            self.comparisons_dirty = dirty;
+        }
+        result
+    }
+
+    fn apply_run_action(
+        &mut self,
+        disk: &mut Self,
+        action: RunAction,
+        body: &RunRequest,
+        dry: &DryRun,
+        published: &mut bool,
+    ) -> Result<bool, QueueError> {
+        self.merge_loaded_state(disk)?;
+        if matches!(action, RunAction::Retry(_))
+            && (!disk.retry_eligible(action, body) || !self.retry_eligible(action, body))
+        {
+            return Ok(false);
+        }
+        let Some(persisted) = disk
+            .loaded_entries
+            .get(&(body.package.clone(), body.instance.clone()))
+        else {
+            return Ok(false);
+        };
+        if persisted.run_request(action).as_ref() != Some(body) {
+            return Ok(false);
+        }
+        let mut matches = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.matches_identity(&body.package, &body.instance));
+        let Some((at, _)) = matches.next() else {
+            return Ok(false);
+        };
+        if matches.next().is_some() {
+            return Ok(false);
+        }
+        let entry = &mut self.entries[at];
+        if entry.spawn_record != persisted.spawn_record
+            || entry.run_request(action).as_ref() != Some(body)
+        {
+            return Ok(false);
+        }
+        let now = now_unix();
+        match action {
+            RunAction::Cancel if entry.cancelling() && persisted.cancelling() => {
+                let path = Path::new(&self.path);
+                let _guard = crate::atomic::guard_lock(path).map_err(QueueError)?;
+                let Some((bytes, mtime)) =
+                    crate::atomic::read_guarded_bytes(path, None).map_err(QueueError)?
+                else {
+                    return Ok(false);
+                };
+                if Some(mtime) != disk.loaded_mtime
+                    || Some(crate::atomic::hash_bytes(&bytes)) != disk.loaded_hash
+                {
+                    return Ok(false);
+                }
+                if !crate::atomic::sync_parent(path) {
+                    return Err(QueueError("run checkpoint directory sync failed".into()));
+                }
+                self.run_sync_pending = false;
+                self.loaded_mtime = disk.loaded_mtime;
+                self.loaded_hash = disk.loaded_hash;
+                self.loaded_entries = std::mem::take(&mut disk.loaded_entries);
+                self.loaded_reviews = std::mem::take(&mut disk.loaded_reviews);
+                self.loaded_pending_cleanups = std::mem::take(&mut disk.loaded_pending_cleanups);
+                *published = true;
+                return Ok(true);
+            }
+            RunAction::Cancel if entry.cancelling() => {}
+            RunAction::Cancel => {
+                entry.cancellation = Some(Cancellation {
+                    run_id: body.expected_run_id.clone(),
+                    generation: entry.run_generation,
+                    phase: CancelPhase::Requested,
+                    requested_at: now,
+                    reconciled_at: None,
+                    updated_at: now,
+                    kill: KillProgress::Unsent,
+                });
+                entry.updated_at = now.to_string();
+            }
+            RunAction::Retry(_) => {
+                let c = entry.cancellation.as_mut().expect("checked terminal run");
+                c.phase = CancelPhase::Retried;
+                c.updated_at = now;
+                entry.status = "pending".into();
+                entry.updated_at = now.to_string();
+                entry.gate_stamp = None;
+                entry.ocr_verdict = None;
+                if !entry.answered_handoff() {
+                    entry.handoff_decision = None;
+                }
+            }
+        }
+        #[cfg(test)]
+        if let Some(expected) = FAIL_RUN_SAVE.take() {
+            assert_eq!(entry.cancellation.as_ref().unwrap().phase, expected);
+            let path = Path::new(&self.path);
+            fs::rename(path, path.with_extension("backup")).unwrap();
+            fs::create_dir(path).unwrap();
+        }
+        // A concurrent CLI save invalidates the whole precondition, not just the lock.
+        #[cfg(test)]
+        if RACE_RUN_SAVE.take() {
+            let mut bytes = fs::read(&self.path).unwrap();
+            bytes.push(b'\n');
+            fs::write(&self.path, bytes).unwrap();
+        }
+        self.loaded_mtime = disk.loaded_mtime;
+        self.loaded_hash = disk.loaded_hash;
+        std::mem::swap(&mut self.loaded_entries, &mut disk.loaded_entries);
+        *published = true;
+        self.save_run_checkpoint(dry, |queue| {
+            *published = false;
+            std::mem::swap(&mut queue.loaded_entries, &mut disk.loaded_entries);
+        })
+    }
+
+    pub(crate) fn save_kill_progress(
+        &mut self,
+        item: &QueueEntry,
+        progress: KillProgress,
+        dry: &DryRun,
+    ) -> Result<(), QueueError> {
+        let at = self
+            .entries
+            .iter()
+            .position(|e| e.matches_identity(&item.package, &item.instance))
+            .ok_or_else(|| Self::no_entry_error(&item.package, &item.instance))?;
+        let entry = &mut self.entries[at];
+        if !dry.live()
+            || !entry.cancelling()
+            || entry.spawn_record != item.spawn_record
+            || entry.run_generation != item.run_generation
+        {
+            return Err(QueueError("stale cancellation".into()));
+        }
+        let c = entry.cancellation.as_mut().expect("pending cancellation");
+        let previous = c.clone();
+        c.kill = progress;
+        c.updated_at = now_unix();
+        let updated_at = std::mem::replace(&mut entry.updated_at, c.updated_at.to_string());
+        if self.save_run_checkpoint(dry, |queue| {
+            queue.entries[at].cancellation = Some(previous);
+            queue.entries[at].updated_at = updated_at;
+        })? {
+            return Ok(());
+        }
+        Err(QueueError("queue changed during cancellation".into()))
+    }
+
+    pub(crate) fn reconcile_cancel(
+        &mut self,
+        item: &QueueEntry,
+        phase: CancelPhase,
+        now: u64,
+        dry: &DryRun,
+    ) -> Result<bool, QueueError> {
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|e| e.matches_identity(&item.package, &item.instance))
+            .ok_or_else(|| Self::no_entry_error(&item.package, &item.instance))?;
+        if !dry.live() || !entry.cancelling() || entry.spawn_record != item.spawn_record {
+            return Err(QueueError("stale cancellation".into()));
+        }
+        let c = entry.cancellation.as_mut().expect("pending cancellation");
+        if c.phase == phase {
+            return Ok(false);
+        }
+        c.phase = phase;
+        c.updated_at = now;
+        entry.updated_at = now.to_string();
+        if !matches!(phase, CancelPhase::Uncertain | CancelPhase::NeedsReview) {
+            c.reconciled_at = Some(now);
+        }
+        if phase == CancelPhase::Cancelled {
+            self.clear_spawn_for(&item.package, &item.instance, dry)?;
+            self.set_status_for(&item.package, &item.instance, "cancelled", dry)?;
+        }
+        Ok(true)
+    }
+}

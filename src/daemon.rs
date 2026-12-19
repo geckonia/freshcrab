@@ -2255,6 +2255,7 @@ fn cycle(
     // Drain any stale noted rejection from outside this cycle:
     // it must not trip this cycle for a previous rejection.
     let _ = crate::error::take_auth_rejection();
+    queue.retry_scope.clear();
     let now = now_unix();
     if config.kill_switch {
         eprintln!("kill switch is on: daemon paused, nothing polled or filed this cycle");
@@ -2290,11 +2291,33 @@ fn cycle(
     {
         return (CycleOutcome::Continue, queue_clean, None);
     }
+    // Neither a throttle nor an open breaker should strand a local worker.
+    let reconcile = |queue: &mut Queue, observer: &mut Observer| {
+        // A requested wake is discovery-only, even when scheduled work is blocked.
+        if requested {
+            return true;
+        }
+        crate::pipeline::reconcile_cancellations_only(
+            geectl_http,
+            obs,
+            config,
+            queue,
+            observer,
+            dry_run,
+            testing.enabled(),
+            metrics,
+        )
+        .unwrap_or_else(|e| {
+            eprintln!("cancellation collection failed: {e}");
+            false
+        })
+    };
     match budget_headroom(observer) {
         Ok(BudgetDecision::Proceed(_)) => {}
         Ok(BudgetDecision::Throttled { reason }) => {
-            eprintln!("budget throttled: {reason}; skipping this cycle");
-            return (CycleOutcome::Continue, queue_clean, None);
+            eprintln!("budget throttled: {reason}; cancellation collection only");
+            let clean = reconcile(queue, observer);
+            return (CycleOutcome::Continue, queue_clean && clean, None);
         }
         Ok(BudgetDecision::BudgetExhausted { reason }) => {
             return (CycleOutcome::Stop(reason), queue_clean, None);
@@ -2318,7 +2341,8 @@ fn cycle(
             "auth circuit breaker open ({reason}): poll, pipeline and cleanup stopped until the credentials change or the {}s probe interval elapses",
             AUTH_BREAKER_PROBE_SECONDS
         );
-        return (CycleOutcome::Continue, queue_clean, None);
+        let clean = reconcile(queue, observer);
+        return (CycleOutcome::Continue, queue_clean && clean, None);
     }
     if requested {
         // Only a scheduled poll can probe and clear a tripped breaker.
@@ -2352,7 +2376,7 @@ fn cycle(
     }
     // The cycle's stage timings start here: the budget gate
     // and kill switch above are not cycle work, so a throttled
-    // or paused cycle records nothing.
+    // or paused cycle never counts as a pipeline pass.
     let cycle_no = metrics.begin_cycle();
     let _cycle_timer = metrics.timer(STAGE_CYCLE);
     // A failed poll or pipeline may have mutated the queue
@@ -2420,7 +2444,7 @@ fn cycle(
     // credentials again within the cycle.
     let auth_stopped = breaker.blocks(now_unix(), fingerprint).is_some();
     let (pipeline_failed, pipeline_save_failed) = if auth_stopped {
-        (true, false)
+        (true, !reconcile(queue, observer))
     } else {
         match run_pipeline_once(
             geectl_http,
@@ -3659,6 +3683,152 @@ mod tests {
                 fake.gets().is_empty() && fake.authed_gets().is_empty() && fake.posted().is_empty()
             );
         }
+    }
+
+    #[test]
+    fn throttled_cycle_reconciles_only_live_cancellations() {
+        blocked_cancellation(true, false);
+        blocked_cancellation(true, true);
+    }
+
+    #[test]
+    fn open_auth_breaker_reconciles_only_live_cancellations() {
+        blocked_cancellation(false, true);
+    }
+
+    fn blocked_cancellation(throttle: bool, tripped: bool) {
+        use crate::queue::{CancelPhase, RunAction, SpawnRecord};
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let (workdir, mut queue) = crate::pipeline::tests::completed_cancel_fixture();
+        let store = queue.path().to_owned();
+        let path = store.as_str();
+        let completed = queue.find("foo").unwrap().clone();
+        let live = live();
+        for package in ["cancelled", "other"] {
+            queue
+                .add(
+                    QueueEntry::new(
+                        package,
+                        "1",
+                        "2",
+                        "repology",
+                        &Target::Factory,
+                        UpdateKind::Routine,
+                    ),
+                    DedupChecks::none(),
+                    &live,
+                )
+                .unwrap();
+        }
+        queue
+            .transition_to_working_for("cancelled", "", "worker", None, now_unix(), &live)
+            .unwrap();
+        queue
+            .record_spawn_for(
+                "cancelled",
+                "",
+                SpawnRecord::new("run", "id", "name", "."),
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        let request = queue
+            .find("cancelled")
+            .unwrap()
+            .run_request(RunAction::Cancel)
+            .unwrap();
+        assert!(
+            queue
+                .request_run_action(RunAction::Cancel, &request, &live)
+                .unwrap()
+        );
+        let entry = queue.find("cancelled").unwrap().clone();
+        queue
+            .reconcile_cancel(&entry, CancelPhase::Escalated, now_unix(), &live)
+            .unwrap();
+        queue.pending_marks.push(crate::queue::PendingMark {
+            path: dir.path().join("gone.json").to_string_lossy().into_owned(),
+            run_id: "gone".into(),
+        });
+        queue.save(&live).unwrap();
+        let mut observer = observer_in(dir.path(), 3000, 1_000_000_000);
+        if throttle {
+            spend(&mut observer, 2000);
+        }
+        let mut breaker = AuthBreaker::default();
+        if tripped {
+            breaker.trip(now_unix(), 42, "obs rejected".into());
+        }
+        let mut config = load_config_text("report_only: false\n").unwrap();
+        config.observer = settings(3000, 1_000_000_000);
+        let geectl_http = geectl::http::UreqClient::new(geectl::http::Timeout::default()).unwrap();
+        let http = crate::http::UreqClient::new();
+        let fake = FakeHttpClient::new();
+        let obs = obs_with_creds(&fake);
+        let factory = FactoryClient::new(&obs);
+        let instance = "obs/https/api.opensuse.org";
+        queue.check_instance = Some(instance.into());
+        queue.request_check(instance, "other".into(), 1).unwrap();
+        for (dry, report, kill, requested) in [
+            (true, false, false, false),
+            (false, true, false, false),
+            (false, false, true, false),
+            (false, false, false, true),
+            (false, false, false, false),
+        ] {
+            let dry_run = DryRun::new(dry);
+            config.report_only = report;
+            config.kill_switch = kill;
+            let watcher = Watcher::new(&fake, factory, None, &dry_run);
+            let metrics = Metrics::new();
+            let (outcome, clean, poll) = cycle(
+                &geectl_http,
+                &http,
+                &obs,
+                &factory,
+                &watcher,
+                &config,
+                &mut queue,
+                &mut observer,
+                path,
+                "review-ruleset.json",
+                &dry_run,
+                &Testing::new(false),
+                true,
+                &metrics,
+                &mut breaker,
+                42,
+                requested,
+            );
+            assert_eq!(breaker.is_tripped(), tripped);
+            assert!(
+                matches!(outcome, CycleOutcome::Continue | CycleOutcome::Paused),
+                "{outcome:?}"
+            );
+            assert!(clean && poll.is_none() && metrics.stage(STAGE_PIPELINE).is_none());
+            let disk = Queue::open_read(path).unwrap();
+            assert_eq!(
+                disk.update_checks[0].outcome,
+                crate::queue::checks::Outcome::Pending
+            );
+            assert_eq!(
+                disk.pending_marks.is_empty(),
+                !(dry || report || kill || requested)
+            );
+            let entry = disk.find("cancelled").unwrap();
+            assert_eq!(
+                entry.spawn_record.is_some(),
+                dry || report || kill || requested
+            );
+            assert_eq!(disk.find("other").unwrap().status, "pending");
+            assert_eq!(disk.find("foo").unwrap(), &completed);
+            assert!(fake.gets().is_empty());
+        }
+        drop(queue);
+        let mut queue = Queue::open(path).unwrap();
+        crate::pipeline::tests::muse_collect(&mut queue, &live, &mut Some(&mut observer));
+        assert!(queue.find("foo").unwrap().pending_filing.is_some());
+        let _ = std::fs::remove_dir_all(workdir);
     }
 
     #[test]

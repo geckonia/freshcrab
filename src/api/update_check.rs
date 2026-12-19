@@ -234,6 +234,7 @@ mod tests {
         let local = "127.0.0.1:1234";
         for headers in [
             "",
+            "Freshcrab-Worker-Control: 1\r\n",
             "Freshcrab-Update-Check: v2\r\n",
             "Freshcrab-Update-Check: v1\r\nfreshcrab-update-check: v1\r\n",
             "Freshcrab-Update-Check: v1\r\nOrigin: https://other.example\r\n",

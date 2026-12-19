@@ -2911,6 +2911,119 @@ pub(crate) fn run_worktree_cleanup_safe(path: &Path, run_id: &str) -> bool {
     )
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FAIL_RECEIPT_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+// A visible receipt can still be an unsynced rename from an earlier cycle.
+fn sync_receipt_dir(receipt: &Path) -> Result<(), RevokeError> {
+    let parent = receipt
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::File::open(parent)
+        .and_then(|dir| {
+            #[cfg(test)]
+            if FAIL_RECEIPT_SYNC.replace(false) {
+                return Err(std::io::Error::other("injected receipt sync failure"));
+            }
+            dir.sync_all()
+        })
+        .map_err(|e| {
+            RevokeError::Transient(format!("cannot sync handover directory {parent:?}: {e}"))
+        })
+}
+
+pub(crate) fn remove_cancel_receipt(
+    path: &Path,
+    matches: impl Fn(&HandoverFile) -> bool,
+) -> Result<(), RevokeError> {
+    let receipt = path.with_extension("cancelled");
+    let text = match read_bounded_handover(&receipt) {
+        Ok(text) => text,
+        Err((_, e)) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err((_, e)) => return Err(RevokeError::Transient(e.to_string())),
+    };
+    let file: HandoverFile =
+        serde_json::from_str(&text).map_err(|e| RevokeError::Permanent(e.to_string()))?;
+    if !matches(&file) || file.state != HANDOVER_STATE_REQUESTED {
+        return Err(RevokeError::Permanent(
+            "conflicting cancellation receipt".into(),
+        ));
+    }
+    std::fs::remove_file(&receipt).map_err(|e| RevokeError::Transient(e.to_string()))?;
+    sync_receipt_dir(&receipt)
+}
+
+pub(crate) fn cancel_matching_handover(
+    path: &Path,
+    expected_run_id: &str,
+    matches: impl Fn(&HandoverFile) -> bool,
+) -> Result<RevokeOutcome, RevokeError> {
+    // Moving the request out of the watcher's namespace *is* the receipt.
+    // Keep it outside the trash sweep across a crash before the queue save.
+    let receipt = path.with_extension("cancelled");
+    let fresh = match recheck_revoke_target(path, expected_run_id)? {
+        RecheckedRevoke::Gone => {
+            let text = read_bounded_handover(&receipt)
+                .map_err(|(_, e)| RevokeError::Transient(e.to_string()))?;
+            let file: HandoverFile =
+                serde_json::from_str(&text).map_err(|e| RevokeError::Permanent(e.to_string()))?;
+            if matches(&file)
+                && file.state == HANDOVER_STATE_REQUESTED
+                && matches!(
+                    completion_sidecar_state(path, &file),
+                    CompletionSidecar::Absent
+                )
+            {
+                sync_receipt_dir(&receipt)?;
+                return Ok(RevokeOutcome::Removed);
+            }
+            return Err(RevokeError::Permanent(
+                "unconfirmed cancellation receipt".into(),
+            ));
+        }
+        RecheckedRevoke::Park(outcome) => return Ok(outcome),
+        RecheckedRevoke::Proceed(fresh) => fresh,
+    };
+    if matches(&fresh.file) && fresh.file.state == HANDOVER_STATE_REVOKED {
+        return Ok(RevokeOutcome::Revoked);
+    }
+    if !matches(&fresh.file)
+        || fresh.file.state != HANDOVER_STATE_REQUESTED
+        || fresh.live == receipt
+    {
+        return Err(RevokeError::Permanent(
+            "handover identity or state changed".into(),
+        ));
+    }
+    // restore_removed_handover can link the request back but fail to
+    // unlink its receipt. Never discard a conflicting or unreadable copy.
+    match read_bounded_handover(&receipt) {
+        Ok(text) if text == fresh.text => {
+            std::fs::remove_file(&receipt).map_err(|e| RevokeError::Transient(e.to_string()))?;
+            sync_receipt_dir(&receipt)?;
+        }
+        Ok(_) => {
+            return Err(RevokeError::Permanent(
+                "conflicting cancellation receipt".into(),
+            ));
+        }
+        Err((_, e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err((_, e)) => return Err(RevokeError::Transient(e.to_string())),
+    }
+    let result = if fresh.live == path {
+        remove_unclaimed_handover(fresh, Some(&receipt))?
+    } else {
+        revoke_fresh_file(path, fresh, expected_run_id, "operator cancellation")?
+    };
+    match result {
+        RevokeAttempt::Done(outcome) => Ok(outcome),
+        RevokeAttempt::Changed => Err(RevokeError::Transient("handover changed".into())),
+    }
+}
+
 pub fn revoke_handover_file(
     path: &Path,
     expected_run_id: &str,
@@ -2996,7 +3109,7 @@ fn revoke_fresh_file(
     reason: &str,
 ) -> Result<RevokeAttempt, RevokeError> {
     if fresh.live.as_path() == path && fresh.file.state == HANDOVER_STATE_REQUESTED {
-        return remove_unclaimed_handover(fresh);
+        return remove_unclaimed_handover(fresh, None);
     }
     // Mutate through the box, not out of it: the post-write
     // re-read below still borrows the parsed file for its path.
@@ -3670,7 +3783,10 @@ fn restore_removed_handover(trash: &Path, live: &Path) -> Result<RevokeAttempt, 
 /// requeues a fresh run instead of parking an untrusted verdict
 /// for collect — the file stays gone, and the next cycle sees
 /// the handover as gone.
-fn remove_unclaimed_handover(fresh: RecheckedFile) -> Result<RevokeAttempt, RevokeError> {
+fn remove_unclaimed_handover(
+    fresh: RecheckedFile,
+    receipt: Option<&Path>,
+) -> Result<RevokeAttempt, RevokeError> {
     // Validate the opened file against the fresh read: the
     // claim rename moves the recorded path away, and a watcher
     // rewrite replaces its bytes — either must read as a change,
@@ -3733,7 +3849,9 @@ fn remove_unclaimed_handover(fresh: RecheckedFile) -> Result<RevokeAttempt, Revo
     // is caught here, after the fact, and put back. A file that
     // vanished instead retries the loop: the re-check reports
     // it gone.
-    let trash = revoke_trash_path(&fresh.live);
+    let trash = receipt
+        .map(Path::to_owned)
+        .unwrap_or_else(|| revoke_trash_path(&fresh.live));
     if let Err(e) = std::fs::rename(&fresh.live, &trash) {
         if e.kind() == std::io::ErrorKind::NotFound {
             // The file vanished under the move — the watcher
@@ -3751,6 +3869,16 @@ fn remove_unclaimed_handover(fresh: RecheckedFile) -> Result<RevokeAttempt, Revo
         Ok(trash_text) => {
             if hash_bytes(trash_text.as_bytes()) != hash_bytes(fresh.text.as_bytes()) {
                 return restore_removed_handover(&trash, &fresh.live);
+            }
+            if let Some(receipt) = receipt {
+                if !matches!(
+                    completion_sidecar_state(&fresh.live, &fresh.file),
+                    CompletionSidecar::Absent
+                ) {
+                    return restore_removed_handover(&trash, &fresh.live);
+                }
+                sync_receipt_dir(receipt)?;
+                return Ok(RevokeAttempt::Done(RevokeOutcome::Removed));
             }
             if let Err(e) = std::fs::remove_file(&trash) {
                 return Err(RevokeError::Transient(format!(
@@ -3858,25 +3986,34 @@ fn write_collected_mark(
 ) -> Result<MarkCollectedOutcome, String> {
     let mut file: HandoverFile = serde_json::from_str(text)
         .map_err(|e| format!("cannot parse handover file {}: {e}", live.display()))?;
-    if file.state != HANDOVER_STATE_COMPLETED {
+    if file.run_id != run_id {
         return Ok(MarkCollectedOutcome::NotCompleted);
     }
-    if file.run_id != run_id {
+    if file.state == HANDOVER_STATE_COLLECTED {
+        // A previous rename may be visible even though its directory sync failed.
+        return if crate::atomic::sync_parent(live) {
+            Ok(MarkCollectedOutcome::Marked)
+        } else {
+            Err("handover directory sync failed".into())
+        };
+    }
+    if file.state != HANDOVER_STATE_COMPLETED {
         return Ok(MarkCollectedOutcome::NotCompleted);
     }
     file.state = HANDOVER_STATE_COLLECTED.to_string();
     let new_text = serde_json::to_string_pretty(&file)
         .map_err(|e| format!("cannot serialize handover file {}: {e}", live.display()))?;
-    match atomic_write_if_unchanged(
+    use crate::atomic::GuardedWrite;
+    match crate::atomic::atomic_write_guarded(
         live,
         &new_text,
         mtime,
         Some(hash_bytes(text.as_bytes())),
         Some(MAX_COMPLETION_FILE_BYTES),
-    ) {
-        Ok(true) => Ok(MarkCollectedOutcome::Marked),
-        Ok(false) => Ok(MarkCollectedOutcome::NotCompleted),
-        Err(e) => Err(e),
+    )? {
+        GuardedWrite::Durable => Ok(MarkCollectedOutcome::Marked),
+        GuardedWrite::Renamed => Err("handover directory sync failed".into()),
+        GuardedWrite::Changed => Ok(MarkCollectedOutcome::NotCompleted),
     }
 }
 
@@ -7372,6 +7509,21 @@ always `null`
         assert_eq!(
             read_handover_file(&completed).state,
             HANDOVER_STATE_COLLECTED
+        );
+    }
+
+    #[test]
+    fn collected_mark_requires_durable_rename_even_on_replay() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_COMPLETED);
+        for _ in 0..2 {
+            crate::atomic::FAIL_DIR_SYNC.replace(Some(path.clone()));
+            assert!(mark_handover_collected(&path, "run-1").is_err());
+            assert_eq!(read_handover_file(&path).state, HANDOVER_STATE_COLLECTED);
+        }
+        assert_eq!(
+            mark_handover_collected(&path, "run-1").unwrap(),
+            MarkCollectedOutcome::Marked
         );
     }
 

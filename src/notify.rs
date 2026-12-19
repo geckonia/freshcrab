@@ -2533,6 +2533,8 @@ pub(crate) mod tests {
             testing_graduated: false,
             spawn_record: None,
             revoked_at: None,
+            run_generation: 0,
+            cancellation: None,
             events: Vec::new(),
             escalation_notified: None,
             escalation_pending: None,
