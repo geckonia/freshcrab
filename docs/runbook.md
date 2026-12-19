@@ -1113,8 +1113,9 @@ store only, so they survive a container restart.
 
 Metered collection resumes on the daemon after an interruption. A one-shot
 run leaves metered results for the daemon and can collect unrelated unmetered
-work. Restore the queue and budget ledger together: replay checks the ledger’s
-canonical path, so replacing it at the same path can lose charge receipts.
+work. Restore the queue and budget ledger together: replay keys bind the
+ledger’s own in-file identity, so a different ledger restored at the same
+path refuses the queue’s charge receipts instead of reusing them.
 
 ## Cancel a worker or retry a cancelled update
 

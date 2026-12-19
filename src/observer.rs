@@ -181,7 +181,7 @@ pub(crate) struct PendingDispatch {
 
 impl DispatchCharge {
     pub(crate) fn replay_pricing(&self, observer: &Observer) -> Result<CollectionPricing, String> {
-        if self.ledger != observer.ledger_fingerprint()?
+        if !observer.ledger_matches(&self.ledger)?
             || self.pricing.model.is_empty()
             || self.pricing.price.is_none()
         {
@@ -650,6 +650,14 @@ impl Eq for DaySpend {}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct BudgetLedger {
     version: u32,
+    /// The ledger's own identity, minted at creation and kept
+    /// across month rollovers: replay keys bind it, so replacing
+    /// the file at the same path cannot reuse another ledger's
+    /// charge receipts. Absent on ledgers written before the
+    /// identity landed; the first live ensure mints and persists
+    /// it before any new fingerprint is issued.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    identity: String,
     month: String,
     #[serde(default)]
     days: BTreeMap<String, DaySpend>,
@@ -670,6 +678,7 @@ impl BudgetLedger {
     fn new(month: &str) -> Self {
         BudgetLedger {
             version: BUDGET_LEDGER_VERSION,
+            identity: crate::handover::new_run_id_with_prefix("ledger"),
             month: month.to_string(),
             days: BTreeMap::new(),
             carries: BTreeMap::new(),
@@ -1622,18 +1631,36 @@ impl Observer {
     }
 
     pub(crate) fn ensure_live_ledger(&mut self, dry: &DryRun) -> Result<(), BudgetError> {
+        if !dry.live() {
+            return Ok(());
+        }
         // A dry-run initialization may have simulated spend but never created a ledger.
-        if dry.live() && self.loaded_hash.is_none() && self.loaded_mtime.is_none() {
+        if self.loaded_hash.is_none() && self.loaded_mtime.is_none() {
             let (year, month, _) = today_utc();
             self.ledger = BudgetLedger::new(&month_key(year, month));
             if matches!(self.save_if_unmodified(dry)?, GuardedSave::Changed) {
                 self.reload_ledger()?;
             }
         }
-        Ok(())
+        // A legacy ledger mints its identity durably before any
+        // new fingerprint is issued from it.
+        for _ in 0..OBSERVER_SAVE_ATTEMPTS {
+            if !self.ledger.identity.is_empty() {
+                return Ok(());
+            }
+            self.ledger.identity = crate::handover::new_run_id_with_prefix("ledger");
+            match self.save_if_unmodified(dry)? {
+                GuardedSave::Written => return Ok(()),
+                GuardedSave::Changed => self.reload_ledger()?,
+            }
+            std::thread::sleep(HEARTBEAT_SAVE_RETRY_DELAY);
+        }
+        Err(BudgetError(
+            "budget ledger changed during identity migration".into(),
+        ))
     }
 
-    pub(crate) fn ledger_fingerprint(&self) -> Result<String, String> {
+    fn legacy_ledger_fingerprint(&self) -> Result<String, String> {
         use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
         use sha2::{Digest, Sha256};
         let path = self
@@ -1641,6 +1668,33 @@ impl Observer {
             .canonicalize()
             .map_err(|e| format!("cannot identify budget ledger: {e}"))?;
         Ok(URL_SAFE_NO_PAD.encode(Sha256::digest(path.as_os_str().as_encoded_bytes())))
+    }
+
+    pub(crate) fn ledger_fingerprint(&self) -> Result<String, String> {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        use sha2::{Digest, Sha256};
+        if self.ledger.identity.is_empty() {
+            return self.legacy_ledger_fingerprint();
+        }
+        let path = self
+            .path()
+            .canonicalize()
+            .map_err(|e| format!("cannot identify budget ledger: {e}"))?;
+        let mut hasher = Sha256::new();
+        hasher.update(path.as_os_str().as_encoded_bytes());
+        hasher.update([0]);
+        hasher.update(self.ledger.identity.as_bytes());
+        Ok(URL_SAFE_NO_PAD.encode(hasher.finalize()))
+    }
+
+    /// Whether a bound fingerprint names this ledger. A charge
+    /// issued before the in-ledger identity landed binds only
+    /// the canonical path; that legacy binding still matches so
+    /// in-flight work settles across the upgrade. Every charge
+    /// issued after the identity migration binds the identity,
+    /// so replacing the file at the same path refuses.
+    pub(crate) fn ledger_matches(&self, bound: &str) -> Result<bool, String> {
+        Ok(bound == self.ledger_fingerprint()? || bound == self.legacy_ledger_fingerprint()?)
     }
 
     pub(crate) fn dispatch_charge(
@@ -1680,7 +1734,10 @@ impl Observer {
         pending: &PendingDispatch,
         dry: &DryRun,
     ) -> Result<(), BudgetError> {
-        if pending.charge.ledger != self.ledger_fingerprint().map_err(BudgetError)? {
+        if !self
+            .ledger_matches(&pending.charge.ledger)
+            .map_err(BudgetError)?
+        {
             return Err(BudgetError(
                 "dispatch requires the original budget ledger".into(),
             ));
@@ -1732,7 +1789,7 @@ impl Observer {
     ) -> Result<(String, CollectionPricing), BudgetError> {
         let ledger = self.ledger_fingerprint().map_err(BudgetError)?;
         let mut pricing = if let Some(charge) = dispatch {
-            if charge.ledger != ledger {
+            if !self.ledger_matches(&charge.ledger).map_err(BudgetError)? {
                 return Err(BudgetError(
                     "collection requires the original budget ledger".into(),
                 ));
@@ -3742,6 +3799,38 @@ mod tests {
     }
 
     #[test]
+    fn ledger_fingerprint_binds_in_ledger_identity_not_only_path() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let queue = dir.path().join("queue.json");
+        let dry = DryRun::new(false);
+        let mut first =
+            Observer::initialize(&settings(1000, 1000), queue.to_str().unwrap(), &dry).unwrap();
+        first.ensure_live_ledger(&dry).unwrap();
+        let before = first.ledger_fingerprint().unwrap();
+        // Replacing the ledger at the same path must change the
+        // fingerprint: replay keys bind the ledger itself.
+        std::fs::remove_file(first.path()).unwrap();
+        let second =
+            Observer::initialize(&settings(1000, 1000), queue.to_str().unwrap(), &dry).unwrap();
+        assert_ne!(before, second.ledger_fingerprint().unwrap());
+        // A legacy ledger without identity migrates once and then
+        // keeps that identity across reloads.
+        let path = second.path().to_path_buf();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        value.as_object_mut().unwrap().remove("identity");
+        std::fs::write(&path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+        let mut legacy =
+            Observer::load(&settings(1000, 1000), queue.to_str().unwrap(), &dry).unwrap();
+        legacy.ensure_live_ledger(&dry).unwrap();
+        let migrated = legacy.ledger_fingerprint().unwrap();
+        let reloaded =
+            Observer::load(&settings(1000, 1000), queue.to_str().unwrap(), &dry).unwrap();
+        assert_eq!(migrated, reloaded.ledger_fingerprint().unwrap());
+        assert!(std::fs::read_to_string(&path).unwrap().contains("identity"));
+    }
+
+    #[test]
     fn month_rollover_is_persisted_on_load() {
         let dir = tmpdir();
         let clock = PinnedToday::pin();
@@ -3865,6 +3954,7 @@ mod tests {
         // a bad month never triggers a spend-resetting rollover.
         let ledger = BudgetLedger {
             version: BUDGET_LEDGER_VERSION,
+            identity: String::new(),
             month: "2026-13".to_string(),
             days: BTreeMap::new(),
             carries: BTreeMap::new(),
