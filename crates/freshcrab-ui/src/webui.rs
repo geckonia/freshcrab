@@ -11,6 +11,7 @@
 mod builds;
 pub mod cohorts;
 pub mod item_log;
+mod run_controls;
 mod update_check;
 
 use std::collections::{BTreeMap, HashSet};
@@ -1121,6 +1122,11 @@ pub fn render_item(
                 "<h1 translate=\"no\">{}</h1>\n",
                 escape_html(&entry.package)
             ));
+            run_controls::render(
+                &mut out,
+                entry,
+                entry_view.and_then(|v| v.worker_control.as_ref()),
+            );
             out.push_str("<dl>\n");
             item_field(
                 &mut out,

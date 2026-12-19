@@ -414,6 +414,7 @@ fn update_check_checks_the_browser_peer_before_proxying() {
     let seen = seen.lock().unwrap();
     assert!(seen[0].starts_with("POST /api/update-check "));
     assert!(parse(&seen[0]).unwrap().update_check_v1);
+    assert!(!seen[0].contains("Freshcrab-Worker-Control:"));
     assert_eq!(
         seen[0]
             .lines()
@@ -425,10 +426,42 @@ fn update_check_checks_the_browser_peer_before_proxying() {
 }
 
 #[test]
+fn worker_controls_forward_only_the_worker_protocol() {
+    for path in ["/api/item/cancel", "/api/item/retry"] {
+        let (daemon, seen, handle) =
+            canned_daemon(vec![(path, 200, "application/json", "{}".into())], 1);
+        let mut server = UiServer::new(daemon);
+        let wire = format!(
+            "POST {path} HTTP/1.1\r\nHost: localhost:8080\r\nOrigin: http://localhost:8080\r\nFreshcrab-Update-Check: v1\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
+        );
+        let request = freshcrab::api::read_request(
+            &mut wire.as_bytes(),
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(server.handle(&request, None).status, 403);
+        assert_eq!(server.handle(&request, loopback()).status, 200);
+        handle.join().unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(
+            seen[0].matches("Freshcrab-Worker-Control: 1\r\n").count(),
+            1
+        );
+        assert!(!seen[0].contains("Freshcrab-Update-Check:"));
+    }
+}
+
+#[test]
 fn mutation_edge_refuses_non_loopback_and_wrong_content_type() {
+    for path in ["/api/decide", "/api/item/cancel", "/api/item/retry"] {
+        assert_mutation_edge(path);
+    }
+}
+
+fn assert_mutation_edge(path: &str) {
     let daemon = DaemonUrl::parse("http://127.0.0.1:1").unwrap();
     let mut server = UiServer::new(daemon);
-    let mut request = get("/api/decide");
+    let mut request = get(path);
     request.method = "POST".to_string();
     request.content_type = Some("application/json".to_string());
     request.body = b"{}".to_vec();

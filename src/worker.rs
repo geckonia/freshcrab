@@ -1936,6 +1936,12 @@ impl<'a> Worker<'a> {
         None
     }
 
+    pub(crate) fn handover_alias(&self, instance: &str) -> Result<String, GeectlError> {
+        self.gateway
+            .resolve_instance(instance)
+            .map(|resolved| resolved.alias)
+    }
+
     /// Map a geectl failure to the outcome, attaching the handoff
     /// record for the step that failed: a mechanical unknown for the
     /// LLM (kind `Llm`), with the failing read as the evidence

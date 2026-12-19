@@ -1979,6 +1979,32 @@ fn budget_panel_shows_cap_stopped() {
 }
 
 #[test]
+fn updater_item_distinguishes_empty_instance_from_omission() {
+    let mut snapshot = canned_snapshot();
+    let mut tagged = test_entry("alpha", UpdateKind::Routine);
+    tagged.instance = "other".into();
+    tagged.status = "cancelled".into();
+    snapshot.entries.push(tagged);
+    let config = canned_config();
+    for route in ["/item", "/api/item"] {
+        let url = format!("{route}?kind=updater&package=alpha");
+        assert_eq!(route_test(&get(&url), &snapshot, &config).status, 400);
+        for (instance, status) in [("", "pending"), ("other", "cancelled")] {
+            let response = route_test(
+                &get(&format!("{url}&instance={instance}")),
+                &snapshot,
+                &config,
+            );
+            assert_eq!(response.status, 200);
+            if route == "/api/item" {
+                let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+                assert_eq!(json["item"]["status"], status);
+            }
+        }
+    }
+}
+
+#[test]
 fn item_lookup_needs_kind_and_names_nothing_unknown() {
     let snapshot = canned_snapshot();
     assert!(item_from_query(&snapshot, &parse_query("package=alpha")).is_err());

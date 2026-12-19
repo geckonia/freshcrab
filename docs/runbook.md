@@ -1111,6 +1111,49 @@ with a live lock, or a spawn record with no lock); `--json`
 prints `{"in_flight": bool, "entries": [...]}`. Both read the
 store only, so they survive a container restart.
 
+Metered collection resumes on the daemon after an interruption. A one-shot
+run leaves metered results for the daemon and can collect unrelated unmetered
+work. Restore the queue and budget ledger together: replay checks the ledger’s
+canonical path, so replacing it at the same path can lose charge receipts.
+
+## Cancel a worker or retry a cancelled update
+
+Open the package in `freshcrab-ui` and check the instance and run ID.
+Both the UI and daemon API require loopback peers for mutations.
+Choose **Cancel Worker** and confirm. Refresh the item after the next live
+cycle. **Requested** means the daemon saved the request, not that the
+worker stopped. **Uncertain** keeps the assignment and spawn for another
+check. Do not start a replacement by hand. A claimed handover needs a
+terminal watcher update; a revoke, a missed heartbeat or a sidecar alone
+is insufficient. An unclaimed request moves to `<run_id>.cancelled` in
+the handover directory. Keep that receipt for recovery across a restart.
+After `max_run_secs` from the request, **NeedsReview** means exit is
+still unconfirmed. The daemon does not escalate an accepted stop signal
+to SIGKILL. Check the recorded worker, restore the watcher and
+let it report the matching run's terminal state. The planner keeps
+checking and retains the assignment. If Podman confirms exit but the
+kill or completion evidence is inconclusive, the planner instead
+escalates for a human decision at that deadline. Verify the run log
+and any submission before resuming.
+A completion that wins the race follows normal collection
+and may still file. Cancellation never withdraws a submission.
+
+After **Cancelled**, choose **Retry Update** to return eligible work to
+normal scheduling with fresh checks. Retry does not lift a wait, resolve
+a human decision or clear a filing intent. If a filing has started, use
+the normal submission reconciliation path instead. Paused, report-only
+and dry-run configurations refuse both actions. A conflict means the item
+or queue changed: reload and check the current run before trying again.
+
+For direct requests from a loopback client, fetch
+`GET /api/entry-view?package=…&instance=…&created_at=…` for the current
+entry. POST the object under `worker_control.cancel` or `worker_control.retry`
+unchanged to `/api/item/cancel` or `/api/item/retry`, respectively, with
+`Content-Type: application/json` and `Freshcrab-Worker-Control: 1`.
+If the action is absent, refresh the item and check eligibility. The header
+identifies the protocol; it never replaces the peer or origin checks.
+Older UI proxies cannot supply it. Upgrade the UI to enable these actions.
+
 ## Pause via the kill switch
 
 Set `kill_switch: true` in `config.yaml` and restart the container.

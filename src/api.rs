@@ -48,6 +48,8 @@ use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
+mod run_controls;
+
 use arc_swap::ArcSwap;
 use geectl::config as geectl_config;
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
@@ -879,6 +881,23 @@ fn read_chunk<R: Read>(
 /// its own CONNECTION_TIMEOUT_SECS socket timeout. Generic over
 /// `Read` so tests feed byte slices instead of binding a socket.
 pub fn read_request<R: Read>(reader: &mut R, deadline: Instant) -> Result<HttpRequest, ParseError> {
+    let result = read_request_at(reader, deadline, false);
+    if let Err(ParseError::Malformed(Some(target)) | ParseError::Oversized(Some(target))) = &result
+        && let Some(path) = target
+            .split('?')
+            .next()
+            .filter(|path| is_worker_control(path))
+    {
+        eprintln!("freshcrab-ui: refused mutation {path}");
+    }
+    result
+}
+
+fn read_request_at<R: Read>(
+    reader: &mut R,
+    deadline: Instant,
+    daemon: bool,
+) -> Result<HttpRequest, ParseError> {
     let mut head: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 4096];
     let head_end = loop {
@@ -900,8 +919,10 @@ pub fn read_request<R: Read>(reader: &mut R, deadline: Instant) -> Result<HttpRe
     let RequestHead {
         target,
         content_length,
-        ..
-    } = parse_head(&head[..head_end])?;
+        method,
+        content_type,
+        update_check_v1,
+    } = parse_head(&head[..head_end], daemon)?;
     if content_length > MAX_BODY_BYTES {
         return Err(ParseError::Oversized(Some(target.clone())));
     }
@@ -920,30 +941,6 @@ pub fn read_request<R: Read>(reader: &mut R, deadline: Instant) -> Result<HttpRe
         body.extend_from_slice(&chunk[..n]);
     }
     body.truncate(content_length);
-    let mut bytes = head;
-    bytes.extend_from_slice(&body);
-    parse_request(&bytes)
-}
-
-/// Parse a complete request (head + body) from bytes: the
-/// request line, the headers, the Content-Length body. The
-/// tests pin this directly; `read_request` feeds it.
-fn parse_request(bytes: &[u8]) -> Result<HttpRequest, ParseError> {
-    let end = find_subslice(bytes, b"\r\n\r\n").ok_or(ParseError::Incomplete)?;
-    let RequestHead {
-        method,
-        target,
-        content_length: expected,
-        content_type,
-        update_check_v1,
-    } = parse_head(&bytes[..end + 4])?;
-    if expected > MAX_BODY_BYTES {
-        return Err(ParseError::Oversized(Some(target)));
-    }
-    let body = &bytes[end + 4..];
-    if body.len() < expected {
-        return Err(ParseError::Incomplete);
-    }
     let (path, query) = match target.split_once('?') {
         Some((path, query)) => (path, query),
         None => (target.as_str(), ""),
@@ -952,7 +949,7 @@ fn parse_request(bytes: &[u8]) -> Result<HttpRequest, ParseError> {
         method,
         path: path.to_string(),
         query: parse_query(query),
-        body: body[..expected].to_vec(),
+        body,
         content_type,
         update_check_v1,
     })
@@ -964,6 +961,28 @@ struct RequestHead {
     content_length: usize,
     content_type: Option<String>,
     update_check_v1: bool,
+}
+
+#[cfg(test)]
+fn parse_request(mut bytes: &[u8]) -> Result<HttpRequest, ParseError> {
+    read_request(&mut bytes, Instant::now() + Duration::from_secs(60))
+}
+
+// CLI clients need no Origin. Browser mutations must come from this loopback UI.
+fn local_origin(host: Option<&str>, origin: Option<&str>, site: Option<&str>) -> bool {
+    if site.is_some_and(|value| value != "same-origin") {
+        return false;
+    }
+    let Some(origin) = origin else { return true };
+    let Some(host) = host else { return false };
+    let local = host
+        .parse::<SocketAddr>()
+        .is_ok_and(|addr| addr.ip().is_loopback())
+        || matches!(host, "localhost" | "127.0.0.1" | "[::1]")
+        || host
+            .strip_prefix("localhost:")
+            .is_some_and(|port| port.parse::<u16>().is_ok());
+    local && origin.strip_prefix("http://") == Some(host)
 }
 
 /// Parse the request line and the headers of one head (including
@@ -979,18 +998,17 @@ struct RequestHead {
 /// target, and Content-Type to the daemon verbatim, so a
 /// control byte accepted here would be a forged request line
 /// or header there.
-fn parse_head(bytes: &[u8]) -> Result<RequestHead, ParseError> {
+fn parse_head(bytes: &[u8], daemon: bool) -> Result<RequestHead, ParseError> {
     let text = std::str::from_utf8(bytes).map_err(|_| ParseError::Malformed(None))?;
-    let mut lines = text.lines();
+    let mut lines = text
+        .strip_suffix("\r\n")
+        .ok_or(ParseError::Malformed(None))?
+        .lines();
     let request_line = lines.next().ok_or(ParseError::Malformed(None))?;
     let mut parts = request_line.split(' ');
     let method = parts.next().ok_or(ParseError::Malformed(None))?;
     let target = parts.next().ok_or(ParseError::Malformed(None))?;
     let update_check = target.split('?').next() == Some(update_check::PATH) && method == "POST";
-    if update_check && !update_check::same_origin(lines.clone()) {
-        eprintln!("refused cross-origin update check");
-        return Err(ParseError::Forbidden);
-    }
     let version = parts
         .next()
         .ok_or_else(|| ParseError::Malformed(Some(target.to_string())))?;
@@ -1030,8 +1048,11 @@ fn parse_head(bytes: &[u8]) -> Result<RequestHead, ParseError> {
     let mut content_length: Option<usize> = None;
     let mut content_type: Option<String> = None;
     let mut update_check_v1 = false;
+    let worker_control = is_worker_control(target.split('?').next().unwrap_or_default());
+    let mut protocol = None;
+    let (mut host, mut origin, mut site) = (None, None, None);
     for line in lines {
-        if line.is_empty() {
+        if line.is_empty() && !worker_control && !update_check {
             // The blank line terminates the headers.
             break;
         }
@@ -1063,7 +1084,43 @@ fn parse_head(bytes: &[u8]) -> Result<RequestHead, ParseError> {
                 return Err(ParseError::Forbidden);
             }
             update_check_v1 = true;
+        } else if worker_control || update_check {
+            let slot = if name.eq_ignore_ascii_case("host") {
+                &mut host
+            } else if name.eq_ignore_ascii_case("origin") {
+                &mut origin
+            } else if name.eq_ignore_ascii_case("sec-fetch-site") {
+                &mut site
+            } else if worker_control
+                && name.eq_ignore_ascii_case(crate::api_dto::WORKER_CONTROL_HEADER)
+            {
+                &mut protocol
+            } else {
+                continue;
+            };
+            if slot.replace(value.trim()).is_some() {
+                if update_check {
+                    eprintln!("refused cross-origin update check");
+                    return Err(ParseError::Forbidden);
+                }
+                return Err(ParseError::Malformed(Some(target.to_string())));
+            }
         }
+    }
+    if (worker_control || update_check) && !local_origin(host, origin, site) {
+        if update_check {
+            eprintln!("refused cross-origin update check");
+            return Err(ParseError::Forbidden);
+        }
+        return Err(ParseError::Malformed(Some(target.to_string())));
+    }
+    // The daemon sees a loopback proxy even when the browser peer was remote.
+    if daemon
+        && worker_control
+        && method == "POST"
+        && protocol != Some(crate::api_dto::WORKER_CONTROL_PROTOCOL)
+    {
+        return Err(ParseError::Malformed(Some(target.to_string())));
     }
     Ok(RequestHead {
         method: method.to_string(),
@@ -1075,6 +1132,10 @@ fn parse_head(bytes: &[u8]) -> Result<RequestHead, ParseError> {
 }
 
 /// The first offset of `needle` in `haystack`, if any.
+pub fn is_worker_control(path: &str) -> bool {
+    matches!(path, run_controls::CANCEL | run_controls::RETRY)
+}
+
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack
         .windows(needle.len())
@@ -1980,10 +2041,7 @@ pub fn updater_by_identity<'a>(
 /// `kind`, or a missing package/ref (400);
 /// `Err(ItemLookupError::Ambiguous)` is a query matching more
 /// than one item (400). The instance narrows within a package
-/// or ref; an empty or absent instance matches any, so an
-/// unstamped entry (whose instance is empty) is reachable by
-/// package alone — and a package in several instances is
-/// ambiguous without one.
+/// or ref. An explicit empty updater instance pins the unstamped row.
 pub fn item_from_query<'a>(
     snapshot: &'a QueueSnapshot,
     query: &[(String, String)],
@@ -1999,11 +2057,7 @@ pub fn item_from_query<'a>(
     match kind {
         "updater" => {
             let package = get("package").ok_or(ItemLookupError::BadRequest)?;
-            updater_by_identity(
-                snapshot,
-                package,
-                get("instance").filter(|pin| !pin.is_empty()),
-            )
+            updater_by_identity(snapshot, package, get("instance"))
         }
         "review" => {
             let reference = get("ref").ok_or(ItemLookupError::BadRequest)?;
@@ -3469,7 +3523,8 @@ fn handle_connection(
     scan_cache: &mut ScanCache,
 ) {
     let deadline = Instant::now() + Duration::from_secs(CONNECTION_TIMEOUT_SECS);
-    let response = match read_request(&mut DeadlineReader::new(stream, deadline), deadline) {
+    let response = match read_request_at(&mut DeadlineReader::new(stream, deadline), deadline, true)
+    {
         Ok(request) => {
             if request.path == "/api/item/log" {
                 if stream.set_nonblocking(true).is_err() {
@@ -3538,12 +3593,30 @@ fn handle_connection(
                 stream.peer_addr().ok(),
             )
         }
-        Err(ParseError::Oversized(_target)) => Response::payload_too_large(true),
-        Err(ParseError::Malformed(_target)) => Response::bad_request(true),
+        Err(ParseError::Oversized(target)) => {
+            refused_request(stream, target.as_deref(), Response::payload_too_large(true))
+        }
+        Err(ParseError::Malformed(target)) => {
+            refused_request(stream, target.as_deref(), Response::bad_request(true))
+        }
         Err(ParseError::Incomplete) => Response::bad_request(true),
         Err(ParseError::Forbidden) => Response::forbidden(true),
     };
     respond(stream, &response);
+}
+
+fn refused_request(stream: &TcpStream, target: Option<&str>, response: Response) -> Response {
+    let action = match target.and_then(|t| t.split('?').next()) {
+        Some(run_controls::CANCEL) => "Cancel",
+        Some(run_controls::RETRY) => "Retry",
+        _ => return response,
+    };
+    eprintln!(
+        "freshcrab-api: {action} refused request peer={:?} status={}",
+        stream.peer_addr().ok(),
+        response.status
+    );
+    response
 }
 
 /// Scrub the spawn record's filesystem paths and container
@@ -3553,6 +3626,7 @@ fn handle_connection(
 pub(crate) fn scrub_spawn(entry: &mut QueueEntry) {
     if let Some(spawn) = &mut entry.spawn_record {
         spawn.workdir = String::new();
+        spawn.dispatch_charge = None;
         spawn.handover_path = None;
         spawn.container_id = None;
         spawn.container_name = None;
@@ -3569,7 +3643,12 @@ pub(crate) fn served_entry(entry: &QueueEntry, config: &Config) -> QueueEntry {
 
 /// The daemon-computed view for one entry: OCR classification
 /// from the original entry and the filing comparison.
-fn entry_view(entry: &QueueEntry) -> EntryViewDto {
+fn entry_view(
+    entry: &QueueEntry,
+    config: &Config,
+    enabled: bool,
+    queue: &Mutex<Queue>,
+) -> EntryViewDto {
     let view = ocr::View::new(entry);
     let comparison = match crate::filing_diff::view(entry) {
         crate::filing_diff::View::Current(record) => {
@@ -3581,6 +3660,9 @@ fn entry_view(entry: &QueueEntry) -> EntryViewDto {
         },
     };
     EntryViewDto {
+        worker_control: enabled
+            .then(|| run_controls::control(entry, config, queue))
+            .flatten(),
         package: entry.package.clone(),
         instance: entry.instance.clone(),
         ocr: OcrViewDto {
@@ -3601,7 +3683,13 @@ fn entry_view(entry: &QueueEntry) -> EntryViewDto {
 /// snapshot that advanced between the state fetch and this
 /// fetch yields the no-view fallback instead of another
 /// generation's patch under the older rendered entry.
-fn handle_entry_view(snapshot: &QueueSnapshot, request: &HttpRequest) -> Response {
+fn handle_entry_view(
+    snapshot: &QueueSnapshot,
+    request: &HttpRequest,
+    config: &Config,
+    enabled: bool,
+    queue: &Mutex<Queue>,
+) -> Response {
     let get = |key: &str| {
         request
             .query
@@ -3623,7 +3711,7 @@ fn handle_entry_view(snapshot: &QueueSnapshot, request: &HttpRequest) -> Respons
         .find(|entry| {
             entry.package == package && entry.instance == instance && entry.created_at == created_at
         })
-        .map(entry_view);
+        .map(|entry| entry_view(entry, config, enabled, queue));
     Response::json(&view)
 }
 
@@ -3730,6 +3818,19 @@ pub fn route_api(
         );
     }
     let snapshot = &dashboard.snapshot;
+    let controls_enabled =
+        config_error.is_none() && run_controls::enabled(config, panel, dry_run_override);
+    if let Some(action) = run_controls::action(&request.path, config) {
+        return run_controls::handle(
+            request,
+            action,
+            queue,
+            published,
+            controls_enabled,
+            config,
+            remote,
+        );
+    }
     if !matches!(
         request.path.as_str(),
         "/api/state"
@@ -3785,7 +3886,7 @@ pub fn route_api(
             }
             Response::json(&state)
         }
-        "/api/entry-view" => handle_entry_view(snapshot, request),
+        "/api/entry-view" => handle_entry_view(snapshot, request, config, controls_enabled, queue),
         "/api/worker-log" => item_log::handle_initial(snapshot, request),
         "/api/queue" => {
             let query = ListQuery::from_query(&request.query);
@@ -3862,6 +3963,7 @@ pub(crate) use tests::watch_test_cycle;
 #[cfg(test)]
 mod tests {
     mod ocr;
+    mod worker_controls;
 
     use super::*;
     use crate::dispatcher::ForgeDispatchCounts;
@@ -5684,6 +5786,179 @@ mod tests {
         let mut config = canned_config();
         config.dry_run = false;
         config
+    }
+
+    #[test]
+    fn worker_controls_check_live_identity_mode_and_contention() {
+        use crate::queue::{RunAction, SpawnRecord};
+        let (queue, _dir, path) = decide_test_queue();
+        let dry = DryRun::new(false);
+        let mut config = live_config();
+        config.report_only = false;
+        let body = {
+            let mut q = queue.lock().unwrap();
+            q.add(
+                test_entry("active", UpdateKind::Routine),
+                DedupChecks::none(),
+                &dry,
+            )
+            .unwrap();
+            q.set_status("active", "in_progress", &dry).unwrap();
+            q.lock_entry("active", "worker", now_unix(), &dry).unwrap();
+            q.record_spawn_for(
+                "active",
+                "",
+                SpawnRecord::new("run-1", "c1", "worker", "."),
+                &dry,
+            )
+            .unwrap();
+            q.save(&dry).unwrap();
+            let entry = q.find("active").unwrap();
+            assert!(
+                entry_view(entry, &config, true, &queue)
+                    .worker_control
+                    .is_some()
+            );
+            assert!(
+                entry_view(entry, &config, false, &queue)
+                    .worker_control
+                    .is_none()
+            );
+            serde_json::to_string(&entry.run_request(RunAction::Cancel).unwrap()).unwrap()
+        };
+        let url = "/api/item/cancel";
+        let post = post_decide(url, &body);
+        let call = |request: &HttpRequest, cfg: &Config, dry| {
+            route_decide_test(request, &queue, cfg, dry, Some(loopback_addr())).status
+        };
+        assert_eq!(call(&get(url), &config, None), 405);
+        assert_eq!(call(&post, &config, Some(true)), 503);
+        config.kill_switch = true;
+        assert_eq!(call(&post, &config, None), 503);
+        config.kill_switch = false;
+        assert_eq!(
+            route_decide_test(&post, &queue, &config, None, None).status,
+            403
+        );
+        assert_eq!(
+            call(&post_decide_content_type(url, &body, None), &config, None),
+            415
+        );
+        assert_eq!(
+            call(
+                &post_decide(url, &body.replace("run-1", "old")),
+                &config,
+                None
+            ),
+            409
+        );
+        assert_eq!(
+            call(
+                &post_decide(url, &body.replace('{', "{\"extra\":1,")),
+                &config,
+                None
+            ),
+            400
+        );
+        assert_eq!(
+            call(
+                &post_decide(url, &body.replace("run-1", "run-1\\nforged")),
+                &config,
+                None
+            ),
+            400
+        );
+        {
+            let held = queue.lock().unwrap();
+            assert_eq!(call(&post, &config, None), 503);
+            assert!(!held.find("active").unwrap().cancelling());
+        }
+        assert_eq!(call(&post, &config, None), 200);
+        assert_eq!(call(&post, &config, None), 200);
+        assert_eq!(
+            call(&post_decide("/api/item/retry", &body), &config, None),
+            409
+        );
+        let saved = Queue::open_read(path.to_str().unwrap()).unwrap();
+        let entry = saved.find("active").unwrap();
+        assert!(entry.cancelling() && entry.spawn_record.is_some());
+        assert!(
+            entry_view(entry, &config, true, &queue)
+                .worker_control
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn mutation_origins_share_the_same_loopback_authorities() {
+        for path in [
+            run_controls::CANCEL,
+            run_controls::RETRY,
+            update_check::PATH,
+        ] {
+            for (host, allowed) in [
+                ("localhost", true),
+                ("[::1]", true),
+                ("127.0.0.2:8080", true),
+                ("127.0.0.2", false),
+                ("::1", false),
+                ("example.org", false),
+            ] {
+                let wire = format!(
+                    "POST {path} HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\n\r\n"
+                );
+                assert_eq!(
+                    parse_request(wire.as_bytes()).is_ok(),
+                    allowed,
+                    "{path} {host}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn proxy_audits_worker_control_parse_refusals() {
+        let output = crate::test_support::run_child_test(
+            "api::tests::worker_controls_refuse_cross_origin_browser_posts",
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        for action in ["cancel", "retry"] {
+            assert_eq!(
+                stderr
+                    .matches(&format!(
+                        "freshcrab-ui: refused mutation /api/item/{action}"
+                    ))
+                    .count(),
+                8,
+                "{stderr}"
+            );
+        }
+        assert!(!stderr.contains("other.example") && !stderr.contains("?x=1"));
+    }
+
+    #[test]
+    fn worker_controls_refuse_cross_origin_browser_posts() {
+        for action in ["cancel", "retry"] {
+            let request = |headers: &str| {
+                parse_request(
+                    format!(
+                "POST /api/item/{action}?x=1 HTTP/1.1\r\nHost: localhost:8765\r\n{headers}\r\n\r\n"
+            )
+                    .as_bytes(),
+                )
+            };
+            assert!(request("Origin: http://localhost:8765").is_ok());
+            assert!(request("Origin: https://other.example").is_err());
+            assert!(request("Origin: null").is_err());
+            assert!(request("Sec-Fetch-Site: cross-site").is_err());
+            assert!(request("hOsT: localhost:8765").is_err());
+            assert!(request("Sec-Fetch-Site: same-origin\r\nsEc-FeTch-Site: same-origin").is_err());
+            assert!(request("Origin : https://other.example").is_err());
+            assert!(request("\nOrigin: https://other.example").is_err());
+            assert!(
+                request("Origin: http://localhost:8765\r\nOrigin: http://localhost:8765").is_err()
+            );
+        }
     }
 
     #[test]
@@ -10071,6 +10346,8 @@ mod tests {
         let mut snapshot = canned_snapshot();
         snapshot.entries[0].spawn_record = Some(crate::queue::SpawnRecord {
             build_target: None,
+            dispatch_charge: None,
+            settlement_deferred: false,
             run_id: "run-1".to_string(),
             backend: crate::config::AgentBackend::Opencode,
             container_id: Some("cid".to_string()),
