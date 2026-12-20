@@ -1,16 +1,13 @@
 <style>
-#worker-log{color-scheme:dark;background:var(--panel,#15252a);color:var(--text,#f1f6f5);border:1px solid var(--line,#304349);border-radius:12px;padding:16px;margin-block:16px;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
-#worker-log h2{margin:0;font-size:1.2rem}
-#worker-log p{color:var(--muted,#b1c6c9);margin:8px 0}
-#worker-log .gap{color:var(--amber,#ffce73)}
+#worker-log{margin-block:16px}
+#worker-log .gap{color:var(--warning)}
 #worker-log .gap:empty{margin:0}
-#worker-log ol{list-style:none;padding:12px;margin:0;background:var(--bg,#0e191d);max-height:18rem;overflow:auto;line-height:1.6;border-radius:8px}
+#worker-log ol{list-style:none;padding:12px;margin:0;background:var(--inset);max-height:18rem;overflow:auto;line-height:1.6;border-radius:var(--radius-s)}
 #worker-log ol:empty{display:none}
-#worker-log time,#worker-log button{color:var(--mint,#73e0d0)}
-#worker-log button{font:inherit;background:transparent;min-height:44px;padding:8px 12px;border:1px solid currentColor;border-radius:8px;cursor:pointer;touch-action:manipulation}
-#worker-log button:hover{background:#20383e}
-#worker-log button:active{color:var(--text,#f1f6f5)}
-#worker-log :focus-visible{outline:3px solid var(--mint,#73e0d0);outline-offset:3px}
+#worker-log time{color:var(--link)}
+#worker-log button{background:transparent;color:var(--link);border-color:currentColor}
+#worker-log button:hover{background:var(--inset)}
+#worker-log button:active{color:var(--text)}
 </style>
 <script>
 (() => {

@@ -17,7 +17,6 @@ def main(port: int, daemon: str) -> None:
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch()
         page = browser.new_page()
-        page.route("https://cdn.jsdelivr.net/**", lambda route: route.abort())
         page.goto(ui + "/")
         href = "/item?kind=updater&package=running&instance="
         link = page.locator(f'tr a[href="{href}"]')
@@ -100,7 +99,6 @@ def main(port: int, daemon: str) -> None:
             )
         page.goto(base + "stopped")
         stale = browser.new_page()
-        stale.route("https://cdn.jsdelivr.net/**", lambda route: route.abort())
         stale.goto(page.url)
         page.get_by_role("button", name="Retry Update").click()
         expect(status).to_contain_text("Update queued")

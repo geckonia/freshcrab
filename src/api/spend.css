@@ -1,28 +1,13 @@
-:root {
-  color-scheme: dark;
-  --bg: #0e191d; --panel: #15252a; --line: #304349; --muted: #b1c6c9;
-  --green: #99d956; --mint: #73e0d0; --text: #f1f6f5;
+/* Spend-page components on the shared tokens (theme.css). */
+nav[aria-label="Spend period"] {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 16px;
 }
-body {
-  margin: auto; padding: 16px; max-width: 72rem;
-  background: var(--bg); color: var(--text);
-  font: 1rem/1.5 system-ui, sans-serif; font-variant-numeric: tabular-nums;
-  overflow-wrap: anywhere;
+nav[aria-label="Spend period"] a { padding-block: 10px; }
+[role="region"] {
+  background: var(--panel); border: 1px solid var(--line);
+  border-radius: var(--radius-s);
 }
-h1, h2 { margin: 16px 0 8px; text-wrap: balance }
-p { color: var(--muted) }
-nav { display: flex; align-items: center; flex-wrap: wrap; gap: 16px }
-a {
-  display: inline-block; padding-block: 10px; color: var(--mint);
-  text-underline-offset: 4px; touch-action: manipulation;
-}
-a:hover, a:active { color: var(--text) }
-:focus-visible { outline: 3px solid var(--mint); outline-offset: 2px }
-[aria-current=true] { color: var(--green); font-weight: 700; text-decoration-thickness: 3px }
-[role=region] { overflow-x: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 8px }
-table { border-collapse: collapse; width: 100%; text-align: right }
-th, td { padding: 8px 12px; white-space: nowrap }
-th:first-child { text-align: left; min-width: 8rem; white-space: normal }
-thead { color: var(--muted) }
-tbody tr { border-top: 1px solid var(--line) }
-td:nth-last-child(5) { font-weight: 700 }
+table { text-align: right; }
+th, td { white-space: nowrap; }
+th:first-child { text-align: left; min-width: 8rem; white-space: normal; }
+td:nth-last-child(5) { font-weight: 700; }

@@ -123,7 +123,11 @@ pub fn route_html(
     match request.path.as_str() {
         "/scope" => Response::ok(
             "text/html; charset=utf-8",
-            include_str!("scope.html").into(),
+            include_str!("scope.html").replacen(
+                "/*__THEME__*/",
+                freshcrab::api::theme::THEME_CSS,
+                1,
+            ),
         ),
         "/" => {
             let present = state
@@ -191,13 +195,10 @@ pub fn route_html(
     }
 }
 
-// Pico CSS (MIT) is loaded from the jsDelivr CDN at the exact npm
-// version below, integrity-pinned with SRI; it is not vendored.
-// Bump procedure: update the version in the stylesheet URL and the
-// integrity hash together (sha384 of css/pico.jade.min.css from
-// that @picocss/pico release). The weekly freshness workflow fails
-// when the pinned version is no longer the npm latest, so the pin
-// cannot go stale unnoticed.
+// Every page inlines the vendored token sheet
+// (`freshcrab::api::theme::THEME_CSS`): no CDN stylesheet or
+// webfont, so the dashboard renders identically offline and
+// light/dark come from one token set.
 
 fn page_start(title: &str) -> String {
     format!(
@@ -205,20 +206,21 @@ fn page_start(title: &str) -> String {
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<meta name="theme-color" media="(prefers-color-scheme: light)" content="#ffffff">
-<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#13171f">
+<meta name="theme-color" media="(prefers-color-scheme: light)" content="#fff8ee">
+<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#141210">
 <title>freshcrab {title}</title>
-<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@picocss/pico@2.1.1/css/pico.jade.min.css" integrity="sha384-9eWBRFENYDQF0oSd2bdDvnE6+jPkxkGjSXpeEJVzODxNnyhyd3wh5T+/3KJ+NHOo" crossorigin="anonymous"></head>
-<body class="container"><header id="top"><nav aria-label="Site"><div>
+<style>{theme}</style></head>
+<body><header id="top"><nav aria-label="Site"><div>
 <a href="#main">Skip to Content</a> · <a href="/" aria-label="freshcrab dashboard"><strong translate="no">
 <svg width="32" height="26" viewBox="0 0 48 38" aria-hidden="true" fill="currentColor">
 <path d="M12 17C5 19 0 13 3 4l5 6 6-7c3 6 2 10-2 14Zm24 0c7 2 12-4 9-13l-5 6-6-7c-3 6-2 10 2 14Z"/>
 <path d="M13 21 6 20l-4 4m12 2-7 1-3 5m15-3-6 3-1 4m23-15 7-1 4 4m-12 2 7 1 3 5m-15-3 6 3 1 4" stroke="currentColor" fill="none" stroke-width="3" stroke-linecap="round"/>
-<rect x="10" y="13" width="28" height="19" rx="9"/><circle cx="19" cy="21" r="2" fill="var(--pico-background-color)"/><circle cx="29" cy="21" r="2" fill="var(--pico-background-color)"/>
+<rect x="10" y="13" width="28" height="19" rx="9"/><circle cx="19" cy="21" r="2" fill="var(--bg)"/><circle cx="29" cy="21" r="2" fill="var(--bg)"/>
 </svg> freshcrab</strong></a> · <a href="/activity">Activity</a>
 </div></nav></header>
 <main id="main" tabindex="-1">
-"##
+"##,
+        theme = freshcrab::api::theme::THEME_CSS
     )
 }
 
@@ -516,7 +518,7 @@ fn render_efficiency_metrics(metrics: &EfficiencyMetricsDto) -> String {
         return out;
     }
     out.push_str(&format!(
-        "<p>Cycle {} since {}.</p>\n<table>\n<thead><tr><th>Stage</th><th>Count</th><th>Average</th><th>Slowest</th><th>Last</th><th>Total</th></tr></thead>\n<tbody>\n",
+        "<p>Cycle {} since {}.</p>\n<div class=\"overflow-auto\" tabindex=\"0\" role=\"region\" aria-label=\"Efficiency metrics\"><table>\n<thead><tr><th>Stage</th><th>Count</th><th>Average</th><th>Slowest</th><th>Last</th><th>Total</th></tr></thead>\n<tbody>\n",
         metrics.cycle,
         escape_html(&format_cycle_time(&metrics.started_unix.to_string()))
     ));
@@ -533,7 +535,7 @@ fn render_efficiency_metrics(metrics: &EfficiencyMetricsDto) -> String {
             grouped_tokens(stats.total_ms),
         ));
     }
-    out.push_str("</tbody></table></div>\n");
+    out.push_str("</tbody></table></div></div>\n");
     out
 }
 
@@ -541,7 +543,9 @@ fn render_efficiency_metrics(metrics: &EfficiencyMetricsDto) -> String {
 /// counts, and the rpmcrab sum over collected completions.
 fn render_tool_metrics(tool_metrics: &ToolMetricsDto) -> String {
     let geectl = &tool_metrics.geectl;
-    let mut out = String::from("<div id=\"tool-metrics\"><h2>Tool metrics</h2>\n<table>\n");
+    let mut out = String::from(
+        "<div id=\"tool-metrics\"><h2>Tool metrics</h2>\n<div class=\"overflow-auto\" tabindex=\"0\" role=\"region\" aria-label=\"Tool metrics\"><table>\n",
+    );
     for (label, value) in [
         ("geectl HTTP requests", geectl.http_requests),
         ("geectl HTTP retries", geectl.http_retries),
@@ -579,7 +583,7 @@ fn render_tool_metrics(tool_metrics: &ToolMetricsDto) -> String {
             );
         }
     }
-    out.push_str("</table></div>\n");
+    out.push_str("</table></div></div>\n");
     out
 }
 
@@ -671,7 +675,7 @@ fn render_queue(out: &mut String, snapshot: &QueueSnapshot, config: &Config, que
         };
         out.push_str(&format!(
             "<tr data-row-key=\"{key}\"><td translate=\"no\"><a href=\"{key}\">{}</a><br><small>{} {}</small></td>\
-             <td>{version}</td><td><strong>{}</strong>{}{}</td>\
+             <td>{version}</td><td><strong class=\"badge\">{}</strong>{}{}</td>\
              <td>{}<br><small>{}</small></td>\
              <td><details data-disclosure=\"queue-details\"><summary aria-label=\"{age} — time and queue details for {}\">{age}</summary>\
              <dl><dt>Updated (UTC)</dt><dd>{}</dd><dt>Kind</dt><dd>{}</dd><dt>Priority</dt><dd>{}{}</dd>\
@@ -1741,19 +1745,19 @@ pub fn render_activity_graph(per_day: &[DayActivity]) -> String {
     let series: [(ActivitySeries, &str, &str, &str); 3] = [
         (
             |d| d.accepted_pct,
-            "var(--pico-primary)",
+            "var(--success)",
             "none",
             "● Accepted (solid)",
         ),
         (
             |d| d.rejected_by_us_pct,
-            "var(--pico-del-color)",
+            "var(--danger)",
             "10 5",
             "■ Rejected by us (dashed)",
         ),
         (
             |d| d.rejected_to_us_pct,
-            "var(--pico-contrast)",
+            "var(--link)",
             "2 4",
             "◆ Rejected to us (dotted)",
         ),
@@ -1765,7 +1769,7 @@ pub fn render_activity_graph(per_day: &[DayActivity]) -> String {
         for pct in [0.0, 25.0, 50.0, 75.0, 100.0] {
             let gy = y(pct);
             out.push_str(&format!(
-            "<line x1=\"{LEFT}\" y1=\"{gy:.1}\" x2=\"{:.1}\" y2=\"{gy:.1}\" stroke=\"var(--pico-muted-border-color)\"/>\n",
+            "<line x1=\"{LEFT}\" y1=\"{gy:.1}\" x2=\"{:.1}\" y2=\"{gy:.1}\" stroke=\"var(--line)\"/>\n",
             LEFT + plot_w,
         ));
         }

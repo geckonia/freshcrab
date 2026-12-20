@@ -1,0 +1,182 @@
+/* freshcrab design tokens + classless base.
+   One vendored sheet for every HTML surface (dashboard, item,
+   activity, scope, spend): no CDN, no webfont, system-ui only,
+   so the UI renders identically offline. Colours are the
+   openSUSE brand palette: Geeko Green #42cd42 and Turquoise
+   Teal #20caa3 as the dark accents, Bagel Beige #fff8ee /
+   Maple Maroon #301a14 as the light background/text pair, and
+   darkened accent variants in light mode so every text pair
+   clears WCAG AA 4.5:1 in both themes (asserted by the
+   contrast tests in theme.rs). */
+:root {
+  color-scheme: light dark;
+  --bg: #fff8ee;
+  --panel: #ffffff;
+  --inset: #f3e7d3;
+  --line: #e3d3bd;
+  --line-strong: #8a6f5f;
+  --text: #301a14;
+  --muted: #6b554b;
+  --accent: #1c721c;
+  --on-accent: #ffffff;
+  --link: #0b6e57;
+  --success: #1c721c;
+  --warning: #7a5b00;
+  --danger: #b42318;
+  --mark-bg: #f7e8b0;
+  --radius: 12px;
+  --radius-s: 8px;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #141210;
+    --panel: #1f1b18;
+    --inset: #100e0c;
+    --line: #3a332c;
+    --line-strong: #9a887a;
+    --text: #f5f1e8;
+    --muted: #c9bcb2;
+    --accent: #42cd42;
+    --on-accent: #10240f;
+    --link: #20caa3;
+    --success: #42cd42;
+    --warning: #d4cb1b;
+    --danger: #ff8a75;
+    --mark-bg: #4a3f10;
+  }
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0 auto;
+  padding: 24px 16px 48px;
+  max-width: 72rem;
+  background: var(--bg);
+  color: var(--text);
+  font: 1rem/1.5 system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+h1, h2, h3 { line-height: 1.2; text-wrap: balance; margin: 24px 0 8px; }
+h1 { font-size: 1.75rem; }
+h2 { font-size: 1.25rem; }
+h3 { font-size: 1.0625rem; }
+p { margin: 8px 0; }
+small { color: var(--muted); }
+a { color: var(--link); text-underline-offset: 4px; touch-action: manipulation; }
+a:hover { color: var(--text); }
+strong { font-weight: 650; }
+code, pre { font-family: ui-monospace, monospace; font-size: .9375em; }
+pre {
+  background: var(--inset);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-s);
+  padding: 12px;
+  overflow: auto;
+  max-width: 100%;
+}
+mark {
+  background: var(--mark-bg);
+  color: var(--text);
+  border-radius: 4px;
+  padding: 0 6px;
+  font-weight: 650;
+}
+:focus-visible { outline: 3px solid var(--link); outline-offset: 2px; }
+::selection { background: var(--accent); color: var(--on-accent); }
+.skip:not(:focus) {
+  position: absolute; clip-path: inset(50%);
+  width: 1px; height: 1px; overflow: hidden;
+}
+header nav, nav[aria-label="Dashboard"] ol, #summary ol {
+  display: flex; flex-wrap: wrap; gap: 8px 16px;
+  align-items: center; list-style: none; margin: 0; padding: 0;
+}
+header nav a, nav[aria-label="Dashboard"] a, #summary a {
+  display: inline-flex; align-items: center; gap: 8px;
+  min-height: 44px; padding: 8px 12px;
+  border: 1px solid var(--line); border-radius: var(--radius-s);
+  background: var(--panel); text-decoration: none;
+}
+header nav a:hover, nav[aria-label="Dashboard"] a:hover, #summary a:hover {
+  border-color: var(--line-strong);
+}
+[aria-current="page"], [aria-current="true"] {
+  color: var(--success); font-weight: 700;
+  border-color: var(--success);
+  text-decoration: underline; text-decoration-thickness: 3px;
+}
+#summary strong { font-size: 1.125rem; }
+section, article, fieldset {
+  min-width: 0; margin: 16px 0; padding: 16px;
+  border: 1px solid var(--line); border-radius: var(--radius);
+  background: var(--panel);
+}
+section > h2:first-child, article > h3:first-child { margin-top: 0; }
+.grid, .pair {
+  display: grid; gap: 12px 16px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr));
+}
+label { display: block; margin: 8px 0; }
+input, select, button, textarea {
+  font: inherit; color: inherit; background: var(--panel);
+  min-height: 44px; border: 1px solid var(--line-strong);
+  border-radius: var(--radius-s); padding: 8px 12px;
+  max-width: 100%; touch-action: manipulation;
+}
+input:not([type="checkbox"]):not([type="radio"]), select, textarea {
+  display: block; width: 100%; margin-top: 4px;
+}
+input[type="checkbox"], input[type="radio"] {
+  width: 20px; height: 20px; min-height: 0;
+  vertical-align: middle; accent-color: var(--accent);
+}
+button {
+  background: var(--accent); color: var(--on-accent);
+  border-color: var(--accent); font-weight: 650; cursor: pointer;
+  padding: 8px 16px;
+}
+button:hover { filter: brightness(1.08); }
+button:active { filter: brightness(.95); }
+button:disabled { opacity: .65; cursor: wait; }
+details { margin: 12px 0; }
+summary {
+  cursor: pointer; touch-action: manipulation;
+  color: var(--link); padding: 10px 0; font-weight: 600;
+}
+summary:hover { color: var(--text); }
+dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 16px; }
+dt { font-weight: 650; }
+dd { margin: 0; color: var(--muted); white-space: pre-wrap; min-width: 0; }
+ul, ol { padding-left: 1.5rem; }
+li { margin: 4px 0; }
+.overflow-auto, [role="region"] { overflow-x: auto; max-width: 100%; }
+table {
+  border-collapse: collapse; width: 100%;
+  background: var(--panel);
+  border: 1px solid var(--line); border-radius: var(--radius-s);
+}
+th, td {
+  padding: 8px 12px; text-align: left; vertical-align: top;
+  border-top: 1px solid var(--line);
+}
+thead th { color: var(--muted); border-top: 0; }
+tbody tr:hover { background: var(--inset); }
+progress { width: min(24rem, 100%); height: 1rem; accent-color: var(--accent); }
+svg { max-width: 100%; height: auto; }
+footer { margin-top: 32px; }
+.badge {
+  display: inline-block; padding: 0 8px;
+  border: 1px solid currentColor; border-radius: 999px;
+  font-size: .875rem; font-weight: 650; white-space: nowrap;
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+}
+header nav div { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; }
+/* Tables scroll inside their region instead of squishing
+   columns to single characters on narrow viewports. */
+.overflow-auto table { min-width: 34rem; }
+th, td { overflow-wrap: normal; }
+dd:empty { min-height: 1.5em; }
+#tool-metrics table { min-width: 0; }

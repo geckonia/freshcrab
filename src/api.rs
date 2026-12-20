@@ -65,6 +65,7 @@ pub mod item_log;
 pub mod ocr;
 mod scope;
 pub mod spend;
+pub mod theme;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{Read, Write};

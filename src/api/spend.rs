@@ -212,9 +212,13 @@ pub fn render(panel: &BudgetPanel, params: &[(String, String)]) -> String {
     let mut html = format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
-         <meta name=\"theme-color\" content=\"#0e191d\"><title>Package Spend · freshcrab</title>\
-         <style>{}</style></head><body><a href=\"/?tab=budget#budget-spend\">← Budget</a><main>\
+         <meta name=\"color-scheme\" content=\"light dark\">\
+         <meta name=\"theme-color\" media=\"(prefers-color-scheme: light)\" content=\"#fff8ee\">\
+         <meta name=\"theme-color\" media=\"(prefers-color-scheme: dark)\" content=\"#141210\">\
+         <title>Package Spend · freshcrab</title>\
+         <style>{}{}</style></head><body><a href=\"/?tab=budget#budget-spend\">← Budget</a><main>\
          <h1>Package Spend</h1><p>Store-read budget as of {} · {}</p>",
+        crate::api::theme::THEME_CSS,
         include_str!("spend.css"),
         escape_html(&format_cycle_time(&panel.snapshot_at.to_string())),
         escape_html(&snapshot.month),
