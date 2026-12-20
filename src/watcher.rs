@@ -3285,7 +3285,7 @@ mod tests {
             )
             .with(
                 "https://api.github.com/repos/owner/rust/releases?per_page=100",
-                r#"[{"tag_name": "rusty-v8-2.0"}, {"tag_name": "rust-v1.9"}]"#,
+                r#"[{"tag_name": "rusty-v8-2.0", "draft": false, "prerelease": false}, {"tag_name": "rust-v1.9", "draft": false, "prerelease": false}]"#,
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
         let watcher = watcher_with_http(http, live());
@@ -3316,7 +3316,7 @@ mod tests {
             )
             .with(
                 "https://api.github.com/repos/owner/rust/releases?per_page=100",
-                r#"[{"tag_name": "rusty-v8-2.0"}, {"tag_name": "rust-v1.9"}]"#,
+                r#"[{"tag_name": "rusty-v8-2.0", "draft": false, "prerelease": false}, {"tag_name": "rust-v1.9", "draft": false, "prerelease": false}]"#,
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
         let dry_run = dry();

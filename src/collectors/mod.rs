@@ -642,7 +642,7 @@ mod tests {
         use crate::http::FakeHttpClient;
         let http = FakeHttpClient::new().with(
             "https://api.github.com/repos/owner/foo/releases?per_page=100",
-            r#"[{"tag_name": "v2.1"}]"#,
+            r#"[{"tag_name": "v2.1", "draft": false, "prerelease": false}]"#,
         );
         let checker = upstream::GithubReleasesChecker::new(&http, "owner/foo");
         let candidates = vec![
@@ -663,7 +663,7 @@ mod tests {
         // tracked stream, so the lower candidate confirms.
         let http = FakeHttpClient::new().with(
             "https://api.github.com/repos/owner/rust/releases?per_page=100",
-            r#"[{"tag_name": "rusty-v8-2.1"}, {"tag_name": "rust-v2.0"}]"#,
+            r#"[{"tag_name": "rusty-v8-2.1", "draft": false, "prerelease": false}, {"tag_name": "rust-v2.0", "draft": false, "prerelease": false}]"#,
         );
         let checker = upstream::GithubReleasesChecker::new(&http, "owner/rust");
         let filter = upstream::TagFilter::Prefix("rust-v".to_string());
@@ -910,7 +910,7 @@ mod tests {
         // fallback needs no update.
         let http = FakeHttpClient::new().with(
             "https://api.github.com/repos/owner/rust/releases?per_page=100",
-            r#"[{"tag_name": "rusty-v8-2.0"}, {"tag_name": "rust-v1.9"}]"#,
+            r#"[{"tag_name": "rusty-v8-2.0", "draft": false, "prerelease": false}, {"tag_name": "rust-v1.9", "draft": false, "prerelease": false}]"#,
         );
         let checker = upstream::GithubReleasesChecker::new(&http, "owner/rust");
         let filter = upstream::TagFilter::Prefix("rust-v".to_string());
