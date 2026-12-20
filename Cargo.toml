@@ -91,13 +91,6 @@ zstd = "0.14"
 # the hand-rolled loops are replaced by the crate's encode sets
 # (2.3.2 is already in the lock via ureq; no new transitive deps).
 percent-encoding = "2"
-# Git URL parsing for the scmsync owner/repo (src/submitter.rs):
-# gix-url is git's own URL grammar (scp-like, ssh://, https://,
-# userinfo, ports), so the scheme/authority split is the library's
-# job, not string splits. bstr is its input type (`&BStr`); it is
-# already in the tree via gix-url, the direct dependency pins it.
-gix-url = "0.41"
-bstr = "1"
 # URL parsing (src/url.rs, src/config.rs, src/http.rs): the
 # hand-rolled scheme/authority splits are replaced by the WHATWG
 # parser — host, port, userinfo, query and fragment come from it,
