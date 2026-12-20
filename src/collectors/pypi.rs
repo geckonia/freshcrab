@@ -137,7 +137,7 @@ pub fn parse_pypi_response(body: &str, package: &str) -> Result<VersionOutcome, 
             "invalid PyPI response: body exceeds {MAX_PYPI_BYTES} bytes"
         )));
     }
-    let response: PypiResponse = serde_json::from_str(body)
+    let mut response: PypiResponse = serde_json::from_str(body)
         .map_err(|e| HttpError::Other(format!("invalid PyPI response: {e}")))?;
     if normalize_pypi_name(&response.info.name) != normalize_pypi_name(package) {
         return Err(HttpError::Other(format!(
@@ -154,7 +154,7 @@ pub fn parse_pypi_response(body: &str, package: &str) -> Result<VersionOutcome, 
             .get(version)
             .is_some_and(|files| !files.is_empty() && files.iter().all(|file| file.yanked))
     };
-    let version = response.info.version.trim().to_string();
+    let version = crate::collectors::trim_owned(std::mem::take(&mut response.info.version));
     // The releases that are the same version as `info.version`
     // under PEP 440: `1.0` and `1.0.0` are one version, so its
     // files may sit under either key — corroboration and

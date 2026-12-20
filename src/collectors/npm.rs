@@ -103,7 +103,7 @@ pub fn parse_npm_response(body: &str, package: &str) -> Result<VersionOutcome, H
     let latest = packument
         .dist_tags
         .latest
-        .map(|version| version.trim().to_string())
+        .map(crate::collectors::trim_owned)
         .filter(|version| !version.is_empty());
     if let Some(version) = latest {
         if is_semver_prerelease_version(&version) {

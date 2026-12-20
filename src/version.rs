@@ -135,16 +135,23 @@ fn spec_value_token(rest: &str) -> &str {
     rest
 }
 
+/// Strip an ASCII prefix matched case-insensitively, without
+/// lowercasing (and allocating) the whole line just to match
+/// its head. The prefix is ASCII, so a head that is not on a
+/// char boundary at the prefix length cannot match it.
+pub(crate) fn strip_ascii_case_prefix<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = text.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &text[prefix.len()..])
+}
+
 /// The value of one `Tag:` spec line: the tag matches
 /// ASCII-casefolded, a trailing comment is not part of the
 /// value, and the value is the first token after the tag.
 fn spec_tag_line(line: &str, tag: &str) -> Option<String> {
     let trimmed = line.trim_ascii_start();
-    // `to_ascii_lowercase` preserves byte length, so offsets in
-    // the lowercased line are offsets in the original.
-    let lower = trimmed.to_ascii_lowercase();
-    lower.strip_prefix(tag)?;
-    let value = spec_value_token(&trimmed[tag.len()..]);
+    let rest = strip_ascii_case_prefix(trimmed, tag)?;
+    let value = spec_value_token(rest);
     if value.is_empty() {
         return None;
     }
@@ -192,16 +199,13 @@ fn strip_spec_comment(value: &str) -> &str {
 /// Source0 resolution both read definitions through it.
 fn spec_macro_definition_parts(line: &str) -> Option<(String, Option<String>, bool)> {
     let trimmed = line.trim_ascii_start();
-    let lower = trimmed.to_ascii_lowercase();
-    let (after_keyword, global) = match lower.strip_prefix("%define") {
+    let (after_keyword, global) = match strip_ascii_case_prefix(trimmed, "%define") {
         Some(rest) => (rest, false),
-        None => (lower.strip_prefix("%global")?, true),
+        None => (strip_ascii_case_prefix(trimmed, "%global")?, true),
     };
     if !after_keyword.is_empty() && !after_keyword.starts_with(|c: char| c.is_ascii_whitespace()) {
         return None;
     }
-    // Offsets in the lowercased line are offsets in the original.
-    let after_keyword = &trimmed[trimmed.len() - after_keyword.len()..];
     let mut parts = after_keyword.split_ascii_whitespace();
     let name = parts.next()?;
     let rest = after_keyword.trim_ascii_start();
@@ -221,12 +225,10 @@ fn spec_macro_definition_parts(line: &str) -> Option<(String, Option<String>, bo
 /// definition reader.
 fn spec_macro_undefinition(line: &str) -> Option<String> {
     let trimmed = line.trim_ascii_start();
-    let lower = trimmed.to_ascii_lowercase();
-    let after_keyword = lower.strip_prefix("%undefine")?;
+    let after_keyword = strip_ascii_case_prefix(trimmed, "%undefine")?;
     if !after_keyword.is_empty() && !after_keyword.starts_with(|c: char| c.is_ascii_whitespace()) {
         return None;
     }
-    let after_keyword = &trimmed[trimmed.len() - after_keyword.len()..];
     after_keyword
         .split_ascii_whitespace()
         .next()
@@ -269,42 +271,42 @@ pub(crate) fn spec_section_header(content: &str) -> Option<bool> {
     if !trimmed.starts_with('%') || trimmed.starts_with("%{") {
         return None;
     }
-    let name = trimmed[1..]
-        .split_ascii_whitespace()
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    match name.as_str() {
-        "changelog" => Some(true),
-        "description"
-        | "prep"
-        | "build"
-        | "install"
-        | "check"
-        | "files"
-        | "post"
-        | "pre"
-        | "preun"
-        | "postun"
-        | "pretrans"
-        | "posttrans"
-        | "package"
-        | "triggerin"
-        | "triggerun"
-        | "triggerpostun"
-        | "filetriggerin"
-        | "filetriggerun"
-        | "filetriggerpostun"
-        | "transfiletriggerin"
-        | "transfiletriggerun"
-        | "transfiletriggerpostun"
-        | "verifyscript"
-        | "clean"
-        | "patchlist"
-        | "sourcelist"
-        | "generate_buildrequires" => Some(false),
-        _ => None,
+    let name = trimmed[1..].split_ascii_whitespace().next().unwrap_or("");
+    if name.eq_ignore_ascii_case("changelog") {
+        return Some(true);
     }
+    let is_section = [
+        "description",
+        "prep",
+        "build",
+        "install",
+        "check",
+        "files",
+        "post",
+        "pre",
+        "preun",
+        "postun",
+        "pretrans",
+        "posttrans",
+        "package",
+        "triggerin",
+        "triggerun",
+        "triggerpostun",
+        "filetriggerin",
+        "filetriggerun",
+        "filetriggerpostun",
+        "transfiletriggerin",
+        "transfiletriggerun",
+        "transfiletriggerpostun",
+        "verifyscript",
+        "clean",
+        "patchlist",
+        "sourcelist",
+        "generate_buildrequires",
+    ]
+    .iter()
+    .any(|section| name.eq_ignore_ascii_case(section));
+    is_section.then_some(false)
 }
 
 /// The spec preamble: every line before the first section
@@ -322,13 +324,15 @@ pub(crate) fn spec_preamble_lines(spec_text: &str) -> Vec<(&str, bool)> {
             break;
         }
         lines.push((line, depth > 0));
-        let trimmed = line.trim_ascii_start().to_ascii_lowercase();
-        let directive = trimmed.split_ascii_whitespace().next().unwrap_or("");
-        match directive {
-            "%if" | "%ifarch" | "%ifnarch" | "%ifos" | "%ifnos" => depth += 1,
-            "%endif" => depth = depth.saturating_sub(1),
-            _ if directive.starts_with("%if(") => depth += 1,
-            _ => {}
+        let directive = line.split_ascii_whitespace().next().unwrap_or("");
+        if ["%if", "%ifarch", "%ifnarch", "%ifos", "%ifnos"]
+            .iter()
+            .any(|candidate| directive.eq_ignore_ascii_case(candidate))
+            || strip_ascii_case_prefix(directive, "%if(").is_some()
+        {
+            depth += 1;
+        } else if directive.eq_ignore_ascii_case("%endif") {
+            depth = depth.saturating_sub(1);
         }
     }
     lines
@@ -351,17 +355,15 @@ pub(crate) enum MacroDuplicatePolicy {
 /// definition reader.
 fn spec_bcond(line: &str) -> Option<(String, bool)> {
     let trimmed = line.trim_ascii_start();
-    let lower = trimmed.to_ascii_lowercase();
     // `%bcond_without` first: it carries `%bcond_with` as a
     // prefix.
-    let (after_keyword, with) = match lower.strip_prefix("%bcond_without") {
+    let (after_keyword, with) = match strip_ascii_case_prefix(trimmed, "%bcond_without") {
         Some(rest) => (rest, false),
-        None => (lower.strip_prefix("%bcond_with")?, true),
+        None => (strip_ascii_case_prefix(trimmed, "%bcond_with")?, true),
     };
     if !after_keyword.is_empty() && !after_keyword.starts_with(|c: char| c.is_ascii_whitespace()) {
         return None;
     }
-    let after_keyword = &trimmed[trimmed.len() - after_keyword.len()..];
     after_keyword
         .split_ascii_whitespace()
         .next()
@@ -372,12 +374,10 @@ fn spec_bcond(line: &str) -> Option<(String, bool)> {
 /// `None` when the line is not one.
 fn spec_bcond_override(line: &str) -> Option<String> {
     let trimmed = line.trim_ascii_start();
-    let lower = trimmed.to_ascii_lowercase();
-    let after_keyword = lower.strip_prefix("%bcond_override_default")?;
+    let after_keyword = strip_ascii_case_prefix(trimmed, "%bcond_override_default")?;
     if !after_keyword.is_empty() && !after_keyword.starts_with(|c: char| c.is_ascii_whitespace()) {
         return None;
     }
-    let after_keyword = &trimmed[trimmed.len() - after_keyword.len()..];
     after_keyword
         .split_ascii_whitespace()
         .next()
@@ -397,11 +397,10 @@ fn spec_bcond_override(line: &str) -> Option<String> {
 /// of a later duplicate silently winning.
 fn spec_tag_macro(line: &str) -> Option<(String, Option<String>)> {
     let trimmed = line.trim_ascii_start();
-    // `to_ascii_lowercase` preserves byte length, so offsets in
-    // the lowercased line are offsets in the original; slicing
-    // the original at a tag length is a char boundary because
-    // the lowercased prefix matched ASCII.
-    let lower = trimmed.to_ascii_lowercase();
+    // The ASCII-casefolded head match the other tag readers
+    // use, without lowercasing the whole line: a non-ASCII
+    // character straddling a tag length cannot match and
+    // must not panic on the boundary.
     for (tag, macro_name) in [
         ("summary:", "summary"),
         ("license:", "license"),
@@ -410,8 +409,8 @@ fn spec_tag_macro(line: &str) -> Option<(String, Option<String>)> {
         ("distribution:", "distribution"),
         ("packager:", "packager"),
     ] {
-        if lower.strip_prefix(tag).is_some() {
-            let value = strip_spec_comment(&trimmed[tag.len()..]).trim_ascii();
+        if let Some(rest) = strip_ascii_case_prefix(trimmed, tag) {
+            let value = strip_spec_comment(rest).trim_ascii();
             return Some((
                 macro_name.to_string(),
                 (!value.is_empty()).then(|| value.to_string()),
@@ -426,12 +425,12 @@ fn spec_tag_macro(line: &str) -> Option<(String, Option<String>)> {
         ("url:", "url"),
         ("buildarch:", "buildarch"),
     ] {
-        if lower.strip_prefix(tag).is_some() {
+        if strip_ascii_case_prefix(trimmed, tag).is_some() {
             return Some((macro_name.to_string(), spec_tag_line(line, tag)));
         }
     }
     for (prefix, macro_prefix) in [("source", "SOURCE"), ("patch", "PATCH")] {
-        let Some(rest) = lower.strip_prefix(prefix) else {
+        let Some(rest) = strip_ascii_case_prefix(trimmed, prefix) else {
             continue;
         };
         let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
@@ -440,8 +439,7 @@ fn spec_tag_macro(line: &str) -> Option<(String, Option<String>)> {
         }
         let number = rest[..digits].trim_start_matches('0');
         let number = if number.is_empty() { "0" } else { number };
-        let tag_len = prefix.len() + digits + 1;
-        let value = spec_value_token(&trimmed[tag_len..]);
+        let value = spec_value_token(&rest[digits + 1..]);
         return Some((
             format!("{macro_prefix}{number}"),
             (!value.is_empty()).then(|| value.to_string()),
@@ -1400,6 +1398,37 @@ pub fn parse_rfc3339_to_epoch(value: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strip_ascii_case_prefix_matches_head_only() {
+        assert_eq!(
+            strip_ascii_case_prefix("VERSION: 1.0", "version:"),
+            Some(" 1.0")
+        );
+        assert_eq!(
+            strip_ascii_case_prefix("Version:1.0", "version:"),
+            Some("1.0")
+        );
+        assert_eq!(strip_ascii_case_prefix("Versions: 1.0", "version:"), None);
+        assert_eq!(strip_ascii_case_prefix("ver", "version:"), None);
+        // A multi-byte head cannot match an ASCII prefix and
+        // must not panic on the boundary.
+        assert_eq!(
+            strip_ascii_case_prefix("\u{e9}version: 1.0", "version:"),
+            None
+        );
+        // Uppercase section/directive spellings match too.
+        assert_eq!(spec_section_header("%CHANGELOG"), Some(true));
+        assert_eq!(spec_section_header("%Description"), Some(false));
+        let lines = spec_preamble_lines("%IF 1\nVersion: 1.0\n%ENDIF\nRelease: 1\n");
+        assert_eq!(
+            lines
+                .iter()
+                .map(|(_, guarded)| *guarded)
+                .collect::<Vec<_>>(),
+            vec![false, true, true, false]
+        );
+    }
 
     #[test]
     fn equal() {
