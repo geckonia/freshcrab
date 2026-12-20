@@ -20,6 +20,12 @@
 //! unproven, so the check errors instead of reporting "no release".
 //! A GitHub draft or prerelease never confirms: only a stable release
 //! names a consumable version.
+//!
+//! A checker is built per package check, and its pages are kept for
+//! that check: confirmation and the publication-date veto scan the
+//! same list, so the second scan reuses the pages the first read.
+//! The request bound for one check is the page cap in total, not
+//! the cap per scan.
 
 use crate::http::{HttpClient, HttpError};
 use crate::validate::{is_gitlab_host, is_gitlab_project, is_owner_repo};
@@ -124,9 +130,11 @@ impl TagFilter {
 /// would read a full page as the last one.
 const UPSTREAM_PAGE_SIZE: usize = 100;
 
-/// The most list pages one upstream check reads. A list still full
-/// at the cap is truncated: the check errors, never reports the
-/// version absent on a prefix of the list.
+/// The most list pages one upstream check reads, across the
+/// confirmation and date scans together: pages are reused within
+/// the check, so this caps the check's forge requests. A list
+/// still full at the cap is truncated: the check errors, never
+/// reports the version absent on a prefix of the list.
 const MAX_UPSTREAM_PAGES: u32 = 10;
 
 /// The page-`page` form of a list URL that already carries
@@ -281,6 +289,10 @@ pub struct GithubReleasesChecker<'a> {
     http: &'a dyn HttpClient,
     /// The repository, as `owner/repo`.
     repo: String,
+    /// Pages read so far in this check, in page order: the
+    /// date scan reuses the confirmation scan's pages instead
+    /// of re-reading the forge.
+    pages: std::cell::RefCell<Vec<Vec<GithubRelease>>>,
 }
 
 impl<'a> GithubReleasesChecker<'a> {
@@ -288,6 +300,7 @@ impl<'a> GithubReleasesChecker<'a> {
         GithubReleasesChecker {
             http,
             repo: repo.to_string(),
+            pages: std::cell::RefCell::new(Vec::new()),
         }
     }
 }
@@ -316,10 +329,18 @@ impl<'a> GithubReleasesChecker<'a> {
         ))
     }
 
-    /// One page of the releases list.
-    fn fetch_page(&self, page: u32) -> Result<Vec<GithubRelease>, HttpError> {
-        let body = self.http.get(&self.releases_url(page)?)?;
-        parse_github_releases(&body)
+    /// Make page `page` (1-based) available in the page cache,
+    /// fetching any missing pages up to it, and return its
+    /// entry count. A page already read in this check is not
+    /// re-read.
+    fn ensure_page(&self, page: u32) -> Result<usize, HttpError> {
+        while (self.pages.borrow().len() as u32) < page {
+            let next = self.pages.borrow().len() as u32 + 1;
+            let body = self.http.get(&self.releases_url(next)?)?;
+            let releases = parse_github_releases(&body)?;
+            self.pages.borrow_mut().push(releases);
+        }
+        Ok(self.pages.borrow()[(page - 1) as usize].len())
     }
 
     /// True when a stable release on any page matches: pages are
@@ -327,9 +348,9 @@ impl<'a> GithubReleasesChecker<'a> {
     /// or the page cap (truncated: an error, never absent).
     fn confirm_with(&self, matcher: impl Fn(&GithubRelease) -> bool) -> Result<bool, HttpError> {
         for page in 1..=MAX_UPSTREAM_PAGES {
-            let releases = self.fetch_page(page)?;
-            let exhausted = releases.len() < UPSTREAM_PAGE_SIZE;
-            if releases
+            let count = self.ensure_page(page)?;
+            let exhausted = count < UPSTREAM_PAGE_SIZE;
+            if self.pages.borrow()[(page - 1) as usize]
                 .iter()
                 .any(|release| release.is_stable() && matcher(release))
             {
@@ -344,36 +365,41 @@ impl<'a> GithubReleasesChecker<'a> {
 
     /// The publication dates of the stable releases matching the
     /// candidate and current matchers, read across pages until
-    /// both are dated or the list is exhausted. A list still full
-    /// at the cap with a date missing is truncated: an error, so
-    /// the caller keeps its string verdict instead of reading a
-    /// prefix as the whole list.
+    /// both versions have matched or the list is exhausted.
+    /// Match presence is tracked apart from the date: a matched
+    /// release with no `published_at` is undated (no verdict),
+    /// not unmatched — the scan stops there instead of paging
+    /// on for a duplicate that could supply a different date.
+    /// A list still full at the cap with a version unmatched is
+    /// truncated: an error, so the caller keeps its string
+    /// verdict instead of reading a prefix as the whole list.
     fn dates_with(
         &self,
         candidate: impl Fn(&GithubRelease) -> bool,
         current: impl Fn(&GithubRelease) -> bool,
     ) -> Result<(Option<String>, Option<String>), HttpError> {
-        let mut candidate_date = None;
-        let mut current_date = None;
+        // Outer None: no match yet. Some(None): matched, undated.
+        let mut candidate_date: Option<Option<String>> = None;
+        let mut current_date: Option<Option<String>> = None;
         for page in 1..=MAX_UPSTREAM_PAGES {
-            let releases = self.fetch_page(page)?;
-            let exhausted = releases.len() < UPSTREAM_PAGE_SIZE;
-            for release in &releases {
+            let count = self.ensure_page(page)?;
+            let exhausted = count < UPSTREAM_PAGE_SIZE;
+            for release in &self.pages.borrow()[(page - 1) as usize] {
                 if !release.is_stable() {
                     continue;
                 }
                 if candidate_date.is_none() && candidate(release) {
-                    candidate_date = release.published_at.clone();
+                    candidate_date = Some(release.published_at.clone());
                 }
                 if current_date.is_none() && current(release) {
-                    current_date = release.published_at.clone();
+                    current_date = Some(release.published_at.clone());
                 }
             }
             if candidate_date.is_some() && current_date.is_some() {
-                return Ok((candidate_date, current_date));
+                return Ok((candidate_date.flatten(), current_date.flatten()));
             }
             if exhausted {
-                return Ok((candidate_date, current_date));
+                return Ok((candidate_date.flatten(), current_date.flatten()));
             }
         }
         Err(truncated_error("release"))
@@ -525,6 +551,10 @@ pub struct GitlabTagsChecker<'a> {
     http: &'a dyn HttpClient,
     host: String,
     project: String,
+    /// Pages read so far in this check, in page order: the
+    /// date scan reuses the confirmation scan's pages instead
+    /// of re-reading the forge.
+    pages: std::cell::RefCell<Vec<Vec<GitlabTag>>>,
 }
 
 impl<'a> GitlabTagsChecker<'a> {
@@ -533,6 +563,7 @@ impl<'a> GitlabTagsChecker<'a> {
             http,
             host: host.to_string(),
             project: project.to_string(),
+            pages: std::cell::RefCell::new(Vec::new()),
         }
     }
 }
@@ -561,10 +592,18 @@ impl<'a> GitlabTagsChecker<'a> {
         ))
     }
 
-    /// One page of the tags list.
-    fn fetch_page(&self, page: u32) -> Result<Vec<GitlabTag>, HttpError> {
-        let body = self.http.get(&self.tags_url(page)?)?;
-        parse_gitlab_tags(&body)
+    /// Make page `page` (1-based) available in the page cache,
+    /// fetching any missing pages up to it, and return its
+    /// entry count. A page already read in this check is not
+    /// re-read.
+    fn ensure_page(&self, page: u32) -> Result<usize, HttpError> {
+        while (self.pages.borrow().len() as u32) < page {
+            let next = self.pages.borrow().len() as u32 + 1;
+            let body = self.http.get(&self.tags_url(next)?)?;
+            let tags = parse_gitlab_tags(&body)?;
+            self.pages.borrow_mut().push(tags);
+        }
+        Ok(self.pages.borrow()[(page - 1) as usize].len())
     }
 
     /// True when a tag on any page matches: pages are read until
@@ -572,9 +611,12 @@ impl<'a> GitlabTagsChecker<'a> {
     /// page cap (truncated: an error, never absent).
     fn confirm_with(&self, matcher: impl Fn(&GitlabTag) -> bool) -> Result<bool, HttpError> {
         for page in 1..=MAX_UPSTREAM_PAGES {
-            let tags = self.fetch_page(page)?;
-            let exhausted = tags.len() < UPSTREAM_PAGE_SIZE;
-            if tags.iter().any(&matcher) {
+            let count = self.ensure_page(page)?;
+            let exhausted = count < UPSTREAM_PAGE_SIZE;
+            if self.pages.borrow()[(page - 1) as usize]
+                .iter()
+                .any(&matcher)
+            {
                 return Ok(true);
             }
             if exhausted {
@@ -585,37 +627,44 @@ impl<'a> GitlabTagsChecker<'a> {
     }
 
     /// The commit dates of the tags matching the candidate and
-    /// current matchers, read across pages until both are dated
-    /// or the list is exhausted. A list still full at the cap
-    /// with a date missing is truncated: an error, so the caller
-    /// keeps its string verdict.
+    /// current matchers, read across pages until both versions
+    /// have matched or the list is exhausted. Match presence is
+    /// tracked apart from the date: a matched tag with no
+    /// `committed_date` is undated (no verdict), not unmatched —
+    /// the scan stops there instead of paging on for a duplicate
+    /// that could supply a different date. A list still full at
+    /// the cap with a version unmatched is truncated: an error,
+    /// so the caller keeps its string verdict.
     fn dates_with(
         &self,
         candidate: impl Fn(&GitlabTag) -> bool,
         current: impl Fn(&GitlabTag) -> bool,
     ) -> Result<(Option<String>, Option<String>), HttpError> {
-        let mut candidate_date = None;
-        let mut current_date = None;
+        // Outer None: no match yet. Some(None): matched, undated.
+        let mut candidate_date: Option<Option<String>> = None;
+        let mut current_date: Option<Option<String>> = None;
         for page in 1..=MAX_UPSTREAM_PAGES {
-            let tags = self.fetch_page(page)?;
-            let exhausted = tags.len() < UPSTREAM_PAGE_SIZE;
-            for tag in &tags {
+            let count = self.ensure_page(page)?;
+            let exhausted = count < UPSTREAM_PAGE_SIZE;
+            for tag in &self.pages.borrow()[(page - 1) as usize] {
+                // Only a matching tag's date is cloned; the
+                // dates of unrelated tags on the page are not.
                 let date = tag
                     .commit
                     .as_ref()
-                    .and_then(|commit| commit.committed_date.clone());
+                    .and_then(|commit| commit.committed_date.as_deref());
                 if candidate_date.is_none() && candidate(tag) {
-                    candidate_date = date.clone();
+                    candidate_date = Some(date.map(str::to_string));
                 }
                 if current_date.is_none() && current(tag) {
-                    current_date = date;
+                    current_date = Some(date.map(str::to_string));
                 }
             }
             if candidate_date.is_some() && current_date.is_some() {
-                return Ok((candidate_date, current_date));
+                return Ok((candidate_date.flatten(), current_date.flatten()));
             }
             if exhausted {
-                return Ok((candidate_date, current_date));
+                return Ok((candidate_date.flatten(), current_date.flatten()));
             }
         }
         Err(truncated_error("tag"))
@@ -1259,5 +1308,274 @@ mod tests {
         let checker = GitlabTagsChecker::new(&http, "gitlab.com", "group/foo");
         assert!(checker.confirm("foo", "2.0").unwrap());
         assert_eq!(http.gets().len(), 2);
+    }
+
+    fn github_page_url(page: u32) -> String {
+        if page == 1 {
+            "https://api.github.com/repos/owner/foo/releases?per_page=100".to_string()
+        } else {
+            format!("https://api.github.com/repos/owner/foo/releases?per_page=100&page={page}")
+        }
+    }
+
+    fn gitlab_page_url(page: u32) -> String {
+        if page == 1 {
+            GITLAB_TAGS_URL.to_string()
+        } else {
+            format!(
+                "https://gitlab.com/api/v4/projects/group%2Ffoo/repository/tags?per_page=100&page={page}"
+            )
+        }
+    }
+
+    fn full_gitlab_page(tag_prefix: &str) -> String {
+        let rows: Vec<String> = (0..100)
+            .map(|i| {
+                format!(
+                    r#"{{"name": "{tag_prefix}{i}.0", "commit": {{"committed_date": "2020-01-01T00:00:00Z"}}}}"#
+                )
+            })
+            .collect();
+        format!("[{}]", rows.join(","))
+    }
+
+    #[test]
+    fn github_confirm_and_date_veto_share_pages() {
+        // One package check confirms, then date-vetoes: both
+        // scans read the same pages, so the second scan reuses
+        // the first instead of re-reading the forge. The bound
+        // for the whole check is the page cap, not twice it.
+        let http = FakeHttpClient::new()
+            .with(&github_page_url(1), &full_github_page("v9."))
+            .with(
+                &github_page_url(2),
+                r#"[
+                    {"tag_name": "v2.0", "published_at": "2009-01-15T00:00:00Z"},
+                    {"tag_name": "v1.9", "published_at": "2021-06-01T00:00:00Z"}
+                ]"#,
+            );
+        let checker = GithubReleasesChecker::new(&http, "owner/foo");
+        assert!(checker.confirm("foo", "2.0").unwrap());
+        assert_eq!(http.gets().len(), 2);
+        assert_eq!(
+            checker.newer_by_date("foo", "2.0", "1.9").unwrap(),
+            Some(false)
+        );
+        assert_eq!(http.gets().len(), 2);
+        assert!(http.gets().len() <= MAX_UPSTREAM_PAGES as usize);
+    }
+
+    #[test]
+    fn github_tagged_confirm_and_date_share_pages_and_skip_prereleases() {
+        // The tagged path: a prerelease on the tracked stream
+        // neither confirms nor dates; the stable release past
+        // page 1 does both, and the date scan reuses the
+        // confirmation pages.
+        let mut rows: Vec<String> = (0..99)
+            .map(|i| format!(r#"{{"tag_name": "rust-v9.{i}.0"}}"#))
+            .collect();
+        rows.push(
+            r#"{"tag_name": "rust-v2.0", "prerelease": true, "published_at": "2025-01-01T00:00:00Z"}"#
+                .to_string(),
+        );
+        let page1 = format!("[{}]", rows.join(","));
+        let http = FakeHttpClient::new()
+            .with(
+                "https://api.github.com/repos/owner/rust/releases?per_page=100",
+                &page1,
+            )
+            .with(
+                "https://api.github.com/repos/owner/rust/releases?per_page=100&page=2",
+                r#"[
+                    {"tag_name": "rust-v2.0", "published_at": "2009-01-15T00:00:00Z"},
+                    {"tag_name": "rust-v1.9", "published_at": "2021-06-01T00:00:00Z"}
+                ]"#,
+            );
+        let checker = GithubReleasesChecker::new(&http, "owner/rust");
+        let filter = TagFilter::Prefix("rust-v".to_string());
+        assert!(checker.confirm_tagged("rust", "2.0", &filter).unwrap());
+        assert_eq!(http.gets().len(), 2);
+        assert_eq!(
+            checker
+                .newer_by_date_tagged("rust", "2.0", "1.9", &filter)
+                .unwrap(),
+            Some(false)
+        );
+        assert_eq!(http.gets().len(), 2);
+    }
+
+    #[test]
+    fn github_full_cap_is_unknown_for_both_scans_within_one_bound() {
+        // Every page full, no match: confirmation is unknown
+        // (an error, never absent), the date scan is unknown
+        // the same way, and together they read the cap once.
+        let mut http = FakeHttpClient::new();
+        for page in 1..=MAX_UPSTREAM_PAGES {
+            http = http.with(&github_page_url(page), &full_github_page("v9."));
+        }
+        let checker = GithubReleasesChecker::new(&http, "owner/foo");
+        assert!(checker.confirm("foo", "2.0").is_err());
+        assert_eq!(http.gets().len(), MAX_UPSTREAM_PAGES as usize);
+        assert!(checker.newer_by_date("foo", "2.0", "1.9").is_err());
+        assert_eq!(http.gets().len(), MAX_UPSTREAM_PAGES as usize);
+    }
+
+    #[test]
+    fn github_short_page_absence_is_shared() {
+        // A short final page proves absence: confirmation
+        // reads false, the date scan finds no dates, and the
+        // pages are read once.
+        let http = FakeHttpClient::new()
+            .with(&github_page_url(1), &full_github_page("v9."))
+            .with(&github_page_url(2), r#"[{"tag_name": "v1.9"}]"#);
+        let checker = GithubReleasesChecker::new(&http, "owner/foo");
+        assert!(!checker.confirm("foo", "2.0").unwrap());
+        assert_eq!(checker.newer_by_date("foo", "2.0", "1.9").unwrap(), None);
+        assert_eq!(http.gets().len(), 2);
+    }
+
+    #[test]
+    fn gitlab_confirm_and_date_veto_share_pages() {
+        let http = FakeHttpClient::new()
+            .with(&gitlab_page_url(1), &full_gitlab_page("v9."))
+            .with(
+                &gitlab_page_url(2),
+                r#"[
+                    {"name": "v2.0", "commit": {"committed_date": "2009-01-15T00:00:00Z"}},
+                    {"name": "v1.9", "commit": {"committed_date": "2021-06-01T00:00:00Z"}}
+                ]"#,
+            );
+        let checker = GitlabTagsChecker::new(&http, "gitlab.com", "group/foo");
+        assert!(checker.confirm("foo", "2.0").unwrap());
+        assert_eq!(http.gets().len(), 2);
+        assert_eq!(
+            checker.newer_by_date("foo", "2.0", "1.9").unwrap(),
+            Some(false)
+        );
+        assert_eq!(http.gets().len(), 2);
+        assert!(http.gets().len() <= MAX_UPSTREAM_PAGES as usize);
+    }
+
+    #[test]
+    fn gitlab_tagged_confirm_and_date_share_pages() {
+        let http = FakeHttpClient::new()
+            .with(&gitlab_page_url(1), &full_gitlab_page("rust-v9."))
+            .with(
+                &gitlab_page_url(2),
+                r#"[
+                    {"name": "rust-v2.0", "commit": {"committed_date": "2009-01-15T00:00:00Z"}},
+                    {"name": "rust-v1.9", "commit": {"committed_date": "2021-06-01T00:00:00Z"}}
+                ]"#,
+            );
+        let checker = GitlabTagsChecker::new(&http, "gitlab.com", "group/foo");
+        let filter = TagFilter::Prefix("rust-v".to_string());
+        assert!(checker.confirm_tagged("foo", "2.0", &filter).unwrap());
+        assert_eq!(http.gets().len(), 2);
+        assert_eq!(
+            checker
+                .newer_by_date_tagged("foo", "2.0", "1.9", &filter)
+                .unwrap(),
+            Some(false)
+        );
+        assert_eq!(http.gets().len(), 2);
+    }
+
+    #[test]
+    fn gitlab_full_cap_and_short_page_bounds() {
+        // Full at the cap: unknown for both scans, cap read
+        // once. Short final page: absence proven, read once.
+        let mut http = FakeHttpClient::new();
+        for page in 1..=MAX_UPSTREAM_PAGES {
+            http = http.with(&gitlab_page_url(page), &full_gitlab_page("v9."));
+        }
+        let checker = GitlabTagsChecker::new(&http, "gitlab.com", "group/foo");
+        assert!(checker.confirm("foo", "2.0").is_err());
+        assert!(checker.newer_by_date("foo", "2.0", "1.9").is_err());
+        assert_eq!(http.gets().len(), MAX_UPSTREAM_PAGES as usize);
+
+        let http = FakeHttpClient::new()
+            .with(&gitlab_page_url(1), &full_gitlab_page("v9."))
+            .with(&gitlab_page_url(2), r#"[{"name": "v1.9"}]"#);
+        let checker = GitlabTagsChecker::new(&http, "gitlab.com", "group/foo");
+        assert!(!checker.confirm("foo", "2.0").unwrap());
+        assert_eq!(checker.newer_by_date("foo", "2.0", "1.9").unwrap(), None);
+        assert_eq!(http.gets().len(), 2);
+    }
+
+    #[test]
+    fn github_undated_match_stops_the_date_scan() {
+        // Both versions match on a full first page, but one
+        // carries no published_at: its date is unknown (None),
+        // not unproven absence — no further page is read, and a
+        // later duplicate cannot supply a different date.
+        let page = |extra: &[&str]| {
+            let mut rows: Vec<String> = (0..100 - extra.len())
+                .map(|i| format!(r#"{{"tag_name": "v9.{i}.0"}}"#))
+                .collect();
+            rows.extend(extra.iter().map(|row| row.to_string()));
+            format!("[{}]", rows.join(","))
+        };
+        // Candidate undated, duplicate dated newer than current.
+        let http = FakeHttpClient::new().with(
+            &github_page_url(1),
+            &page(&[
+                r#"{"tag_name": "v2.0"}"#,
+                r#"{"tag_name": "v2.0", "published_at": "2025-01-15T00:00:00Z"}"#,
+                r#"{"tag_name": "v1.9", "published_at": "2021-06-01T00:00:00Z"}"#,
+            ]),
+        );
+        let checker = GithubReleasesChecker::new(&http, "owner/foo");
+        assert_eq!(checker.newer_by_date("foo", "2.0", "1.9").unwrap(), None);
+        assert_eq!(http.gets().len(), 1);
+        // Current undated, duplicate dated older than candidate.
+        let http = FakeHttpClient::new().with(
+            &github_page_url(1),
+            &page(&[
+                r#"{"tag_name": "v2.0", "published_at": "2025-01-15T00:00:00Z"}"#,
+                r#"{"tag_name": "v1.9"}"#,
+                r#"{"tag_name": "v1.9", "published_at": "2021-06-01T00:00:00Z"}"#,
+            ]),
+        );
+        let checker = GithubReleasesChecker::new(&http, "owner/foo");
+        assert_eq!(checker.newer_by_date("foo", "2.0", "1.9").unwrap(), None);
+        assert_eq!(http.gets().len(), 1);
+    }
+
+    #[test]
+    fn gitlab_undated_match_stops_the_date_scan() {
+        // The GitLab twin: a matching tag with no committed_date
+        // is matched-but-undated — unknown date, no further
+        // page, and a later duplicate cannot supply a date.
+        let page = |extra: &[&str]| {
+            let mut rows: Vec<String> = (0..100 - extra.len())
+                .map(|i| format!(r#"{{"name": "v9.{i}.0"}}"#))
+                .collect();
+            rows.extend(extra.iter().map(|row| row.to_string()));
+            format!("[{}]", rows.join(","))
+        };
+        // Candidate undated, duplicate dated newer than current.
+        let http = FakeHttpClient::new().with(
+            &gitlab_page_url(1),
+            &page(&[
+                r#"{"name": "v2.0", "commit": {}}"#,
+                r#"{"name": "v2.0", "commit": {"committed_date": "2025-01-15T00:00:00Z"}}"#,
+                r#"{"name": "v1.9", "commit": {"committed_date": "2021-06-01T00:00:00Z"}}"#,
+            ]),
+        );
+        let checker = GitlabTagsChecker::new(&http, "gitlab.com", "group/foo");
+        assert_eq!(checker.newer_by_date("foo", "2.0", "1.9").unwrap(), None);
+        assert_eq!(http.gets().len(), 1);
+        // Current undated, duplicate dated older than candidate.
+        let http = FakeHttpClient::new().with(
+            &gitlab_page_url(1),
+            &page(&[
+                r#"{"name": "v2.0", "commit": {"committed_date": "2025-01-15T00:00:00Z"}}"#,
+                r#"{"name": "v1.9"}"#,
+                r#"{"name": "v1.9", "commit": {"committed_date": "2021-06-01T00:00:00Z"}}"#,
+            ]),
+        );
+        let checker = GitlabTagsChecker::new(&http, "gitlab.com", "group/foo");
+        assert_eq!(checker.newer_by_date("foo", "2.0", "1.9").unwrap(), None);
+        assert_eq!(http.gets().len(), 1);
     }
 }
