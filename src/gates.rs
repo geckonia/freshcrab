@@ -16,7 +16,7 @@
 //!
 //! Geectl floor: the gate consumes leaves only the required
 //! geectl carries — the `changelog validate` target args
-//! ([`validate_changelog`]) and the `pull-request submit` leaf
+//! ([`validate_changelog_snapshots`]) and the `pull-request submit` leaf
 //! the pool route files through — so the Cargo requirement is
 //! the floor and cargo refuses anything older. An older geectl
 //! has no
@@ -41,7 +41,7 @@
 //! not a gate check — the patch-mention rule is rule V4
 //! (`patches-mentioned-in-changelog`)
 //! of `geectl changelog validate`, judged by that leaf with target
-//! args (see [`validate_changelog`]) — and `source-binaries` is
+//! args (see [`validate_changelog_snapshots`]) — and `source-binaries` is
 //! covered by the RPM check over the built RPMs: a shipped
 //! prebuilt binary is refused there, which is the stamp's
 //! separable RPM-check sub-record, not a gate check.
@@ -87,10 +87,13 @@ use crate::dry_run::DryRun;
 use crate::factory::parse_spec_version;
 use crate::notify::strip_newlines;
 use crate::queue::{GateBuild, Queue, QueueEntry};
-use geectl::changelog::validate::{ExpectedRefs, Rule, ValidationReport};
+#[cfg(test)]
+use geectl::changelog::validate::ValidationReport;
+use geectl::changelog::validate::{ExpectedRefs, Rule};
 use geectl::changelog::{PackageSnapshot, ValidateOptions};
 use geectl::validators::{ChangelogInputs, ChangelogValidator, EffectivePackage, ValidationCtx};
 use std::collections::BTreeMap;
+#[cfg(test)]
 use std::path::Path;
 
 /// One pre-submit check, by the skill's spelling.
@@ -432,6 +435,7 @@ pub fn record_gate_run(
 /// reimplemented in Rust. An unresolvable
 /// target is UNKNOWN, never targetless-green — the skill's
 /// fail-closed target rule (`notarget`, rc 2).
+#[cfg(test)]
 #[derive(Debug, Clone)]
 pub enum ChangelogTarget {
     /// The resolved target snapshot: the target's files, read
@@ -466,6 +470,7 @@ pub enum ChangelogTarget {
 ///   run NOT-PROVEN, never GREEN: the CLI passes with skips
 ///   noted in its output, but this check does not read an
 ///   unjudged rule as proven.
+#[cfg(test)]
 pub fn validate_changelog(
     local_dir: &Path,
     target: &ChangelogTarget,
@@ -548,6 +553,7 @@ fn fail_reason(findings: &[(String, String)], skipped: &[&str]) -> String {
 }
 
 /// The Fail outcome for a validation report with findings.
+#[cfg(test)]
 fn fail_outcome(report: &ValidationReport, skipped: &[&str]) -> CheckOutcome {
     let findings: Vec<(String, String)> = report
         .findings
@@ -585,7 +591,7 @@ fn snapshot_pairs(snapshot: &PackageSnapshot) -> Vec<(String, String)> {
 /// daemon merges no second run into it and reimplements none of
 /// the scoping.
 ///
-/// The skipped-rule mapping differs from [`validate_changelog`]
+/// The skipped-rule mapping differs from the directory form
 /// only in the whitelist: a report with no findings passes when
 /// the only skipped rule is upstream-releases and the local spec
 /// carries the planned version — the daemon cannot fetch the
@@ -685,43 +691,68 @@ fn local_spec_version(local: &PackageSnapshot) -> Option<String> {
 }
 
 /// Why a pool PR may not open: the skill's refusal set, plus the
-/// no-double-filing refusals.
+/// no-double-filing refusals. No production path constructs one
+/// yet: the daemon evaluates none of the local-worktree guards
+/// and the forge-side refusals need the gateway pull-request
+/// search read (see [`pool_gate_input`]), so the variants are
+/// test-only until that read exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PoolRefusal {
     /// The worktree is dirty.
+    #[cfg(test)]
     DirtyWorktree,
     /// HEAD is detached.
+    #[cfg(test)]
     DetachedHead,
     /// LFS objects are unsmudged.
+    #[cfg(test)]
     UnsmudgedLfs,
     /// The clone lives under /tmp.
+    #[cfg(test)]
     CloneUnderTmp,
     /// HEAD is not on top of `origin/<base>`.
+    #[cfg(test)]
     HeadNotOnBase,
     /// HEAD is stacked on more than one of your open PRs.
+    #[cfg(test)]
     HeadStackedOnMultiplePrs,
     /// The host architecture is one the PR project does not build.
+    #[cfg(test)]
     HostArchNotBuilt,
     /// Someone else already has an open PR on the base.
+    #[cfg(test)]
     OtherOpenPrOnBase,
     /// You already have two open PRs on the base.
+    #[cfg(test)]
     TwoOwnOpenPrs,
 }
 
 impl PoolRefusal {
     /// The refusal, as the gate reports it.
     pub fn as_str(&self) -> &'static str {
+        #[cfg(not(test))]
+        match *self {}
+        #[cfg(test)]
         match self {
+            #[cfg(test)]
             PoolRefusal::DirtyWorktree => "dirty worktree",
+            #[cfg(test)]
             PoolRefusal::DetachedHead => "detached HEAD",
+            #[cfg(test)]
             PoolRefusal::UnsmudgedLfs => "unsmudged LFS",
+            #[cfg(test)]
             PoolRefusal::CloneUnderTmp => "clone under /tmp",
+            #[cfg(test)]
             PoolRefusal::HeadNotOnBase => "HEAD not on top of origin/<base>",
+            #[cfg(test)]
             PoolRefusal::HeadStackedOnMultiplePrs => {
                 "HEAD stacked on more than one of your open PRs"
             }
+            #[cfg(test)]
             PoolRefusal::HostArchNotBuilt => "host arch the PR project does not build",
+            #[cfg(test)]
             PoolRefusal::OtherOpenPrOnBase => "someone else's open PR on the base",
+            #[cfg(test)]
             PoolRefusal::TwoOwnOpenPrs => "two of your open PRs on the base",
         }
     }
@@ -765,6 +796,7 @@ pub struct PoolGateInput {
 impl PoolGateInput {
     /// The stamp key this route is bound to: [`pool_stamp_key`]
     /// over this input's tree and base.
+    #[cfg(test)]
     pub fn stamp_key(&self) -> String {
         pool_stamp_key(&self.tree, &self.base)
     }
@@ -814,7 +846,7 @@ pub fn pool_stamp_key(tree: &str, base: &str) -> String {
 /// halves, so no verdict can be read from a stamp for it. A refusal
 /// from the refusal set blocks the route outright. The build and
 /// review verdicts are the ones stored under the input's
-/// [`PoolGateInput::stamp_key`] in the pool-stamp store (see
+/// [`pool_stamp_key`] in the pool-stamp store (see
 /// [`pool_gate_input`]); this function only routes on them.
 pub fn pool_route(input: &PoolGateInput) -> PoolRoute {
     if !input.refusals.is_empty() {
@@ -883,7 +915,7 @@ pub fn record_pool_stamp_from_gate(
 /// Derive the exact-tree pool-gate input from the pool-stamp
 /// record for this tree and base: the tree is the gate stamp's
 /// tree key, the build and review verdicts are the ones stored
-/// under [`PoolGateInput::stamp_key`]. None when the entry
+/// under [`pool_stamp_key`]. None when the entry
 /// carries no gate stamp, or when the store holds no pool stamp
 /// for the key: no record means no proof for this tree and base,
 /// so the route cannot be read from it. The worker binds the
@@ -2162,6 +2194,41 @@ mod tests {
                 review_pass: true
             }
         );
+    }
+
+    #[test]
+    fn pool_refusal_strings_are_pinned() {
+        // The refusal strings are what the gate reports to a
+        // human; pin every one so a reword is a deliberate edit.
+        let cases = [
+            (PoolRefusal::DirtyWorktree, "dirty worktree"),
+            (PoolRefusal::DetachedHead, "detached HEAD"),
+            (PoolRefusal::UnsmudgedLfs, "unsmudged LFS"),
+            (PoolRefusal::CloneUnderTmp, "clone under /tmp"),
+            (
+                PoolRefusal::HeadNotOnBase,
+                "HEAD not on top of origin/<base>",
+            ),
+            (
+                PoolRefusal::HeadStackedOnMultiplePrs,
+                "HEAD stacked on more than one of your open PRs",
+            ),
+            (
+                PoolRefusal::HostArchNotBuilt,
+                "host arch the PR project does not build",
+            ),
+            (
+                PoolRefusal::OtherOpenPrOnBase,
+                "someone else's open PR on the base",
+            ),
+            (
+                PoolRefusal::TwoOwnOpenPrs,
+                "two of your open PRs on the base",
+            ),
+        ];
+        for (refusal, text) in cases {
+            assert_eq!(refusal.as_str(), text);
+        }
     }
 
     #[test]

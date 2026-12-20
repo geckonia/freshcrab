@@ -40,7 +40,7 @@ use crate::sources::ForgeKind;
 use crate::target::{MaintenanceRoute, Target};
 use crate::version::{compare_evr, is_newer};
 pub(crate) mod checks;
-use crate::waits::WaitState;
+pub use crate::waits::WaitState;
 use crate::worker::{OcrSummary, OcrVerdict, OcrVerdictKind};
 use checks::{Check, Outcome};
 use fs2::FileExt;

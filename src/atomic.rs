@@ -26,6 +26,7 @@ use fs2::FileExt;
 /// directory the landed file carries that mode in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ModePolicy {
+    #[cfg(test)]
     Preserve,
     Private,
 }
@@ -228,12 +229,13 @@ thread_local! {
 /// Reporting failure after the write landed made the config writer
 /// exit 1 on a written config and the queue save discard
 /// notifications for a landed save.
+#[cfg(test)]
 pub fn atomic_write(path: &Path, text: &str) -> Result<(), String> {
     let tmp = write_tmp_file(path, text, ModePolicy::Preserve)?;
     rename_tmp_file(&tmp, path).map(|_| ())
 }
 
-/// [`atomic_write`] for daemon state: the landed file is always
+/// Atomic write for daemon state: the landed file is always
 /// `0600` on Unix, tightening a state file an older
 /// umask-default write left wider — on write: a state file no
 /// save has rewritten yet keeps its legacy mode until the next

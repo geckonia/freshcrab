@@ -13517,6 +13517,7 @@ impl ActionBudget {
     }
 
     /// A budget for tests: the default limits, no pacing delay.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn for_tests() -> Self {
         Self::from_config_with_delay(&Config::default(), 0)
     }
@@ -13526,6 +13527,7 @@ impl ActionBudget {
     /// budget lets a test pin whether a dry-run plan spends — a
     /// spending plan exhausts it, a free one leaves room for the
     /// next action.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn for_tests_with_run_limit(per_run_limit: usize) -> Self {
         let mut budget = Self::for_tests();
         budget.per_run_limit = Some(per_run_limit);
