@@ -486,9 +486,10 @@ pub trait ObsGateway {
     /// pull request, the Gitea arm's equivalent of `source_files`.
     /// The tree key hashes them like the OBS md5s — the two never
     /// mix (one arm, one branch), and the blob SHA is the content
-    /// identity either way. A truncated tree listing fails: a cut
-    /// listing would stamp a tree that omits files. Needs the Gitea
-    /// arm; without one it fails closed.
+    /// identity either way. The listing is read complete through
+    /// geectl's paged tree read: a cut or inconsistent listing
+    /// fails instead of stamping a tree that omits files. Needs
+    /// the Gitea arm; without one it fails closed.
     fn gitea_branch_files(
         &self,
         owner: &str,
@@ -1684,13 +1685,7 @@ impl ObsGateway for GeectlObsGateway<'_> {
                 return Err(missing_gitea_arm());
             };
             let head = gitea.branch_head(owner, repo, branch)?;
-            let tree = gitea.repo_tree(owner, repo, &head, true)?;
-            if tree.truncated {
-                return Err(GeectlError::new(
-                    ErrorKind::ServerError,
-                    format!("Gitea tree listing for {owner}/{repo}@{branch} is truncated"),
-                ));
-            }
+            let tree = gitea.repo_tree_complete(owner, repo, &head, true)?;
             Ok(tree
                 .entries
                 .into_iter()
@@ -2603,6 +2598,58 @@ mod tests {
         assert_eq!(
             gateway.for_instance("suse").unwrap().gitea_login().unwrap(),
             "scarabeus_iv"
+        );
+    }
+
+    #[test]
+    fn gitea_branch_files_reads_a_paged_tree_complete() {
+        // Page one is truncated with one of two entries; the
+        // complete read follows the page and stamps both files,
+        // where the page-one read refused the cut listing.
+        let sha = "d0c6c7f90b3073d4768ae8eebb4fb2431e467c4173b0540ff17b29443bede98d";
+        let blob = "e9d88efa9ba08b057d39be1afbb3a08e1f0d448fc2ea79c000cd8f1e8a972afd";
+        let http = FakeHttpClient::new()
+            .with(
+                "https://src.opensuse.org/api/v1/repos/pool/foo/branches/factory",
+                &format!(
+                    r#"{{"name": "factory", "commit": {{"id": "{sha}"}}, "protected": false}}"#
+                ),
+            )
+            .with(
+                &format!(
+                    "https://src.opensuse.org/api/v1/repos/pool/foo/git/trees/{sha}?recursive=1"
+                ),
+                &format!(
+                    r#"{{"sha": "{sha}", "tree": [{{"path": "foo.spec", "mode": "100644", "type": "blob", "size": 1, "sha": "{blob}"}}], "truncated": true, "total_count": 2}}"#
+                ),
+            )
+            .with(
+                &format!(
+                    "https://src.opensuse.org/api/v1/repos/pool/foo/git/trees/{sha}?recursive=1&page=2"
+                ),
+                &format!(
+                    r#"{{"sha": "{sha}", "tree": [{{"path": "foo.changes", "mode": "100644", "type": "blob", "size": 1, "sha": "{blob}"}}], "truncated": false, "total_count": 2}}"#
+                ),
+            );
+        let obs = crate::test_support::test_obs_client(&http);
+        let gitea = GiteaClient::with_base(
+            &http,
+            "https://src.opensuse.org",
+            geectl::auth::Credentials::Bearer {
+                token: "token".to_string(),
+            },
+        )
+        .expect("gitea client");
+        let gateway = GeectlObsGateway::new(&obs).with_gitea(&gitea);
+        let files = gateway
+            .gitea_branch_files("pool", "foo", "factory")
+            .unwrap();
+        assert_eq!(
+            files,
+            BTreeMap::from([
+                ("foo.changes".to_string(), blob.to_string()),
+                ("foo.spec".to_string(), blob.to_string()),
+            ])
         );
     }
 
