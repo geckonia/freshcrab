@@ -454,6 +454,21 @@ pub fn canonical_peer_ip(peer: Option<SocketAddr>) -> Option<IpAddr> {
     })
 }
 
+/// One auth audit line: the canonical peer and the outcome,
+/// never anything the caller presented — no username (it is
+/// attacker-chosen text), password, token, or session id.
+/// Credential failures and lockouts log through here at the
+/// check itself, so the login form, the Basic exchange,
+/// per-request Basic, and logout all audit alike; a success
+/// logs at the session mint instead, so per-request Basic
+/// does not log every read.
+pub fn auth_audit_line(peer: Option<SocketAddr>, outcome: &str) -> String {
+    let peer = canonical_peer_ip(peer)
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+    format!("freshcrab-ui: auth {outcome} from {peer}")
+}
+
 /// Per-IP plus global login failure limiting. The peer is
 /// the socket peer; no forwarded-for header is trusted, so
 /// behind a same-host proxy every client shares the proxy's
@@ -556,6 +571,7 @@ impl AuthState {
         now: Instant,
     ) -> Result<(), VerifyError> {
         if let Some(retry) = self.limiter.locked_for(peer, now) {
+            eprintln!("{}", auth_audit_line(peer, "credential check locked"));
             return Err(VerifyError::Locked(retry));
         }
         let user_ok = constant_time_eq(user.as_bytes(), self.config.user.as_bytes());
@@ -567,6 +583,7 @@ impl AuthState {
             Ok(())
         } else {
             self.limiter.record_failure(peer, now);
+            eprintln!("{}", auth_audit_line(peer, "credential failure"));
             Err(VerifyError::Invalid)
         }
     }
@@ -580,9 +597,14 @@ impl AuthState {
         now: Instant,
     ) -> Option<Duration> {
         if let Some(retry) = self.limiter.locked_for(peer, now) {
+            eprintln!("{}", auth_audit_line(peer, "credential check locked"));
             return Some(retry);
         }
         self.limiter.record_failure(peer, now);
+        eprintln!(
+            "{}",
+            auth_audit_line(peer, "credential failure (unparsable)")
+        );
         None
     }
 
@@ -1027,6 +1049,29 @@ mod tests {
             state
                 .session_csrf(&ids[MAX_SESSIONS_PER_PEER], now)
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn auth_audit_line_names_peer_and_outcome_only() {
+        // The audit line carries the canonical peer and the
+        // outcome, nothing the caller presented: no username,
+        // password, token, or session id can ride it, and a
+        // mapped peer names the same bucket it was counted in.
+        assert_eq!(
+            auth_audit_line(peer("192.0.2.1"), "credential failure"),
+            "freshcrab-ui: auth credential failure from 192.0.2.1"
+        );
+        assert_eq!(
+            auth_audit_line(
+                Some("[::ffff:192.0.2.1]:12345".parse().unwrap()),
+                "login success"
+            ),
+            "freshcrab-ui: auth login success from 192.0.2.1"
+        );
+        assert_eq!(
+            auth_audit_line(None, "credential check locked"),
+            "freshcrab-ui: auth credential check locked from unknown"
         );
     }
 
