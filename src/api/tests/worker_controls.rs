@@ -186,6 +186,7 @@ fn worker_controls_require_unique_object_fields() {
         let before = std::fs::read(&path).unwrap();
         for invalid in [
             format!(r#"{{"package":"{package}",{}"#, &json[1..]),
+            format!(r#"{{"bogus":1,{}"#, &json[1..]),
             array.to_string(),
         ] {
             let request = post_decide(route, &invalid);

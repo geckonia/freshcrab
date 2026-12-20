@@ -82,9 +82,9 @@ use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode
 use serde::{Deserialize, Serialize};
 
 use crate::api_dto::{
-    API_VERSION, BudgetDto, ComparisonViewDto, ConfigViewDto, DecisionViewDto,
-    EfficiencyMetricsDto, EntryViewDto, GeectlMetricsDto, InstancesDto, OcrViewDto, SnapshotDto,
-    StateDto, ToolMetricsDto,
+    API_VERSION, BudgetDto, ComparisonViewDto, ConfigViewDto, DecideRequest, DecisionViewDto,
+    EfficiencyMetricsDto, EntryViewDto, GeectlMetricsDto, InstancesDto, OcrViewDto,
+    PriorityRequest, ReviewDecideRequest, SnapshotDto, StateDto, ToolMetricsDto,
 };
 mod update_check;
 use crate::config::{Config, Priority, load_config, set_priority_override, valid_override_handle};
@@ -1781,15 +1781,28 @@ pub fn mutation_edge_authorized(remote: Option<SocketAddr>, authorization: Optio
     remote.is_some_and(|addr| addr.ip().is_loopback()) || bearer_token(authorization).is_some()
 }
 
+/// Parse one mutation body as its strict request struct — the
+/// one parser every mutation handler (priority, decide,
+/// review-decide, scope, update-check, worker-control) uses:
+/// unknown and duplicate fields refuse (`deny_unknown_fields`
+/// on the request structs, duplicate rejection in struct
+/// deserialization) instead of dropping or last-wins through
+/// a `Value` parse. Struct deserialization also accepts
+/// positional arrays; the wire shape is an object.
+fn parse_mutation_body<T: serde::de::DeserializeOwned>(body: &[u8]) -> Option<T> {
+    if !body.trim_ascii_start().starts_with(b"{") {
+        return None;
+    }
+    serde_json::from_slice(body).ok()
+}
+
 /// Parse the priority body: `{"handle": ..., "priority": ...}`
-/// with both fields present strings. Anything else — malformed
-/// JSON, missing or mistyped fields — is a 400, never a guess.
+/// with both fields present strings and no other field.
+/// Anything else — malformed JSON, missing, mistyped,
+/// unknown or duplicate fields — is a 400, never a guess.
 fn parse_priority_body(body: &[u8]) -> Option<(String, String)> {
-    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
-    let object = value.as_object()?;
-    let handle = object.get("handle")?.as_str()?.to_string();
-    let priority = object.get("priority")?.as_str()?.to_string();
-    Some((handle, priority))
+    let request: PriorityRequest = parse_mutation_body(body)?;
+    Some((request.handle, request.priority))
 }
 
 /// Whether a `Content-Type` header value names JSON: the media
@@ -1953,18 +1966,21 @@ fn handle_priority(
     Response::json(&body)
 }
 
-/// One required body field: a present non-empty string.
+/// One required body field: a non-empty string.
 /// Whitespace-only is empty: a decision with no text in it
 /// records nothing.
-fn required_body_field(
-    object: &serde_json::Map<String, serde_json::Value>,
-    key: &str,
-) -> Option<String> {
-    object
-        .get(key)
-        .and_then(|value| value.as_str())
-        .filter(|value| !value.trim().is_empty())
-        .map(str::to_string)
+fn required_body_field(value: &str) -> Option<String> {
+    (!value.trim().is_empty()).then(|| value.to_string())
+}
+
+/// One optional body field that, when presented, must be a
+/// non-empty string: presented-but-empty is malformed, never
+/// the absent field.
+fn optional_required_body_field(value: Option<String>) -> Option<Option<String>> {
+    match value {
+        None => Some(None),
+        Some(value) => required_body_field(&value).map(Some),
+    }
 }
 
 /// The opaque per-question revision binding an
@@ -2069,28 +2085,19 @@ struct DecideBody {
 /// non-empty strings; both bindings or neither is malformed;
 /// the optional pair travels together (one without the other
 /// is malformed, like the CLI's refusal), and a
-/// present-but-mistyped optional field is malformed too. A
-/// presented `fingerprint_hash` is malformed whatever its
-/// value: it is not a binding this endpoint honors, so
-/// dropping it would record the decision under a different
-/// binding than the one presented. Anything else —
-/// malformed JSON, a missing or mistyped required field —
-/// is a 400, never a guess.
+/// present-but-null or mistyped optional field is malformed
+/// too. Unknown fields — a presented `fingerprint_hash`
+/// whatever its value included: it is not a binding this
+/// endpoint honors, so dropping it would record the decision
+/// under a different binding than the one presented — and
+/// duplicate fields refuse in the strict struct parse.
+/// Anything else — malformed JSON, a missing or mistyped
+/// required field — is a 400, never a guess.
 fn parse_decide_body(body: &[u8]) -> Option<DecideBody> {
-    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
-    let object = value.as_object()?;
-    if object.contains_key("fingerprint_hash") {
-        return None;
-    }
-    let package = required_body_field(object, "package")?;
-    let fingerprint = match object.get("fingerprint") {
-        None => None,
-        Some(_) => Some(required_body_field(object, "fingerprint")?),
-    };
-    let decision_revision = match object.get("decision_revision") {
-        None => None,
-        Some(_) => Some(required_body_field(object, "decision_revision")?),
-    };
+    let request: DecideRequest = parse_mutation_body(body)?;
+    let package = required_body_field(&request.package)?;
+    let fingerprint = optional_required_body_field(request.fingerprint)?;
+    let decision_revision = optional_required_body_field(request.decision_revision)?;
     let binding = match (fingerprint, decision_revision) {
         (Some(fingerprint), None) => DecideBinding::Fingerprint(fingerprint),
         (None, Some(revision)) => DecideBinding::DecisionRevision(revision),
@@ -2101,23 +2108,14 @@ fn parse_decide_body(body: &[u8]) -> Option<DecideBody> {
     // required non-empty field. A revision-bound decide must name
     // it: the revision alone does not say which instance's entry
     // was viewed.
-    let instance = match object.get("instance") {
-        None => None,
-        Some(value) => Some(value.as_str()?.to_string()),
-    };
+    let instance = request.instance;
     if matches!(binding, DecideBinding::DecisionRevision(_)) && instance.is_none() {
         return None;
     }
-    let decision = required_body_field(object, "decision")?;
-    let decided_by = required_body_field(object, "decided_by")?;
-    let optional = |key: &str| -> Option<Option<String>> {
-        match object.get(key) {
-            None => Some(None),
-            Some(value) => value.as_str().map(|text| Some(text.to_string())),
-        }
-    };
-    let review_event_id = optional("review_event_id")?;
-    let snapshot_hash = optional("snapshot_hash")?;
+    let decision = required_body_field(&request.decision)?;
+    let decided_by = required_body_field(&request.decided_by)?;
+    let review_event_id = request.review_event_id;
+    let snapshot_hash = request.snapshot_hash;
     if review_event_id.is_some() != snapshot_hash.is_some() {
         return None;
     }
@@ -2392,26 +2390,21 @@ fn handle_decide(
 /// "decision", "decision_revision"?}` with the first three
 /// present non-empty strings. The revision is the
 /// interactive-review binding; absent keeps the CLI-shaped
-/// direct decide. A presented `fingerprint_hash` is
-/// malformed whatever its value: it is not a binding this
-/// endpoint honors, so dropping it would record a terminal
-/// decision without the binding the caller presented.
-/// Anything else — malformed JSON, missing or mistyped
-/// fields — is a 400, never a guess.
+/// direct decide, presented-but-empty or null is malformed.
+/// Unknown fields — a presented `fingerprint_hash` whatever
+/// its value included: it is not a binding this endpoint
+/// honors, so dropping it would record a terminal decision
+/// without the binding the caller presented — and duplicate
+/// fields refuse in the strict struct parse. Anything else —
+/// malformed JSON, missing or mistyped fields — is a 400,
+/// never a guess.
 fn parse_review_decide_body(body: &[u8]) -> Option<(String, String, String, Option<String>)> {
-    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
-    let object = value.as_object()?;
-    if object.contains_key("fingerprint_hash") {
-        return None;
-    }
-    let revision = match object.get("decision_revision") {
-        None => None,
-        Some(_) => Some(required_body_field(object, "decision_revision")?),
-    };
+    let request: ReviewDecideRequest = parse_mutation_body(body)?;
+    let revision = optional_required_body_field(request.decision_revision)?;
     Some((
-        required_body_field(object, "instance")?,
-        required_body_field(object, "reference")?,
-        required_body_field(object, "decision")?,
+        required_body_field(&request.instance)?,
+        required_body_field(&request.reference)?,
+        required_body_field(&request.decision)?,
         revision,
     ))
 }
@@ -7596,6 +7589,153 @@ mod tests {
     }
 
     #[test]
+    fn decide_bodies_reject_unknown_and_duplicate_fields() {
+        // Strict struct parsing, like scope/update-check/
+        // worker-control: an unknown field refuses instead of
+        // dropping (an unknown binding name beside a valid
+        // binding must not record under a different binding
+        // than the one presented, and alone must not record
+        // unbound), and a duplicate key refuses instead of
+        // last-wins. A present-but-null optional stays
+        // malformed — never the absent field — and the wire
+        // shape is an object, never a positional array.
+        let (queue, _dir, _path) = decide_test_queue();
+        let revision = {
+            let mut locked = queue.lock().unwrap();
+            let mut records = ReviewQueue::new(&mut locked);
+            assert!(records.escalate(
+                "default",
+                "obs:9",
+                "needs a human",
+                Some("ship it?"),
+                "fp-1",
+            ));
+            records.save(&DryRun::new(false)).unwrap();
+            review_decision_revision(locked.find_review("default", "obs:9").unwrap()).unwrap()
+        };
+        let updater_revision = {
+            let locked = queue.lock().unwrap();
+            decision_revision_of(locked.find("esc-pkg").unwrap()).unwrap()
+        };
+        for (path, body) in [
+            // Unknown binding names beside a valid binding.
+            (
+                "/api/decide",
+                r#"{"package":"esc-pkg","fingerprint":"build:why?","revision":"abc","decision":"retry","decided_by":"tom"}"#
+                    .to_string(),
+            ),
+            (
+                "/api/decide",
+                format!(
+                    r#"{{"package":"esc-pkg","instance":"","decision_revision":"{updater_revision}","fingerprintHash":"abc","decision":"retry","decided_by":"tom"}}"#
+                ),
+            ),
+            (
+                "/api/decide",
+                r#"{"package":"esc-pkg","binding":"build:why?","decision":"retry","decided_by":"tom"}"#
+                    .to_string(),
+            ),
+            (
+                "/api/review-decide",
+                format!(
+                    r#"{{"instance":"default","reference":"obs:9","decision":"approved","decision_revision":"{revision}","revision":"abc"}}"#
+                ),
+            ),
+            (
+                "/api/review-decide",
+                r#"{"instance":"default","reference":"obs:9","decision":"approved","revision":"abc"}"#
+                    .to_string(),
+            ),
+            (
+                "/api/review-decide",
+                r#"{"instance":"default","reference":"obs:9","decision":"approved","bogus":1}"#
+                    .to_string(),
+            ),
+            // Duplicate keys: decision, instance, revision.
+            (
+                "/api/decide",
+                r#"{"package":"esc-pkg","fingerprint":"build:why?","decision":"decline","decision":"retry","decided_by":"tom"}"#
+                    .to_string(),
+            ),
+            (
+                "/api/decide",
+                format!(
+                    r#"{{"package":"esc-pkg","instance":"","instance":"","decision_revision":"{updater_revision}","decision":"retry","decided_by":"tom"}}"#
+                ),
+            ),
+            (
+                "/api/decide",
+                format!(
+                    r#"{{"package":"esc-pkg","instance":"","decision_revision":"{updater_revision}","decision_revision":"{updater_revision}","decision":"retry","decided_by":"tom"}}"#
+                ),
+            ),
+            (
+                "/api/review-decide",
+                r#"{"instance":"default","reference":"obs:9","decision":"declined","decision":"approved"}"#
+                    .to_string(),
+            ),
+            (
+                "/api/review-decide",
+                r#"{"instance":"other","instance":"default","reference":"obs:9","decision":"approved"}"#
+                    .to_string(),
+            ),
+            (
+                "/api/review-decide",
+                format!(
+                    r#"{{"instance":"default","reference":"obs:9","decision":"approved","decision_revision":"{revision}","decision_revision":"{revision}"}}"#
+                ),
+            ),
+            // Present-but-null optionals are malformed, never
+            // absent: a null fingerprint beside a revision, a
+            // null instance, and null evidence must not parse
+            // as the field simply not being presented.
+            (
+                "/api/decide",
+                format!(
+                    r#"{{"package":"esc-pkg","instance":"","fingerprint":null,"decision_revision":"{updater_revision}","decision":"retry","decided_by":"tom"}}"#
+                ),
+            ),
+            (
+                "/api/decide",
+                r#"{"package":"esc-pkg","instance":null,"fingerprint":"build:why?","decision":"retry","decided_by":"tom"}"#
+                    .to_string(),
+            ),
+            (
+                "/api/decide",
+                r#"{"package":"esc-pkg","fingerprint":"build:why?","decision":"retry","decided_by":"tom","review_event_id":null,"snapshot_hash":null}"#
+                    .to_string(),
+            ),
+            // Positional arrays are not the wire shape.
+            (
+                "/api/decide",
+                r#"["esc-pkg","","build:why?",null,"retry","tom",null,null]"#.to_string(),
+            ),
+            (
+                "/api/review-decide",
+                r#"["default","obs:9","approved",null]"#.to_string(),
+            ),
+        ] {
+            let response = route_decide_test(
+                &post_decide(path, &body),
+                &queue,
+                &live_config(),
+                None,
+                Some(loopback_addr()),
+            );
+            assert_eq!(response.status, 400, "{path} {body}: {}", response.body);
+            let parsed: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+            assert_eq!(parsed["error"], "bad request", "{path} {body}");
+        }
+        let locked = queue.lock().unwrap();
+        let entry = locked.find("esc-pkg").unwrap();
+        assert_eq!(entry.status, "escalated");
+        assert!(entry.handoff_decision.is_none());
+        let record = locked.find_review("default", "obs:9").unwrap();
+        assert_eq!(record.status, "escalated");
+        assert!(record.human_decision.is_none());
+    }
+
+    #[test]
     fn decide_by_revision_never_routes_to_graduation() {
         // An escalated handoff whose step and unknown spell the
         // graduation fingerprint: the revision form answers the
@@ -9703,6 +9843,17 @@ mod tests {
             r#"{"handle":"my pkg","priority":"security"}"#,
             r#"{"handle":"","priority":"security"}"#,
             r#"{"handle":42,"priority":"security"}"#,
+            // Unknown fields refuse, never drop: a presented
+            // field this endpoint does not honor must not be
+            // silently ignored beside a valid body.
+            r#"{"handle":"alpha","priority":"security","bogus":1}"#,
+            r#"{"handle":"alpha","priority":"security","fingerprint_hash":"abc"}"#,
+            // Duplicate keys refuse, never last-wins.
+            r#"{"handle":"alpha","priority":"routine","priority":"security"}"#,
+            r#"{"handle":"beta","handle":"alpha","priority":"security"}"#,
+            // The wire shape is an object, never a positional
+            // array struct deserialization would accept.
+            r#"["alpha","security"]"#,
         ] {
             let (response, _text, _dir) =
                 post_priority_on_temp_config(body, "", Some(loopback_addr()));
