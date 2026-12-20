@@ -1269,8 +1269,10 @@ deployment, the daemon bearer token server-side (see Auth).
   whose viewed entry no longer resolves (gone, no longer
   escalated, or the handoff replaced — the revision is the
   opaque per-question token minted with the handoff, so a
-  replacement question carries a new one) is 400
-  `stale decision`, so the form can say the question changed
+  replacement question carries a new one) is 409
+  `stale decision` (with `kind: "stale_decision"` in the error
+  body, which the form branches on), so the form can say the
+  question changed
   instead of implying the decision was rejected; a decision
   the recorders refuse is a plain 400. A decide that
   arrives while a cycle holds the queue lock is 503, retry after

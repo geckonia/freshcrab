@@ -1545,7 +1545,7 @@ var mutationSection = document.currentScript && document.currentScript.closest("
           result.textContent = "The daemon answered without confirming the decision was recorded; reload the page to check.";
           return;
         }
-        if (data && data.error === "stale decision") {
+        if (data && (data.kind === "stale_decision" || data.error === "stale decision")) {
           result.textContent = "Stale question: this escalation changed since this page loaded; the decision was not recorded. Reload the page to see the current question.";
           return;
         }
