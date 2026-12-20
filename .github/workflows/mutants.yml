@@ -1,0 +1,124 @@
+# Mutation testing, weekly and non-gating.
+#
+# Shared shape: geckonia/shared-ci-actions templates/mutants.yml.
+# Budget: 8 shards at max-parallel 2, at most 12 mutants a shard
+# and a 45-minute shard budget inside the 60-minute job timeout:
+# at most 96 mutants a week, holding two of the organisation's
+# 20 hosted runners. The files input names one rotating slice
+# sized to that budget; rotate it as slices go green. A scope
+# over the cap fails before running, with the cap named.
+# freshcrab runs Wednesday 02:29 UTC in the organisation
+# stagger (one repository a night, Sunday free), so scheduled
+# mutants runs never stack across repositories.
+# setup-rust owns the cargo cache, so mutants sets cache false:
+# one cache per job, saves on main only.
+# The report job maintains one tracking issue on scheduled runs.
+
+name: mutants
+
+on:
+  schedule:
+    - cron: "29 2 * * 3"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  mutants:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: geckonia/shared-ci-actions/setup-rust@e508f76fe0cef4f561fbcf41616808a2924e00bb # main
+        with:
+          toolchain: stable
+      - id: mutants
+        uses: geckonia/shared-ci-actions/mutants@e508f76fe0cef4f561fbcf41616808a2924e00bb # main
+        with:
+          shard: ${{ matrix.shard }}
+          shards: "8"
+          max-shards: "8"
+          max-mutants: "12"
+          budget-minutes: "45"
+          cache: "false"
+          files: |
+            src/validate.rs
+      - name: Write shard counts
+        if: always()
+        env:
+          SHARD: ${{ matrix.shard }}
+          CAUGHT: ${{ steps.mutants.outputs.caught }}
+          MISSED: ${{ steps.mutants.outputs.missed }}
+          TIMEOUT: ${{ steps.mutants.outputs.timeout }}
+          UNVIABLE: ${{ steps.mutants.outputs.unviable }}
+          RESULT: ${{ steps.mutants.outputs.result }}
+        run: |
+          printf 'caught=%s\nmissed=%s\ntimeout=%s\nunviable=%s\nresult=%s\n' \
+            "$CAUGHT" "$MISSED" "$TIMEOUT" "$UNVIABLE" "$RESULT" \
+            >"mutants-counts-$SHARD.txt"
+      - name: Upload shard counts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mutants-counts-${{ matrix.shard }}
+          path: mutants-counts-${{ matrix.shard }}.txt
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+      - name: Archive mutants.out
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mutants-out-${{ matrix.shard }}
+          path: mutants.out
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 7
+
+  report:
+    if: always() && github.event_name == 'schedule'
+    needs: mutants
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: geckonia/shared-ci-actions
+          ref: e508f76fe0cef4f561fbcf41616808a2924e00bb # main
+          path: .shared-ci-actions
+          persist-credentials: false
+      - name: Download shard counts
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: mutants-counts-*
+          path: mutants-counts
+          merge-multiple: true
+      - name: Report scheduled mutants result
+        env:
+          MUTANTS_REPORT_EVENT: ${{ github.event_name }}
+          MUTANTS_REPORT_NEEDS_RESULT: ${{ needs.mutants.result }}
+          MUTANTS_REPORT_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          MUTANTS_REPORT_RUN_ATTEMPT: ${{ github.run_attempt }}
+          MUTANTS_REPORT_REPOSITORY: ${{ github.repository }}
+          MUTANTS_REPORT_COUNTS_DIR: mutants-counts
+          MUTANTS_REPORT_EXPECTED_SHARDS: "8"
+          GH_TOKEN: ${{ github.token }}
+        run: bash .shared-ci-actions/mutants/report.sh
