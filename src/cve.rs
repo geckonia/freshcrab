@@ -24,9 +24,10 @@ pub use geectl::obs::CveId;
 /// The primary check: does the changelog text reference this CVE?
 ///
 /// Case-insensitive on the id. The match must be a standalone id: a
-/// digit right after means the changelog names a longer number that
-/// merely starts with this id (`CVE-2026-123` skips a changelog that
-/// names `CVE-2026-1234`), and an alphanumeric right before means the
+/// alphanumeric right after means the changelog names a longer token
+/// that merely starts with this id (`CVE-2026-123` skips a changelog
+/// that names `CVE-2026-1234`, and `CVE-2026-12345a` is not
+/// `CVE-2026-12345`), and an alphanumeric right before means the
 /// match is part of a longer token (`XCVE-2026-12345` skips
 /// `CVE-2026-12345`). An empty changelog returns false.
 pub fn changelog_names_cve(changelog: &str, cve: &CveId) -> bool {
@@ -39,9 +40,11 @@ pub fn changelog_names_cve(changelog: &str, cve: &CveId) -> bool {
         // Leading boundary: the char before must not be alphanumeric.
         let leading_ok =
             match_start == 0 || !haystack.as_bytes()[match_start - 1].is_ascii_alphanumeric();
-        // Trailing boundary: a digit right after means the changelog
-        // names a longer CVE number that merely starts with this id.
-        let trailing_ok = after >= haystack.len() || !haystack.as_bytes()[after].is_ascii_digit();
+        // Trailing boundary: an alphanumeric right after means the
+        // changelog names a longer token that merely starts with
+        // this id.
+        let trailing_ok =
+            after >= haystack.len() || !haystack.as_bytes()[after].is_ascii_alphanumeric();
         if leading_ok && trailing_ok {
             return true;
         }
@@ -94,5 +97,12 @@ mod tests {
         // A non-alphanumeric before the id is a boundary: it matches.
         assert!(changelog_names_cve("- Fix (CVE-2026-12345).\n", &cve));
         assert!(changelog_names_cve("- Fix CVE-2026-12345.\n", &cve));
+    }
+
+    #[test]
+    fn changelog_names_cve_no_trailing_letter() {
+        let cve = CveId::parse("CVE-2026-12345").unwrap();
+        assert!(!changelog_names_cve("- Fix CVE-2026-12345a.\n", &cve));
+        assert!(changelog_names_cve("- Fix CVE-2026-12345-fixed.\n", &cve));
     }
 }
