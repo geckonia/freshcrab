@@ -581,3 +581,29 @@ fn worker_controls_browser() {
     );
     assert_eq!(disk.find("stopped").unwrap().status, "pending");
 }
+
+#[test]
+fn run_control_response_body_deserializes_into_its_dto() {
+    let (state, _dir, _path) = fixture();
+    let mut config = live_config();
+    config.report_only = false;
+    let body = state
+        .queue
+        .lock()
+        .unwrap()
+        .find("running")
+        .unwrap()
+        .run_request(RunAction::Cancel)
+        .unwrap();
+    let request = post_decide(run_controls::CANCEL, &serde_json::to_string(&body).unwrap());
+    let response =
+        route_decide_published_test(&request, &state, &config, None, Some(loopback_addr()));
+    assert_eq!(response.status, 200, "{}", response.body);
+    let dto: crate::api_dto::RunControlResponse = serde_json::from_str(&response.body).unwrap();
+    assert!(dto.recorded);
+    let value: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+    assert_eq!(
+        value.as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["recorded"]
+    );
+}

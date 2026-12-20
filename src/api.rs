@@ -82,11 +82,16 @@ use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode
 use serde::{Deserialize, Serialize};
 
 use crate::api_dto::{
-    API_VERSION, BudgetDto, ComparisonViewDto, ConfigViewDto, DecideRequest, DecisionViewDto,
-    EfficiencyMetricsDto, EntryViewDto, GeectlMetricsDto, InstancesDto, OcrViewDto,
-    PriorityRequest, ReviewDecideRequest, SnapshotDto, StateDto, ToolMetricsDto,
+    API_VERSION, AlwaysNull, BudgetDto, BudgetPacingDto, BudgetResponseDto, ComparisonViewDto,
+    ConfigViewDto, DailySrCapDto, DecideRequest, DecideResponse, DecisionViewDto,
+    EfficiencyMetricsDto, EntryViewDto, ErrorDto, GeectlMetricsDto, InstancesDto, ItemResponseDto,
+    OcrViewDto, PackageCoverageDto, PackageTotalDto, PackageTotalsDto, PriorityRequest,
+    PriorityResponse, QueueResponseDto, QueueRowDto, ReviewActionCapDto, ReviewActionTotalDto,
+    ReviewDecideRequest, ReviewDecideResponse, SnapshotDto, StateDto, TokensMicrosCapDto,
+    TokensMicrosDto, ToolMetricsDto,
 };
 mod update_check;
+pub use crate::api_dto::{ActivityStats, DayActivity};
 use crate::config::{Config, Priority, load_config, set_priority_override, valid_override_handle};
 use crate::daemon::{PollAttempt, PollState, effective_dry_run};
 use crate::dry_run::DryRun;
@@ -1432,8 +1437,10 @@ impl Response {
     /// named error builds its JSON body here, never a hand-written
     /// literal.
     pub fn json_error_body(message: &str) -> String {
-        serde_json::to_string(&serde_json::json!({ "error": message }))
-            .expect("error value holds only a string, so serialization cannot fail")
+        serde_json::to_string(&ErrorDto {
+            error: message.to_string(),
+        })
+        .expect("error value holds only a string, so serialization cannot fail")
     }
 
     /// One pretty-JSON dump: the value pretty-serialized, or `{}`
@@ -1943,15 +1950,13 @@ fn handle_priority(
     // The override wins, so the read-back confirmation inside
     // `set_priority_override` is the effective confirmation:
     // the handle now dispatches as the stored priority.
-    let mut body = serde_json::json!({
-        "handle": handle,
-        "priority": stored.as_str(),
-        "effective": stored.as_str(),
-        "next_cycle_within_secs": config.planner.poll_interval_seconds,
-    });
-    if unknown {
-        body["warning"] = serde_json::json!("no current item matches this handle");
-    }
+    let body = PriorityResponse {
+        handle: handle.clone(),
+        priority: stored.as_str().to_string(),
+        effective: stored.as_str().to_string(),
+        next_cycle_within_secs: config.planner.poll_interval_seconds,
+        warning: unknown.then(|| "no current item matches this handle".to_string()),
+    };
     eprintln!(
         "freshcrab-api: priority {}: {old} -> {} from {remote_str} via {}{}",
         sanitize_for_log(&handle),
@@ -2364,26 +2369,23 @@ fn handle_decide(
             " (dry-run: not recorded)"
         }
     );
-    let mut response = serde_json::json!({
-        "package": body.package,
-        "decision": body.decision,
-        "decided_by": body.decided_by,
-        "outcome": outcome,
-        "recorded": recorded,
-        "dry_run": dry_run.enabled(),
-        "next_cycle_within_secs": config.planner.poll_interval_seconds,
-    });
     // Echo the binding the caller presented, never the raw
     // fingerprint a revision-bound decide resolved to.
-    match &body.binding {
-        DecideBinding::DecisionRevision(revision) => {
-            response["decision_revision"] = serde_json::json!(revision);
-        }
-        DecideBinding::Fingerprint(_) => {
-            response["fingerprint"] = serde_json::json!(fingerprint);
-        }
-    }
-    Response::json(&response)
+    let (fingerprint, decision_revision) = match &body.binding {
+        DecideBinding::DecisionRevision(revision) => (None, Some(revision.clone())),
+        DecideBinding::Fingerprint(_) => (Some(fingerprint), None),
+    };
+    Response::json(&DecideResponse {
+        package: body.package.clone(),
+        fingerprint,
+        decision_revision,
+        decision: body.decision.clone(),
+        decided_by: body.decided_by.clone(),
+        outcome: outcome.to_string(),
+        recorded,
+        dry_run: dry_run.enabled(),
+        next_cycle_within_secs: config.planner.poll_interval_seconds,
+    })
 }
 
 /// Parse the review-decide body: `{"instance", "reference",
@@ -2515,15 +2517,15 @@ fn handle_review_decide(
             sanitize_for_log(&decision),
             auth.label()
         );
-        return Response::json(&serde_json::json!({
-            "instance": instance,
-            "reference": reference,
-            "decision": decision,
-            "outcome": "would-record",
-            "recorded": false,
-            "dry_run": true,
-            "next_cycle_within_secs": config.planner.poll_interval_seconds,
-        }));
+        return Response::json(&ReviewDecideResponse {
+            instance,
+            reference,
+            decision,
+            outcome: "would-record".to_string(),
+            recorded: false,
+            dry_run: true,
+            next_cycle_within_secs: config.planner.poll_interval_seconds,
+        });
     }
     let rollback = locked.decision_rollback();
     let mut records = ReviewQueue::new(&mut locked);
@@ -2553,15 +2555,15 @@ fn handle_review_decide(
                 sanitize_for_log(&decision),
                 auth.label()
             );
-            Response::json(&serde_json::json!({
-                "instance": instance,
-                "reference": reference,
-                "decision": decision,
-                "outcome": "recorded",
-                "recorded": true,
-                "dry_run": false,
-                "next_cycle_within_secs": config.planner.poll_interval_seconds,
-            }))
+            Response::json(&ReviewDecideResponse {
+                instance,
+                reference,
+                decision,
+                outcome: "recorded".to_string(),
+                recorded: true,
+                dry_run: false,
+                next_cycle_within_secs: config.planner.poll_interval_seconds,
+            })
         }
         Ok(false) => Response::not_found(true),
         Err(e) => {
@@ -3342,72 +3344,158 @@ impl BudgetPanel {
     }
 }
 
-/// The budget panel as JSON (`GET /api/budget`): the same values
-/// the HTML panel renders, so the API and the page can never
-/// disagree. Caps and allowances are `null` when unlimited; the
-/// warning is `null` unless the observer is degraded.
-pub fn budget_json(panel: &BudgetPanel, query: &[(String, String)]) -> serde_json::Value {
+/// The budget panel as its DTO (`GET /api/budget`): the same
+/// values the HTML panel renders, so the API and the page can
+/// never disagree. Caps and allowances are `null` when
+/// unlimited; the warning is `null` unless the observer is
+/// degraded.
+pub fn budget_response(panel: &BudgetPanel, query: &[(String, String)]) -> BudgetResponseDto {
     let snapshot = &panel.snapshot;
     let query = spend::Query::api(query);
     let today = query.project(&snapshot.attribution_today);
     let month = query.project(&snapshot.attribution_month);
-    serde_json::json!({
-        "snapshot_at": panel.snapshot_at,
-        "queue_snapshot_at": panel.queue_snapshot_at,
-        "month": snapshot.month.clone(),
-        "spent_month": {"tokens": snapshot.spent_month.0, "micros": snapshot.spent_month.1},
-        "month_caps": {"tokens": snapshot.month_caps.0, "micros": snapshot.month_caps.1},
-        "spent_today": {"tokens": snapshot.spent_today.0, "micros": snapshot.spent_today.1},
-        "attribution_today": today.wire_rows(),
-        "attribution_month": month.wire_rows(),
-        "package_totals": {"today": today.totals, "month": month.totals},
-        "package_coverage": {
-            "scope": spend::COVERAGE,
-            "unattributed_estimates": null,
-            "today": today.meta,
-            "month": month.meta,
-        },
-        "daily_allowances": {"tokens": snapshot.daily_allowances.0, "micros": snapshot.daily_allowances.1},
-        "pacing": {
-            "remaining_tokens": snapshot.pacing.0,
-            "remaining_micros": snapshot.pacing.1,
-            "days_remaining": snapshot.pacing.2,
-        },
-        "reserved": {"tokens": snapshot.reserved.0, "micros": snapshot.reserved.1},
-        "review_action_caps": panel.caps.iter().map(|row| {
-            serde_json::json!({
-                "kind": row.kind,
-                "used": row.used,
-                "day_cap": row.day_cap,
-                "cap_reached": row.cap_reached,
+    let totals = |totals: Vec<crate::observer::PackageTotal<'_>>| {
+        totals
+            .into_iter()
+            .map(|total| {
+                let crate::observer::PackageTotal {
+                    package,
+                    input,
+                    output,
+                    cache_read,
+                    cache_write,
+                    cost_micros,
+                } = total;
+                PackageTotalDto {
+                    package: package.to_string(),
+                    input,
+                    output,
+                    cache_read,
+                    cache_write,
+                    cost_micros,
+                }
             })
-        }).collect::<Vec<_>>(),
-        "review_action_total": {
-            "used": panel.total_used,
-            "day_cap": panel.total_cap,
-            "cap_reached": panel.total_reached,
+            .collect()
+    };
+    BudgetResponseDto {
+        snapshot_at: panel.snapshot_at,
+        queue_snapshot_at: panel.queue_snapshot_at,
+        month: snapshot.month.clone(),
+        spent_month: TokensMicrosDto {
+            tokens: snapshot.spent_month.0,
+            micros: snapshot.spent_month.1,
         },
-        "daily_sr_cap": {
-            "filed_today": panel.srs_filed_today,
-            "cap": panel.daily_sr_cap,
-            "cap_reached": panel.daily_sr_cap_reached,
+        month_caps: TokensMicrosCapDto {
+            tokens: snapshot.month_caps.0,
+            micros: snapshot.month_caps.1,
         },
-        "last_cycle": panel.last_cycle.as_ref().map(|dispatch| {
-            serde_json::json!({
-                "at": dispatch.at.clone(),
-                "cap_stopped": dispatch.cap_stopped,
-                "by_forge": dispatch.by_forge.iter().map(|(key, counts)| {
-                    (key.clone(), serde_json::json!({
-                        "dispatched": counts.dispatched,
-                        "skipped": counts.skipped,
-                        "cap_stopped": counts.cap_stopped,
-                    }))
-                }).collect::<serde_json::Map<String, serde_json::Value>>(),
+        spent_today: TokensMicrosDto {
+            tokens: snapshot.spent_today.0,
+            micros: snapshot.spent_today.1,
+        },
+        attribution_today: today.wire_rows(),
+        attribution_month: month.wire_rows(),
+        package_totals: PackageTotalsDto {
+            today: totals(today.totals),
+            month: totals(month.totals),
+        },
+        package_coverage: PackageCoverageDto {
+            scope: spend::COVERAGE.to_string(),
+            unattributed_estimates: AlwaysNull,
+            today: today.meta.dto(),
+            month: month.meta.dto(),
+        },
+        daily_allowances: TokensMicrosCapDto {
+            tokens: snapshot.daily_allowances.0,
+            micros: snapshot.daily_allowances.1,
+        },
+        pacing: BudgetPacingDto {
+            remaining_tokens: snapshot.pacing.0,
+            remaining_micros: snapshot.pacing.1,
+            days_remaining: snapshot.pacing.2,
+        },
+        reserved: TokensMicrosDto {
+            tokens: snapshot.reserved.0,
+            micros: snapshot.reserved.1,
+        },
+        review_action_caps: panel
+            .caps
+            .iter()
+            .map(|row| ReviewActionCapDto {
+                kind: row.kind.to_string(),
+                used: row.used,
+                day_cap: row.day_cap,
+                cap_reached: row.cap_reached,
             })
-        }),
-        "warning": panel.degraded.clone(),
-        "config_warning": panel.config_warning.clone(),
-    })
+            .collect(),
+        review_action_total: ReviewActionTotalDto {
+            used: panel.total_used,
+            day_cap: panel.total_cap,
+            cap_reached: panel.total_reached,
+        },
+        daily_sr_cap: DailySrCapDto {
+            filed_today: panel.srs_filed_today,
+            cap: panel.daily_sr_cap,
+            cap_reached: panel.daily_sr_cap_reached,
+        },
+        last_cycle: panel.last_cycle.clone(),
+        warning: panel.degraded.clone(),
+        config_warning: panel.config_warning.clone(),
+    }
+}
+
+/// One dashboard row as its wire DTO. The destructure is
+/// exhaustive on purpose: a new `QueueRow` field breaks this
+/// conversion until the DTO carries it, so the dashboard and
+/// `/api/queue` cannot drift apart silently. `entry_index` is
+/// the one deliberate omission — a snapshot position, not
+/// wire data.
+fn queue_row_dto(row: QueueRow) -> QueueRowDto {
+    let QueueRow {
+        handle,
+        entry_index: _,
+        title,
+        author,
+        instance,
+        queue,
+        is_record,
+        state,
+        phase,
+        stale,
+        ask,
+        kind,
+        priority,
+        priority_overridden,
+        updated_at,
+        cooldown_expired,
+        lock_holder,
+        lock_step,
+        cooldown_remaining_secs,
+        grace_remaining_secs,
+        obs_build,
+    } = row;
+    QueueRowDto {
+        handle,
+        title,
+        author,
+        instance,
+        queue: queue.to_string(),
+        is_record,
+        state,
+        phase,
+        stale,
+        ask,
+        kind,
+        priority,
+        priority_overridden,
+        updated_at,
+        cooldown_expired,
+        lock_holder,
+        lock_step,
+        cooldown_remaining_secs,
+        grace_remaining_secs,
+        obs_build: obs_build.map(|summary| summary.into_dto()),
+    }
 }
 
 pub mod cohorts;
@@ -3637,81 +3725,6 @@ fn record_has_activity_in(record: &ReviewRecord, activity: &str, from: u64, to: 
             _ => false,
         }
     })
-}
-
-/// One day of the per-day table: the counts for that
-/// UTC day, zero-filled — a day with no activity still renders,
-/// so the table (and the graph) never hides a quiet day.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct DayActivity {
-    pub date: String,
-    pub reviewed: u64,
-    pub req_changes: u64,
-    pub human: u64,
-    pub cohort_coverage: cohorts::Coverage,
-    #[serde(default)]
-    pub unknown_run_start: bool,
-    #[serde(flatten)]
-    pub cohorts: cohorts::Counts,
-    /// Human declines that day: the subset of `human` that
-    /// counts toward % rejected by us. Carried for the graph;
-    /// the table shows the `human` column only.
-    pub human_declined: u64,
-    pub forwards: u64,
-    pub declined_to_us: u64,
-    /// % accepted by us that day, or null when nothing was
-    /// decided (no denominator).
-    pub accepted_pct: Option<f64>,
-    /// % rejected by us that day, or null when nothing was decided.
-    pub rejected_by_us_pct: Option<f64>,
-    /// % rejected to us that day, or null when no forward was decided.
-    pub rejected_to_us_pct: Option<f64>,
-}
-
-/// The activity stats for one range: the two headline
-/// percentages, the supporting counts, the reason breakdowns,
-/// and the per-day table the graph plots from.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ActivityStats {
-    pub from: String,
-    pub to: String,
-    #[serde(flatten)]
-    pub cohorts: cohorts::Report,
-    /// Calendar days the range covers, inclusive of both ends:
-    /// a 30-day preset covers 30 days (29 back plus today), so
-    /// this equals `per_day.len()`.
-    pub days: u64,
-    pub reviewed: u64,
-    pub rejected_by_us: u64,
-    pub rejected_by_us_pct: f64,
-    pub rejected_to_us: u64,
-    pub forwards_decided: u64,
-    pub rejected_to_us_pct: f64,
-    /// Distinct records with a decided outcome in range.
-    pub reviewed_records: u64,
-    /// Decided-outcome events in range, by the record's tier
-    /// (`unclassified` when the record carries none).
-    pub reviewed_by_tier: BTreeMap<String, u64>,
-    /// Decided-outcome events in range, by the record's backend
-    /// (`unknown` when the record carries none).
-    pub reviewed_by_backend: BTreeMap<String, u64>,
-    /// Decided-outcome events in range on self-filed records.
-    pub reviewed_self_filed: u64,
-    /// Posted actions in range, by kind.
-    pub actions_by_kind: BTreeMap<String, u64>,
-    /// Human decisions in range, by decision.
-    pub human_decisions: BTreeMap<String, u64>,
-    pub escalations: u64,
-    pub escalations_by_reason: BTreeMap<String, u64>,
-    pub srs_filed: u64,
-    pub cooldowns_expired: u64,
-    /// Rejected-by-us events in range, by reason: the record's
-    /// matched rule for a posted request-changes, `human
-    /// declined` for a declined human decision.
-    pub rejected_by_us_by_reason: BTreeMap<String, u64>,
-    /// Self-filed forwards decided in range, by verdict.
-    pub forward_verdicts: BTreeMap<String, u64>,
-    pub per_day: Vec<DayActivity>,
 }
 
 /// A percentage with one decimal, or 0.0 with no denominator
@@ -4313,6 +4326,31 @@ pub(crate) fn served_entry(entry: &QueueEntry, config: &Config) -> QueueEntry {
     served
 }
 
+/// The OCR view as its DTO: the classification strings owned.
+fn ocr_view_dto(view: ocr::View) -> OcrViewDto {
+    OcrViewDto {
+        verdict: view.verdict.to_string(),
+        binding: view.binding.to_string(),
+        grader: view.grader,
+        tree: view.tree,
+        findings: view.findings,
+        truncated: view.truncated,
+    }
+}
+
+/// The filing-comparison view as its DTO.
+fn comparison_view_dto(entry: &QueueEntry) -> ComparisonViewDto {
+    match crate::filing_diff::view(entry) {
+        crate::filing_diff::View::Current(record) => {
+            ComparisonViewDto::Current(Box::new(record.clone()))
+        }
+        crate::filing_diff::View::Missing { status, reason } => ComparisonViewDto::Missing {
+            status: status.to_string(),
+            reason: reason.to_string(),
+        },
+    }
+}
+
 /// The daemon-computed view for one entry: OCR classification
 /// from the original entry and the filing comparison.
 fn entry_view(
@@ -4322,15 +4360,7 @@ fn entry_view(
     queue: &Mutex<Queue>,
 ) -> EntryViewDto {
     let view = ocr::View::new(entry);
-    let comparison = match crate::filing_diff::view(entry) {
-        crate::filing_diff::View::Current(record) => {
-            ComparisonViewDto::Current(Box::new(record.clone()))
-        }
-        crate::filing_diff::View::Missing { status, reason } => ComparisonViewDto::Missing {
-            status: status.to_string(),
-            reason: reason.to_string(),
-        },
-    };
+    let comparison = comparison_view_dto(entry);
     // Interactive review binds only an escalated, decidable
     // entry with a handoff; anything else (Hotfix included:
     // the recorder refuses it) exposes no decision actions.
@@ -4356,14 +4386,7 @@ fn entry_view(
         package: entry.package.clone(),
         instance: entry.instance.clone(),
         decision,
-        ocr: OcrViewDto {
-            verdict: view.verdict.to_string(),
-            binding: view.binding.to_string(),
-            grader: view.grader,
-            tree: view.tree,
-            findings: view.findings,
-            truncated: view.truncated,
-        },
+        ocr: ocr_view_dto(view),
         comparison,
     }
 }
@@ -4622,40 +4645,39 @@ pub fn route_api(
                         builds::summary(&snapshot.entries[index], served_at).map(Box::new);
                 }
             }
-            let body = serde_json::json!({
-                "snapshot_at": snapshot.snapshot_at,
-                "served_at": served_at,
-                "total": total,
-                "shown": page_rows.len(),
-                "page": page,
-                "rows": page_rows,
-                "cycle": {
-                    "in_progress": dashboard.cycle.in_progress,
-                    "started_at": dashboard.cycle.started_at,
-                    "finished_at": dashboard.cycle.finished_at,
-                },
-                "poll": dashboard.poll,
-            });
-            Response::json(&body)
+            Response::json(&QueueResponseDto {
+                snapshot_at: snapshot.snapshot_at,
+                served_at,
+                total,
+                shown: page_rows.len(),
+                page,
+                rows: page_rows.into_iter().map(queue_row_dto).collect(),
+                cycle: dashboard.cycle.clone(),
+                poll: dashboard.poll.clone(),
+            })
         }
-        "/api/budget" => Response::json(&budget_json(panel, &request.query)),
+        "/api/budget" => Response::json(&budget_response(panel, &request.query)),
         "/api/activity" => Response::json(&requested_activity(snapshot, request)),
         "/api/item/log" => item_log::handle(snapshot, request),
         "/api/item" => {
             let served_at = now_unix();
             match item_from_query(snapshot, &request.query) {
-                Ok(Some(Item::Updater(entry))) => Response::json(&serde_json::json!({
-                    "snapshot_at": snapshot.snapshot_at,"served_at": served_at,"obs_build": builds::summary(entry, served_at),
-                    "kind": "updater",
-                    "item": served_entry(entry, config),
-                    "ocr": ocr::View::new(entry),
-                    "comparison": crate::filing_diff::view(entry),
-                })),
-                Ok(Some(Item::Reviewer(record))) => Response::json(&serde_json::json!({
-                    "snapshot_at": snapshot.snapshot_at,"served_at": served_at,"obs_build": null,
-                    "kind": "review",
-                    "item": record,
-                })),
+                Ok(Some(Item::Updater(entry))) => Response::json(&ItemResponseDto::Updater {
+                    snapshot_at: snapshot.snapshot_at,
+                    served_at,
+                    obs_build: builds::summary(entry, served_at).map(|summary| summary.into_dto()),
+                    kind: "updater".to_string(),
+                    item: Box::new(served_entry(entry, config)),
+                    ocr: ocr_view_dto(ocr::View::new(entry)),
+                    comparison: comparison_view_dto(entry),
+                }),
+                Ok(Some(Item::Reviewer(record))) => Response::json(&ItemResponseDto::Review {
+                    snapshot_at: snapshot.snapshot_at,
+                    served_at,
+                    obs_build: None,
+                    kind: "review".to_string(),
+                    item: Box::new(record.clone()),
+                }),
                 Ok(None) => Response::not_found(true),
                 Err(ItemLookupError::Ambiguous) => Response::ambiguous_item(true),
                 Err(ItemLookupError::BadRequest) => Response::bad_request(true),
@@ -5218,6 +5240,528 @@ mod tests {
     /// production  takes the cache the server thread owns.
     fn route_test(request: &HttpRequest, snapshot: &QueueSnapshot, config: &Config) -> Response {
         route_test_with_budget(request, snapshot, &canned_budget(), config)
+    }
+
+    /// The exact key set of one JSON object body: the golden
+    /// shape the browser JS reads. DTO deserialization alone
+    /// tolerates extra fields, so the contract tests pin the
+    /// keys too — a handler field rename, drop, or addition
+    /// fails here instead of in the browser.
+    fn assert_exact_keys(value: &serde_json::Value, expected: &[&str]) {
+        let mut keys: Vec<&str> = value
+            .as_object()
+            .unwrap_or_else(|| panic!("not an object: {value}"))
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        let mut expected = expected.to_vec();
+        expected.sort_unstable();
+        assert_eq!(keys, expected, "body was: {value}");
+    }
+
+    #[test]
+    fn mutation_response_bodies_deserialize_into_their_dtos() {
+        use crate::api_dto::{DecideResponse, ErrorDto, PriorityResponse, ReviewDecideResponse};
+        // Priority, known and unknown handle (the warning leg).
+        let (response, _text, _dir) = post_priority_on_temp_config(
+            r#"{"handle":"alpha","priority":"security"}"#,
+            "",
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 200);
+        let dto: PriorityResponse = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(dto.handle, "alpha");
+        assert_eq!(dto.priority, "security");
+        assert_eq!(dto.effective, "security");
+        assert_eq!(dto.next_cycle_within_secs, 600);
+        assert_eq!(dto.warning, None);
+        assert_exact_keys(
+            &serde_json::from_str(&response.body).unwrap(),
+            &["handle", "priority", "effective", "next_cycle_within_secs"],
+        );
+        let (response, _text, _dir) = post_priority_on_temp_config(
+            r#"{"handle":"not-queued","priority":"hotfix"}"#,
+            "",
+            Some(loopback_addr()),
+        );
+        let dto: PriorityResponse = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(
+            dto.warning.as_deref(),
+            Some("no current item matches this handle")
+        );
+        assert_exact_keys(
+            &serde_json::from_str(&response.body).unwrap(),
+            &[
+                "handle",
+                "priority",
+                "effective",
+                "next_cycle_within_secs",
+                "warning",
+            ],
+        );
+
+        // Decide, fingerprint-bound: the fingerprint echoes back.
+        let (queue, _dir, _path) = decide_test_queue();
+        let response = route_decide_test(
+            &post_decide(
+                "/api/decide",
+                r#"{"package":"esc-pkg","fingerprint":"build:why?","decision":"retry","decided_by":"tom"}"#,
+            ),
+            &queue,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 200, "{}", response.body);
+        let dto: DecideResponse = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(dto.package, "esc-pkg");
+        assert_eq!(dto.fingerprint.as_deref(), Some("build:why?"));
+        assert_eq!(dto.decision_revision, None);
+        assert_eq!(dto.outcome, "unparked");
+        assert!(dto.recorded && !dto.dry_run);
+        assert_exact_keys(
+            &serde_json::from_str(&response.body).unwrap(),
+            &[
+                "package",
+                "fingerprint",
+                "decision",
+                "decided_by",
+                "outcome",
+                "recorded",
+                "dry_run",
+                "next_cycle_within_secs",
+            ],
+        );
+
+        // Decide, revision-bound: the revision echoes, the raw
+        // fingerprint never does.
+        let (queue, _dir, _path) = decide_test_queue();
+        let revision =
+            decision_revision_of(queue.lock().unwrap().find("esc-pkg").unwrap()).unwrap();
+        let body = format!(
+            r#"{{"package":"esc-pkg","instance":"","decision_revision":"{revision}","decision":"retry","decided_by":"tom"}}"#
+        );
+        let response = route_decide_test(
+            &post_decide("/api/decide", &body),
+            &queue,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 200, "{}", response.body);
+        let dto: DecideResponse = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(dto.decision_revision.as_deref(), Some(revision.as_str()));
+        assert_eq!(dto.fingerprint, None);
+        assert_exact_keys(
+            &serde_json::from_str(&response.body).unwrap(),
+            &[
+                "package",
+                "decision_revision",
+                "decision",
+                "decided_by",
+                "outcome",
+                "recorded",
+                "dry_run",
+                "next_cycle_within_secs",
+            ],
+        );
+
+        // Review-decide, dry-run then live on the same record.
+        let (queue, _dir, _path) = decide_test_queue();
+        for (dry_run_override, outcome, recorded) in [
+            (Some(true), "would-record", false),
+            (None, "recorded", true),
+        ] {
+            let response = route_decide_test(
+                &post_decide(
+                    "/api/review-decide",
+                    r#"{"instance":"default","reference":"obs:9","decision":"approved"}"#,
+                ),
+                &queue,
+                &live_config(),
+                dry_run_override,
+                Some(loopback_addr()),
+            );
+            assert_eq!(response.status, 200, "{}", response.body);
+            let dto: ReviewDecideResponse = serde_json::from_str(&response.body).unwrap();
+            assert_eq!(dto.instance, "default");
+            assert_eq!(dto.reference, "obs:9");
+            assert_eq!(dto.decision, "approved");
+            assert_eq!(dto.outcome, outcome);
+            assert_eq!(dto.recorded, recorded);
+            assert_eq!(dto.dry_run, !recorded);
+            assert_exact_keys(
+                &serde_json::from_str(&response.body).unwrap(),
+                &[
+                    "instance",
+                    "reference",
+                    "decision",
+                    "outcome",
+                    "recorded",
+                    "dry_run",
+                    "next_cycle_within_secs",
+                ],
+            );
+        }
+
+        // The error body every /api/* refusal serves.
+        let response = route_decide_test(
+            &post_decide("/api/decide", "{}"),
+            &queue,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 400);
+        let dto: ErrorDto = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(dto.error, "bad request");
+        assert_exact_keys(&serde_json::from_str(&response.body).unwrap(), &["error"]);
+    }
+
+    #[test]
+    fn queue_response_body_deserializes_into_its_dto() {
+        use crate::api_dto::QueueResponseDto;
+        let snapshot = canned_snapshot();
+        let response = route_test(&get("/api/queue"), &snapshot, &canned_config());
+        assert_eq!(response.status, 200);
+        let dto: QueueResponseDto = serde_json::from_str(&response.body).unwrap();
+        // The fields dashboard.html validates and renders.
+        assert_eq!(dto.shown, dto.rows.len());
+        assert!(dto.total >= dto.shown);
+        assert!(dto.page >= 1);
+        let alpha = dto.rows.iter().find(|row| row.handle == "alpha").unwrap();
+        assert_eq!(alpha.title, "alpha");
+        assert_eq!(alpha.queue, "updater");
+        assert!(!alpha.is_record);
+        assert_eq!(alpha.priority, crate::config::Priority::Routine);
+        assert!(alpha.obs_build.is_none());
+        let value: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_exact_keys(
+            &value,
+            &[
+                "snapshot_at",
+                "served_at",
+                "total",
+                "shown",
+                "page",
+                "rows",
+                "cycle",
+                "poll",
+            ],
+        );
+        assert_exact_keys(
+            &value["cycle"],
+            &["in_progress", "started_at", "finished_at"],
+        );
+        assert_exact_keys(
+            &value["rows"][0],
+            &[
+                "handle",
+                "title",
+                "author",
+                "instance",
+                "queue",
+                "is_record",
+                "state",
+                "phase",
+                "stale",
+                "ask",
+                "kind",
+                "priority",
+                "priority_overridden",
+                "updated_at",
+                "cooldown_expired",
+                "lock_holder",
+                "lock_step",
+                "cooldown_remaining_secs",
+                "grace_remaining_secs",
+                "obs_build",
+            ],
+        );
+
+        // A present OBS summary keeps its nested shape.
+        let mut entry = test_entry("foo", UpdateKind::Routine);
+        entry.obs_build = Some(
+            serde_json::from_value(serde_json::json!({
+                "run_id":"foo","instance":"default","project":"branch","package":"foo",
+                "revision":"a".repeat(32),"observed_at":120,"checked_at":120,"submitted_at":110,
+                "rows":[],"omitted":1,"incomplete":false,
+                "counts":{"failed":1,"running":0,"pending":0,"unknown":0,"succeeded":0}
+            }))
+            .unwrap(),
+        );
+        let mut snapshot = canned_snapshot();
+        snapshot.reviews.clear();
+        snapshot.entries = vec![entry];
+        let response = route_test(&get("/api/queue"), &snapshot, &canned_config());
+        assert_eq!(response.status, 200);
+        let dto: QueueResponseDto = serde_json::from_str(&response.body).unwrap();
+        let summary = dto.rows[0].obs_build.as_ref().unwrap();
+        assert_eq!(summary.run_id, "foo");
+        assert_eq!(summary.counts.failed, 1);
+        let value: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_exact_keys(
+            &value["rows"][0]["obs_build"],
+            &[
+                "run_id",
+                "instance",
+                "project",
+                "package",
+                "unbound_progress",
+                "revision",
+                "observed_at",
+                "counts",
+                "age_secs",
+                "stale",
+                "incomplete",
+                "omitted",
+            ],
+        );
+        assert_exact_keys(
+            &value["rows"][0]["obs_build"]["counts"],
+            &["pending", "running", "succeeded", "failed", "unknown"],
+        );
+    }
+
+    #[test]
+    fn item_response_bodies_deserialize_into_their_dto() {
+        use crate::api_dto::ItemResponseDto;
+        let snapshot = canned_snapshot();
+        let config = canned_config();
+        let response = route_test(
+            &get("/api/item?kind=updater&package=alpha"),
+            &snapshot,
+            &config,
+        );
+        assert_eq!(response.status, 200);
+        let dto: ItemResponseDto = serde_json::from_str(&response.body).unwrap();
+        let ItemResponseDto::Updater {
+            kind,
+            item,
+            obs_build,
+            ..
+        } = dto
+        else {
+            panic!("updater arm expected: {}", response.body);
+        };
+        assert_eq!(kind, "updater");
+        assert_eq!(item.package, "alpha");
+        assert!(obs_build.is_none());
+        assert_exact_keys(
+            &serde_json::from_str(&response.body).unwrap(),
+            &[
+                "snapshot_at",
+                "served_at",
+                "obs_build",
+                "kind",
+                "item",
+                "ocr",
+                "comparison",
+            ],
+        );
+        let response = route_test(&get("/api/item?kind=review&ref=obs:1"), &snapshot, &config);
+        assert_eq!(response.status, 200);
+        let dto: ItemResponseDto = serde_json::from_str(&response.body).unwrap();
+        let ItemResponseDto::Review {
+            kind,
+            item,
+            obs_build,
+            ..
+        } = dto
+        else {
+            panic!("review arm expected: {}", response.body);
+        };
+        assert_eq!(kind, "review");
+        assert_eq!(item.reference, "obs:1");
+        assert!(obs_build.is_none());
+        assert_exact_keys(
+            &serde_json::from_str(&response.body).unwrap(),
+            &["snapshot_at", "served_at", "obs_build", "kind", "item"],
+        );
+    }
+
+    #[test]
+    fn activity_response_body_deserializes_into_its_dto() {
+        let snapshot = canned_snapshot();
+        let response = route_test(&get("/api/activity?range=7"), &snapshot, &canned_config());
+        assert_eq!(response.status, 200);
+        let dto: crate::api_dto::ActivityStats = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(dto.days, 7);
+        assert_eq!(dto.per_day.len(), 7);
+    }
+
+    #[test]
+    fn budget_response_body_deserializes_into_its_dto() {
+        use crate::api_dto::BudgetResponseDto;
+        let snapshot = canned_snapshot();
+        let response = route_test(&get("/api/budget"), &snapshot, &canned_config());
+        assert_eq!(response.status, 200);
+        let dto: BudgetResponseDto = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(
+            serde_json::to_value(dto.package_coverage.unattributed_estimates).unwrap(),
+            serde_json::Value::Null
+        );
+        assert!(serde_json::from_str::<AlwaysNull>("null").is_ok());
+        assert!(serde_json::from_str::<AlwaysNull>("{}").is_err());
+        assert!(serde_json::from_str::<AlwaysNull>("0").is_err());
+        assert_eq!(dto.month, "2026-12");
+        assert_eq!(dto.spent_month.tokens, 1_000);
+        assert_eq!(dto.spent_month.micros, 2_000_000);
+        assert_eq!(dto.month_caps.tokens, Some(100_000));
+        assert_eq!(dto.pacing.days_remaining, 20);
+        assert_eq!(dto.review_action_caps.len(), 4);
+        let value: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_exact_keys(
+            &value,
+            &[
+                "snapshot_at",
+                "queue_snapshot_at",
+                "month",
+                "spent_month",
+                "month_caps",
+                "spent_today",
+                "attribution_today",
+                "attribution_month",
+                "package_totals",
+                "package_coverage",
+                "daily_allowances",
+                "pacing",
+                "reserved",
+                "review_action_caps",
+                "review_action_total",
+                "daily_sr_cap",
+                "last_cycle",
+                "warning",
+                "config_warning",
+            ],
+        );
+        assert_exact_keys(&value["spent_month"], &["tokens", "micros"]);
+        assert_exact_keys(
+            &value["pacing"],
+            &["remaining_tokens", "remaining_micros", "days_remaining"],
+        );
+        assert_exact_keys(&value["package_totals"], &["today", "month"]);
+        assert_exact_keys(
+            &value["package_coverage"],
+            &["scope", "unattributed_estimates", "today", "month"],
+        );
+        assert_exact_keys(
+            &value["package_coverage"]["today"],
+            &[
+                "status",
+                "has_overflow",
+                "has_unknown",
+                "page",
+                "page_size",
+                "rows_paged",
+                "packages",
+                "overflow_packages",
+                "unknown_packages",
+                "rows",
+            ],
+        );
+        assert_exact_keys(
+            &value["review_action_caps"][0],
+            &["kind", "used", "day_cap", "cap_reached"],
+        );
+        assert_exact_keys(
+            &value["review_action_total"],
+            &["used", "day_cap", "cap_reached"],
+        );
+        assert_exact_keys(
+            &value["daily_sr_cap"],
+            &["filed_today", "cap", "cap_reached"],
+        );
+
+        // An attribution row on a paged read carries the overflow
+        // flag the unpaged shape omits.
+        let mut panel = canned_panel(&snapshot, &canned_config());
+        panel.snapshot.attribution_today.push(TokenAttribution {
+            package: "alpha".to_string(),
+            step: "validate".to_string(),
+            model: "model-a".to_string(),
+            backend: "opencode".to_string(),
+            input: 100,
+            output: 200,
+            cache_read: 300,
+            cache_write: 400,
+            cost_micros: 1_234,
+            overflow: Some(true),
+            overflow_unknown: false,
+        });
+        panel.snapshot.attribution_today.push(TokenAttribution {
+            package: "beta".to_string(),
+            step: "validate".to_string(),
+            model: "model-a".to_string(),
+            backend: "opencode".to_string(),
+            input: 10,
+            output: 20,
+            cache_read: 30,
+            cache_write: 40,
+            cost_micros: 123,
+            overflow: Some(false),
+            overflow_unknown: false,
+        });
+        let body = serde_json::to_string(&budget_response(&panel, &parse_query("page=1"))).unwrap();
+        let dto: BudgetResponseDto = serde_json::from_str(&body).unwrap();
+        assert_eq!(dto.attribution_today.len(), 2);
+        assert!(dto.attribution_today[0].overflow);
+        assert!(!dto.attribution_today[0].overflow_unknown);
+        // The overflow package leaves the exact totals and
+        // names itself in the coverage metadata instead.
+        assert_eq!(dto.package_coverage.today.overflow_packages, ["alpha"]);
+        assert_eq!(dto.package_totals.today[0].package, "beta");
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_exact_keys(
+            &value["attribution_today"][0],
+            &[
+                "package",
+                "step",
+                "model",
+                "backend",
+                "input",
+                "output",
+                "cache_read",
+                "cache_write",
+                "cost_micros",
+                "overflow",
+            ],
+        );
+        assert_exact_keys(
+            &value["package_totals"]["today"][0],
+            &[
+                "package",
+                "input",
+                "output",
+                "cache_read",
+                "cache_write",
+                "cost_micros",
+            ],
+        );
+
+        // A present last-cycle dispatch keeps its nested shape.
+        panel.last_cycle = Some(LastCycleDispatch {
+            at: "1700000300".to_string(),
+            by_forge: BTreeMap::from([(
+                "obs/default".to_string(),
+                ForgeDispatchCounts {
+                    dispatched: 3,
+                    skipped: 1,
+                    cap_stopped: 2,
+                },
+            )]),
+            cap_stopped: 2,
+        });
+        let body = serde_json::to_string(&budget_response(&panel, &[])).unwrap();
+        let dto: BudgetResponseDto = serde_json::from_str(&body).unwrap();
+        assert_eq!(dto.last_cycle.as_ref().unwrap().cap_stopped, 2);
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_exact_keys(&value["last_cycle"], &["at", "by_forge", "cap_stopped"]);
+        assert_exact_keys(
+            &value["last_cycle"]["by_forge"]["obs/default"],
+            &["dispatched", "skipped", "cap_stopped"],
+        );
     }
 
     #[test]
@@ -6027,6 +6571,11 @@ mod tests {
         let body = |s: &QueueSnapshot, suffix: &str| {
             let response = log(s, suffix);
             assert_eq!(response.status, 200);
+            // The polling body is the DTO, not a private shape:
+            // it must deserialize into WorkerLogPageDto.
+            let dto: crate::api_dto::WorkerLogPageDto =
+                serde_json::from_str(&response.body).unwrap();
+            assert_eq!(dto.run_id, "run-a");
             serde_json::from_str::<serde_json::Value>(&response.body).unwrap()
         };
         let entry = snapshot
@@ -10061,14 +10610,14 @@ mod tests {
         }
         let panel = BudgetPanel::from_snapshots(&dashboard_for(&snapshot, &budget), &config, None);
         let page = parse_query("period=month&page=2");
-        let json = budget_json(&panel, &page);
+        let json = serde_json::to_value(budget_response(&panel, &page)).unwrap();
         assert_eq!(json["package_totals"]["month"].as_array().unwrap().len(), 2);
         assert_eq!(json["package_totals"]["month"][0]["package"], "pkg24");
         let html = spend::render(&panel, &page);
         assert!(html.contains("pkg24"));
         assert!(!html.contains("pkg23"));
         let detail = parse_query("package=foo&page=2");
-        let json = budget_json(&panel, &detail);
+        let json = serde_json::to_value(budget_response(&panel, &detail)).unwrap();
         assert_eq!(json["package_totals"]["month"][0]["cost_micros"], 26);
         assert_eq!(json["attribution_month"].as_array().unwrap().len(), 1);
         let html = spend::render(&panel, &detail);
@@ -10076,7 +10625,7 @@ mod tests {
         assert!(html.contains("step25"));
         assert!(!html.contains("step24"));
         let past = parse_query("package=foo&page=3");
-        let json = budget_json(&panel, &past);
+        let json = serde_json::to_value(budget_response(&panel, &past)).unwrap();
         assert_eq!(json["package_coverage"]["month"]["rows"], 26);
         assert_eq!(json["attribution_month"], serde_json::json!([]));
         assert_eq!(json["package_totals"]["month"], serde_json::json!([]));
@@ -10103,7 +10652,7 @@ mod tests {
             spend_row("exact", u64::MAX),
         ];
         let panel = BudgetPanel::from_snapshots(&dashboard_for(&snapshot, &budget), &config, None);
-        let all = budget_json(&panel, &[]);
+        let all = serde_json::to_value(budget_response(&panel, &[])).unwrap();
         assert_eq!(all["attribution_month"][0], legacy);
         assert_eq!(all["package_coverage"]["month"]["status"], "unknown");
         assert_eq!(
@@ -10113,7 +10662,7 @@ mod tests {
         assert_eq!(all["package_totals"]["month"].as_array().unwrap().len(), 1);
         assert_eq!(all["package_totals"]["month"][0]["package"], "exact");
         let filter = parse_query("package=old");
-        let json = budget_json(&panel, &filter);
+        let json = serde_json::to_value(budget_response(&panel, &filter)).unwrap();
         assert_eq!(json["attribution_month"][0]["overflow_unknown"], true);
         assert!(json["attribution_month"][0].get("overflow").is_none());
         assert_eq!(json["package_totals"]["month"], serde_json::json!([]));
@@ -10133,7 +10682,7 @@ mod tests {
         clamped.overflow = Some(true);
         budget.snapshot.attribution_month = vec![clamped, spend_row("bar", 1)];
         let panel = BudgetPanel::from_snapshots(&dashboard_for(&snapshot, &budget), &config, None);
-        let all = budget_json(&panel, &[]);
+        let all = serde_json::to_value(budget_response(&panel, &[])).unwrap();
         assert_eq!(all["package_coverage"]["month"]["packages"], 2);
         assert_eq!(all["package_coverage"]["month"]["status"], "overflow");
         assert_eq!(
@@ -10154,7 +10703,7 @@ mod tests {
         assert!(html.contains("package=bar\""));
         assert!(html.contains("$0.000001"));
         let filter = parse_query("package=foo");
-        let json = budget_json(&panel, &filter);
+        let json = serde_json::to_value(budget_response(&panel, &filter)).unwrap();
         assert_eq!(json["attribution_month"][0]["overflow"], true);
         assert_eq!(json["package_coverage"]["month"]["status"], "overflow");
         assert_eq!(json["package_coverage"]["month"]["packages"], 1);
@@ -10163,7 +10712,8 @@ mod tests {
         assert!(detail.contains("overflow; values clamped"));
         assert!(detail.contains("<td>Unavailable (overflow)</td>"));
         assert!(!detail.contains("$18446744073709.551615"));
-        let other = budget_json(&panel, &parse_query("package=bar"));
+        let other =
+            serde_json::to_value(budget_response(&panel, &parse_query("package=bar"))).unwrap();
         assert_eq!(other["package_totals"]["month"][0]["cost_micros"], 1);
 
         for i in 0..24 {
@@ -10177,7 +10727,8 @@ mod tests {
         let page = parse_query("page=2");
         assert!(spend::render(&panel, &page).contains("package=foo\""));
         assert_eq!(
-            budget_json(&panel, &page)["package_coverage"]["month"]["overflow_packages"],
+            serde_json::to_value(budget_response(&panel, &page)).unwrap()["package_coverage"]["month"]
+                ["overflow_packages"],
             serde_json::json!(["foo"])
         );
     }
@@ -10213,7 +10764,7 @@ mod tests {
             let panel =
                 BudgetPanel::from_snapshots(&dashboard_for(&snapshot, &budget), &config, None);
             let query = parse_query("period=month&package=mixed");
-            let json = budget_json(&panel, &query);
+            let json = serde_json::to_value(budget_response(&panel, &query)).unwrap();
             let coverage = &json["package_coverage"]["month"];
             assert_eq!(coverage["rows"], 1);
             assert_eq!(coverage["packages"], 1);
@@ -10225,7 +10776,7 @@ mod tests {
             assert_eq!(json["attribution_month"][0]["overflow"], true);
             assert_eq!(json["attribution_month"][0]["overflow_unknown"], true);
             assert_eq!(json["attribution_month"][0]["cost_micros"], 2);
-            let plain = budget_json(&panel, &[]);
+            let plain = serde_json::to_value(budget_response(&panel, &[])).unwrap();
             assert_eq!(plain["attribution_month"][0].as_object().unwrap().len(), 9);
             let html = spend::render(&panel, &query);
             assert!(html.contains("Arithmetic overflow"));
@@ -10252,7 +10803,7 @@ mod tests {
         let panel = BudgetPanel::from_snapshots(&dashboard_for(&snapshot, &budget), &config, None);
         for period in ["today", "month"] {
             let query = parse_query(&format!("period={period}&package=mixed"));
-            let json = budget_json(&panel, &query);
+            let json = serde_json::to_value(budget_response(&panel, &query)).unwrap();
             let coverage = &json["package_coverage"][period];
             assert_eq!(coverage["packages"], 1);
             assert_eq!(coverage["has_overflow"], true);
@@ -10278,7 +10829,7 @@ mod tests {
         unknown.overflow = None;
         rows.extend([overflow, unknown]);
         let panel = BudgetPanel::from_snapshots(&dashboard_for(&snapshot, &budget), &config, None);
-        let json = budget_json(&panel, &[]);
+        let json = serde_json::to_value(budget_response(&panel, &[])).unwrap();
         let coverage = &json["package_coverage"]["month"];
         assert_eq!(coverage["has_overflow"], true);
         assert_eq!(coverage["has_unknown"], true);
@@ -10289,7 +10840,7 @@ mod tests {
         assert!(html.contains("Some historical rows"));
         for package in ["legacy", "overflow"] {
             let query = parse_query(&format!("package={package}&page=2"));
-            let json = budget_json(&panel, &query);
+            let json = serde_json::to_value(budget_response(&panel, &query)).unwrap();
             let coverage = &json["package_coverage"]["month"];
             assert_eq!(coverage["overflow_packages"], serde_json::json!([]));
             assert_eq!(coverage["unknown_packages"], serde_json::json!([]));
@@ -10308,7 +10859,7 @@ mod tests {
         for status in ["overflow", "unavailable"] {
             let panel =
                 BudgetPanel::from_snapshots(&dashboard_for(&snapshot, &budget), &config, None);
-            let json = budget_json(&panel, &[]);
+            let json = serde_json::to_value(budget_response(&panel, &[])).unwrap();
             assert_eq!(json["package_coverage"]["month"]["status"], status);
             assert_eq!(
                 json["package_coverage"]["month"]["packages"],

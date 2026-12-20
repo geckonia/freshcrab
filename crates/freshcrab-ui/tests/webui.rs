@@ -6,7 +6,7 @@
 use arc_swap::ArcSwap;
 use freshcrab::api::escape_html;
 use freshcrab::api::{
-    ActivityQuery, CycleStatus, Item, ItemLookupError, activity_stats, age_text, budget_json,
+    ActivityQuery, CycleStatus, Item, ItemLookupError, activity_stats, age_text, budget_response,
     filtered_sorted_rows, grouped_tokens, item_from_query, record_row, resolve_activity_range,
     spend, utc_time,
 };
@@ -990,7 +990,7 @@ fn budget_panel_shows_the_config_warning() {
         html.contains("warning: config unreadable: no such file (showing defaults)"),
         "got: {html}"
     );
-    let json = budget_json(&panel, &[]);
+    let json = serde_json::to_value(budget_response(&panel, &[])).unwrap();
     assert_eq!(
         json["config_warning"],
         "config unreadable: no such file (showing defaults)"
@@ -1033,7 +1033,7 @@ fn budget_panel_records_both_stamps() {
         BudgetPanel::from_snapshots(&dashboard_for(&snapshot, &budget), &canned_config(), None);
     assert_eq!(panel.snapshot_at, 1_700_000_000);
     assert_eq!(panel.queue_snapshot_at, 1_700_000_100);
-    let json = budget_json(&panel, &[]);
+    let json = serde_json::to_value(budget_response(&panel, &[])).unwrap();
     assert_eq!(json["snapshot_at"], 1_700_000_000);
     assert_eq!(json["queue_snapshot_at"], 1_700_000_100);
     let response = route_test_with_budget(&get("/"), &snapshot, &budget, &canned_config());
@@ -1579,7 +1579,7 @@ fn dashboard_table_renders_the_open_ask() {
 }
 
 #[test]
-fn budget_json_and_panel_carry_attribution() {
+fn budget_response_and_panel_carry_attribution() {
     let row = spend_row("foo", 225);
     let mut budget = canned_budget();
     budget.snapshot.attribution_today = vec![row.clone()];
@@ -1587,7 +1587,7 @@ fn budget_json_and_panel_carry_attribution() {
     let snapshot = canned_snapshot();
     let config = canned_config();
     let panel = BudgetPanel::from_snapshots(&dashboard_for(&snapshot, &budget), &config, None);
-    let json = budget_json(&panel, &[]);
+    let json = serde_json::to_value(budget_response(&panel, &[])).unwrap();
     assert_eq!(json["attribution_today"][0]["package"], "foo");
     assert_eq!(json["attribution_today"][0]["cache_read"], 20);
     assert_eq!(json["attribution_month"][0]["step"], "build");

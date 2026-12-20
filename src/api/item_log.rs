@@ -2,11 +2,13 @@ use super::{Item, ItemLookupError, QueueSnapshot, Response, item_from_query};
 use crate::api_dto::{WorkerLogEventDto, WorkerLogPageDto};
 use crate::config::AgentBackend;
 use crate::worker_log::{self, Event, Sample, Samples};
-use serde::Serialize;
 
 const LIMIT: usize = 200;
 
-#[derive(Serialize)]
+/// The internal page selection; the wire shape is
+/// [`WorkerLogPageDto`] — this type is never serialized, so a
+/// field rename here cannot drift from the DTO or the polling
+/// JS.
 struct Page<'a> {
     run_id: &'a str,
     source: &'static str,
@@ -16,6 +18,33 @@ struct Page<'a> {
     terminal: bool,
     more: bool,
     heartbeat: Option<u64>,
+}
+
+impl Page<'_> {
+    /// The one conversion to the wire shape, shared by the
+    /// polling handler and the initial page.
+    fn into_dto(self) -> WorkerLogPageDto {
+        WorkerLogPageDto {
+            run_id: self.run_id.to_string(),
+            source: self.source.to_string(),
+            events: self
+                .events
+                .iter()
+                .map(|event| WorkerLogEventDto {
+                    seq: event.seq,
+                    time: event.time,
+                    step: event.step.to_string(),
+                    severity: event.severity.to_string(),
+                    message: event.message.to_string(),
+                })
+                .collect(),
+            next: self.next,
+            gap: self.gap,
+            terminal: self.terminal,
+            more: self.more,
+            heartbeat: self.heartbeat,
+        }
+    }
 }
 
 fn page<'a>(
@@ -149,7 +178,7 @@ pub(crate) fn handle(snapshot: &QueueSnapshot, request: &super::HttpRequest) -> 
         after,
         limit.min(LIMIT),
     ) {
-        Some(p) if p.run_id == id => Response::json(&p),
+        Some(p) if p.run_id == id => Response::json(&p.into_dto()),
         _ => Response::error(
             409,
             "Conflict",
@@ -204,24 +233,5 @@ pub fn initial_page(entry: &crate::queue::QueueEntry) -> Option<WorkerLogPageDto
         0,
         LIMIT,
     )
-    .map(|p| WorkerLogPageDto {
-        run_id: p.run_id.to_string(),
-        source: p.source.to_string(),
-        events: p
-            .events
-            .iter()
-            .map(|event| WorkerLogEventDto {
-                seq: event.seq,
-                time: event.time,
-                step: event.step.to_string(),
-                severity: event.severity.to_string(),
-                message: event.message.to_string(),
-            })
-            .collect(),
-        next: p.next,
-        gap: p.gap,
-        terminal: p.terminal,
-        more: p.more,
-        heartbeat: p.heartbeat,
-    })
+    .map(Page::into_dto)
 }

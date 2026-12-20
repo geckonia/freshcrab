@@ -1873,3 +1873,224 @@ fn preview_surfaces_contributor_review_records_leaving_scope() {
         "{preview}"
     );
 }
+
+#[test]
+fn scope_bodies_deserialize_into_their_dtos() {
+    use crate::api_dto::{ScopeImpactRowDto, ScopePreviewDto, ScopeViewDto};
+    fn keys(value: &Value) -> Vec<&str> {
+        let mut keys: Vec<&str> = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        keys
+    }
+    // Entry and contributor-review impact rows in one preview.
+    let f = Fixture::new("packages:\n  - foo\n  - bar\n");
+    f.enqueue("foo", "pending");
+    let mut record = ReviewRecord::new(
+        "obs:42",
+        "default",
+        "obs",
+        "contributor",
+        "title",
+        Some(crate::review_queue::ReviewBinding {
+            target_repository: "devel:tools/foo".into(),
+            ..Default::default()
+        }),
+    );
+    record.verdict_role = "contributor".into();
+    record.status = "open".into();
+    f.queue.lock().unwrap().reviews_mut().push(record);
+    let current = f.call("", Value::Null, 200);
+    let view: ScopeViewDto = serde_json::from_value(current.clone()).unwrap();
+    assert_eq!(view.mode, "Explicit list");
+    assert_eq!(view.packages, ["foo", "bar"]);
+    assert_eq!(
+        keys(&current),
+        [
+            "exclusions",
+            "mode",
+            "override_reasons",
+            "packages",
+            "revision",
+            "watch_all_packages"
+        ]
+    );
+    let (apply, preview) = f.propose(json!({"remove_package": "foo"}));
+    let dto: ScopePreviewDto = serde_json::from_value(preview.clone()).unwrap();
+    assert!(dto.confirmation.is_some());
+    assert_eq!(dto.before, view);
+    assert_eq!(
+        keys(&preview),
+        [
+            "after",
+            "before",
+            "confirmation",
+            "edit",
+            "expands",
+            "impact",
+            "shared_candidates"
+        ]
+    );
+    assert!(dto.impact.iter().any(|row| matches!(
+        row,
+        ScopeImpactRowDto::Entry { package, pending_filing: false, .. } if package == "foo"
+    )));
+    assert!(dto.impact.iter().any(|row| matches!(
+        row,
+        ScopeImpactRowDto::Review { status, .. } if status == "Review record"
+    )));
+    for row in preview["impact"].as_array().unwrap() {
+        let expected: &[&str] = if row["status"] == "Review record" {
+            &["after", "before", "instance", "package", "status"]
+        } else {
+            &[
+                "after",
+                "before",
+                "instance",
+                "package",
+                "pending_filing",
+                "status",
+            ]
+        };
+        assert_eq!(keys(row), expected, "{row}");
+    }
+    let saved = f.call("/apply", apply, 200);
+    let saved_dto: ScopeViewDto = serde_json::from_value(saved.clone()).unwrap();
+    assert_eq!(saved_dto, dto.after);
+    assert_eq!(keys(&saved), keys(&current));
+
+    // The Factory-forward impact row: every field scope.html reads.
+    let f = Fixture::new("packages:\n  - devel:tools/bar\n");
+    f.enqueue("foo", "pending");
+    f.defer_forward();
+    let (_, preview) = f.propose(json!({"add_exclusion": "bar"}));
+    let dto: ScopePreviewDto = serde_json::from_value(preview.clone()).unwrap();
+    assert!(dto.impact.iter().any(|row| matches!(
+        row,
+        ScopeImpactRowDto::Forward { status, .. } if status == "Factory forward"
+    )));
+    let row = preview["impact"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["status"] == "Factory forward")
+        .unwrap();
+    assert_eq!(
+        keys(row),
+        [
+            "after",
+            "after_candidates",
+            "after_mode",
+            "after_shared",
+            "after_unrestricted",
+            "before",
+            "before_candidates",
+            "before_mode",
+            "before_shared",
+            "before_unrestricted",
+            "impact_kind",
+            "instance",
+            "last_destination",
+            "package",
+            "status",
+            "testing_destination",
+            "verdict_destination"
+        ]
+    );
+}
+
+#[test]
+fn confirmation_id_matches_legacy_value_form_with_nonempty_persisted_impact() {
+    use crate::api_dto::{ScopeEditDto, ScopeImpactRowDto, ScopePreviewDto, ScopeViewDto};
+    use std::collections::BTreeSet;
+    let view = |revision: &str, packages: &[&str]| ScopeViewDto {
+        revision: revision.into(),
+        mode: "Explicit list".into(),
+        packages: packages.iter().map(|name| name.to_string()).collect(),
+        exclusions: vec![],
+        watch_all_packages: false,
+        override_reasons: vec![],
+    };
+    let rows = vec![
+        ScopeImpactRowDto::Entry {
+            package: "foo".into(),
+            instance: "default".into(),
+            status: "pending".into(),
+            pending_filing: true,
+            before: "in scope".into(),
+            after: "out of scope".into(),
+        },
+        ScopeImpactRowDto::Forward {
+            package: "bar".into(),
+            instance: "default".into(),
+            status: "Factory forward".into(),
+            before: "requires OBS mapping check".into(),
+            after: "out of scope".into(),
+            last_destination: Some("bar".into()),
+            impact_kind: "known".into(),
+            verdict_destination: Some("bar".into()),
+            testing_destination: None,
+            before_mode: "Explicit list".into(),
+            after_mode: "Explicit list".into(),
+            before_unrestricted: false,
+            after_unrestricted: true,
+            before_shared: true,
+            after_shared: false,
+            before_candidates: BTreeSet::from(["bar".to_string()]),
+            after_candidates: BTreeSet::new(),
+        },
+        ScopeImpactRowDto::Review {
+            package: "baz".into(),
+            instance: "default".into(),
+            status: "Review record".into(),
+            before: "in scope".into(),
+            after: "out of scope".into(),
+        },
+    ];
+    let legacy_rows = json!([
+        {"package":"foo","instance":"default","status":"pending","pending_filing":true,"before":"in scope","after":"out of scope"},
+        {"package":"bar","instance":"default","status":"Factory forward","before":"requires OBS mapping check","after":"out of scope","last_destination":"bar","impact_kind":"known","verdict_destination":"bar","testing_destination":null,"before_mode":"Explicit list","after_mode":"Explicit list","before_unrestricted":false,"after_unrestricted":true,"before_shared":true,"after_shared":false,"before_candidates":["bar"],"after_candidates":[]},
+        {"package":"baz","instance":"default","status":"Review record","before":"in scope","after":"out of scope"}
+    ]);
+    let preview = ScopePreviewDto {
+        before: view("before-revision", &["foo", "bar"]),
+        after: view("after-revision", &["bar"]),
+        edit: ScopeEditDto::RemovePackage("foo".into()),
+        expands: false,
+        impact: rows.clone(),
+        shared_candidates: BTreeSet::from(["shared".to_string()]),
+        confirmation: None,
+    };
+    let legacy_preview = json!({
+        "before":{"revision":"before-revision","mode":"Explicit list","packages":["foo","bar"],"exclusions":[],"watch_all_packages":false,"override_reasons":[]},
+        "after":{"revision":"after-revision","mode":"Explicit list","packages":["bar"],"exclusions":[],"watch_all_packages":false,"override_reasons":[]},
+        "edit":{"remove_package":"foo"},
+        "expands":false,
+        "impact":legacy_rows.clone(),
+        "shared_candidates":["shared"]
+    });
+    let identities = vec![json!(["merged", null])];
+    let persisted_identities = vec![json!(["persisted", true])];
+    let expected = fingerprint(
+        &serde_json::to_vec(&(
+            &legacy_preview,
+            identities.clone(),
+            [3u8; 32],
+            (legacy_rows, persisted_identities.clone(), [9u8; 32]),
+        ))
+        .unwrap(),
+    );
+    assert_eq!(
+        confirmation_id(
+            &preview,
+            identities,
+            [3u8; 32],
+            (rows, persisted_identities, [9u8; 32])
+        ),
+        expected
+    );
+}

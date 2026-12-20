@@ -1,12 +1,16 @@
 //! The wire contract between the freshcrab daemon and the
 //! freshcrab-ui process: DTOs for the published state, the config
-//! view, the worker-log page, and the mutation request/response
-//! bodies, plus [`API_VERSION`].
+//! view, the worker-log page, the queue/budget/item reads, the
+//! scope view/preview, and the mutation request/response
+//! bodies, plus [`API_VERSION`]. Every `/api/*` handler
+//! serializes one of these types; no handler hand-builds its
+//! response object.
 //!
 //! This module is types and serialization only — no behaviour
 //! lives here. The daemon serves these shapes as JSON; the UI
-//! renders from them. Record types
-//! (`QueueEntry`, `ReviewRecord`) embed without duplicated
+//! renders from them. Record and aggregate types
+//! (`QueueEntry`, `ReviewRecord`, the cohort report/counts
+//! inside `ActivityStats`) embed without duplicated
 //! shapes — duplicating them here would drift — but the served
 //! entries are the daemon's redacted, spawn-scrubbed copy (see
 //! `SnapshotDto`), not the raw store form.
@@ -96,9 +100,10 @@
 //! against the DTO day caps).
 
 use crate::api::CycleStatus;
-use crate::config::PriorityOverride;
+use crate::config::{Priority, PriorityOverride};
 pub use crate::daemon::{PollCounters, PollLatest, PollLatestOutcome, PollState, PollSuccess};
 use crate::filing_diff::Record as ComparisonRecord;
+pub use crate::obs_build::Counts;
 use crate::observer::BudgetSnapshot;
 use crate::queue::{LastCycleDispatch, QueueEntry};
 use crate::review_queue::ReviewRecord;
@@ -138,7 +143,7 @@ pub const WORKER_CONTROL_PROTOCOL: &str = "1";
 pub struct StateDto {
     /// Only requested by the activity page; never ship the raw outcome ledger.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub activity: Option<crate::api::ActivityStats>,
+    pub activity: Option<ActivityStats>,
     /// Always [`API_VERSION`] as served; the UI refuses a shape
     /// it does not understand.
     pub api_version: u32,
@@ -541,6 +546,84 @@ pub struct WorkerLogPageDto {
     pub heartbeat: Option<u64>,
 }
 
+/// One day of the per-day table: the counts for that
+/// UTC day, zero-filled — a day with no activity still renders,
+/// so the table (and the graph) never hides a quiet day.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DayActivity {
+    pub date: String,
+    pub reviewed: u64,
+    pub req_changes: u64,
+    pub human: u64,
+    pub cohort_coverage: crate::api::cohorts::Coverage,
+    #[serde(default)]
+    pub unknown_run_start: bool,
+    #[serde(flatten)]
+    pub cohorts: crate::api::cohorts::Counts,
+    /// Human declines that day: the subset of `human` that
+    /// counts toward % rejected by us. Carried for the graph;
+    /// the table shows the `human` column only.
+    pub human_declined: u64,
+    pub forwards: u64,
+    pub declined_to_us: u64,
+    /// % accepted by us that day, or null when nothing was
+    /// decided (no denominator).
+    pub accepted_pct: Option<f64>,
+    /// % rejected by us that day, or null when nothing was decided.
+    pub rejected_by_us_pct: Option<f64>,
+    /// % rejected to us that day, or null when no forward was decided.
+    pub rejected_to_us_pct: Option<f64>,
+}
+
+/// The activity stats for one range: the two headline
+/// percentages, the supporting counts, the reason breakdowns,
+/// and the per-day table the graph plots from. This is the
+/// `GET /api/activity` body and `StateDto.activity`; the
+/// cohort report/counts embed as the aggregate types they are
+/// (see the module doc).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActivityStats {
+    pub from: String,
+    pub to: String,
+    #[serde(flatten)]
+    pub cohorts: crate::api::cohorts::Report,
+    /// Calendar days the range covers, inclusive of both ends:
+    /// a 30-day preset covers 30 days (29 back plus today), so
+    /// this equals `per_day.len()`.
+    pub days: u64,
+    pub reviewed: u64,
+    pub rejected_by_us: u64,
+    pub rejected_by_us_pct: f64,
+    pub rejected_to_us: u64,
+    pub forwards_decided: u64,
+    pub rejected_to_us_pct: f64,
+    /// Distinct records with a decided outcome in range.
+    pub reviewed_records: u64,
+    /// Decided-outcome events in range, by the record's tier
+    /// (`unclassified` when the record carries none).
+    pub reviewed_by_tier: BTreeMap<String, u64>,
+    /// Decided-outcome events in range, by the record's backend
+    /// (`unknown` when the record carries none).
+    pub reviewed_by_backend: BTreeMap<String, u64>,
+    /// Decided-outcome events in range on self-filed records.
+    pub reviewed_self_filed: u64,
+    /// Posted actions in range, by kind.
+    pub actions_by_kind: BTreeMap<String, u64>,
+    /// Human decisions in range, by decision.
+    pub human_decisions: BTreeMap<String, u64>,
+    pub escalations: u64,
+    pub escalations_by_reason: BTreeMap<String, u64>,
+    pub srs_filed: u64,
+    pub cooldowns_expired: u64,
+    /// Rejected-by-us events in range, by reason: the record's
+    /// matched rule for a posted request-changes, `human
+    /// declined` for a declined human decision.
+    pub rejected_by_us_by_reason: BTreeMap<String, u64>,
+    /// Self-filed forwards decided in range, by verdict.
+    pub forward_verdicts: BTreeMap<String, u64>,
+    pub per_day: Vec<DayActivity>,
+}
+
 /// Deserialize an optional request field that, when presented,
 /// must be a string: a present-but-null optional is malformed,
 /// never the absent field (a null binding beside a valid one
@@ -691,4 +774,407 @@ pub struct ReviewDecideResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorDto {
     pub error: String,
+}
+
+/// `POST /api/update-check` request: queue one Factory check
+/// for a watched package on the current instance. Unknown and
+/// duplicate fields refuse.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateCheckRequest {
+    pub instance: String,
+    pub target: String,
+    pub package: String,
+}
+
+/// `POST /api/update-check` response, on every status the
+/// handler answers with a body: the check id when one exists
+/// (queued, already pending, or rate-limited with a pending
+/// check) and the status line the UI shows. Refusals that name
+/// no check carry `id: null`, never an absent field.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateCheckResponse {
+    pub id: Option<u64>,
+    pub status: String,
+}
+
+/// `POST /api/item/cancel` and `/api/item/retry` success
+/// response: the run action was recorded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunControlResponse {
+    pub recorded: bool,
+}
+
+/// One scope edit, as `POST /api/scope/preview` and
+/// `/api/scope/apply` accept it and the preview echoes it: a
+/// single-key object naming the selector change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScopeEditDto {
+    AddPackage(String),
+    RemovePackage(String),
+    AddExclusion(String),
+    RemoveExclusion(String),
+    WatchAllPackages(bool),
+}
+
+/// `POST /api/scope/preview` request: the config revision the
+/// editor read and the one edit to preview against it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScopePreviewRequest {
+    pub revision: String,
+    pub edit: ScopeEditDto,
+}
+
+/// `POST /api/scope/apply` request: the previewed proposal,
+/// the confirmation the preview issued for it, and the
+/// expansion acknowledgement an expanding edit requires.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScopeApplyRequest {
+    pub proposal: ScopePreviewRequest,
+    pub confirmation: String,
+    pub confirm_expansion: bool,
+}
+
+/// Why one package override exists, as the scope page lists
+/// it: the effective rules only, never the override's
+/// selector values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopeOverrideReasonDto {
+    pub package: String,
+    pub reasons: Vec<String>,
+}
+
+/// The scope view `GET /api/scope` serves and
+/// `POST /api/scope/apply` answers with after the write: the
+/// config revision the next preview binds to, the mode line,
+/// and the selector lists.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopeViewDto {
+    pub revision: String,
+    pub mode: String,
+    pub packages: Vec<String>,
+    pub exclusions: Vec<String>,
+    pub watch_all_packages: bool,
+    pub override_reasons: Vec<ScopeOverrideReasonDto>,
+}
+
+/// One queue-impact row of a scope preview: an updater entry,
+/// a Factory forward, or a contributor review record whose
+/// eligibility the edit changes. Untagged, so each row is the
+/// bare object the scope page reads; the forward row carries
+/// the destination analysis the other rows lack, and the
+/// review row is the common subset, so variant order is
+/// load-bearing on deserialize.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ScopeImpactRowDto {
+    Forward {
+        package: String,
+        instance: String,
+        status: String,
+        before: String,
+        after: String,
+        last_destination: Option<String>,
+        impact_kind: String,
+        verdict_destination: Option<String>,
+        testing_destination: Option<String>,
+        before_mode: String,
+        after_mode: String,
+        before_unrestricted: bool,
+        after_unrestricted: bool,
+        before_shared: bool,
+        after_shared: bool,
+        before_candidates: BTreeSet<String>,
+        after_candidates: BTreeSet<String>,
+    },
+    Entry {
+        package: String,
+        instance: String,
+        status: String,
+        pending_filing: bool,
+        before: String,
+        after: String,
+    },
+    Review {
+        package: String,
+        instance: String,
+        status: String,
+        before: String,
+        after: String,
+    },
+}
+
+/// `POST /api/scope/preview` response: the scope before and
+/// after the edit, whether it expands, the queue impact, and
+/// the confirmation an apply must present. The confirmation
+/// binds the whole preview plus the private work identities
+/// behind the impact rows; it is present only on the preview
+/// answer, never inside the hashed preview itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopePreviewDto {
+    pub before: ScopeViewDto,
+    pub after: ScopeViewDto,
+    pub edit: ScopeEditDto,
+    pub expands: bool,
+    pub impact: Vec<ScopeImpactRowDto>,
+    pub shared_candidates: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmation: Option<String>,
+}
+
+/// The OBS build summary one queue row carries when the
+/// entry's current spawn has an observation: counts and
+/// staleness only, the same shape `/api/item` serves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObsBuildSummaryDto {
+    pub run_id: String,
+    pub instance: String,
+    pub project: String,
+    pub package: String,
+    pub unbound_progress: bool,
+    pub revision: String,
+    pub observed_at: u64,
+    pub counts: Counts,
+    pub age_secs: u64,
+    pub stale: bool,
+    pub incomplete: bool,
+    pub omitted: usize,
+}
+
+/// One row of `GET /api/queue`: an updater entry or a review
+/// record normalized to the dashboard columns. The handler
+/// converts the dashboard row type into this shape with an
+/// exhaustive destructure, so a new dashboard field cannot
+/// silently stay off the wire.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueRowDto {
+    pub handle: String,
+    pub title: String,
+    pub author: String,
+    pub instance: String,
+    pub queue: String,
+    pub is_record: bool,
+    pub state: String,
+    pub phase: String,
+    pub stale: bool,
+    pub ask: Option<String>,
+    pub kind: String,
+    pub priority: Priority,
+    pub priority_overridden: bool,
+    pub updated_at: String,
+    pub cooldown_expired: bool,
+    pub lock_holder: Option<String>,
+    pub lock_step: Option<String>,
+    pub cooldown_remaining_secs: Option<u64>,
+    pub grace_remaining_secs: Option<u64>,
+    pub obs_build: Option<ObsBuildSummaryDto>,
+}
+
+/// `GET /api/queue` response: one page of rows plus the
+/// stamps and cycle/poll state the dashboard refresh reads.
+/// `shown` is the page's row count, `total` the filtered
+/// count before pagination.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QueueResponseDto {
+    pub snapshot_at: u64,
+    pub served_at: u64,
+    pub total: usize,
+    pub shown: usize,
+    pub page: usize,
+    pub rows: Vec<QueueRowDto>,
+    pub cycle: CycleStatus,
+    pub poll: Option<PollState>,
+}
+
+/// A spend amount on the budget wire: raw tokens and
+/// micro-dollars, named instead of the snapshot's tuple.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokensMicrosDto {
+    pub tokens: u64,
+    pub micros: u64,
+}
+
+/// A spend cap or allowance: `None` is unlimited/unset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokensMicrosCapDto {
+    pub tokens: Option<u64>,
+    pub micros: Option<u64>,
+}
+
+/// The budget pacing inputs: the month budget remaining per
+/// cap and the days remaining in the month.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BudgetPacingDto {
+    pub remaining_tokens: Option<u64>,
+    pub remaining_micros: Option<u64>,
+    pub days_remaining: u32,
+}
+
+/// One metered-use attribution row on the budget wire. The
+/// overflow flags serialize only when set, and only a paged
+/// read sets them: the unpaged arrays keep their original
+/// shape.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttributionRowDto {
+    pub package: String,
+    pub step: String,
+    pub model: String,
+    pub backend: String,
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub cost_micros: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub overflow: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub overflow_unknown: bool,
+}
+
+/// One package's summed metered use on the budget wire.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageTotalDto {
+    pub package: String,
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub cost_micros: u64,
+}
+
+/// Package totals per period on the budget wire.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageTotalsDto {
+    pub today: Vec<PackageTotalDto>,
+    pub month: Vec<PackageTotalDto>,
+}
+
+/// The coverage metadata of one attribution period: paging
+/// state and the packages whose totals are unavailable
+/// (overflow) or unknown (legacy data).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoverageMetaDto {
+    pub status: String,
+    pub has_overflow: bool,
+    pub has_unknown: bool,
+    pub page: usize,
+    pub page_size: usize,
+    pub rows_paged: bool,
+    pub packages: usize,
+    pub overflow_packages: Vec<String>,
+    pub unknown_packages: Vec<String>,
+    pub rows: usize,
+}
+
+/// A wire leg that is always `null`, pinned by the type:
+/// serializes as `null` and refuses any non-null value on
+/// deserialize, so the leg cannot silently gain a value.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AlwaysNull;
+
+impl Serialize for AlwaysNull {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_none()
+    }
+}
+
+impl<'de> Deserialize<'de> for AlwaysNull {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match Option::<()>::deserialize(deserializer)? {
+            None => Ok(Self),
+            Some(()) => Err(serde::de::Error::custom("this leg is always null")),
+        }
+    }
+}
+
+/// Attribution coverage on the budget wire.
+/// `unattributed_estimates` is always `null`: unattributed
+/// spend is not estimated separately.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageCoverageDto {
+    pub scope: String,
+    pub unattributed_estimates: AlwaysNull,
+    pub today: CoverageMetaDto,
+    pub month: CoverageMetaDto,
+}
+
+/// One review-action day cap on the budget wire.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewActionCapDto {
+    pub kind: String,
+    pub used: usize,
+    pub day_cap: Option<usize>,
+    pub cap_reached: bool,
+}
+
+/// The review-action total against its day cap.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewActionTotalDto {
+    pub used: usize,
+    pub day_cap: Option<usize>,
+    pub cap_reached: bool,
+}
+
+/// The daily SR cap state on the budget wire.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DailySrCapDto {
+    pub filed_today: usize,
+    pub cap: Option<u32>,
+    pub cap_reached: bool,
+}
+
+/// `GET /api/budget` response: the budget panel as JSON, the
+/// same values the HTML panel renders. Both stamps travel:
+/// `snapshot_at` is the budget take's, `queue_snapshot_at`
+/// the queue snapshot's.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BudgetResponseDto {
+    pub snapshot_at: u64,
+    pub queue_snapshot_at: u64,
+    pub month: String,
+    pub spent_month: TokensMicrosDto,
+    pub month_caps: TokensMicrosCapDto,
+    pub spent_today: TokensMicrosDto,
+    pub attribution_today: Vec<AttributionRowDto>,
+    pub attribution_month: Vec<AttributionRowDto>,
+    pub package_totals: PackageTotalsDto,
+    pub package_coverage: PackageCoverageDto,
+    pub daily_allowances: TokensMicrosCapDto,
+    pub pacing: BudgetPacingDto,
+    pub reserved: TokensMicrosDto,
+    pub review_action_caps: Vec<ReviewActionCapDto>,
+    pub review_action_total: ReviewActionTotalDto,
+    pub daily_sr_cap: DailySrCapDto,
+    pub last_cycle: Option<LastCycleDispatch>,
+    pub warning: Option<String>,
+    pub config_warning: Option<String>,
+}
+
+/// `GET /api/item` response: one updater entry (the served,
+/// redacted copy, with its OCR and comparison views) or one
+/// review record. Untagged; `kind` names the arm
+/// (`"updater"` / `"review"`), and `obs_build` is present on
+/// both arms, `null` when there is no observation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ItemResponseDto {
+    Updater {
+        snapshot_at: u64,
+        served_at: u64,
+        obs_build: Option<ObsBuildSummaryDto>,
+        kind: String,
+        item: Box<QueueEntry>,
+        ocr: OcrViewDto,
+        comparison: ComparisonViewDto,
+    },
+    Review {
+        snapshot_at: u64,
+        served_at: u64,
+        obs_build: Option<ObsBuildSummaryDto>,
+        kind: String,
+        item: Box<ReviewRecord>,
+    },
 }

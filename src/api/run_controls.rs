@@ -1,5 +1,5 @@
 use super::*;
-use crate::api_dto::WorkerControlDto;
+use crate::api_dto::{RunControlResponse, WorkerControlDto};
 use crate::queue::{RunAction, RunRequest};
 
 pub(super) const CANCEL: &str = "/api/item/cancel";
@@ -136,7 +136,7 @@ fn apply(
     match queue.request_run_action(action, body, &DryRun::new(false)) {
         Ok(true) => {
             refresh_published_snapshot(published, &queue);
-            Response::json(&serde_json::json!({"recorded":true}))
+            Response::json(&RunControlResponse { recorded: true })
         }
         Ok(false) => Response::error(
             409,

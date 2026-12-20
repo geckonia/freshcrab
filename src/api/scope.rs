@@ -1,35 +1,13 @@
 use super::*;
+use crate::api_dto::{
+    ScopeApplyRequest, ScopeEditDto, ScopeImpactRowDto, ScopeOverrideReasonDto, ScopePreviewDto,
+    ScopePreviewRequest, ScopeViewDto,
+};
 use crate::config::{load_config_text, replace_config, strip_comment};
-use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
-
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum Edit {
-    AddPackage(String),
-    RemovePackage(String),
-    AddExclusion(String),
-    RemoveExclusion(String),
-    WatchAllPackages(bool),
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Proposal {
-    revision: String,
-    edit: Edit,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Apply {
-    proposal: Proposal,
-    confirmation: String,
-    confirm_expansion: bool,
-}
 
 fn fingerprint(bytes: &[u8]) -> String {
     use std::fmt::Write;
@@ -38,6 +16,31 @@ fn fingerprint(bytes: &[u8]) -> String {
         write!(hex, "{byte:02x}").unwrap();
     }
     hex
+}
+
+// Hash the JSON value forms: the confirmation binds the same
+// bytes it bound when the preview and the persisted impact
+// rows were hand-built objects, so a preview issued before a
+// restart (or an upgrade) still applies after it.
+fn confirmation_id(
+    preview: &ScopePreviewDto,
+    identities: Vec<Value>,
+    graduations: [u8; 32],
+    persisted: (Vec<ScopeImpactRowDto>, Vec<Value>, [u8; 32]),
+) -> String {
+    let preview_value = serde_json::to_value(preview).expect("scope preview serializes");
+    let (persisted_rows, persisted_identities, persisted_graduations) = persisted;
+    let persisted_rows =
+        serde_json::to_value(&persisted_rows).expect("persisted impact serializes");
+    fingerprint(
+        &serde_json::to_vec(&(
+            &preview_value,
+            identities,
+            graduations,
+            (persisted_rows, persisted_identities, persisted_graduations),
+        ))
+        .expect("JSON values"),
+    )
 }
 
 fn mode(config: &Config) -> &'static str {
@@ -50,7 +53,7 @@ fn mode(config: &Config) -> &'static str {
     }
 }
 
-fn override_reasons(rule: &crate::config::PackageOverride) -> Value {
+fn override_reasons(rule: &crate::config::PackageOverride) -> ScopeOverrideReasonDto {
     let mut reasons = Vec::new();
     if let Some(reason) = &rule.skip {
         reasons.push(format!("Skipped: {reason}"));
@@ -65,27 +68,36 @@ fn override_reasons(rule: &crate::config::PackageOverride) -> Value {
             reasons.push(format!("Updates only with {partner}"));
         }
     }
-    json!({"package":rule.package, "reasons":reasons})
+    ScopeOverrideReasonDto {
+        package: rule.package.clone(),
+        reasons,
+    }
 }
 
-fn view(config: &Config, text: &str) -> Value {
-    json!({
-        "revision": fingerprint(text.as_bytes()), "mode": mode(config),
-        "packages": config.packages, "exclusions": config.exclusions,
-        "watch_all_packages": config.watch_all_packages,
-        "override_reasons": config.package_overrides.iter().map(override_reasons).collect::<Vec<_>>(),
-    })
+fn view(config: &Config, text: &str) -> ScopeViewDto {
+    ScopeViewDto {
+        revision: fingerprint(text.as_bytes()),
+        mode: mode(config).to_string(),
+        packages: config.packages.clone(),
+        exclusions: config.exclusions.clone(),
+        watch_all_packages: config.watch_all_packages,
+        override_reasons: config
+            .package_overrides
+            .iter()
+            .map(override_reasons)
+            .collect(),
+    }
 }
 
 // Edit only the selected block, retaining comments even on a removed row.
 // Compare the entire validated result with the intended change before writing.
-fn edited(text: &str, before: &Config, edit: &Edit) -> Option<(String, Config, bool)> {
+fn edited(text: &str, before: &Config, edit: &ScopeEditDto) -> Option<(String, Config, bool)> {
     let mut expected = before.clone();
     let mut lines: Vec<String> = text.lines().map(String::from).collect();
     let key = match edit {
-        Edit::AddPackage(_) | Edit::RemovePackage(_) => "packages",
-        Edit::AddExclusion(_) | Edit::RemoveExclusion(_) => "exclusions",
-        Edit::WatchAllPackages(_) => "watch_all_packages",
+        ScopeEditDto::AddPackage(_) | ScopeEditDto::RemovePackage(_) => "packages",
+        ScopeEditDto::AddExclusion(_) | ScopeEditDto::RemoveExclusion(_) => "exclusions",
+        ScopeEditDto::WatchAllPackages(_) => "watch_all_packages",
     };
     let header = lines.iter().position(|line| {
         strip_comment(line)
@@ -93,7 +105,7 @@ fn edited(text: &str, before: &Config, edit: &Edit) -> Option<(String, Config, b
             .is_some_and(|(k, _)| k.trim_end() == key)
     });
     let expands = match edit {
-        Edit::WatchAllPackages(enable) => {
+        ScopeEditDto::WatchAllPackages(enable) => {
             if *enable == before.watch_all_packages {
                 return None;
             }
@@ -107,10 +119,10 @@ fn edited(text: &str, before: &Config, edit: &Edit) -> Option<(String, Config, b
             }
             *enable
         }
-        Edit::AddPackage(name)
-        | Edit::RemovePackage(name)
-        | Edit::AddExclusion(name)
-        | Edit::RemoveExclusion(name) => {
+        ScopeEditDto::AddPackage(name)
+        | ScopeEditDto::RemovePackage(name)
+        | ScopeEditDto::AddExclusion(name)
+        | ScopeEditDto::RemoveExclusion(name) => {
             if !geectl::obs_name::valid_obs_name(name) {
                 return None;
             }
@@ -130,7 +142,10 @@ fn edited(text: &str, before: &Config, edit: &Edit) -> Option<(String, Config, b
             if rows.len() != list.len() {
                 return None;
             }
-            if matches!(edit, Edit::AddPackage(_) | Edit::AddExclusion(_)) {
+            if matches!(
+                edit,
+                ScopeEditDto::AddPackage(_) | ScopeEditDto::AddExclusion(_)
+            ) {
                 if list.contains(name) {
                     return None;
                 }
@@ -270,7 +285,7 @@ fn impact(
     old_scope: &ForwardScope,
     new_scope: &ForwardScope,
     shared: &BTreeSet<&str>,
-) -> (Vec<Value>, Vec<Value>, [u8; 32]) {
+) -> (Vec<ScopeImpactRowDto>, Vec<Value>, [u8; 32]) {
     let (before, after) = (old_scope.config, new_scope.config);
     let entries = queue.entries().iter().filter_map(|entry| {
         if entry.status == "done" && entry.pending_filing.is_none() {
@@ -331,8 +346,14 @@ fn impact(
             (&lock.locked_by, &lock.locked_at, run)
         });
         Some((
-            json!({"package":entry.package, "instance":entry.instance, "status":entry.status,
-                "pending_filing":entry.pending_filing.is_some(), "before":old, "after":new}),
+            ScopeImpactRowDto::Entry {
+                package: entry.package.clone(),
+                instance: entry.instance.clone(),
+                status: entry.status.clone(),
+                pending_filing: entry.pending_filing.is_some(),
+                before: old.to_string(),
+                after: new.to_string(),
+            },
             json!([
                 entry.factory_version,
                 entry.upstream_version,
@@ -438,14 +459,25 @@ fn impact(
                     old.1.names.contains(name) != new.1.names.contains(name)
                 }
             });
-            let row = json!({"package":package, "instance":record.instance,
-            "status":"Factory forward", "before":old.0, "after":new.0,
-            "last_destination":last, "impact_kind":if known {"known"} else {"potential"},
-            "verdict_destination":verdict, "testing_destination":testing,
-            "before_mode":mode(before), "after_mode":mode(after),
-            "before_unrestricted":old.2, "after_unrestricted":new.2,
-                "before_shared":old.1.shared, "after_shared":new.1.shared,
-                "before_candidates":old.1.names, "after_candidates":new.1.names});
+            let row = ScopeImpactRowDto::Forward {
+                package: package.to_string(),
+                instance: record.instance.clone(),
+                status: "Factory forward".to_string(),
+                before: old.0.to_string(),
+                after: new.0.to_string(),
+                last_destination: last.map(str::to_string),
+                impact_kind: if known { "known" } else { "potential" }.to_string(),
+                verdict_destination: verdict.map(str::to_string),
+                testing_destination: testing.map(str::to_string),
+                before_mode: mode(before).to_string(),
+                after_mode: mode(after).to_string(),
+                before_unrestricted: old.2,
+                after_unrestricted: new.2,
+                before_shared: old.1.shared,
+                after_shared: new.1.shared,
+                before_candidates: old.1.names.iter().map(|name| name.to_string()).collect(),
+                after_candidates: new.1.names.iter().map(|name| name.to_string()).collect(),
+            };
             let identity = json!([
                 record.instance_url,
                 record.reference,
@@ -495,10 +527,13 @@ fn impact(
             .map(|binding| binding.target_repository.as_str())
             .unwrap_or_default();
         let package = crate::ident::last_segment_package(target);
-        let row = json!({"package":package, "instance":record.instance,
-            "status":"Review record",
-            "before":if old {"in scope"} else {"out of scope"},
-            "after":if new {"in scope"} else {"out of scope"}});
+        let row = ScopeImpactRowDto::Review {
+            package: package.to_string(),
+            instance: record.instance.clone(),
+            status: "Review record".to_string(),
+            before: if old { "in scope" } else { "out of scope" }.to_string(),
+            after: if new { "in scope" } else { "out of scope" }.to_string(),
+        };
         let identity = json!([
             record.instance_url,
             record.reference,
@@ -586,7 +621,7 @@ fn change(
         return Err(Response::bad_request(true));
     }
     let (proposal, confirmation) = if applying {
-        let body: Apply =
+        let body: ScopeApplyRequest =
             parse_mutation_body(&request.body).ok_or_else(|| Response::bad_request(true))?;
         (
             body.proposal,
@@ -594,7 +629,8 @@ fn change(
         )
     } else {
         (
-            parse_mutation_body(&request.body).ok_or_else(|| Response::bad_request(true))?,
+            parse_mutation_body::<ScopePreviewRequest>(&request.body)
+                .ok_or_else(|| Response::bad_request(true))?,
             None,
         )
     };
@@ -622,13 +658,16 @@ fn change(
     let persisted = impact(&disk, &old, &new, &shared);
     let merged = queue.merged_scope_view(&disk).map_err(|_| unavailable())?;
     let (rows, identities, graduations) = impact(&merged, &old, &new, &shared);
-    let mut preview = json!({
-        "before":view(&before,&text), "after":view(&after,&updated), "edit":proposal.edit,
-        "expands":expands, "impact":rows, "shared_candidates":shared
-    });
-    let id = fingerprint(
-        &serde_json::to_vec(&(&preview, identities, graduations, persisted)).expect("JSON values"),
-    );
+    let mut preview = ScopePreviewDto {
+        before: view(&before, &text),
+        after: view(&after, &updated),
+        edit: proposal.edit.clone(),
+        expands,
+        impact: rows,
+        shared_candidates: shared.iter().map(|name| name.to_string()).collect(),
+        confirmation: None,
+    };
+    let id = confirmation_id(&preview, identities, graduations, persisted);
     if let Some((provided, confirmed)) = confirmation {
         if provided != id || (expands && !confirmed) {
             return Err(stale());
@@ -643,8 +682,10 @@ fn change(
         // A failed readback cannot undo the rename.
         *replaced = true;
         eprintln!(
-            "freshcrab-api: scope {} -> {}: {}",
-            proposal.revision, preview["after"]["revision"], preview["edit"]
+            "freshcrab-api: scope {} -> {:?}: {}",
+            proposal.revision,
+            preview.after.revision,
+            serde_json::to_string(&preview.edit).expect("scope edit serializes")
         );
         #[cfg(test)]
         let read = tests::READBACK.take().unwrap_or(read);
@@ -659,9 +700,9 @@ fn change(
                 "The config file was replaced, but its contents changed before verification.",
             ));
         }
-        Ok(Response::json(&preview["after"]))
+        Ok(Response::json(&preview.after))
     } else {
-        preview["confirmation"] = json!(id);
+        preview.confirmation = Some(id);
         Ok(Response::json(&preview))
     }
 }
