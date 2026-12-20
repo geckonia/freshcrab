@@ -2,9 +2,9 @@
 #worker-control{margin-block:16px}
 #worker-control button{background:transparent;color:var(--success);border-color:var(--line-strong)}
 #worker-control button[data-action="cancel"]{color:var(--danger)}
-#worker-control button:hover{border-color:var(--link);background:var(--inset);filter:none}
-#worker-control button:active{background:var(--inset)}
-#worker-control button:disabled{color:var(--muted);cursor:default}
+#worker-control button:hover:not(:disabled){border-color:var(--link);background:var(--inset);filter:none}
+#worker-control button:active:not(:disabled){background:var(--inset)}
+#worker-control button:disabled{color:var(--muted)}
 </style>
 <script>
 (() => {
@@ -15,6 +15,7 @@
     const {action, request} = button.dataset;
     if (action === 'cancel' && !confirm('Request cancellation of this worker? A completed run may still file.')) return;
     button.disabled = true;
+    button.setAttribute('aria-busy', 'true');
     status.textContent = 'Saving…';
     try {
       const response = await fetch('/api/item/' + action, {
@@ -27,6 +28,8 @@
       }
     } catch {
       status.textContent = 'Could not confirm the request. Refresh to check the run.';
+    } finally {
+      button.removeAttribute('aria-busy');
     }
   });
 })();

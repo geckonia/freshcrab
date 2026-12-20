@@ -6,8 +6,8 @@
 #worker-log ol:empty{display:none}
 #worker-log time{color:var(--link)}
 #worker-log button{background:transparent;color:var(--link);border-color:currentColor}
-#worker-log button:hover{background:var(--inset)}
-#worker-log button:active{color:var(--text)}
+#worker-log button:hover:not(:disabled){background:var(--inset)}
+#worker-log button:active:not(:disabled){color:var(--text)}
 </style>
 <script>
 (() => {

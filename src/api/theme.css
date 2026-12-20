@@ -150,9 +150,15 @@ button {
   border-color: var(--accent); font-weight: 650; cursor: pointer;
   padding: 8px 16px;
 }
-button:hover { filter: brightness(1.08); }
-button:active { filter: brightness(.95); }
-button:disabled { opacity: .65; cursor: wait; }
+button:hover:not(:disabled) { filter: brightness(1.08); }
+button:active:not(:disabled) { filter: brightness(.95); }
+/* Disabled means unavailable; busy (aria-busy, set by the
+   page script while its request runs) means working. The
+   wait cursor belongs to busy alone, and a merely disabled
+   control does not light up on hover. */
+button:disabled { opacity: .65; cursor: not-allowed; }
+input:disabled, select:disabled, textarea:disabled { cursor: not-allowed; }
+[aria-busy="true"]:disabled, [aria-busy="true"] :disabled { cursor: wait; }
 details { margin: 12px 0; }
 summary {
   cursor: pointer; touch-action: manipulation;

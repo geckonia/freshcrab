@@ -9,52 +9,290 @@
 /// this sheet too rather than starting a third theme.
 pub const THEME_CSS: &str = include_str!("theme.css");
 
+/// The light `--bg` token, for the `theme-color` meta every
+/// page carries. Pinned to the sheet's token by test, so the
+/// browser chrome colour cannot drift from the page ground.
+pub const THEME_COLOR_LIGHT: &str = "#fff8ee";
+
+/// The dark `--bg` token; see [`THEME_COLOR_LIGHT`].
+pub const THEME_COLOR_DARK: &str = "#141210";
+
+/// The `theme-color` meta pair every HTML surface carries,
+/// built from the one pair of constants above: no renderer
+/// hardcodes its own copy of either colour.
+pub fn theme_color_meta() -> String {
+    format!(
+        "<meta name=\"theme-color\" media=\"(prefers-color-scheme: light)\" content=\"{THEME_COLOR_LIGHT}\">\n\
+         <meta name=\"theme-color\" media=\"(prefers-color-scheme: dark)\" content=\"{THEME_COLOR_DARK}\">"
+    )
+}
+
+/// Whitespace-normalized CSS for test assertions: runs of
+/// whitespace collapse to one space and spaces around
+/// punctuation drop, so reformatting a sheet (reindenting,
+/// joining or splitting rules) does not break a pin, while a
+/// changed selector or declaration still does. The descendant
+/// combinator survives as its single space.
+#[cfg(test)]
+pub(crate) fn css_normalized(css: &str) -> String {
+    // Punctuation whose surrounding whitespace is formatting:
+    // a space before or after it never changes the rule. The
+    // descendant combinator (a bare space, as in `nav a`,
+    // `a [href]` or `a :hover`) is not punctuation and
+    // survives; quoted strings and comments never leak into
+    // the comparison (strings verbatim, comments dropped),
+    // so a selector naming a different attribute value
+    // cannot false-match.
+    const DROP_BEFORE: &[char] = &[
+        '{', '}', ':', ';', ',', '>', ')', '=', '!', '+', '~', ']', '/', '|',
+    ];
+    const DROP_AFTER: &[char] = &[
+        '{', '}', ':', ';', ',', '>', '(', '=', '!', '+', '~', '[', '/', '|',
+    ];
+    // What a parenthesis holds decides whether spaces inside
+    // it are formatting: a media feature, a selector list, a
+    // calc() sum (where `+` needs its spaces) or a value.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Paren {
+        Media,
+        Selector,
+        Calc,
+        Value,
+    }
+    let mut out = String::with_capacity(css.len());
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut comment = false;
+    let mut pending_space = false;
+    // One entry per open brace: whether it holds declarations
+    // (a style rule) rather than nested rules (@media …).
+    let mut blocks: Vec<bool> = Vec::new();
+    let mut parens: Vec<Paren> = Vec::new();
+    let mut prelude_start = 0;
+    let mut chars = css.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if comment {
+            if ch == '*' && chars.peek() == Some(&'/') {
+                chars.next();
+                comment = false;
+            }
+            continue;
+        }
+        if let Some(open) = quote {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == open {
+                quote = None;
+            }
+            continue;
+        }
+        if ch == '/' && chars.peek() == Some(&'*') {
+            chars.next();
+            comment = true;
+            pending_space = !out.is_empty();
+            continue;
+        }
+        if ch.is_whitespace() {
+            pending_space = !out.is_empty();
+            continue;
+        }
+        if pending_space {
+            // A colon at selector level starts a pseudo-class:
+            // `a :hover` (descendant) is not `a:hover`. In a
+            // declaration block or a media feature the space
+            // before it is formatting.
+            let selector_colon = ch == ':'
+                && !blocks.last().copied().unwrap_or(false)
+                && matches!(parens.last(), None | Some(Paren::Selector))
+                && !out.ends_with(|last| DROP_AFTER.contains(&last));
+            // `@media (`: the space before a media query
+            // parenthesis is formatting; before any other
+            // parenthesis it can be a descendant combinator
+            // (`a :not(…)`), so it stays.
+            let media_paren = ch == '('
+                && ["@media", "@supports", "@container"]
+                    .iter()
+                    .any(|word| out.ends_with(word));
+            // calc() sums need the spaces around `+`.
+            let calc_plus =
+                parens.last() == Some(&Paren::Calc) && (ch == '+' || out.ends_with('+'));
+            if selector_colon
+                || calc_plus
+                || (!media_paren
+                    && !DROP_BEFORE.contains(&ch)
+                    && !out.ends_with(|last| DROP_AFTER.contains(&last)))
+            {
+                out.push(' ');
+            }
+            pending_space = false;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '(' => {
+                let kind = if ["@media", "@supports", "@container"]
+                    .iter()
+                    .any(|word| out.ends_with(word))
+                {
+                    Paren::Media
+                } else if [":not", ":is", ":where", ":has", ":matches"]
+                    .iter()
+                    .any(|word| out.ends_with(word))
+                {
+                    Paren::Selector
+                } else if ["calc", "min", "max", "clamp"]
+                    .iter()
+                    .any(|word| out.ends_with(word))
+                {
+                    Paren::Calc
+                } else {
+                    Paren::Value
+                };
+                parens.push(kind);
+            }
+            ')' => {
+                parens.pop();
+            }
+            '{' => {
+                let prelude = out[prelude_start..].trim_start();
+                let nested_rules = [
+                    "@media",
+                    "@supports",
+                    "@keyframes",
+                    "@layer",
+                    "@container",
+                    "@scope",
+                ]
+                .iter()
+                .any(|at| prelude.starts_with(at));
+                blocks.push(!nested_rules);
+            }
+            '}' => {
+                blocks.pop();
+                // A trailing declaration semicolon is
+                // formatting; one inside a quoted string was
+                // emitted verbatim above and never reaches here.
+                if out.ends_with(';') {
+                    out.pop();
+                }
+            }
+            _ => {}
+        }
+        out.push(ch);
+        if matches!(ch, '{' | '}' | ';') {
+            prelude_start = out.len();
+        }
+    }
+    // A pin ending mid-rule at a declaration semicolon
+    // matches whether or not that declaration ends the rule.
+    if quote.is_none() {
+        while out.ends_with(';') {
+            out.pop();
+            if out.ends_with(['"', '\'']) {
+                break;
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
-    use super::THEME_CSS;
+    use super::{THEME_COLOR_DARK, THEME_COLOR_LIGHT, THEME_CSS, css_normalized, theme_color_meta};
     use std::collections::BTreeMap;
 
-    /// The `--name: #rrggbb` tokens of one `:root` block: the
-    /// light block is the first, the dark block the one inside
-    /// the `prefers-color-scheme: dark` media query.
-    fn tokens(dark: bool) -> BTreeMap<String, String> {
-        let block = if dark {
-            let media = THEME_CSS
-                .find("prefers-color-scheme: dark")
-                .expect("dark token block");
-            &THEME_CSS[media..]
-        } else {
-            THEME_CSS
-        };
-        let start = block.find(":root {").expect("root block") + ":root {".len();
-        let end = block[start..].find('}').expect("root block end") + start;
-        block[start..end]
-            .lines()
-            .filter_map(|line| line.trim().strip_prefix("--"))
-            .filter_map(|line| line.split_once(':'))
-            .map(|(name, value)| {
-                (
-                    name.trim().to_string(),
-                    value.trim().trim_end_matches(';').to_string(),
-                )
-            })
-            .collect()
+    /// Assert the sheet carries `rule`, ignoring formatting
+    /// whitespace on both sides.
+    fn assert_rule(rule: &str, why: &str) {
+        assert!(
+            css_normalized(THEME_CSS).contains(&css_normalized(rule)),
+            "{why}: sheet lacks {rule}"
+        );
     }
 
-    fn luminance(hex: &str) -> f64 {
+    /// The `--name: #rrggbb` tokens of one `:root` block of
+    /// `css`: the light block is the plain one, the dark
+    /// block the one inside the `prefers-color-scheme: dark`
+    /// media query. Parsing ignores formatting whitespace
+    /// like the CSS assertions do: joined declarations and
+    /// compact selectors parse the same as the laid-out sheet.
+    fn tokens_from(css: &str, dark: bool) -> BTreeMap<String, String> {
+        // Comments carry no tokens and must not classify a
+        // block: strip them before scanning.
+        let mut stripped = String::with_capacity(css.len());
+        let mut rest = css;
+        while let Some(start) = rest.find("/*") {
+            stripped.push_str(&rest[..start]);
+            let Some(end) = rest[start..].find("*/") else {
+                rest = "";
+                break;
+            };
+            rest = &rest[start + end + 2..];
+        }
+        stripped.push_str(rest);
+        let mut rest = stripped.as_str();
+        loop {
+            let root = rest.find(":root").expect("root block");
+            let open = rest[root..].find('{').expect("root block open") + root;
+            let close = rest[open..].find('}').expect("root block end") + open;
+            // The dark block is the one whose preceding text
+            // (since the previous block) opens the dark media
+            // query, however it is spaced.
+            let squashed: String = rest[..root]
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            if squashed.contains("prefers-color-scheme:dark") == dark {
+                return rest[open + 1..close]
+                    .split(';')
+                    .filter_map(|decl| decl.trim().strip_prefix("--"))
+                    .filter_map(|decl| decl.split_once(':'))
+                    .map(|(name, value)| (name.trim().to_string(), value.trim().to_string()))
+                    .collect();
+            }
+            rest = &rest[close + 1..];
+        }
+    }
+
+    fn tokens(dark: bool) -> BTreeMap<String, String> {
+        tokens_from(THEME_CSS, dark)
+    }
+
+    /// Relative luminance of one token's `#rrggbb` value. A
+    /// malformed value fails naming the theme, the token and
+    /// the value itself, so the failure points at the broken
+    /// colour instead of a bare parse panic.
+    fn luminance(theme: &str, name: &str, hex: &str) -> f64 {
+        let digits = hex.strip_prefix('#').filter(|digits| {
+            digits.len() == 6 && digits.bytes().all(|byte| byte.is_ascii_hexdigit())
+        });
+        let Some(digits) = digits else {
+            panic!("{theme} theme token --{name} is not a #rrggbb colour: {hex:?}");
+        };
         let channel = |i: usize| {
-            let value = u8::from_str_radix(&hex[i..i + 2], 16).expect("hex token") as f64 / 255.0;
+            let value = u8::from_str_radix(&digits[i..i + 2], 16).expect("validated hex digits")
+                as f64
+                / 255.0;
             if value <= 0.03928 {
                 value / 12.92
             } else {
                 ((value + 0.055) / 1.055).powf(2.4)
             }
         };
-        0.2126 * channel(1) + 0.7152 * channel(3) + 0.0722 * channel(5)
+        0.2126 * channel(0) + 0.7152 * channel(2) + 0.0722 * channel(4)
     }
 
-    fn contrast(foreground: &str, background: &str) -> f64 {
-        let (a, b) = (luminance(foreground), luminance(background));
+    fn contrast(
+        theme: &str,
+        foreground: &str,
+        foreground_value: &str,
+        background: &str,
+        background_value: &str,
+    ) -> f64 {
+        let a = luminance(theme, foreground, foreground_value);
+        let b = luminance(theme, background, background_value);
         let (hi, lo) = if a >= b { (a, b) } else { (b, a) };
         (hi + 0.05) / (lo + 0.05)
     }
@@ -64,6 +302,14 @@ mod tests {
         for dark in [false, true] {
             let theme = if dark { "dark" } else { "light" };
             let tokens = tokens(dark);
+            // Every token but the radii is a colour: a
+            // malformed one fails here naming itself, even
+            // when no contrast pair uses it (e.g. --line).
+            for (name, value) in &tokens {
+                if !name.starts_with("radius") {
+                    luminance(theme, name, value);
+                }
+            }
             let token = |name: &str| {
                 tokens
                     .get(name)
@@ -78,10 +324,18 @@ mod tests {
                 "text", "muted", "accent", "link", "success", "warning", "danger",
             ] {
                 for background in ["bg", "panel", "inset"] {
-                    let ratio = contrast(token(foreground), token(background));
+                    let ratio = contrast(
+                        theme,
+                        foreground,
+                        token(foreground),
+                        background,
+                        token(background),
+                    );
                     assert!(
                         ratio >= 4.5,
-                        "{theme}: --{foreground} on --{background} is {ratio:.2}:1, below 4.5:1"
+                        "{theme}: --{foreground} ({}) on --{background} ({}) is {ratio:.2}:1, below 4.5:1",
+                        token(foreground),
+                        token(background)
                     );
                 }
             }
@@ -91,21 +345,55 @@ mod tests {
                 ("text", "mark-bg"),
                 ("warning", "mark-bg"),
             ] {
-                let ratio = contrast(token(foreground), token(background));
+                let ratio = contrast(
+                    theme,
+                    foreground,
+                    token(foreground),
+                    background,
+                    token(background),
+                );
                 assert!(
                     ratio >= 4.5,
-                    "{theme}: --{foreground} on --{background} is {ratio:.2}:1, below 4.5:1"
+                    "{theme}: --{foreground} ({}) on --{background} ({}) is {ratio:.2}:1, below 4.5:1",
+                    token(foreground),
+                    token(background)
                 );
             }
             // Control borders are non-text UI: WCAG 3:1.
             for background in ["bg", "panel"] {
-                let ratio = contrast(token("line-strong"), token(background));
+                let ratio = contrast(
+                    theme,
+                    "line-strong",
+                    token("line-strong"),
+                    background,
+                    token(background),
+                );
                 assert!(
                     ratio >= 3.0,
-                    "{theme}: --line-strong on --{background} is {ratio:.2}:1, below 3:1"
+                    "{theme}: --line-strong ({}) on --{background} ({}) is {ratio:.2}:1, below 3:1",
+                    token("line-strong"),
+                    token(background)
                 );
             }
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "dark theme token --accent is not a #rrggbb colour: \"#42cd4\"")]
+    fn malformed_colour_names_its_token() {
+        luminance("dark", "accent", "#42cd4");
+    }
+
+    #[test]
+    #[should_panic(expected = "light theme token --bg is not a #rrggbb colour: \"fff8ee\"")]
+    fn colour_without_hash_names_its_token() {
+        luminance("light", "bg", "fff8ee");
+    }
+
+    #[test]
+    #[should_panic(expected = "light theme token --text is not a #rrggbb colour: \"#301a1400\"")]
+    fn eight_digit_colour_names_its_token() {
+        luminance("light", "text", "#301a1400");
     }
 
     #[test]
@@ -123,32 +411,165 @@ mod tests {
         assert_eq!(tokens(true)["link"], "#20caa3");
         assert_eq!(tokens(false)["bg"], "#fff8ee");
         assert_eq!(tokens(false)["text"], "#301a14");
+        // The theme-color constants are the two --bg tokens,
+        // and the shared meta pair carries exactly them.
+        assert_eq!(tokens(false)["bg"], THEME_COLOR_LIGHT);
+        assert_eq!(tokens(true)["bg"], THEME_COLOR_DARK);
+        let meta = theme_color_meta();
+        for (scheme, colour) in [("light", THEME_COLOR_LIGHT), ("dark", THEME_COLOR_DARK)] {
+            let tag = format!(
+                "<meta name=\"theme-color\" media=\"(prefers-color-scheme: {scheme})\" content=\"{colour}\">"
+            );
+            assert_eq!(meta.matches(&tag).count(), 1, "meta pair lacks {tag}");
+        }
+        assert_eq!(meta.matches("theme-color").count(), 2);
+    }
+
+    #[test]
+    fn css_assertions_ignore_formatting_whitespace() {
+        // The same rule, reformatted three ways, normalizes
+        // to one string; a changed declaration does not.
+        let compact = css_normalized("dt{grid-column:1;font-weight:650}");
+        assert_eq!(
+            compact,
+            css_normalized("dt {\n  grid-column: 1;\n  font-weight: 650;\n}")
+        );
+        assert_eq!(
+            compact,
+            css_normalized("dt { grid-column:1; font-weight:650 }")
+        );
+        assert_ne!(compact, css_normalized("dt { grid-column: 2; }"));
+        // The descendant combinator is not formatting: a
+        // compound selector must not match a descendant one.
+        assert_ne!(
+            css_normalized("nav a { color: red; }"),
+            css_normalized("nav.a { color: red; }")
+        );
+        assert_ne!(
+            css_normalized("a [href] { color: red; }"),
+            css_normalized("a[href] { color: red; }")
+        );
+        // !important, media queries and combinators reformat
+        // freely.
+        assert_eq!(
+            css_normalized("[hidden] { display: none !important; }"),
+            css_normalized("[hidden]{display:none!important}")
+        );
+        assert_eq!(
+            css_normalized("@media (prefers-color-scheme: dark) { :root { --bg: #000; } }"),
+            css_normalized("@media(prefers-color-scheme:dark){:root{--bg:#000}}")
+        );
+        assert_eq!(
+            css_normalized("a + b ~ c > d { color: red; }"),
+            css_normalized("a+b~c>d{color:red}")
+        );
+        // A mid-rule pin ending in ';' matches whether or
+        // not the declaration ends the rule.
+        let pin = css_normalized("dt { grid-column: 1;");
+        assert!(css_normalized("dt{grid-column:1;font-weight:650}").contains(&pin));
+        assert!(css_normalized("dt { grid-column: 1 }").contains(&pin));
+        // Quoted strings are verbatim: a dead selector naming
+        // a different attribute value does not false-match.
+        assert_ne!(
+            css_normalized("nav[aria-label=\"Spend  period\"] a"),
+            css_normalized("nav[aria-label=\"Spend period\"] a")
+        );
+        // A descendant pseudo-class is not the compound one,
+        // and a sheet regressed to it must not contain the
+        // compound pin.
+        assert_ne!(
+            css_normalized("a :hover { color: red; }"),
+            css_normalized("a:hover { color: red; }")
+        );
+        assert_ne!(
+            css_normalized("a ::before { content: \"\"; }"),
+            css_normalized("a::before { content: \"\"; }")
+        );
+        assert!(
+            !css_normalized("button :hover:not(:disabled) { filter: brightness(1.08); }").contains(
+                &css_normalized("button:hover:not(:disabled) { filter: brightness(1.08); }")
+            )
+        );
+        // Declaration and media-feature colons reformat
+        // freely, as do font/grid slashes and attribute
+        // operators.
+        assert_eq!(
+            css_normalized("a { color : red; font: 1rem / 1.5 system-ui; }"),
+            css_normalized("a{color:red;font:1rem/1.5 system-ui}")
+        );
+        assert_eq!(
+            css_normalized("[lang |= \"en\"] { color: red; }"),
+            css_normalized("[lang|=\"en\"]{color:red}")
+        );
+        // Quoted semicolons and braces are verbatim, not
+        // declaration punctuation.
+        assert_ne!(
+            css_normalized("a::after { content: \";}\"; }"),
+            css_normalized("a::after { content: \"}\"; }")
+        );
+        assert_ne!(
+            css_normalized("a::after { content: \"x;}y\"; }"),
+            css_normalized("a::after { content: \"x}y\"; }")
+        );
+        // Comments are dropped, apostrophes in them included;
+        // calc() keeps the spaces its sum needs.
+        assert_eq!(
+            css_normalized("/* don't */ a { width: calc(1px + 2px); }"),
+            css_normalized("a{width:calc(1px + 2px)}")
+        );
+        assert_ne!(
+            css_normalized("a { width: calc(1px + 2px); }"),
+            css_normalized("a { width: calc(1px+2px); }")
+        );
+        // `and(` is not a media query: the space stays.
+        assert_ne!(
+            css_normalized("@media screen and (min-width: 1px) { a { color: red; } }"),
+            css_normalized("@media screen and(min-width:1px){a{color:red}}")
+        );
+    }
+
+    #[test]
+    fn token_parsing_ignores_formatting_whitespace() {
+        // Compact sheet: joined declarations, no spaces in
+        // the media query or around the root selectors.
+        let compact = ":root{color-scheme:light dark;--bg:#fff8ee;--text:#301a14}                       @media(prefers-color-scheme:dark){:root{--bg:#141210;--text:#f5f1e8}}";
+        assert_eq!(tokens_from(compact, false)["bg"], "#fff8ee");
+        assert_eq!(tokens_from(compact, false)["text"], "#301a14");
+        assert_eq!(tokens_from(compact, true)["bg"], "#141210");
+        assert_eq!(tokens_from(compact, true)["text"], "#f5f1e8");
+        // The laid-out sheet parses to the same tokens.
+        assert_eq!(tokens(false)["bg"], tokens_from(compact, false)["bg"]);
+        assert_eq!(tokens(true)["bg"], tokens_from(compact, true)["bg"]);
+        // A comment naming the dark query classifies nothing.
+        let commented = format!("/* prefers-color-scheme: dark */ {compact}");
+        assert_eq!(tokens_from(&commented, false)["bg"], "#fff8ee");
+        assert_eq!(tokens_from(&commented, true)["bg"], "#141210");
     }
 
     #[test]
     fn hidden_placeholder_and_table_rules_are_pinned() {
         // label{display:block} must not override [hidden]:
         // the scope page toggles labels via .hidden.
-        assert!(
-            THEME_CSS.contains("[hidden] { display: none !important; }"),
-            "sheet must restore [hidden] over display rules"
+        assert_rule(
+            "[hidden] { display: none !important; }",
+            "sheet must restore [hidden] over display rules",
         );
         // Browser-default placeholder grey fails AA on the
         // dark panel; placeholders are --muted at full opacity.
-        assert!(
-            THEME_CSS.contains("::placeholder { color: var(--muted); opacity: 1; }"),
-            "placeholder must use the muted token at opacity 1"
+        assert_rule(
+            "::placeholder { color: var(--muted); opacity: 1; }",
+            "placeholder must use the muted token at opacity 1",
         );
         // The queue table's striped class is live, and narrow
         // (two-column) tables opt out of the wide-table
         // min-width instead of scrolling on mobile.
-        assert!(
-            THEME_CSS.contains(".striped tbody tr:nth-child(even)"),
-            "striped queue rows need a stripe rule"
+        assert_rule(
+            ".striped tbody tr:nth-child(even)",
+            "striped queue rows need a stripe rule",
         );
-        assert!(
-            THEME_CSS.contains(".overflow-auto table.narrow { min-width: 0; }"),
-            "narrow tables must opt out of the wide min-width"
+        assert_rule(
+            ".overflow-auto table.narrow { min-width: 0; }",
+            "narrow tables must opt out of the wide min-width",
         );
     }
 
@@ -159,13 +580,13 @@ mod tests {
         // Explicit column placement keeps every description in
         // the description column and every term in the term
         // column, whatever the counts per term.
-        assert!(
-            THEME_CSS.contains("dt { grid-column: 1;"),
-            "terms must be placed in the first grid column"
+        assert_rule(
+            "dt { grid-column: 1;",
+            "terms must be placed in the first grid column",
         );
-        assert!(
-            THEME_CSS.contains("dd { grid-column: 2;"),
-            "descriptions must be placed in the second grid column"
+        assert_rule(
+            "dd { grid-column: 2;",
+            "descriptions must be placed in the second grid column",
         );
         // The Dashboard and summary link rules outrank a bare
         // [aria-current] selector, so the current-link rule
@@ -177,10 +598,54 @@ mod tests {
             "#summary a[aria-current=\"true\"]",
             "a[aria-current=\"true\"]",
         ] {
+            assert_rule(selector, "current-link rule must cover its contexts");
+        }
+    }
+
+    #[test]
+    fn disabled_and_busy_controls_are_distinct() {
+        // Hover/active feedback is for controls that can be
+        // used: a disabled control must not light up.
+        assert_rule(
+            "button:hover:not(:disabled) { filter: brightness(1.08); }",
+            "hover feedback must skip disabled buttons",
+        );
+        assert_rule(
+            "button:active:not(:disabled) { filter: brightness(.95); }",
+            "active feedback must skip disabled buttons",
+        );
+        // Plain disabled means unavailable, not working: the
+        // wait cursor belongs to aria-busy alone.
+        assert_rule(
+            "button:disabled { opacity: .65; cursor: not-allowed; }",
+            "disabled buttons must not claim to be busy",
+        );
+        assert_rule(
+            "[aria-busy=\"true\"]:disabled, [aria-busy=\"true\"] :disabled { cursor: wait; }",
+            "busy controls carry the wait cursor",
+        );
+        let sheet = css_normalized(THEME_CSS);
+        for unguarded in [
+            "button:hover {",
+            "button:hover,",
+            "button:hover:not(.",
+            "button:hover::",
+            "button:hover>",
+            "button:active {",
+            "button:active,",
+            "button:active:not(.",
+            "button:active::",
+            "button:active>",
+        ] {
             assert!(
-                THEME_CSS.contains(selector),
-                "current-link rule must cover {selector}"
+                !sheet.contains(&css_normalized(unguarded)),
+                "no unguarded button hover/active rule: {unguarded}"
             );
         }
+        assert_eq!(
+            sheet.matches("cursor:wait").count(),
+            1,
+            "wait cursor only under aria-busy"
+        );
     }
 }

@@ -170,6 +170,25 @@ def check(browser, daemon, url, overrides_url, repository_url):
         page.get_by_role("link", name="Updater Scope").click()
         expect(page.locator("#mode")).to_have_text("Explicit list")
         expect(page.locator("#apply")).to_be_hidden()
+        # Loaded means not busy, and the theme-color metas
+        # agree with the sheet's --bg tokens.
+        assert page.locator("#controls").get_attribute("aria-busy") is None
+        assert page.locator("#apply").get_attribute("aria-busy") is None
+        colours = page.evaluate(
+            """[...document.querySelectorAll('meta[name=theme-color]')]
+               .map(meta => [meta.media, meta.content])"""
+        )
+        assert colours == [
+            ["(prefers-color-scheme: light)", "#fff8ee"],
+            ["(prefers-color-scheme: dark)", "#141210"],
+        ], colours
+        assert (
+            page.evaluate(
+                "getComputedStyle(document.documentElement)"
+                ".getPropertyValue('--bg').trim()"
+            )
+            == "#fff8ee"
+        )
         expect(reasons).to_contain_text("No package overrides.")
         assert "secret" not in page.content()
         page.get_by_label("Action").select_option("remove_package")

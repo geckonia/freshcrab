@@ -21,6 +21,7 @@ document.getElementById('update-check').addEventListener('submit', async event =
   const status = document.getElementById('check-status');
   if (button.disabled) return;
   button.disabled = true;
+  button.setAttribute('aria-busy', 'true');
   status.textContent = 'Requesting check…';
   try {
     const response = await fetch(form.action, {
@@ -34,6 +35,7 @@ document.getElementById('update-check').addEventListener('submit', async event =
   } catch {
     status.textContent = 'Check not confirmed. Refresh before retrying.';
   } finally {
+    button.removeAttribute('aria-busy');
     button.disabled = false;
   }
 });

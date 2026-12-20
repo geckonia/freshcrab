@@ -972,9 +972,10 @@ pub fn unreachable_page(
     let body = format!(
         "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
-         <meta name=\"color-scheme\" content=\"light dark\">\
+         <meta name=\"color-scheme\" content=\"light dark\">{}\
          <title>freshcrab daemon unreachable</title><style>{}</style></head>\
          <body><main><h1>Daemon unreachable</h1><p>The freshcrab daemon API at {} could not be used: {}.</p>{last}</main></body></html>",
+        freshcrab::api::theme::theme_color_meta(),
         freshcrab::api::theme::THEME_CSS,
         escape_html(&daemon.display()),
         escape_html(&error.to_string())

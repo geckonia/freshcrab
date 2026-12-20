@@ -123,11 +123,13 @@ pub fn route_html(
     match request.path.as_str() {
         "/scope" => Response::ok(
             "text/html; charset=utf-8",
-            include_str!("scope.html").replacen(
-                "/*__THEME__*/",
-                freshcrab::api::theme::THEME_CSS,
-                1,
-            ),
+            include_str!("scope.html")
+                .replacen("/*__THEME__*/", freshcrab::api::theme::THEME_CSS, 1)
+                .replacen(
+                    "<!--__THEME_COLOR__-->",
+                    &freshcrab::api::theme::theme_color_meta(),
+                    1,
+                ),
         ),
         "/" => {
             let present = state
@@ -206,8 +208,7 @@ fn page_start(title: &str) -> String {
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<meta name="theme-color" media="(prefers-color-scheme: light)" content="#fff8ee">
-<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#141210">
+{theme_color}
 <title>freshcrab {title}</title>
 <style>{theme}</style></head>
 <body><header id="top"><nav aria-label="Site"><div>
@@ -220,7 +221,8 @@ fn page_start(title: &str) -> String {
 </div></nav></header>
 <main id="main" tabindex="-1">
 "##,
-        theme = freshcrab::api::theme::THEME_CSS
+        theme = freshcrab::api::theme::THEME_CSS,
+        theme_color = freshcrab::api::theme::theme_color_meta()
     )
 }
 
@@ -1478,6 +1480,7 @@ var decisionSection = document.currentScript && document.currentScript.closest("
     if (token) headers["Authorization"] = "Bearer " + token;
     result.textContent = "Recording…";
     button.disabled = true;
+    button.setAttribute("aria-busy", "true");
     fetch(form.dataset.decide, {
       method: "POST",
       headers: headers,
@@ -1485,6 +1488,7 @@ var decisionSection = document.currentScript && document.currentScript.closest("
     }).then(function (response) {
       return response.json().catch(function () { return null; }).then(function (data) {
         if (response.ok && data && data.recorded === true) { window.location.reload(); return; }
+        button.removeAttribute("aria-busy");
         button.disabled = false;
         if (response.ok && data && data.recorded === false) {
           result.textContent = "Dry run: simulated outcome " + (data.outcome || "would-record") + " — not recorded, nothing was persisted.";
@@ -1505,6 +1509,7 @@ var decisionSection = document.currentScript && document.currentScript.closest("
         result.textContent = "Refused (" + response.status + "): the decision was not recorded. Reload the page and check the escalation is still current.";
       });
     }).catch(function () {
+      button.removeAttribute("aria-busy");
       button.disabled = false;
       result.textContent = "The daemon could not be reached; the decision was not recorded.";
     });

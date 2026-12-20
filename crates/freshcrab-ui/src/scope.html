@@ -3,8 +3,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<meta name="theme-color" media="(prefers-color-scheme: light)" content="#fff8ee">
-<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#141210">
+<!--__THEME_COLOR__-->
 <title>Updater Scope · freshcrab</title>
 <style>
 /*__THEME__*/
@@ -13,9 +12,9 @@ body{max-width:60rem}
 #impact p,#reasons dd{content-visibility:auto}
 code{display:block;color:var(--muted)}
 #warning,#message{color:var(--warning)}
-#controls:disabled button::before,#apply:disabled::before{content:"";display:inline-block;width:.8em;height:.8em;margin-right:.5em;border:2px solid currentColor;border-right-color:transparent;border-radius:50%}
+#controls[aria-busy="true"] button::before,#apply[aria-busy="true"]::before{content:"";display:inline-block;width:.8em;height:.8em;margin-right:.5em;border:2px solid currentColor;border-right-color:transparent;border-radius:50%}
 @media(prefers-reduced-motion:no-preference){
-  #controls:disabled button::before,#apply:disabled::before{animation:spin .8s linear infinite}
+  #controls[aria-busy="true"] button::before,#apply[aria-busy="true"]::before{animation:spin .8s linear infinite}
   @keyframes spin{to{transform:rotate(1turn)}}
 }
 </style>
@@ -38,7 +37,7 @@ code{display:block;color:var(--muted)}
   <dl id="reasons"></dl>
 </section>
 <form id="editor" autocomplete="off">
-  <fieldset id="controls" disabled>
+  <fieldset id="controls" disabled aria-busy="true">
     <legend>Change Scope</legend>
     <div class="pair">
       <label>Action
@@ -110,6 +109,7 @@ function show(scope) {
 }
 async function request(path, body, progress, done) {
   $('controls').disabled = $('apply').disabled = $('expand').disabled = true;
+  for (const id of ['controls', 'apply', 'expand']) $(id).setAttribute('aria-busy', 'true');
   $('message').textContent = progress;
   try {
     const response = await fetch('/api/scope' + path, body ?
@@ -123,6 +123,7 @@ async function request(path, body, progress, done) {
     $('message').textContent = error.message + ' Reload to check the current scope.';
     $('message').focus();
   } finally {
+    for (const id of ['controls', 'apply', 'expand']) $(id).removeAttribute('aria-busy');
     $('controls').disabled = $('current').hidden;
     $('apply').disabled = $('expand').disabled = false;
   }

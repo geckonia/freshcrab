@@ -158,7 +158,7 @@ fn obs_build_renders_from_served_state_with_safe_links_and_wrapping() {
     )
     .body;
     assert!(html.contains("<h2>OBS Branch Build</h2>"));
-    assert!(html.contains("overflow-wrap:anywhere"));
+    assert!(css_normalized(&html).contains(&css_normalized("overflow-wrap: anywhere")));
     assert!(html.contains("translate=\"no\">default · home:me:branch/renamed"));
     assert!(html.contains("translate=\"no\">&lt;script&gt; / x86_64"));
     assert!(html.contains("worker-reported, revision unverified"));
@@ -304,6 +304,300 @@ fn get(path: &str) -> HttpRequest {
         body: Vec::new(),
         content_type: None,
     }
+}
+
+/// Whitespace-normalized CSS for assertions, mirroring the
+/// theme tests: formatting changes do not break a pin, a
+/// changed selector or declaration does.
+fn css_normalized(css: &str) -> String {
+    // Punctuation whose surrounding whitespace is formatting:
+    // a space before or after it never changes the rule. The
+    // descendant combinator (a bare space, as in `nav a`,
+    // `a [href]` or `a :hover`) is not punctuation and
+    // survives; quoted strings and comments never leak into
+    // the comparison (strings verbatim, comments dropped),
+    // so a selector naming a different attribute value
+    // cannot false-match.
+    const DROP_BEFORE: &[char] = &[
+        '{', '}', ':', ';', ',', '>', ')', '=', '!', '+', '~', ']', '/', '|',
+    ];
+    const DROP_AFTER: &[char] = &[
+        '{', '}', ':', ';', ',', '>', '(', '=', '!', '+', '~', '[', '/', '|',
+    ];
+    // What a parenthesis holds decides whether spaces inside
+    // it are formatting: a media feature, a selector list, a
+    // calc() sum (where `+` needs its spaces) or a value.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Paren {
+        Media,
+        Selector,
+        Calc,
+        Value,
+    }
+    let mut out = String::with_capacity(css.len());
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut comment = false;
+    let mut pending_space = false;
+    // One entry per open brace: whether it holds declarations
+    // (a style rule) rather than nested rules (@media …).
+    let mut blocks: Vec<bool> = Vec::new();
+    let mut parens: Vec<Paren> = Vec::new();
+    let mut prelude_start = 0;
+    let mut chars = css.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if comment {
+            if ch == '*' && chars.peek() == Some(&'/') {
+                chars.next();
+                comment = false;
+            }
+            continue;
+        }
+        if let Some(open) = quote {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == open {
+                quote = None;
+            }
+            continue;
+        }
+        if ch == '/' && chars.peek() == Some(&'*') {
+            chars.next();
+            comment = true;
+            pending_space = !out.is_empty();
+            continue;
+        }
+        if ch.is_whitespace() {
+            pending_space = !out.is_empty();
+            continue;
+        }
+        if pending_space {
+            // A colon at selector level starts a pseudo-class:
+            // `a :hover` (descendant) is not `a:hover`. In a
+            // declaration block or a media feature the space
+            // before it is formatting.
+            let selector_colon = ch == ':'
+                && !blocks.last().copied().unwrap_or(false)
+                && matches!(parens.last(), None | Some(Paren::Selector))
+                && !out.ends_with(|last| DROP_AFTER.contains(&last));
+            // `@media (`: the space before a media query
+            // parenthesis is formatting; before any other
+            // parenthesis it can be a descendant combinator
+            // (`a :not(…)`), so it stays.
+            let media_paren = ch == '('
+                && ["@media", "@supports", "@container"]
+                    .iter()
+                    .any(|word| out.ends_with(word));
+            // calc() sums need the spaces around `+`.
+            let calc_plus =
+                parens.last() == Some(&Paren::Calc) && (ch == '+' || out.ends_with('+'));
+            if selector_colon
+                || calc_plus
+                || (!media_paren
+                    && !DROP_BEFORE.contains(&ch)
+                    && !out.ends_with(|last| DROP_AFTER.contains(&last)))
+            {
+                out.push(' ');
+            }
+            pending_space = false;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '(' => {
+                let kind = if ["@media", "@supports", "@container"]
+                    .iter()
+                    .any(|word| out.ends_with(word))
+                {
+                    Paren::Media
+                } else if [":not", ":is", ":where", ":has", ":matches"]
+                    .iter()
+                    .any(|word| out.ends_with(word))
+                {
+                    Paren::Selector
+                } else if ["calc", "min", "max", "clamp"]
+                    .iter()
+                    .any(|word| out.ends_with(word))
+                {
+                    Paren::Calc
+                } else {
+                    Paren::Value
+                };
+                parens.push(kind);
+            }
+            ')' => {
+                parens.pop();
+            }
+            '{' => {
+                let prelude = out[prelude_start..].trim_start();
+                let nested_rules = [
+                    "@media",
+                    "@supports",
+                    "@keyframes",
+                    "@layer",
+                    "@container",
+                    "@scope",
+                ]
+                .iter()
+                .any(|at| prelude.starts_with(at));
+                blocks.push(!nested_rules);
+            }
+            '}' => {
+                blocks.pop();
+                // A trailing declaration semicolon is
+                // formatting; one inside a quoted string was
+                // emitted verbatim above and never reaches here.
+                if out.ends_with(';') {
+                    out.pop();
+                }
+            }
+            _ => {}
+        }
+        out.push(ch);
+        if matches!(ch, '{' | '}' | ';') {
+            prelude_start = out.len();
+        }
+    }
+    // A pin ending mid-rule at a declaration semicolon
+    // matches whether or not that declaration ends the rule.
+    if quote.is_none() {
+        while out.ends_with(';') {
+            out.pop();
+            if out.ends_with(['"', '\'']) {
+                break;
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn scope_page_renders_shared_theme_and_theme_color() {
+    let response = route_test(&get("/scope"), &canned_snapshot(), &canned_config());
+    assert_eq!(response.status, 200);
+    let html = &response.body;
+    // The token sheet is injected into the static page: the
+    // placeholder is gone and the sheet itself is present.
+    assert!(
+        html.contains(freshcrab::api::theme::THEME_CSS),
+        "scope page lacks the shared theme sheet"
+    );
+    assert!(
+        !html.contains("__THEME"),
+        "scope page still carries a theme placeholder: {html}"
+    );
+    // Theme-color is the shared pair (the two --bg tokens),
+    // exactly once each, beside the color-scheme meta.
+    assert!(
+        html.contains(&freshcrab::api::theme::theme_color_meta()),
+        "scope page lacks the shared theme-color pair"
+    );
+    assert_eq!(html.matches("theme-color").count(), 2);
+    assert!(html.contains("<meta name=\"color-scheme\" content=\"light dark\">"));
+    // Busy is not disabled: the spinner keys on aria-busy,
+    // the initial load starts busy, and the request script
+    // sets and clears the mark around its fetch — an error
+    // leaves the controls disabled with no spinner.
+    let sheet = css_normalized(html);
+    for rule in [
+        "#controls[aria-busy=\"true\"] button::before",
+        "#apply[aria-busy=\"true\"]::before",
+    ] {
+        assert!(
+            sheet.contains(&css_normalized(rule)),
+            "scope spinner must key on aria-busy: {rule}"
+        );
+    }
+    assert!(
+        !sheet.contains(&css_normalized("#controls:disabled")),
+        "scope spinner must not key on disabled"
+    );
+    assert!(
+        html.contains("<fieldset id=\"controls\" disabled aria-busy=\"true\">"),
+        "scope controls start disabled and busy while loading"
+    );
+    assert!(html.contains("setAttribute('aria-busy', 'true')"));
+    assert!(html.contains("removeAttribute('aria-busy')"));
+    // Set before the fetch, cleared after it: busy spans
+    // the request, not just the page text.
+    let set = html.find("setAttribute('aria-busy'").expect("set busy");
+    let fetch = html.find("await fetch('/api/scope'").expect("scope fetch");
+    let clear = html
+        .find("removeAttribute('aria-busy')")
+        .expect("clear busy");
+    assert!(
+        set < fetch && fetch < clear,
+        "aria-busy must span the fetch"
+    );
+    // The dashboard head carries the same shared pair.
+    let dashboard = route_test(&get("/"), &canned_snapshot(), &canned_config()).body;
+    assert!(dashboard.contains(&freshcrab::api::theme::theme_color_meta()));
+    assert_eq!(dashboard.matches("theme-color").count(), 2);
+}
+
+#[test]
+fn component_fragments_distinguish_disabled_from_busy() {
+    // The fragments render verbatim (include_str in
+    // run_controls.rs / item_log.rs), so pinning the files
+    // pins the rendered page: hover/active feedback skips
+    // disabled buttons, and the worker-control script marks
+    // its button busy for the request, not merely disabled.
+    for (name, fragment, rules) in [
+        (
+            "run_controls",
+            include_str!("../src/webui/run_controls.html"),
+            [
+                "#worker-control button:hover:not(:disabled)",
+                "#worker-control button:active:not(:disabled)",
+            ],
+        ),
+        (
+            "item_log",
+            include_str!("../src/webui/item_log.html"),
+            [
+                "#worker-log button:hover:not(:disabled)",
+                "#worker-log button:active:not(:disabled)",
+            ],
+        ),
+    ] {
+        let sheet = css_normalized(fragment);
+        for rule in rules {
+            assert!(sheet.contains(&css_normalized(rule)), "{name} lacks {rule}");
+        }
+        for unguarded in [
+            "button:hover{",
+            "button:hover,",
+            "button:hover:not(.",
+            "button:hover::",
+            "button:hover>",
+            "button:active{",
+            "button:active,",
+            "button:active:not(.",
+            "button:active::",
+            "button:active>",
+        ] {
+            assert!(
+                !sheet.contains(unguarded),
+                "{name} has an unguarded hover/active rule: {unguarded}"
+            );
+        }
+    }
+    let run_controls = include_str!("../src/webui/run_controls.html");
+    assert!(run_controls.contains("button.setAttribute('aria-busy', 'true')"));
+    assert!(run_controls.contains("button.removeAttribute('aria-busy')"));
+    let set = run_controls
+        .find("button.setAttribute('aria-busy'")
+        .expect("set busy");
+    let fetch = run_controls.find("await fetch(").expect("control fetch");
+    let clear = run_controls
+        .find("button.removeAttribute('aria-busy')")
+        .expect("clear busy");
+    assert!(
+        set < fetch && fetch < clear,
+        "aria-busy must span the fetch"
+    );
 }
 
 fn loopback_addr() -> SocketAddr {
@@ -2941,6 +3235,17 @@ fn assert_decision_form(html: &str, endpoint: &str) {
     assert!(bound < handler, "one-binding guard after handler: {html}");
     let enable = html.find("disabled = false").expect("enable submit");
     assert!(handler < enable, "submit enabled before handler: {html}");
+    // Busy while recording, merely disabled before the
+    // script binds: aria-busy is set with the submit disable
+    // and cleared wherever the button is re-enabled.
+    assert!(
+        html.contains("button.setAttribute(\"aria-busy\", \"true\")"),
+        "submit does not mark the button busy: {html}"
+    );
+    assert!(
+        html.contains("button.removeAttribute(\"aria-busy\")"),
+        "busy mark is never cleared: {html}"
+    );
     assert!(html.contains("querySelector(\"[data-token]\")"), "{html}");
     assert!(html.contains("data.recorded === false"), "{html}");
     assert!(html.contains("Dry run"), "{html}");

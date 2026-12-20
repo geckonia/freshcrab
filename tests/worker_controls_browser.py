@@ -62,6 +62,9 @@ def main(port: int, daemon: str) -> None:
         cancel.press("Enter")
         status = page.locator("#worker-control").get_by_role("status")
         expect(status).to_contain_text("Cancellation requested")
+        # Done means disabled but no longer busy.
+        expect(cancel).to_be_disabled()
+        assert cancel.get_attribute("aria-busy") is None
         page.reload()
         expect(cancel).to_have_count(0)
         expect(page.get_by_text("Cancellation requested", exact=True)).to_be_visible()

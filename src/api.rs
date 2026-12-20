@@ -1532,11 +1532,10 @@ impl Response {
         format!(
             "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">\
              <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
-             <meta name=\"color-scheme\" content=\"light dark\">\
-             <meta name=\"theme-color\" media=\"(prefers-color-scheme: light)\" content=\"#fff8ee\">\
-             <meta name=\"theme-color\" media=\"(prefers-color-scheme: dark)\" content=\"#141210\">\
+             <meta name=\"color-scheme\" content=\"light dark\">{}\
              <title>freshcrab 404 {message}</title><style>{}</style></head>\
              <body><main><h1>404 {message}</h1><p><a href=\"/\">back to the queue</a></p></main></body></html>",
+            theme::theme_color_meta(),
             theme::THEME_CSS
         )
     }
@@ -10178,12 +10177,18 @@ mod tests {
         // right on the cells themselves: the theme sheet sets
         // th/td text-align, so table inheritance cannot do it.
         assert!(html.contains("<nav aria-label=\"Spend pages\">"));
+        // The shared theme-color pair, exactly once each.
+        assert!(html.contains(&super::theme::theme_color_meta()));
+        assert_eq!(html.matches("theme-color").count(), 2);
         for rule in [
             "nav[aria-label=\"Spend period\"], nav[aria-label=\"Spend pages\"]",
             "nav[aria-label=\"Spend period\"] a, nav[aria-label=\"Spend pages\"] a",
             "th, td { text-align: right;",
         ] {
-            assert!(html.contains(rule), "spend sheet must carry {rule}");
+            assert!(
+                super::theme::css_normalized(&html).contains(&super::theme::css_normalized(rule)),
+                "spend sheet must carry {rule}"
+            );
         }
         let detail = parse_query("package=foo&page=2");
         let json = budget_json(&panel, &detail);
@@ -11789,6 +11794,11 @@ mod tests {
             ] {
                 assert!(page.body.contains(needle), "404 page lacks {needle:?}");
             }
+            assert!(
+                page.body.contains(&super::theme::theme_color_meta()),
+                "404 page lacks the shared theme-color pair"
+            );
+            assert_eq!(page.body.matches("theme-color").count(), 2);
         }
     }
 
