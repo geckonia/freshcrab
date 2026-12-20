@@ -437,11 +437,26 @@ fn expand_spec_macros_bounded(
     // ever decoding a character.
     let original = value;
     let mut value = value.to_string();
+    // Whether a definition is one rpm evaluates (`%(...)`,
+    // `%{lua`), checked once per macro: the check scans the
+    // whole definition, so repeating it per reference is
+    // quadratic in references × definition length, and the
+    // output budget does not bound that scanning. The
+    // definitions do not change across passes.
+    let mut rpm_evaluated: std::collections::HashMap<String, bool> =
+        std::collections::HashMap::new();
     for _ in 0..5 {
         let mut out: Vec<u8> = Vec::with_capacity(value.len().min(max_bytes));
         let bytes = value.as_bytes();
         let mut i = 0;
         let mut changed = false;
+        // Once a braced opener finds no closing brace, no
+        // later opener in this pass can find one either — its
+        // suffix is a subset — so the search runs once per
+        // pass, not once per opener over the whole remaining
+        // suffix. Plain macros and `%%` escapes after an
+        // unclosed opener still read as written.
+        let mut no_closing_brace = false;
         while i < bytes.len() {
             if bytes[i] == b'%' && i + 1 < bytes.len() && bytes[i + 1] == b'%' {
                 // `%%` is the escape for a literal `%`: copy both
@@ -463,7 +478,14 @@ fn expand_spec_macros_bounded(
                 // it stays literal, so the caller fails closed
                 // instead of reading a wrong-but-plausible value.
                 let (name, conditional, end) = if bytes[i + 1] == b'{' {
-                    let Some(close) = value[i + 2..].find('}') else {
+                    let close = if no_closing_brace {
+                        None
+                    } else {
+                        let close = value[i + 2..].find('}');
+                        no_closing_brace = close.is_none();
+                        close
+                    };
+                    let Some(close) = close else {
                         if !append(&mut out, b"%", max_bytes) {
                             return original.to_string();
                         }
@@ -526,7 +548,19 @@ fn expand_spec_macros_bounded(
                     i = end;
                     continue;
                 }
-                match (defs.get(&name), &conditional) {
+                let definition = defs.get(&name);
+                let def_is_rpm_evaluated = match definition {
+                    Some(Some(def)) => match rpm_evaluated.get(&name) {
+                        Some(&evaluated) => evaluated,
+                        None => {
+                            let evaluated = def.contains("%(") || def.contains("%{lua");
+                            rpm_evaluated.insert(name.clone(), evaluated);
+                            evaluated
+                        }
+                    },
+                    _ => false,
+                };
+                match (definition, &conditional) {
                     // Defined: `%{?name:value}` expands the
                     // value, `%{!?name:value}` nothing, and the
                     // plain forms the definition itself — unless
@@ -540,7 +574,7 @@ fn expand_spec_macros_bounded(
                     (Some(Some(_)), Some((true, Some(_)))) => {
                         changed = true;
                     }
-                    (Some(Some(def)), _) if !def.contains("%(") && !def.contains("%{lua") => {
+                    (Some(Some(def)), _) if !def_is_rpm_evaluated => {
                         if !append(&mut out, def.as_bytes(), max_bytes) {
                             return original.to_string();
                         }
@@ -941,6 +975,51 @@ mod tests {
         assert_eq!(
             expand_spec_macros_bounded("123456789", &defs, false, 8),
             "123456789"
+        );
+    }
+
+    #[test]
+    fn expand_spec_macros_unclosed_brace_stays_literal() {
+        // No closing brace: the opener stays literal, and a
+        // plain macro or `%%` escape after it still reads as
+        // written instead of the rest being copied blindly.
+        let mut defs = std::collections::HashMap::new();
+        defs.insert("a".to_string(), Some("1".to_string()));
+        assert_eq!(
+            expand_spec_macros("%{unclosed %a", &defs, false),
+            "%{unclosed 1"
+        );
+        assert_eq!(
+            expand_spec_macros("%{unclosed %%{a}", &defs, false),
+            "%{unclosed %{a}"
+        );
+        assert_eq!(
+            expand_spec_macros("%{a} %{unclosed %{a", &defs, false),
+            "1 %{unclosed %{a"
+        );
+    }
+
+    #[test]
+    fn expand_spec_macros_scanning_work_is_bounded() {
+        // Repeated unclosed openers: each one searching the
+        // whole remaining suffix for a closing brace is
+        // quadratic in the input, and the output budget does
+        // not bound that scanning. One failed search settles
+        // every later opener in the pass. Repeated references
+        // to a definition rpm evaluates are the same shape:
+        // the evaluable check scans the definition once, not
+        // once per reference.
+        let mut defs = std::collections::HashMap::new();
+        defs.insert("a".to_string(), Some(format!("{}%(", "x".repeat(400_000))));
+        let unclosed = "%{".repeat(400_000);
+        assert_eq!(
+            expand_spec_macros_bounded(&unclosed, &defs, false, unclosed.len()),
+            unclosed
+        );
+        let references = "%{a}".repeat(40_000);
+        assert_eq!(
+            expand_spec_macros_bounded(&references, &defs, false, references.len()),
+            references
         );
     }
 
