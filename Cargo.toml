@@ -138,6 +138,16 @@ clap_complete = { version = "4", optional = true }
 clap_mangen = { version = "0.3", optional = true }
 html5ever = "0.40"
 roxmltree = { version = "0.21", default-features = false, features = ["std"] }
+# PEP 440 parsing for the PyPI collector's pre-release check
+# (src/collectors/mod.rs): pep440_rs is uv's PEP 440 library, so
+# the grammar is the ecosystem's own, not a keyword scan. Its
+# transitive dependencies are already in the lock except
+# unscanny.
+pep440_rs = "0.7"
+# SemVer parsing for the npm/crates.io pre-release check
+# (src/collectors/mod.rs): the semver crate is Cargo's own
+# grammar. No transitive dependencies.
+semver = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Darwin ACLs require acl_get_fd_np, not a Linux POSIX xattr probe.

@@ -322,18 +322,24 @@ pub fn pypi_name(package: &str) -> Option<String> {
 /// True when `version` is a pre-release under PEP 440, or does not
 /// parse as a PEP 440 version at all: classification fails closed,
 /// so an empty or garbage version (`foo`, `1.0foo`) is never the
-/// latest *stable* pick. The accepted core is the logical PEP 440
-/// shape — optional `v`, optional epoch (`1!2.0`), a numeric core,
-/// then pre (`a`/`b`/`c`/`rc`/`alpha`/`beta`/`pre`/`preview`, with
-/// or without a number: `1.0a` is `1.0a0`), post (`.postN`, `-N`)
-/// and dev (`.devN`) segments — each at most once, in that
-/// order — with `.`/`-`/`_`/no separator. A
-/// dev segment is a pre-release even after a post segment
-/// (`1.0.post1.dev1`). The local segment after `+` is ignored:
-/// `1.0.0+beta.1` is a stable release with metadata, not a beta.
-/// PyPI uses this check to pick the latest stable version.
+/// latest *stable* pick. Parsing is `pep440_rs`'s job: `1.0a` is
+/// `1.0a0`, a dev segment is a pre-release even after a post
+/// segment (`1.0.post1.dev1`), and the local segment after `+` is
+/// metadata, so `1.0.0+beta.1` is a stable release, not a beta.
+/// PyPI uses this check to pick the latest stable version; npm
+/// and crates.io versions are SemVer and go through
+/// `is_semver_prerelease_version` instead — the two grammars
+/// disagree (`1.0-1` is a PEP 440 post-release but a SemVer
+/// pre-release, `1.0.0.0` is PEP 440 but not SemVer), so each
+/// registry is classified by its own grammar. RPM versions are
+/// neither: they are only ordered (`crate::version::rpmvercmp`,
+/// where `~` sorts before the release), never classified here.
 pub fn is_prerelease_version(version: &str) -> bool {
-    pep440_is_prerelease(version)
+    use std::str::FromStr;
+    match pep440_rs::Version::from_str(version.trim()) {
+        Ok(parsed) => parsed.any_prerelease(),
+        Err(_) => true,
+    }
 }
 
 /// True when `version` is a pre-release under SemVer, or does not
@@ -341,154 +347,36 @@ pub fn is_prerelease_version(version: &str) -> bool {
 /// pre-release (`2.0.0-1` included — SemVer has no PEP 440
 /// post-release exception), an attached suffix (`1.0beta`) and a
 /// `v` prefix are not SemVer and fail closed, and build metadata
-/// after `+` is ignored. The core is lenient about segment count
-/// (`1.0` is a legacy npm version, not a pre-release). npm and
+/// after `+` is ignored. Parsing is the `semver` crate's job,
+/// which requires the full `MAJOR.MINOR.PATCH` core; the legacy
+/// partial cores npm still carries (`1`, `1.0`, with or without a
+/// suffix) are padded to that shape first, so `1.0` stays a
+/// stable legacy version and `1.0-beta` a pre-release. npm and
 /// crates.io use this on both the preferred and dated paths; PyPI
 /// keeps the PEP 440 check.
 pub fn is_semver_prerelease_version(version: &str) -> bool {
-    semver_is_prerelease(version)
-}
-
-/// Split off and validate a `+` build/local segment: present but
-/// empty or carrying characters outside `[0-9A-Za-z.-_]` makes the
-/// whole version unparsable. Returns the part before the `+`, or
-/// None when the segment is malformed.
-fn strip_build_segment(version: &str) -> Option<&str> {
-    match version.split_once('+') {
-        None => Some(version),
-        Some((head, build)) => {
-            let valid = !build.is_empty()
-                && build
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
-            valid.then_some(head)
-        }
-    }
-}
-
-/// Consume a run of ASCII digits at the start of `rest`, returning
-/// the remainder, or None when there is no digit.
-fn take_digits(rest: &str) -> Option<&str> {
-    let end = rest
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(rest.len());
-    (end > 0).then_some(&rest[end..])
-}
-
-/// Consume the numeric core (`1`, `1.0`, `1.0.1`): digit segments
-/// joined by `.`, stopping before a `.` that does not start a
-/// digit segment (`1.0.rc1` has core `1.0`). Returns the
-/// remainder, or None when there is no numeric core.
-fn take_numeric_core(rest: &str) -> Option<&str> {
-    let mut rest = take_digits(rest)?;
-    while let Some(after_dot) = rest.strip_prefix('.') {
-        match take_digits(after_dot) {
-            Some(after_digits) => rest = after_digits,
-            None => break,
-        }
-    }
-    Some(rest)
-}
-
-/// The PEP 440 classification behind `is_prerelease_version`:
-/// true for a pre/dev segment and for anything outside the
-/// accepted core.
-fn pep440_is_prerelease(version: &str) -> bool {
-    let version = version.trim().to_ascii_lowercase();
-    let Some(version) = strip_build_segment(&version) else {
-        return true;
-    };
-    let version = version.strip_prefix('v').unwrap_or(version);
-    // Epoch: `1!2.0`.
-    let version = match version.split_once('!') {
-        Some((epoch, rest)) if !epoch.is_empty() && epoch.bytes().all(|b| b.is_ascii_digit()) => {
-            rest
-        }
-        Some(_) => return true,
-        None => version,
-    };
-    let Some(mut rest) = take_numeric_core(version) else {
-        return true;
-    };
-    let mut prerelease = false;
-    // Segment phases in PEP 440 order: pre, then post, then
-    // dev, each at most once. An explicit `.postN` and an
-    // implicit `-N` are the same post segment, so `1.0-1-2`,
-    // `1.0.post1.post2` and the mixed forms are outside the
-    // core, as is a dev segment before a post segment.
-    let mut phase = 0u8;
-    while !rest.is_empty() {
-        // One optional separator before the segment. `~` is
-        // not a PEP 440 separator: `1.0~post1` is unparsable,
-        // never a stable post-release.
-        let separator = rest.chars().next().filter(|c| matches!(c, '.' | '-' | '_'));
-        if separator.is_some() {
-            rest = &rest[1..];
-        }
-        if rest.is_empty() {
-            return true;
-        }
-        if rest.as_bytes()[0].is_ascii_digit() {
-            // `-N` is the implicit post-release; digits behind any
-            // other separator are outside the core.
-            if separator != Some('-') || phase >= 2 {
-                return true;
-            }
-            phase = 2;
-            rest = take_digits(rest).unwrap_or("");
-            continue;
-        }
-        let word_end = rest
-            .find(|c: char| !c.is_ascii_alphabetic())
-            .unwrap_or(rest.len());
-        if word_end == 0 {
-            return true;
-        }
-        let word = &rest[..word_end];
-        rest = &rest[word_end..];
-        // The segment number, optionally separator-delimited
-        // (`rc1`, `rc.1`, `alpha-1`); absent means 0.
-        let after_separator = rest
-            .strip_prefix(['.', '-', '_'])
-            .filter(|after| after.as_bytes().first().is_some_and(u8::is_ascii_digit));
-        if let Some(after) = after_separator {
-            rest = after;
-        }
-        if let Some(after_digits) = take_digits(rest) {
-            rest = after_digits;
-        }
-        let segment_phase = match word {
-            "a" | "alpha" | "b" | "beta" | "c" | "rc" | "pre" | "preview" | "next" => 1,
-            "post" | "rev" | "r" => 2,
-            "dev" => 3,
-            _ => return true,
-        };
-        if segment_phase <= phase {
-            return true;
-        }
-        phase = segment_phase;
-        if segment_phase != 2 {
-            prerelease = true;
-        }
-    }
-    prerelease
-}
-
-/// The SemVer classification behind `is_semver_prerelease_version`:
-/// true for a `-` suffix and for anything outside the accepted
-/// core.
-fn semver_is_prerelease(version: &str) -> bool {
     let version = version.trim();
-    let Some(version) = strip_build_segment(version) else {
-        return true;
+    // Pad a one- or two-segment numeric core (`1`, `1.0`) to
+    // `MAJOR.MINOR.PATCH` before the suffix; every other shape
+    // goes to the parser as written and stands or falls there.
+    let core_end = version.find(['-', '+']).unwrap_or(version.len());
+    let (core, suffix) = version.split_at(core_end);
+    let segments: Vec<&str> = core.split('.').collect();
+    let padded;
+    let candidate = if segments.len() <= 2
+        && segments
+            .iter()
+            .all(|segment| !segment.is_empty() && segment.bytes().all(|b| b.is_ascii_digit()))
+    {
+        padded = format!("{core}{}{suffix}", ".0".repeat(3 - segments.len()));
+        &padded
+    } else {
+        version
     };
-    let Some(rest) = take_numeric_core(version) else {
-        return true;
-    };
-    // Stable is exactly the numeric core; a `-` suffix is the
-    // pre-release, and anything else attached to the core is not
-    // SemVer. Both fail closed as pre-release.
-    !rest.is_empty()
+    match semver::Version::parse(candidate) {
+        Ok(parsed) => !parsed.pre.is_empty(),
+        Err(_) => true,
+    }
 }
 
 #[cfg(test)]
@@ -787,6 +675,83 @@ mod tests {
         assert!(!is_prerelease_version("1!2.0"));
         assert!(is_prerelease_version("1!2.0a1"));
         assert!(!is_prerelease_version("v1.0.1"));
+    }
+
+    #[test]
+    fn version_library_classification_corpus() {
+        // PEP 440 (PyPI): pre/dev segments are pre-releases even
+        // combined with post/local segments; a post or local
+        // segment alone stays stable; anything the grammar does
+        // not accept fails closed.
+        for version in [
+            "1.0a",
+            "1.0.dev",
+            "1.0a1.post1.dev1",
+            "1.0.post1.dev1",
+            "1.0b2.post345.dev456",
+            "1.0rc1+local",
+            "",
+            "foo",
+            "1.0foo",
+            "1.0+build..x",
+            "1.0+",
+            "1.0..1",
+            "999999999999999999999!1.0",
+            "1.0min0",
+            "1.0~rc1",
+        ] {
+            assert!(is_prerelease_version(version), "{version:?} PEP 440");
+        }
+        for version in [
+            "1.0",
+            "1.0.post1",
+            "1.0-1",
+            "1!2.0",
+            "v1.0.1",
+            "1.0+build.rc1",
+            "01.0",
+            // Four release segments are ordinary PEP 440.
+            "1.0.0.0",
+        ] {
+            assert!(!is_prerelease_version(version), "{version:?} PEP 440");
+        }
+        // SemVer (npm/crates.io): a `-` suffix is a pre-release,
+        // build metadata is not, and anything outside the
+        // grammar fails closed — including the four-segment
+        // and leading-zero cores PEP 440 accepts above. The
+        // legacy partial cores npm still carries (`1`, `1.0`)
+        // stay stable, with their suffixes classified too.
+        for version in [
+            "2.0.0-1",
+            "2.0.0-beta.1",
+            "1.0-beta",
+            "1-beta",
+            "",
+            "foo",
+            "v1.0.0",
+            "1.0beta",
+            "1.0.0.0",
+            "01.0.0",
+            "1.0.0-01",
+            "1.0.0-alpha..1",
+            "1.0.0-alpha_1",
+            "1.0.0+",
+            "1.0.0+build..x",
+            "999999999999999999999.0.0",
+        ] {
+            assert!(is_semver_prerelease_version(version), "{version:?} SemVer");
+        }
+        for version in [
+            "2.0.0",
+            "1.0",
+            "1",
+            "1.0+build",
+            "1+build",
+            "2.0.0+build.rc1",
+            " 2.0.0 ",
+        ] {
+            assert!(!is_semver_prerelease_version(version), "{version:?} SemVer");
+        }
     }
 
     // A fake collector that fails with a canned HTTP error, so
