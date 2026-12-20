@@ -1145,10 +1145,11 @@ fn parser_auth_posts_refuse_cross_site() {
                 "POST {path} with {headers:?} parsed"
             );
         }
-        // Same-origin browser POSTs and headerless clients
-        // (curl with Basic) pass.
+        // Same-origin browser POSTs (the TLS shape, which
+        // attests its scheme) and headerless clients (curl
+        // with Basic) pass.
         for headers in [
-            "Origin: https://dashboard.example\r\nSec-Fetch-Site: same-origin",
+            "Origin: https://dashboard.example\r\nSec-Fetch-Site: same-origin\r\nX-Forwarded-Proto: https",
             "Sec-Fetch-Site: none",
             "",
         ] {
@@ -1220,8 +1221,8 @@ fn parser_authorization_refuses_cross_site_on_every_route() {
         // and top-level navigation (Sec-Fetch-Site: none)
         // still pass: the credential check decides.
         for headers in [
-            "Origin: https://dashboard.example\r\nSec-Fetch-Site: same-origin",
-            "Origin: https://dashboard.example",
+            "Origin: https://dashboard.example\r\nSec-Fetch-Site: same-origin\r\nX-Forwarded-Proto: https",
+            "Origin: https://dashboard.example\r\nX-Forwarded-Proto: https",
             "Sec-Fetch-Site: none",
             "",
         ] {
@@ -1263,12 +1264,14 @@ fn parser_authorization_refuses_cross_site_on_every_route() {
     }
     // No credential, nothing to ride: cross-site reads and
     // unknown routes keep parsing and the handler challenges.
+    // The Origin scheme matches the direct plain-HTTP shape,
+    // so the scheme pin is not what refuses here.
     for (method, path) in [("GET", "/api/queue"), ("POST", "/login/x")] {
         let wire = make_wire(
             method,
             path,
             None,
-            "Origin: https://evil.example\r\nSec-Fetch-Site: cross-site",
+            "Origin: http://evil.example\r\nSec-Fetch-Site: cross-site",
         );
         assert!(
             read_request_browser_auth(&mut wire.as_bytes(), deadline, remote(), true).is_ok(),
@@ -1307,7 +1310,7 @@ fn parser_public_host_reverse_proxy_limits() {
     };
     let browser = |method: &str, path: &str| {
         format!(
-            "{method} {path} HTTP/1.1\r\nHost: dashboard.example\r\nOrigin: https://dashboard.example\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
+            "{method} {path} HTTP/1.1\r\nHost: dashboard.example\r\nOrigin: https://dashboard.example\r\nSec-Fetch-Site: same-origin\r\nX-Forwarded-Proto: https\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
         )
     };
     for (method, path) in [
@@ -1355,7 +1358,7 @@ fn parser_public_host_reverse_proxy_limits() {
         }
         for headers in [
             "Sec-Fetch-Site: none",
-            "Origin: https://dashboard.example\r\nSec-Fetch-Site: same-origin",
+            "Origin: https://dashboard.example\r\nSec-Fetch-Site: same-origin\r\nX-Forwarded-Proto: https",
         ] {
             let wire =
                 format!("GET {path} HTTP/1.1\r\nHost: dashboard.example\r\n{headers}\r\n\r\n");

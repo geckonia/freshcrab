@@ -171,7 +171,14 @@ contents are the hash) in the UI environment;
 browser Basic prompt via `/login/basic`, exchanged by POST)
 for a session cookie (HttpOnly, SameSite=Strict, 12 hours;
 `Secure` when the request carries `X-Forwarded-Proto:
-https`); per-request Basic also works for scripts. On
+https`); per-request Basic also works for scripts. The
+browser `Origin` scheme is pinned to that header's first
+value — absent pins plain `http`, the direct listener's
+scheme, and a malformed value refuses every `Origin` — so
+the other scheme for the same authority (a plain-HTTP page
+on the dashboard host riding a TLS deployment, or an
+`https` claim no proxy attested) refuses at the parser on
+every route; headerless clients carry no `Origin` to pin. On
 guarded routes a live session takes precedence over any
 `Authorization` header riding along (cached browser
 Basic may be stale): the header is ignored while the
@@ -198,8 +205,10 @@ sign-in routes themselves (`/login`, `/login/basic`, and
 the no-op unauthenticated `POST /logout`) requires sign-in
 from any peer, loopback included, so a same-host
 reverse proxy cannot bypass it — terminate TLS in that
-proxy and have it set (overwrite) `X-Forwarded-Proto`, or
-the password and session cookie cross the network in clear.
+proxy and have it set (overwrite) `X-Forwarded-Proto: https`,
+or the password and session cookie cross the network in
+clear and browser `Origin`s refuse against the plain-`http`
+pin.
 On loopback with no password configured the dashboard is
 unchanged: no sign-in, loopback-peer rules as before.
 Through a public-Host reverse proxy (loopback peer, public

@@ -52,9 +52,13 @@
 //! local-Host origin rules also refuse the browser shape,
 //! signed in or not, and a cross-site deep link through
 //! that proxy refuses at the parser. No `X-Forwarded-For`
-//! trust anywhere;
-//! `X-Forwarded-Proto: https` only sets the session cookie
-//! `Secure` flag. When the daemon is unreachable, HTML routes
+//! trust anywhere. `X-Forwarded-Proto` is the one forwarded
+//! header read: its first value pins the scheme a browser
+//! `Origin` may name (absent pins plain http, the direct
+//! listener's scheme; a malformed value refuses every
+//! Origin) and `https` sets the session cookie `Secure`
+//! flag, so a TLS proxy must overwrite it and a plain-HTTP
+//! page on the dashboard host cannot ride the TLS shape. When the daemon is unreachable, HTML routes
 //! render the last successful state under a stale banner, or
 //! a 503 unreachable page naming the daemon URL when no state
 //! was ever fetched; proxied `/api/*` answers 503 JSON. An
