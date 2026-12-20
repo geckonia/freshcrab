@@ -201,6 +201,14 @@ pub struct PackageCheck {
     /// application that suppressed an entry (a pin, a track
     /// rejection). Empty when nothing was suppressed.
     pub notes: Vec<WatcherNote>,
+    /// Suppression notes held back because an entry queues: the
+    /// track passed over a newer candidate, but the entry means
+    /// the outcome was not suppressed. The sweep emits them only
+    /// when a later filter (lockstep) drops the entry, so the
+    /// final nothing-queues state still names what was passed
+    /// over. Empty on every no-entry return, where `notes`
+    /// already carries them.
+    pub held_notes: Vec<WatcherNote>,
     pub authoritative_lost: bool,
     pub authoritative_no_stable: bool,
 }
@@ -399,6 +407,7 @@ impl<'a> Watcher<'a> {
                     probed: false,
                     confirm_error: None,
                     notes: Vec::new(),
+                    held_notes: Vec::new(),
                     authoritative_lost: false,
                     authoritative_no_stable: false,
                 });
@@ -599,6 +608,7 @@ impl<'a> Watcher<'a> {
                     probed: true,
                     confirm_error: None,
                     notes,
+                    held_notes: Vec::new(),
                     authoritative_lost: true,
                     authoritative_no_stable: false,
                 });
@@ -649,6 +659,7 @@ impl<'a> Watcher<'a> {
                     probed: true,
                     confirm_error: None,
                     notes,
+                    held_notes: Vec::new(),
                     authoritative_lost: false,
                     authoritative_no_stable: true,
                 });
@@ -679,8 +690,8 @@ impl<'a> Watcher<'a> {
             .chain(dropped.iter().cloned())
             .collect();
         let registry_decided = registry_candidate.is_some();
-        let (candidate, confirm_error) = if let Some(candidate) = registry_candidate {
-            (candidate, None)
+        let (candidate, confirm_error, tag_note) = if let Some(candidate) = registry_candidate {
+            (candidate, None, None)
         } else {
             let confirmation = confirmed_candidate_with_corroboration(
                 &candidates,
@@ -701,20 +712,37 @@ impl<'a> Watcher<'a> {
                 }
                 error.to_string()
             });
+            // The suppression note for the newest candidate the
+            // tag stream proved absent, when it is newer than
+            // Factory. It rides every no-entry return below —
+            // including a confirmed fallback that needs no update
+            // or is vetoed by date/pin — so a Some confirmation
+            // never silently drops the passed-over candidate. A
+            // candidate whose check errored is not in
+            // `tag_rejected`: absence is unknown, and the confirm
+            // error surfaces instead.
+            let tag_note = match (&confirmation.tag_rejected, &tag_filter) {
+                (Some(rejected), Some(filter))
+                    if self
+                        .policy
+                        .needs_update(&factory_version, &rejected.version) =>
+                {
+                    Some(tag_rejection_note(package, &rejected.version, filter, true))
+                }
+                _ => None,
+            };
             match confirmation.candidate {
-                Some(candidate) => (candidate, confirm_error),
+                Some(candidate) => (candidate, confirm_error, tag_note),
                 None => {
                     let mut notes = Vec::new();
-                    // A confirm error means the stream's contents
-                    // are unknown: no tag-rejection note may claim
-                    // the version absent. The error itself
-                    // surfaces in coverage.
-                    if confirm_error.is_none()
+                    if let Some(note) = tag_note {
+                        notes.push(note);
+                    } else if confirm_error.is_none()
+                        && upstream_ref.is_none()
                         && let Some(filter) = &tag_filter
                     {
-                        // The filter rejected every candidate (or
-                        // there was no checker to ask): the newest
-                        // candidate is newer than Factory, so the
+                        // No checker to ask: the newest candidate
+                        // is newer than Factory, so the unverifiable
                         // track suppressed an entry worth naming.
                         if let Some(primary) =
                             newest_candidate(candidates.iter().filter(|candidate| {
@@ -726,7 +754,7 @@ impl<'a> Watcher<'a> {
                                 package,
                                 &primary.version,
                                 filter,
-                                upstream_ref.is_some(),
+                                false,
                             ));
                         }
                     }
@@ -742,6 +770,7 @@ impl<'a> Watcher<'a> {
                         probed: true,
                         confirm_error,
                         notes,
+                        held_notes: Vec::new(),
                         authoritative_lost: false,
                         authoritative_no_stable: false,
                     });
@@ -784,7 +813,8 @@ impl<'a> Watcher<'a> {
                         self.dry_run.note(&format!(
                                 "would-skip {package}: {upstream_version} is older by release date than {factory_version}"
                             ));
-                        let notes: Vec<WatcherNote> = registry_note.into_iter().collect();
+                        let notes: Vec<WatcherNote> =
+                            tag_note.into_iter().chain(registry_note).collect();
                         for note in &notes {
                             dry_note(note);
                         }
@@ -794,6 +824,7 @@ impl<'a> Watcher<'a> {
                             probed: true,
                             confirm_error: confirm_error.clone(),
                             notes,
+                            held_notes: Vec::new(),
                             authoritative_lost: false,
                             authoritative_no_stable: false,
                         });
@@ -822,8 +853,10 @@ impl<'a> Watcher<'a> {
                 // below; it prints here too, so the dry-run plan
                 // names both suppressions — a pin that ate the
                 // tracked candidate must not hide that the track
-                // also passed over a newer candidate.
-                let mut notes: Vec<WatcherNote> = registry_note.into_iter().collect();
+                // also passed over a newer candidate. The tag
+                // note rides the same way.
+                let mut notes: Vec<WatcherNote> =
+                    tag_note.into_iter().chain(registry_note).collect();
                 for note in &notes {
                     dry_note(note);
                 }
@@ -834,6 +867,7 @@ impl<'a> Watcher<'a> {
                     probed: true,
                     confirm_error: confirm_error.clone(),
                     notes,
+                    held_notes: Vec::new(),
                     authoritative_lost: false,
                     authoritative_no_stable: false,
                 });
@@ -850,18 +884,24 @@ impl<'a> Watcher<'a> {
             // `check_packages`), and the single-package check
             // reports its own decision (see `check_package`).
             // Printing "would queue" here would lie whenever
-            // lockstep then drops the entry.
+            // lockstep then drops the entry. The tag/registry
+            // suppression notes are held, not dropped: the sweep
+            // emits them if lockstep removes this entry.
             Ok(PackageCheck {
                 entry: Some(entry),
                 outcomes,
                 probed: true,
                 confirm_error,
                 notes: Vec::new(),
+                held_notes: tag_note.into_iter().chain(registry_note).collect(),
                 authoritative_lost: false,
                 authoritative_no_stable: false,
             })
         } else {
-            let notes: Vec<WatcherNote> = registry_note.into_iter().collect();
+            // The confirmed fallback needs no update: the tag
+            // suppression above it is still named, never dropped
+            // with the no-entry return.
+            let notes: Vec<WatcherNote> = tag_note.into_iter().chain(registry_note).collect();
             for note in &notes {
                 dry_note(note);
             }
@@ -871,6 +911,7 @@ impl<'a> Watcher<'a> {
                 probed: true,
                 confirm_error,
                 notes,
+                held_notes: Vec::new(),
                 authoritative_lost: false,
                 authoritative_no_stable: false,
             })
@@ -912,6 +953,7 @@ impl<'a> Watcher<'a> {
         let mut rejected = None;
         let mut entries = Vec::new();
         let mut notes: Vec<WatcherNote> = Vec::new();
+        let mut held_notes: Vec<(String, Vec<WatcherNote>)> = Vec::new();
         let mut checked = 0usize;
         let mut failed: Vec<String> = Vec::new();
         let mut covered = Vec::new();
@@ -957,6 +999,9 @@ impl<'a> Watcher<'a> {
                         entries.push(entry);
                     }
                     notes.extend(check.notes);
+                    if !check.held_notes.is_empty() {
+                        held_notes.push((package.to_string(), check.held_notes));
+                    }
                     if !check.probed {
                         // Not probed: the spec carries no Version
                         // field, so no collector ran for this
@@ -1084,10 +1129,15 @@ impl<'a> Watcher<'a> {
         // first and then A — one pass would keep A on B's pre-drop
         // entry. A dropped entry notes the missing partner; the
         // package was checked, so its coverage is untouched.
+        // Held notes emitted by a drop are tracked apart: they
+        // were never dry-printed at check time, so the plan below
+        // prints them with the lockstep skip.
+        let mut emitted_held: Vec<WatcherNote> = Vec::new();
         loop {
             let have: std::collections::HashSet<String> =
                 entries.iter().map(|entry| entry.package.clone()).collect();
             let mut dropped = false;
+            let mut dropped_packages: Vec<String> = Vec::new();
             entries.retain(|entry| {
                 let Some(partner) = override_for(overrides, &entry.package)
                     .and_then(|entry| entry.lockstep_with.as_ref())
@@ -1105,8 +1155,18 @@ impl<'a> Watcher<'a> {
                     ),
                 });
                 dropped = true;
+                dropped_packages.push(entry.package.clone());
                 false
             });
+            // A dropped entry held its suppression notes back
+            // because it queued; with the entry gone, nothing
+            // queues, so they are emitted now.
+            for package in &dropped_packages {
+                if let Some((_, held)) = held_notes.iter().find(|(name, _)| name == package) {
+                    notes.extend(held.iter().cloned());
+                    emitted_held.extend(held.iter().cloned());
+                }
+            }
             if !dropped {
                 break;
             }
@@ -1132,6 +1192,7 @@ impl<'a> Watcher<'a> {
             notes
                 .iter()
                 .filter(|note| note.override_applied == OverrideKind::Lockstep)
+                .chain(emitted_held.iter())
                 .map(|note| {
                     (
                         note.package.as_str(),
@@ -3208,6 +3269,149 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].upstream_version, "2.0");
         assert!(coverage.notes.is_empty());
+    }
+
+    #[test]
+    fn tag_suppression_stays_visible_when_fallback_needs_no_update() {
+        // Repology reports 2.0, which the tracked stream does not
+        // carry; Anitya reports the tracked 1.9, already packaged.
+        // Confirmation returns the 1.9 fallback, so nothing queues
+        // — the passed-over 2.0 must still be named, not dropped
+        // with the no-update return.
+        let http = sweep_http(&[("rust", "1.9", "2.0")])
+            .with(
+                "https://release-monitoring.org/api/v2/projects/?name=rust&items_per_page=250",
+                r#"{"items": [{"name": "rust", "stable_versions": ["1.9"]}], "total_items": 1}"#,
+            )
+            .with(
+                "https://api.github.com/repos/owner/rust/releases?per_page=100",
+                r#"[{"tag_name": "rusty-v8-2.0"}, {"tag_name": "rust-v1.9"}]"#,
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live());
+        let overrides = overrides_for(
+            "package_overrides:\n  rust:\n    track:\n      forge: github\n      repo: owner/rust\n      tag_prefix: rust-v\n",
+        );
+        let (entries, coverage) = watcher.check_packages(&["rust"], &overrides);
+        assert!(entries.is_empty());
+        assert_eq!(coverage.notes.len(), 1, "{:?}", coverage.notes);
+        assert_eq!(coverage.notes[0].override_applied, OverrideKind::Track);
+        assert!(
+            coverage.notes[0].reason.contains("2.0") && coverage.notes[0].reason.contains("rust-v"),
+            "note names the suppressed candidate and stream: {}",
+            coverage.notes[0].reason
+        );
+    }
+
+    #[test]
+    fn tag_suppression_survives_a_lockstep_drop() {
+        // The tracked fallback 1.9 queues over Factory 1.8, then
+        // lockstep drops the entry (partner bar has none): nothing
+        // queues in the end, so the passed-over 2.0 is named
+        // alongside the lockstep note, not lost with the entry.
+        let http = sweep_http(&[("rust", "1.8", "2.0"), ("bar", "2.0", "2.0")])
+            .with(
+                "https://release-monitoring.org/api/v2/projects/?name=rust&items_per_page=250",
+                r#"{"items": [{"name": "rust", "stable_versions": ["1.9"]}], "total_items": 1}"#,
+            )
+            .with(
+                "https://api.github.com/repos/owner/rust/releases?per_page=100",
+                r#"[{"tag_name": "rusty-v8-2.0"}, {"tag_name": "rust-v1.9"}]"#,
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let dry_run = dry();
+        let watcher = watcher_with_http(http, dry_run);
+        let overrides = overrides_for(
+            "package_overrides:\n  rust:\n    lockstep_with: bar\n    track:\n      forge: github\n      repo: owner/rust\n      tag_prefix: rust-v\n",
+        );
+        let (entries, coverage) = watcher.check_packages(&["rust", "bar"], &overrides);
+        assert!(entries.is_empty());
+        assert!(
+            coverage.notes.iter().any(|note| {
+                note.package == "rust" && note.override_applied == OverrideKind::Lockstep
+            }),
+            "{:?}",
+            coverage.notes
+        );
+        assert!(
+            coverage.notes.iter().any(|note| {
+                note.package == "rust"
+                    && note.override_applied == OverrideKind::Track
+                    && note.reason.contains("2.0")
+            }),
+            "tag suppression named after the drop: {:?}",
+            coverage.notes
+        );
+        // Both suppressions print in the dry-run plan too.
+        assert_eq!(
+            dry_run.plan(),
+            vec![
+                "[dry-run] would-skip rust: lockstep partner bar has no surviving entry in this sweep",
+                "[dry-run] would-skip rust: no release for 2.0 on the rust-v tag stream",
+            ]
+        );
+    }
+
+    #[test]
+    fn mixed_tag_error_and_rejection_names_both() {
+        // Newest candidate errors, the next is proven absent from
+        // the stream, the tracked fallback is already packaged:
+        // the rejection note names the proven-absent version and
+        // the error surfaces in coverage — neither hides the other.
+        struct MixedTaggedUpstream;
+        impl crate::collectors::upstream::UpstreamChecker for MixedTaggedUpstream {
+            fn confirm(&self, _package: &str, _version: &str) -> Result<bool, HttpError> {
+                Ok(false)
+            }
+            fn confirm_tagged(
+                &self,
+                _package: &str,
+                version: &str,
+                _filter: &crate::collectors::upstream::TagFilter,
+            ) -> Result<bool, HttpError> {
+                match version {
+                    "2.1" => Err(HttpError::Other("garbage upstream body".to_string())),
+                    "1.9" => Ok(true),
+                    _ => Ok(false),
+                }
+            }
+        }
+        let http = sweep_http(&[("rust", "1.9", "2.1")])
+            .with(
+                "https://release-monitoring.org/api/v2/projects/?name=rust&items_per_page=250",
+                r#"{"items": [{"name": "rust", "stable_versions": ["2.0"]}], "total_items": 1}"#,
+            )
+            .with(
+                "https://distrowatch.com/table.php?distribution=opensuse",
+                "<table><tr><td>rust</td><td>1.9</td></tr></table>",
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let obs = Box::leak(Box::new(crate::test_support::test_obs_client(http)));
+        let watcher = Watcher::new(
+            http,
+            FactoryClient::new(obs),
+            Some(Box::new(MixedTaggedUpstream)),
+            live(),
+        );
+        let overrides =
+            overrides_for("package_overrides:\n  rust:\n    track:\n      tag_prefix: rust-v\n");
+        let (entries, coverage) = watcher.check_packages(&["rust"], &overrides);
+        assert!(entries.is_empty());
+        assert_eq!(coverage.notes.len(), 1, "{:?}", coverage.notes);
+        assert!(
+            coverage.notes[0].reason.contains("2.0"),
+            "note names the proven-absent candidate: {}",
+            coverage.notes[0].reason
+        );
+        assert!(matches!(coverage.verdict, CoverageVerdict::Partial { .. }));
+        assert!(
+            coverage
+                .warnings
+                .iter()
+                .any(|w| w.contains("upstream confirm failed for rust")),
+            "{:?}",
+            coverage.warnings
+        );
     }
 
     #[test]

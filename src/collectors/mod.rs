@@ -244,10 +244,12 @@ pub(crate) fn summarize(
 
 /// The outcome of confirming candidates: the confirmed candidate,
 /// if any, plus the first upstream error deferred while trying
-/// newer candidates. The two travel together so a fallback that
-/// succeeds after an earlier error cannot silently drop that
-/// error — the caller records it (the watcher folds it into
-/// coverage) even when a candidate queues.
+/// newer candidates and the newest candidate the tag stream
+/// proved absent. They travel together so a fallback that
+/// succeeds after an earlier error or tag rejection cannot
+/// silently drop either — the caller records them (the watcher
+/// folds the error into coverage, and names the rejection
+/// whenever nothing queues in the end).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Confirmation {
     /// The confirmed candidate, with the collector that produced
@@ -257,6 +259,12 @@ pub struct Confirmation {
     /// errored. Present whether or not a later (older) candidate
     /// confirmed; only the first error is kept.
     pub deferred_error: Option<HttpError>,
+    /// The newest candidate the tracked tag stream proved absent
+    /// (the checker answered, and the version has no tag there).
+    /// Present whether or not an older candidate confirmed; a
+    /// candidate whose check errored is never recorded here —
+    /// absence is unknown, not proven.
+    pub tag_rejected: Option<Candidate>,
 }
 
 /// The confirmed candidate, if any, with any deferred upstream
@@ -274,7 +282,9 @@ pub struct Confirmation {
 /// whose check errors does not veto a confirmed older one — and
 /// rides back in [`Confirmation::deferred_error`] whether or not an
 /// older candidate confirms, so the failure stays visible instead
-/// of reading as "no release". `tag_filter` is
+/// of reading as "no release". A candidate the tag stream proves
+/// absent rides back in [`Confirmation::tag_rejected`] the same
+/// way. `tag_filter` is
 /// the package's tag-stream selector, when it tracks one: with a
 /// filter only the checker path confirms, never the shortcuts
 /// below — the collectors cannot tell a sibling tag stream from
@@ -312,6 +322,10 @@ pub(crate) fn confirmed_candidate_with_corroboration(
     // still tried, and it rides back in the Confirmation whether
     // or not an older candidate confirms.
     let mut deferred_error: Option<HttpError> = None;
+    // The newest tag-rejected candidate: candidates are tried
+    // newest first, so the first rejection recorded is the one
+    // worth naming.
+    let mut tag_rejected: Option<Candidate> = None;
 
     for candidate in ordered {
         let version = &candidate.version;
@@ -330,6 +344,7 @@ pub(crate) fn confirmed_candidate_with_corroboration(
                 return Confirmation {
                     candidate: None,
                     deferred_error,
+                    tag_rejected,
                 };
             };
             match checker.confirm_tagged(package, version, filter) {
@@ -337,9 +352,14 @@ pub(crate) fn confirmed_candidate_with_corroboration(
                     return Confirmation {
                         candidate: Some(candidate.clone()),
                         deferred_error,
+                        tag_rejected,
                     };
                 }
-                Ok(false) => {}
+                Ok(false) => {
+                    if tag_rejected.is_none() {
+                        tag_rejected = Some(candidate.clone());
+                    }
+                }
                 Err(error) => {
                     if deferred_error.is_none() {
                         deferred_error = Some(error);
@@ -355,6 +375,7 @@ pub(crate) fn confirmed_candidate_with_corroboration(
             return Confirmation {
                 candidate: Some(candidate.clone()),
                 deferred_error,
+                tag_rejected,
             };
         }
 
@@ -370,6 +391,7 @@ pub(crate) fn confirmed_candidate_with_corroboration(
             return Confirmation {
                 candidate: Some(candidate.clone()),
                 deferred_error,
+                tag_rejected,
             };
         }
 
@@ -383,6 +405,7 @@ pub(crate) fn confirmed_candidate_with_corroboration(
                     return Confirmation {
                         candidate: Some(candidate.clone()),
                         deferred_error,
+                        tag_rejected,
                     };
                 }
                 Ok(false) => {}
@@ -398,6 +421,7 @@ pub(crate) fn confirmed_candidate_with_corroboration(
     Confirmation {
         candidate: None,
         deferred_error,
+        tag_rejected,
     }
 }
 
@@ -664,7 +688,8 @@ mod tests {
             confirmed_candidate(&candidates, None, "foo", None),
             Confirmation {
                 candidate: None,
-                deferred_error: None
+                deferred_error: None,
+                tag_rejected: None,
             }
         );
     }
@@ -676,7 +701,8 @@ mod tests {
             confirmed_candidate(&candidates, None, "foo", None),
             Confirmation {
                 candidate: None,
-                deferred_error: None
+                deferred_error: None,
+                tag_rejected: None,
             }
         );
     }
@@ -688,7 +714,8 @@ mod tests {
             confirmed_candidate(&candidates, None, "foo", None),
             Confirmation {
                 candidate: None,
-                deferred_error: None
+                deferred_error: None,
+                tag_rejected: None,
             }
         );
     }
@@ -855,7 +882,8 @@ mod tests {
             confirmed_candidate(&candidates, Some(&checker), "rust", Some(&filter)),
             Confirmation {
                 candidate: None,
-                deferred_error: None
+                deferred_error: None,
+                tag_rejected: Some(candidate("repology", "2.0", true)),
             }
         );
         // The tracked stream does have 2.0: it confirms.
@@ -874,6 +902,33 @@ mod tests {
     }
 
     #[test]
+    fn tag_rejected_rides_back_when_older_candidate_confirms() {
+        use crate::http::FakeHttpClient;
+        // 2.0 is not on the tracked stream, 1.9 is: the fallback
+        // confirms and the passed-over 2.0 rides back with it, so
+        // the caller can name the suppression even when the
+        // fallback needs no update.
+        let http = FakeHttpClient::new().with(
+            "https://api.github.com/repos/owner/rust/releases?per_page=100",
+            r#"[{"tag_name": "rusty-v8-2.0"}, {"tag_name": "rust-v1.9"}]"#,
+        );
+        let checker = upstream::GithubReleasesChecker::new(&http, "owner/rust");
+        let filter = upstream::TagFilter::Prefix("rust-v".to_string());
+        let candidates = vec![
+            candidate("repology", "2.0", true),
+            candidate("anitya", "1.9", false),
+        ];
+        assert_eq!(
+            confirmed_candidate(&candidates, Some(&checker), "rust", Some(&filter)),
+            Confirmation {
+                candidate: Some(candidate("anitya", "1.9", false)),
+                deferred_error: None,
+                tag_rejected: Some(candidate("repology", "2.0", true)),
+            }
+        );
+    }
+
+    #[test]
     fn tag_filter_without_a_checker_confirms_nothing() {
         // Multi-source agreement is not a tag-stream proof: without a
         // checker a tracked package never confirms.
@@ -883,7 +938,8 @@ mod tests {
             confirmed_candidate(&candidates, None, "rust", Some(&filter)),
             Confirmation {
                 candidate: None,
-                deferred_error: None
+                deferred_error: None,
+                tag_rejected: None,
             }
         );
     }
@@ -912,7 +968,8 @@ mod tests {
             confirmed_candidate(&candidates, Some(&checker), "rust", Some(&filter)),
             Confirmation {
                 candidate: None,
-                deferred_error: None
+                deferred_error: None,
+                tag_rejected: Some(candidate("repology", "2.0", true)),
             }
         );
     }
