@@ -18952,7 +18952,10 @@ fn follow_up_write_obs(
             file,
             &source_rev,
         )?;
-        fs::write(wc.root.join(file), bytes).map_err(|e| {
+        // The checkout content is target-controlled: a symlink
+        // planted at `file` must not redirect this write
+        // outside the checkout.
+        crate::atomic::write_regular_file_no_follow(&wc.root.join(file), &bytes).map_err(|e| {
             FollowUpWriteError::Commit(format!("cannot write {file} into the checkout: {e}"))
         })?;
     }
