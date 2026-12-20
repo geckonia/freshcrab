@@ -364,6 +364,54 @@ pub struct OcrViewDto {
     pub truncated: bool,
 }
 
+/// A constant wire discriminant pinned by its type: it
+/// serializes as the one string its untagged variant carries
+/// and refuses any other value on deserialize, so the
+/// discriminant cannot drift from the variant it names.
+macro_rules! wire_discriminant {
+    ($name:ident, $wire:literal) => {
+        #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+        pub struct $name;
+
+        impl $name {
+            /// The one wire value this discriminant carries.
+            pub const fn as_str(&self) -> &'static str {
+                $wire
+            }
+        }
+
+        impl PartialEq<&str> for $name {
+            fn eq(&self, other: &&str) -> bool {
+                self.as_str() == *other
+            }
+        }
+
+        impl Serialize for $name {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.serialize_str(self.as_str())
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                match String::deserialize(deserializer)?.as_str() {
+                    $wire => Ok(Self),
+                    other => Err(serde::de::Error::custom(format!(
+                        "expected discriminant {:?}, got {other:?}",
+                        $wire
+                    ))),
+                }
+            }
+        }
+    };
+}
+
+wire_discriminant!(FactoryForwardStatusDto, "Factory forward");
+wire_discriminant!(ReviewRecordStatusDto, "Review record");
+wire_discriminant!(UpdaterKindDto, "updater");
+wire_discriminant!(ReviewKindDto, "review");
+wire_discriminant!(UnavailableStatusDto, "unavailable");
+
 /// The filing-comparison view as `/api/item` serves it today:
 /// the pinned comparison record when it still matches the
 /// filing, else the unavailable status with its reason
@@ -373,7 +421,18 @@ pub struct OcrViewDto {
 #[serde(untagged)]
 pub enum ComparisonViewDto {
     Current(Box<ComparisonRecord>),
-    Missing { status: String, reason: String },
+    Missing(ComparisonMissingDto),
+}
+
+/// The unavailable arm of the filing-comparison view: the
+/// typed `status` discriminant and the reason the page shows.
+/// Unknown fields refuse, so a drifted body matches no arm
+/// instead of dropping fields into this subset shape.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComparisonMissingDto {
+    pub status: UnavailableStatusDto,
+    pub reason: String,
 }
 
 /// The budget half of the published state: the observer snapshot
@@ -881,50 +940,79 @@ pub struct ScopeViewDto {
     pub override_reasons: Vec<ScopeOverrideReasonDto>,
 }
 
+/// Whether a Factory-forward impact row's destination is a
+/// known in-scope name or only a potential one, as the scope
+/// page reads it. The wire values are the strings the row
+/// has always carried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScopeImpactKindDto {
+    Known,
+    Potential,
+}
+
+/// The Factory-forward queue-impact row: the destination
+/// analysis the other rows lack. `status` and `impact_kind`
+/// are typed discriminants, so neither can drift from this
+/// row; unknown fields refuse, so a drifted row matches no
+/// variant instead of falling through to a subset row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScopeForwardImpactRowDto {
+    pub package: String,
+    pub instance: String,
+    pub status: FactoryForwardStatusDto,
+    pub before: String,
+    pub after: String,
+    pub last_destination: Option<String>,
+    pub impact_kind: ScopeImpactKindDto,
+    pub verdict_destination: Option<String>,
+    pub testing_destination: Option<String>,
+    pub before_mode: String,
+    pub after_mode: String,
+    pub before_unrestricted: bool,
+    pub after_unrestricted: bool,
+    pub before_shared: bool,
+    pub after_shared: bool,
+    pub before_candidates: BTreeSet<String>,
+    pub after_candidates: BTreeSet<String>,
+}
+
+/// The updater-entry queue-impact row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScopeEntryImpactRowDto {
+    pub package: String,
+    pub instance: String,
+    pub status: String,
+    pub pending_filing: bool,
+    pub before: String,
+    pub after: String,
+}
+
+/// The contributor-review queue-impact row, the common subset
+/// of the other rows; its `status` is a typed discriminant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScopeReviewImpactRowDto {
+    pub package: String,
+    pub instance: String,
+    pub status: ReviewRecordStatusDto,
+    pub before: String,
+    pub after: String,
+}
+
 /// One queue-impact row of a scope preview: an updater entry,
 /// a Factory forward, or a contributor review record whose
 /// eligibility the edit changes. Untagged, so each row is the
-/// bare object the scope page reads; the forward row carries
-/// the destination analysis the other rows lack, and the
-/// review row is the common subset, so variant order is
+/// bare object the scope page reads; variant order is
 /// load-bearing on deserialize.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ScopeImpactRowDto {
-    Forward {
-        package: String,
-        instance: String,
-        status: String,
-        before: String,
-        after: String,
-        last_destination: Option<String>,
-        impact_kind: String,
-        verdict_destination: Option<String>,
-        testing_destination: Option<String>,
-        before_mode: String,
-        after_mode: String,
-        before_unrestricted: bool,
-        after_unrestricted: bool,
-        before_shared: bool,
-        after_shared: bool,
-        before_candidates: BTreeSet<String>,
-        after_candidates: BTreeSet<String>,
-    },
-    Entry {
-        package: String,
-        instance: String,
-        status: String,
-        pending_filing: bool,
-        before: String,
-        after: String,
-    },
-    Review {
-        package: String,
-        instance: String,
-        status: String,
-        before: String,
-        after: String,
-    },
+    Forward(ScopeForwardImpactRowDto),
+    Entry(ScopeEntryImpactRowDto),
+    Review(ScopeReviewImpactRowDto),
 }
 
 /// `POST /api/scope/preview` response: the scope before and
@@ -1173,28 +1261,41 @@ pub struct BudgetResponseDto {
     pub config_warning: Option<String>,
 }
 
-/// `GET /api/item` response: one updater entry (the served,
-/// redacted copy, with its OCR and comparison views) or one
-/// review record. Untagged; `kind` names the arm
-/// (`"updater"` / `"review"`), and `obs_build` is present on
-/// both arms, `null` when there is no observation.
+/// The updater arm of `GET /api/item`: the served, redacted
+/// entry with its OCR and comparison views. `kind` is a typed
+/// discriminant, so it cannot drift from this arm.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ItemUpdaterResponseDto {
+    pub snapshot_at: u64,
+    pub served_at: u64,
+    pub obs_build: Option<ObsBuildSummaryDto>,
+    pub kind: UpdaterKindDto,
+    pub item: Box<QueueEntry>,
+    pub ocr: OcrViewDto,
+    pub comparison: ComparisonViewDto,
+}
+
+/// The review arm of `GET /api/item`: one review record.
+/// `kind` is a typed discriminant, so it cannot drift from
+/// this arm.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ItemReviewResponseDto {
+    pub snapshot_at: u64,
+    pub served_at: u64,
+    pub obs_build: Option<ObsBuildSummaryDto>,
+    pub kind: ReviewKindDto,
+    pub item: Box<ReviewRecord>,
+}
+
+/// `GET /api/item` response: one updater entry or one review
+/// record. Untagged; `kind` names the arm (`"updater"` /
+/// `"review"`), and `obs_build` is present on both arms,
+/// `null` when there is no observation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ItemResponseDto {
-    Updater {
-        snapshot_at: u64,
-        served_at: u64,
-        obs_build: Option<ObsBuildSummaryDto>,
-        kind: String,
-        item: Box<QueueEntry>,
-        ocr: OcrViewDto,
-        comparison: ComparisonViewDto,
-    },
-    Review {
-        snapshot_at: u64,
-        served_at: u64,
-        obs_build: Option<ObsBuildSummaryDto>,
-        kind: String,
-        item: Box<ReviewRecord>,
-    },
+    Updater(ItemUpdaterResponseDto),
+    Review(ItemReviewResponseDto),
 }

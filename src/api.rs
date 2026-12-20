@@ -84,13 +84,14 @@ use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode
 use serde::{Deserialize, Serialize};
 
 use crate::api_dto::{
-    API_VERSION, AlwaysNull, BudgetDto, BudgetPacingDto, BudgetResponseDto, ComparisonViewDto,
-    ConfigViewDto, DailySrCapDto, DecideRequest, DecideResponse, DecisionViewDto,
-    EfficiencyMetricsDto, EntryViewDto, ErrorDto, GeectlMetricsDto, InstancesDto, ItemResponseDto,
-    ObsBuildSummaryDto, OcrViewDto, PackageCoverageDto, PackageTotalDto, PackageTotalsDto,
-    PriorityRequest, PriorityResponse, QueueResponseDto, QueueRowDto, ReviewActionCapDto,
-    ReviewActionTotalDto, ReviewDecideRequest, ReviewDecideResponse, SnapshotDto, StateDto,
-    TokensMicrosCapDto, TokensMicrosDto, ToolMetricsDto,
+    API_VERSION, AlwaysNull, BudgetDto, BudgetPacingDto, BudgetResponseDto, ComparisonMissingDto,
+    ComparisonViewDto, ConfigViewDto, DailySrCapDto, DecideRequest, DecideResponse,
+    DecisionViewDto, EfficiencyMetricsDto, EntryViewDto, ErrorDto, GeectlMetricsDto, InstancesDto,
+    ItemResponseDto, ItemReviewResponseDto, ItemUpdaterResponseDto, ObsBuildSummaryDto, OcrViewDto,
+    PackageCoverageDto, PackageTotalDto, PackageTotalsDto, PriorityRequest, PriorityResponse,
+    QueueResponseDto, QueueRowDto, ReviewActionCapDto, ReviewActionTotalDto, ReviewDecideRequest,
+    ReviewDecideResponse, ReviewKindDto, SnapshotDto, StateDto, TokensMicrosCapDto,
+    TokensMicrosDto, ToolMetricsDto, UnavailableStatusDto, UpdaterKindDto,
 };
 mod update_check;
 pub use crate::api_dto::{ActivityStats, DayActivity};
@@ -2147,13 +2148,6 @@ fn handle_priority(
     // The override wins, so the read-back confirmation inside
     // `set_priority_override` is the effective confirmation:
     // the handle now dispatches as the stored priority.
-    let body = PriorityResponse {
-        handle: handle.clone(),
-        priority: stored.as_str().to_string(),
-        effective: stored.as_str().to_string(),
-        next_cycle_within_secs: config.planner.poll_interval_seconds,
-        warning: unknown.then(|| "no current item matches this handle".to_string()),
-    };
     eprintln!(
         "freshcrab-api: priority {}: {old} -> {} from {remote_str} via {}{}",
         sanitize_for_log(&handle),
@@ -2165,14 +2159,21 @@ fn handle_priority(
             ""
         }
     );
+    let body = PriorityResponse {
+        handle,
+        priority: stored.as_str().to_string(),
+        effective: stored.as_str().to_string(),
+        next_cycle_within_secs: config.planner.poll_interval_seconds,
+        warning: unknown.then(|| "no current item matches this handle".to_string()),
+    };
     Response::json(&body)
 }
 
 /// One required body field: a non-empty string.
 /// Whitespace-only is empty: a decision with no text in it
 /// records nothing.
-fn required_body_field(value: &str) -> Option<String> {
-    (!value.trim().is_empty()).then(|| value.to_string())
+fn required_body_field(value: String) -> Option<String> {
+    (!value.trim().is_empty()).then_some(value)
 }
 
 /// One optional body field that, when presented, must be a
@@ -2181,7 +2182,7 @@ fn required_body_field(value: &str) -> Option<String> {
 fn optional_required_body_field(value: Option<String>) -> Option<Option<String>> {
     match value {
         None => Some(None),
-        Some(value) => required_body_field(&value).map(Some),
+        Some(value) => required_body_field(value).map(Some),
     }
 }
 
@@ -2297,9 +2298,19 @@ struct DecideBody {
 /// required field — is a 400, never a guess.
 fn parse_decide_body(body: &[u8]) -> Option<DecideBody> {
     let request: DecideRequest = parse_mutation_body(body)?;
-    let package = required_body_field(&request.package)?;
-    let fingerprint = optional_required_body_field(request.fingerprint)?;
-    let decision_revision = optional_required_body_field(request.decision_revision)?;
+    let DecideRequest {
+        package,
+        instance,
+        fingerprint,
+        decision_revision,
+        decision,
+        decided_by,
+        review_event_id,
+        snapshot_hash,
+    } = request;
+    let package = required_body_field(package)?;
+    let fingerprint = optional_required_body_field(fingerprint)?;
+    let decision_revision = optional_required_body_field(decision_revision)?;
     let binding = match (fingerprint, decision_revision) {
         (Some(fingerprint), None) => DecideBinding::Fingerprint(fingerprint),
         (None, Some(revision)) => DecideBinding::DecisionRevision(revision),
@@ -2310,14 +2321,11 @@ fn parse_decide_body(body: &[u8]) -> Option<DecideBody> {
     // required non-empty field. A revision-bound decide must name
     // it: the revision alone does not say which instance's entry
     // was viewed.
-    let instance = request.instance;
     if matches!(binding, DecideBinding::DecisionRevision(_)) && instance.is_none() {
         return None;
     }
-    let decision = required_body_field(&request.decision)?;
-    let decided_by = required_body_field(&request.decided_by)?;
-    let review_event_id = request.review_event_id;
-    let snapshot_hash = request.snapshot_hash;
+    let decision = required_body_field(decision)?;
+    let decided_by = required_body_field(decided_by)?;
     if review_event_id.is_some() != snapshot_hash.is_some() {
         return None;
     }
@@ -2394,7 +2402,16 @@ fn handle_decide(
         );
         return Response::unsupported_media_type(true);
     }
-    let Some(body) = parse_decide_body(&request.body) else {
+    let Some(DecideBody {
+        package,
+        instance,
+        binding,
+        decision,
+        decided_by,
+        review_event_id,
+        snapshot_hash,
+    }) = parse_decide_body(&request.body)
+    else {
         return Response::bad_request(true);
     };
     // The effective dry-run is the daemon loop's formula
@@ -2408,13 +2425,11 @@ fn handle_decide(
     // here would stall the entire dashboard and hang the client.
     // A held lock is 503, retry after the cycle, matching the
     // snapshot discipline.
-    let mut locked = match lock_queue_or_503(
-        queue,
-        &format!("decide for {}", sanitize_for_log(&body.package)),
-    ) {
-        Ok(locked) => locked,
-        Err(response) => return response,
-    };
+    let mut locked =
+        match lock_queue_or_503(queue, &format!("decide for {}", sanitize_for_log(&package))) {
+            Ok(locked) => locked,
+            Err(response) => return response,
+        };
     // A revision-bound decide resolves against the current
     // handoff under the lock: the revision must bind the exact
     // escalation the reviewer saw, so a stale page (the entry
@@ -2422,37 +2437,37 @@ fn handle_decide(
     // unknown) is a 400 stale decision, never a decision
     // recorded against a question nobody read. The raw
     // fingerprint stays daemon-side from here on.
-    let fingerprint = match &body.binding {
-        DecideBinding::Fingerprint(fingerprint) => fingerprint.clone(),
+    let (fingerprint, decision_revision) = match binding {
+        DecideBinding::Fingerprint(fingerprint) => (fingerprint, None),
         DecideBinding::DecisionRevision(revision) => {
             // The binding names one viewed entry: same package
             // and instance, currently escalated, and decidable
             // (Hotfix entries take no decision). Anything else
             // is a stale or foreign page, never another
             // instance's question.
-            let instance = body.instance.as_deref().unwrap_or_default();
+            let instance = instance.as_deref().unwrap_or_default();
             let resolved = locked.entries().iter().find_map(|entry| {
-                (entry.package == body.package
+                (entry.package == package
                     && entry.instance == instance
                     && entry.status == "escalated"
                     && entry.kind != UpdateKind::Hotfix
-                    && decision_binding_matches(revision, entry))
+                    && decision_binding_matches(&revision, entry))
                 .then_some(entry.handoff.as_ref())
                 .flatten()
                 .map(|handoff| handoff.fingerprint.clone())
             });
             match resolved {
-                Some(fingerprint) => fingerprint,
+                Some(fingerprint) => (fingerprint, Some(revision)),
                 None => return Response::stale_decision(true),
             }
         }
     };
     let record = HandoffDecision::new(
         &fingerprint,
-        &body.decision,
-        &body.decided_by,
-        body.review_event_id.clone(),
-        body.snapshot_hash.clone(),
+        &decision,
+        &decided_by,
+        review_event_id,
+        snapshot_hash,
     );
     // Nothing to decide on: no entry for the named
     // (package, instance) and no held forward answering the
@@ -2460,14 +2475,13 @@ fn handle_decide(
     // recorder's no-entry 400. A Hotfix entry still counts as
     // present here so it reaches the recorder's 400, not 404.
     let decidable = locked.entries().iter().any(|entry| {
-        entry.package == body.package
-            && body
-                .instance
+        entry.package == package
+            && instance
                 .as_deref()
                 .is_none_or(|instance| entry.instance == instance)
     }) || locked.reviews().iter().any(|record| {
-        record.matches_instance_selector(body.instance.as_deref())
-            && record.answers_forward_decision(&body.package, &fingerprint)
+        record.matches_instance_selector(instance.as_deref())
+            && record.answers_forward_decision(&package, &fingerprint)
     });
     if !decidable {
         return Response::not_found(true);
@@ -2477,62 +2491,62 @@ fn handle_decide(
     // fingerprint takes the graduation branch, anything else
     // the handoff branch — including the forward fallback
     // inside the recorder, whose outcome names the target.
-    let revision_bound = matches!(body.binding, DecideBinding::DecisionRevision(_));
-    let outcome =
-        if !revision_bound && fingerprint == testing_graduation_fingerprint_for(&body.package) {
-            match locked.record_graduation_decision_for(
-                &body.package,
-                body.instance.as_deref(),
-                record,
-                config.testing_graduate_after,
-                &dry_run,
-            ) {
-                Ok(graduated) => {
-                    if dry_run.enabled() {
-                        if body.decision.trim().eq_ignore_ascii_case("approve") {
-                            "would-graduate"
-                        } else {
-                            "would-record-graduation"
-                        }
-                    } else if graduated {
-                        "graduated"
+    let revision_bound = decision_revision.is_some();
+    let outcome = if !revision_bound && fingerprint == testing_graduation_fingerprint_for(&package)
+    {
+        match locked.record_graduation_decision_for(
+            &package,
+            instance.as_deref(),
+            record,
+            config.testing_graduate_after,
+            &dry_run,
+        ) {
+            Ok(graduated) => {
+                if dry_run.enabled() {
+                    if decision.trim().eq_ignore_ascii_case("approve") {
+                        "would-graduate"
                     } else {
-                        "graduation-recorded"
+                        "would-record-graduation"
                     }
-                }
-                Err(e) => {
-                    eprintln!(
-                        "freshcrab-api: decide failed for {}: {}",
-                        sanitize_for_log(&body.package),
-                        sanitize_for_log(&e.to_string())
-                    );
-                    return Response::bad_request(true);
+                } else if graduated {
+                    "graduated"
+                } else {
+                    "graduation-recorded"
                 }
             }
-        } else {
-            match locked.record_handoff_decision_outcome_for(
-                &body.package,
-                body.instance.as_deref(),
-                record,
-                &dry_run,
-            ) {
-                Ok(outcome) => {
-                    if dry_run.enabled() {
-                        "would-record"
-                    } else {
-                        outcome.label()
-                    }
-                }
-                Err(e) => {
-                    eprintln!(
-                        "freshcrab-api: decide failed for {}: {}",
-                        sanitize_for_log(&body.package),
-                        sanitize_for_log(&e.to_string())
-                    );
-                    return Response::bad_request(true);
+            Err(e) => {
+                eprintln!(
+                    "freshcrab-api: decide failed for {}: {}",
+                    sanitize_for_log(&package),
+                    sanitize_for_log(&e.to_string())
+                );
+                return Response::bad_request(true);
+            }
+        }
+    } else {
+        match locked.record_handoff_decision_outcome_for(
+            &package,
+            instance.as_deref(),
+            record,
+            &dry_run,
+        ) {
+            Ok(outcome) => {
+                if dry_run.enabled() {
+                    "would-record"
+                } else {
+                    outcome.label()
                 }
             }
-        };
+            Err(e) => {
+                eprintln!(
+                    "freshcrab-api: decide failed for {}: {}",
+                    sanitize_for_log(&package),
+                    sanitize_for_log(&e.to_string())
+                );
+                return Response::bad_request(true);
+            }
+        }
+    };
     // The CLI saves after a successful decide unconditionally;
     // in dry-run the save is a no-op, so the would-do writes
     // nothing.
@@ -2542,7 +2556,7 @@ fn handle_decide(
         }
         eprintln!(
             "freshcrab-api: decide save failed for {}: {}",
-            sanitize_for_log(&body.package),
+            sanitize_for_log(&package),
             sanitize_for_log(&e.to_string())
         );
         return Response::internal_error(true);
@@ -2557,8 +2571,8 @@ fn handle_decide(
     let recorded = !dry_run.enabled();
     eprintln!(
         "freshcrab-api: decide {}: {} ({outcome}) from {remote_str} via {}{}",
-        sanitize_for_log(&body.package),
-        sanitize_for_log(&body.decision),
+        sanitize_for_log(&package),
+        sanitize_for_log(&decision),
         auth.label(),
         if recorded {
             ""
@@ -2568,16 +2582,17 @@ fn handle_decide(
     );
     // Echo the binding the caller presented, never the raw
     // fingerprint a revision-bound decide resolved to.
-    let (fingerprint, decision_revision) = match &body.binding {
-        DecideBinding::DecisionRevision(revision) => (None, Some(revision.clone())),
-        DecideBinding::Fingerprint(_) => (Some(fingerprint), None),
+    let (fingerprint, decision_revision) = if revision_bound {
+        (None, decision_revision)
+    } else {
+        (Some(fingerprint), None)
     };
     Response::json(&DecideResponse {
-        package: body.package.clone(),
+        package,
         fingerprint,
         decision_revision,
-        decision: body.decision.clone(),
-        decided_by: body.decided_by.clone(),
+        decision,
+        decided_by,
         outcome: outcome.to_string(),
         recorded,
         dry_run: dry_run.enabled(),
@@ -2599,11 +2614,17 @@ fn handle_decide(
 /// never a guess.
 fn parse_review_decide_body(body: &[u8]) -> Option<(String, String, String, Option<String>)> {
     let request: ReviewDecideRequest = parse_mutation_body(body)?;
-    let revision = optional_required_body_field(request.decision_revision)?;
+    let ReviewDecideRequest {
+        instance,
+        reference,
+        decision,
+        decision_revision,
+    } = request;
+    let revision = optional_required_body_field(decision_revision)?;
     Some((
-        required_body_field(&request.instance)?,
-        required_body_field(&request.reference)?,
-        required_body_field(&request.decision)?,
+        required_body_field(instance)?,
+        required_body_field(reference)?,
+        required_body_field(decision)?,
         revision,
     ))
 }
@@ -4574,10 +4595,12 @@ fn comparison_view_dto(entry: &QueueEntry) -> ComparisonViewDto {
         crate::filing_diff::View::Current(record) => {
             ComparisonViewDto::Current(Box::new(record.clone()))
         }
-        crate::filing_diff::View::Missing { status, reason } => ComparisonViewDto::Missing {
-            status: status.to_string(),
-            reason: reason.to_string(),
-        },
+        crate::filing_diff::View::Missing { reason } => {
+            ComparisonViewDto::Missing(ComparisonMissingDto {
+                status: UnavailableStatusDto,
+                reason: reason.to_string(),
+            })
+        }
     }
 }
 
@@ -4892,22 +4915,26 @@ pub fn route_api(
         "/api/item" => {
             let served_at = now_unix();
             match item_from_query(snapshot, &request.query) {
-                Ok(Some(Item::Updater(entry))) => Response::json(&ItemResponseDto::Updater {
-                    snapshot_at: snapshot.snapshot_at,
-                    served_at,
-                    obs_build: builds::summary(entry, served_at).map(ObsBuildSummaryDto::from),
-                    kind: "updater".to_string(),
-                    item: Box::new(served_entry(entry, config)),
-                    ocr: OcrViewDto::from(ocr::View::new(entry)),
-                    comparison: comparison_view_dto(entry),
-                }),
-                Ok(Some(Item::Reviewer(record))) => Response::json(&ItemResponseDto::Review {
-                    snapshot_at: snapshot.snapshot_at,
-                    served_at,
-                    obs_build: None,
-                    kind: "review".to_string(),
-                    item: Box::new(record.clone()),
-                }),
+                Ok(Some(Item::Updater(entry))) => {
+                    Response::json(&ItemResponseDto::Updater(ItemUpdaterResponseDto {
+                        snapshot_at: snapshot.snapshot_at,
+                        served_at,
+                        obs_build: builds::summary(entry, served_at).map(ObsBuildSummaryDto::from),
+                        kind: UpdaterKindDto,
+                        item: Box::new(served_entry(entry, config)),
+                        ocr: OcrViewDto::from(ocr::View::new(entry)),
+                        comparison: comparison_view_dto(entry),
+                    }))
+                }
+                Ok(Some(Item::Reviewer(record))) => {
+                    Response::json(&ItemResponseDto::Review(ItemReviewResponseDto {
+                        snapshot_at: snapshot.snapshot_at,
+                        served_at,
+                        obs_build: None,
+                        kind: ReviewKindDto,
+                        item: Box::new(record.clone()),
+                    }))
+                }
                 Ok(None) => Response::not_found(true),
                 Err(ItemLookupError::Ambiguous) => Response::ambiguous_item(true),
                 Err(ItemLookupError::BadRequest) => Response::bad_request(true),
@@ -5765,16 +5792,16 @@ mod tests {
         );
         assert_eq!(response.status, 200);
         let dto: ItemResponseDto = serde_json::from_str(&response.body).unwrap();
-        let ItemResponseDto::Updater {
+        let ItemResponseDto::Updater(crate::api_dto::ItemUpdaterResponseDto {
             kind,
             item,
             obs_build,
             ..
-        } = dto
+        }) = dto
         else {
             panic!("updater arm expected: {}", response.body);
         };
-        assert_eq!(kind, "updater");
+        assert_eq!(kind.as_str(), "updater");
         assert_eq!(item.package, "alpha");
         assert!(obs_build.is_none());
         assert_exact_keys(
@@ -5792,16 +5819,16 @@ mod tests {
         let response = route_test(&get("/api/item?kind=review&ref=obs:1"), &snapshot, &config);
         assert_eq!(response.status, 200);
         let dto: ItemResponseDto = serde_json::from_str(&response.body).unwrap();
-        let ItemResponseDto::Review {
+        let ItemResponseDto::Review(crate::api_dto::ItemReviewResponseDto {
             kind,
             item,
             obs_build,
             ..
-        } = dto
+        }) = dto
         else {
             panic!("review arm expected: {}", response.body);
         };
-        assert_eq!(kind, "review");
+        assert_eq!(kind.as_str(), "review");
         assert_eq!(item.reference, "obs:1");
         assert!(obs_build.is_none());
         assert_exact_keys(
