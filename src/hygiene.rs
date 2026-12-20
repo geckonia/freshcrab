@@ -2904,7 +2904,7 @@ mod tests {
     /// package's group and gets its scope decided by a read its
     /// URL never named.
     #[test]
-    fn resolve_git_repo_groups_keeps_malformed_and_bare_endpoints_apart() {
+    fn resolve_git_repo_groups_malformed_url_unresolved_bare_resolves() {
         use crate::http::FakeHttpClient;
         let http = FakeHttpClient::new()
             .with(
@@ -2935,20 +2935,20 @@ mod tests {
             &mut DevelNameCache::new(),
         )
         .unwrap();
-        assert_eq!(resolved.groups.len(), 2);
-        let malformed = resolved
-            .groups
-            .iter()
-            .find(|group| group.endpoint == crate::obs_gateway::ScmsyncEndpoint::Malformed)
-            .expect("malformed-endpoint group");
-        assert_eq!(malformed.packages, vec!["bar1".to_string()]);
+        // The malformed URL names no coordinates geectl
+        // accepts, so its package is unresolved (partial
+        // failure) instead of grouping under a malformed
+        // endpoint a read could be decided through; the bare
+        // path resolves as its own group.
+        assert_eq!(resolved.groups.len(), 1);
         let bare = resolved
             .groups
             .iter()
             .find(|group| group.endpoint == crate::obs_gateway::ScmsyncEndpoint::BarePath)
             .expect("bare-path group");
         assert_eq!(bare.packages, vec!["bar2".to_string()]);
-        assert!(resolved.unresolved_packages.is_empty());
+        assert_eq!(resolved.unresolved_packages, vec!["bar1".to_string()]);
+        assert!(resolved.unresolved_error.is_some());
     }
 
     /// When no package resolves, the remembered error is the
