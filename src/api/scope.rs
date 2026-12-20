@@ -355,6 +355,15 @@ fn impact(
                 entry.action_intent,
                 entry.escalation_reason,
                 entry.handoff.as_ref().map(|h| &h.fingerprint),
+                entry.cancellation.as_ref().map(|c| {
+                    json!([
+                        c.run_id,
+                        c.generation,
+                        c.phase,
+                        c.requested_at,
+                        c.updated_at
+                    ])
+                }),
             ]),
         ))
     });
