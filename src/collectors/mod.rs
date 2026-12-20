@@ -361,14 +361,26 @@ pub fn is_semver_prerelease_version(version: &str) -> bool {
     // goes to the parser as written and stands or falls there.
     let core_end = version.find(['-', '+']).unwrap_or(version.len());
     let (core, suffix) = version.split_at(core_end);
-    let segments: Vec<&str> = core.split('.').collect();
+    // Count and validate the core in place: collecting the
+    // segments into a Vec (and building the padding with
+    // `repeat`) allocated on every version classified, most of
+    // which need no padding at all. A short core pads only when
+    // every segment is non-empty digits — the same strict shape
+    // as before, so `01`, `1.` and `.1` still fail closed at
+    // the parser instead of being laundered into stable.
+    let segment_count = core.bytes().filter(|b| *b == b'.').count() + 1;
+    let numeric_core = !core.is_empty()
+        && core.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        && !core.starts_with('.')
+        && !core.ends_with('.')
+        && !core.contains("..");
     let padded;
-    let candidate = if segments.len() <= 2
-        && segments
-            .iter()
-            .all(|segment| !segment.is_empty() && segment.bytes().all(|b| b.is_ascii_digit()))
-    {
-        padded = format!("{core}{}{suffix}", ".0".repeat(3 - segments.len()));
+    let candidate = if numeric_core && segment_count <= 2 {
+        padded = if segment_count == 1 {
+            format!("{core}.0.0{suffix}")
+        } else {
+            format!("{core}.0{suffix}")
+        };
         &padded
     } else {
         version
@@ -752,6 +764,68 @@ mod tests {
         ] {
             assert!(!is_semver_prerelease_version(version), "{version:?} SemVer");
         }
+    }
+
+    #[test]
+    fn mixed_case_pep440_markers_classified() {
+        // PEP 440 markers are case-insensitive: PyPI carries
+        // `1.0RC1`-style spellings, and the registry classifier
+        // must read them by marker, not by case — a mixed-case
+        // post-release stays stable, a mixed-case pre/dev
+        // segment stays a pre-release even beside a post or
+        // local segment.
+        for version in [
+            "1.0A1",
+            "1.0Alpha1",
+            "1.0B2",
+            "1.0Beta2",
+            "1.0C1",
+            "1.0RC1",
+            "1.0Rc1",
+            "1.0Preview1",
+            "1.0Pre1",
+            "1.0.Dev1",
+            "1.0DEV1",
+            "1.0a1.Dev1",
+            "1.0Post1.Dev1",
+            "1.0A1.Post1",
+            "1.0Alpha1POST1",
+            "1.0RC1+Local",
+            "1!2.0RC1",
+        ] {
+            assert!(is_prerelease_version(version), "{version:?} PEP 440");
+        }
+        for version in [
+            "1.0Post1",
+            "1.0POST1",
+            "1.0.Post1",
+            "1.0-Post1",
+            "1.0Rev1",
+            "1.0R1",
+            "1.0+Beta.1",
+            "V1.0.1",
+        ] {
+            assert!(!is_prerelease_version(version), "{version:?} PEP 440");
+        }
+    }
+
+    #[test]
+    fn semver_short_core_padding_stays_strict() {
+        // Padding a legacy short core must not launder a
+        // malformed one into a stable version: leading zeros,
+        // empty segments and attached suffixes fail closed,
+        // with or without a pre-release/build suffix.
+        for version in [
+            "01", "01.0", "1.01", "1.", ".1", "1..0", "1a", "1.0beta", "01-beta", "1.-beta",
+            "1.0-", "1+",
+        ] {
+            assert!(is_semver_prerelease_version(version), "{version:?} SemVer");
+        }
+        for version in ["1", "1.0", "1+build", "1.0+build"] {
+            assert!(!is_semver_prerelease_version(version), "{version:?} SemVer");
+        }
+        assert!(is_semver_prerelease_version("1-beta"));
+        assert!(is_semver_prerelease_version("1.0-beta"));
     }
 
     // A fake collector that fails with a canned HTTP error, so
