@@ -1,5 +1,6 @@
 //! The one design-token sheet every HTML surface inlines:
-//! dashboard, item, activity, scope and spend render the same
+//! dashboard, item, activity, scope, spend, the 404 pages and
+//! the daemon-unreachable page render the same
 //! vendored CSS, so the UI is self-contained (no CDN, no
 //! webfont) and light/dark come from one token set.
 
@@ -70,7 +71,9 @@ mod tests {
                     .as_str()
             };
             // Every foreground that carries text, on every
-            // surface it can sit on.
+            // surface it can sit on. Placeholder text is
+            // --muted at opacity 1 (pinned below), so the
+            // muted/panel pair here is its contrast pair.
             for foreground in [
                 "text", "muted", "accent", "link", "success", "warning", "danger",
             ] {
@@ -120,5 +123,32 @@ mod tests {
         assert_eq!(tokens(true)["link"], "#20caa3");
         assert_eq!(tokens(false)["bg"], "#fff8ee");
         assert_eq!(tokens(false)["text"], "#301a14");
+    }
+
+    #[test]
+    fn hidden_placeholder_and_table_rules_are_pinned() {
+        // label{display:block} must not override [hidden]:
+        // the scope page toggles labels via .hidden.
+        assert!(
+            THEME_CSS.contains("[hidden] { display: none !important; }"),
+            "sheet must restore [hidden] over display rules"
+        );
+        // Browser-default placeholder grey fails AA on the
+        // dark panel; placeholders are --muted at full opacity.
+        assert!(
+            THEME_CSS.contains("::placeholder { color: var(--muted); opacity: 1; }"),
+            "placeholder must use the muted token at opacity 1"
+        );
+        // The queue table's striped class is live, and narrow
+        // (two-column) tables opt out of the wide-table
+        // min-width instead of scrolling on mobile.
+        assert!(
+            THEME_CSS.contains(".striped tbody tr:nth-child(even)"),
+            "striped queue rows need a stripe rule"
+        );
+        assert!(
+            THEME_CSS.contains(".overflow-auto table.narrow { min-width: 0; }"),
+            "narrow tables must opt out of the wide min-width"
+        );
     }
 }

@@ -53,8 +53,8 @@ use std::time::{Duration, Instant};
 
 use freshcrab::api::{
     CONNECTION_TIMEOUT_SECS, DeadlineReader, HttpRequest, ParseError, Response, encode_query_value,
-    escape_html, is_api_target, is_json_content_type, mutation_authorized,
-    mutation_edge_authorized, parse_query, read_request, sanitize_for_log,
+    escape_html, is_api_target, is_json_content_type, mutation_edge_authorized, parse_query,
+    read_request, sanitize_for_log,
 };
 use freshcrab_api::{
     API_VERSION, EntryViewDto, StateDto, WORKER_CONTROL_HEADER, WORKER_CONTROL_PROTOCOL,
@@ -733,8 +733,8 @@ impl UiServer {
             webui::route_html(request, state, worker_log.as_ref(), entry_view.as_ref());
         if let Some(banner) = stale_banner {
             // Every render carries the banner, including the
-            // 404/400 item pages that have no <main>: a stale
-            // page must never read as live.
+            // 404/400 item pages: a stale page must never
+            // read as live.
             let at = ["<main", "<body"]
                 .iter()
                 .find_map(|tag| {
@@ -801,9 +801,12 @@ impl UiServer {
         // Scope is loopback-only for reads too, and a presented
         // credential fails closed there like the daemon: pass
         // it into the check instead of stripping it.
-        if scope && mutation_authorized(remote, request.authorization.as_deref(), None).is_none() {
+        if scope
+            && let Some(refusal) =
+                Response::loopback_only_refusal(remote, request.authorization.as_deref())
+        {
             freshcrab::api::audit_scope_request("freshcrab-ui", Some(&request.path), remote, 403);
-            return RawResponse::from_response(&Response::loopback_only_forbidden());
+            return RawResponse::from_response(&refusal);
         }
         let mutation = request.method == "POST" && freshcrab::api::is_mutation_path(&request.path);
         if mutation {
@@ -826,24 +829,31 @@ impl UiServer {
             // fails closed at this edge too, matching the
             // daemon handlers: stripping it and succeeding
             // would launder any presented value through the
-            // loopback hop.
-            if loopback_only && request.authorization.is_some() {
-                eprintln!(
-                    "freshcrab-ui: refused mutation {} from {remote_str} (credential presented on a loopback-only route)",
-                    sanitize_for_log(&request.path)
-                );
-                return RawResponse::from_response(&Response::loopback_only_forbidden());
-            }
-            if !edge_authorized {
+            // loopback hop. The shared refusal names the
+            // credential or the topology, whichever refused.
+            if loopback_only {
+                if let Some(refusal) =
+                    Response::loopback_only_refusal(remote, request.authorization.as_deref())
+                {
+                    if request.authorization.is_some() {
+                        eprintln!(
+                            "freshcrab-ui: refused mutation {} from {remote_str} (credential presented on a loopback-only route)",
+                            sanitize_for_log(&request.path)
+                        );
+                    } else {
+                        eprintln!(
+                            "freshcrab-ui: refused mutation {} from {remote_str} (mutation not authorized)",
+                            sanitize_for_log(&request.path)
+                        );
+                    }
+                    return RawResponse::from_response(&refusal);
+                }
+            } else if !edge_authorized {
                 eprintln!(
                     "freshcrab-ui: refused mutation {} from {remote_str} (mutation not authorized)",
                     sanitize_for_log(&request.path)
                 );
-                return RawResponse::from_response(&if loopback_only {
-                    Response::loopback_only_forbidden()
-                } else {
-                    Response::forbidden(true)
-                });
+                return RawResponse::from_response(&Response::forbidden(true));
             }
             if !is_json_content_type(request.content_type.as_deref()) {
                 if scope {
@@ -1052,7 +1062,9 @@ fn handle_connection(stream: &mut TcpStream, server: &mut UiServer) {
             );
             RawResponse::from_response(&Response::bad_request(is_api_target(target.as_deref())))
         }
-        Err(ParseError::Forbidden) => RawResponse::from_response(&Response::forbidden(true)),
+        Err(ParseError::Forbidden(message)) => {
+            RawResponse::from_response(&Response::forbidden_message(true, message))
+        }
     };
     let _ = stream.write_all(&response.render());
     let _ = stream.flush();
