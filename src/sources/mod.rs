@@ -1751,7 +1751,37 @@ mod forge_kind_tests {
         assert_eq!(names.len(), ForgeKind::ALL.len());
         for forge in ForgeKind::ALL {
             assert_eq!(ForgeKind::from_str(forge.as_str()).unwrap(), forge);
-            assert!(ForgeKind::has_handle_prefix(forge.handle_prefix()));
         }
+    }
+
+    #[test]
+    fn all_forge_kind_handle_prefixes_are_unique() {
+        // Independent of the forge-name round trip above: the
+        // prefix table is its own table (Bugwarden handles carry
+        // `bugzilla:`, not `bugwarden:`), so distinct names do
+        // not imply distinct prefixes. Checking
+        // `has_handle_prefix(forge.handle_prefix())` cannot pin
+        // this — each prefix is checked against all prefixes,
+        // including itself, so it passes even on a duplicate.
+        let prefixes: HashSet<&str> = ForgeKind::ALL
+            .iter()
+            .map(|forge| forge.handle_prefix())
+            .collect();
+        assert_eq!(prefixes.len(), ForgeKind::ALL.len());
+        for forge in ForgeKind::ALL {
+            // Exactly one forge's prefix matches: a duplicate, or
+            // one prefix that is a prefix of another, would match
+            // two and make handles ambiguous.
+            let matches = ForgeKind::ALL
+                .iter()
+                .filter(|other| forge.handle_prefix().starts_with(other.handle_prefix()))
+                .count();
+            assert_eq!(matches, 1, "handle prefix {:?}", forge.handle_prefix());
+        }
+        // Negative cases: the config name is not a handle prefix
+        // where the two tables differ, and an unknown forge is
+        // not a handle at all.
+        assert!(!ForgeKind::has_handle_prefix("bugwarden:production:123"));
+        assert!(!ForgeKind::has_handle_prefix("unknown:production:123"));
     }
 }
