@@ -1032,9 +1032,11 @@ impl UiServer {
         }
     }
 
-    /// Mint a session, invalidating any session the request
-    /// already carried (fixation), and redirect with the
-    /// session cookie set and the login CSRF cookie cleared.
+    /// Mint a session, invalidating every session id the
+    /// request already carried — a duplicated session
+    /// cookie ends both ids (fixation) — and redirect with
+    /// the session cookie set and the login CSRF cookie
+    /// cleared.
     fn start_session(
         &mut self,
         request: &HttpRequest,
@@ -1044,8 +1046,7 @@ impl UiServer {
         next: &str,
     ) -> RawResponse {
         let auth = self.auth.as_mut().expect("login checked auth");
-        if let Some(Some(old)) = auth::cookie_value(request.cookie.as_deref(), auth::SESSION_COOKIE)
-        {
+        for old in auth::cookie_values(request.cookie.as_deref(), auth::SESSION_COOKIE) {
             auth.invalidate_session(&old);
         }
         match auth.create_session(remote, now) {
@@ -1110,7 +1111,8 @@ impl UiServer {
             .with_header("Set-Cookie", auth::login_csrf_cookie(&csrf_token, secure))
     }
 
-    /// `POST /logout`: invalidate the session server-side and
+    /// `POST /logout`: invalidate the session server-side
+    /// (both ids when the session cookie is duplicated) and
     /// clear the cookie, but only on proof of intent: a
     /// live session with its CSRF token (form field or
     /// header), or a valid Basic header with no live
@@ -1134,24 +1136,39 @@ impl UiServer {
             return RawResponse::from_response(&Response::method_not_allowed_post(false));
         }
         let secure = auth::forwarded_https(request.forwarded_proto.as_deref());
-        let session_id =
-            auth::cookie_value(request.cookie.as_deref(), auth::SESSION_COOKIE).flatten();
-        if let Some(session_id) = &session_id {
+        // Every presented session id: a duplicated session
+        // cookie ends both ids, on either proof of intent.
+        let session_ids = auth::cookie_values(request.cookie.as_deref(), auth::SESSION_COOKIE);
+        if !session_ids.is_empty() {
+            let presented = request
+                .csrf_token
+                .clone()
+                .or_else(|| form_field(request, "csrf_token"));
             let auth = self.auth.as_mut().expect("logout checked auth");
-            if let Some(csrf_token) = auth.session_csrf(session_id, now) {
-                let presented = request
-                    .csrf_token
-                    .clone()
-                    .or_else(|| form_field(request, "csrf_token"));
-                let csrf_ok = presented.as_deref().is_some_and(|presented| {
-                    auth::constant_time_eq(presented.as_bytes(), csrf_token.as_bytes())
-                });
-                if !csrf_ok {
-                    return RawResponse::from_response(&Response::forbidden(false));
+            let csrf_ok = presented.as_deref().is_some_and(|presented| {
+                session_ids.iter().any(|session_id| {
+                    auth.session_csrf(session_id, now)
+                        .is_some_and(|csrf_token| {
+                            auth::constant_time_eq(presented.as_bytes(), csrf_token.as_bytes())
+                        })
+                })
+            });
+            if csrf_ok {
+                for session_id in &session_ids {
+                    auth.invalidate_session(session_id);
                 }
-                auth.invalidate_session(session_id);
                 return RawResponse::redirect("/login")
                     .with_header("Set-Cookie", auth::clear_session_cookie(secure));
+            }
+            // A live session with no matching CSRF token
+            // refuses here and never falls through to Basic:
+            // the session takes precedence, as on guarded
+            // routes.
+            if session_ids
+                .iter()
+                .any(|session_id| auth.session_csrf(session_id, now).is_some())
+            {
+                return RawResponse::from_response(&Response::forbidden(false));
             }
         }
         if request.authorization.is_some() {
@@ -1165,7 +1182,7 @@ impl UiServer {
             };
             return match verified {
                 Ok(()) => {
-                    if let Some(session_id) = &session_id {
+                    for session_id in &session_ids {
                         auth.invalidate_session(session_id);
                     }
                     RawResponse::redirect("/login")

@@ -309,6 +309,115 @@ fn login_form_session_cookie_flags_and_logout() {
 }
 
 #[test]
+fn duplicate_session_cookie_invalidates_both_values() {
+    let mut server = auth_server();
+    let live = |server: &mut UiServer, session: &str| {
+        let mut page = request("GET", "/");
+        page.cookie = Some(session.to_string());
+        server.handle(&page, remote()).status
+    };
+
+    // Re-login: a request carrying the session cookie twice
+    // (two live ids) invalidates both, not neither.
+    let first = mint_session(&mut server, remote());
+    let second = mint_session(&mut server, remote());
+    let (csrf, cookie) = login_form(&mut server, remote());
+    let mut post = request("POST", "/login");
+    post.content_type = Some("application/x-www-form-urlencoded".to_string());
+    post.cookie = Some(format!("{cookie}; {first}; {second}"));
+    post.body = format!(
+        "username=operator&password={}&csrf_token={csrf}&next=%2F",
+        freshcrab::api::encode_query_value(PASSWORD)
+    )
+    .into_bytes();
+    assert_eq!(server.handle(&post, remote()).status, 303);
+    assert_eq!(
+        live(&mut server, &first),
+        303,
+        "first session survived re-login"
+    );
+    assert_eq!(
+        live(&mut server, &second),
+        303,
+        "second session survived re-login"
+    );
+
+    // Logout with one session's CSRF token invalidates both
+    // presented ids.
+    let (first, csrf) = login(&mut server, remote());
+    let second = mint_session(&mut server, remote());
+    let mut logout = request("POST", "/logout");
+    logout.cookie = Some(format!("{first}; {second}"));
+    logout.content_type = Some("application/x-www-form-urlencoded".to_string());
+    logout.body = format!("csrf_token={csrf}").into_bytes();
+    let response = server.handle(&logout, remote());
+    assert_eq!(response.status, 303);
+    assert!(
+        set_cookies(&response)
+            .iter()
+            .any(|cookie| cookie.starts_with("freshcrab_session=")),
+        "logout clears the cookie"
+    );
+    assert_eq!(
+        live(&mut server, &first),
+        303,
+        "first session survived logout"
+    );
+    assert_eq!(
+        live(&mut server, &second),
+        303,
+        "second session survived logout"
+    );
+
+    // A duplicated cookie does not bypass session
+    // precedence: live sessions with valid Basic but no
+    // CSRF token still refuse (ambient credentials do not
+    // log out), and both sessions survive.
+    let first = mint_session(&mut server, remote());
+    let second = mint_session(&mut server, remote());
+    let mut logout = request("POST", "/logout");
+    logout.cookie = Some(format!("{first}; {second}"));
+    logout.authorization = Some(basic_header("operator", PASSWORD));
+    let response = server.handle(&logout, remote());
+    assert_eq!(response.status, 403);
+    assert!(
+        set_cookies(&response).is_empty(),
+        "Basic logout set cookies"
+    );
+    assert_eq!(
+        live(&mut server, &first),
+        503,
+        "ambient Basic logout killed a session"
+    );
+    assert_eq!(
+        live(&mut server, &second),
+        503,
+        "ambient Basic logout killed a session"
+    );
+
+    // No proof of intent: a duplicate-cookie logout clears
+    // and invalidates nothing.
+    let mut logout = request("POST", "/logout");
+    logout.cookie = Some(format!("{first}; {second}"));
+    let response = server.handle(&logout, remote());
+    assert_eq!(response.status, 403);
+    assert!(
+        set_cookies(&response).is_empty(),
+        "no-proof logout set cookies"
+    );
+    assert_eq!(
+        live(&mut server, &first),
+        503,
+        "no-proof logout killed a session"
+    );
+    assert_eq!(
+        live(&mut server, &second),
+        503,
+        "no-proof logout killed a session"
+    );
+}
+
+#[test]
 fn wrong_password_generic_error_and_login_csrf() {
     let mut server = auth_server();
     for (user, password) in [("operator", "wrong password here"), ("nobody", PASSWORD)] {

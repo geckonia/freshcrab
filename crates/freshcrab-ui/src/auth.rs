@@ -266,32 +266,52 @@ fn token_shape(token: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
 }
 
+/// Every parseable value of cookie `name` in a `Cookie`
+/// header, duplicates included, plus whether a pair naming
+/// it was malformed. Other cookies on the host are not ours
+/// to judge: a malformed neighbour must not break the
+/// session.
+fn cookie_scan(header: Option<&str>, name: &str) -> (Vec<String>, bool) {
+    let Some(header) = header else {
+        return (Vec::new(), false);
+    };
+    let mut values = Vec::new();
+    let mut malformed = false;
+    for pair in header.split(';') {
+        let pair = pair.trim();
+        if pair.split('=').next().map(str::trim) != Some(name) {
+            continue;
+        }
+        match cookie::Cookie::parse(pair.to_string()) {
+            Ok(cookie) if cookie.name() == name => values.push(cookie.value().to_string()),
+            Ok(_) => {}
+            Err(_) => malformed = true,
+        }
+    }
+    (values, malformed)
+}
+
 /// The value of cookie `name` in a `Cookie` header, parsed
 /// with the cookie crate: `Some(Some(value))` present,
 /// `Some(None)` absent, `None` for a duplicate name or a
 /// malformed pair — an ambiguous credential header fails
 /// closed instead of picking one.
 pub fn cookie_value(header: Option<&str>, name: &str) -> Option<Option<String>> {
-    let Some(header) = header else {
-        return Some(None);
-    };
-    let mut found: Option<String> = None;
-    for pair in header.split(';') {
-        let pair = pair.trim();
-        // Other cookies on the host are not ours to judge: a
-        // malformed neighbour must not break the session.
-        if pair.split('=').next().map(str::trim) != Some(name) {
-            continue;
-        }
-        let cookie = cookie::Cookie::parse(pair.to_string()).ok()?;
-        if cookie.name() == name {
-            if found.is_some() {
-                return None;
-            }
-            found = Some(cookie.value().to_string());
-        }
+    let (mut values, malformed) = cookie_scan(header, name);
+    if malformed || values.len() > 1 {
+        return None;
     }
-    Some(found)
+    Some(values.pop())
+}
+
+/// Every presented value of cookie `name`, duplicates
+/// included. Session invalidation uses this: a request
+/// carrying the session cookie twice must end both ids on
+/// re-login/logout, where `cookie_value` rightly refuses to
+/// pick one for authentication. A malformed pair names no
+/// minted session and is skipped.
+pub fn cookie_values(header: Option<&str>, name: &str) -> Vec<String> {
+    cookie_scan(header, name).0
 }
 
 fn set_cookie(name: &str, value: &str, max_age: Duration, secure: bool) -> String {

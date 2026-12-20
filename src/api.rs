@@ -1186,12 +1186,76 @@ fn parse_request(mut bytes: &[u8]) -> Result<HttpRequest, ParseError> {
 
 fn local_host(host: Option<&str>) -> bool {
     let Some(host) = host else { return false };
+    // Host names are case-insensitive: LOCALHOST is local.
+    let lower = host.to_ascii_lowercase();
     host.parse::<SocketAddr>()
         .is_ok_and(|addr| ip_is_loopback(addr.ip()))
-        || matches!(host, "localhost" | "127.0.0.1" | "[::1]")
-        || host
+        || matches!(lower.as_str(), "localhost" | "127.0.0.1" | "[::1]")
+        || lower
             .strip_prefix("localhost:")
             .is_some_and(|port| port.parse::<u16>().is_ok())
+}
+
+/// An authority (`host`, `host:port`, `[ipv6]:port`) split
+/// for comparison: the host lowercased (names are
+/// case-insensitive), the port numeric. Anything carrying a
+/// delimiter an authority cannot — userinfo, path, query,
+/// whitespace — or a non-numeric port is `None`, so a
+/// malformed Origin/Host never matches.
+fn authority(value: &str) -> Option<(String, Option<u16>)> {
+    let (host, port) = if let Some(rest) = value.strip_prefix('[') {
+        let (addr, rest) = rest.split_once(']')?;
+        let port = match rest {
+            "" => None,
+            _ => Some(rest.strip_prefix(':')?),
+        };
+        (format!("[{addr}]"), port)
+    } else {
+        match value.split_once(':') {
+            Some((host, port)) => (host.to_string(), Some(port)),
+            None => (value.to_string(), None),
+        }
+    };
+    if host.is_empty()
+        || host.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || matches!(c, '@' | '/' | '?' | '#' | '\\')
+        })
+    {
+        return None;
+    }
+    let port = match port {
+        None => None,
+        Some(port) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+            Some(port.parse::<u16>().ok()?)
+        }
+        Some(_) => return None,
+    };
+    Some((host.to_ascii_lowercase(), port))
+}
+
+/// Whether `origin` names `host` under one of `schemes`,
+/// the one Origin/Host comparison every origin gate shares:
+/// scheme and host case-insensitive, and the scheme's
+/// default port (80 http, 443 https) may be explicit on
+/// either side or omitted on both — `https://example.com`
+/// and `Host: example.com:443` are the same origin. A
+/// non-default port, or the other scheme's default, must
+/// match exactly.
+fn origin_matches_host(origin: &str, host: &str, schemes: &[&str]) -> bool {
+    let Some((scheme, origin_authority)) = origin.split_once("://") else {
+        return false;
+    };
+    let scheme = scheme.to_ascii_lowercase();
+    if !schemes.contains(&scheme.as_str()) {
+        return false;
+    }
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    let normalize =
+        |(name, port): (String, Option<u16>)| (name, port.filter(|port| *port != default_port));
+    match (authority(origin_authority), authority(host)) {
+        (Some(origin), Some(host)) => normalize(origin) == normalize(host),
+        _ => false,
+    }
 }
 
 // CLI clients need no Origin. Browser mutations must come from this loopback UI.
@@ -1200,7 +1264,7 @@ fn local_origin(host: Option<&str>, origin: Option<&str>, site: Option<&str>) ->
         return false;
     }
     let Some(origin) = origin else { return true };
-    local_host(host) && origin.strip_prefix("http://") == host
+    local_host(host) && host.is_some_and(|host| origin_matches_host(origin, host, &["http"]))
 }
 
 /// Same-origin browser request under any Host: the `Origin`,
@@ -1217,10 +1281,7 @@ fn same_origin(host: Option<&str>, origin: Option<&str>, site: Option<&str>) -> 
         return false;
     }
     let Some(origin) = origin else { return true };
-    host.is_some_and(|host| {
-        origin.strip_prefix("http://") == Some(host)
-            || origin.strip_prefix("https://") == Some(host)
-    })
+    host.is_some_and(|host| origin_matches_host(origin, host, &["http", "https"]))
 }
 
 /// Browser reads: a loopback (or unknown) peer carrying browser
@@ -1499,7 +1560,8 @@ fn parse_head(
         // Browser navigation carries Sec-Fetch-Site: none.
         local_host(host)
             && site.is_none_or(|value| matches!(value, "same-origin" | "none"))
-            && origin.is_none_or(|o| o.strip_prefix("http://") == host)
+            && origin
+                .is_none_or(|o| host.is_some_and(|host| origin_matches_host(o, host, &["http"])))
     } else if scope_path {
         // Scope is loopback-only: no bearer token opens it, so
         // it never takes the token mutation origin allowance.
@@ -1525,7 +1587,7 @@ fn parse_head(
             || (peer.is_some_and(|addr| !ip_is_loopback(addr.ip()))
                 && site.is_none_or(|value| value == "same-origin")
                 && origin.is_some_and(|origin| {
-                    host.is_some_and(|host| origin.strip_prefix("http://") == Some(host))
+                    host.is_some_and(|host| origin_matches_host(origin, host, &["http"]))
                 }))
             || (browser_auth && same_origin(host, origin, site))
     } else if auth_post {
@@ -7840,6 +7902,63 @@ mod tests {
                     "{path} {host}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn origin_host_comparison_normalizes_case_and_default_port() {
+        // Local-origin shapes (mutation, scope read/post):
+        // host and scheme case and an explicit default port
+        // on either side name the same origin.
+        for head in [
+            "POST /api/decide HTTP/1.1\r\nHost: LOCALHOST:8765\r\nOrigin: http://localhost:8765\r\n\r\n",
+            "POST /api/decide HTTP/1.1\r\nHost: localhost:80\r\nOrigin: http://localhost\r\n\r\n",
+            "POST /api/decide HTTP/1.1\r\nHost: localhost\r\nOrigin: HTTP://LOCALHOST:80\r\n\r\n",
+            "GET /api/scope HTTP/1.1\r\nHost: LOCALHOST:80\r\nOrigin: http://localhost\r\n\r\n",
+            "POST /api/scope/preview HTTP/1.1\r\nHost: localhost\r\nOrigin: http://LOCALHOST:80\r\n\r\n",
+        ] {
+            assert!(
+                parse_head(head.as_bytes(), false, None, false).is_ok(),
+                "{head}"
+            );
+        }
+        // Browser-auth same-origin shape (login POST, reads):
+        // https default port too, either side.
+        for head in [
+            "POST /login HTTP/1.1\r\nHost: Example.COM:443\r\nOrigin: https://example.com\r\n\r\n",
+            "POST /login HTTP/1.1\r\nHost: example.com\r\nOrigin: HTTPS://EXAMPLE.com:443\r\n\r\n",
+            "POST /logout HTTP/1.1\r\nHost: example.com:80\r\nOrigin: http://EXAMPLE.COM\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: EXAMPLE.com\r\nOrigin: https://example.com:443\r\nSec-Fetch-Site: same-origin\r\n\r\n",
+        ] {
+            assert!(
+                parse_head(head.as_bytes(), false, None, true).is_ok(),
+                "{head}"
+            );
+        }
+        // Token mutation from a non-loopback browser: the
+        // same normalization on its http origin check.
+        let remote: Option<SocketAddr> = Some("192.168.1.50:12345".parse().unwrap());
+        let head = "POST /api/decide HTTP/1.1\r\nHost: EXAMPLE.com:80\r\nOrigin: http://example.com\r\nSec-Fetch-Site: same-origin\r\n\r\n";
+        assert!(
+            parse_head(head.as_bytes(), false, remote, false).is_ok(),
+            "{head}"
+        );
+        // Normalization widens nothing else: a default port
+        // for the other scheme, a non-default port present
+        // on one side only, or a different host still refuse.
+        for head in [
+            "POST /login HTTP/1.1\r\nHost: example.com:443\r\nOrigin: http://example.com\r\n\r\n",
+            "POST /login HTTP/1.1\r\nHost: example.com:80\r\nOrigin: https://example.com\r\n\r\n",
+            "POST /login HTTP/1.1\r\nHost: example.com\r\nOrigin: https://example.com:8443\r\n\r\n",
+            "POST /login HTTP/1.1\r\nHost: example.com:8443\r\nOrigin: https://example.com\r\n\r\n",
+            "POST /login HTTP/1.1\r\nHost: example.com:443\r\nOrigin: https://other.example\r\n\r\n",
+            "POST /api/decide HTTP/1.1\r\nHost: localhost:443\r\nOrigin: http://localhost\r\n\r\n",
+            "POST /api/decide HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost:8765\r\n\r\n",
+        ] {
+            assert!(
+                parse_head(head.as_bytes(), false, None, true).is_err(),
+                "{head}"
+            );
         }
     }
 
