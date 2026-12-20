@@ -538,7 +538,7 @@ dependencies = [
 
 [[package]]
 name = "freshcrab"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "arc-swap",
  "base64",
@@ -575,7 +575,7 @@ dependencies = [
 
 [[package]]
 name = "freshcrab-api"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "freshcrab",
  "serde",
@@ -584,7 +584,7 @@ dependencies = [
 
 [[package]]
 name = "freshcrab-ui"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "arc-swap",
  "clap",
