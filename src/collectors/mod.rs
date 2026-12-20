@@ -342,19 +342,19 @@ pub fn is_prerelease_version(version: &str) -> bool {
     }
 }
 
-/// True when `version` is a pre-release under SemVer, or does not
-/// parse as one: any `-` suffix after the numeric core is a
-/// pre-release (`2.0.0-1` included — SemVer has no PEP 440
-/// post-release exception), an attached suffix (`1.0beta`) and a
-/// `v` prefix are not SemVer and fail closed, and build metadata
-/// after `+` is ignored. Parsing is the `semver` crate's job,
-/// which requires the full `MAJOR.MINOR.PATCH` core; the legacy
+/// Parse `version` as SemVer, or None when it does not parse:
+/// any `-` suffix after the numeric core is a pre-release
+/// (`2.0.0-1` included — SemVer has no PEP 440 post-release
+/// exception), an attached suffix (`1.0beta`) and a `v` prefix
+/// are not SemVer, and build metadata after `+` carries no
+/// precedence. Parsing is the `semver` crate's job, which
+/// requires the full `MAJOR.MINOR.PATCH` core; the legacy
 /// partial cores npm still carries (`1`, `1.0`, with or without a
 /// suffix) are padded to that shape first, so `1.0` stays a
-/// stable legacy version and `1.0-beta` a pre-release. npm and
-/// crates.io use this on both the preferred and dated paths; PyPI
-/// keeps the PEP 440 check.
-pub fn is_semver_prerelease_version(version: &str) -> bool {
+/// stable legacy version and `1.0-beta` a pre-release. npm
+/// classifies and orders by this parse; PyPI keeps the PEP 440
+/// check.
+pub(crate) fn parse_semver_version(version: &str) -> Option<semver::Version> {
     let version = version.trim();
     // Pad a one- or two-segment numeric core (`1`, `1.0`) to
     // `MAJOR.MINOR.PATCH` before the suffix; every other shape
@@ -385,9 +385,16 @@ pub fn is_semver_prerelease_version(version: &str) -> bool {
     } else {
         version
     };
-    match semver::Version::parse(candidate) {
-        Ok(parsed) => !parsed.pre.is_empty(),
-        Err(_) => true,
+    semver::Version::parse(candidate).ok()
+}
+
+/// True when `version` is a pre-release under SemVer, or does not
+/// parse as one: classification fails closed, so an empty or
+/// garbage version is never the latest *stable* pick.
+pub fn is_semver_prerelease_version(version: &str) -> bool {
+    match parse_semver_version(version) {
+        Some(parsed) => !parsed.pre.is_empty(),
+        None => true,
     }
 }
 
