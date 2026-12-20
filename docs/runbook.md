@@ -1610,11 +1610,29 @@ podman run --rm -e GEECTL_OBS_APIKEY \
 ```
 
 A username/password pair works the same way (`GEECTL_OBS_USERNAME` /
-`GEECTL_OBS_PASSWORD`). The `_FILE` variants are host paths and are not
-passed into the container; the SSH-key variable is not passed to a
-worker either, since its value is a host key-file path or an agent
-fingerprint, so a Signature-only deployment's worker fails closed on
-missing credentials. Blank geectl credentials are rejected, not
+`GEECTL_OBS_PASSWORD`), and a username with an SSH key file
+(`GEECTL_OBS_USERNAME` / `GEECTL_OBS_SSH_KEY`, the public key
+registered on the OBS profile) authenticates with HTTP Signature and
+no password. Host-path variables — the `_FILE` variants and the SSH
+key — never pass into a worker container by name: the daemon mounts
+the named file read-only under `/run/secrets/freshcrab/` in the
+worker and sets the variable to the mount path, scoped to the
+resolved instance like the value variables. Only the winning
+credential form's file mounts — the API key outranks a password
+source, which outranks the SSH key, and any variable of a
+configured alias set selects that alias scope wholesale over the
+plain variables, as geectl resolves it — the synthesized
+`default` instance has no alias scope, so stray `_DEFAULT`
+variables are ignored and the plain variables apply — so a
+shadowed scope's or losing form's file
+is neither mounted nor validated. An SSH key named by an agent
+fingerprint (`SHA256:...`) or by its public-key file cannot
+mount, so a Signature-only deployment using either fails the
+worker spawn closed naming the variable; set a private key file
+path instead, ideally a dedicated OBS-only key (mode 0600,
+readable by the worker container user), since the worker agent
+can read the mounted file.
+Blank geectl credentials are rejected, not
 read as unconfigured: a blank `GEECTL_OBS_APIKEY` or alias variable
 fails resolution, and a blank username/password pair fails unless a
 real API key is set beside it — the key takes precedence and the
@@ -1674,7 +1692,10 @@ those names are reserved, no provider key passes, and the agent
 fails at its first LLM call instead of running on a daemon
 credential. Only names present with a non-blank value
 are passed; credential values never leave the daemon's environment
-except through podman's `-e NAME` passthrough. The worker
+except through podman's `-e NAME` passthrough, and host-path
+credential files (the SSH key and the `_FILE` variants) reach the
+worker only as the read-only mounts above, never as a host path in
+the environment. The worker
 re-resolves from the names in its own environment, pinned to the URL
 the daemon resolved, as an explicit `GEECTL_OBS_URL` value on the
 container.

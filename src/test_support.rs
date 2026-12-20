@@ -2397,6 +2397,10 @@ pub struct FakeObsGateway {
     /// the real gateway's `default_alias`: None in most tests,
     /// where an empty label takes the gateway itself.
     pub default_alias: Option<String>,
+    /// Whether `default_alias` is literally configured,
+    /// mirroring the real gateway's flag: false (the default)
+    /// is the synthesized `default`.
+    pub default_alias_configured: bool,
     /// The instance this fake resolves to, when it IS a
     /// per-instance view: mirrors `GeectlObsGateway::resolved`.
     /// Tests building a view set it directly; `None` resolves
@@ -2481,6 +2485,7 @@ impl FakeObsGateway {
             gitea_endpoint: None,
             by_instance: BTreeMap::new(),
             default_alias: None,
+            default_alias_configured: false,
             resolved: None,
             obs_url: geectl::obs::OBS_API_BASE.to_string(),
         }
@@ -2655,6 +2660,7 @@ impl ObsGateway for FakeObsGateway {
             {
                 return Ok(ResolvedInstance {
                     alias: default_alias,
+                    alias_configured: self.default_alias.is_some() && self.default_alias_configured,
                     is_default: true,
                     url: self.obs_url.clone(),
                 });
@@ -2667,12 +2673,20 @@ impl ObsGateway for FakeObsGateway {
             {
                 return Ok(ResolvedInstance {
                     alias: alias.clone(),
+                    // A view in the map is a configured instance
+                    // unless its stamp says otherwise.
+                    alias_configured: view
+                        .resolved
+                        .as_ref()
+                        .map(|resolved| resolved.alias_configured)
+                        .unwrap_or(true),
                     is_default: true,
                     url: view.resolved_url(),
                 });
             }
             return Ok(ResolvedInstance {
                 alias: default_alias,
+                alias_configured: self.default_alias.is_some() && self.default_alias_configured,
                 is_default: true,
                 url: self.obs_url.clone(),
             });
@@ -2680,6 +2694,11 @@ impl ObsGateway for FakeObsGateway {
         if let Some(view) = self.by_instance.get(instance) {
             return Ok(ResolvedInstance {
                 alias: instance.to_string(),
+                alias_configured: view
+                    .resolved
+                    .as_ref()
+                    .map(|resolved| resolved.alias_configured)
+                    .unwrap_or(true),
                 is_default: Some(instance) == self.default_alias.as_deref(),
                 url: view.resolved_url(),
             });
@@ -2687,6 +2706,7 @@ impl ObsGateway for FakeObsGateway {
         if Some(instance) == self.default_alias.as_deref() {
             return Ok(ResolvedInstance {
                 alias: instance.to_string(),
+                alias_configured: self.default_alias_configured,
                 is_default: true,
                 url: self.obs_url.clone(),
             });
@@ -5565,6 +5585,7 @@ mod tests {
         suse.acting_login = Some("suse-user".to_string());
         suse.resolved = Some(ResolvedInstance {
             alias: "suse".to_string(),
+            alias_configured: true,
             is_default: false,
             url: geectl::obs::OBS_API_BASE.to_string(),
         });
@@ -5606,6 +5627,7 @@ mod tests {
             gateway.resolve_instance("").unwrap(),
             ResolvedInstance {
                 alias: "suse".to_string(),
+                alias_configured: true,
                 is_default: true,
                 url: geectl::obs::OBS_API_BASE.to_string(),
             }
@@ -5614,6 +5636,7 @@ mod tests {
             gateway.resolve_instance("suse").unwrap(),
             ResolvedInstance {
                 alias: "suse".to_string(),
+                alias_configured: true,
                 is_default: true,
                 url: geectl::obs::OBS_API_BASE.to_string(),
             }
@@ -5622,6 +5645,7 @@ mod tests {
             gateway.resolve_instance("default").unwrap(),
             ResolvedInstance {
                 alias: "default".to_string(),
+                alias_configured: true,
                 is_default: false,
                 url: geectl::obs::OBS_API_BASE.to_string(),
             }
@@ -5633,6 +5657,7 @@ mod tests {
         let mut view = FakeObsGateway::new();
         view.resolved = Some(ResolvedInstance {
             alias: "suse".to_string(),
+            alias_configured: true,
             is_default: true,
             url: geectl::obs::OBS_API_BASE.to_string(),
         });
@@ -5640,6 +5665,7 @@ mod tests {
             view.resolve_instance("default").unwrap(),
             ResolvedInstance {
                 alias: "suse".to_string(),
+                alias_configured: true,
                 is_default: true,
                 url: geectl::obs::OBS_API_BASE.to_string(),
             }
@@ -5654,6 +5680,7 @@ mod tests {
             gateway.resolve_instance("").unwrap(),
             ResolvedInstance {
                 alias: "default".to_string(),
+                alias_configured: false,
                 is_default: true,
                 url: geectl::obs::OBS_API_BASE.to_string(),
             }
@@ -5662,6 +5689,7 @@ mod tests {
             gateway.resolve_instance("default").unwrap(),
             ResolvedInstance {
                 alias: "default".to_string(),
+                alias_configured: false,
                 is_default: true,
                 url: geectl::obs::OBS_API_BASE.to_string(),
             }
@@ -5688,6 +5716,7 @@ mod tests {
             gateway.resolve_instance("").unwrap(),
             ResolvedInstance {
                 alias: "default".to_string(),
+                alias_configured: false,
                 is_default: true,
                 url: geectl::obs::OBS_API_BASE.to_string(),
             }
@@ -5705,6 +5734,7 @@ mod tests {
         suse.obs_url = "https://api.other.example".to_string();
         suse.resolved = Some(ResolvedInstance {
             alias: "suse".to_string(),
+            alias_configured: true,
             is_default: false,
             url: "https://api.suse.example".to_string(),
         });
@@ -5713,6 +5743,7 @@ mod tests {
             gateway.resolve_instance("suse").unwrap(),
             ResolvedInstance {
                 alias: "suse".to_string(),
+                alias_configured: true,
                 is_default: false,
                 url: "https://api.suse.example".to_string(),
             }
