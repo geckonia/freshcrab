@@ -95,10 +95,11 @@ impl SourceHead for NoHeads {
 /// The web UI reads the same store (the daemon's in-memory queue
 /// and observer) and the same config file, but builds its own
 /// snapshot: `Queue` holds the flock `File` and `Observer` is not
-/// `Clone`, so the handler cannot take this struct itself. What
-/// the two share is the config-load policy — an unreadable config
-/// falls back to the defaults with the error recorded — and the
-/// fallback warning wording, via `config_warning_for`.
+/// `Clone`, so the handler cannot take this struct itself. The
+/// two differ on config-load policy: this view falls back to
+/// the defaults with the error recorded
+/// (`config_warning_for`), while the daemon API keeps serving
+/// the last good config (`config_warning_last_good_for`).
 pub(crate) struct StatusData {
     /// The queue store path the sections name in their headers.
     pub(crate) queue_path: String,
@@ -201,11 +202,13 @@ impl StatusData {
         })
     }
 
-    /// The single config-fallback warning, in the view, for this
-    /// run's config error. The orphaned section is the named
-    /// exception: it renders no section at all on an unreadable
-    /// config, and says so in its own wording (see
-    /// `orphaned_section`) — a wrong section is worse than none.
+    /// The defaults-fallback warning, in the view, for this
+    /// run's config error; the daemon API's last-good warning
+    /// is `config_warning_last_good_for`. The orphaned section
+    /// is the named exception: it renders no section at all on
+    /// an unreadable config, and says so in its own wording
+    /// (see `orphaned_section`) — a wrong section is worse
+    /// than none.
     pub(crate) fn config_warning(&self) -> Option<String> {
         Self::config_warning_for(self.config_error.as_deref())
     }

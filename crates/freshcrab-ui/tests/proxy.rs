@@ -305,6 +305,84 @@ fn stale_activity_is_only_served_for_the_cached_projection() {
 }
 
 #[test]
+fn activity_duplicate_keys_forward_only_the_effective_values() {
+    // The daemon refuses duplicate query keys, so the page
+    // forwards one pair per activity key: the value the
+    // activity parser effectively uses. A later valid value
+    // wins; a later malformed range/from/to keeps the earlier
+    // valid one, while a malformed page/sample clears it.
+    let (daemon, seen, handle) = canned_daemon(
+        vec![(
+            "/api/state?include=activity&range=30&from=2026%2D01%2D01&to=2026%2D01%2D02",
+            200,
+            "application/json",
+            state_response(freshcrab_api::API_VERSION, true),
+        )],
+        1,
+    );
+    let mut server = UiServer::new(daemon);
+    let mut request = get("/activity");
+    request.query = [
+        ("range", "7"),
+        ("range", "30"),
+        ("range", "bogus"),
+        ("from", "2026-01-01"),
+        ("from", "bogus"),
+        ("to", "2026-01-02"),
+        ("to", ""),
+        ("page", "2"),
+        ("page", "bogus"),
+        ("sample", "1-2"),
+        ("sample", "bogus"),
+    ]
+    .iter()
+    .map(|(key, value)| (key.to_string(), value.to_string()))
+    .collect();
+    assert_eq!(server.handle(&request, loopback()).status, 200);
+    handle.join().unwrap();
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert!(
+        seen[0].starts_with(
+            "GET /api/state?include=activity&range=30&from=2026%2D01%2D01&to=2026%2D01%2D02 HTTP/"
+        ),
+        "{}",
+        seen[0]
+    );
+    drop(seen);
+
+    // A later valid page/sample wins over the earlier one.
+    let (daemon, seen, handle) = canned_daemon(
+        vec![(
+            "/api/state?include=activity&page=2&sample=49%2D2",
+            200,
+            "application/json",
+            state_response(freshcrab_api::API_VERSION, true),
+        )],
+        1,
+    );
+    let mut server = UiServer::new(daemon);
+    request.query = [
+        ("page", "9"),
+        ("page", "2"),
+        ("sample", "9-9"),
+        ("sample", "49-2"),
+    ]
+    .iter()
+    .map(|(key, value)| (key.to_string(), value.to_string()))
+    .collect();
+    assert_eq!(server.handle(&request, loopback()).status, 200);
+    handle.join().unwrap();
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert!(
+        seen[0].starts_with("GET /api/state?include=activity&page=2&sample=49%2D2 HTTP/"),
+        "{}",
+        seen[0]
+    );
+}
+
+#[test]
 fn stale_dashboard_can_render_activity_without_history() {
     let (daemon, _, handle) = canned_daemon(
         vec![(

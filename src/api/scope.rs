@@ -20,6 +20,11 @@ fn fingerprint(bytes: &[u8]) -> String {
     hex
 }
 
+/// One scope impact computation: the public rows, the
+/// private work identities they confirm, and the graduation
+/// hash.
+type Impact = (Vec<ScopeImpactRowDto>, Vec<Value>, [u8; 32]);
+
 // Hash the JSON value forms: the confirmation binds the same
 // bytes it bound when the preview and the persisted impact
 // rows were hand-built objects, so a preview issued before a
@@ -28,7 +33,7 @@ fn confirmation_id(
     preview: &ScopePreviewDto,
     identities: Vec<Value>,
     graduations: [u8; 32],
-    persisted: (Vec<ScopeImpactRowDto>, Vec<Value>, [u8; 32]),
+    persisted: Impact,
 ) -> String {
     let preview_value = serde_json::to_value(preview).expect("scope preview serializes");
     let (persisted_rows, persisted_identities, persisted_graduations) = persisted;
@@ -281,8 +286,18 @@ impl<'a> ForwardScope<'a> {
     }
 }
 
+/// An impacted entry whose status is outside the entry
+/// vocabulary: the cause a scope refusal names, so the
+/// operator can find and fix the store entry instead of
+/// guessing at a bare unavailable.
+struct UnknownEntryStatus {
+    package: String,
+    instance: String,
+    status: String,
+}
+
 // Pair each public row with the private work identity it confirms.
-// `None` when an impacted entry carries a status outside the
+// `Err` when an impacted entry carries a status outside the
 // entry vocabulary: the preview fails closed instead of
 // dropping the row (and its identity) from the confirmation.
 fn impact(
@@ -290,7 +305,7 @@ fn impact(
     old_scope: &ForwardScope,
     new_scope: &ForwardScope,
     shared: &BTreeSet<&str>,
-) -> Option<(Vec<ScopeImpactRowDto>, Vec<Value>, [u8; 32])> {
+) -> Result<Impact, UnknownEntryStatus> {
     let (before, after) = (old_scope.config, new_scope.config);
     let mut entries = Vec::new();
     for entry in queue.entries() {
@@ -351,9 +366,13 @@ fn impact(
                 .and_then(|event| event.next.as_deref());
             (&lock.locked_by, &lock.locked_at, run)
         });
-        let Ok(status) = ScopeEntryStatusDto::try_from(entry.status.as_str()) else {
-            return None;
-        };
+        let status = ScopeEntryStatusDto::try_from(entry.status.as_str()).map_err(|_| {
+            UnknownEntryStatus {
+                package: entry.package.clone(),
+                instance: entry.instance.clone(),
+                status: entry.status.clone(),
+            }
+        })?;
         entries.push((
             ScopeImpactRowDto::Entry(ScopeEntryImpactRowDto {
                 package: entry.package.clone(),
@@ -588,7 +607,7 @@ fn impact(
             );
         }
     }
-    Some((rows, identities, graduations.finalize().into()))
+    Ok((rows, identities, graduations.finalize().into()))
 }
 
 fn stale() -> Response {
@@ -609,6 +628,28 @@ fn unavailable() -> Response {
         true,
         "Check config validity, writer lock and write permissions, then reload.",
     )
+}
+
+/// A store-controlled value named in a refusal: sanitized
+/// for the log and bounded, so a crafted entry cannot forge
+/// a log line or flood the response through its package,
+/// instance, or status.
+fn bounded_for_refusal(value: &str) -> String {
+    sanitize_for_log(value).chars().take(128).collect()
+}
+
+/// The refusal for an impacted entry with an unknown status:
+/// names the entry and the status (sanitized, in the log and
+/// the response alike) instead of the bare unavailable.
+fn unknown_status_refusal(unknown: UnknownEntryStatus) -> Response {
+    let message = format!(
+        "Scope change refused: entry {} ({}) has unknown status `{}`; fix the queue store entry status, then reload.",
+        bounded_for_refusal(&unknown.package),
+        bounded_for_refusal(&unknown.instance),
+        bounded_for_refusal(&unknown.status),
+    );
+    eprintln!("freshcrab-api: {message}");
+    Response::service_unavailable(true, &message)
 }
 
 fn read(path: &Path) -> Result<String, Response> {
@@ -671,10 +712,10 @@ fn change(
     let mut old = ForwardScope::new(&before, &after);
     let mut new = ForwardScope::new(&after, &before);
     let shared = old.split_shared(&mut new);
-    let persisted = impact(&disk, &old, &new, &shared).ok_or_else(unavailable)?;
+    let persisted = impact(&disk, &old, &new, &shared).map_err(unknown_status_refusal)?;
     let merged = queue.merged_scope_view(&disk).map_err(|_| unavailable())?;
     let (rows, identities, graduations) =
-        impact(&merged, &old, &new, &shared).ok_or_else(unavailable)?;
+        impact(&merged, &old, &new, &shared).map_err(unknown_status_refusal)?;
     let mut preview = ScopePreviewDto {
         before: view(&before, &text),
         after: view(&after, &updated),
