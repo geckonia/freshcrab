@@ -7872,6 +7872,60 @@ mod tests {
     }
 
     #[test]
+    fn submitter_defers_on_an_incomplete_gitea_tree() {
+        // geectl's complete tree read refuses a partial listing
+        // with a server error instead of returning the entries so
+        // far. At the caller boundary that is a defer, never a
+        // stale drop and never a filing on a cut tree: the filing
+        // is kept with a retry backoff, the lock attempt comes
+        // back, and no maintenance update is posted. Transport
+        // pagination itself is pinned in geectl, not here.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", maintenance_gitea_filing(tree), &dry)
+            .expect("record filing");
+        let mut gateway = FakeObsGateway::new();
+        gateway.gitea_branch_files = Err(GeectlError::new(
+            ErrorKind::ServerError,
+            "Gitea tree listing for pool/foo@d0c6c7f90b3073d4768ae8eebb4fb2431e467c4 does not match the advertised total: \
+             the server advertises 2 entries but 1 were read; refusing a partial listing",
+        ));
+        gateway.file_maintenance_update = Ok(None);
+        let report = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
+            .expect("submitter run");
+        assert_eq!(report.direct_filed, 0);
+        assert_eq!(report.direct_skipped, 1);
+        assert_eq!(report.escalated, 0);
+        assert_eq!(report.outcomes[0].outcome, "skipped");
+        assert!(
+            report.outcomes[0]
+                .reason
+                .contains("cannot re-read the branch tree for foo"),
+            "the defer names the tree re-read: {}",
+            report.outcomes[0].reason
+        );
+        assert!(
+            report.outcomes[0]
+                .reason
+                .contains("refusing a partial listing"),
+            "the defer carries the incomplete-tree refusal: {}",
+            report.outcomes[0].reason
+        );
+        assert!(
+            gateway.file_maintenance_update_calls().is_empty(),
+            "no update is posted on a cut tree"
+        );
+        let entry = queue.find("foo").expect("entry");
+        assert_eq!(entry.attempts, 0, "the fresh lock's attempt comes back");
+        assert!(entry.lock.is_none(), "the lock is released");
+        assert_eq!(entry.status, "pending");
+        let filing = entry.pending_filing.as_ref().expect("filing kept");
+        assert!(filing.retry_after.is_some(), "the filing defers");
+    }
+
+    #[test]
     fn submitter_recheck_failure_keeps_an_attempt_from_a_reacquired_lock() {
         // A re-acquired submitter lock (heartbeat) takes no
         // attempt, so a re-check failure must not give one back:
