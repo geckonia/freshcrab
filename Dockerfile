@@ -146,7 +146,10 @@ LABEL org.opencontainers.image.description="Automatic updater and validator for 
 # python and rpm) because they must match the image's rpm, not a
 # PyPI pin. The rest is rpmcrab's
 # runtime set, explicit now that no distro rpmcrab package pulls it
-# in: `rpm`/`rpm-build` provide librpm/librpmbuild (linked, and
+# in: `openssh-clients` provides `ssh-keygen`, which geectl's
+# Signature auth shells out to for signing — without it a
+# Signature-only deployment cannot authenticate from the daemon
+# or the worker. `rpm`/`rpm-build` provide librpm/librpmbuild (linked, and
 # SpecCheck), and appstream-glib, bash, binutils, bzip2,
 # checkbashisms, dash, desktop-file-utils, file, gzip, tar, xz and
 # zstd are the external tools its checks shell out to — without them those checks silently
@@ -162,7 +165,7 @@ ENV OCR_NO_UPDATE=1
 
 RUN zypper --non-interactive refresh && \
     zypper --non-interactive install --no-recommends \
-        python3 nodejs git-core \
+        python3 nodejs git-core openssh-clients \
         "python3dist(python-rpm-spec)" "python3dist(rpm)" \
         rpm rpm-build appstream-glib bash binutils bzip2 \
         checkbashisms dash desktop-file-utils file gzip tar xz zstd \
@@ -194,7 +197,7 @@ COPY --from=builder /src/target/release/freshcrab-ui /usr/local/bin/freshcrab-ui
 # /usr/share/doc/freshcrab/worker-tool-versions.txt in the image —
 # a later regression is traceable without rebuilding to inspect.
 RUN set -euo pipefail; \
-    for tool in rpmcrab spec-cleaner geectl ocr freshcrab freshcrab-ui git; do \
+    for tool in rpmcrab spec-cleaner geectl ocr freshcrab freshcrab-ui git ssh-keygen; do \
         command -v "${tool}" >/dev/null || { echo "worker image: ${tool} missing" >&2; exit 1; }; \
     done; \
     for tool in bugwarden opencode; do \

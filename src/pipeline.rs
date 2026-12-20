@@ -3133,10 +3133,17 @@ fn opencode_executor(agent: &AgentSettings) -> Box<dyn UpdateExecutor> {
 /// matches: the run files through the pipeline's own (default)
 /// client, and the gate scopes to nothing.
 fn filing_alias_for(instances: &[Instance], filing_url: &str) -> Option<String> {
+    filing_instance_for(instances, filing_url).map(|instance| instance.alias.clone())
+}
+
+/// The filing instance itself: the first enumerated instance
+/// whose URL is the filing URL. The gateway takes its alias
+/// with `alias_configured`, so a synthesized `default` never
+/// acquires a `_DEFAULT` credential scope downstream.
+fn filing_instance_for<'a>(instances: &'a [Instance], filing_url: &str) -> Option<&'a Instance> {
     instances
         .iter()
         .find(|instance| geectl::auth::same_api_url(&instance.url, filing_url).unwrap_or(false))
-        .map(|instance| instance.alias.clone())
 }
 
 /// The stage-boundary auth check: a noted/local rejection
@@ -3194,18 +3201,24 @@ pub(crate) fn reconcile_cancellations_only(
     }) {
         let scan = enumerate_instances().map_err(|e| e.to_string())?;
         let (url, _) = effective_obs_url_and_instances().map_err(|e| e.to_string())?;
-        alias = filing_alias_for(&scan.instances, &url);
+        alias = filing_instance_for(&scan.instances, &url)
+            .map(|instance| (instance.alias.clone(), instance.alias_configured));
         for instance in &scan.instances {
             if let Some(client) = instance_clients(geectl_http, instance).obs {
-                clients.push((instance.alias.clone(), instance.url.clone(), client));
+                clients.push((
+                    instance.alias.clone(),
+                    instance.url.clone(),
+                    instance.alias_configured,
+                    client,
+                ));
             }
         }
     }
     let gateway = crate::obs_gateway::GeectlObsGateway::from_instance_clients(
         obs,
-        clients
-            .iter()
-            .map(|(alias, url, client)| (alias.clone(), url.clone(), client)),
+        clients.iter().map(|(alias, url, configured, client)| {
+            (alias.clone(), url.clone(), *configured, client)
+        }),
         alias,
         None,
     );
@@ -3315,15 +3328,23 @@ pub fn run_pipeline_once(
     });
     let instance_scan = enumerate_instances();
     let mut delta_obs = std::collections::HashMap::new();
+    let mut instance_configured: std::collections::HashMap<String, bool> =
+        std::collections::HashMap::new();
     let mut filing_alias = None;
+    let mut filing_default = None;
     match &instance_scan {
         Ok(scan) => {
             filing_alias = filing_alias_for(&scan.instances, &filing_url);
+            filing_default = filing_instance_for(&scan.instances, &filing_url)
+                .map(|instance| (instance.alias.clone(), instance.alias_configured));
             for instance in &scan.instances {
                 if let Some(obs_arm) = instance_clients(geectl_http, instance).obs {
                     delta_obs
                         .entry(instance.alias.clone())
                         .or_insert((instance.url.clone(), obs_arm));
+                    instance_configured
+                        .entry(instance.alias.clone())
+                        .or_insert(instance.alias_configured);
                 }
             }
         }
@@ -3343,10 +3364,15 @@ pub fn run_pipeline_once(
     } else {
         crate::obs_gateway::GeectlObsGateway::from_instance_clients(
             obs,
-            delta_obs
-                .iter()
-                .map(|(alias, (url, client))| (alias.clone(), url.clone(), client)),
-            filing_alias.clone(),
+            delta_obs.iter().map(|(alias, (url, client))| {
+                (
+                    alias.clone(),
+                    url.clone(),
+                    instance_configured.get(alias).copied().unwrap_or(false),
+                    client,
+                )
+            }),
+            filing_default.clone(),
             gitea_client.as_ref(),
         )
         .with_obs_url(filing_url.clone())

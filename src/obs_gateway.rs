@@ -59,6 +59,13 @@ pub struct ResolvedInstance {
     /// by: the filing alias for an unlabeled entry, the label
     /// itself for a tagged one.
     pub alias: String,
+    /// True when the alias is literally configured in geectl's
+    /// `[instances]` table. The synthesized `default` for the
+    /// effective URL is not configured: geectl reads no
+    /// `..._DEFAULT` variables for it, so credential selection
+    /// must not treat a stray alias variable as its scope. A
+    /// configured alias spelled `default` does read them.
+    pub alias_configured: bool,
     /// True when the resolved instance is the filing (default)
     /// instance.
     pub is_default: bool,
@@ -580,6 +587,13 @@ pub struct GeectlObsGateway<'a> {
     /// gateway's own (default) client, which is the default
     /// instance's client by construction.
     default_alias: Option<String>,
+    /// Whether `default_alias` is literally configured in
+    /// geectl's `[instances]` table, as opposed to the
+    /// synthesized `default` for the effective URL. Carried
+    /// into every root resolution of the default instance so
+    /// credential selection never reads `..._DEFAULT`
+    /// variables for a synthesized alias.
+    default_alias_configured: bool,
     /// The instance this gateway resolves to, when it IS a
     /// per-instance view: the alias and default-ness
     /// [`from_instance_clients`] stamped at construction. None
@@ -605,6 +619,7 @@ impl<'a> GeectlObsGateway<'a> {
             gitea: None,
             by_instance: BTreeMap::new(),
             default_alias: None,
+            default_alias_configured: false,
             resolved: None,
             obs_url: None,
         }
@@ -623,12 +638,16 @@ impl<'a> GeectlObsGateway<'a> {
     /// client's server.
     pub fn from_instance_clients(
         default_obs: &'a ObsClient<'a>,
-        clients: impl IntoIterator<Item = (String, String, &'a ObsClient<'a>)>,
-        default_alias: Option<String>,
+        clients: impl IntoIterator<Item = (String, String, bool, &'a ObsClient<'a>)>,
+        default_alias: Option<(String, bool)>,
         gitea: Option<&'a GiteaClient<'a>>,
     ) -> Self {
+        let (default_alias, default_alias_configured) = match default_alias {
+            Some((alias, configured)) => (Some(alias), configured),
+            None => (None, false),
+        };
         let mut by_instance = BTreeMap::new();
-        for (alias, url, client) in clients {
+        for (alias, url, alias_configured, client) in clients {
             let mut view = GeectlObsGateway::new(client);
             // The view IS this alias: stamp the resolution it
             // answers with, so the worker URL and credentials
@@ -639,6 +658,7 @@ impl<'a> GeectlObsGateway<'a> {
             // default credentials.
             view.resolved = Some(ResolvedInstance {
                 alias: alias.clone(),
+                alias_configured,
                 is_default: Some(alias.as_str()) == default_alias.as_deref(),
                 url,
             });
@@ -660,6 +680,7 @@ impl<'a> GeectlObsGateway<'a> {
             gitea,
             by_instance,
             default_alias,
+            default_alias_configured,
             resolved: None,
             obs_url: None,
         }
@@ -685,12 +706,21 @@ impl<'a> GeectlObsGateway<'a> {
         self
     }
 
-    /// The verified OBS URL of the view for `alias`, when one
-    /// exists: the URL stamped on the view at construction.
-    fn view_url(&self, alias: &str) -> Option<String> {
-        self.by_instance
-            .get(alias)
-            .and_then(|view| view.resolved.as_ref().map(|resolved| resolved.url.clone()))
+    /// The root gateway's resolution of the default instance:
+    /// the filing alias when one is known, else the synthesized
+    /// `default` — which is never a configured alias, so its
+    /// `alias_configured` is false and no `..._DEFAULT`
+    /// variable is read for it.
+    fn default_resolved(&self, url: String) -> ResolvedInstance {
+        ResolvedInstance {
+            alias: self
+                .default_alias
+                .clone()
+                .unwrap_or_else(|| "default".to_string()),
+            alias_configured: self.default_alias.is_some() && self.default_alias_configured,
+            is_default: true,
+            url,
+        }
     }
 
     /// The verified OBS URL of the gateway's own (default)
@@ -1252,24 +1282,18 @@ impl ObsGateway for GeectlObsGateway<'_> {
         }
         // The root gateway: the same routing as `for_instance`,
         // answered as data. The default alias is the filing
-        // alias when one is known, else the default client
-        // itself — the plain credentials belong to that URL
-        // only, so `is_default` is true exactly for it.
-        let default_alias = self
-            .default_alias
-            .clone()
-            .unwrap_or_else(|| "default".to_string());
+        // alias when one is known, else the synthesized
+        // `default`; `default_resolved` preserves whether that
+        // alias was actually configured. A view's stamped
+        // resolution is returned as stamped, so its configured
+        // flag and URL travel with the alias.
         if self.by_instance.is_empty() {
             // One client only: it IS the default client.
             if instance.is_empty()
                 || instance == "default"
                 || Some(instance) == self.default_alias.as_deref()
             {
-                return Ok(ResolvedInstance {
-                    alias: default_alias,
-                    is_default: true,
-                    url: self.root_url(),
-                });
+                return Ok(self.default_resolved(self.root_url()));
             }
             return Err(no_obs_client_error(instance));
         }
@@ -1278,36 +1302,23 @@ impl ObsGateway for GeectlObsGateway<'_> {
             // when one exists, else the gateway's own (default)
             // client.
             if let Some(alias) = &self.default_alias
-                && self.by_instance.contains_key(alias)
+                && let Some(view) = self.by_instance.get(alias)
+                && let Some(resolved) = &view.resolved
             {
-                return Ok(ResolvedInstance {
-                    alias: alias.clone(),
-                    is_default: true,
-                    url: self.view_url(alias).unwrap_or_default(),
-                });
+                return Ok(resolved.clone());
             }
-            return Ok(ResolvedInstance {
-                alias: default_alias,
-                is_default: true,
-                url: self.root_url(),
-            });
+            return Ok(self.default_resolved(self.root_url()));
         }
-        if self.by_instance.contains_key(instance) {
-            return Ok(ResolvedInstance {
-                alias: instance.to_string(),
-                is_default: Some(instance) == self.default_alias.as_deref(),
-                url: self.view_url(instance).unwrap_or_default(),
-            });
+        if let Some(view) = self.by_instance.get(instance)
+            && let Some(resolved) = &view.resolved
+        {
+            return Ok(resolved.clone());
         }
         // A label naming the default alias is explicitly default
         // work too: it takes the default client when no view
         // exists for it.
         if Some(instance) == self.default_alias.as_deref() {
-            return Ok(ResolvedInstance {
-                alias: instance.to_string(),
-                is_default: true,
-                url: self.root_url(),
-            });
+            return Ok(self.default_resolved(self.root_url()));
         }
         Err(no_obs_client_error(instance))
     }
@@ -2455,8 +2466,8 @@ mod tests {
             &default_obs,
             clients
                 .iter()
-                .map(|(alias, (url, client))| (alias.clone(), url.clone(), client)),
-            Some("default".to_string()),
+                .map(|(alias, (url, client))| (alias.clone(), url.clone(), true, client)),
+            Some(("default".to_string(), true)),
             None,
         );
         assert_eq!(
@@ -2521,8 +2532,8 @@ mod tests {
             &default_obs,
             clients
                 .iter()
-                .map(|(alias, (url, client))| (alias.clone(), url.clone(), client)),
-            Some("default".to_string()),
+                .map(|(alias, (url, client))| (alias.clone(), url.clone(), true, client)),
+            Some(("default".to_string(), true)),
             None,
         );
         let view = gateway.for_instance("suse").unwrap();
@@ -2591,8 +2602,8 @@ mod tests {
             &default_obs,
             clients
                 .iter()
-                .map(|(alias, (url, client))| (alias.clone(), url.clone(), client)),
-            Some("default".to_string()),
+                .map(|(alias, (url, client))| (alias.clone(), url.clone(), true, client)),
+            Some(("default".to_string(), true)),
             Some(&gitea),
         );
         assert_eq!(
@@ -2682,14 +2693,15 @@ mod tests {
             &default_obs,
             clients
                 .iter()
-                .map(|(alias, (url, client))| (alias.clone(), url.clone(), client)),
-            Some("default".to_string()),
+                .map(|(alias, (url, client))| (alias.clone(), url.clone(), true, client)),
+            Some(("default".to_string(), true)),
             None,
         );
         assert_eq!(
             gateway.resolve_instance("suse").unwrap(),
             ResolvedInstance {
                 alias: "suse".to_string(),
+                alias_configured: true,
                 is_default: false,
                 url: "https://api.suse.example".to_string(),
             }
@@ -2698,6 +2710,7 @@ mod tests {
             gateway.resolve_instance("default").unwrap(),
             ResolvedInstance {
                 alias: "default".to_string(),
+                alias_configured: true,
                 is_default: true,
                 url: geectl::obs::OBS_API_BASE.to_string(),
             }
@@ -2706,6 +2719,7 @@ mod tests {
             gateway.resolve_instance("").unwrap(),
             ResolvedInstance {
                 alias: "default".to_string(),
+                alias_configured: true,
                 is_default: true,
                 url: geectl::obs::OBS_API_BASE.to_string(),
             }
@@ -2718,6 +2732,7 @@ mod tests {
                 .unwrap(),
             ResolvedInstance {
                 alias: "suse".to_string(),
+                alias_configured: true,
                 is_default: false,
                 url: "https://api.suse.example".to_string(),
             }
@@ -2730,6 +2745,7 @@ mod tests {
                 .unwrap(),
             ResolvedInstance {
                 alias: "default".to_string(),
+                alias_configured: true,
                 is_default: true,
                 url: geectl::obs::OBS_API_BASE.to_string(),
             }
@@ -2772,14 +2788,15 @@ mod tests {
             &default_obs,
             clients
                 .iter()
-                .map(|(alias, (url, client))| (alias.clone(), url.clone(), client)),
-            Some("suse".to_string()),
+                .map(|(alias, (url, client))| (alias.clone(), url.clone(), true, client)),
+            Some(("suse".to_string(), true)),
             None,
         );
         assert_eq!(
             gateway.resolve_instance("").unwrap(),
             ResolvedInstance {
                 alias: "suse".to_string(),
+                alias_configured: true,
                 is_default: true,
                 url: "https://api.suse.example".to_string(),
             }
@@ -2788,6 +2805,7 @@ mod tests {
             gateway.resolve_instance("default").unwrap(),
             ResolvedInstance {
                 alias: "default".to_string(),
+                alias_configured: true,
                 is_default: false,
                 url: geectl::obs::OBS_API_BASE.to_string(),
             }
@@ -2796,6 +2814,7 @@ mod tests {
             gateway.resolve_instance("suse").unwrap(),
             ResolvedInstance {
                 alias: "suse".to_string(),
+                alias_configured: true,
                 is_default: true,
                 url: "https://api.suse.example".to_string(),
             }
@@ -2808,6 +2827,7 @@ mod tests {
                 .unwrap(),
             ResolvedInstance {
                 alias: "default".to_string(),
+                alias_configured: true,
                 is_default: false,
                 url: geectl::obs::OBS_API_BASE.to_string(),
             }
@@ -2827,6 +2847,7 @@ mod tests {
             gateway.resolve_instance("").unwrap(),
             ResolvedInstance {
                 alias: "default".to_string(),
+                alias_configured: false,
                 is_default: true,
                 url: String::new(),
             }
@@ -2835,6 +2856,7 @@ mod tests {
             gateway.resolve_instance("default").unwrap(),
             ResolvedInstance {
                 alias: "default".to_string(),
+                alias_configured: false,
                 is_default: true,
                 url: String::new(),
             }
@@ -2854,6 +2876,84 @@ mod tests {
     }
 
     #[test]
+    fn resolve_instance_preserves_whether_default_alias_is_configured() {
+        // A synthesized `default` (the effective URL's instance,
+        // no `[instances]` entry) resolves with
+        // `alias_configured: false`, from its view and from the
+        // root alike; a literally configured `default` resolves
+        // true. Credential selection keys the `_DEFAULT` scope
+        // on this flag.
+        let http = FakeHttpClient::new();
+        let default_obs = crate::test_support::test_obs_client(&http);
+        let suse_obs =
+            crate::test_support::test_obs_client_with_base(&http, "https://api.suse.example");
+        let gateway = GeectlObsGateway::from_instance_clients(
+            &default_obs,
+            [
+                (
+                    "default".to_string(),
+                    geectl::obs::OBS_API_BASE.to_string(),
+                    false,
+                    &default_obs,
+                ),
+                (
+                    "suse".to_string(),
+                    "https://api.suse.example".to_string(),
+                    true,
+                    &suse_obs,
+                ),
+            ],
+            Some(("default".to_string(), false)),
+            None,
+        );
+        for label in ["", "default"] {
+            let resolved = gateway.resolve_instance(label).unwrap();
+            assert_eq!(resolved.alias, "default");
+            assert!(!resolved.alias_configured, "{label:?}: {resolved:?}");
+            assert!(resolved.is_default);
+        }
+        assert!(gateway.resolve_instance("suse").unwrap().alias_configured);
+        // No view for the filing alias: the root answer still
+        // preserves the synthesized flag.
+        let gateway = GeectlObsGateway::from_instance_clients(
+            &default_obs,
+            [(
+                "suse".to_string(),
+                "https://api.suse.example".to_string(),
+                true,
+                &suse_obs,
+            )],
+            Some(("default".to_string(), false)),
+            None,
+        );
+        for label in ["", "default"] {
+            let resolved = gateway.resolve_instance(label).unwrap();
+            assert_eq!(resolved.alias, "default");
+            assert!(!resolved.alias_configured, "{label:?}: {resolved:?}");
+            assert!(resolved.is_default);
+        }
+        // The configured spelling resolves true on the same paths.
+        let gateway = GeectlObsGateway::from_instance_clients(
+            &default_obs,
+            [(
+                "suse".to_string(),
+                "https://api.suse.example".to_string(),
+                true,
+                &suse_obs,
+            )],
+            Some(("default".to_string(), true)),
+            None,
+        );
+        assert!(gateway.resolve_instance("").unwrap().alias_configured);
+        assert!(
+            gateway
+                .resolve_instance("default")
+                .unwrap()
+                .alias_configured
+        );
+    }
+
+    #[test]
     fn for_instance_refuses_an_alias_with_no_client() {
         let http = FakeHttpClient::new();
         let default_obs = crate::test_support::test_obs_client(&http);
@@ -2869,8 +2969,8 @@ mod tests {
             &default_obs,
             clients
                 .iter()
-                .map(|(alias, (url, client))| (alias.clone(), url.clone(), client)),
-            Some("default".to_string()),
+                .map(|(alias, (url, client))| (alias.clone(), url.clone(), true, client)),
+            Some(("default".to_string(), true)),
             None,
         );
         let err = match gateway.for_instance("missing") {
@@ -2949,8 +3049,8 @@ mod tests {
             &default_obs,
             clients
                 .iter()
-                .map(|(alias, (url, client))| (alias.clone(), url.clone(), client)),
-            Some("default".to_string()),
+                .map(|(alias, (url, client))| (alias.clone(), url.clone(), true, client)),
+            Some(("default".to_string(), true)),
             None,
         );
         assert_eq!(
@@ -3010,8 +3110,8 @@ mod tests {
             &clients.get("default").unwrap().1,
             clients
                 .iter()
-                .map(|(alias, (url, client))| (alias.clone(), url.clone(), client)),
-            Some("default".to_string()),
+                .map(|(alias, (url, client))| (alias.clone(), url.clone(), true, client)),
+            Some(("default".to_string(), true)),
             None,
         );
         assert_eq!(
