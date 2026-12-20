@@ -632,6 +632,22 @@ pub trait HttpClient {
 
     fn get(&self, url: &str) -> Result<String, HttpError>;
 
+    /// A GET whose body is capped at `max_bytes`: a longer body is
+    /// an error, never a truncated body a parser could read as
+    /// complete. The default delegates to `get` and checks the
+    /// length after the read (fakes and test doubles); the real
+    /// client caps the read itself, so an oversized body is never
+    /// loaded whole.
+    fn get_bounded(&self, url: &str, max_bytes: usize) -> Result<String, HttpError> {
+        let body = self.get(url)?;
+        if body.len() > max_bytes {
+            return Err(HttpError::Other(format!(
+                "response body exceeds {max_bytes} bytes"
+            )));
+        }
+        Ok(body)
+    }
+
     /// A GET whose URL itself carries the credential (the
     /// Bugzilla API key travels as a query parameter): a 401 is
     /// an auth rejection and a 403 a forbidden, like the other
@@ -864,6 +880,14 @@ const STREAM_TRANSFER_BUDGET: std::time::Duration = std::time::Duration::from_se
 /// of hanging the sweep on a stalled peer.
 const STREAM_STALL_CAP: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// ureq's default `read_to_string` cap: a plain `get` body past
+/// 10 MiB errors instead of reading whole. A caller whose body
+/// legitimately runs past it reads through `get_bounded` with a
+/// bound sized for that body; the PyPI cache path takes the same
+/// bound so its read is capped at the caller's limit, never at
+/// this default by accident.
+const DEFAULT_BODY_LIMIT: usize = 10 * 1024 * 1024;
+
 /// The real client, backed by ureq. Holds one agent (built once, with a
 /// 30s global timeout) so connections are reused across requests.
 pub struct UreqClient {
@@ -897,7 +921,7 @@ impl UreqClient {
         *self.stats.lock().unwrap()
     }
 
-    fn get_pypi(&self, url: &str) -> Result<String, HttpError> {
+    fn get_pypi(&self, url: &str, max_bytes: usize) -> Result<String, HttpError> {
         self.stats.lock().unwrap().requests += 1;
         let request = || self.agent.get(url).header("User-Agent", USER_AGENT);
         let unconditional = || {
@@ -923,6 +947,18 @@ impl UreqClient {
                 .call()
             {
                 Ok(r) if r.status() == 304 && entry.matches(r.headers()) => {
+                    // The cached body answers only within the
+                    // caller's bound: past it the read errors like
+                    // an oversized fresh body, and a storable entry
+                    // goes back for a caller whose bound admits it.
+                    if entry.body.len() > max_bytes {
+                        if storable(r.headers()) {
+                            self.remember(url, entry);
+                        }
+                        return Err(HttpError::Other(format!(
+                            "response body exceeds {max_bytes} bytes"
+                        )));
+                    }
                     self.stats.lock().unwrap().hits += 1;
                     if !storable(r.headers()) {
                         return Ok(entry.body);
@@ -948,8 +984,13 @@ impl UreqClient {
         if response.status() == 304 {
             return Err(HttpError::Other("unexpected 304".into()));
         }
+        // The read itself is capped at the caller's bound: a body
+        // past it errors during the read, never loads whole and
+        // fails a length check after.
         let body = response
             .body_mut()
+            .with_config()
+            .limit(max_bytes as u64)
             .read_to_string()
             .map_err(map_body_read_error)?;
         if stale_pending {
@@ -997,7 +1038,7 @@ impl HttpClient for UreqClient {
 
     fn get(&self, url: &str) -> Result<String, HttpError> {
         if public_pypi(url) {
-            return self.get_pypi(url);
+            return self.get_pypi(url, DEFAULT_BODY_LIMIT);
         }
         let mut resp = self
             .agent
@@ -1006,6 +1047,30 @@ impl HttpClient for UreqClient {
             .call()
             .map_err(map_ureq_error)?;
         resp.body_mut()
+            .read_to_string()
+            .map_err(map_body_read_error)
+    }
+
+    fn get_bounded(&self, url: &str, max_bytes: usize) -> Result<String, HttpError> {
+        if public_pypi(url) {
+            // The PyPI cache path takes the caller's bound: its
+            // read (and a cached body answering a 304) is capped
+            // at `max_bytes`, not at plain `get`'s default.
+            return self.get_pypi(url, max_bytes);
+        }
+        // The agent's 30 s global deadline still applies: this is
+        // a bounded collector read, not a streamed transfer, so it
+        // does not take the stream budget. The cap counts decoded
+        // bytes and a body past it errors instead of truncating.
+        let mut resp = self
+            .agent
+            .get(url)
+            .header("User-Agent", USER_AGENT)
+            .call()
+            .map_err(map_ureq_error)?;
+        resp.body_mut()
+            .with_config()
+            .limit(max_bytes as u64)
             .read_to_string()
             .map_err(map_body_read_error)
     }
@@ -1604,6 +1669,55 @@ fn canned(
             "http status: {status} for {url}"
         ))),
         _ => Err(HttpError::Other(format!("http status: {status} for {url}"))),
+    }
+}
+
+/// A client modelling the real client's body caps over one canned
+/// body: plain `get` refuses past ureq's 10 MiB `read_to_string`
+/// default, `get_bounded` refuses past the caller's bound. A
+/// collector reading an every-version registry body through plain
+/// `get` fails against this double exactly as it fails live on a
+/// large package, where `FakeHttpClient` would serve the body
+/// whole and hide the cap.
+#[cfg(test)]
+pub(crate) struct DefaultCappedHttpClient {
+    body: String,
+}
+
+#[cfg(test)]
+impl DefaultCappedHttpClient {
+    pub(crate) fn new(body: String) -> Self {
+        DefaultCappedHttpClient { body }
+    }
+}
+
+#[cfg(test)]
+impl HttpClient for DefaultCappedHttpClient {
+    fn get(&self, _url: &str) -> Result<String, HttpError> {
+        if self.body.len() > DEFAULT_BODY_LIMIT {
+            return Err(HttpError::Other(format!(
+                "response body exceeds {DEFAULT_BODY_LIMIT} bytes"
+            )));
+        }
+        Ok(self.body.clone())
+    }
+
+    fn get_bounded(&self, _url: &str, max_bytes: usize) -> Result<String, HttpError> {
+        if self.body.len() > max_bytes {
+            return Err(HttpError::Other(format!(
+                "response body exceeds {max_bytes} bytes"
+            )));
+        }
+        Ok(self.body.clone())
+    }
+
+    fn post(
+        &self,
+        _url: &str,
+        _body: &str,
+        _auth: Option<(&str, &str)>,
+    ) -> Result<String, HttpError> {
+        Err(HttpError::Other("post not supported".to_string()))
     }
 }
 
@@ -2441,9 +2555,14 @@ mod tests {
             ],
             |client, url| {
                 for body in ["one", "one", "two", "two", "three", "four"] {
-                    assert_eq!(client.get_pypi(url).unwrap(), body);
+                    assert_eq!(client.get_pypi(url, DEFAULT_BODY_LIMIT).unwrap(), body);
                 }
-                assert!(client.get_pypi(url).unwrap_err().is_rate_limited());
+                assert!(
+                    client
+                        .get_pypi(url, DEFAULT_BODY_LIMIT)
+                        .unwrap_err()
+                        .is_rate_limited()
+                );
             },
         );
         assert!(requests[1].contains("if-none-match: \"a\""));
@@ -2451,6 +2570,61 @@ mod tests {
         assert!(requests[3].contains("if-modified-since: sun, 06 nov 1994 08:49:37 gmt"));
         assert!(!requests[4].contains("if-"));
         assert!(!requests[5].contains("if-"));
+    }
+
+    #[test]
+    fn get_bounded_caps_the_read_and_maps_status() {
+        // A body at the cap reads whole; a body past it errors
+        // instead of truncating, and a 404 keeps its typed mapping
+        // on the bounded path.
+        scripted_gets(
+            &[
+                "200 OK\r\nContent-Length: 5\r\n\r\nhello",
+                "200 OK\r\nContent-Length: 6\r\n\r\nhello!",
+                "404 Not Found\r\nContent-Length: 0\r\n\r\n",
+            ],
+            |client, url| {
+                assert_eq!(client.get_bounded(url, 5).unwrap(), "hello");
+                assert!(client.get_bounded(url, 5).is_err());
+                assert!(client.get_bounded(url, 5).unwrap_err().is_not_found());
+            },
+        );
+        // The default implementation (fakes, test doubles) caps
+        // after the read with the same boundary.
+        let fake = FakeHttpClient::new().with("https://example.invalid/pkg", "hello!");
+        assert_eq!(
+            fake.get_bounded("https://example.invalid/pkg", 6).unwrap(),
+            "hello!"
+        );
+        assert!(fake.get_bounded("https://example.invalid/pkg", 5).is_err());
+    }
+
+    #[test]
+    fn get_pypi_caps_the_read_at_the_caller_bound() {
+        // A bound past plain `get`'s 10 MiB default reads a large
+        // project body whole; a bound under the body errors on the
+        // fresh read and on a cached body answering a 304, and the
+        // refused cached body stays cached for a bound that admits
+        // it (one hit counted, for the served 304 only).
+        let large = "x".repeat(11 * 1024 * 1024);
+        let reply = format!("200 OK\r\nContent-Length: {}\r\n\r\n{large}", large.len());
+        scripted_gets(
+            &[
+                &reply,
+                "200 OK\r\nContent-Length: 6\r\n\r\nhello!",
+                "200 OK\r\nETag: \"a\"\r\nContent-Length: 5\r\n\r\nhello",
+                "304 Not Modified\r\nETag: \"a\"\r\n\r\n",
+                "304 Not Modified\r\nETag: \"a\"\r\n\r\n",
+            ],
+            |client, url| {
+                assert_eq!(client.get_pypi(url, 64 * 1024 * 1024).unwrap(), large);
+                assert!(client.get_pypi(url, 5).is_err());
+                assert_eq!(client.get_pypi(url, 64 * 1024 * 1024).unwrap(), "hello");
+                assert!(client.get_pypi(url, 2).is_err());
+                assert_eq!(client.get_pypi(url, 64 * 1024 * 1024).unwrap(), "hello");
+                assert_eq!(client.pypi_cache_stats().hits, 1);
+            },
+        );
     }
 
     #[test]
@@ -2635,7 +2809,7 @@ mod tests {
                 "200 OK\r\nETag: \"small\"\r\nContent-Length: 2\r\n\r\nok",
             ],
             |client, url| {
-                assert_eq!(client.get_pypi(url).unwrap(), large);
+                assert_eq!(client.get_pypi(url, DEFAULT_BODY_LIMIT).unwrap(), large);
                 assert!(client.pypi.lock().unwrap().is_empty());
                 for i in 0..128 {
                     client.remember(
@@ -2647,7 +2821,7 @@ mod tests {
                         },
                     );
                 }
-                assert_eq!(client.get_pypi(url).unwrap(), "ok");
+                assert_eq!(client.get_pypi(url, DEFAULT_BODY_LIMIT).unwrap(), "ok");
                 assert_eq!(client.pypi.lock().unwrap().len(), 128);
             },
         );
@@ -2665,11 +2839,16 @@ mod tests {
                 "304 Not Modified\r\n\r\n",
             ],
             |client, url| {
-                assert_eq!(client.get_pypi(url).unwrap(), "one");
-                assert_eq!(client.get_pypi(&format!("{url}2")).unwrap(), "two");
+                assert_eq!(client.get_pypi(url, DEFAULT_BODY_LIMIT).unwrap(), "one");
+                assert_eq!(
+                    client
+                        .get_pypi(&format!("{url}2"), DEFAULT_BODY_LIMIT)
+                        .unwrap(),
+                    "two"
+                );
                 assert_eq!(client.pypi.lock().unwrap().len(), 1);
-                assert_eq!(client.get_pypi(url).unwrap(), "three");
-                assert!(client.get_pypi(url).is_err());
+                assert_eq!(client.get_pypi(url, DEFAULT_BODY_LIMIT).unwrap(), "three");
+                assert!(client.get_pypi(url, DEFAULT_BODY_LIMIT).is_err());
             },
         );
         assert!(!requests[1].contains("if-"));
@@ -2766,9 +2945,9 @@ mod tests {
                 "304 Not Modified\r\n\r\n",
             ],
             |client, url| {
-                assert_eq!(client.get_pypi(url).unwrap(), "one");
-                assert_eq!(client.get_pypi(url).unwrap(), "other");
-                assert!(client.get_pypi(url).is_err());
+                assert_eq!(client.get_pypi(url, DEFAULT_BODY_LIMIT).unwrap(), "one");
+                assert_eq!(client.get_pypi(url, DEFAULT_BODY_LIMIT).unwrap(), "other");
+                assert!(client.get_pypi(url, DEFAULT_BODY_LIMIT).is_err());
             },
         );
         assert!(requests[1].contains("if-none-match"));
@@ -2813,7 +2992,9 @@ mod tests {
             // A churned watch list: 64 URLs the cache has never seen.
             for i in 0..64 {
                 assert_eq!(
-                    client.get_pypi(&format!("{url}/new-{i}")).unwrap(),
+                    client
+                        .get_pypi(&format!("{url}/new-{i}"), DEFAULT_BODY_LIMIT)
+                        .unwrap(),
                     format!("new-{i}")
                 );
             }
@@ -2828,7 +3009,9 @@ mod tests {
             // cache refused to store them on the first visit.
             for i in 0..64 {
                 assert_eq!(
-                    client.get_pypi(&format!("{url}/new-{i}")).unwrap(),
+                    client
+                        .get_pypi(&format!("{url}/new-{i}"), DEFAULT_BODY_LIMIT)
+                        .unwrap(),
                     format!("new-{i}")
                 );
             }
@@ -2841,7 +3024,12 @@ mod tests {
             assert_eq!(client.pypi.lock().unwrap().len(), 128);
             // The retained watch list still hits on every entry.
             for i in 0..128 {
-                assert_eq!(client.get_pypi(&format!("{url}/{i}")).unwrap(), "old");
+                assert_eq!(
+                    client
+                        .get_pypi(&format!("{url}/{i}"), DEFAULT_BODY_LIMIT)
+                        .unwrap(),
+                    "old"
+                );
             }
             let stats = client.pypi_cache_stats();
             assert_eq!(stats.requests, 256);
@@ -2899,7 +3087,7 @@ mod tests {
                 for _ in 0..THREADS {
                     handles.push(scope.spawn(|| {
                         barrier.wait();
-                        client.get_pypi(url).unwrap()
+                        client.get_pypi(url, DEFAULT_BODY_LIMIT).unwrap()
                     }));
                 }
                 for handle in handles {
@@ -2911,7 +3099,7 @@ mod tests {
             assert_eq!(stats.misses, THREADS as u64);
             assert_eq!(stats.hits, 0);
             assert_eq!(stats.retries, 0);
-            assert_eq!(client.get_pypi(url).unwrap(), "one");
+            assert_eq!(client.get_pypi(url, DEFAULT_BODY_LIMIT).unwrap(), "one");
             assert_eq!(client.pypi_cache_stats().hits, 1);
         });
         assert_eq!(requests.len(), THREADS + 1);
@@ -2964,9 +3152,9 @@ mod tests {
             ],
             Some(timeout),
             |client, url| {
-                assert_eq!(client.get_pypi(url).unwrap(), "one");
+                assert_eq!(client.get_pypi(url, DEFAULT_BODY_LIMIT).unwrap(), "one");
                 let start = std::time::Instant::now();
-                assert_eq!(client.get_pypi(url).unwrap(), "one");
+                assert_eq!(client.get_pypi(url, DEFAULT_BODY_LIMIT).unwrap(), "one");
                 assert!(start.elapsed() > timeout);
                 let stats = client.pypi_cache_stats();
                 assert_eq!(stats.requests, 2);
@@ -2991,8 +3179,8 @@ mod tests {
                 "200 OK\r\nETag: \"a\"\r\n\r\none",
             ],
             |client, url| {
-                assert_eq!(client.get_pypi(url).unwrap(), "one");
-                assert_eq!(client.get_pypi(url).unwrap(), "one");
+                assert_eq!(client.get_pypi(url, DEFAULT_BODY_LIMIT).unwrap(), "one");
+                assert_eq!(client.get_pypi(url, DEFAULT_BODY_LIMIT).unwrap(), "one");
                 let stats = client.pypi_cache_stats();
                 assert_eq!(stats.requests, 2);
                 assert_eq!(stats.hits, 0);
@@ -3014,8 +3202,13 @@ mod tests {
         let requests = scripted_gets(
             &["200 OK\r\nETag: \"a\"\r\n\r\none", "404 Not Found\r\n\r\n"],
             |client, url| {
-                assert_eq!(client.get_pypi(url).unwrap(), "one");
-                assert!(client.get_pypi(url).unwrap_err().is_not_found());
+                assert_eq!(client.get_pypi(url, DEFAULT_BODY_LIMIT).unwrap(), "one");
+                assert!(
+                    client
+                        .get_pypi(url, DEFAULT_BODY_LIMIT)
+                        .unwrap_err()
+                        .is_not_found()
+                );
                 let stats = client.pypi_cache_stats();
                 assert_eq!(stats.requests, 2);
                 assert_eq!(stats.hits, 0);
@@ -3043,8 +3236,8 @@ mod tests {
                 "200 OK\r\nETag: \"c\"\r\n\r\nthree",
             ],
             |client, url| {
-                assert_eq!(client.get_pypi(url).unwrap(), "one");
-                assert_eq!(client.get_pypi(url).unwrap(), "two");
+                assert_eq!(client.get_pypi(url, DEFAULT_BODY_LIMIT).unwrap(), "one");
+                assert_eq!(client.get_pypi(url, DEFAULT_BODY_LIMIT).unwrap(), "two");
                 let stats = client.pypi_cache_stats();
                 assert_eq!(stats.requests, 2);
                 assert_eq!(stats.hits, 0);
@@ -3053,7 +3246,7 @@ mod tests {
                 // The no-store body was never admitted: the next call
                 // fetches unconditionally instead of revalidating.
                 assert_eq!(client.pypi.lock().unwrap().len(), 0);
-                assert_eq!(client.get_pypi(url).unwrap(), "three");
+                assert_eq!(client.get_pypi(url, DEFAULT_BODY_LIMIT).unwrap(), "three");
                 let stats = client.pypi_cache_stats();
                 assert_eq!(stats.requests, 3);
                 assert_eq!(stats.misses, 2);
@@ -3078,8 +3271,8 @@ mod tests {
                 "200 OK\r\nETag: \"b\"\r\nContent-Length: 100\r\n\r\nshort",
             ],
             |client, url| {
-                assert_eq!(client.get_pypi(url).unwrap(), "one");
-                assert!(client.get_pypi(url).is_err());
+                assert_eq!(client.get_pypi(url, DEFAULT_BODY_LIMIT).unwrap(), "one");
+                assert!(client.get_pypi(url, DEFAULT_BODY_LIMIT).is_err());
                 let stats = client.pypi_cache_stats();
                 assert_eq!(stats.requests, 2);
                 assert_eq!(stats.hits, 0);
