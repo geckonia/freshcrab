@@ -79,8 +79,8 @@ pub fn is_gitlab_project(value: &str) -> bool {
 }
 
 /// True when the value is a GitLab host, with an optional
-/// numeric `:port`: dot-separated labels of ASCII letters,
-/// digits or `-`, no empty label. The tags checker's host
+/// numeric `:port`: dot-separated labels starting and ending
+/// alphanumeric, hyphens only inside. The tags checker's host
 /// grammar, shared with the Source0 resolver.
 pub fn is_gitlab_host(value: &str) -> bool {
     let (host, port) = match value.split_once(':') {
@@ -93,10 +93,15 @@ pub fn is_gitlab_host(value: &str) -> bool {
     };
     port_valid
         && !host.is_empty()
-        && host
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '.')
-        && host.split('.').all(|label| !label.is_empty())
+        && host.split('.').all(|label| {
+            // A label starts and ends alphanumeric, with
+            // hyphens only inside: `gitlab.-` names no host.
+            label.starts_with(|ch: char| ch.is_ascii_alphanumeric())
+                && label.ends_with(|ch: char| ch.is_ascii_alphanumeric())
+                && label
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
+        })
 }
 
 /// True when the value is a Jira project key: at least two
@@ -188,6 +193,11 @@ mod tests {
         assert!(!is_gitlab_host("gitlab.com:abc"));
         assert!(!is_gitlab_host("gitlab.com:"));
         assert!(!is_gitlab_host("gitlab..com"));
+        assert!(!is_gitlab_host("gitlab.-"));
+        assert!(!is_gitlab_host("gitlab.-.com"));
+        assert!(!is_gitlab_host("gitlab.--"));
+        assert!(!is_gitlab_host("-gitlab.com"));
+        assert!(!is_gitlab_host("gitlab-.com"));
         assert!(!is_gitlab_host("gitlab.com?x=1"));
         assert!(!is_gitlab_host(""));
     }

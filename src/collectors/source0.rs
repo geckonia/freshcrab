@@ -1157,6 +1157,8 @@ mod tests {
             "https://github.com/owner/-",
             "https://gitlab.com/-/foo",
             "https://gitlab.com/group/-",
+            "https://gitlab.-/group/foo",
+            "https://gitlab.-.com/group/foo",
         ] {
             assert_eq!(parse_forge_url(url), None, "{url}");
         }
