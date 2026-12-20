@@ -1079,7 +1079,9 @@ environment — the alias variables and the `_FILE` variants work the same
 for the watcher, the pipeline, and the review queue, a username with an
 SSH key (`GEECTL_OBS_SSH_KEY`) authenticates with HTTP Signature when no
 API key or password is set, and an API key
-(`GEECTL_OBS_APIKEY[_FILE]`) authenticates with a Bearer <redacted> while a
+(`GEECTL_OBS_APIKEY[_FILE]`) authenticates with a Bearer token and
+takes precedence over username credentials in the same
+credential scope when both are configured, while a
 username/password pair uses HTTP Basic auth. Without any credentials the
 OBS client cannot be constructed at all, so the run fails at startup
 before any package is processed — there is no per-package anonymous

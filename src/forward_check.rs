@@ -136,7 +136,7 @@ pub fn check_forward(
     else {
         return unreadable(
             Some(project),
-            "no acting login: the instance carries no Basic or Signature credentials (a bearer token alone provides no username)".to_string(),
+            "no acting login: the selected OBS credentials provide no username (a bearer token alone provides no username, and a configured API key in the same credential scope takes precedence over username credentials in that scope; remove that scope's API key (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_APIKEY[_FILE]_<ALIAS>) to use Basic or Signature credentials)".to_string(),
         );
     };
     let inputs = match forward_input_for_package(
@@ -395,6 +395,25 @@ mod tests {
         assert!(report.gate_reason.contains("no acting login"));
         assert!(
             report.gate_reason.contains("Basic or Signature"),
+            "{}",
+            report.gate_reason
+        );
+        assert!(
+            report
+                .gate_reason
+                .contains("configured API key in the same credential scope takes precedence"),
+            "{}",
+            report.gate_reason
+        );
+        assert!(
+            report.gate_reason.contains("remove that scope's API key"),
+            "{}",
+            report.gate_reason
+        );
+        assert!(
+            report
+                .gate_reason
+                .contains("GEECTL_OBS_APIKEY[_FILE]_<ALIAS>"),
             "{}",
             report.gate_reason
         );

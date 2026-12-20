@@ -69,10 +69,14 @@ report_only: true
 dry_run: true
 
 # The OBS home project the worker branches into (e.g.
-# home:<username>). Empty means: derive it from the OBS username
-# (home:{GEECTL_OBS_USERNAME}). The worker needs a branch project to build an
-# SR payload; without one, live filing escalates and dry-run planning
-# notes the gap. Set this (or GEECTL_OBS_USERNAME) before running with
+# home:<username>). Empty means: derive it from the acting OBS login
+# (home:{username}). A configured API key in the same credential
+# scope takes precedence over username credentials in that scope and
+# provides no login, so setting GEECTL_OBS_USERNAME alone does not
+# derive it. The worker needs a branch project to build an SR
+# payload; without one, live filing escalates and dry-run planning
+# notes the gap. Set this, or remove that scope's API key to use
+# Basic or Signature username credentials, before running with
 # report_only: false.
 home_project: ""
 

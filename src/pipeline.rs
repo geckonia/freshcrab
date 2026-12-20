@@ -6881,7 +6881,7 @@ fn poll_maintained_login(
     }
     let Some(login) = login.filter(|v| !v.trim().is_empty()) else {
         return Err(
-            "missing OBS login for the maintained-only poll default: a bearer token alone authenticates but provides no username; set watch_all_packages: true to scan all of Factory, or run with Basic or Signature OBS credentials"
+            "missing OBS login for the maintained-only poll default: a bearer token alone authenticates but provides no username, and a configured API key in the same credential scope takes precedence over username credentials in that scope; set watch_all_packages: true to scan all of Factory, or remove that scope's API key (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_APIKEY[_FILE]_<ALIAS>) to run with Basic or Signature OBS credentials"
                 .to_string(),
         );
     };
@@ -30770,6 +30770,12 @@ pub(crate) mod tests {
         assert!(err.contains("missing OBS login"), "{err}");
         assert!(err.contains("bearer token alone authenticates"), "{err}");
         assert!(err.contains("Basic or Signature"), "{err}");
+        assert!(
+            err.contains("configured API key in the same credential scope takes precedence"),
+            "{err}"
+        );
+        assert!(err.contains("remove that scope's API key"), "{err}");
+        assert!(err.contains("GEECTL_OBS_APIKEY[_FILE]_<ALIAS>"), "{err}");
         assert!(err.contains("watch_all_packages"), "{err}");
         let err = poll_maintained_login(&config, None, Some("   ")).unwrap_err();
         assert!(err.contains("missing OBS login"), "{err}");

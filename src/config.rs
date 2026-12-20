@@ -596,8 +596,10 @@ pub struct Config {
     /// `home:<username>`): the base for the per-submission branch
     /// subprojects (`home:<username>:branches:<package>-<version>`,
     /// one per submission — see `Worker::resolve_branch_project`).
-    /// Empty (the default) means "derive it from the OBS username"
-    /// (`home:{GEECTL_OBS_USERNAME}`). The worker needs a branch
+    /// Empty (the default) means "derive it from the acting OBS
+    /// login" (`home:{login}`); a configured API key in the same
+    /// credential scope takes precedence over username credentials
+    /// in that scope and provides no login. The worker needs a branch
     /// project to build an SR payload; without it, live filing
     /// escalates and dry-run planning notes the gap.
     pub home_project: String,
@@ -2825,7 +2827,7 @@ fn join_config_lines(lines: &[String]) -> String {
 }
 
 /// Validate the `home_project` value at config load (fail early, not
-/// at filing time): empty means "derive it from the OBS username";
+/// at filing time): empty means "derive it from the acting OBS login";
 /// otherwise it must be exactly `home:<name>` where `<name>` is a valid
 /// OBS name with no colon. A stray `:` (e.g. `home:foo:bar`) or a
 /// missing name would only fail at the OBS API, after the update was
@@ -2836,7 +2838,7 @@ pub(crate) fn validate_home_project(raw: String) -> Result<String, ConfigError> 
     };
     let Some(name) = trimmed.strip_prefix("home:") else {
         return Err(ConfigError(format!(
-            "invalid home_project {raw:?}: expected \"home:<username>\" (or empty to derive it from GEECTL_OBS_USERNAME)"
+            "invalid home_project {raw:?}: expected \"home:<username>\" (or empty to derive it from the acting OBS login)"
         )));
     };
     if name.is_empty() || name.contains(':') || !valid_obs_name(name) {
@@ -5291,7 +5293,7 @@ mod tests {
 
     #[test]
     fn home_project_parses() {
-        // Default: empty (derive from the OBS username).
+        // Default: empty (derive from the acting OBS login).
         let cfg = load_config_text("").unwrap();
         assert_eq!(cfg.home_project, "");
         let cfg = load_config_text("home_project: home:scarabeus_iv\n").unwrap();
@@ -5316,7 +5318,11 @@ mod tests {
         // name with a space all fail at config load, not at the API.
         assert!(load_config_text("home_project: home:foo:bar\n").is_err());
         assert!(load_config_text("home_project: home:\n").is_err());
-        assert!(load_config_text("home_project: scarabeus_iv\n").is_err());
+        let err = load_config_text("home_project: scarabeus_iv\n").unwrap_err();
+        assert!(
+            format!("{err}").contains("derive it from the acting OBS login"),
+            "{err}"
+        );
         assert!(load_config_text("home_project: home:foo bar\n").is_err());
     }
 

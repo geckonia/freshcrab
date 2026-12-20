@@ -66,12 +66,14 @@ pub const MAINTAINED_PROJECTS_LOOKUP_FAILED: &str = "cannot list maintained proj
 /// The static error maintained-project discovery fails with when
 /// no login is available: discovery needs a username, not just
 /// authentication — a bearer token alone authenticates but
-/// provides no username, so the diagnostic names the
-/// username-carrying credentials instead of reporting missing
-/// credentials. The CLI adds the explicit `--project`
+/// provides no username, and a configured API key in the same
+/// credential scope takes precedence over username credentials
+/// in that scope, so the diagnostic
+/// names removing the key instead of merely adding a username.
+/// The CLI adds the explicit `--project`
 /// alternative; the daemon has no such flag, so the shared
 /// diagnostic does not name it.
-pub const MISSING_LOGIN_FOR_MAINTAINED_PROJECT_DISCOVERY: &str = "cannot discover maintained projects without an OBS login: a bearer token alone authenticates but provides no username; use Basic or Signature credentials (GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_SSH_KEY)";
+pub const MISSING_LOGIN_FOR_MAINTAINED_PROJECT_DISCOVERY: &str = "cannot discover maintained projects without an OBS login: a bearer token alone authenticates but provides no username, and a configured API key in the same credential scope takes precedence over username credentials in that scope; remove that scope's API key (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_APIKEY[_FILE]_<ALIAS>) to use Basic or Signature credentials (GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_SSH_KEY, or their alias forms)";
 
 /// How many job-history entries to read per repository when dating
 /// the last success. The entries arrive newest-first — geectl's
@@ -1879,9 +1881,11 @@ fn resolve_git_repo_groups(
 /// project-level maintainerships from OBS, minus the
 /// `hygiene_projects` exclusion list from the config. Duplicates
 /// are kept here; `run_hygiene` dedupes them.
-/// `login` is the authenticated OBS username (None when the client
-/// carries no Basic or Signature credentials — a bearer token
-/// alone authenticates but provides no username, so discovery
+/// `login` is the authenticated OBS username (None when the
+/// selected credentials provide no username — a bearer token
+/// alone authenticates but provides no username, and a
+/// configured API key in the same credential scope takes
+/// precedence over username credentials in that scope, so discovery
 /// fails with [`MISSING_LOGIN_FOR_MAINTAINED_PROJECT_DISCOVERY`]
 /// unless explicit `--project` values are given);
 /// `maintained_projects` lists that login's maintained
@@ -2703,6 +2707,12 @@ mod tests {
         assert_eq!(err, MISSING_LOGIN_FOR_MAINTAINED_PROJECT_DISCOVERY);
         assert!(err.contains("bearer token alone authenticates"), "{err}");
         assert!(err.contains("Basic or Signature"), "{err}");
+        assert!(
+            err.contains("configured API key in the same credential scope takes precedence"),
+            "{err}"
+        );
+        assert!(err.contains("remove that scope's API key"), "{err}");
+        assert!(err.contains("GEECTL_OBS_APIKEY[_FILE]_<ALIAS>"), "{err}");
         // The shared diagnostic names no --project: the daemon
         // path has no such flag; the CLI hint adds it.
         assert!(!err.contains("--project"), "{err}");

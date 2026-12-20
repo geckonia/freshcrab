@@ -9,7 +9,7 @@
 //!    stale, so the checks run again at dispatch time, fail-closed,
 //! 3. resolves the branch project (the per-submission branch
 //!    subproject the branch lives in: config `home_project`, else
-//!    `home:{OBS username}`, plus `:branches:<package>-<upstream
+//!    `home:{acting login}`, plus `:branches:<package>-<upstream
 //!    version>` — one subproject per submission, holding only that
 //!    one package; see `resolve_branch_project`),
 //! 4. builds the [`UpdatePlan`] — the structured, validated plan for
@@ -117,7 +117,7 @@ pub struct UpdatePlan {
     /// (`home:{login}:branches:<package>-<upstream version>` — one
     /// subproject per submission, holding only that one package; see
     /// `resolve_branch_project`). None when it could not be resolved
-    /// (no `home_project` in config, no OBS credentials): the plan is
+    /// (no `home_project` in config and no acting login): the plan is
     /// still built and logged, but no SR payload can be built from it
     /// — an unresolved branch project is an error (see
     /// `payload_from_plan`): a payload with a made-up
@@ -3782,7 +3782,7 @@ impl<'a> Worker<'a> {
 
     /// Resolve the branch project (the per-submission branch
     /// subproject the branch lives in): the base is config
-    /// `home_project` first, else `home:{OBS username}` from the
+    /// `home_project` first, else `home:{acting login}` from the
     /// entry's instance gateway view, plus
     /// `:branches:<package>-<upstream version>` (see
     /// `branch_subproject_name`) — one subproject per submission,
@@ -4085,8 +4085,10 @@ fn payload_from_plan(plan: &UpdatePlan) -> Result<SrPayload, GeectlError> {
         GeectlError::new(
             ErrorKind::InvalidInput,
             "cannot build an SR payload: the branch project is unresolved \
-             (set home_project in config.yaml, GEECTL_OBS_USERNAME/GEECTL_OBS_PASSWORD, \
-             or GEECTL_OBS_USERNAME/GEECTL_OBS_SSH_KEY)",
+             (set home_project in config.yaml, or remove that scope's API key \
+             (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_APIKEY[_FILE]_<ALIAS>) \
+             to use GEECTL_OBS_USERNAME/GEECTL_OBS_PASSWORD or \
+             GEECTL_OBS_USERNAME/GEECTL_OBS_SSH_KEY, or their alias forms)",
         )
     })?;
     let devel_project = plan.devel_project.clone().ok_or_else(|| {
@@ -4146,7 +4148,10 @@ fn maintenance_incident_payload_from_plan(
     let source_project = plan.branch_project.clone().ok_or_else(|| {
         GeectlError::new(
             ErrorKind::InvalidInput,
-            "cannot build a maintenance incident payload: the branch project is unresolved",
+            "cannot build a maintenance incident payload: the branch project is unresolved \
+             (set home_project in config.yaml, or remove that scope's API key \
+             (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_APIKEY[_FILE]_<ALIAS>) \
+             to use Basic or Signature username credentials)",
         )
     })?;
     let mut payload = MaintenanceIncidentPayload::new(
@@ -7085,6 +7090,14 @@ mod tests {
             "{err}"
         );
         assert!(format!("{err}").contains("GEECTL_OBS_SSH_KEY"), "{err}");
+        assert!(
+            format!("{err}").contains("remove that scope's API key"),
+            "{err}"
+        );
+        assert!(
+            format!("{err}").contains("GEECTL_OBS_APIKEY[_FILE]_<ALIAS>"),
+            "{err}"
+        );
     }
 
     /// A Leap 15.6 security entry for `package` (CVE-driven, as the
@@ -8035,6 +8048,17 @@ mod tests {
             target_project: "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
             target_package: "foo.openSUSE_Leap_16.0_Update".to_string(),
         };
+        let mut unresolved = plan.clone();
+        unresolved.branch_project = None;
+        let err = maintenance_incident_payload_from_plan(&unresolved, &instance).unwrap_err();
+        assert!(
+            format!("{err}").contains("remove that scope's API key"),
+            "{err}"
+        );
+        assert!(
+            format!("{err}").contains("GEECTL_OBS_APIKEY[_FILE]_<ALIAS>"),
+            "{err}"
+        );
         let payload = maintenance_incident_payload_from_plan(&plan, &instance).unwrap();
         assert_eq!(payload.target_releaseproject(), None);
         assert_eq!(

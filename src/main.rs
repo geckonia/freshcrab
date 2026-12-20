@@ -2645,24 +2645,27 @@ fn print_enforcement_report(report: &freshcrab::daemon::EnforcementReport) -> Ex
 /// error raw: the error can name user input (an invalid --project
 /// carries the value), so a static message is printed per case
 /// instead, and no username or project value reaches the log.
-fn report_resolution_error(e: &str) {
+fn resolution_error_message(e: &str) -> String {
     if e.starts_with("invalid GEECTL_OBS_USERNAME") {
-        eprintln!("invalid GEECTL_OBS_USERNAME: expected a valid OBS username");
+        "invalid GEECTL_OBS_USERNAME: expected a valid OBS username".to_string()
     } else if e.starts_with("invalid --project") {
-        eprintln!("invalid --project: expected a valid OBS project name");
+        "invalid --project: expected a valid OBS project name".to_string()
     } else if e == freshcrab::hygiene::MISSING_LOGIN_FOR_MAINTAINED_PROJECT_DISCOVERY {
         // The static diagnostic distinguishes authentication
         // from discovery (a bearer token alone provides no
         // username); the CLI adds the explicit --project
         // alternative the daemon path cannot offer.
-        eprintln!("{e}, or pass explicit --project");
+        format!("{e}, or pass explicit --project")
     } else if e.starts_with(freshcrab::hygiene::MAINTAINED_PROJECTS_LOOKUP_FAILED) {
-        eprintln!(
-            "cannot list maintained projects: the OBS membership lookup failed; nothing was swept"
-        );
+        "cannot list maintained projects: the OBS membership lookup failed; nothing was swept"
+            .to_string()
     } else {
-        eprintln!("cannot resolve the swept projects");
+        "cannot resolve the swept projects".to_string()
     }
+}
+
+fn report_resolution_error(e: &str) {
+    eprintln!("{}", resolution_error_message(e));
 }
 
 /// The `freshcrab hygiene --enforce` starter: run the daemon's
@@ -2939,6 +2942,18 @@ mod tests {
         assert_eq!(rest.len(), 2);
         assert_eq!(rest[0].to_str(), Some("foo"));
         assert_eq!(rest[1].to_str(), Some("security"));
+    }
+
+    #[test]
+    fn resolution_error_keeps_cli_project_hint() {
+        let message = resolution_error_message(
+            freshcrab::hygiene::MISSING_LOGIN_FOR_MAINTAINED_PROJECT_DISCOVERY,
+        );
+        assert!(
+            message.ends_with(", or pass explicit --project"),
+            "{message}"
+        );
+        assert!(message.contains("remove that scope's API key"), "{message}");
     }
 
     #[test]
