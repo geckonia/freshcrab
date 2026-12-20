@@ -23,13 +23,19 @@
 //!   the same question with one sequential pass.
 //! * The scan is lazy and shared: the first fallback lookup in a
 //!   process triggers one download (resumable, at most once a day)
-//!   and a scan; later lookups read the in-memory map. Concurrent
+//!   and a scan; later lookups read the in-memory map. While CDN
+//!   publication lags the 04:00 UTC rollover, each lookup first
+//!   re-checks the served identity (the body is dropped unread)
+//!   and answers from the scanned map until the identity
+//!   changes. Concurrent
 //!   cold lookups share the one download (serialized — see
 //!   `ensure_dump`) and each scan the shared file. A scan
 //!   that fails leaves the original API error standing — the dump
 //!   never converts a failed read into a wrong answer — and a
-//!   read/zstd failure drops the corrupt file and its meta when
-//!   they still belong to the generation scanned, so the next
+//!   read/zstd failure drops the corrupt file (its meta stays:
+//!   the recorded identity is what keeps a re-download during
+//!   publication lag stamped as the previous generation) when
+//!   it still belongs to the generation scanned, so the next
 //!   lookup re-downloads instead of re-scanning the same broken
 //!   file for the rest of the day. A structural failure — a dump
 //!   the parser cannot use — is remembered for the generation
@@ -66,7 +72,12 @@ const DUMP_LOCK_FILE: &str = "repology-dump.lock";
 /// served dump is yesterday's generation — stamping it with the
 /// calendar date would mark yesterday's dump fresh for the
 /// whole of today, and a cache seeded before 04:00 would never
-/// be served.
+/// be served. Publication can lag the rollover, so the clock
+/// alone never promotes a dump: when the served identity still
+/// matches the previous generation's recorded identity, the
+/// download keeps the previous generation's stamp (see
+/// `download`), and only a changed identity — or no identity
+/// signal at all — takes the clock generation.
 fn dump_generation_date(now: std::time::SystemTime) -> String {
     let shifted = now
         .checked_sub(std::time::Duration::from_secs(4 * 60 * 60))
@@ -104,15 +115,18 @@ const MAX_DUMP_DECOMPRESSED_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 const MAX_DUMP_PROJECTS: usize = 2_000_000;
 
 /// Why a bounded copy failed: the source carried more than
-/// the bound, or the copy itself hit an IO error. The two
-/// are kept apart because they mean different things to the
-/// download: an oversized body never resumes, while a
-/// transient read failure leaves a partial file the next
-/// attempt resumes from.
+/// the bound, the source read failed, or the destination
+/// write failed. The three are kept apart because they mean
+/// different things: an oversized body never resumes, while a
+/// transient read or write failure leaves a partial file the
+/// next attempt resumes from — and a destination failure (a
+/// full disk) must never be reported as a source read failure,
+/// which the corrupt-dump classification keys on.
 #[derive(Debug)]
 enum CopyBoundedError {
     Exceeded { limit: u64 },
-    Io(HttpError),
+    Read(HttpError),
+    Write(HttpError),
 }
 
 impl From<CopyBoundedError> for HttpError {
@@ -121,7 +135,7 @@ impl From<CopyBoundedError> for HttpError {
             CopyBoundedError::Exceeded { limit } => {
                 HttpError::Other(format!("repology dump exceeds the {limit}-byte bound"))
             }
-            CopyBoundedError::Io(error) => error,
+            CopyBoundedError::Read(error) | CopyBoundedError::Write(error) => error,
         }
     }
 }
@@ -131,18 +145,38 @@ impl From<CopyBoundedError> for HttpError {
 /// limit is read to prove the excess, never the whole source.
 /// The probe saturates: a limit of `u64::MAX` (a server-stated
 /// total with no cap) needs no excess byte and must not
-/// overflow.
+/// overflow. The loop is written out instead of `io::copy`
+/// so a read error and a write error stay distinguishable.
 fn copy_bounded<R: std::io::Read, W: std::io::Write>(
     reader: &mut R,
     writer: &mut W,
     limit: u64,
 ) -> Result<u64, CopyBoundedError> {
-    use std::io::Read as _;
-    let copied = std::io::copy(&mut reader.take(limit.saturating_add(1)), writer).map_err(|e| {
-        CopyBoundedError::Io(HttpError::Other(format!("repology dump read failed: {e}")))
-    })?;
-    if copied > limit {
-        return Err(CopyBoundedError::Exceeded { limit });
+    let mut remaining = limit.saturating_add(1);
+    let mut copied: u64 = 0;
+    let mut buf = [0u8; 64 * 1024];
+    while remaining > 0 {
+        let want = remaining.min(buf.len() as u64) as usize;
+        let read = match reader.read(&mut buf[..want]) {
+            Ok(read) => read,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(CopyBoundedError::Read(HttpError::Other(format!(
+                    "repology dump read failed: {e}"
+                ))));
+            }
+        };
+        if read == 0 {
+            break;
+        }
+        writer.write_all(&buf[..read]).map_err(|e| {
+            CopyBoundedError::Write(HttpError::Other(format!("repology dump write failed: {e}")))
+        })?;
+        copied += read as u64;
+        remaining -= read as u64;
+        if copied > limit {
+            return Err(CopyBoundedError::Exceeded { limit });
+        }
     }
     Ok(copied)
 }
@@ -163,6 +197,17 @@ fn download_limit(total: Option<u64>, offset: u64) -> u64 {
 struct DumpMeta {
     date: String,
     size: u64,
+    /// The identity served with this dump (ETag, else
+    /// Last-Modified, else the final URI — see
+    /// `http::stream_identity`), recorded so a delayed CDN
+    /// publication after the 04:00 UTC rollover is recognised:
+    /// the same identity under a new clock generation is still
+    /// the previous generation's dump. Absent in a meta written
+    /// before the identity was recorded, or when the server
+    /// states none — then there is no signal and the clock
+    /// generation stands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    identity: Option<String>,
 }
 
 const DUMP_PART_META_FILE: &str = "repology-dump.sql.zst.part.json";
@@ -245,6 +290,35 @@ fn write_part_meta(path: &Path, identity: Option<&str>) -> Result<(), HttpError>
 /// so the resume proceeds as before and the scan is the backstop.
 fn identity_changed(recorded: &Option<String>, served: &Option<String>) -> bool {
     matches!((recorded, served), (Some(a), Some(b)) if a != b)
+}
+
+/// Whether the download must probe with a plain GET before any
+/// resume: a complete previous-generation cache with a recorded
+/// identity may still be what the server offers (delayed CDN
+/// publication), and the identity check must run before a
+/// Range resume can draw a 416 from a stale partial. A partial
+/// recorded under a different identity is a resumable download
+/// of a changed dump — the steady-state daily download — so it
+/// resumes as before and only its 416 path re-probes.
+fn probe_identity_first(
+    previous: Option<&DumpMeta>,
+    generation: &str,
+    cached_len: Option<u64>,
+    offset: u64,
+    recorded_identity: &Option<String>,
+) -> bool {
+    let Some(previous) = previous else {
+        return false;
+    };
+    if previous.identity.is_none()
+        || previous.date == generation
+        || cached_len != Some(previous.size)
+    {
+        return false;
+    }
+    offset == 0
+        || recorded_identity.is_none()
+        || recorded_identity.as_deref() == previous.identity.as_deref()
 }
 
 /// Repology `versionclass` values, from the `packages` table
@@ -651,8 +725,14 @@ fn lock_dump(dir: &Path) -> Result<std::fs::File, HttpError> {
     Ok(lock_file)
 }
 
-/// Drop a corrupt dump and its meta, but only when the paths on
-/// disk still belong to the generation the caller scanned. The
+/// Drop a corrupt dump, but only when the file on
+/// disk still belongs to the generation the caller scanned.
+/// The meta stays: `fresh_dump` needs the file, so a meta
+/// beside a missing file serves nothing, and its recorded
+/// identity is what keeps the re-download stamped as the
+/// previous generation while CDN publication lags the
+/// rollover — deleting it would let yesterday's dump take
+/// today's stamp. The
 /// scan runs after `ensure_dump` releases the publication lock,
 /// so by invalidation time another reader may have removed the
 /// corrupt file and a retry may have published a valid
@@ -680,7 +760,6 @@ fn invalidate_dump_with_hook(dir: &Path, scanned: DumpIdentity, on_invalidate: &
         return;
     }
     let _ = std::fs::remove_file(dir.join(DUMP_FILE));
-    let _ = std::fs::remove_file(dir.join(DUMP_META_FILE));
 }
 
 /// The cached dump for the generation, when the meta date
@@ -743,7 +822,9 @@ fn is_corrupt_dump_error(error: &HttpError) -> bool {
 /// dump (see `ensure_dump`), so concurrent cold lookups share one
 /// file; each still scans it (a read-only pass — the scan never
 /// writes), and the publication under this mutex dedups the map.
-/// Later lookups read the map. A structural scan failure (no COPY
+/// Later lookups read the map; while CDN publication lags the
+/// rollover, each lookup first re-checks the served identity
+/// and answers from the map keyed by the previous generation. A structural scan failure (no COPY
 /// block, a header without a required column, a row with the
 /// wrong field count, or a bound error — line, decompressed
 /// stream, project count, or tail past its bound) is
@@ -810,6 +891,18 @@ impl<'a> RepologyDump<'a> {
             }
         }
         let (path, date) = self.ensure_dump(&generation)?;
+        // A delayed CDN publication returns the previous
+        // generation's date: its already-scanned map is the
+        // answer, without rescanning the same dump per lookup
+        // while publication catches up.
+        {
+            let cache = self.cache.lock().unwrap();
+            if let Some((cached_date, map)) = cache.map.as_ref()
+                && *cached_date == date
+            {
+                return Ok(map.clone());
+            }
+        }
         // The identity of the file about to be scanned. The scan
         // runs after `ensure_dump` releases the publication lock,
         // so by the time it fails another reader may already have
@@ -836,7 +929,7 @@ impl<'a> RepologyDump<'a> {
                 if is_corrupt_dump_error(&error) {
                     // A read/zstd failure means the file on disk is
                     // corrupt — a truncated download, disk corruption,
-                    // or a rollover splice — so drop it and its meta:
+                    // or a rollover splice — so drop it (the meta and its identity record stay):
                     // the next lookup re-downloads instead of
                     // re-scanning the same broken file for the rest
                     // of the day. A structural failure (no COPY
@@ -918,9 +1011,17 @@ impl<'a> RepologyDump<'a> {
     /// partial file, and a resume under a different identity
     /// restarts from zero: the dump rolls over at 04:00 UTC, and
     /// resuming yesterday's prefix into today's dump splices two
-    /// different dumps. The meta records the download date and
-    /// the verified size, so a stale or truncated file is never
-    /// mistaken for the current generation.
+    /// different dumps. The meta records the generation date,
+    /// the verified size, and the served identity, so a stale
+    /// or truncated file is never mistaken for the current
+    /// generation. Publication can lag the 04:00 UTC rollover:
+    /// when the served identity still matches the previous
+    /// generation's recorded identity, the dump on offer is
+    /// still that generation — a complete cached copy is kept
+    /// without re-downloading its body, and a body that must
+    /// copy stamps the previous generation, so the next lookup
+    /// re-checks instead of serving yesterday's dump as
+    /// today's for the rest of the day.
     fn download(
         &self,
         file_path: &Path,
@@ -938,7 +1039,24 @@ impl<'a> RepologyDump<'a> {
             .unwrap_or_else(|| PathBuf::from(DUMP_PART_META_FILE));
         let mut offset = std::fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
         let recorded_identity = read_part_meta(&part_meta_path);
-        let range = if offset > 0 { Some(offset) } else { None };
+        let previous = read_meta(meta_path);
+        // Delayed publication probe (see `probe_identity_first`):
+        // a plain GET first when the complete previous cache may
+        // still be the served dump and no resumable partial of a
+        // changed dump exists. A changed identity downloads the
+        // full body this response already carries, from zero.
+        let probe_identity = probe_identity_first(
+            previous.as_ref(),
+            generation,
+            std::fs::metadata(file_path).map(|m| m.len()).ok(),
+            offset,
+            &recorded_identity,
+        );
+        let range = if offset > 0 && !probe_identity {
+            Some(offset)
+        } else {
+            None
+        };
         let (mut reader, mut status, mut total, mut identity) =
             match self.http.get_stream(&url, range) {
                 Ok(value) => value,
@@ -946,10 +1064,38 @@ impl<'a> RepologyDump<'a> {
                     if offset > 0 && is_range_not_satisfiable(&error) {
                         let _ = std::fs::remove_file(&part_path);
                         let _ = remove_part_meta(&part_meta_path);
+                        // The partial belonged to a dump the server
+                        // no longer offers at that offset. With a
+                        // complete previous-generation cache on
+                        // disk, re-probe unranged: the served
+                        // identity may be that cache's again
+                        // (publication flapped back), and the skip
+                        // check below serves it instead of failing
+                        // the lookup.
+                        if probe_identity_first(
+                            previous.as_ref(),
+                            generation,
+                            std::fs::metadata(file_path).map(|m| m.len()).ok(),
+                            0,
+                            &None,
+                        ) {
+                            offset = 0;
+                            self.http.get_stream(&url, None)?
+                        } else {
+                            return Err(error);
+                        }
+                    } else {
+                        return Err(error);
                     }
-                    return Err(error);
                 }
             };
+        if probe_identity {
+            // No Range was sent, so this response cannot join a
+            // resume prefix whatever its status: any copy starts
+            // at zero (the unchanged-identity check below may
+            // still keep the cache and copy nothing).
+            offset = 0;
+        }
         if offset > 0 && (identity_changed(&recorded_identity, &identity) || status == 200) {
             // The server ignored the range, or the dump rolled over
             // at 04:00 UTC and the partial file belongs to a
@@ -965,6 +1111,26 @@ impl<'a> RepologyDump<'a> {
             return Err(HttpError::Other(format!(
                 "repology dump download failed: http status {status} for {url}"
             )));
+        }
+        // Delayed publication: the clock generation rolled but
+        // the server still offers the previous generation's
+        // dump under its recorded identity. A complete cached
+        // copy of that dump needs no body copy — keep it under
+        // its own generation stamp and let the next lookup
+        // re-check. The unread body is dropped with the reader.
+        let unchanged_identity = match (&previous, &identity) {
+            (Some(previous), Some(identity)) => {
+                previous.identity.as_deref() == Some(identity.as_str())
+                    && previous.date != generation
+            }
+            _ => false,
+        };
+        if unchanged_identity
+            && let Some(previous) = &previous
+            && total.is_none_or(|total| total == previous.size)
+            && std::fs::metadata(file_path).map(|m| m.len()).ok() == Some(previous.size)
+        {
+            return Ok((file_path.to_path_buf(), previous.date.clone()));
         }
         // Record the served identity with the partial file, so a
         // later resume can tell whether the dump rolled over.
@@ -993,7 +1159,7 @@ impl<'a> RepologyDump<'a> {
                     let _ = remove_part_meta(&part_meta_path);
                     return Err(HttpError::from(CopyBoundedError::Exceeded { limit }));
                 }
-                Err(CopyBoundedError::Io(error)) => {
+                Err(CopyBoundedError::Read(error) | CopyBoundedError::Write(error)) => {
                     // A transient read or write failure is not
                     // an oversized body: flush what arrived and
                     // keep the partial file and its identity,
@@ -1025,15 +1191,28 @@ impl<'a> RepologyDump<'a> {
         std::fs::rename(&part_path, file_path)
             .map_err(|e| HttpError::Other(format!("repology dump rename failed: {e}")))?;
         let _ = remove_part_meta(&part_meta_path);
+        // The stamp follows the dump, not only the clock: a
+        // body still carrying the previous generation's
+        // identity stamps that generation (delayed publication),
+        // anything else stamps the clock generation.
+        let stamped = if unchanged_identity {
+            previous
+                .as_ref()
+                .map(|previous| previous.date.clone())
+                .unwrap_or_else(|| generation.to_string())
+        } else {
+            generation.to_string()
+        };
         let meta = DumpMeta {
-            date: generation.to_string(),
+            date: stamped.clone(),
             size: final_size,
+            identity: identity.clone(),
         };
         let body = serde_json::to_string(&meta)
             .map_err(|e| HttpError::Other(format!("repology dump meta encode failed: {e}")))?;
         crate::atomic::atomic_write_private(meta_path, &body)
             .map_err(|e| HttpError::Other(format!("repology dump meta write failed: {e}")))?;
-        Ok((file_path.to_path_buf(), generation.to_string()))
+        Ok((file_path.to_path_buf(), stamped))
     }
 }
 
@@ -1212,6 +1391,405 @@ mod tests {
     }
 
     #[test]
+    fn bounded_copy_distinguishes_read_and_write_errors() {
+        // io::copy conflates the two sides: a destination write
+        // failure (full disk) must not be labelled a source read
+        // failure, and a source read failure keeps the read label
+        // the corrupt-dump classification keys on.
+        struct FailingReader;
+        impl std::io::Read for FailingReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("source boom"))
+            }
+        }
+        struct FailingWriter;
+        impl std::io::Write for FailingWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("destination boom"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut out: Vec<u8> = Vec::new();
+        let err = copy_bounded(&mut FailingReader, &mut out, 1024).unwrap_err();
+        let err = HttpError::from(err);
+        assert!(err.to_string().contains("read failed"), "{err}");
+        assert!(err.to_string().contains("source boom"), "{err}");
+        assert!(is_corrupt_dump_error(&err), "{err}");
+        let err = copy_bounded(
+            &mut std::io::Cursor::new(vec![b'x'; 4]),
+            &mut FailingWriter,
+            1024,
+        )
+        .unwrap_err();
+        let err = HttpError::from(err);
+        assert!(err.to_string().contains("write failed"), "{err}");
+        assert!(err.to_string().contains("destination boom"), "{err}");
+        assert!(!err.to_string().contains("read failed"), "{err}");
+        assert!(!is_corrupt_dump_error(&err), "{err}");
+    }
+
+    #[test]
+    fn delayed_cdn_publication_keeps_previous_generation() {
+        // The clock generation rolled at 04:00 UTC but the CDN
+        // still serves yesterday's dump under yesterday's
+        // identity: the cached copy stays yesterday's generation
+        // (its body is not re-downloaded) instead of being
+        // stamped as today's and served stale all day. Once the
+        // identity changes, the new dump downloads and stamps
+        // the current generation.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let body = compress(&fixture_sql());
+        std::fs::write(dir.path().join(DUMP_FILE), &body).unwrap();
+        let meta = serde_json::json!({
+            "date": "2026-12-19",
+            "size": body.len(),
+            "identity": "dump-a",
+        });
+        std::fs::write(
+            dir.path().join(DUMP_META_FILE),
+            serde_json::to_string(&meta).unwrap(),
+        )
+        .unwrap();
+        let url = format!("{DUMP_BASE_URL}/{DUMP_LATEST_FILE}");
+        // Different bytes under the same identity: a body copy
+        // would replace the cached file, so unchanged content
+        // proves the skip.
+        let http = FakeHttpClient::new()
+            .with_bytes(&url, 200, vec![b'x'; body.len()])
+            .with_stream_identity(&url, "dump-a");
+        let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf()));
+        let (path, date) = dump.ensure_dump("2026-12-20").unwrap();
+        assert_eq!(date, "2026-12-19");
+        assert_eq!(std::fs::read(&path).unwrap(), body);
+        assert!(!dir.path().join(DUMP_PART_FILE).exists());
+        // Publication catches up: a new identity downloads and
+        // stamps the current generation, identity recorded.
+        let new_body = compress(&fixture_sql());
+        let http = FakeHttpClient::new()
+            .with_bytes(&url, 200, new_body.clone())
+            .with_stream_identity(&url, "dump-b");
+        let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf()));
+        let (_path, date) = dump.ensure_dump("2026-12-20").unwrap();
+        assert_eq!(date, "2026-12-20");
+        let meta = read_meta(&dir.path().join(DUMP_META_FILE)).unwrap();
+        assert_eq!(meta.date, "2026-12-20");
+        assert_eq!(meta.identity.as_deref(), Some("dump-b"));
+        assert_eq!(meta.size, new_body.len() as u64);
+    }
+
+    #[test]
+    fn download_of_unchanged_identity_stamps_previous_generation() {
+        // The cached file is incomplete, so the body must copy —
+        // but it is still yesterday's dump under yesterday's
+        // identity, so the stamp stays yesterday's generation
+        // and the next lookup re-checks instead of trusting the
+        // clock.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        std::fs::write(dir.path().join(DUMP_FILE), b"short").unwrap();
+        let meta = serde_json::json!({
+            "date": "2026-12-19",
+            "size": 9999,
+            "identity": "dump-a",
+        });
+        std::fs::write(
+            dir.path().join(DUMP_META_FILE),
+            serde_json::to_string(&meta).unwrap(),
+        )
+        .unwrap();
+        let url = format!("{DUMP_BASE_URL}/{DUMP_LATEST_FILE}");
+        let body = compress(&fixture_sql());
+        let http = FakeHttpClient::new()
+            .with_bytes(&url, 200, body.clone())
+            .with_stream_identity(&url, "dump-a");
+        let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf()));
+        let (_path, date) = dump.ensure_dump("2026-12-20").unwrap();
+        assert_eq!(date, "2026-12-19");
+        let meta = read_meta(&dir.path().join(DUMP_META_FILE)).unwrap();
+        assert_eq!(meta.date, "2026-12-19");
+        assert_eq!(meta.size, body.len() as u64);
+        assert_eq!(meta.identity.as_deref(), Some("dump-a"));
+    }
+
+    #[test]
+    fn meta_without_identity_still_reads() {
+        // A meta written before the identity was recorded has no
+        // identity signal: it reads with identity None and the
+        // clock generation stands for it.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let meta = serde_json::json!({ "date": "2026-12-19", "size": 42 });
+        let path = dir.path().join(DUMP_META_FILE);
+        std::fs::write(&path, serde_json::to_string(&meta).unwrap()).unwrap();
+        let meta = read_meta(&path).unwrap();
+        assert_eq!(meta.date, "2026-12-19");
+        assert_eq!(meta.identity, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delayed_publication_lookup_reuses_scanned_map() {
+        // While publication lags, each lookup re-checks the
+        // served identity but answers from the already-scanned
+        // map: the dump file is made unreadable after the first
+        // lookup, so a rescan would fail the second.
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let body = compress(&fixture_sql());
+        std::fs::write(dir.path().join(DUMP_FILE), &body).unwrap();
+        let previous = dump_generation_date(
+            std::time::SystemTime::now() - std::time::Duration::from_secs(24 * 60 * 60),
+        );
+        let meta = serde_json::json!({
+            "date": previous,
+            "size": body.len(),
+            "identity": "dump-a",
+        });
+        std::fs::write(
+            dir.path().join(DUMP_META_FILE),
+            serde_json::to_string(&meta).unwrap(),
+        )
+        .unwrap();
+        let url = format!("{DUMP_BASE_URL}/{DUMP_LATEST_FILE}");
+        let http = FakeHttpClient::new()
+            .with_bytes(&url, 200, compress(&fixture_sql()))
+            .with_stream_identity(&url, "dump-a");
+        let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf()));
+        assert_eq!(dump.lookup("tmux").unwrap().unwrap().version, "3.8a");
+        std::fs::set_permissions(
+            dir.path().join(DUMP_FILE),
+            std::fs::Permissions::from_mode(0o000),
+        )
+        .unwrap();
+        let second = dump.lookup("other");
+        std::fs::set_permissions(
+            dir.path().join(DUMP_FILE),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        assert_eq!(second.unwrap().unwrap().version, "1.0");
+        // One identity re-check per lookup, no body download.
+        assert_eq!(http.gets().len(), 2);
+    }
+
+    #[test]
+    fn corrupt_cache_during_publication_lag_keeps_previous_stamp() {
+        // The cached previous-generation file is corrupt, so
+        // invalidation drops it and the re-download copies the
+        // still-served previous dump: the preserved meta
+        // identity keeps the stamp at the previous generation
+        // instead of promoting yesterday's dump to today.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let body = compress(&fixture_sql());
+        let garbage = vec![0x7fu8; body.len()];
+        std::fs::write(dir.path().join(DUMP_FILE), &garbage).unwrap();
+        let previous = dump_generation_date(
+            std::time::SystemTime::now() - std::time::Duration::from_secs(24 * 60 * 60),
+        );
+        let meta = serde_json::json!({
+            "date": previous,
+            "size": garbage.len(),
+            "identity": "dump-a",
+        });
+        std::fs::write(
+            dir.path().join(DUMP_META_FILE),
+            serde_json::to_string(&meta).unwrap(),
+        )
+        .unwrap();
+        let url = format!("{DUMP_BASE_URL}/{DUMP_LATEST_FILE}");
+        let http = FakeHttpClient::new()
+            .with_bytes(&url, 200, body)
+            .with_stream_identity(&url, "dump-a");
+        let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf()));
+        assert!(dump.lookup("tmux").is_err());
+        assert!(!dir.path().join(DUMP_FILE).exists());
+        assert_eq!(dump.lookup("tmux").unwrap().unwrap().version, "3.8a");
+        let meta = read_meta(&dir.path().join(DUMP_META_FILE)).unwrap();
+        assert_eq!(meta.date, previous);
+        assert_eq!(meta.identity.as_deref(), Some("dump-a"));
+    }
+
+    #[test]
+    fn no_identity_signal_stamps_clock_generation() {
+        // A legacy meta without identity and a server stating
+        // none: no signal to recognise delayed publication, so
+        // the clock generation stands, as documented.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        std::fs::write(dir.path().join(DUMP_FILE), b"short").unwrap();
+        let meta = serde_json::json!({ "date": "2026-12-19", "size": 9999 });
+        std::fs::write(
+            dir.path().join(DUMP_META_FILE),
+            serde_json::to_string(&meta).unwrap(),
+        )
+        .unwrap();
+        let url = format!("{DUMP_BASE_URL}/{DUMP_LATEST_FILE}");
+        let http = FakeHttpClient::new().with_bytes(&url, 200, compress(&fixture_sql()));
+        let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf()));
+        let (_path, date) = dump.ensure_dump("2026-12-20").unwrap();
+        assert_eq!(date, "2026-12-20");
+        let meta = read_meta(&dir.path().join(DUMP_META_FILE)).unwrap();
+        assert_eq!(meta.date, "2026-12-20");
+        assert_eq!(meta.identity, None);
+    }
+
+    #[test]
+    fn resume_under_unchanged_identity_stamps_previous_generation() {
+        // A partial download of the still-served previous dump
+        // resumes and completes during publication lag: the
+        // stamp stays at the previous generation.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let body = compress(&fixture_sql());
+        std::fs::write(dir.path().join(DUMP_PART_FILE), &body[..10]).unwrap();
+        let part_meta = serde_json::json!({ "identity": "dump-a" });
+        std::fs::write(
+            dir.path().join(DUMP_PART_META_FILE),
+            serde_json::to_string(&part_meta).unwrap(),
+        )
+        .unwrap();
+        let meta = serde_json::json!({
+            "date": "2026-12-19",
+            "size": 9999,
+            "identity": "dump-a",
+        });
+        std::fs::write(
+            dir.path().join(DUMP_META_FILE),
+            serde_json::to_string(&meta).unwrap(),
+        )
+        .unwrap();
+        let url = format!("{DUMP_BASE_URL}/{DUMP_LATEST_FILE}");
+        let http = FakeHttpClient::new()
+            .with_bytes(&url, 200, body.clone())
+            .with_stream_identity(&url, "dump-a");
+        let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf()));
+        let (path, date) = dump.ensure_dump("2026-12-20").unwrap();
+        assert_eq!(date, "2026-12-19");
+        assert_eq!(std::fs::read(&path).unwrap(), body);
+    }
+
+    #[test]
+    fn stale_part_past_served_total_does_not_block_delayed_cache() {
+        // A stale partial longer than the still-served previous
+        // dump would draw a 416 on a Range resume: with a
+        // complete previous-generation cache on disk, the
+        // identity check runs on a plain GET first and serves
+        // the cache instead of failing the lookup.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let body = compress(&fixture_sql());
+        std::fs::write(dir.path().join(DUMP_FILE), &body).unwrap();
+        std::fs::write(
+            dir.path().join(DUMP_PART_FILE),
+            vec![b'y'; body.len() + 100],
+        )
+        .unwrap();
+        let meta = serde_json::json!({
+            "date": "2026-12-19",
+            "size": body.len(),
+            "identity": "dump-a",
+        });
+        std::fs::write(
+            dir.path().join(DUMP_META_FILE),
+            serde_json::to_string(&meta).unwrap(),
+        )
+        .unwrap();
+        let url = format!("{DUMP_BASE_URL}/{DUMP_LATEST_FILE}");
+        let http = FakeHttpClient::new()
+            .with_bytes(&url, 200, vec![b'x'; body.len()])
+            .with_stream_identity(&url, "dump-a");
+        let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf()));
+        let (path, date) = dump.ensure_dump("2026-12-20").unwrap();
+        assert_eq!(date, "2026-12-19");
+        assert_eq!(std::fs::read(&path).unwrap(), body);
+    }
+
+    #[test]
+    fn probe_decision_preserves_resume_of_changed_dump() {
+        // The steady state: a complete previous cache plus a
+        // partial recorded under the new dump's identity resumes
+        // (no probe); a partial of the previous dump, an
+        // unrecorded partial, or no partial probes first.
+        let previous = DumpMeta {
+            date: "2026-12-19".to_string(),
+            size: 100,
+            identity: Some("dump-a".to_string()),
+        };
+        let probe = |offset, recorded: Option<&str>| {
+            probe_identity_first(
+                Some(&previous),
+                "2026-12-20",
+                Some(100),
+                offset,
+                &recorded.map(str::to_string),
+            )
+        };
+        assert!(probe(0, None));
+        assert!(probe(50, None));
+        assert!(probe(50, Some("dump-a")));
+        assert!(!probe(50, Some("dump-b")));
+        assert!(!probe_identity_first(
+            Some(&previous),
+            "2026-12-20",
+            Some(99),
+            0,
+            &None
+        ));
+        assert!(!probe_identity_first(
+            Some(&previous),
+            "2026-12-19",
+            Some(100),
+            0,
+            &None
+        ));
+        assert!(!probe_identity_first(
+            None,
+            "2026-12-20",
+            Some(100),
+            0,
+            &None
+        ));
+    }
+
+    #[test]
+    fn range_416_flap_back_serves_previous_cache() {
+        // A partial of a larger new dump, then the CDN serves
+        // the previous dump again: the Range resume draws a
+        // 416, and the unranged re-probe serves the complete
+        // previous cache instead of failing the lookup.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let body = compress(&fixture_sql());
+        std::fs::write(dir.path().join(DUMP_FILE), &body).unwrap();
+        std::fs::write(
+            dir.path().join(DUMP_PART_FILE),
+            vec![b'y'; body.len() + 100],
+        )
+        .unwrap();
+        let part_meta = serde_json::json!({ "identity": "dump-b" });
+        std::fs::write(
+            dir.path().join(DUMP_PART_META_FILE),
+            serde_json::to_string(&part_meta).unwrap(),
+        )
+        .unwrap();
+        let meta = serde_json::json!({
+            "date": "2026-12-19",
+            "size": body.len(),
+            "identity": "dump-a",
+        });
+        std::fs::write(
+            dir.path().join(DUMP_META_FILE),
+            serde_json::to_string(&meta).unwrap(),
+        )
+        .unwrap();
+        let url = format!("{DUMP_BASE_URL}/{DUMP_LATEST_FILE}");
+        let http = FakeHttpClient::new()
+            .with_bytes(&url, 200, vec![b'x'; body.len()])
+            .with_stream_identity(&url, "dump-a");
+        let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf()));
+        let (path, date) = dump.ensure_dump("2026-12-20").unwrap();
+        assert_eq!(date, "2026-12-19");
+        assert_eq!(std::fs::read(&path).unwrap(), body);
+        assert!(!dir.path().join(DUMP_PART_FILE).exists());
+    }
+
+    #[test]
     fn scan_rejects_decompressed_past_the_bound() {
         // The whole decompressed stream is bounded, not only
         // the tail after the terminator: pre-header lines and
@@ -1312,7 +1890,10 @@ mod tests {
         let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf()));
         assert!(dump.lookup("tmux").is_err());
         assert!(!dir.path().join(DUMP_FILE).exists());
-        assert!(!dir.path().join(DUMP_META_FILE).exists());
+        // The meta stays: its identity record keeps a
+        // re-download during publication lag stamped as the
+        // previous generation.
+        assert!(dir.path().join(DUMP_META_FILE).exists());
         assert_eq!(dump.lookup("tmux").unwrap().unwrap().version, "3.8a");
         assert_eq!(http.gets().len(), 1);
     }
@@ -1353,8 +1934,9 @@ mod tests {
         // download with unknown total, disk corruption) was trusted
         // by ensure_dump and failed every fallback lookup for the
         // rest of the day, with no re-download ever attempted. A
-        // read/zstd scan failure drops the file and its meta, so
-        // the next lookup re-downloads.
+        // read/zstd scan failure drops the file (the meta and
+        // its identity record stay), so the next lookup
+        // re-downloads.
         let dir = crate::test_support::test_tempdir().unwrap();
         let garbage = vec![0x7fu8; 64];
         std::fs::write(dir.path().join(DUMP_FILE), &garbage).unwrap();
@@ -1371,10 +1953,13 @@ mod tests {
         let http = FakeHttpClient::new().with_bytes(&url, 200, compress(&fixture_sql()));
         let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf()));
         assert!(dump.lookup("tmux").is_err());
-        // The corrupt file and its meta are gone: the next lookup
+        // The corrupt file is gone: the next lookup
         // re-downloads instead of re-scanning the same broken file.
         assert!(!dir.path().join(DUMP_FILE).exists());
-        assert!(!dir.path().join(DUMP_META_FILE).exists());
+        // The meta stays: its identity record keeps a
+        // re-download during publication lag stamped as the
+        // previous generation.
+        assert!(dir.path().join(DUMP_META_FILE).exists());
         assert_eq!(dump.lookup("tmux").unwrap().unwrap().version, "3.8a");
         assert_eq!(http.gets().len(), 1);
     }
