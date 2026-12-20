@@ -1163,8 +1163,11 @@ impl<'a> GitHubSource<'a> {
         // uncomputed on that path.
         let shares = PageShares::new(MAX_POLL_PAGES, repo_count);
         let mut pending: Vec<PendingPull> = Vec::new();
-        // Every unique pull is kept, so a repeat is always a
-        // copy already kept (see `RowDedup::observe_kept_row`).
+        // A repeat truncates even when the repeat is the
+        // closed copy admission filters: the dedup observe
+        // runs before admission, and only an admitted row is
+        // marked kept, so a filtered first copy never poisons
+        // a valid later one.
         let mut dedup: RowDedup<(String, String, u64)> = RowDedup::new();
         let mut pages: u32 = 0;
         let mut scoped_index: u32 = 0;
@@ -1232,17 +1235,36 @@ impl<'a> GitHubSource<'a> {
                 ledger.note_skipped_row(skipped_row);
                 let exhausted = raw_rows < page_size as usize;
                 for pull in pulls {
+                    // A zero number names no pull: unkeyable,
+                    // dropped before the dedup so it never
+                    // consumes a foreign-limit slot.
+                    if ledger.drop_unkeyable(pull.number == 0) {
+                        continue;
+                    }
+                    // A repeated row (the offset windows shifted
+                    // mid-poll, or a repo listed twice) reports
+                    // truncated: the raw count no longer proves
+                    // complete enumeration, and a complete poll
+                    // would sweep the rows never seen. Observed
+                    // before admission, so a closed duplicate of
+                    // a kept pull still truncates instead of
+                    // escaping through the filtered drop; a copy
+                    // already kept is dropped before counting,
+                    // and a filtered first copy never poisons a
+                    // valid later one.
+                    let seen_key = (seen_owner.clone(), seen_name.clone(), pull.number);
+                    if dedup.observe(&seen_key, &mut ledger.truncated) == RowVerdict::DropKeptRepeat
+                    {
+                        continue;
+                    }
                     // Admission backstop: the list asks for open
                     // pulls, but the answer is not trusted. A
                     // closed row is filtered; an empty or unknown
-                    // state is never rewritten to open, and a
-                    // zero number names no pull — both are
-                    // unkeyable and report truncated. Before the
-                    // dedup and the count, so a dropped row
-                    // neither poisons a later valid copy nor
-                    // consumes a foreign-limit slot.
+                    // state is never rewritten to open — it is
+                    // unkeyable and reports truncated. Before
+                    // counting or marking kept.
                     if !ledger.admit(row_admission(
-                        pull.number > 0,
+                        true,
                         match pull.state.as_str() {
                             "open" => Some(true),
                             "closed" => Some(false),
@@ -1251,20 +1273,7 @@ impl<'a> GitHubSource<'a> {
                     )) {
                         continue;
                     }
-                    // A repeated row (the offset windows shifted
-                    // mid-poll, or a repo listed twice) reports
-                    // truncated: the raw count no longer proves
-                    // complete enumeration, and a complete poll
-                    // would sweep the rows never seen. A copy
-                    // already kept is dropped before counting, so
-                    // it neither duplicates the item nor inflates
-                    // the foreign count.
-                    let seen_key = (seen_owner.clone(), seen_name.clone(), pull.number);
-                    if dedup.observe_kept_row(seen_key, &mut ledger.truncated)
-                        == RowVerdict::DropKeptRepeat
-                    {
-                        continue;
-                    }
+                    dedup.mark_kept(seen_key);
                     ledger.count_row(pull.user.as_ref().is_some_and(|user| {
                         is_own_item(ForgeKind::GitHub, identity.as_deref(), user.login.as_str())
                     }));
@@ -2124,6 +2133,26 @@ mod tests {
         let page = source.poll_listing(&PollScope::default()).unwrap();
         assert_eq!(page.items.len(), 1);
         assert_eq!(page.items[0].status, "open");
+        assert!(page.truncated);
+    }
+
+    #[test]
+    fn poll_closed_duplicate_of_kept_pull_truncates() {
+        // A repeated row reports truncated even when the repeat
+        // is the closed copy: admission must not let a duplicate
+        // escape the dedup observe, or the raw count would
+        // claim a complete enumeration it never proved.
+        let body = r#"[
+            {"number": 12, "title": "open", "state": "open", "user": {"login": "alice"}, "assignees": [], "requested_reviewers": [], "requested_teams": []},
+            {"number": 12, "title": "closed copy", "state": "closed", "user": {"login": "alice"}, "assignees": [], "requested_reviewers": [], "requested_teams": []}
+        ]"#;
+        let http = FakeHttpClient::new().with(&user_url(), user_json()).with(
+            &pulls_url("geckonia", "freshcrab", GITHUB_MAX_PER_PAGE),
+            body,
+        );
+        let source = new_source(&http, &["geckonia/freshcrab".to_string()]);
+        let page = source.poll_listing(&PollScope::default()).unwrap();
+        assert_eq!(page.items.len(), 1);
         assert!(page.truncated);
     }
 

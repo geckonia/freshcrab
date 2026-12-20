@@ -25,7 +25,9 @@
 //!
 //! The item status is the machine spelling `open`: Redmine status
 //! names are workflow-defined per instance, so the name cannot
-//! say whether an issue is open — the `closed_on` backstop does.
+//! say whether an issue is open — the `closed_on` backstop does:
+//! absent is open, a valid timestamp is closed, and an empty or
+//! unparsable value is unknown and reports truncated.
 //! The author is the numeric user id, the stable identity; the
 //! display name is display-only and is not carried.
 
@@ -377,13 +379,30 @@ impl ForgeSource for RedmineSource<'_> {
                     // it must not admit a closed issue — the
                     // check reads `closed_on`, never the status
                     // name, which is workflow-defined per
-                    // instance. Dropped before counting, so a
-                    // dropped issue never consumes a limit slot.
-                    if issue
-                        .closed_on
-                        .as_deref()
-                        .is_some_and(|closed| !closed.is_empty())
-                    {
+                    // instance. A valid timestamp filters
+                    // silently; an empty or unparsable value
+                    // cannot prove the issue open or closed, so
+                    // it drops unkeyable and reports truncated
+                    // instead of admitting it as open. After the
+                    // assignee filter, so another assignee's
+                    // unknown-state issue never truncates this
+                    // poll. Dropped before counting either way.
+                    if !ledger.admit(row_admission(
+                        true,
+                        match issue.closed_on.as_deref() {
+                            None => Some(true),
+                            Some(closed)
+                                if time::OffsetDateTime::parse(
+                                    closed,
+                                    &time::format_description::well_known::Rfc3339,
+                                )
+                                .is_ok() =>
+                            {
+                                Some(false)
+                            }
+                            Some(_) => None,
+                        },
+                    )) {
                         continue;
                     }
                     // Dedup marks only rows that pass every
@@ -812,6 +831,34 @@ mod tests {
         assert!(!poll.truncated);
         assert_eq!(poll.items.len(), 1);
         assert_eq!(poll.items[0].handle, "redmine:redmine:101");
+    }
+
+    #[test]
+    fn poll_admission_unknown_closed_on_truncates_valid_closed_filters() {
+        // A valid closed_on timestamp is filtered silently, but
+        // an empty or unparsable closed_on cannot prove the
+        // issue open or closed: it drops unkeyable and the poll
+        // reports truncated instead of admitting it as open or
+        // sweeping it as closed.
+        let http = FakeHttpClient::new().with_header(
+            &search_url(base_url(), 7, POLL_LIMIT, 0),
+            API_KEY_HEADER,
+            "redmine-key-9",
+            &page(
+                vec![
+                    issue(101, "Factory", Some(7), None),
+                    issue(102, "Factory", Some(7), Some("2026-01-03T00:00:00Z")),
+                    issue(103, "Factory", Some(7), Some("")),
+                    issue(104, "Factory", Some(7), Some("not-a-date")),
+                ],
+                4,
+            ),
+        );
+        let source = RedmineSource::new(&http, "redmine", base_url(), &[7], api_key());
+        let poll = source.poll(&PollScope::default()).unwrap();
+        assert_eq!(poll.items.len(), 1);
+        assert_eq!(poll.items[0].handle, "redmine:redmine:101");
+        assert!(poll.truncated);
     }
 
     #[test]

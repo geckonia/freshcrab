@@ -55,6 +55,12 @@ pub(crate) const API_KEY_ENV: &str = "BUGZILLA_API_KEY";
 /// status backstop all read this constant, never a second copy.
 pub(crate) const OPEN_STATUSES: &str = "UNCONFIRMED,CONFIRMED,IN_PROGRESS,REOPENED";
 
+/// The closed Bugzilla statuses: a bug in one is provably
+/// outside the open set and filters silently. A status in
+/// neither set is unknown — the poll cannot prove the bug
+/// absent, so it reports truncated instead of sweeping.
+const CLOSED_STATUSES: &str = "RESOLVED,VERIFIED,CLOSED";
+
 /// True when `status` is one of the pinned open Bugzilla statuses:
 /// the ingest's open mapping for a bug, reading the one shared
 /// `OPEN_STATUSES` constant.
@@ -412,10 +418,26 @@ impl ForgeSource for BugwardenSource<'_> {
                 // the set, but a server that ignored it must not
                 // admit a resolved bug — the check reads the one
                 // shared `OPEN_STATUSES` constant, mirroring the
-                // assignee backstop above. Dropped before
-                // counting, so a dropped bug never consumes a
-                // limit slot.
-                if !is_open_status(&bug.status) {
+                // assignee backstop above. A known closed status
+                // filters silently; an empty or unknown status
+                // cannot prove the bug absent, so it drops
+                // unkeyable and reports truncated. After the
+                // assignee filter, so another assignee's
+                // unknown-state bug never truncates this poll.
+                // Dropped before counting either way.
+                if !ledger.admit(row_admission(
+                    true,
+                    if is_open_status(&bug.status) {
+                        Some(true)
+                    } else if CLOSED_STATUSES
+                        .split(',')
+                        .any(|closed| closed == bug.status)
+                    {
+                        Some(false)
+                    } else {
+                        None
+                    },
+                )) {
                     continue;
                 }
                 dedup.mark_kept(bug.id);
@@ -1028,6 +1050,27 @@ mod tests {
         assert_eq!(page.items.len(), 2);
         assert_eq!(page.items[0].handle, "bugzilla:bugzilla.opensuse.org:1");
         assert_eq!(page.items[1].handle, "bugzilla:bugzilla.opensuse.org:5");
+    }
+
+    #[test]
+    fn poll_admission_unknown_status_truncates_known_closed_filters() {
+        // A known closed status is filtered silently, but an
+        // empty or unknown status cannot prove the bug absent:
+        // it drops unkeyable and the poll reports truncated
+        // instead of sweeping the record on a complete claim.
+        let search = "foo";
+        let body = r#"{"bugs": [
+            {"id": 1, "summary": "open", "status": "CONFIRMED", "creator": "a", "assigned_to": "alice@example.com", "product": "p", "component": "c"},
+            {"id": 2, "summary": "resolved", "status": "RESOLVED", "creator": "a", "assigned_to": "alice@example.com", "product": "p", "component": "c"},
+            {"id": 3, "summary": "unknown", "status": "ASSIGNED", "creator": "a", "assigned_to": "alice@example.com", "product": "p", "component": "c"},
+            {"id": 4, "summary": "stateless", "creator": "a", "assigned_to": "alice@example.com", "product": "p", "component": "c"}
+        ]}"#;
+        let http =
+            FakeHttpClient::new().with(&search_url(search, &assignees(), POLL_LIMIT + 1), body);
+        let source = BugwardenSource::new(&http, search, &assignees(), None);
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert!(page.truncated);
     }
 
     #[test]

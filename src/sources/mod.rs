@@ -1151,18 +1151,6 @@ impl<K: Eq + Hash> RowDedup<K> {
         RowVerdict::Proceed
     }
 
-    /// Observe one row from a source that keeps every fresh
-    /// row (no filter runs after the dedup): a repeat is
-    /// always a copy already kept, so one set suffices.
-    pub(crate) fn observe_kept_row(&mut self, key: K, truncated: &mut bool) -> RowVerdict {
-        if self.kept.insert(key) {
-            RowVerdict::Proceed
-        } else {
-            *truncated = true;
-            RowVerdict::DropKeptRepeat
-        }
-    }
-
     /// Observe one raw row within one leg of a multi-leg poll
     /// (Redmine's assignee legs): a repeat within the leg
     /// truncates, but never drops by itself — the kept set is
@@ -1691,22 +1679,6 @@ mod tests {
         );
         assert!(dedup.is_kept(&7));
         assert!(!dedup.is_kept(&8));
-    }
-
-    #[test]
-    fn row_dedup_kept_row_repeat_always_drops() {
-        let mut dedup: RowDedup<u64> = RowDedup::new();
-        let mut truncated = false;
-        assert_eq!(
-            dedup.observe_kept_row(7, &mut truncated),
-            RowVerdict::Proceed
-        );
-        assert!(!truncated);
-        assert_eq!(
-            dedup.observe_kept_row(7, &mut truncated),
-            RowVerdict::DropKeptRepeat
-        );
-        assert!(truncated);
     }
 
     #[test]
