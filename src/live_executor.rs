@@ -3044,7 +3044,11 @@ mod tests {
         assert!(err.contains("symlink"), "{err}");
     }
 
+    // Non-UTF8 filenames cannot exist on macOS: APFS rejects
+    // them with EILSEQ, so the canonical-target case only runs
+    // where such names exist (Linux CI).
     #[test]
+    #[cfg(target_os = "linux")]
     fn credential_file_mounts_non_utf8_canonical_target_fails_closed() {
         // The named path is UTF-8 and its final component is no
         // symlink, but an intermediate parent link canonicalizes
