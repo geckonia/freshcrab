@@ -10,6 +10,11 @@
 //! canned POST must match the URL geectl posts to, or the fake
 //! answers nothing and the live tests fail on a missing response.
 
+// Uses the test doubles: packaging strips the path-only self
+// dev-dependency that enables test-support in the workspace,
+// so packaged runs need cargo test --features test-support.
+#![cfg(feature = "test-support")]
+
 use freshcrab::http::FakeHttpClient;
 use geectl::auth::Credentials;
 use geectl::error::ErrorKind;

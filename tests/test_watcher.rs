@@ -1,6 +1,11 @@
 //! Integration tests for the watcher, using canned fixtures (no live
 //! network). The fixtures live in tests/fixtures/.
 
+// Uses the test doubles: packaging strips the path-only self
+// dev-dependency that enables test-support in the workspace,
+// so packaged runs need cargo test --features test-support.
+#![cfg(feature = "test-support")]
+
 use freshcrab::dry_run::DryRun;
 use freshcrab::factory::FactoryClient;
 use freshcrab::http::FakeHttpClient;

@@ -4,6 +4,11 @@
 //! during parsing, before any config is read, so the tests need no
 //! fixtures.
 
+// Uses the test doubles: packaging strips the path-only self
+// dev-dependency that enables test-support in the workspace,
+// so packaged runs need cargo test --features test-support.
+#![cfg(feature = "test-support")]
+
 use std::process::{Command, Stdio};
 
 /// The empty home the spawned binary sees: one directory per test

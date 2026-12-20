@@ -1725,7 +1725,7 @@ fn sweep_stale_test_tmp_at(
 /// On any unexpected error, assume alive: the sweep then only
 /// reaps a subdir by pid when the pid is gone. The 7-day age rule
 /// can still reap one whose pid answers (a recycled pid).
-#[cfg(unix)]
+#[cfg(all(unix, feature = "test-support"))]
 fn pid_is_alive(pid: u32) -> bool {
     let Ok(pid) = i32::try_from(pid) else {
         return true;
@@ -1739,6 +1739,16 @@ fn pid_is_alive(pid: u32) -> bool {
         Ok(()) => true,
         Err(e) => std::io::Error::from(e).raw_os_error() != Some(libc::ESRCH),
     }
+}
+
+/// Without test-support (a packaged unit-test build, where the
+/// path-only self dev-dependency was stripped) rustix/process
+/// is unavailable: assume alive, so the sweep never reaps a
+/// pid directory on a probe it could not run. The age rule
+/// still reaps.
+#[cfg(all(unix, not(feature = "test-support")))]
+fn pid_is_alive(_pid: u32) -> bool {
+    true
 }
 
 /// The cargo target dir for this checkout: `CARGO_TARGET_DIR` when
@@ -4573,7 +4583,7 @@ mod tests {
     /// name. Unix only: pid liveness is a Unix probe, so anywhere
     /// else every pid reads alive and nothing is reaped by pid.
     #[test]
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "test-support"))]
     fn sweep_reaps_dead_and_recycled_pid_subdirs_and_keeps_live_ones() {
         let dir = super::test_tempdir().unwrap();
         let root = dir.path();
@@ -5002,7 +5012,7 @@ mod tests {
     /// add fifty seconds to first use in each new test binary.
     /// One eligible stale sibling is still reaped in the same pass.
     #[test]
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "test-support"))]
     fn sweep_skips_many_held_locks_without_waiting() {
         let dir = super::test_tempdir().unwrap();
         let root = dir.path();

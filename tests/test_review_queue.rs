@@ -1,6 +1,11 @@
 //! Integration tests for the review queue: discovery end to end
 //! against a fake pull-request source, persistence, dry-run.
 
+// Uses the test doubles: packaging strips the path-only self
+// dev-dependency that enables test-support in the workspace,
+// so packaged runs need cargo test --features test-support.
+#![cfg(feature = "test-support")]
+
 use freshcrab::config::Config;
 use freshcrab::dry_run::DryRun;
 use freshcrab::queue::{Queue, QueueEntry, UpdateKind};

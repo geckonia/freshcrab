@@ -258,7 +258,11 @@ fn main() {
     }
 }
 
-#[cfg(test)]
+// The bin tests build against the library test doubles, so
+// they need test-support (enabled in the workspace by the
+// self dev-dependency; packaged runs pass --features
+// test-support, as packaging strips that dev-dependency).
+#[cfg(all(test, feature = "test-support"))]
 mod tests {
     use super::*;
     use std::collections::HashSet;
