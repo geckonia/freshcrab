@@ -57,6 +57,16 @@ jobs:
       # suite.
       - name: Run the tool-pin check tests
         run: python3 scripts/check-tool-pins-test.py
+      # The licence-allowlist mirror check is Python, not Rust:
+      # its tests and the check itself run here too - before the
+      # toolchain install - so deny.toml / dependency-review
+      # allowlist drift fails fast instead of after the Rust suite.
+      # test.yml also runs on pushes to main, which the PR-only
+      # dependency-review workflow does not cover.
+      - name: Run the licence allowlist check tests
+        run: python3 scripts/check-license-allowlist-test.py
+      - name: Check the licence allowlist mirrors deny.toml
+        run: python3 scripts/check-license-allowlist.py
       - uses: geckonia/shared-ci-actions/rust-checks@e2db4ab61373c63756fc66fa072197470f514301 # v2.0.0
         with:
           toolchain: stable
