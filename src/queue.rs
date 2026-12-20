@@ -5023,6 +5023,24 @@ impl Queue {
             .find(|e| e.matches_identity(package, instance))
     }
 
+    /// Return the entry a decide selector resolved to, or None:
+    /// a named instance selects that (package, instance) entry;
+    /// an omitted instance selects the package's one entry and
+    /// resolves to None when several instances carry it, never
+    /// guessing the first — the same resolution
+    /// `decidable_entry` records on, read back for the outcome
+    /// label after a successful decide.
+    pub fn find_decided(&self, package: &str, instance: Option<&str>) -> Option<&QueueEntry> {
+        match instance {
+            Some(instance) => self.find_for(package, instance),
+            None => {
+                let mut matches = self.entries.iter().filter(|e| e.package == package);
+                let entry = matches.next()?;
+                matches.next().is_none().then_some(entry)
+            }
+        }
+    }
+
     /// True when a task for `package` is already pending or running.
     /// Checks every entry, not just the first: once a non-pending
     /// entry (blocked / done) exists for a package, `find` would return
@@ -8627,8 +8645,12 @@ impl Queue {
         dry_run: &DryRun,
     ) -> Result<Option<bool>, QueueError> {
         // A named instance binds the fallback too: only that
-        // instance's record answers, never another instance's
-        // forward with a colliding fingerprint.
+        // instance's record answers. An omitted instance is
+        // not a guess either: the testing-forward key binds
+        // the instance and the reference, so held forwards on
+        // different instances never answer the same
+        // fingerprint — the fingerprint itself names the
+        // instance it answers.
         let Some(i) = self.reviews.iter().position(|record| {
             instance.is_none_or(|instance| record.instance == instance)
                 && record.answers_forward_decision(package, &decision.fingerprint)
@@ -15673,6 +15695,60 @@ mod tests {
         assert!(
             !q.record_handoff_decision_for("foo", Some("default"), decision(), &live())
                 .unwrap()
+        );
+        assert!(q.reviews()[0].testing_review_approved());
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn record_handoff_decision_omitted_instance_forward_fingerprint_binds_instance() {
+        // Two held forwards for one package on different
+        // instances never share a decision fingerprint: the
+        // testing-forward key binds the instance (and the
+        // reference), so a package-only decide cannot be
+        // ambiguous between them — each fingerprint answers
+        // only its own instance's forward, and the omitted
+        // selector records on the instance the fingerprint
+        // names, never the first record.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        let first = held_forward_record();
+        let mut second = first.clone();
+        second.instance = "other".to_string();
+        q.reviews_mut().push(first);
+        q.reviews_mut().push(second);
+        let first_fingerprint = q.reviews()[0]
+            .testing_review_fingerprint()
+            .expect("held with a snapshot");
+        let second_fingerprint = q.reviews()[1]
+            .testing_review_fingerprint()
+            .expect("held with a snapshot");
+        assert_ne!(first_fingerprint, second_fingerprint);
+        assert!(!q.reviews()[0].answers_forward_decision("foo", &second_fingerprint));
+        assert!(!q.reviews()[1].answers_forward_decision("foo", &first_fingerprint));
+        // The omitted selector with the second instance's
+        // fingerprint records on the second record only.
+        assert!(
+            !q.record_handoff_decision_for(
+                "foo",
+                None,
+                HandoffDecision::new(&second_fingerprint, "approve", "tom", None, None),
+                &live(),
+            )
+            .unwrap()
+        );
+        assert!(!q.reviews()[0].testing_review_approved());
+        assert!(q.reviews()[1].testing_review_approved());
+        // Naming the first instance still selects it.
+        assert!(
+            !q.record_handoff_decision_for(
+                "foo",
+                Some("default"),
+                HandoffDecision::new(&first_fingerprint, "approve", "tom", None, None),
+                &live(),
+            )
+            .unwrap()
         );
         assert!(q.reviews()[0].testing_review_approved());
         drop(q);
