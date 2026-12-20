@@ -391,18 +391,54 @@ pub(crate) fn collect_spec_macros(
 /// value expands. With `preserve_version`, `%{version}` is
 /// left as written: the Source0 reader reads the tag scheme
 /// from it, while the `Version:` reader expands it like any
-/// other macro.
+/// other macro. The output of every pass is bounded
+/// (`MAX_EXPANDED_SPEC_VALUE_BYTES`): repeated macro
+/// references multiply on each pass, so a value that would
+/// grow past the budget stays unresolved — the input is
+/// returned as written, macro and all, and the caller fails
+/// closed on it instead of allocating the product.
 pub(crate) fn expand_spec_macros(
     value: &str,
     defs: &std::collections::HashMap<String, Option<String>>,
     preserve_version: bool,
 ) -> String {
+    expand_spec_macros_bounded(value, defs, preserve_version, MAX_EXPANDED_SPEC_VALUE_BYTES)
+}
+
+/// The most bytes one macro-expanded spec value may carry.
+/// The values expanded here are a `Version:`, a `Name:`, a
+/// `URL:`, and a `Source0:` — all far under this in a real
+/// spec; the budget exists so repeated macro references
+/// cannot multiply the allocation on every pass.
+const MAX_EXPANDED_SPEC_VALUE_BYTES: usize = 64 * 1024;
+
+/// `expand_spec_macros` with its output budget stated: every
+/// append is checked against `max_bytes` before the buffer
+/// grows, and a pass that would exceed it returns the input
+/// unresolved instead of the partial expansion.
+fn expand_spec_macros_bounded(
+    value: &str,
+    defs: &std::collections::HashMap<String, Option<String>>,
+    preserve_version: bool,
+    max_bytes: usize,
+) -> String {
+    // Append `chunk` only while the output stays within the
+    // budget; false means the expansion is over budget and
+    // the caller returns the input unresolved.
+    fn append(out: &mut Vec<u8>, chunk: &[u8], max_bytes: usize) -> bool {
+        if chunk.len() > max_bytes.saturating_sub(out.len()) {
+            return false;
+        }
+        out.extend_from_slice(chunk);
+        true
+    }
     // Byte-wise: the output is built from slices of the (valid UTF-8)
     // input and definition values, so it stays valid UTF-8 without
     // ever decoding a character.
+    let original = value;
     let mut value = value.to_string();
     for _ in 0..5 {
-        let mut out: Vec<u8> = Vec::with_capacity(value.len());
+        let mut out: Vec<u8> = Vec::with_capacity(value.len().min(max_bytes));
         let bytes = value.as_bytes();
         let mut i = 0;
         let mut changed = false;
@@ -414,7 +450,9 @@ pub(crate) fn expand_spec_macros(
                 // the collapse produces (or one another macro's
                 // expansion in the same pass sits next to) stays
                 // literal.
-                out.extend_from_slice(b"%%");
+                if !append(&mut out, b"%%", max_bytes) {
+                    return original.to_string();
+                }
                 i += 2;
             } else if bytes[i] == b'%' && i + 1 < bytes.len() {
                 // `%{?name}`, `%{?name:value}`, `%{!?name:value}`,
@@ -426,7 +464,9 @@ pub(crate) fn expand_spec_macros(
                 // instead of reading a wrong-but-plausible value.
                 let (name, conditional, end) = if bytes[i + 1] == b'{' {
                     let Some(close) = value[i + 2..].find('}') else {
-                        out.push(b'%');
+                        if !append(&mut out, b"%", max_bytes) {
+                            return original.to_string();
+                        }
                         i += 1;
                         continue;
                     };
@@ -452,7 +492,9 @@ pub(crate) fn expand_spec_macros(
                         .as_deref()
                         .is_none_or(|text| !text.contains('%') && !text.contains('{'));
                     if !valid_name || !valid_value || (negated && conditional_value.is_none()) {
-                        out.extend_from_slice(&value.as_bytes()[i..end]);
+                        if !append(&mut out, &value.as_bytes()[i..end], max_bytes) {
+                            return original.to_string();
+                        }
                         i = end;
                         continue;
                     }
@@ -469,14 +511,18 @@ pub(crate) fn expand_spec_macros(
                         .map(char::len_utf8)
                         .sum::<usize>();
                     if len == 0 {
-                        out.push(b'%');
+                        if !append(&mut out, b"%", max_bytes) {
+                            return original.to_string();
+                        }
                         i += 1;
                         continue;
                     }
                     (rest[..len].to_string(), None, i + 1 + len)
                 };
                 if preserve_version && name == "version" {
-                    out.extend_from_slice(&value.as_bytes()[i..end]);
+                    if !append(&mut out, &value.as_bytes()[i..end], max_bytes) {
+                        return original.to_string();
+                    }
                     i = end;
                     continue;
                 }
@@ -486,14 +532,18 @@ pub(crate) fn expand_spec_macros(
                     // plain forms the definition itself — unless
                     // rpm evaluates it, which stays literal.
                     (Some(Some(_)), Some((false, Some(text)))) => {
-                        out.extend_from_slice(text.as_bytes());
+                        if !append(&mut out, text.as_bytes(), max_bytes) {
+                            return original.to_string();
+                        }
                         changed = true;
                     }
                     (Some(Some(_)), Some((true, Some(_)))) => {
                         changed = true;
                     }
                     (Some(Some(def)), _) if !def.contains("%(") && !def.contains("%{lua") => {
-                        out.extend_from_slice(def.as_bytes());
+                        if !append(&mut out, def.as_bytes(), max_bytes) {
+                            return original.to_string();
+                        }
                         changed = true;
                     }
                     // Undefined: the conditional forms expand
@@ -506,19 +556,25 @@ pub(crate) fn expand_spec_macros(
                         changed = true;
                     }
                     (None, Some((true, Some(text)))) => {
-                        out.extend_from_slice(text.as_bytes());
+                        if !append(&mut out, text.as_bytes(), max_bytes) {
+                            return original.to_string();
+                        }
                         changed = true;
                     }
                     _ => {
                         // Ambiguous or guarded definition, an
                         // undefined plain macro, or a definition
                         // rpm evaluates: leave the use literal.
-                        out.extend_from_slice(&value.as_bytes()[i..end]);
+                        if !append(&mut out, &value.as_bytes()[i..end], max_bytes) {
+                            return original.to_string();
+                        }
                     }
                 }
                 i = end;
             } else {
-                out.push(bytes[i]);
+                if !append(&mut out, &bytes[i..i + 1], max_bytes) {
+                    return original.to_string();
+                }
                 i += 1;
             }
         }
@@ -843,6 +899,48 @@ mod tests {
         assert_eq!(
             spec_version_macro_value("%DEFINE Version 1.2").as_deref(),
             Some("1.2")
+        );
+    }
+
+    #[test]
+    fn spec_version_macro_expansion_is_bounded() {
+        // Repeated macro references multiply on every pass:
+        // each level names the previous eight times, so the
+        // five passes turn `%{l4}` into 8^4 copies of a
+        // 64-byte value. Past the expansion budget the value
+        // stays unresolved and reads as no version, instead
+        // of allocating the product.
+        let leaf = "1".repeat(64);
+        let spec = format!(
+            "%define l0 {leaf}\n%define l1 %{{l0}}%{{l0}}%{{l0}}%{{l0}}%{{l0}}%{{l0}}%{{l0}}%{{l0}}\n%define l2 %{{l1}}%{{l1}}%{{l1}}%{{l1}}%{{l1}}%{{l1}}%{{l1}}%{{l1}}\n%define l3 %{{l2}}%{{l2}}%{{l2}}%{{l2}}%{{l2}}%{{l2}}%{{l2}}%{{l2}}\n%define l4 %{{l3}}%{{l3}}%{{l3}}%{{l3}}%{{l3}}%{{l3}}%{{l3}}%{{l3}}\nName: foo\nVersion: %{{l4}}\n"
+        );
+        assert_eq!(parse_spec_version(&spec), None);
+    }
+
+    #[test]
+    fn expand_spec_macros_bounded_returns_unresolved_past_the_budget() {
+        // The budget is checked before the buffer grows: an
+        // expansion that fits exactly expands, one byte past
+        // it returns the input unresolved, and growth on a
+        // later pass is bounded the same way.
+        let mut defs = std::collections::HashMap::new();
+        defs.insert("a".to_string(), Some("12345678".to_string()));
+        defs.insert("b".to_string(), Some("%{a}%{a}".to_string()));
+        assert_eq!(
+            expand_spec_macros_bounded("%{a}", &defs, false, 8),
+            "12345678"
+        );
+        assert_eq!(expand_spec_macros_bounded("%{a}", &defs, false, 7), "%{a}");
+        assert_eq!(
+            expand_spec_macros_bounded("%{b}", &defs, false, 16),
+            "1234567812345678"
+        );
+        assert_eq!(expand_spec_macros_bounded("%{b}", &defs, false, 15), "%{b}");
+        // A literal past the budget is returned as written,
+        // never truncated into a plausible value.
+        assert_eq!(
+            expand_spec_macros_bounded("123456789", &defs, false, 8),
+            "123456789"
         );
     }
 
