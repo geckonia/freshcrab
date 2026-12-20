@@ -346,10 +346,11 @@ pub fn render_dashboard(
     if config.kill_switch {
         out.push_str("<p><mark>Warning</mark> Kill switch is ON &mdash; the daemon is paused (kill_switch in config.yaml).</p>\n");
     } else if panel.config_warning.is_some() {
-        // The config did not load, so the kill-switch state is
-        // unknown (defaults read false): say so where the banner
-        // would be, instead of silently hiding it.
-        out.push_str("<p><mark>Warning</mark> Kill switch state unknown &mdash; config unreadable, showing defaults (kill_switch in config.yaml).</p>\n");
+        // The config did not load: the values shown are the last
+        // good config's and the daemon's live stages are paused
+        // until it loads again. Say so where the kill-switch
+        // banner would be, instead of silently hiding it.
+        out.push_str("<p><mark>Warning</mark> Config unreadable &mdash; showing last good config, live stages paused (kill_switch in config.yaml).</p>\n");
     }
     if tab == "queue" {
         out.push_str(&format!(
