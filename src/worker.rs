@@ -8406,6 +8406,17 @@ mod tests {
         );
     }
 
+    /// The shared fixed timestamp for the collect round-trips:
+    /// `run()` and `collect()` each rebuild the plan, and the
+    /// plan entry is dated at build time, so a clock crossing a
+    /// second between the two builds makes the rebuilt filing
+    /// differ from the attested one in `changes_entry` alone.
+    /// Noon on 2026-12-06 is the branch fixtures' entry instant,
+    /// so the plan entry and the branch entry agree verbatim.
+    fn pin_collect_round_trip_clock() -> crate::observer::PinnedToday {
+        crate::observer::PinnedToday::pin_at((2026, 12, 6))
+    }
+
     fn collect_completion(
         filing: PendingFiling,
         verdict: OcrVerdict,
@@ -8753,6 +8764,7 @@ mod tests {
 
     #[test]
     fn collect_round_trips_a_completed_run() {
+        let _clock = pin_collect_round_trip_clock();
         let mut gateway = gateway_for_leap_foo();
         can_leap_branch_files(&mut gateway);
         let dry = DryRun::new(false);
@@ -8913,6 +8925,7 @@ mod tests {
 
     #[test]
     fn collect_round_trips_a_completed_factory_run() {
+        let _clock = pin_collect_round_trip_clock();
         let gateway = factory_gateway();
         let dry = DryRun::new(false);
         let executor = CompletedExecutor;
@@ -8931,6 +8944,11 @@ mod tests {
         let WorkerOutcome::ReadyToFile { filing, .. } = run_outcome else {
             panic!("expected run() to reach ReadyToFile, got {run_outcome:?}");
         };
+        assert!(
+            filing.changes_entry.contains("Sun Dec 6 12:00:00 UTC 2026"),
+            "the filing carries the shared fixed timestamp: {}",
+            filing.changes_entry
+        );
         let verdict = OcrVerdict::go(
             filing.tree.clone(),
             "ocr-run-1".to_string(),
@@ -8954,6 +8972,7 @@ mod tests {
 
     #[test]
     fn collect_go_with_nits_files() {
+        let _clock = pin_collect_round_trip_clock();
         let mut gateway = gateway_for_foo("1.9", false);
         gateway.source_files = Ok(gate_tree_files_for(
             &changelog_spec("2.0"),
@@ -9007,6 +9026,11 @@ mod tests {
         // it with the verdict attached (the waiver, if one is
         // needed, is the submitter's `ocr_nits_waived` check —
         // collect does not hold a GO for its nits).
+        assert!(
+            filing.changes_entry.contains("Sun Dec 6 12:00:00 UTC 2026"),
+            "the filing carries the shared fixed timestamp: {}",
+            filing.changes_entry
+        );
         let verdict = OcrVerdict::go_with_nits(
             filing.tree.clone(),
             "ocr-run-1".to_string(),
