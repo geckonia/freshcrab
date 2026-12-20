@@ -9685,36 +9685,11 @@ fn header_path(raw: &str, prefix: Option<&str>) -> String {
 /// other section, `None` when the line is not a section header.
 /// Section headers reset the `%changelog` tracking in
 /// `parse_diff`, so a `%description` bullet is not read as a
-/// changelog entry.
+/// changelog entry. The section list is the shared spec
+/// grammar in `crate::version`, the same one the preamble
+/// readers stop at.
 fn section_header(content: &str) -> Option<bool> {
-    let trimmed = content.trim();
-    if !trimmed.starts_with('%') || trimmed.starts_with("%{") {
-        return None;
-    }
-    let name = trimmed[1..].split_whitespace().next().unwrap_or("");
-    match name {
-        "changelog" => Some(true),
-        "description"
-        | "prep"
-        | "build"
-        | "install"
-        | "check"
-        | "files"
-        | "post"
-        | "pre"
-        | "preun"
-        | "postun"
-        | "pretrans"
-        | "posttrans"
-        | "package"
-        | "triggerin"
-        | "triggerun"
-        | "triggerpostun"
-        | "verifyscript"
-        | "clean"
-        | "generate_buildrequires" => Some(false),
-        _ => None,
-    }
+    crate::version::spec_section_header(content)
 }
 
 /// The `Version:` of an added spec line, when the line sets it.
@@ -9757,7 +9732,12 @@ fn is_version_line(content: &str, is_changelog: bool) -> bool {
     if trimmed.is_empty() {
         return true;
     }
-    if trimmed.starts_with("Version:") || trimmed.starts_with("Release:") {
+    // The shared casefolded tag readers, so this half of the
+    // classifier agrees with `is_version_definition` on
+    // `version:` / `release:` tags.
+    if crate::version::spec_version_line(content).is_some()
+        || crate::version::spec_release_line(content).is_some()
+    {
         return true;
     }
     if crate::version::is_spec_version_macro(content) {
@@ -32117,6 +32097,18 @@ mod tests {
         assert!(diff.changelog_changed);
         assert_eq!(diff.new_version.as_deref(), Some("1.1"));
         assert!(diff.cve_ids.is_empty());
+    }
+
+    #[test]
+    fn parse_diff_lowercase_version_and_release_tags_are_a_bump() {
+        // The tag grammar casefolds everywhere: a bump touching
+        // `version:` / `release:` is version-changed and
+        // bump-only, never one without the other.
+        let diff = parse_diff(
+            "diff --git a/foo.spec b/foo.spec\n--- a/foo.spec\n+++ b/foo.spec\n@@ -1,3 +1,3 @@\n Name: foo\n-version: 1.0\n+version: 1.1\n-release: 0\n+release: 1\n",
+        );
+        assert!(diff.version_bump_only);
+        assert_eq!(diff.new_version.as_deref(), Some("1.1"));
     }
 
     #[test]
