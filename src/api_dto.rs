@@ -1034,10 +1034,10 @@ impl ScopeEntryStatusDto {
     }
 }
 
-impl TryFrom<&str> for ScopeEntryStatusDto {
-    type Error = ();
+impl std::str::FromStr for ScopeEntryStatusDto {
+    type Err = ();
 
-    fn try_from(status: &str) -> Result<Self, Self::Error> {
+    fn from_str(status: &str) -> Result<Self, Self::Err> {
         match status {
             "pending" => Ok(Self::Pending),
             "in_progress" => Ok(Self::InProgress),
