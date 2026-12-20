@@ -28,6 +28,42 @@ pub struct Summary {
     omitted: usize,
 }
 
+impl Summary {
+    /// The wire form of this summary. The destructure is
+    /// exhaustive: a new summary field breaks this conversion
+    /// until the DTO carries it.
+    pub fn into_dto(self) -> crate::api_dto::ObsBuildSummaryDto {
+        let Summary {
+            run_id,
+            instance,
+            project,
+            package,
+            unbound_progress,
+            revision,
+            observed_at,
+            counts,
+            age_secs,
+            stale,
+            incomplete,
+            omitted,
+        } = self;
+        crate::api_dto::ObsBuildSummaryDto {
+            run_id,
+            instance,
+            project,
+            package,
+            unbound_progress,
+            revision,
+            observed_at,
+            counts,
+            age_secs,
+            stale,
+            incomplete,
+            omitted,
+        }
+    }
+}
+
 pub fn summary(entry: &QueueEntry, now: u64) -> Option<Summary> {
     let b = Observation::for_entry(entry)?;
     let incomplete = b.incomplete || b.observed_at > now || b.counts == Counts::default();

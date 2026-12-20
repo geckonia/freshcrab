@@ -1,6 +1,6 @@
 use super::{BudgetPanel, encode_query_value, escape_html, format_cycle_time};
+use crate::api_dto::{AttributionRowDto, CoverageMetaDto};
 use crate::observer::{PackageTotal, PackageTotals, TokenAttribution, package_totals};
-use serde::Serialize;
 use std::fmt::Write;
 
 pub(super) const COVERAGE: &str =
@@ -26,7 +26,6 @@ pub(super) struct Query<'a> {
     row_limit: Option<usize>,
 }
 
-#[derive(Serialize)]
 pub(super) struct Meta<'a> {
     status: &'static str,
     has_overflow: bool,
@@ -46,33 +45,54 @@ pub(super) struct Projection<'a> {
     pub meta: Meta<'a>,
 }
 
-// Keep ledger-only fields out of the original /api/budget arrays.
-#[derive(Serialize)]
-pub(super) struct WireRow<'a> {
-    package: &'a str,
-    step: &'a str,
-    model: &'a str,
-    backend: &'a str,
-    input: u64,
-    output: u64,
-    cache_read: u64,
-    cache_write: u64,
-    cost_micros: u64,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    overflow: bool,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    overflow_unknown: bool,
+impl Meta<'_> {
+    /// The wire form of this coverage metadata. The
+    /// destructure is exhaustive: a new metadata field breaks
+    /// this conversion until the DTO carries it.
+    pub(super) fn dto(&self) -> CoverageMetaDto {
+        let Meta {
+            status,
+            has_overflow,
+            has_unknown,
+            page,
+            page_size,
+            rows_paged,
+            packages,
+            overflow_packages,
+            unknown_packages,
+            rows,
+        } = self;
+        CoverageMetaDto {
+            status: status.to_string(),
+            has_overflow: *has_overflow,
+            has_unknown: *has_unknown,
+            page: *page,
+            page_size: *page_size,
+            rows_paged: *rows_paged,
+            packages: *packages,
+            overflow_packages: overflow_packages
+                .iter()
+                .map(|name| name.to_string())
+                .collect(),
+            unknown_packages: unknown_packages
+                .iter()
+                .map(|name| name.to_string())
+                .collect(),
+            rows: *rows,
+        }
+    }
 }
 
 impl Projection<'_> {
-    pub(super) fn wire_rows(&self) -> Vec<WireRow<'_>> {
+    // Keep ledger-only fields out of the original /api/budget arrays.
+    pub(super) fn wire_rows(&self) -> Vec<AttributionRowDto> {
         self.rows
             .iter()
-            .map(|row| WireRow {
-                package: &row.package,
-                step: &row.step,
-                model: &row.model,
-                backend: &row.backend,
+            .map(|row| AttributionRowDto {
+                package: row.package.clone(),
+                step: row.step.clone(),
+                model: row.model.clone(),
+                backend: row.backend.clone(),
                 input: row.input,
                 output: row.output,
                 cache_read: row.cache_read,

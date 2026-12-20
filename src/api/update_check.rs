@@ -1,21 +1,17 @@
 use super::*;
+use crate::api_dto::{UpdateCheckRequest, UpdateCheckResponse};
 use crate::queue::checks::{self, Admission};
 
 pub(super) const PATH: &str = "/api/update-check";
-
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Request {
-    instance: String,
-    target: String,
-    package: String,
-}
 
 fn reply(status: u16, reason: &'static str, id: Option<u64>, message: &str) -> Response {
     Response {
         status,
         reason,
-        ..Response::json(&serde_json::json!({"id": id, "status": message}))
+        ..Response::json(&UpdateCheckResponse {
+            id,
+            status: message.to_string(),
+        })
     }
 }
 
@@ -67,7 +63,7 @@ fn post(
     if !is_json_content_type(request.content_type.as_deref()) {
         return Response::unsupported_media_type(true);
     }
-    let Some(body) = parse_mutation_body::<Request>(&request.body) else {
+    let Some(body) = parse_mutation_body::<UpdateCheckRequest>(&request.body) else {
         return Response::bad_request(true);
     };
     if !request.query.is_empty() || !checks::valid(&body.package) {
@@ -306,6 +302,21 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(&duplicate.body).unwrap()["id"],
             disk.update_checks[0].id
         );
+        // The body update_check.html reads (`id`, `status`)
+        // deserializes into its DTO with no extra keys.
+        let dto: crate::api_dto::UpdateCheckResponse =
+            serde_json::from_str(&duplicate.body).unwrap();
+        assert_eq!(dto.id, Some(disk.update_checks[0].id));
+        assert_eq!(dto.status, "already pending");
+        let value: serde_json::Value = serde_json::from_str(&duplicate.body).unwrap();
+        let mut keys: Vec<&str> = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["id", "status"]);
         assert!(disk.entries().is_empty());
     }
 }

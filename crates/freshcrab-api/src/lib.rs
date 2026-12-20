@@ -530,6 +530,71 @@ mod tests {
         };
         assert_eq!(round_trip(&review_response), review_response);
 
+        let update = UpdateCheckResponse {
+            id: Some(7),
+            status: "queued".to_string(),
+        };
+        assert_eq!(round_trip(&update), update);
+        let refused = UpdateCheckResponse {
+            id: None,
+            status: "Blocked: package outside the configured scope".to_string(),
+        };
+        assert_eq!(
+            serde_json::to_value(&refused).expect("serialize")["id"],
+            serde_json::Value::Null
+        );
+        assert_eq!(round_trip(&refused), refused);
+        let run_control = RunControlResponse { recorded: true };
+        assert_eq!(round_trip(&run_control), run_control);
+        let scope_view = ScopeViewDto {
+            revision: "a".repeat(64),
+            mode: "Explicit list".to_string(),
+            packages: vec!["foo".to_string()],
+            exclusions: Vec::new(),
+            watch_all_packages: false,
+            override_reasons: vec![ScopeOverrideReasonDto {
+                package: "foo".to_string(),
+                reasons: vec!["Skipped: pinned".to_string()],
+            }],
+        };
+        let preview = ScopePreviewDto {
+            before: scope_view.clone(),
+            after: scope_view,
+            edit: ScopeEditDto::AddPackage("bar".to_string()),
+            expands: true,
+            impact: vec![
+                ScopeImpactRowDto::Entry {
+                    package: "bar".to_string(),
+                    instance: String::new(),
+                    status: "pending".to_string(),
+                    pending_filing: false,
+                    before: "out of scope".to_string(),
+                    after: "in scope".to_string(),
+                },
+                ScopeImpactRowDto::Review {
+                    package: "foo".to_string(),
+                    instance: "default".to_string(),
+                    status: "Review record".to_string(),
+                    before: "in scope".to_string(),
+                    after: "out of scope".to_string(),
+                },
+            ],
+            shared_candidates: BTreeSet::new(),
+            confirmation: Some("b".repeat(64)),
+        };
+        assert_eq!(round_trip(&preview), preview);
+        let unconfirmed = ScopePreviewDto {
+            confirmation: None,
+            ..preview
+        };
+        assert!(
+            serde_json::to_value(&unconfirmed)
+                .expect("serialize")
+                .get("confirmation")
+                .is_none()
+        );
+        assert_eq!(round_trip(&unconfirmed), unconfirmed);
+
         let error = ErrorDto {
             error: "bad request".to_string(),
         };
