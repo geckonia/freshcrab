@@ -2108,8 +2108,8 @@ fn scope_bodies_deserialize_into_their_dtos() {
 fn confirmation_id_matches_legacy_value_form_with_nonempty_persisted_impact() {
     use crate::api_dto::{
         FactoryForwardStatusDto, ReviewRecordStatusDto, ScopeEditDto, ScopeEntryImpactRowDto,
-        ScopeForwardImpactRowDto, ScopeImpactKindDto, ScopeImpactRowDto, ScopePreviewDto,
-        ScopeReviewImpactRowDto, ScopeViewDto,
+        ScopeEntryStatusDto, ScopeForwardImpactRowDto, ScopeImpactKindDto, ScopeImpactRowDto,
+        ScopePreviewDto, ScopeReviewImpactRowDto, ScopeViewDto,
     };
     use std::collections::BTreeSet;
     let view = |revision: &str, packages: &[&str]| ScopeViewDto {
@@ -2124,7 +2124,7 @@ fn confirmation_id_matches_legacy_value_form_with_nonempty_persisted_impact() {
         ScopeImpactRowDto::Entry(ScopeEntryImpactRowDto {
             package: "foo".into(),
             instance: "default".into(),
-            status: "pending".into(),
+            status: ScopeEntryStatusDto::Pending,
             pending_filing: true,
             before: "in scope".into(),
             after: "out of scope".into(),
@@ -2197,5 +2197,20 @@ fn confirmation_id_matches_legacy_value_form_with_nonempty_persisted_impact() {
             (rows, persisted_identities, [9u8; 32])
         ),
         expected
+    );
+}
+
+#[test]
+fn preview_refuses_an_impacted_entry_with_an_unknown_status() {
+    // The entry row's status is the typed entry vocabulary:
+    // an impacted entry outside it fails the preview closed
+    // instead of dropping the row from the confirmation.
+    let f = Fixture::new("packages:\n  - foo\n");
+    f.enqueue("foo", "mystery");
+    let current = f.call("", Value::Null, 200);
+    f.call(
+        "/preview",
+        json!({"revision": current["revision"], "edit": {"remove_package": "foo"}}),
+        503,
     );
 }
