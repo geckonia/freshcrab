@@ -1709,11 +1709,18 @@ impl ReviewRecord {
     /// withheld or carries no forward fingerprint — there is
     /// nothing to review. A refusal-only record answers once a
     /// fingerprint arrives; without one it still answers
-    /// nothing. Mirrors `QueueEntry::testing_review_fingerprint`:
+    /// nothing. A terminal record answers nothing either: it
+    /// retains its hold while stored and across a reopening,
+    /// but the submitter files no terminal
+    /// forward, so no decision may approve one into a
+    /// next-cycle filing promise. A decision recorded while
+    /// live stays recorded and answers again if the record
+    /// reopens. Mirrors `QueueEntry::testing_review_fingerprint`:
     /// the same step, the same shape, the forward fingerprint
     /// in place of the tree.
     pub fn testing_review_fingerprint(&self) -> Option<String> {
-        if !self.forward_withheld()
+        if self.status == "terminal"
+            || !self.forward_withheld()
             || (self.testing_mapping_hold && self.forward_package().is_none())
         {
             return None;
@@ -1834,6 +1841,14 @@ impl ReviewRecord {
     /// recorded before the target pin was learned still holds
     /// the forward.
     pub fn testing_review_declined(&self) -> bool {
+        // Like the approval, a refusal is inert while the
+        // record is terminal (see `testing_review_fingerprint`):
+        // the legacy fingerprint path below bypasses that gate,
+        // so the terminal check lives here too. The recorded
+        // decision itself is kept and answers again on reopen.
+        if self.status == "terminal" {
+            return false;
+        }
         let Some(decision) = self.testing_review_decision.as_ref() else {
             return false;
         };
@@ -51494,6 +51509,70 @@ mod tests {
         changed.build.status = "any_failed".to_string();
         record.signal_snapshot = Some(serde_json::to_value(changed).unwrap());
         assert!(!record.testing_review_approved());
+    }
+
+    #[test]
+    fn terminal_held_forward_answers_nothing_until_reopened() {
+        // A terminal record retains its testing hold, but the
+        // submitter files no terminal forward: while terminal
+        // it exposes no testing-review fingerprint, answers no
+        // decision, and a decision recorded while live reads
+        // neither approved nor declined. Reopening restores
+        // the same fingerprint and the recorded decision.
+        let mut record = review_record("obs:123");
+        record.binding = Some(ReviewBinding {
+            source_repository: "home:alice:branches:devel:foo/foo".to_string(),
+            source_commit: Some("abc".to_string()),
+            target_repository: "devel:foo/foo".to_string(),
+            target_commit: Some("def".to_string()),
+        });
+        record.signal_snapshot = Some(serde_json::to_value(base_snapshot()).unwrap());
+        record.ruleset_version = Some("1".to_string());
+        record.testing_held = true;
+        let fingerprint = record
+            .testing_review_fingerprint()
+            .expect("held with a snapshot");
+        assert!(record.answers_forward_decision("foo", &fingerprint));
+        record.testing_review_decision = Some(HandoffDecision::new(
+            &fingerprint,
+            "approve",
+            "tom",
+            None,
+            None,
+        ));
+        assert!(record.testing_review_approved());
+        record.status = "terminal".to_string();
+        assert_eq!(record.testing_review_fingerprint(), None);
+        assert!(!record.answers_forward_decision("foo", &fingerprint));
+        assert!(!record.testing_review_approved());
+        record.testing_review_decision = Some(HandoffDecision::new(
+            &fingerprint,
+            "decline",
+            "tom",
+            None,
+            None,
+        ));
+        assert!(!record.testing_review_declined());
+        record.status = "open".to_string();
+        assert_eq!(
+            record.testing_review_fingerprint().as_deref(),
+            Some(fingerprint.as_str())
+        );
+        assert!(record.answers_forward_decision("foo", &fingerprint));
+        assert!(record.testing_review_declined());
+        // A legacy (pre-destination) refusal bypasses the
+        // fingerprint gate, so the terminal check in
+        // `testing_review_declined` is the only thing making
+        // it inert while terminal.
+        let legacy =
+            HandoffRecord::fingerprint_for(TESTING_REVIEW_STEP, &record.forward_fingerprint());
+        record.testing_review_decision =
+            Some(HandoffDecision::new(&legacy, "decline", "tom", None, None));
+        assert!(record.testing_review_declined());
+        record.status = "terminal".to_string();
+        assert!(!record.testing_review_declined());
+        record.status = "open".to_string();
+        assert!(record.testing_review_declined());
     }
 
     #[test]
