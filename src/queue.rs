@@ -29,7 +29,8 @@ use crate::cli::HEARTBEAT_STEPS;
 use crate::config::{AgentBackend, Priority};
 use crate::discovery::{LegOutcome, UnknownItem};
 use crate::dry_run::DryRun;
-use crate::gates::{GateRecord, GateRun, record_gate_run};
+use crate::gates::record_gate_run;
+pub use crate::gates::{CheckOutcome, GateCheck, GateRecord, GateRun, GateVerdict};
 use crate::ident::{forge_of_backend, package_of_target};
 use crate::notify::{EscalationMarker, Notifier, NotifyEvent, strip_newlines};
 use crate::review_queue::{
@@ -40,7 +41,7 @@ use crate::sources::ForgeKind;
 use crate::target::{MaintenanceRoute, Target};
 use crate::version::{compare_evr, is_newer};
 pub(crate) mod checks;
-pub use crate::waits::WaitState;
+pub use crate::waits::{BuildWaitVerdict, WaitState};
 use crate::worker::{OcrSummary, OcrVerdict, OcrVerdictKind};
 use checks::{Check, Outcome};
 use fs2::FileExt;
