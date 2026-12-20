@@ -179,6 +179,107 @@ mod tests {
     }
 
     #[test]
+    fn version_defines_stop_at_the_first_section() {
+        // A define in a section body is not a preamble definition:
+        // it must not override the version component, and a
+        // version built only from a section-local define is no
+        // version at all.
+        for section in [
+            "%description",
+            "%prep",
+            "%build",
+            "%install",
+            "%check",
+            "%files",
+            "%changelog",
+            "%package sub",
+        ] {
+            let spec = format!(
+                "%define major 1\nName: foo\nVersion: %{{major}}.0\n{section}\n%define major 9\n"
+            );
+            assert_eq!(
+                parse_spec_version(&spec),
+                Some("1.0".to_string()),
+                "{section}"
+            );
+            let spec = format!("Name: foo\nVersion: %{{major}}.0\n{section}\n%define major 9\n");
+            assert_eq!(parse_spec_version(&spec), None, "{section}");
+        }
+        // A `Version:` tag inside a subpackage section is the
+        // subpackage's, never the main package's.
+        let spec = "Name: foo\n%description\ntext\n%package sub\nVersion: 9.9\n";
+        assert_eq!(parse_spec_version(spec), None);
+    }
+
+    #[test]
+    fn version_conditional_defines_are_unresolvable() {
+        // The condition is not evaluated, so a define guarded by
+        // `%if` cannot be trusted: both branches, and a lone
+        // guarded define, read as no version instead of whichever
+        // branch happens to come last.
+        let spec = "%if 0%{?fedora}\n%define major 2\n%else\n%define major 1\n%endif\nVersion: %{major}.0\n";
+        assert_eq!(parse_spec_version(spec), None);
+        let spec = "%ifarch x86_64\n%define major 2\n%endif\nVersion: %{major}.0\n";
+        assert_eq!(parse_spec_version(spec), None);
+        let spec = "%if 0%{?fedora}\n%define dist .fc\n%endif\nVersion: 1.0%{?dist}\n";
+        assert_eq!(parse_spec_version(spec), None);
+        // A guarded redefinition with the same value changes
+        // nothing, and an unguarded definition after the guard
+        // overwrites either branch.
+        let spec =
+            "%define major 1\n%if 0%{?fedora}\n%define major 1\n%endif\nVersion: %{major}.0\n";
+        assert_eq!(parse_spec_version(spec), Some("1.0".to_string()));
+        let spec = "%if 0%{?fedora}\n%define major 2\n%else\n%define major 9\n%endif\n%define major 1\nVersion: %{major}.0\n";
+        assert_eq!(parse_spec_version(spec), Some("1.0".to_string()));
+        // A guarded `Version:` tag is likewise unresolvable,
+        // whether or not an unguarded tag also appears.
+        let spec = "%if 0%{?fedora}\nVersion: 2.0\n%else\nVersion: 1.0\n%endif\n";
+        assert_eq!(parse_spec_version(spec), None);
+        let spec = "Version: 1.0\n%if 0%{?fedora}\nVersion: 2.0\n%endif\n";
+        assert_eq!(parse_spec_version(spec), None);
+    }
+
+    #[test]
+    fn version_empty_and_undefine_clear_a_define() {
+        // An empty redefinition clears the earlier value instead
+        // of leaving it in force, and `%undefine` removes it.
+        let spec = "%define dist .fc\n%define dist\nVersion: 1.0%{?dist}\n";
+        assert_eq!(parse_spec_version(spec), Some("1.0".to_string()));
+        let spec = "%define major 1\n%undefine major\nVersion: %{major}.0\n";
+        assert_eq!(parse_spec_version(spec), None);
+        let spec = "%define dist .fc\n%undefine dist\nVersion: 1.0%{?dist}\n";
+        assert_eq!(parse_spec_version(spec), Some("1.0".to_string()));
+    }
+
+    #[test]
+    fn version_conditional_value_form_expands() {
+        // `%{?name:value}` expands the value when the macro is
+        // defined and nothing when it is not; `%{!?name:value}`
+        // is the inverse. A colon form without the `?` is not a
+        // macro this reader expands, so it stays unresolvable.
+        assert_eq!(
+            parse_spec_version("%define dist 1\nVersion: 1.0%{?dist:.fc}\n"),
+            Some("1.0.fc".to_string())
+        );
+        assert_eq!(
+            parse_spec_version("Version: 1.0%{?dist:.fc}\n"),
+            Some("1.0".to_string())
+        );
+        assert_eq!(
+            parse_spec_version("%define dist 1\nVersion: 1.0%{!?dist:.fc}\n"),
+            Some("1.0".to_string())
+        );
+        assert_eq!(
+            parse_spec_version("Version: 1.0%{!?dist:.fc}\n"),
+            Some("1.0.fc".to_string())
+        );
+        assert_eq!(
+            parse_spec_version("%define dist 1\nVersion: 1.0%{dist:.fc}\n"),
+            None
+        );
+    }
+
+    #[test]
     fn get_spec_reads_through_geectl_cat() {
         let http = FakeHttpClient::new().with(SPEC_URL, "Name: foo\nVersion: 1.2.3\nRelease: 1\n");
         let obs = crate::test_support::test_obs_client(&http);
