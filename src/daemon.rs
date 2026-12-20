@@ -9281,10 +9281,21 @@ mod tests {
             dry_run_override: None,
             metrics: Arc::new(crate::metrics::Metrics::new()),
         });
+        // Seed a prior successful poll: the OBS-unavailable
+        // cycle below must retain its counters, not clear them.
+        let prior_poll_at = now_unix() - 60;
         state.publish(
             &lock_queue(&state.queue),
             &lock_observer(&state.observer),
-            None,
+            Some(PollAttempt::succeeded(
+                prior_poll_at,
+                PollSummary {
+                    items: 7,
+                    polled_forges: 2,
+                    upserted: 3,
+                    ..Default::default()
+                },
+            )),
             CycleStatus::default(),
         );
         let cycle_started = now_unix();
@@ -9325,6 +9336,21 @@ mod tests {
         assert!(!published.cycle.in_progress);
         assert_eq!(published.cycle.started_at, Some(cycle_started));
         assert!(published.cycle.finished_at.is_some());
+        // An ordinary OBS-unavailable cycle publishes the
+        // skipped reason as the latest outcome and retains the
+        // prior successful counters with their own timestamp.
+        let poll = published.poll.clone().expect("poll state published");
+        assert_eq!(poll.latest.outcome, PollLatestOutcome::Skipped);
+        assert_eq!(
+            poll.latest.reason.as_deref(),
+            Some("OBS client unavailable")
+        );
+        assert!(poll.latest.at >= cycle_started);
+        let success = poll.last_success.as_ref().expect("prior success retained");
+        assert_eq!(success.at, prior_poll_at);
+        assert_eq!(success.counters.items, 7);
+        assert_eq!(success.counters.polled_forges, 2);
+        assert_eq!(success.counters.upserted, 3);
         assert!(
             published
                 .snapshot
@@ -9335,6 +9361,46 @@ mod tests {
         assert!(lock_queue(&state.queue).find("external").is_some());
         assert!(breaker_path.exists());
         assert!(AuthBreaker::load(&breaker_path, cycle_started, &|_| FP.to_string()).is_tripped());
+        // A requested wake that also cannot build the OBS
+        // client records no poll attempt. Re-seed the old-dated
+        // prior success first: against the ordinary cycle's
+        // just-stamped skipped state, recording the same skip
+        // again within the same second would be invisible, so
+        // equality there would not pin the guard.
+        state.publish(
+            &lock_queue(&state.queue),
+            &lock_observer(&state.observer),
+            Some(PollAttempt::succeeded(
+                prior_poll_at,
+                PollSummary {
+                    items: 7,
+                    polled_forges: 2,
+                    upserted: 3,
+                    ..Default::default()
+                },
+            )),
+            CycleStatus::default(),
+        );
+        let seeded_poll = state.read_published().unwrap().poll.unwrap();
+        {
+            let queue = lock_queue(&state.queue);
+            let auth_breaker = AuthBreaker::load(&breaker_path, cycle_started, &|_| FP.to_string());
+            finish_cycle_without_obs_client(
+                &state,
+                queue,
+                true,
+                &live(),
+                None,
+                cycle_started + 1,
+                &auth_breaker,
+                &breaker_path,
+                true,
+            );
+        }
+        let published = state.read_published().unwrap();
+        assert!(!published.cycle.in_progress);
+        assert_eq!(published.cycle.started_at, Some(cycle_started + 1));
+        assert_eq!(published.poll.as_ref(), Some(&seeded_poll));
         let mut queue = state
             .queue
             .try_lock()

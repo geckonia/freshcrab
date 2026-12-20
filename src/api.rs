@@ -8,9 +8,10 @@
 //! entry's OCR/comparison view for the item page),
 //! `GET /api/worker-log` (the item page's initial
 //! worker-activity page), `GET /api/metrics` (the efficiency
-//! metrics as of the last publish — the same shape the cycle
-//! tab renders, so `api_request` counts lag until the next
-//! publish), the existing
+//! metrics — once published, as of the last publish, the same
+//! shape the cycle tab renders, so `api_request` counts lag
+//! until the next publish; before the first publication, a
+//! live fallback take, below), the existing
 //! `/api/queue`, `/api/item`, `/api/item/log`, `/api/budget` and
 //! `/api/activity` JSON handlers, `GET /api/scope`, and the mutations
 //! (`POST /api/priority`, `/api/decide`, `/api/review-decide`,
@@ -38,9 +39,16 @@
 //! refreshed during worker runs via the queue `on_progress`
 //! hook, re-published at cycle end. Before the first publish
 //! `/api/state` answers 503; the other reads keep the
-//! per-request fallback take. Redaction (`safe_record`) and the
-//! spawn-path scrub run here, with the data, before anything
-//! crosses the wire.
+//! per-request fallback take. `/api/metrics` is one of those:
+//! before the first publication it answers 200 from that
+//! fallback take, so its efficiency metrics are a live
+//! snapshot of the metrics store at request time (503 only
+//! when no queue/budget take is available at all); after the
+//! first publication it serves the published
+//! `efficiency_metrics` as of the last publish, so counts
+//! recorded since lag until the next publish. Redaction
+//! (`safe_record`) and the spawn-path scrub run here, with
+//! the data, before anything crosses the wire.
 //!
 //! One request per connection, no keep-alive: a single-threaded
 //! accept loop with socket timeouts bounds what one slow client
@@ -4805,6 +4813,89 @@ mod tests {
         let mut post = get("/api/metrics");
         post.method = "POST".into();
         assert_eq!(route(&post).status, 405);
+    }
+
+    #[test]
+    fn metrics_before_first_publication_is_live_after_is_published() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        let (queue, _dir, path) = decide_test_queue();
+        let observer = test_observer(path.to_str().unwrap());
+        // Nothing published yet: the startup seed has not run.
+        let state = Arc::new(ApiState {
+            queue: Arc::new(queue),
+            observer: Arc::clone(&observer),
+            published: ArcSwap::from_pointee(PublishedState::default()),
+            config_path: "config.yaml".to_string(),
+            dry_run_override: None,
+            metrics: Arc::new(crate::metrics::Metrics::new()),
+        });
+        assert!(state.read_published().is_none());
+        state.metrics.begin_cycle();
+        state
+            .metrics
+            .record_observation(crate::metrics::STAGE_COLLECT, 5, now_unix());
+        let mut fallback = FallbackCache::default();
+        let mut config = live_config();
+        let mut config_cache = ConfigCache::default();
+        let mut scan_cache = ScanCache::default();
+        let mut request = || -> serde_json::Value {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut client = TcpStream::connect(addr).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            client
+                .write_all(b"GET /api/metrics HTTP/1.1\r\n\r\n")
+                .unwrap();
+            let (mut server_stream, _) = listener.accept().unwrap();
+            handle_connection(
+                &mut server_stream,
+                &state,
+                &mut fallback,
+                &mut config,
+                &mut config_cache,
+                &mut scan_cache,
+            );
+            drop(server_stream);
+            let mut response = String::new();
+            client.read_to_string(&mut response).unwrap();
+            assert!(response.starts_with("HTTP/1.1 200"), "response: {response}");
+            serde_json::from_str(response.split("\r\n\r\n").nth(1).unwrap()).unwrap()
+        };
+        // Before the first publication the fallback take serves
+        // a live snapshot: the collect observation is already
+        // counted, with no publish in between, and a second
+        // request after another observation counts it too —
+        // per-request freshness, not a cached fallback value.
+        let body = request();
+        assert_eq!(body["stages"]["collect"]["count"], 1);
+        state
+            .metrics
+            .record_observation(crate::metrics::STAGE_COLLECT, 6, now_unix());
+        let body = request();
+        assert_eq!(body["stages"]["collect"]["count"], 2);
+        // After the first publication the published snapshot is
+        // served as of that publish: a later observation lags
+        // until the next publish.
+        {
+            let queue = state.queue.lock().unwrap();
+            let observer = observer.lock().unwrap();
+            state.publish(&queue, &observer, None, CycleStatus::default());
+        }
+        state
+            .metrics
+            .record_observation(crate::metrics::STAGE_COLLECT, 7, now_unix());
+        let body = request();
+        assert_eq!(body["stages"]["collect"]["count"], 2);
+        {
+            let queue = state.queue.lock().unwrap();
+            let observer = observer.lock().unwrap();
+            state.publish(&queue, &observer, None, CycleStatus::default());
+        }
+        let body = request();
+        assert_eq!(body["stages"]["collect"]["count"], 3);
     }
 
     #[test]
