@@ -92,12 +92,19 @@ const INCLUDE_FIELDS: &str = "key,summary,status,assignee,reporter,project,issue
 /// never the name.
 const NEW_CATEGORY_KEY: &str = "new";
 const INDETERMINATE_CATEGORY_KEY: &str = "indeterminate";
+/// The done status category key: provably closed, filtered
+/// silently. A key in neither set is unknown — the poll
+/// cannot prove the issue absent, so it reports truncated
+/// instead of sweeping.
+const DONE_CATEGORY_KEY: &str = "done";
 
 /// True when a Jira status category key names an open issue.
-/// Shared with the daemon's `item_is_open` and the poll's status
-/// backstop, never re-spelled there: the predicate answers for
-/// any row it is handed, fail-closed — `done`, and anything else,
-/// is closed. The JQL spells the category by name
+/// Shared with the daemon's `item_is_open`, never re-spelled
+/// there: the predicate answers for any row it is handed,
+/// fail-closed — `done`, and anything else, is not open. The
+/// poll's admission backstop reads the same keys but keeps
+/// `done` (filtered) apart from an unknown key (unkeyable).
+/// The JQL spells the category by name
 /// (`statusCategory != Done`); the response carries the key.
 pub(crate) fn is_open_category_key(key: &str) -> bool {
     key == NEW_CATEGORY_KEY || key == INDETERMINATE_CATEGORY_KEY
@@ -517,16 +524,26 @@ impl ForgeSource for JiraSource<'_> {
                 }
                 // Status backstop: only issues whose
                 // status category key names an open issue enter
-                // the queue, by the shared predicate
-                // `is_open_category_key` — the same rule the
-                // ingest reads, fail-closed. The JQL already asks
-                // the server for `statusCategory != Done`, but a
-                // server that ignored it must not admit a done
-                // issue — the check reads the category *key*,
-                // never the status name, which is workflow-defined
-                // per project. Dropped before counting, so a
-                // dropped issue never consumes a limit slot.
-                if !is_open_category_key(&fields.status.status_category.key) {
+                // the queue. The JQL already asks the server for
+                // `statusCategory != Done`, but a server that
+                // ignored it must not admit a done issue — the
+                // check reads the category *key*, never the
+                // status name, which is workflow-defined per
+                // project. The done key filters silently; an
+                // empty or unknown key cannot prove the issue
+                // absent, so it drops unkeyable and reports
+                // truncated. After the assignee filter, so
+                // another assignee's unknown-state issue never
+                // truncates this poll. Dropped before counting
+                // either way.
+                if !ledger.admit(row_admission(
+                    true,
+                    match fields.status.status_category.key.as_str() {
+                        NEW_CATEGORY_KEY | INDETERMINATE_CATEGORY_KEY => Some(true),
+                        DONE_CATEGORY_KEY => Some(false),
+                        _ => None,
+                    },
+                )) {
                     continue;
                 }
                 let handle = jira_handle(&self.instance, &key);
@@ -703,6 +720,29 @@ mod tests {
     }
 
     #[test]
+    fn poll_admission_unknown_category_truncates_done_filters() {
+        // The done category is filtered silently, but an empty
+        // or unknown category key cannot prove the issue
+        // absent: it drops unkeyable and the poll reports
+        // truncated instead of sweeping on a complete claim.
+        let body = page(
+            vec![
+                issue("FACTORY-1", "Open", "new", Some(account()), "FACTORY"),
+                issue("FACTORY-2", "Done", "done", Some(account()), "FACTORY"),
+                issue("FACTORY-3", "Odd", "archived", Some(account()), "FACTORY"),
+                issue("FACTORY-4", "Stateless", "", Some(account()), "FACTORY"),
+            ],
+            true,
+            None,
+        );
+        let http = FakeHttpClient::new().with(&expected_url(None, POLL_LIMIT), &body);
+        let source = configured_source(&http);
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert!(page.truncated);
+    }
+
+    #[test]
     fn poll_maps_issues_to_items() {
         let body = page(
             vec![
@@ -830,9 +870,9 @@ mod tests {
     fn poll_drops_issues_with_an_unknown_status_category_key() {
         // The open predicate is fail-closed: a category key that
         // is neither `new` nor `indeterminate` drops, even when
-        // it is not `done` — the poll reads the same rule the
-        // ingest does, so no row passes the poll only to be
-        // terminalized at ingest.
+        // it is not `done` — and because an unknown key cannot
+        // prove the issue absent, the drop reports truncated
+        // instead of sweeping on a complete claim.
         let body = page(
             vec![issue(
                 "FACTORY-1",
@@ -848,7 +888,7 @@ mod tests {
         let source = configured_source(&http);
         let page = source.poll(&PollScope::default()).unwrap();
         assert!(page.items.is_empty());
-        assert!(!page.truncated);
+        assert!(page.truncated);
     }
 
     #[test]
