@@ -1106,10 +1106,7 @@ impl CredentialRef {
 /// reference: the username variable when the winning form
 /// carries one, else the source variable itself.
 fn descriptor_source(descriptor: &ResolvedCredential) -> &str {
-    descriptor
-        .username_var
-        .as_deref()
-        .unwrap_or(&descriptor.source_var)
+    descriptor.username_var().unwrap_or(descriptor.source_var())
 }
 
 pub fn credential_ref_for(
@@ -27593,14 +27590,46 @@ mod tests {
         source_var: &str,
         username_var: Option<&str>,
     ) -> ResolvedCredential {
-        ResolvedCredential {
-            effective_scope: CredentialScope::Plain,
-            winning_form: form,
-            source_var: source_var.to_string(),
-            username_var: username_var.map(str::to_string),
-            file_path: None,
-            key_fingerprint: None,
-        }
+        test_descriptor_scoped(form, source_var, username_var, CredentialScope::Plain)
+    }
+
+    /// A descriptor through geectl's validated read-back: the
+    /// fields are private, so tests build the serialized
+    /// shape a resolver would have produced.
+    fn test_descriptor_scoped(
+        form: CredentialForm,
+        source_var: &str,
+        username_var: Option<&str>,
+        scope: CredentialScope,
+    ) -> ResolvedCredential {
+        let scope = match &scope {
+            CredentialScope::Plain => serde_json::json!("plain"),
+            CredentialScope::Alias(alias) => serde_json::json!({"alias": alias}),
+        };
+        let (file_path, key_kind) = match form {
+            CredentialForm::ObsSignature => (
+                serde_json::json!("/tmp/obs-key"),
+                serde_json::json!("private-key-file"),
+            ),
+            _ if source_var.ends_with("_FILE") => (
+                serde_json::json!("/tmp/credential"),
+                serde_json::Value::Null,
+            ),
+            _ => (serde_json::Value::Null, serde_json::Value::Null),
+        };
+        serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "effective_scope": scope,
+            "winning_form": form.as_str(),
+            "source_var": {"name": source_var, "origin": "caller-supplied"},
+            "username_var": username_var.map(|name| {
+                serde_json::json!({"name": name, "origin": "caller-supplied"})
+            }),
+            "file_path": file_path,
+            "key_fingerprint": null,
+            "key_kind": key_kind,
+        }))
+        .unwrap()
     }
 
     fn obs_basic_descriptor() -> ResolvedCredential {
@@ -28215,28 +28244,22 @@ mod tests {
         let never = |_: &str| false;
         // A token form names its source variable, in the
         // effective scope geectl resolved.
-        let bearer = ResolvedCredential {
-            effective_scope: CredentialScope::Alias("staging".to_string()),
-            winning_form: CredentialForm::ObsBearer,
-            source_var: "GEECTL_OBS_APIKEY_STAGING".to_string(),
-            username_var: None,
-            file_path: None,
-            key_fingerprint: None,
-        };
+        let bearer = test_descriptor_scoped(
+            CredentialForm::ObsBearer,
+            "GEECTL_OBS_APIKEY_STAGING",
+            None,
+            CredentialScope::Alias("staging".to_string()),
+        );
         assert_eq!(
             credential_ref_for("obs", "staging", Some(&bearer), &never),
             "obs:staging:GEECTL_OBS_APIKEY_STAGING"
         );
         // Signature and Basic name the username variable.
-        for form in [CredentialForm::ObsSignature, CredentialForm::ObsBasic] {
-            let descriptor = ResolvedCredential {
-                effective_scope: CredentialScope::Plain,
-                winning_form: form,
-                source_var: "GEECTL_OBS_SSH_KEY".to_string(),
-                username_var: Some("GEECTL_OBS_USERNAME".to_string()),
-                file_path: None,
-                key_fingerprint: None,
-            };
+        for (form, source_var) in [
+            (CredentialForm::ObsSignature, "GEECTL_OBS_SSH_KEY"),
+            (CredentialForm::ObsBasic, "GEECTL_OBS_PASSWORD"),
+        ] {
+            let descriptor = test_descriptor(form, source_var, Some("GEECTL_OBS_USERNAME"));
             assert_eq!(
                 credential_ref_for("obs", "default", Some(&descriptor), &never),
                 "obs:default:GEECTL_OBS_USERNAME",

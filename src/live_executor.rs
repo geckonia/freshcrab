@@ -858,33 +858,40 @@ fn worker_descriptor(
     descriptor.map_err(|e| e.to_string())
 }
 
-/// Every credential env name the spawner passes through for a
-/// model and one resolved credential descriptor: the winning
-/// form's source variables (`source_vars`), plus the provider
-/// key for the configured model (see
-/// [`provider_api_key_env`]). A file-backed source variable
-/// does not pass by name: its value is a host path, and the
-/// file mounts instead with the variable set to the mount
-/// path (see `credential_file_mounts_in`) — only the username
-/// passes beside it. No descriptor passes no OBS variable,
-/// and no forge token ever passes: the plan names no forge
-/// host to scope one to, and no brief step reads a GitHub,
-/// GitLab, Gitea, Bugzilla, Redmine, or Jira token or a
-/// notification webhook (forge polling runs in the daemon).
-/// Names, never values — the spawner hands podman `-e NAME`
-/// and podman reads the value from the daemon's environment
-/// at spawn time.
-fn credential_env_names_in(
+/// The credential env selection for a model and one resolved
+/// credential descriptor, split by origin: process-environment
+/// variables pass through by name (`-e NAME`, podman reads the
+/// daemon's environment), `.env`-supplied variables materialize
+/// by value into the podman child's environment (they are not
+/// in the process environment to forward). The names are the
+/// descriptor's `passthrough_vars`, plus the provider key for
+/// the configured model (see [`provider_api_key_env`]). A
+/// file-backed source variable does not pass: its value is a
+/// host path, and the file mounts instead with the variable
+/// set to the mount path (see `credential_file_mounts_in`) —
+/// only the username passes beside it. The agent socket
+/// variable does not pass either: the socket mounts and the
+/// variable is set to the mount path. No descriptor passes no
+/// OBS variable, and no forge token ever passes: the plan
+/// names no forge host to scope one to, and no brief step
+/// reads a GitHub, GitLab, Gitea, Bugzilla, Redmine, or Jira
+/// token or a notification webhook (forge polling runs in the
+/// daemon).
+fn credential_env_selection(
     model: &str,
     descriptor: Option<&geectl::auth::ResolvedCredential>,
-) -> Vec<String> {
+    env: &WorkerEnv,
+) -> Result<(Vec<String>, Vec<(String, String)>), String> {
     let mut names: Vec<String> = descriptor
         .map(|descriptor| {
             descriptor
-                .source_vars()
+                .passthrough_vars()
                 .into_iter()
-                .filter(|name| descriptor.file_path.is_none() || *name != descriptor.source_var)
-                .map(str::to_string)
+                .map(|var| var.name().to_string())
+                .filter(|name| {
+                    name != geectl::auth::SSH_AGENT_SOCKET_VAR
+                        && (descriptor.file_path().is_none() || name != descriptor.source_var())
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -893,7 +900,20 @@ fn credential_env_names_in(
     {
         names.push(provider_key);
     }
-    names
+    let mut passthrough = Vec::new();
+    let mut materialized = Vec::new();
+    for name in names {
+        if env.dotenv_names.contains(&name) {
+            let value = env
+                .get(&name)
+                .and_then(|value| value.to_str())
+                .ok_or_else(|| format!("{name} is not valid UTF-8"))?;
+            materialized.push((name, value.to_string()));
+        } else {
+            passthrough.push(name);
+        }
+    }
+    Ok((passthrough, materialized))
 }
 
 /// One host-path OBS credential file mounted into the worker:
@@ -902,53 +922,34 @@ fn credential_env_names_in(
 /// container; the variable is set to the mount path instead.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CredentialFileMount {
-    /// The credential variable naming the file on the host.
-    pub env_name: String,
-    /// The host file to mount read-only.
+    /// The credential variable set to the mount path inside
+    /// the worker, when one names this file. `None` for the
+    /// companion private key beside a public-key file: no
+    /// variable names it, geectl finds it beside the public
+    /// mount.
+    pub env_name: Option<String>,
+    /// The host file (or agent socket) to mount read-only.
     pub host_path: PathBuf,
+    /// The mount path inside the worker when it is not the
+    /// derived one: a public-key file mounts with its `.pub`
+    /// suffix so the companion derivation works in-container.
+    pub container_path_override: Option<String>,
 }
 
 impl CredentialFileMount {
     /// The file's path inside the worker container.
     pub fn container_path(&self) -> String {
+        if let Some(path) = &self.container_path_override {
+            return path.clone();
+        }
         format!(
             "{CREDENTIAL_FILE_MOUNT_DIR}/{}",
-            self.env_name.to_ascii_lowercase()
+            self.env_name
+                .as_deref()
+                .unwrap_or_default()
+                .to_ascii_lowercase()
         )
     }
-}
-
-/// Whether `text` is an OpenSSH public key line
-/// (`<type> <base64> [comment]`), the form geectl accepts for
-/// the SSH-key variable when the private half lives in an agent
-/// or beside the file. The type list and the base64 shape check
-/// mirror geectl's validation; the key itself is not parsed.
-fn is_openssh_public_key_line(text: &str) -> bool {
-    let text = text.trim_start_matches('\u{feff}').trim();
-    let mut fields = text.split_whitespace();
-    let key_type = fields.next().unwrap_or("");
-    let encoded = fields.next().unwrap_or("");
-    matches!(
-        key_type,
-        "ssh-ed25519"
-            | "ssh-rsa"
-            | "ssh-dss"
-            | "ecdsa-sha2-nistp256"
-            | "ecdsa-sha2-nistp384"
-            | "ecdsa-sha2-nistp521"
-            | "sk-ssh-ed25519@openssh.com"
-            | "sk-ecdsa-sha2-nistp256@openssh.com"
-            | "ssh-ed25519-cert-v01@openssh.com"
-            | "ssh-rsa-cert-v01@openssh.com"
-            | "ecdsa-sha2-nistp256-cert-v01@openssh.com"
-            | "ecdsa-sha2-nistp384-cert-v01@openssh.com"
-            | "ecdsa-sha2-nistp521-cert-v01@openssh.com"
-            | "sk-ssh-ed25519-cert-v01@openssh.com"
-            | "sk-ecdsa-sha2-nistp256-cert-v01@openssh.com"
-    ) && !encoded.is_empty()
-        && encoded
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
 }
 
 /// Validate one host path as a `-v` mount source. The source
@@ -1019,67 +1020,122 @@ fn credential_file_mount(env_name: &str, host_value: &Path) -> Result<Credential
         ));
     }
     Ok(CredentialFileMount {
-        env_name: env_name.to_string(),
+        env_name: Some(env_name.to_string()),
         host_path,
+        container_path_override: None,
     })
 }
 
-/// The host-path OBS credential file to mount into the
-/// worker for one resolved credential descriptor: the
-/// winning form's file (`file_path`), named by its source
-/// variable. At most one file mounts: exactly the one the
-/// worker's resolver reads. A named file that is missing or
-/// not a file fails the spawn instead of silently dropping
-/// the credential. Two Signature forms cannot mount and fail
-/// the spawn closed naming the variable: an agent fingerprint
-/// (`key_fingerprint` — the worker container has no agent),
-/// and a public-key file (the private half lives in an agent
-/// or beside it on the host; the worker has neither).
+/// The agent socket mount for a Signature credential whose
+/// private half lives in an agent (a public-key file with no
+/// companion, or an agent fingerprint): the socket named by
+/// `SSH_AUTH_SOCK` in the snapshot mounts read-only and the
+/// variable is set to the mount path, so the worker's geectl
+/// signs through the same agent the daemon would. No socket
+/// in the snapshot, or a path that is not a socket, fails the
+/// spawn naming both variables instead of spawning a worker
+/// whose signing cannot work.
+fn agent_socket_mount(source_var: &str, env: &WorkerEnv) -> Result<CredentialFileMount, String> {
+    let socket_var = geectl::auth::SSH_AGENT_SOCKET_VAR;
+    let Some(value) = env.get(socket_var).and_then(|value| value.to_str()) else {
+        return Err(format!(
+            "{source_var} names an SSH key whose private half lives in an agent, but {socket_var} is not set; set {socket_var} to the agent socket or set {source_var} to a private key file path"
+        ));
+    };
+    if value.trim().is_empty() {
+        return Err(format!(
+            "{source_var} names an SSH key whose private half lives in an agent, but {socket_var} is blank; set {socket_var} to the agent socket or set {source_var} to a private key file path"
+        ));
+    }
+    let host_path = std::fs::canonicalize(value).map_err(|e| {
+        format!("{socket_var} names an agent socket that cannot be mounted into the worker: {e}")
+    })?;
+    validate_mount_source(
+        &format!("{socket_var} names an agent socket that"),
+        &host_path,
+    )?;
+    use std::os::unix::fs::FileTypeExt as _;
+    let is_socket = std::fs::metadata(&host_path)
+        .map(|meta| meta.file_type().is_socket())
+        .unwrap_or(false);
+    if !is_socket {
+        return Err(format!(
+            "{socket_var} names a path that is not an agent socket; set {socket_var} to the agent socket or set {source_var} to a private key file path"
+        ));
+    }
+    Ok(CredentialFileMount {
+        env_name: Some(socket_var.to_string()),
+        host_path,
+        container_path_override: None,
+    })
+}
+
+/// The host-path OBS credential files to mount into the
+/// worker for one resolved credential descriptor: the winning
+/// form's file (`file_path`), named by its source variable.
+/// Exactly what the worker's resolver reads mounts, nothing
+/// else. A named file that is missing or not a file fails the
+/// spawn instead of silently dropping the credential. The
+/// Signature key kind decides the private half's route: a
+/// private-key file mounts alone; a public-key file mounts
+/// with its companion private key when one exists beside it
+/// (the public mount keeps its `.pub` suffix so the in-worker
+/// companion derivation finds the private mount), and with
+/// the agent socket when no companion exists; an agent
+/// fingerprint mounts the agent socket alone.
 fn credential_file_mounts_in(
     descriptor: Option<&geectl::auth::ResolvedCredential>,
+    env: &WorkerEnv,
 ) -> Result<Vec<CredentialFileMount>, String> {
     let Some(descriptor) = descriptor else {
         return Ok(Vec::new());
     };
-    let name = &descriptor.source_var;
-    if descriptor.key_fingerprint.is_some() {
-        return Err(format!(
-            "{name} names an SSH agent key by fingerprint, which the worker container cannot use; set {name} to a private key file path so it can mount read-only into the worker"
-        ));
-    }
-    let Some(path) = &descriptor.file_path else {
-        return Ok(Vec::new());
-    };
-    let mount = credential_file_mount(name, path)?;
-    if descriptor.winning_form == geectl::auth::CredentialForm::ObsSignature {
-        // Bounded read for the public-key shape check,
-        // mirroring geectl's secret-file cap: an oversized
-        // file fails naming the variable instead of loading
-        // whole into the daemon.
-        let content = {
-            use std::io::Read;
-            let mut bytes = Vec::new();
-            std::fs::File::open(&mount.host_path)
-                .and_then(|file| file.take(64 * 1024 + 1).read_to_end(&mut bytes))
-                .map_err(|e| {
-                    format!(
-                        "{name} names a credential file that cannot be mounted into the worker: {e}"
-                    )
-                })?;
-            if bytes.len() > 64 * 1024 {
-                return Err(format!(
-                    "{name} names a credential file that cannot be mounted into the worker: over the 64 KiB secret-file cap"
-                ));
-            }
-            String::from_utf8_lossy(&bytes).into_owned()
-        };
-        if is_openssh_public_key_line(&content) {
-            return Err(format!(
-                "{name} names an OpenSSH public key file, whose private half the worker container cannot reach; set {name} to the private key file path so it can mount read-only into the worker"
-            ));
+    let name = descriptor.source_var();
+    match descriptor.key_kind() {
+        Some(geectl::auth::SshKeyKind::AgentFingerprint) => {
+            Ok(vec![agent_socket_mount(name, env)?])
         }
+        Some(geectl::auth::SshKeyKind::PublicKeyFile) => {
+            let path = descriptor.file_path().expect("public-key file path");
+            let mut public_mount = credential_file_mount(name, path)?;
+            public_mount.container_path_override =
+                Some(format!("{}.pub", public_mount.container_path()));
+            let companion = descriptor
+                .companion_private_key_path()
+                .filter(|companion| companion.is_file());
+            match companion {
+                Some(companion) => {
+                    // The companion is the private half: it
+                    // must not be group/other-readable, or the
+                    // worker's geectl refuses it mid-run.
+                    use std::os::unix::fs::PermissionsExt as _;
+                    let mode = std::fs::metadata(&companion)
+                        .map(|meta| meta.permissions().mode())
+                        .unwrap_or(0o777);
+                    if mode & 0o077 != 0 {
+                        return Err(format!(
+                            "{name} names a public key file whose companion private key {} is readable by group or other (mode {:o}); run `chmod 600 {}`",
+                            companion.display(),
+                            mode & 0o777,
+                            companion.display()
+                        ));
+                    }
+                    let mut companion_mount = credential_file_mount(name, &companion)?;
+                    companion_mount.env_name = None;
+                    companion_mount.container_path_override = Some(format!(
+                        "{CREDENTIAL_FILE_MOUNT_DIR}/{}",
+                        name.to_ascii_lowercase()
+                    ));
+                    Ok(vec![public_mount, companion_mount])
+                }
+                None => Ok(vec![public_mount, agent_socket_mount(name, env)?]),
+            }
+        }
+        _ => match descriptor.file_path() {
+            Some(path) => Ok(vec![credential_file_mount(name, path)?]),
+            None => Ok(Vec::new()),
+        },
     }
-    Ok(vec![mount])
 }
 
 /// One detached worker container: everything the spawner needs
@@ -1109,6 +1165,12 @@ pub struct ContainerSpec {
     /// the resolved URL exactly instead of arriving through the
     /// daemon's environment. Empty when nothing is pinned.
     pub env_values: Vec<(String, String)>,
+    /// Credential assignments whose values came from the
+    /// opt-in `.env` file: not in the process environment, so
+    /// `-e NAME` cannot forward them. The spawner sets them
+    /// in the podman child's environment and passes `-e NAME`
+    /// like a passthrough — the value never enters the argv.
+    pub env_materialized: Vec<(String, String)>,
     /// The host geectl config file, mounted read-only at the
     /// container's config path when present: the worker's geectl
     /// reads the same `[instances]` table the daemon scanned.
@@ -1183,10 +1245,16 @@ pub fn podman_run_argv(spec: &ContainerSpec) -> Vec<String> {
             mount.host_path.display(),
             mount.container_path()
         ));
-        argv.push("-e".to_string());
-        argv.push(format!("{}={}", mount.env_name, mount.container_path()));
+        if let Some(env_name) = &mount.env_name {
+            argv.push("-e".to_string());
+            argv.push(format!("{env_name}={}", mount.container_path()));
+        }
     }
     for name in &spec.env_passthrough {
+        argv.push("-e".to_string());
+        argv.push(name.clone());
+    }
+    for (name, _) in &spec.env_materialized {
         argv.push("-e".to_string());
         argv.push(name.clone());
     }
@@ -1220,6 +1288,7 @@ impl ContainerSpawner for PodmanSpawner {
     fn spawn_detached(&self, spec: &ContainerSpec) -> Result<String, String> {
         let output = std::process::Command::new("podman")
             .args(podman_run_argv(spec))
+            .envs(spec.env_materialized.iter().cloned())
             .output()
             .map_err(|e| format!("cannot run podman (failed to start: {e})"))?;
         if !output.status.success() {
@@ -1282,6 +1351,12 @@ struct WorkerEnv {
     /// instead of selecting a credential against a guessed
     /// config.
     config_error: Option<String>,
+    /// Names whose snapshot value came from the opt-in `.env`
+    /// file, not the process environment: podman cannot
+    /// forward them by name (`-e NAME` reads the process
+    /// environment), so the spawner materializes their values
+    /// into the podman child's environment instead.
+    dotenv_names: Vec<String>,
 }
 
 impl WorkerEnv {
@@ -1306,14 +1381,40 @@ impl WorkerEnv {
                 Some(e.to_string()),
             ),
         };
+        let mut vars: Vec<(String, std::ffi::OsString)> = std::env::vars_os()
+            .filter_map(|(name, value)| name.into_string().ok().map(|name| (name, value)))
+            .collect();
+        // The opt-in `.env` file fills names the process
+        // environment leaves unset, exactly as geectl's own
+        // snapshot merge does: a dotenv-supplied credential is
+        // the daemon's credential, so the worker selection
+        // must see it — with its origin, since it cannot pass
+        // through by name.
+        let mut dotenv_names = Vec::new();
+        let mut config_error = config_error;
+        match geectl::auth::load_dotenv() {
+            Ok(Some(dotenv)) => {
+                for (name, value) in dotenv {
+                    if !vars.iter().any(|(candidate, _)| candidate == &name) {
+                        dotenv_names.push(name.clone());
+                        vars.push((name, std::ffi::OsString::from(value)));
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                if config_error.is_none() {
+                    config_error = Some(e.to_string());
+                }
+            }
+        }
         WorkerEnv {
-            vars: std::env::vars_os()
-                .filter_map(|(name, value)| name.into_string().ok().map(|name| (name, value)))
-                .collect(),
+            vars,
             geectl_config: LiveExecutor::geectl_config_file(),
             instances,
             default_obs_url,
             config_error,
+            dotenv_names,
         }
     }
 
@@ -1368,6 +1469,7 @@ impl LiveExecutor {
                 instances: env.instances.clone(),
                 default_obs_url: env.default_obs_url.clone(),
                 config_error: env.config_error.clone(),
+                dotenv_names: env.dotenv_names.clone(),
             }),
         }
     }
@@ -1441,11 +1543,12 @@ impl LiveExecutor {
         // and both the passthrough and the mount select from
         // it: the two can never select different credentials.
         let descriptor = worker_descriptor(resolved, env)?;
-        let env_passthrough: Vec<String> =
-            credential_env_names_in(&agent.model, descriptor.as_ref())
-                .into_iter()
-                .filter(|name| env_value_present_and_nonblank(env.get(name)))
-                .collect();
+        let (env_passthrough, env_materialized) =
+            credential_env_selection(&agent.model, descriptor.as_ref(), env)?;
+        let env_passthrough: Vec<String> = env_passthrough
+            .into_iter()
+            .filter(|name| env_value_present_and_nonblank(env.get(name)))
+            .collect();
         // Pin the worker to the URL the daemon resolved: the
         // daemon's environment carries no `GEECTL_OBS_URL`
         // passthrough, so without this the in-container geectl
@@ -1482,8 +1585,9 @@ impl LiveExecutor {
             container_name: format!("freshcrab-worker-{run_id}"),
             env_passthrough,
             env_values,
+            env_materialized,
             geectl_config: env.geectl_config.clone(),
-            credential_files: credential_file_mounts_in(descriptor.as_ref())?,
+            credential_files: credential_file_mounts_in(descriptor.as_ref(), env)?,
             command: Self::agent_command(agent, run_id),
         })
     }
@@ -1497,6 +1601,7 @@ struct PreparedSpec {
     container_name: String,
     env_passthrough: Vec<String>,
     env_values: Vec<(String, String)>,
+    env_materialized: Vec<(String, String)>,
     geectl_config: Option<PathBuf>,
     credential_files: Vec<CredentialFileMount>,
     command: Vec<String>,
@@ -1517,6 +1622,7 @@ impl PreparedSpec {
             run_as: format!("{}:{}", meta.uid(), meta.gid()),
             env_passthrough: self.env_passthrough,
             env_values: self.env_values,
+            env_materialized: self.env_materialized,
             geectl_config: self.geectl_config,
             credential_files: self.credential_files,
             command: self.command,
@@ -1805,6 +1911,7 @@ mod tests {
                 instances: Vec::new(),
                 default_obs_url: "https://api.opensuse.org".to_string(),
                 config_error: None,
+                dotenv_names: Vec::new(),
             },
         )
     }
@@ -1988,6 +2095,7 @@ mod tests {
                 .collect(),
             default_obs_url: "https://api.opensuse.org".to_string(),
             config_error: None,
+            dotenv_names: Vec::new(),
         }
     }
 
@@ -2022,10 +2130,12 @@ mod tests {
     ) -> Result<Vec<String>, String> {
         let env = canned_env(pairs, instances);
         let descriptor = worker_descriptor(resolved, &env)?;
-        Ok(credential_env_names_in(
-            "anthropic/claude-opus-4-1",
-            descriptor.as_ref(),
-        ))
+        let (passthrough, materialized) =
+            credential_env_selection("anthropic/claude-opus-4-1", descriptor.as_ref(), &env)?;
+        Ok(passthrough
+            .into_iter()
+            .chain(materialized.into_iter().map(|(name, _)| name))
+            .collect())
     }
 
     /// The credential file mounts for one canned snapshot,
@@ -2037,7 +2147,7 @@ mod tests {
     ) -> Result<Vec<CredentialFileMount>, String> {
         let env = canned_env(pairs, instances);
         let descriptor = worker_descriptor(resolved, &env)?;
-        credential_file_mounts_in(descriptor.as_ref())
+        credential_file_mounts_in(descriptor.as_ref(), &env)
     }
 
     fn write_private_key(path: &Path) {
@@ -2064,11 +2174,13 @@ mod tests {
         // Bugzilla/Redmine API key for the worker. A valid
         // provider still passes its own key.
         for model in ["bugzilla/model", "redmine/model"] {
-            let names = credential_env_names_in(model, None);
+            let (names, _) = credential_env_selection(model, None, &canned_env(&[], &[])).unwrap();
             assert!(names.is_empty(), "{model}: {names:?}");
         }
         assert_eq!(
-            credential_env_names_in("anthropic/claude-opus-4-1", None),
+            credential_env_selection("anthropic/claude-opus-4-1", None, &canned_env(&[], &[]))
+                .unwrap()
+                .0,
             vec!["ANTHROPIC_API_KEY".to_string()]
         );
     }
@@ -2255,7 +2367,7 @@ mod tests {
         ];
         let mounts = mounts_for(&pairs, &[], &default_resolved()).unwrap();
         assert_eq!(mounts.len(), 1);
-        assert_eq!(mounts[0].env_name, "GEECTL_OBS_SSH_KEY");
+        assert_eq!(mounts[0].env_name.as_deref(), Some("GEECTL_OBS_SSH_KEY"));
         assert_eq!(
             mounts[0].container_path(),
             "/run/secrets/freshcrab/geectl_obs_ssh_key"
@@ -2271,7 +2383,10 @@ mod tests {
         ];
         let mounts = mounts_for(&pairs, &[], &default_resolved()).unwrap();
         assert_eq!(mounts.len(), 1);
-        assert_eq!(mounts[0].env_name, "GEECTL_OBS_PASSWORD_FILE");
+        assert_eq!(
+            mounts[0].env_name.as_deref(),
+            Some("GEECTL_OBS_PASSWORD_FILE")
+        );
         assert_eq!(
             passthrough(&pairs, &[], &default_resolved()).unwrap(),
             vec!["GEECTL_OBS_USERNAME", "ANTHROPIC_API_KEY"]
@@ -2282,7 +2397,10 @@ mod tests {
         let pairs = [("GEECTL_OBS_APIKEY_FILE", apikey_file.to_str().unwrap())];
         let mounts = mounts_for(&pairs, &[], &default_resolved()).unwrap();
         assert_eq!(mounts.len(), 1);
-        assert_eq!(mounts[0].env_name, "GEECTL_OBS_APIKEY_FILE");
+        assert_eq!(
+            mounts[0].env_name.as_deref(),
+            Some("GEECTL_OBS_APIKEY_FILE")
+        );
         assert_eq!(
             passthrough(&pairs, &[], &default_resolved()).unwrap(),
             vec!["ANTHROPIC_API_KEY"]
@@ -2304,7 +2422,10 @@ mod tests {
         ];
         let mounts = mounts_for(&pairs, &instances, &configured_default_resolved()).unwrap();
         assert_eq!(mounts.len(), 1);
-        assert_eq!(mounts[0].env_name, "GEECTL_OBS_SSH_KEY_DEFAULT");
+        assert_eq!(
+            mounts[0].env_name.as_deref(),
+            Some("GEECTL_OBS_SSH_KEY_DEFAULT")
+        );
         // A plain password beside the alias SSH key names the
         // same instance (the alias URL is the default URL):
         // refused across scopes, never silently ignored.
@@ -2328,13 +2449,46 @@ mod tests {
         let suse = resolved("suse", true, false, "https://api.suse.example");
         let mounts = mounts_for(&pairs, &instances, &suse).unwrap();
         assert_eq!(mounts.len(), 1);
-        assert_eq!(mounts[0].env_name, "GEECTL_OBS_SSH_KEY_SUSE");
+        assert_eq!(
+            mounts[0].env_name.as_deref(),
+            Some("GEECTL_OBS_SSH_KEY_SUSE")
+        );
     }
 
     #[test]
-    fn credential_file_mounts_fingerprint_and_public_key_fail_closed() {
-        // An agent fingerprint cannot mount: the spawn fails
-        // naming the variable.
+    fn credential_file_mounts_agent_and_companion_routes() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let socket_path = dir.path().join("agent.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket_path).unwrap();
+        let socket = socket_path.to_str().unwrap();
+        // An agent fingerprint mounts the agent socket; the
+        // fingerprint variable itself passes through.
+        let pairs = [
+            ("GEECTL_OBS_USERNAME", "alice"),
+            (
+                "GEECTL_OBS_SSH_KEY",
+                "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            ),
+            ("SSH_AUTH_SOCK", socket),
+        ];
+        let mounts = mounts_for(&pairs, &[], &default_resolved()).unwrap();
+        assert_eq!(mounts.len(), 1);
+        assert_eq!(mounts[0].env_name.as_deref(), Some("SSH_AUTH_SOCK"));
+        assert_eq!(
+            mounts[0].host_path,
+            std::fs::canonicalize(&socket_path).unwrap()
+        );
+        assert_eq!(
+            passthrough(&pairs, &[], &default_resolved()).unwrap(),
+            vec![
+                "GEECTL_OBS_USERNAME",
+                "GEECTL_OBS_SSH_KEY",
+                "ANTHROPIC_API_KEY"
+            ]
+        );
+        // Without a socket the spawn fails naming both
+        // variables instead of spawning a worker that cannot
+        // sign.
         let pairs = [
             ("GEECTL_OBS_USERNAME", "alice"),
             (
@@ -2344,23 +2498,85 @@ mod tests {
         ];
         let err = mounts_for(&pairs, &[], &default_resolved()).unwrap_err();
         assert!(err.contains("GEECTL_OBS_SSH_KEY"), "{err}");
-        assert!(err.contains("fingerprint"), "{err}");
-        // A public-key file's private half is unreachable from
-        // the worker: same refusal.
-        let dir = crate::test_support::test_tempdir().unwrap();
+        assert!(err.contains("SSH_AUTH_SOCK"), "{err}");
+        // A public-key file with a companion private key
+        // mounts both, the public mount keeping its `.pub`
+        // suffix; no agent needed.
         let public = dir.path().join("obs-key.pub");
         std::fs::write(
             &public,
             "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI alice@host\n",
         )
         .unwrap();
+        let companion = dir.path().join("obs-key");
+        write_private_key(&companion);
         let pairs = [
             ("GEECTL_OBS_USERNAME", "alice"),
             ("GEECTL_OBS_SSH_KEY", public.to_str().unwrap()),
         ];
-        let err = mounts_for(&pairs, &[], &default_resolved()).unwrap_err();
-        assert!(err.contains("GEECTL_OBS_SSH_KEY"), "{err}");
-        assert!(err.contains("public key"), "{err}");
+        let mounts = mounts_for(&pairs, &[], &default_resolved()).unwrap();
+        assert_eq!(mounts.len(), 2);
+        assert_eq!(mounts[0].env_name.as_deref(), Some("GEECTL_OBS_SSH_KEY"));
+        assert_eq!(
+            mounts[0].container_path(),
+            "/run/secrets/freshcrab/geectl_obs_ssh_key.pub"
+        );
+        assert_eq!(mounts[1].env_name, None);
+        assert_eq!(
+            mounts[1].container_path(),
+            "/run/secrets/freshcrab/geectl_obs_ssh_key"
+        );
+        assert_eq!(
+            mounts[1].host_path,
+            std::fs::canonicalize(&companion).unwrap()
+        );
+        // A public-key file with no companion mounts the
+        // agent socket beside it.
+        let orphan = dir.path().join("orphan.pub");
+        std::fs::write(
+            &orphan,
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI alice@host\n",
+        )
+        .unwrap();
+        let pairs = [
+            ("GEECTL_OBS_USERNAME", "alice"),
+            ("GEECTL_OBS_SSH_KEY", orphan.to_str().unwrap()),
+            ("SSH_AUTH_SOCK", socket),
+        ];
+        let mounts = mounts_for(&pairs, &[], &default_resolved()).unwrap();
+        assert_eq!(mounts.len(), 2);
+        assert_eq!(mounts[1].env_name.as_deref(), Some("SSH_AUTH_SOCK"));
+    }
+
+    #[test]
+    fn credential_env_selection_materializes_dotenv_values() {
+        // A `.env`-supplied credential is not in the process
+        // environment: it materializes by value into the
+        // podman child's environment, never passes by name,
+        // and never enters the argv. Process-environment
+        // variables beside it still pass by name.
+        let mut env = canned_env(
+            &[
+                ("GEECTL_OBS_USERNAME", "alice"),
+                ("GEECTL_OBS_PASSWORD", "secret"),
+                ("ANTHROPIC_API_KEY", "provider-key"),
+            ],
+            &[],
+        );
+        env.dotenv_names = vec!["GEECTL_OBS_PASSWORD".to_string()];
+        let descriptor = worker_descriptor(&default_resolved(), &env)
+            .unwrap()
+            .unwrap();
+        let (passthrough, materialized) =
+            credential_env_selection("anthropic/claude-opus-4-1", Some(&descriptor), &env).unwrap();
+        assert_eq!(
+            passthrough,
+            vec!["GEECTL_OBS_USERNAME", "ANTHROPIC_API_KEY"]
+        );
+        assert_eq!(
+            materialized,
+            vec![("GEECTL_OBS_PASSWORD".to_string(), "secret".to_string())]
+        );
     }
 
     #[test]
@@ -2471,10 +2687,12 @@ mod tests {
             run_as: "1001:1001".to_string(),
             env_passthrough: vec!["GEECTL_OBS_USERNAME".to_string()],
             env_values: Vec::new(),
+            env_materialized: Vec::new(),
             geectl_config: None,
             credential_files: vec![CredentialFileMount {
-                env_name: "GEECTL_OBS_SSH_KEY".to_string(),
+                env_name: Some("GEECTL_OBS_SSH_KEY".to_string()),
                 host_path: PathBuf::from("/srv/freshcrab/obs-key"),
+                container_path_override: None,
             }],
             command: vec!["opencode".to_string(), "run".to_string()],
         };
@@ -2563,6 +2781,7 @@ mod tests {
                 "ANTHROPIC_API_KEY".to_string(),
             ],
             env_values: Vec::new(),
+            env_materialized: Vec::new(),
             geectl_config: None,
             credential_files: Vec::new(),
             command: vec![
@@ -2622,6 +2841,7 @@ mod tests {
                 "GEECTL_OBS_URL".to_string(),
                 "https://api.suse.example".to_string(),
             )],
+            env_materialized: Vec::new(),
             geectl_config: None,
             credential_files: Vec::new(),
             command: vec!["opencode".to_string(), "run".to_string()],
@@ -2667,6 +2887,7 @@ mod tests {
             run_as: "1001:1001".to_string(),
             env_passthrough: vec!["GEECTL_OBS_USERNAME".to_string()],
             env_values: Vec::new(),
+            env_materialized: Vec::new(),
             geectl_config: Some(PathBuf::from("/srv/freshcrab/geectl/config.toml")),
             credential_files: Vec::new(),
             command: vec!["opencode".to_string(), "run".to_string()],
@@ -3407,8 +3628,8 @@ mod tests {
         );
         assert_eq!(spec.credential_files.len(), 1);
         assert_eq!(
-            spec.credential_files[0].env_name,
-            "GEECTL_OBS_PASSWORD_FILE"
+            spec.credential_files[0].env_name.as_deref(),
+            Some("GEECTL_OBS_PASSWORD_FILE")
         );
         assert_eq!(
             spec.credential_files[0].host_path,

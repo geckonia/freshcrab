@@ -646,6 +646,7 @@ fn credential_fingerprint(config: &Config, salt: &[u8; 16]) -> String {
     // its reason, so fixing it flips the fingerprint; an
     // enumeration failure contributes its error likewise.
     let mut winning_vars: HashSet<String> = HashSet::new();
+    let mut dotenv_winning_vars: HashSet<String> = HashSet::new();
     let mut files: Vec<Option<Vec<u8>>> = Vec::new();
     match enumerate_instances() {
         Ok(scan) => {
@@ -657,13 +658,27 @@ fn credential_fingerprint(config: &Config, salt: &[u8; 16]) -> String {
                     if let Some(descriptor) = descriptor {
                         winning_vars
                             .extend(descriptor.source_vars().into_iter().map(str::to_string));
+                        // A `.env`-supplied winning variable is
+                        // not in the process environment: its
+                        // value hashes from the dotenv map
+                        // below, or rotating it in `.env` would
+                        // not flip the fingerprint.
+                        dotenv_winning_vars.extend(
+                            descriptor
+                                .passthrough_vars()
+                                .into_iter()
+                                .filter(|var| {
+                                    var.origin() == geectl::auth::CredentialVarOrigin::Dotenv
+                                })
+                                .map(|var| var.name().to_string()),
+                        );
                         files.push(Some(descriptor_fingerprint_bytes(
                             backend,
                             &instance.alias,
                             &instance.url,
                             descriptor,
                         )));
-                        if let Some(path) = &descriptor.file_path {
+                        if let Some(path) = descriptor.file_path() {
                             files.push(std::fs::read(path).ok());
                         }
                     }
@@ -691,6 +706,22 @@ fn credential_fingerprint(config: &Config, salt: &[u8; 16]) -> String {
             is_credential_env_name(&name) || winning_vars.contains(name.as_ref())
         })
         .collect();
+    if !dotenv_winning_vars.is_empty() {
+        match geectl::auth::load_dotenv() {
+            Ok(Some(dotenv)) => {
+                for name in &dotenv_winning_vars {
+                    if let Some(value) = dotenv.get(name) {
+                        vars.push((
+                            std::ffi::OsString::from(name),
+                            std::ffi::OsString::from(value),
+                        ));
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(e) => files.push(Some(format!("dotenv:{e}").into_bytes())),
+        }
+    }
     vars.sort();
     // The geectl config file: instance credentials resolved
     // from it rotate there, not in the environment.
@@ -722,35 +753,48 @@ fn descriptor_fingerprint_bytes(
     field(&mut out, backend.as_bytes());
     field(&mut out, alias.as_bytes());
     field(&mut out, url.as_bytes());
-    match &descriptor.effective_scope {
+    match descriptor.effective_scope() {
         geectl::auth::CredentialScope::Plain => field(&mut out, b"plain"),
         geectl::auth::CredentialScope::Alias(scope_alias) => {
             field(&mut out, b"alias");
             field(&mut out, scope_alias.as_bytes());
         }
     }
-    field(&mut out, descriptor.winning_form.as_str().as_bytes());
-    field(&mut out, descriptor.source_var.as_bytes());
-    field(
-        &mut out,
-        descriptor.username_var.as_deref().unwrap_or("").as_bytes(),
-    );
+    field(&mut out, descriptor.winning_form().as_str().as_bytes());
+    field(&mut out, descriptor.source_var().as_bytes());
+    field(&mut out, descriptor.username_var().unwrap_or("").as_bytes());
     field(
         &mut out,
         descriptor
-            .file_path
-            .as_ref()
+            .file_path()
             .map(|path| path.to_string_lossy().into_owned())
             .unwrap_or_default()
             .as_bytes(),
     );
     field(
         &mut out,
+        descriptor.key_fingerprint().unwrap_or("").as_bytes(),
+    );
+    field(&mut out, descriptor.source_var_origin().as_str().as_bytes());
+    field(
+        &mut out,
         descriptor
-            .key_fingerprint
-            .as_deref()
+            .username_var_origin()
+            .map(|origin| origin.as_str())
             .unwrap_or("")
             .as_bytes(),
+    );
+    field(
+        &mut out,
+        descriptor
+            .key_kind()
+            .map(|kind| kind.as_str())
+            .unwrap_or("")
+            .as_bytes(),
+    );
+    field(
+        &mut out,
+        descriptor.agent_socket_var().unwrap_or("").as_bytes(),
     );
     out
 }
@@ -6575,14 +6619,37 @@ mod tests {
         source_var: &str,
         scope: geectl::auth::CredentialScope,
     ) -> ResolvedCredential {
-        ResolvedCredential {
-            effective_scope: scope,
-            winning_form: form,
-            source_var: source_var.to_string(),
-            username_var: None,
-            file_path: None,
-            key_fingerprint: None,
-        }
+        let suffix = match &scope {
+            geectl::auth::CredentialScope::Plain => String::new(),
+            geectl::auth::CredentialScope::Alias(alias) => {
+                format!("_{}", alias.to_ascii_uppercase())
+            }
+        };
+        let username_var = match form {
+            geectl::auth::CredentialForm::ObsSignature | geectl::auth::CredentialForm::ObsBasic => {
+                Some(format!("GEECTL_OBS_USERNAME{suffix}"))
+            }
+            _ => None,
+        };
+        let scope = match &scope {
+            geectl::auth::CredentialScope::Plain => serde_json::json!("plain"),
+            geectl::auth::CredentialScope::Alias(alias) => {
+                serde_json::json!({"alias": alias})
+            }
+        };
+        serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "effective_scope": scope,
+            "winning_form": form.as_str(),
+            "source_var": {"name": source_var, "origin": "caller-supplied"},
+            "username_var": username_var.map(|name| {
+                serde_json::json!({"name": name, "origin": "caller-supplied"})
+            }),
+            "file_path": null,
+            "key_fingerprint": null,
+            "key_kind": null,
+        }))
+        .unwrap()
     }
 
     #[test]
