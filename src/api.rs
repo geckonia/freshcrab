@@ -5878,7 +5878,7 @@ mod tests {
             drop(server_stream);
             let mut response = String::new();
             client.read_to_string(&mut response).unwrap();
-            assert!(response.starts_with("HTTP/1.1 200"), "response: {response}");
+            assert!(response.starts_with("HTTP/1.1 200"));
             serde_json::from_str(response.split("\r\n\r\n").nth(1).unwrap()).unwrap()
         };
         // Before the first publication the fallback take serves
@@ -5956,7 +5956,7 @@ mod tests {
             response
         };
         let response = request(b"GET /api/metrics HTTP/1.1\r\n\r\n");
-        assert!(response.starts_with("HTTP/1.1 200"), "response: {response}");
+        assert!(response.starts_with("HTTP/1.1 200"));
         // Published-state lag is the design: the body carries
         // the api_request count as of the last publish (1), not
         // including this request.
@@ -5964,13 +5964,13 @@ mod tests {
             serde_json::from_str(response.split("\r\n\r\n").nth(1).unwrap()).unwrap();
         assert_eq!(body["stages"]["api_request"]["count"], 1);
         let response = request(b"POST /api/metrics HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
-        assert!(response.starts_with("HTTP/1.1 405"), "response: {response}");
+        assert!(response.starts_with("HTTP/1.1 405"));
         // Early returns record on the same boundary as the
         // normal route: the state method refusal and the log
         // route both count, with the socket write outside the
         // timer for every path.
         let response = request(b"POST /api/state HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
-        assert!(response.starts_with("HTTP/1.1 405"), "response: {response}");
+        assert!(response.starts_with("HTTP/1.1 405"));
         let _ = request(b"GET /api/item/log HTTP/1.1\r\n\r\n");
         // Every request recorded the quiet stage on top of the
         // seeded observation, and it never wins slowest-step
@@ -8927,11 +8927,8 @@ mod tests {
         );
         let mut response = String::new();
         client.read_to_string(&mut response).unwrap();
-        assert!(
-            response.starts_with("HTTP/1.1 200"),
-            "response was: {response}"
-        );
-        assert!(response.contains("esc-pkg"), "response was: {response}");
+        assert!(response.starts_with("HTTP/1.1 200"),);
+        assert!(response.contains("esc-pkg"));
     }
 
     #[test]
@@ -11975,7 +11972,7 @@ mod tests {
                 stream.write_all(b"GET /api/item/log?kind=updater&package=smoke&run_id=smoke-run HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
                 let mut response = String::new();
                 stream.read_to_string(&mut response).unwrap();
-                assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+                assert!(response.starts_with("HTTP/1.1 200 OK"));
                 serde_json::from_str::<serde_json::Value>(
                     response.split_once("\r\n\r\n").unwrap().1,
                 )
