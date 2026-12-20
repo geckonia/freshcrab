@@ -77,9 +77,9 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::{Duration, Instant, SystemTime};
 
 use freshcrab::api::{
-    CONNECTION_TIMEOUT_SECS, DeadlineReader, HttpRequest, ParseError, Response, encode_query_value,
-    escape_html, is_api_target, is_json_content_type, parse_query, read_request_ui,
-    sanitize_for_log,
+    ActivityQuery, CONNECTION_TIMEOUT_SECS, DeadlineReader, HttpRequest, ParseError, Response,
+    encode_query_value, escape_html, is_api_target, is_json_content_type, parse_query,
+    read_request_ui, sanitize_for_log,
 };
 
 use auth::{AuthState, UiAuth, VerifyError};
@@ -807,10 +807,13 @@ impl UiServer {
         let mut target = "/api/state".to_owned();
         if request.path == "/activity" {
             target.push_str("?include=activity");
-            for (key, value) in &request.query {
-                if matches!(key.as_str(), "range" | "from" | "to" | "sample" | "page") {
-                    target.push_str(&format!("&{key}={}", encode_query_value(value)));
-                }
+            // Forward the parsed query's effective values, one
+            // pair per key: the daemon refuses duplicate query
+            // keys, so forwarding duplicates verbatim would
+            // fail the page instead of rendering the range the
+            // parser effectively chose.
+            for (key, value) in ActivityQuery::from_query(&request.query).to_query_pairs() {
+                target.push_str(&format!("&{key}={}", encode_query_value(&value)));
             }
         }
         let response = match fetch_state_at(&self.daemon, &target) {

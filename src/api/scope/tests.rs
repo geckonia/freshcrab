@@ -2206,13 +2206,21 @@ fn preview_refuses_an_impacted_entry_with_an_unknown_status() {
     // an impacted entry outside it fails the preview closed
     // instead of dropping the row from the confirmation.
     let f = Fixture::new("packages:\n  - foo\n");
-    f.enqueue("foo", "mystery");
+    // The refusal names the entry and its unknown status, but
+    // the status is store-controlled: sanitized and bounded,
+    // so it cannot forge a log line or flood the response.
+    f.enqueue("foo", &format!("mystery\nforged{}", "x".repeat(2000)));
     let current = f.call("", Value::Null, 200);
-    f.call(
+    let refused = f.call(
         "/preview",
         json!({"revision": current["revision"], "edit": {"remove_package": "foo"}}),
         503,
     );
+    let error = refused["error"].as_str().unwrap();
+    assert!(error.contains("foo"), "{error}");
+    assert!(error.contains("mystery"), "{error}");
+    assert!(!error.chars().any(|c| c.is_control()), "{error}");
+    assert!(error.chars().count() < 512, "{}", error.chars().count());
 }
 
 #[test]

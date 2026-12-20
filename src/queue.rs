@@ -3029,6 +3029,27 @@ const STORE_FIELDS: &[&str] = &[
     "outcomes",
 ];
 
+/// Render a store-controlled value for a refusal message:
+/// controls stripped and length bounded. The message is
+/// logged and shown to the operator, so a crafted store must
+/// not forge a log line or flood it through its field name
+/// or version value.
+fn bounded_store_value(text: &str) -> String {
+    strip_newlines(text).chars().take(128).collect()
+}
+
+/// The schema version as named in a refusal: a scalar as
+/// itself (a string bounded like a field name), a compound
+/// value by its kind only — its contents are never rendered.
+fn store_version_label(version: &serde_json::Value) -> String {
+    match version {
+        serde_json::Value::String(text) => format!("\"{}\"", bounded_store_value(text)),
+        serde_json::Value::Array(_) => "<array>".to_string(),
+        serde_json::Value::Object(_) => "<object>".to_string(),
+        other => other.to_string(),
+    }
+}
+
 /// Why a store object must be refused outright, if it must: a
 /// schema version this build does not read, or an unknown
 /// top-level field. Checked on the parsed JSON value before the
@@ -3045,12 +3066,14 @@ fn store_refusal(text: &str, path: &str) -> Option<QueueError> {
         && version.as_u64() != Some(u64::from(STORE_SCHEMA_VERSION))
     {
         return Some(QueueError(format!(
-            "unsupported queue store schema_version {version} in {path}: this build reads schema_version {STORE_SCHEMA_VERSION} and legacy unversioned stores, refusing to load state it may not understand"
+            "unsupported queue store schema_version {} in {path}: this build reads schema_version {STORE_SCHEMA_VERSION} and legacy unversioned stores, refusing to load state it may not understand",
+            store_version_label(version)
         )));
     }
     object.keys().find(|key| !STORE_FIELDS.contains(&key.as_str())).map(|key| {
         QueueError(format!(
-            "unknown top-level field `{key}` in queue store {path}: refusing to load state this build does not understand"
+            "unknown top-level field `{}` in queue store {path}: refusing to load state this build does not understand",
+            bounded_store_value(key)
         ))
     })
 }
@@ -12405,6 +12428,41 @@ mod tests {
             r#"{"schema_version":999,"entries":[]}"#
         );
         drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn store_refusal_sanitizes_and_bounds_the_named_key_and_version() {
+        // The refusal names the offending key/version, but both
+        // are store-controlled: a crafted store must not forge
+        // log lines or flood the error with them.
+        let path = tmp_path();
+        let load = |text: &str| {
+            fs::write(&path, text).unwrap();
+            Queue::open_read(&path)
+        };
+        let hostile = format!("bogus\nforged\r{}", "x".repeat(2000));
+        let mut object = serde_json::Map::new();
+        object.insert("entries".into(), serde_json::json!([]));
+        object.insert(hostile.clone(), serde_json::json!(1));
+        let err = load(&serde_json::Value::Object(object).to_string())
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("bogus"), "{err}");
+        assert!(!err.chars().any(|c| c.is_control()), "{err}");
+        assert!(err.chars().count() < 512, "{}", err.chars().count());
+        for version in [
+            serde_json::json!(hostile),
+            serde_json::json!(vec!["x"; 2000]),
+            serde_json::json!({"nested": "x".repeat(2000)}),
+        ] {
+            let text = serde_json::json!({"schema_version": version, "entries": []}).to_string();
+            let err = load(&text).err().unwrap().to_string();
+            assert!(err.contains("schema_version"), "{err}");
+            assert!(!err.chars().any(|c| c.is_control()), "{err}");
+            assert!(err.chars().count() < 512, "{}", err.chars().count());
+        }
         let _ = fs::remove_file(&path);
     }
 

@@ -4186,6 +4186,35 @@ impl ActivityQuery {
         }
         parsed
     }
+
+    /// The canonical query pairs for this parsed query: one
+    /// pair per key, only the values that differ from the
+    /// default. Serializing the parsed form is how a caller
+    /// holding duplicate keys forwards the effective values
+    /// exactly once: the API refuses duplicate keys, and
+    /// `from_query`'s rules (a later valid range/from/to
+    /// wins, a malformed one keeps the earlier valid value,
+    /// a malformed page/sample clears it) decide which
+    /// duplicate was effective.
+    pub fn to_query_pairs(&self) -> Vec<(&'static str, String)> {
+        let mut pairs = Vec::new();
+        if let Some(range) = self.range {
+            pairs.push(("range", range.to_string()));
+        }
+        if let Some(from) = self.from {
+            pairs.push(("from", day_key(from)));
+        }
+        if let Some(to) = self.to {
+            pairs.push(("to", day_key(to)));
+        }
+        if self.page.number != 0 {
+            pairs.push(("page", self.page.number.to_string()));
+        }
+        if let Some((runs, filings)) = self.page.sample {
+            pairs.push(("sample", format!("{runs}-{filings}")));
+        }
+        pairs
+    }
 }
 
 /// Resolve the query to the day range the stats cover, as
