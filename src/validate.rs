@@ -37,12 +37,14 @@ pub fn is_email_like(value: &str) -> bool {
 /// GitHub top-level routes that are not owners: `github.com/orgs/foo`
 /// is an organization page and `github.com/topics/rust` a topic
 /// page, never the repositories `orgs/foo` or `topics/rust`. The
-/// owner half of an `owner/repo` pair must not name one, in any
-/// case — GitHub owners are case-insensitive. The list is the
-/// route names GitHub itself serves at the top level (pages,
-/// redirects, and login-gated routes), audited against the
-/// live site; a name that is a real owner (`github`, `git`,
-/// `actions`, `community`, ...) is not listed.
+/// list is the route names GitHub itself serves at the top level
+/// (pages, redirects, and login-gated routes), audited against
+/// the live site; a name that is a real owner (`github`, `git`,
+/// `actions`, `community`, ...) is not listed. The routes name
+/// github.com paths only: they are checked when a github.com
+/// URL is classified (`is_github_reserved_owner`), never when
+/// an explicit `owner/repo` is validated — an Enterprise host
+/// may have a real owner named `mobile`.
 const GITHUB_RESERVED_OWNERS: &[&str] = &[
     "about",
     "account",
@@ -102,28 +104,38 @@ const GITHUB_RESERVED_OWNERS: &[&str] = &[
     "wiki",
 ];
 
+/// True when `owner` names a github.com top-level route
+/// rather than an owner, in any case — GitHub owners are
+/// case-insensitive. This is cloud route detection for
+/// classifying a github.com URL path; it is not part of
+/// explicit `owner/repo` validation (`is_owner_repo`), which
+/// is host-independent.
+pub fn is_github_reserved_owner(owner: &str) -> bool {
+    GITHUB_RESERVED_OWNERS
+        .iter()
+        .any(|reserved| owner.eq_ignore_ascii_case(reserved))
+}
+
 /// True when the value is a GitHub `owner/repo` pair: exactly one
 /// `/`, both halves non-empty, each segment only ASCII letters,
-/// digits, `-`, `_` or `.` and never all dots, and the owner
-/// not a reserved top-level route. This is the same grammar
-/// the GitHub releases checker validates before interpolating
-/// the repo into its request URL (a `?` or a second `/` in a
-/// segment would rewrite the request; a segment with no
-/// alphanumeric character names nothing), so a value that
-/// passes here is one the checker accepts — config load and
-/// the checker never disagree. (The GitHub repos rule.)
+/// digits, `-`, `_` or `.` and never all dots. This is the
+/// same grammar the GitHub releases checker validates before
+/// interpolating the repo into its request URL (a `?` or a
+/// second `/` in a segment would rewrite the request; a
+/// segment with no alphanumeric character names nothing), so
+/// a value that passes here is one the checker accepts —
+/// config load and the checker never disagree. The grammar
+/// is host-independent: a github.com route name (`mobile`)
+/// is a valid explicit owner here, because an Enterprise
+/// host may really have one; only github.com URL
+/// classification rejects route names
+/// (`is_github_reserved_owner`). (The GitHub repos rule.)
 pub fn is_owner_repo(value: &str) -> bool {
     let Some((owner, repo)) =
         crate::ident::split_repository(crate::sources::ForgeKind::GitHub, value)
     else {
         return false;
     };
-    if GITHUB_RESERVED_OWNERS
-        .iter()
-        .any(|reserved| owner.eq_ignore_ascii_case(reserved))
-    {
-        return false;
-    }
     [owner, repo].iter().all(|segment| {
         segment.chars().any(|ch| ch.is_ascii_alphanumeric())
             && segment
@@ -246,34 +258,40 @@ mod tests {
     }
 
     #[test]
-    fn is_owner_repo_rejects_github_reserved_owners() {
-        // Top-level GitHub routes are not owners, in any case;
-        // the checker and config load share this grammar.
-        for value in [
-            "orgs/foo",
-            "topics/rust",
-            "Orgs/foo",
-            "explore/foo",
-            "enterprises/foo",
-            "codespaces/foo",
-            "copilot/foo",
-            "stars/foo",
-            "watching/foo",
-            "discussions/foo",
-            "events/foo",
-            "mobile/foo",
-            "readme/foo",
-            "repositories/foo",
-            "terms/foo",
-            "pages/foo",
-            "partners/foo",
-            "status/foo",
-            "wiki/foo",
-            "mirrors/foo",
-            "guides/foo",
+    fn github_reserved_owners_are_route_names_not_explicit_owners() {
+        // Top-level github.com routes are not owners, in any
+        // case — but that is cloud route detection, not
+        // explicit repository validation: `mobile/foo` is a
+        // valid explicit pair (an Enterprise host may have
+        // that owner), and only github.com URL classification
+        // rejects it.
+        for owner in [
+            "orgs",
+            "topics",
+            "Orgs",
+            "explore",
+            "enterprises",
+            "codespaces",
+            "copilot",
+            "stars",
+            "watching",
+            "discussions",
+            "events",
+            "mobile",
+            "readme",
+            "repositories",
+            "terms",
+            "pages",
+            "partners",
+            "status",
+            "wiki",
+            "mirrors",
+            "guides",
         ] {
-            assert!(!is_owner_repo(value), "{value}");
+            assert!(is_github_reserved_owner(owner), "{owner}");
+            assert!(is_owner_repo(&format!("{owner}/foo")), "{owner}");
         }
+        assert!(!is_github_reserved_owner("owner"));
         assert!(is_owner_repo("owner/topics"));
     }
 

@@ -369,8 +369,13 @@ pub fn parse_forge_url(url: &str) -> Option<Forge> {
         // The decoded pair must satisfy the releases checker's
         // grammar: an encoded separator (`owner%2F`) must not
         // select a forge the checker then rejects, winning over
-        // a valid URL forge.
-        if crate::validate::is_owner_repo(&format!("{owner}/{repo}")) {
+        // a valid URL forge. A github.com top-level route
+        // (`orgs`, `topics`, ...) is not an owner either: that
+        // check belongs to this URL classification, not to
+        // explicit `owner/repo` validation.
+        if !crate::validate::is_github_reserved_owner(&owner)
+            && crate::validate::is_owner_repo(&format!("{owner}/{repo}"))
+        {
             return Some(Forge::GitHub {
                 owner,
                 repo: repo.to_string(),
