@@ -247,11 +247,13 @@ pub trait ObsGateway {
     /// caller fails closed instead of routing through another
     /// instance's credentials.
     fn resolve_instance(&self, instance: &str) -> Result<ResolvedInstance, GeectlError>;
-    /// The acting OBS login on this view's client: the Basic
-    /// username the view authenticates as, for the branch project
-    /// and the forward self-check. None when the view carries no
-    /// Basic credentials (Bearer-only, or anonymous): the caller
-    /// then has no login to prove, never another instance's.
+    /// The acting OBS login on this view's client: the Basic or
+    /// Signature username the view authenticates as, for the
+    /// branch project and the forward self-check. None when the
+    /// view carries no Basic or Signature credentials (a bearer
+    /// token alone authenticates but provides no username, and an
+    /// anonymous view names none): the caller then has no login
+    /// to prove, never another instance's.
     fn acting_login(&self) -> Option<String>;
     /// The endpoint of the Gitea instance this view reads
     /// maintainership through: the endpoint of its Gitea

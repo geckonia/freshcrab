@@ -1202,9 +1202,13 @@ through geectl's membership list, minus the `hygiene_projects`
 exclusion list in `config.yaml` (empty by default: nothing is
 excluded). On a lookup failure nothing is swept that run.
 The sweeps need OBS credentials
-(`GEECTL_OBS_USERNAME` / `GEECTL_OBS_PASSWORD`, or `GEECTL_OBS_APIKEY`):
-the build results and the request
-search are authenticated reads, and without them the run fails closed.
+(`GEECTL_OBS_USERNAME` / `GEECTL_OBS_PASSWORD`,
+`GEECTL_OBS_USERNAME` / `GEECTL_OBS_SSH_KEY`, or `GEECTL_OBS_APIKEY`):
+the build results and the request search are authenticated reads,
+and without them the run fails closed. Discovery with no
+`--project` needs a username, so it needs Basic or Signature
+credentials: an API key alone authenticates but provides no
+username, and explicit `--project` is the alternative.
 The package list comes from geectl's authenticated read, so a project that
 is not visible to these credentials cannot be swept — the run fails instead of
 reporting an unchecked result.
@@ -1271,15 +1275,16 @@ without OBS credentials is exit 1.
 A failed read is UNREADABLE, never ELIGIBLE: a failed meta read,
 an undecidable state (over-limit open requests, a truncated
 declined page), no acting login (the instance carries no Basic
-credentials, so maintainership cannot be judged), or no devel
-project for the package all read UNREADABLE with exit 5, and the
+or Signature credentials, so maintainership cannot be judged),
+or no devel project for the package all read UNREADABLE with exit 5, and the
 forward reads UNKNOWN. WRONG-DEVEL cannot arise here: the
 project comes from Factory's own devel lookup. The check does
 not consult the review queue, so a FIXABLE hold on a review
 record is not reflected — the submitter's verdict is HOLD there.
 
 The check needs OBS credentials
-(`GEECTL_OBS_USERNAME` / `GEECTL_OBS_PASSWORD` or
+(`GEECTL_OBS_USERNAME` / `GEECTL_OBS_PASSWORD`,
+`GEECTL_OBS_USERNAME` / `GEECTL_OBS_SSH_KEY`, or
 `GEECTL_OBS_APIKEY`): without any credentials the OBS client
 cannot be built and the run exits 1. An API key authenticates
 but carries no login, so the check reads UNREADABLE — the gate

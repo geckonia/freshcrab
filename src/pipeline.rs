@@ -6881,7 +6881,7 @@ fn poll_maintained_login(
     }
     let Some(login) = login.filter(|v| !v.trim().is_empty()) else {
         return Err(
-            "missing OBS credentials for the maintained-only poll default: set watch_all_packages: true to scan all of Factory, or run with OBS Basic credentials"
+            "missing OBS login for the maintained-only poll default: a bearer token alone authenticates but provides no username; set watch_all_packages: true to scan all of Factory, or run with Basic or Signature OBS credentials"
                 .to_string(),
         );
     };
@@ -7555,10 +7555,11 @@ impl<'h, 'o> PipelineGateSource<'h, 'o> {
         }
     }
 
-    /// The acting login for an instance: the Basic username its
-    /// own client authenticates as. The default instance falls
-    /// back to the pipeline's own client; any other instance
-    /// without a client has no login, so its records read as
+    /// The acting login for an instance: the Basic or Signature
+    /// username its own client authenticates as. The default
+    /// instance falls back to the pipeline's own client; any
+    /// other instance without a client has no login, so its
+    /// records read as
     /// foreign, never as the default user's.
     fn client_username(&self, instance: &str) -> Option<String> {
         if let Some(client) = self.instance_obs.get(instance) {
@@ -18529,8 +18530,8 @@ mod gate_tests {
     /// A credentialed OBS client over the `gate_obs` canned reads
     /// plus canned raw-request reads: `show_request` refuses
     /// unauthenticated calls before any request, so the record
-    /// reads need Basic credentials. Each `(id, xml)` pair cans
-    /// `GET /request/{id}?withhistory=1`.
+    /// reads need authenticated credentials. Each `(id, xml)`
+    /// pair cans `GET /request/{id}?withhistory=1`.
     fn gate_obs_with_requests(
         requests: &[(&str, &str)],
     ) -> &'static geectl::obs::ObsClient<'static> {
@@ -19171,7 +19172,8 @@ mod gate_tests {
 
     #[test]
     fn client_username_resolves_per_instance_logins() {
-        // The acting login is each instance's own Basic username:
+        // The acting login is each instance's own username (Basic
+        // or Signature credentials carry one):
         // the default instance falls back to the pipeline's own
         // (default) client, and any other instance without a
         // client has no login — its records read as foreign,
@@ -30765,10 +30767,12 @@ pub(crate) mod tests {
     fn poll_maintained_scope_missing_login_fails_closed() {
         let config = Config::default();
         let err = poll_maintained_login(&config, None, None).unwrap_err();
-        assert!(err.contains("missing OBS credentials"), "{err}");
+        assert!(err.contains("missing OBS login"), "{err}");
+        assert!(err.contains("bearer token alone authenticates"), "{err}");
+        assert!(err.contains("Basic or Signature"), "{err}");
         assert!(err.contains("watch_all_packages"), "{err}");
         let err = poll_maintained_login(&config, None, Some("   ")).unwrap_err();
-        assert!(err.contains("missing OBS credentials"), "{err}");
+        assert!(err.contains("missing OBS login"), "{err}");
     }
 
     #[test]

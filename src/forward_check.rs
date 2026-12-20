@@ -136,7 +136,7 @@ pub fn check_forward(
     else {
         return unreadable(
             Some(project),
-            "no acting login: the instance carries no Basic credentials".to_string(),
+            "no acting login: the instance carries no Basic or Signature credentials (a bearer token alone provides no username)".to_string(),
         );
     };
     let inputs = match forward_input_for_package(
@@ -393,6 +393,11 @@ mod tests {
         assert_eq!(report.forward, ForwardVerdict::Unknown);
         assert_eq!(report.exit_code(), 5);
         assert!(report.gate_reason.contains("no acting login"));
+        assert!(
+            report.gate_reason.contains("Basic or Signature"),
+            "{}",
+            report.gate_reason
+        );
     }
 
     #[test]

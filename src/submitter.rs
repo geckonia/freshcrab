@@ -2755,8 +2755,9 @@ fn evaluate_forward_for_record(
     // The acting login for the self-check is the candidate's own
     // gateway view only: the check proves the forward landed on
     // the instance it was filed on, as that instance's user. A
-    // view with no Basic credentials abstains — the candidate
-    // defers an hour — instead of judging under another
+    // view with no Basic or Signature credentials abstains — the
+    // candidate defers an hour — instead of judging under
+    // another
     // instance's login.
     let Some(acting_login) = gateway
         .acting_login()
