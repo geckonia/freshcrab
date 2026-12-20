@@ -2868,7 +2868,7 @@ mod tests {
             )
             .with(
                 "https://api.github.com/repos/owner/flowgrind/releases?per_page=100",
-                r#"[{"tag_name": "v0.12", "published_at": "2009-01-15T00:00:00Z"}, {"tag_name": "v0.8.2", "published_at": "2021-06-01T00:00:00Z"}]"#,
+                r#"[{"tag_name": "v0.12", "draft": false, "prerelease": false, "published_at": "2009-01-15T00:00:00Z"}, {"tag_name": "v0.8.2", "draft": false, "prerelease": false, "published_at": "2021-06-01T00:00:00Z"}]"#,
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
         let watcher = watcher_with_upstream(http, live(), "owner/flowgrind");
@@ -2897,7 +2897,7 @@ mod tests {
             )
             .with(
                 "https://api.github.com/repos/owner/flowgrind/releases?per_page=100",
-                r#"[{"tag_name": "v0.12", "published_at": "2009-01-15T00:00:00Z"}, {"tag_name": "v0.8.2", "published_at": "2021-06-01T00:00:00Z"}]"#,
+                r#"[{"tag_name": "v0.12", "draft": false, "prerelease": false, "published_at": "2009-01-15T00:00:00Z"}, {"tag_name": "v0.8.2", "draft": false, "prerelease": false, "published_at": "2021-06-01T00:00:00Z"}]"#,
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
         let watcher = watcher_with_upstream(http, dry_run, "owner/flowgrind");
@@ -2917,7 +2917,7 @@ mod tests {
         // tracked stream); only the date veto blocks it.
         let http = sweep_http(&[("rust", "1.9", "2.0")]).with(
             "https://api.github.com/repos/owner/rust/releases?per_page=100",
-            r#"[{"tag_name": "rust-v2.0", "published_at": "2009-01-15T00:00:00Z"}, {"tag_name": "rust-v1.9", "published_at": "2021-06-01T00:00:00Z"}]"#,
+            r#"[{"tag_name": "rust-v2.0", "draft": false, "prerelease": false, "published_at": "2009-01-15T00:00:00Z"}, {"tag_name": "rust-v1.9", "draft": false, "prerelease": false, "published_at": "2021-06-01T00:00:00Z"}]"#,
         );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
         let watcher = watcher_with_http(http, live());
@@ -2930,7 +2930,7 @@ mod tests {
         // not the confirm, is what blocked it above.
         let http = sweep_http(&[("rust", "1.9", "2.0")]).with(
             "https://api.github.com/repos/owner/rust/releases?per_page=100",
-            r#"[{"tag_name": "rust-v2.0", "published_at": "2024-01-15T00:00:00Z"}, {"tag_name": "rust-v1.9", "published_at": "2023-05-01T00:00:00Z"}]"#,
+            r#"[{"tag_name": "rust-v2.0", "draft": false, "prerelease": false, "published_at": "2024-01-15T00:00:00Z"}, {"tag_name": "rust-v1.9", "draft": false, "prerelease": false, "published_at": "2023-05-01T00:00:00Z"}]"#,
         );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
         let watcher = watcher_with_http(http, live());
@@ -2961,7 +2961,7 @@ mod tests {
             )
             .with(
                 "https://api.github.com/repos/owner/foo/releases?per_page=100",
-                r#"[{"tag_name": "v2.0", "published_at": "2024-01-15T10:30:00Z"}, {"tag_name": "v1.9", "published_at": "2023-05-01T00:00:00Z"}]"#,
+                r#"[{"tag_name": "v2.0", "draft": false, "prerelease": false, "published_at": "2024-01-15T10:30:00Z"}, {"tag_name": "v1.9", "draft": false, "prerelease": false, "published_at": "2023-05-01T00:00:00Z"}]"#,
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
         let watcher = watcher_with_upstream(http, live(), "owner/foo");
@@ -2992,7 +2992,7 @@ mod tests {
             )
             .with(
                 "https://api.github.com/repos/owner/foo/releases?per_page=100",
-                r#"[{"tag_name": "v2.0", "published_at": "2024-01-15T10:30:00Z"}, {"tag_name": "v1.9", "published_at": "2024-01-15T10:30:00Z"}]"#,
+                r#"[{"tag_name": "v2.0", "draft": false, "prerelease": false, "published_at": "2024-01-15T10:30:00Z"}, {"tag_name": "v1.9", "draft": false, "prerelease": false, "published_at": "2024-01-15T10:30:00Z"}]"#,
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
         let watcher = watcher_with_upstream(http, live(), "owner/foo");
@@ -3022,7 +3022,7 @@ mod tests {
             )
             .with(
                 "https://api.github.com/repos/owner/foo/releases?per_page=100",
-                r#"[{"tag_name": "v2.0", "published_at": "2024-01-15T10:30:00Z"}]"#,
+                r#"[{"tag_name": "v2.0", "draft": false, "prerelease": false, "published_at": "2024-01-15T10:30:00Z"}]"#,
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
         let watcher = watcher_with_upstream(http, live(), "owner/foo");
@@ -3104,7 +3104,7 @@ mod tests {
         // list has the sibling tag for 2.0 but no `rust-v2.0` tag.
         let http = sweep_http(&[("rust", "1.9", "2.0")]).with(
             "https://api.github.com/repos/owner/rust/releases?per_page=100",
-            r#"[{"tag_name": "rusty-v8-2.0"}, {"tag_name": "rust-v1.9"}]"#,
+            r#"[{"tag_name": "rusty-v8-2.0", "draft": false, "prerelease": false}, {"tag_name": "rust-v1.9", "draft": false, "prerelease": false}]"#,
         );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
         let watcher = watcher_with_http(http, live());
@@ -3124,7 +3124,7 @@ mod tests {
         // The tracked stream does have 2.0: the same candidate queues.
         let http = sweep_http(&[("rust", "1.9", "2.0")]).with(
             "https://api.github.com/repos/owner/rust/releases?per_page=100",
-            r#"[{"tag_name": "rusty-v8-2.0"}, {"tag_name": "rust-v2.0"}]"#,
+            r#"[{"tag_name": "rusty-v8-2.0", "draft": false, "prerelease": false}, {"tag_name": "rust-v2.0", "draft": false, "prerelease": false}]"#,
         );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
         let watcher = watcher_with_http(http, live());
@@ -3159,7 +3159,7 @@ mod tests {
     fn tag_regex_track_filters_the_stream() {
         let http = sweep_http(&[("rust", "1.9", "2.0")]).with(
             "https://api.github.com/repos/owner/rust/releases?per_page=100",
-            r#"[{"tag_name": "rusty-v8-2.0"}]"#,
+            r#"[{"tag_name": "rusty-v8-2.0", "draft": false, "prerelease": false}]"#,
         );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
         let watcher = watcher_with_http(http, live());
@@ -3669,7 +3669,7 @@ mod tests {
             )
             .with(
                 "https://api.github.com/repos/owner/flowgrind/releases?per_page=100",
-                r#"[{"tag_name": "v0.12", "published_at": "2009-01-15T00:00:00Z"}, {"tag_name": "v0.8.2", "published_at": "2021-06-01T00:00:00Z"}]"#,
+                r#"[{"tag_name": "v0.12", "draft": false, "prerelease": false, "published_at": "2009-01-15T00:00:00Z"}, {"tag_name": "v0.8.2", "draft": false, "prerelease": false, "published_at": "2021-06-01T00:00:00Z"}]"#,
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
         let watcher = watcher_with_http(http, live());
@@ -4059,7 +4059,7 @@ mod tests {
             )
             .with(
                 "https://api.github.com/repos/owner/flowgrind/releases?per_page=100",
-                r#"[{"tag_name": "v0.12", "published_at": "2009-01-15T00:00:00Z"}, {"tag_name": "v0.8.2", "published_at": "2021-06-01T00:00:00Z"}]"#,
+                r#"[{"tag_name": "v0.12", "draft": false, "prerelease": false, "published_at": "2009-01-15T00:00:00Z"}, {"tag_name": "v0.8.2", "draft": false, "prerelease": false, "published_at": "2021-06-01T00:00:00Z"}]"#,
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
         let watcher = watcher_with_http(http, live());
@@ -4182,11 +4182,11 @@ mod tests {
             )
             .with(
                 "https://api.github.com/repos/ownerA/foo/releases?per_page=100",
-                r#"[{"tag_name": "v2.0", "published_at": "2024-01-15T10:30:00Z"}, {"tag_name": "v1.9", "published_at": "2023-05-01T00:00:00Z"}]"#,
+                r#"[{"tag_name": "v2.0", "draft": false, "prerelease": false, "published_at": "2024-01-15T10:30:00Z"}, {"tag_name": "v1.9", "draft": false, "prerelease": false, "published_at": "2023-05-01T00:00:00Z"}]"#,
             )
             .with(
                 "https://api.github.com/repos/ownerB/foo/releases?per_page=100",
-                r#"[{"tag_name": "v2.0", "published_at": "2009-01-15T00:00:00Z"}, {"tag_name": "v1.9", "published_at": "2021-06-01T00:00:00Z"}]"#,
+                r#"[{"tag_name": "v2.0", "draft": false, "prerelease": false, "published_at": "2009-01-15T00:00:00Z"}, {"tag_name": "v1.9", "draft": false, "prerelease": false, "published_at": "2021-06-01T00:00:00Z"}]"#,
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
         let watcher = watcher_with_http(http, live());
@@ -4236,11 +4236,11 @@ mod tests {
             )
             .with(
                 "https://api.github.com/repos/ownerB/foo/releases?per_page=100",
-                r#"[{"tag_name": "v2.0", "published_at": "2024-01-15T10:30:00Z"}, {"tag_name": "v1.9", "published_at": "2023-05-01T00:00:00Z"}]"#,
+                r#"[{"tag_name": "v2.0", "draft": false, "prerelease": false, "published_at": "2024-01-15T10:30:00Z"}, {"tag_name": "v1.9", "draft": false, "prerelease": false, "published_at": "2023-05-01T00:00:00Z"}]"#,
             )
             .with(
                 "https://api.github.com/repos/ownerC/foo/releases?per_page=100",
-                r#"[{"tag_name": "v2.0", "published_at": "2009-01-15T00:00:00Z"}, {"tag_name": "v1.9", "published_at": "2021-06-01T00:00:00Z"}]"#,
+                r#"[{"tag_name": "v2.0", "draft": false, "prerelease": false, "published_at": "2009-01-15T00:00:00Z"}, {"tag_name": "v1.9", "draft": false, "prerelease": false, "published_at": "2021-06-01T00:00:00Z"}]"#,
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
         let watcher = watcher_with_upstream(http, live(), "ownerC/foo");
@@ -4325,7 +4325,7 @@ mod tests {
             )
             .with(
                 "https://api.github.com/repos/owner/requests/releases?per_page=100",
-                r#"[{"tag_name": "v2.0", "published_at": "2009-01-15T00:00:00Z"}, {"tag_name": "v1.9", "published_at": "2021-06-01T00:00:00Z"}]"#,
+                r#"[{"tag_name": "v2.0", "draft": false, "prerelease": false, "published_at": "2009-01-15T00:00:00Z"}, {"tag_name": "v1.9", "draft": false, "prerelease": false, "published_at": "2021-06-01T00:00:00Z"}]"#,
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
         let watcher = watcher_with_http(http, live());
@@ -4368,7 +4368,7 @@ mod tests {
             )
             .with(
                 "https://api.github.com/repos/owner/requests/releases?per_page=100",
-                r#"[{"tag_name": "v3.0", "published_at": "2024-01-15T00:00:00Z"}, {"tag_name": "v1.9", "published_at": "2023-05-01T00:00:00Z"}]"#,
+                r#"[{"tag_name": "v3.0", "draft": false, "prerelease": false, "published_at": "2024-01-15T00:00:00Z"}, {"tag_name": "v1.9", "draft": false, "prerelease": false, "published_at": "2023-05-01T00:00:00Z"}]"#,
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
         let watcher = watcher_with_http(http, live());

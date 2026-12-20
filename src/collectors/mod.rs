@@ -500,7 +500,7 @@ mod tests {
         // The sibling stream has 2.0; the tracked stream stops at 1.9.
         let http = FakeHttpClient::new().with(
             "https://api.github.com/repos/owner/rust/releases?per_page=100",
-            r#"[{"tag_name": "rusty-v8-2.0"}, {"tag_name": "rust-v1.9"}]"#,
+            r#"[{"tag_name": "rusty-v8-2.0", "draft": false, "prerelease": false}, {"tag_name": "rust-v1.9", "draft": false, "prerelease": false}]"#,
         );
         let checker = upstream::GithubReleasesChecker::new(&http, "owner/rust");
         let filter = upstream::TagFilter::Prefix("rust-v".to_string());
@@ -518,7 +518,7 @@ mod tests {
         // The tracked stream does have 2.0: it confirms.
         let http = FakeHttpClient::new().with(
             "https://api.github.com/repos/owner/rust/releases?per_page=100",
-            r#"[{"tag_name": "rusty-v8-2.0"}, {"tag_name": "rust-v2.0"}]"#,
+            r#"[{"tag_name": "rusty-v8-2.0", "draft": false, "prerelease": false}, {"tag_name": "rust-v2.0", "draft": false, "prerelease": false}]"#,
         );
         let checker = upstream::GithubReleasesChecker::new(&http, "owner/rust");
         assert_eq!(
@@ -547,7 +547,7 @@ mod tests {
         use crate::http::FakeHttpClient;
         let http = FakeHttpClient::new().with(
             "https://api.github.com/repos/owner/rust/releases?per_page=100",
-            r#"[{"tag_name": "rust-v2.0"}]"#,
+            r#"[{"tag_name": "rust-v2.0", "draft": false, "prerelease": false}]"#,
         );
         let checker = upstream::GithubReleasesChecker::new(&http, "owner/rust");
         let candidates = vec![candidate("repology", "2.0", true)];

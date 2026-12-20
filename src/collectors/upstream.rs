@@ -6,7 +6,7 @@
 //!
 //! [`GithubReleasesChecker`] implements the check for projects hosted on
 //! GitHub: it lists the repository releases via the GitHub API and looks
-//! for a tag whose version (leading `v` stripped) equals the candidate
+//! for a tag whose version (leading `v`/`V` stripped) equals the candidate
 //! (by RPM comparison). The repository (owner/repo) is supplied per
 //! package by the caller; the package name plays no part in it.
 //!
@@ -100,7 +100,7 @@ impl TagFilter {
     /// True when `tag` is on this stream and names `version`: the
     /// tag with the stream marker stripped (the matched prefix, or
     /// the text up to the end of the regex match), an optional
-    /// leading `v` stripped, compared with RPM comparison. A regex
+    /// leading `v`/`V` stripped, compared with RPM comparison. A regex
     /// that consumes the version matches nothing, so anchor it to
     /// the stream prefix (e.g. `^rust-v`), never to the version
     /// itself. The match must start at the tag: an unanchored
@@ -120,7 +120,7 @@ impl TagFilter {
                 _ => return false,
             },
         };
-        let rest = rest.strip_prefix('v').unwrap_or(rest);
+        let rest = rest.strip_prefix(['v', 'V']).unwrap_or(rest);
         rpmvercmp(rest, version) == Ordering::Equal
     }
 }
@@ -156,10 +156,10 @@ fn truncated_error(kind: &str) -> HttpError {
     ))
 }
 
-/// True when `tag` names `version`: a leading `v` stripped, compared
+/// True when `tag` names `version`: a leading `v`/`V` stripped, compared
 /// with RPM comparison.
 fn tag_matches(tag: &str, version: &str) -> bool {
-    rpmvercmp(tag.strip_prefix('v').unwrap_or(tag), version) == Ordering::Equal
+    rpmvercmp(tag.strip_prefix(['v', 'V']).unwrap_or(tag), version) == Ordering::Equal
 }
 
 /// An upstream check that confirms nothing.
@@ -173,17 +173,17 @@ impl UpstreamChecker for NoUpstreamChecker {
 
 #[derive(Debug, Deserialize)]
 struct GithubRelease {
-    #[serde(default)]
+    // Required, like `draft`/`prerelease`: a release entry
+    // without them is malformed, never a stable release by
+    // default.
     tag_name: String,
     /// When the release was published (RFC 3339). Absent on old
     /// releases and on draft releases.
     #[serde(default)]
     published_at: Option<String>,
     /// A draft release names no consumable version.
-    #[serde(default)]
     draft: bool,
     /// A prerelease names no stable version.
-    #[serde(default)]
     prerelease: bool,
 }
 
@@ -201,7 +201,7 @@ fn parse_github_releases(body: &str) -> Result<Vec<GithubRelease>, HttpError> {
         .map_err(|e| HttpError::Other(format!("invalid GitHub releases response: {e}")))
 }
 
-/// The release whose tag matches `version` (leading `v` stripped,
+/// The release whose tag matches `version` (leading `v`/`V` stripped,
 /// compared with RPM comparison), if any.
 fn matching_release<'a>(releases: &'a [GithubRelease], version: &str) -> Option<&'a GithubRelease> {
     releases
@@ -210,7 +210,7 @@ fn matching_release<'a>(releases: &'a [GithubRelease], version: &str) -> Option<
 }
 
 /// Parse a GitHub releases list and check whether any tag matches
-/// `version` (leading `v` stripped, compared with RPM comparison).
+/// `version` (leading `v`/`V` stripped, compared with RPM comparison).
 /// A body that fails to parse is an error, never a non-match: a
 /// 200-with-garbage must fail the confirm, not read as "no release".
 pub fn github_has_release(body: &str, version: &str) -> Result<bool, HttpError> {
@@ -454,7 +454,7 @@ impl<'a> UpstreamChecker for GithubReleasesChecker<'a> {
 
 #[derive(Debug, Deserialize)]
 struct GitlabTag {
-    #[serde(default)]
+    // Required: a tag entry without a name is malformed.
     name: String,
     /// The tag's commit, carrying the commit date. Absent on a tag
     /// the API returns without commit data.
@@ -469,7 +469,7 @@ struct GitlabCommit {
     committed_date: Option<String>,
 }
 
-/// The tag whose name matches `version` (leading `v` stripped,
+/// The tag whose name matches `version` (leading `v`/`V` stripped,
 /// compared with RPM comparison), if any.
 fn matching_tag<'a>(tags: &'a [GitlabTag], version: &str) -> Option<&'a GitlabTag> {
     tags.iter().find(|tag| tag_matches(&tag.name, version))
@@ -494,7 +494,7 @@ fn matching_tagged_tag<'a>(
 }
 
 /// Parse a GitLab tags list and check whether any tag matches
-/// `version` (leading `v` stripped, compared with RPM comparison).
+/// `version` (leading `v`/`V` stripped, compared with RPM comparison).
 /// A body that fails to parse is an error, never a non-match: a
 /// 200-with-garbage must fail the confirm, not read as "no release".
 pub fn gitlab_has_release(body: &str, version: &str) -> Result<bool, HttpError> {
@@ -528,7 +528,7 @@ pub fn gitlab_has_tagged_release(
 /// The commit date (`committed_date`) of the tag on `filter`'s
 /// stream naming `version`, or None when there is no such tag or
 /// it carries no date. The tagged twin of `gitlab_release_date`:
-/// the untagged lookup strips only a leading `v`, so it never
+/// the untagged lookup strips only a leading `v`/`V`, so it never
 /// finds a prefixed tag like `rust-v2.0`.
 pub fn gitlab_release_date_tagged(
     body: &str,
@@ -543,7 +543,7 @@ pub fn gitlab_release_date_tagged(
 
 /// The upstream check for projects hosted on GitLab: it lists the
 /// repository tags via the GitLab API and looks for a tag whose
-/// version (leading `v` stripped) equals the candidate (by RPM
+/// version (leading `v`/`V` stripped) equals the candidate (by RPM
 /// comparison). The host (`gitlab.com`, or a self-hosted instance)
 /// and the project path (`group/project`, subgroups included) are
 /// supplied per package by the caller.
@@ -723,9 +723,9 @@ mod tests {
     use crate::http::FakeHttpClient;
 
     const FIXTURE: &str = r#"[
-        {"tag_name": "v2.0"},
-        {"tag_name": "v1.9"},
-        {"tag_name": "2.0.1"}
+        {"tag_name": "v2.0", "draft": false, "prerelease": false},
+        {"tag_name": "v1.9", "draft": false, "prerelease": false},
+        {"tag_name": "2.0.1", "draft": false, "prerelease": false}
     ]"#;
 
     #[test]
@@ -767,11 +767,52 @@ mod tests {
     }
 
     #[test]
+    fn tag_with_capital_v_prefix_matches() {
+        // `V2.0` names 2.0 like `v2.0`, on both forges and on a
+        // tagged stream after its prefix.
+        let body = r#"[{"tag_name": "V2.0", "draft": false, "prerelease": false}]"#;
+        assert!(github_has_release(body, "2.0").unwrap());
+        assert!(gitlab_has_release(r#"[{"name": "V2.0"}]"#, "2.0").unwrap());
+        let filter = TagFilter::Prefix("rust-".to_string());
+        let body = r#"[{"tag_name": "rust-V2.0", "draft": false, "prerelease": false}]"#;
+        assert!(github_has_tagged_release(body, "2.0", &filter).unwrap());
+    }
+
+    #[test]
+    fn tag_separator_equivalence_is_pinned() {
+        // rpmvercmp skips separators, so `v1-0` and `v1_0` name
+        // version 1.0. Pin it: a future exact-string compare
+        // must change this deliberately, not by accident.
+        for tag in ["v1-0", "v1_0", "v1.0"] {
+            let body = format!(r#"[{{"tag_name": "{tag}", "draft": false, "prerelease": false}}]"#);
+            assert!(github_has_release(&body, "1.0").unwrap(), "{tag}");
+        }
+    }
+
+    #[test]
+    fn github_release_missing_required_fields_is_an_error() {
+        // A release without `tag_name`, `draft`, or `prerelease`
+        // is not a stable release by default: the fields are
+        // required, so a malformed entry fails the read instead
+        // of confirming.
+        for body in [
+            r#"[{"draft": false, "prerelease": false}]"#,
+            r#"[{"tag_name": "v2.0", "prerelease": false}]"#,
+            r#"[{"tag_name": "v2.0", "draft": false}]"#,
+            r#"[{"tag_name": "v2.0", "draft": null, "prerelease": false}]"#,
+        ] {
+            assert!(github_has_release(body, "2.0").is_err(), "{body}");
+        }
+        // The GitLab twin: a tag without `name` fails the read.
+        assert!(gitlab_has_release(r#"[{"commit": {}}]"#, "2.0").is_err());
+    }
+
+    #[test]
     fn tagged_release_needs_the_stream_prefix() {
         let filter = TagFilter::Prefix("rust-v".to_string());
         assert!(
             github_has_tagged_release(
-                r#"[{"tag_name": "rust-v2.0"}, {"tag_name": "rusty-v8-2.0"}]"#,
+                r#"[{"tag_name": "rust-v2.0", "draft": false, "prerelease": false}, {"tag_name": "rusty-v8-2.0", "draft": false, "prerelease": false}]"#,
                 "2.0",
                 &filter
             )
@@ -779,12 +820,21 @@ mod tests {
         );
         // The sibling tag alone never names the version.
         assert!(
-            !github_has_tagged_release(r#"[{"tag_name": "rusty-v8-2.0"}]"#, "2.0", &filter)
-                .unwrap()
+            !github_has_tagged_release(
+                r#"[{"tag_name": "rusty-v8-2.0", "draft": false, "prerelease": false}]"#,
+                "2.0",
+                &filter
+            )
+            .unwrap()
         );
         // A `v` after the prefix is stripped, like the untagged path.
         assert!(
-            github_has_tagged_release(r#"[{"tag_name": "rust-vv2.0"}]"#, "2.0", &filter).unwrap()
+            github_has_tagged_release(
+                r#"[{"tag_name": "rust-vv2.0", "draft": false, "prerelease": false}]"#,
+                "2.0",
+                &filter
+            )
+            .unwrap()
         );
     }
 
@@ -792,12 +842,21 @@ mod tests {
     fn tagged_release_regex_matches_the_stream_prefix() {
         let filter = TagFilter::Regex(regex::Regex::new("^rust-v").unwrap());
         assert!(
-            github_has_tagged_release(r#"[{"tag_name": "rust-v2.0"}]"#, "2.0", &filter).unwrap()
+            github_has_tagged_release(
+                r#"[{"tag_name": "rust-v2.0", "draft": false, "prerelease": false}]"#,
+                "2.0",
+                &filter
+            )
+            .unwrap()
         );
         // The sibling tag does not match the stream.
         assert!(
-            !github_has_tagged_release(r#"[{"tag_name": "rusty-v8-2.0"}]"#, "2.0", &filter)
-                .unwrap()
+            !github_has_tagged_release(
+                r#"[{"tag_name": "rusty-v8-2.0", "draft": false, "prerelease": false}]"#,
+                "2.0",
+                &filter
+            )
+            .unwrap()
         );
     }
 
@@ -812,9 +871,9 @@ mod tests {
     }
 
     const DATED_FIXTURE: &str = r#"[
-        {"tag_name": "v2.0", "published_at": "2024-01-15T10:30:00Z"},
-        {"tag_name": "v1.9", "published_at": "2023-05-01T00:00:00Z"},
-        {"tag_name": "2.0.1"}
+        {"tag_name": "v2.0", "draft": false, "prerelease": false, "published_at": "2024-01-15T10:30:00Z"},
+        {"tag_name": "v1.9", "draft": false, "prerelease": false, "published_at": "2023-05-01T00:00:00Z"},
+        {"tag_name": "2.0.1", "draft": false, "prerelease": false}
     ]"#;
 
     #[test]
@@ -843,8 +902,8 @@ mod tests {
     fn newer_by_date_older_candidate_is_false() {
         // flowgrind shape: 0.12 sorts higher than 0.8.2 but is older.
         let body = r#"[
-            {"tag_name": "v0.12", "published_at": "2009-01-15T00:00:00Z"},
-            {"tag_name": "v0.8.2", "published_at": "2021-06-01T00:00:00Z"}
+            {"tag_name": "v0.12", "draft": false, "prerelease": false, "published_at": "2009-01-15T00:00:00Z"},
+            {"tag_name": "v0.8.2", "draft": false, "prerelease": false, "published_at": "2021-06-01T00:00:00Z"}
         ]"#;
         let http = FakeHttpClient::new().with(
             "https://api.github.com/repos/owner/flowgrind/releases?per_page=100",
@@ -886,8 +945,8 @@ mod tests {
     fn newer_by_date_equal_dates_is_false() {
         // Strictly newer: the same release date is not newer.
         let body = r#"[
-            {"tag_name": "v2.0", "published_at": "2024-01-15T10:30:00Z"},
-            {"tag_name": "v1.9", "published_at": "2024-01-15T10:30:00Z"}
+            {"tag_name": "v2.0", "draft": false, "prerelease": false, "published_at": "2024-01-15T10:30:00Z"},
+            {"tag_name": "v1.9", "draft": false, "prerelease": false, "published_at": "2024-01-15T10:30:00Z"}
         ]"#;
         let http = FakeHttpClient::new().with(
             "https://api.github.com/repos/owner/foo/releases?per_page=100",
@@ -903,8 +962,8 @@ mod tests {
     #[test]
     fn newer_by_date_unparsable_date_is_none() {
         let body = r#"[
-            {"tag_name": "v2.0", "published_at": "yesterday"},
-            {"tag_name": "v1.9", "published_at": "2023-05-01T00:00:00Z"}
+            {"tag_name": "v2.0", "draft": false, "prerelease": false, "published_at": "yesterday"},
+            {"tag_name": "v1.9", "draft": false, "prerelease": false, "published_at": "2023-05-01T00:00:00Z"}
         ]"#;
         let http = FakeHttpClient::new().with(
             "https://api.github.com/repos/owner/foo/releases?per_page=100",
@@ -938,12 +997,12 @@ mod tests {
         // The tag-tracked twin of the flowgrind case: the
         // candidate sorts higher but dates older, on the tracked
         // `rust-v*` stream. The untagged lookup cannot see these
-        // tags at all (it strips only a leading `v`), so it
+        // tags at all (it strips only a leading `v`/`V`/`V`), so it
         // returns no verdict -- the tagged lookup is what makes
         // the veto fire for tag-tracked packages.
         let body = r#"[
-            {"tag_name": "rust-v2.0", "published_at": "2009-01-15T00:00:00Z"},
-            {"tag_name": "rust-v1.9", "published_at": "2021-06-01T00:00:00Z"}
+            {"tag_name": "rust-v2.0", "draft": false, "prerelease": false, "published_at": "2009-01-15T00:00:00Z"},
+            {"tag_name": "rust-v1.9", "draft": false, "prerelease": false, "published_at": "2021-06-01T00:00:00Z"}
         ]"#;
         let http = FakeHttpClient::new().with(
             "https://api.github.com/repos/owner/rust/releases?per_page=100",
@@ -963,8 +1022,8 @@ mod tests {
     #[test]
     fn newer_by_date_tagged_newer_candidate_on_stream_is_true() {
         let body = r#"[
-            {"tag_name": "rust-v2.0", "published_at": "2024-01-15T00:00:00Z"},
-            {"tag_name": "rust-v1.9", "published_at": "2023-05-01T00:00:00Z"}
+            {"tag_name": "rust-v2.0", "draft": false, "prerelease": false, "published_at": "2024-01-15T00:00:00Z"},
+            {"tag_name": "rust-v1.9", "draft": false, "prerelease": false, "published_at": "2023-05-01T00:00:00Z"}
         ]"#;
         let http = FakeHttpClient::new().with(
             "https://api.github.com/repos/owner/rust/releases?per_page=100",
@@ -985,8 +1044,8 @@ mod tests {
         // Only the tracked stream's dates count: the sibling
         // `rusty-v8-2.0` tag must not stand in for 2.0's date.
         let body = r#"[
-            {"tag_name": "rusty-v8-2.0", "published_at": "2024-01-15T00:00:00Z"},
-            {"tag_name": "rust-v1.9", "published_at": "2023-05-01T00:00:00Z"}
+            {"tag_name": "rusty-v8-2.0", "draft": false, "prerelease": false, "published_at": "2024-01-15T00:00:00Z"},
+            {"tag_name": "rust-v1.9", "draft": false, "prerelease": false, "published_at": "2023-05-01T00:00:00Z"}
         ]"#;
         let http = FakeHttpClient::new().with(
             "https://api.github.com/repos/owner/rust/releases?per_page=100",
@@ -1135,7 +1194,7 @@ mod tests {
         // The tag-tracked twin of the GitHub confirm: only the
         // tracked `rust-v*` stream confirms 2.0 — the untagged
         // lookup cannot see these tags at all (it strips only a
-        // leading `v`), so without the override a GitLab
+        // leading `v`/`V`), so without the override a GitLab
         // tag-tracked package never confirms.
         let body = r#"[
             {"name": "rust-v2.0", "commit": {"committed_date": "2024-01-15T10:30:00Z"}},
@@ -1211,7 +1270,11 @@ mod tests {
 
     fn full_github_page(tag_prefix: &str) -> String {
         let rows: Vec<String> = (0..100)
-            .map(|i| format!(r#"{{"tag_name": "{tag_prefix}{i}.0"}}"#))
+            .map(|i| {
+                format!(
+                    r#"{{"tag_name": "{tag_prefix}{i}.0", "draft": false, "prerelease": false}}"#
+                )
+            })
             .collect();
         format!("[{}]", rows.join(","))
     }
@@ -1222,15 +1285,15 @@ mod tests {
         // release: it never confirms a candidate, and its date
         // never stands in for the stable release date.
         let body = r#"[
-            {"tag_name": "v2.0", "prerelease": true, "published_at": "2024-01-15T10:30:00Z"},
-            {"tag_name": "v1.9", "draft": true, "published_at": "2023-05-01T00:00:00Z"}
+            {"tag_name": "v2.0", "draft": false, "prerelease": true, "published_at": "2024-01-15T10:30:00Z"},
+            {"tag_name": "v1.9", "prerelease": false, "draft": true, "published_at": "2023-05-01T00:00:00Z"}
         ]"#;
         assert!(!github_has_release(body, "2.0").unwrap());
         assert!(!github_has_release(body, "1.9").unwrap());
         assert_eq!(github_release_date(body, "2.0").unwrap(), None);
         // A stable release for the same version still confirms.
         let body = r#"[
-            {"tag_name": "v2.0", "prerelease": true},
+            {"tag_name": "v2.0", "draft": false, "prerelease": true},
             {"tag_name": "v2.0", "prerelease": false, "draft": false}
         ]"#;
         assert!(github_has_release(body, "2.0").unwrap());
@@ -1247,7 +1310,7 @@ mod tests {
             )
             .with(
                 "https://api.github.com/repos/owner/foo/releases?per_page=100&page=2",
-                r#"[{"tag_name": "v2.0"}]"#,
+                r#"[{"tag_name": "v2.0", "draft": false, "prerelease": false}]"#,
             );
         let checker = GithubReleasesChecker::new(&http, "owner/foo");
         assert!(checker.confirm("foo", "2.0").unwrap());
@@ -1284,8 +1347,8 @@ mod tests {
             .with(
                 "https://api.github.com/repos/owner/foo/releases?per_page=100&page=2",
                 r#"[
-                    {"tag_name": "v2.0", "published_at": "2009-01-15T00:00:00Z"},
-                    {"tag_name": "v1.9", "published_at": "2021-06-01T00:00:00Z"}
+                    {"tag_name": "v2.0", "draft": false, "prerelease": false, "published_at": "2009-01-15T00:00:00Z"},
+                    {"tag_name": "v1.9", "draft": false, "prerelease": false, "published_at": "2021-06-01T00:00:00Z"}
                 ]"#,
             );
         let checker = GithubReleasesChecker::new(&http, "owner/foo");
@@ -1350,8 +1413,8 @@ mod tests {
             .with(
                 &github_page_url(2),
                 r#"[
-                    {"tag_name": "v2.0", "published_at": "2009-01-15T00:00:00Z"},
-                    {"tag_name": "v1.9", "published_at": "2021-06-01T00:00:00Z"}
+                    {"tag_name": "v2.0", "draft": false, "prerelease": false, "published_at": "2009-01-15T00:00:00Z"},
+                    {"tag_name": "v1.9", "draft": false, "prerelease": false, "published_at": "2021-06-01T00:00:00Z"}
                 ]"#,
             );
         let checker = GithubReleasesChecker::new(&http, "owner/foo");
@@ -1372,10 +1435,12 @@ mod tests {
         // page 1 does both, and the date scan reuses the
         // confirmation pages.
         let mut rows: Vec<String> = (0..99)
-            .map(|i| format!(r#"{{"tag_name": "rust-v9.{i}.0"}}"#))
+            .map(|i| {
+                format!(r#"{{"tag_name": "rust-v9.{i}.0", "draft": false, "prerelease": false}}"#)
+            })
             .collect();
         rows.push(
-            r#"{"tag_name": "rust-v2.0", "prerelease": true, "published_at": "2025-01-01T00:00:00Z"}"#
+            r#"{"tag_name": "rust-v2.0", "draft": false, "prerelease": true, "published_at": "2025-01-01T00:00:00Z"}"#
                 .to_string(),
         );
         let page1 = format!("[{}]", rows.join(","));
@@ -1387,8 +1452,8 @@ mod tests {
             .with(
                 "https://api.github.com/repos/owner/rust/releases?per_page=100&page=2",
                 r#"[
-                    {"tag_name": "rust-v2.0", "published_at": "2009-01-15T00:00:00Z"},
-                    {"tag_name": "rust-v1.9", "published_at": "2021-06-01T00:00:00Z"}
+                    {"tag_name": "rust-v2.0", "draft": false, "prerelease": false, "published_at": "2009-01-15T00:00:00Z"},
+                    {"tag_name": "rust-v1.9", "draft": false, "prerelease": false, "published_at": "2021-06-01T00:00:00Z"}
                 ]"#,
             );
         let checker = GithubReleasesChecker::new(&http, "owner/rust");
@@ -1427,7 +1492,10 @@ mod tests {
         // pages are read once.
         let http = FakeHttpClient::new()
             .with(&github_page_url(1), &full_github_page("v9."))
-            .with(&github_page_url(2), r#"[{"tag_name": "v1.9"}]"#);
+            .with(
+                &github_page_url(2),
+                r#"[{"tag_name": "v1.9", "draft": false, "prerelease": false}]"#,
+            );
         let checker = GithubReleasesChecker::new(&http, "owner/foo");
         assert!(!checker.confirm("foo", "2.0").unwrap());
         assert_eq!(checker.newer_by_date("foo", "2.0", "1.9").unwrap(), None);
@@ -1510,7 +1578,9 @@ mod tests {
         // later duplicate cannot supply a different date.
         let page = |extra: &[&str]| {
             let mut rows: Vec<String> = (0..100 - extra.len())
-                .map(|i| format!(r#"{{"tag_name": "v9.{i}.0"}}"#))
+                .map(|i| {
+                    format!(r#"{{"tag_name": "v9.{i}.0", "draft": false, "prerelease": false}}"#)
+                })
                 .collect();
             rows.extend(extra.iter().map(|row| row.to_string()));
             format!("[{}]", rows.join(","))
@@ -1519,9 +1589,9 @@ mod tests {
         let http = FakeHttpClient::new().with(
             &github_page_url(1),
             &page(&[
-                r#"{"tag_name": "v2.0"}"#,
-                r#"{"tag_name": "v2.0", "published_at": "2025-01-15T00:00:00Z"}"#,
-                r#"{"tag_name": "v1.9", "published_at": "2021-06-01T00:00:00Z"}"#,
+                r#"{"tag_name": "v2.0", "draft": false, "prerelease": false}"#,
+                r#"{"tag_name": "v2.0", "draft": false, "prerelease": false, "published_at": "2025-01-15T00:00:00Z"}"#,
+                r#"{"tag_name": "v1.9", "draft": false, "prerelease": false, "published_at": "2021-06-01T00:00:00Z"}"#,
             ]),
         );
         let checker = GithubReleasesChecker::new(&http, "owner/foo");
@@ -1531,9 +1601,9 @@ mod tests {
         let http = FakeHttpClient::new().with(
             &github_page_url(1),
             &page(&[
-                r#"{"tag_name": "v2.0", "published_at": "2025-01-15T00:00:00Z"}"#,
-                r#"{"tag_name": "v1.9"}"#,
-                r#"{"tag_name": "v1.9", "published_at": "2021-06-01T00:00:00Z"}"#,
+                r#"{"tag_name": "v2.0", "draft": false, "prerelease": false, "published_at": "2025-01-15T00:00:00Z"}"#,
+                r#"{"tag_name": "v1.9", "draft": false, "prerelease": false}"#,
+                r#"{"tag_name": "v1.9", "draft": false, "prerelease": false, "published_at": "2021-06-01T00:00:00Z"}"#,
             ]),
         );
         let checker = GithubReleasesChecker::new(&http, "owner/foo");
@@ -1585,15 +1655,15 @@ mod tests {
         // the date scan needs the current version on page 2, so
         // it extends the cache by exactly that page.
         let mut rows: Vec<String> = (0..99)
-            .map(|i| format!(r#"{{"tag_name": "v9.{i}.0"}}"#))
+            .map(|i| format!(r#"{{"tag_name": "v9.{i}.0", "draft": false, "prerelease": false}}"#))
             .collect();
-        rows.push(r#"{"tag_name": "v2.0", "published_at": "2009-01-15T00:00:00Z"}"#.to_string());
+        rows.push(r#"{"tag_name": "v2.0", "draft": false, "prerelease": false, "published_at": "2009-01-15T00:00:00Z"}"#.to_string());
         let page1 = format!("[{}]", rows.join(","));
         let http = FakeHttpClient::new()
             .with(&github_page_url(1), &page1)
             .with(
                 &github_page_url(2),
-                r#"[{"tag_name": "v1.9", "published_at": "2021-06-01T00:00:00Z"}]"#,
+                r#"[{"tag_name": "v1.9", "draft": false, "prerelease": false, "published_at": "2021-06-01T00:00:00Z"}]"#,
             );
         let checker = GithubReleasesChecker::new(&http, "owner/foo");
         assert!(checker.confirm("foo", "2.0").unwrap());
