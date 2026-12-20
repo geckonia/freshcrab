@@ -7698,15 +7698,74 @@ fn discover_on_with_vars(
     };
     report.searched = summaries.len();
     let mut seen: HashSet<String> = HashSet::new();
+    // Every identity the search listed, kept or not: a repeat
+    // counts unresolved and drops only when a copy was already
+    // kept (`seen`), so a copy the arm/status validation
+    // dropped never poisons a valid later copy.
+    let mut listed: HashSet<String> = HashSet::new();
     // Refs the search returned but that are out of scope: they are
     // not upserted, but they are still live refs, so the re-check
     // below still asks the server about them — a ref that later
     // merges or declines is marked terminal instead of staying open
     // forever because it stopped being in scope.
     let mut out_of_scope_seen: HashSet<String> = HashSet::new();
-    for summary in &summaries {
+    for (index, summary) in summaries.iter().enumerate() {
         if crate::error::auth_rejection_noted() {
+            // The summaries past the break are unseen: count
+            // them unresolved so the arm never reads as a clean
+            // complete scan. Their records stay for the re-check
+            // below, whose reads the auth guard refuses.
+            report.unresolved += summaries.len() - index;
             break;
+        }
+        let handle = summary.reference.to_string();
+        // The dedup key folds Gitea owner/repo case, like the
+        // registry poll: a case-variant reference is the same
+        // identity. `seen` keeps the listed spelling, so the
+        // kept check folds the same way.
+        let identity = match backend {
+            PullRequestBackend::Gitea => handle.to_lowercase(),
+            PullRequestBackend::Obs => handle.clone(),
+        };
+        let duplicate = !listed.insert(identity.clone());
+        if duplicate {
+            report.unresolved += 1;
+            eprintln!(
+                "warning: duplicate summary {handle} on {instance_alias}; skipping the repeat"
+            );
+            let kept = match backend {
+                PullRequestBackend::Gitea => {
+                    seen.iter().any(|seen| seen.to_lowercase() == identity)
+                }
+                PullRequestBackend::Obs => seen.contains(&handle),
+            };
+            if kept {
+                continue;
+            }
+        }
+        // The search asked for open rows on this backend: a
+        // summary from the other arm or carrying a non-open
+        // status is malformed for this scan. It never upserts a
+        // record under this backend, and it is not seen, so a
+        // stored record for it still re-checks against fresh
+        // server state below.
+        let arm_matches = matches!(
+            (backend, &summary.reference),
+            (PullRequestBackend::Obs, PullRequestRef::Obs(_))
+                | (PullRequestBackend::Gitea, PullRequestRef::Gitea { .. })
+        );
+        if !arm_matches || summary.status != PullRequestStatus::Open {
+            // One row counts unresolved once: a repeat already
+            // counted above does not count again for also being
+            // malformed.
+            if !duplicate {
+                report.unresolved += 1;
+            }
+            eprintln!(
+                "warning: summary {handle} on {instance_alias} is not an open {} row; skipping",
+                backend.as_str()
+            );
+            continue;
         }
         // Resolve the endpoints. The OBS summary carries them; the
         // Gitea global search does not, so read the PR.
@@ -7722,6 +7781,25 @@ fn discover_on_with_vars(
                 target_branch: summary.target.branch.clone(),
             },
             PullRequestBackend::Gitea => match source.show(&summary.reference) {
+                Ok(pr) if pr.reference != summary.reference => {
+                    // The detail answered a different pull
+                    // request: its endpoints prove nothing about
+                    // the listed row, so the row is unresolved,
+                    // never upserted on the wrong item.
+                    report.unresolved += 1;
+                    eprintln!(
+                        "warning: detail reference mismatch on {instance_alias}: listed {}, detail {}; skipping",
+                        summary.reference, pr.reference
+                    );
+                    continue;
+                }
+                Ok(pr) if pr.status != PullRequestStatus::Open => {
+                    // Listed open, closed on the fresher detail:
+                    // not upserted and not seen, so a stored
+                    // record re-checks below and terminal-marks
+                    // on the fresh state.
+                    continue;
+                }
                 Ok(pr) => DiscoveredItem {
                     reference: pr.reference.clone(),
                     title: pr.title.clone(),
@@ -7819,6 +7897,15 @@ fn discover_on_with_vars(
             }
         };
         match source.show(&parsed) {
+            Ok(pr) if pr.reference != parsed => {
+                // The detail answered a different request: its
+                // status proves nothing about the stored record,
+                // which stays exactly as it is.
+                eprintln!(
+                    "warning: detail reference mismatch re-checking {reference} on {instance_alias}: detail {}; leaving it as is",
+                    pr.reference
+                );
+            }
             Ok(pr) => {
                 if pr.status == PullRequestStatus::Open {
                     // Still open. Refresh it in place only when it
@@ -29511,6 +29598,55 @@ mod tests {
         assert_eq!(report.new_records, 1);
         assert!(queue.find("default", "obs:1").is_some());
         assert!(queue.find("default", "obs:2").is_none());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn discover_on_drops_wrong_arm_closed_and_duplicate_summaries() {
+        // The OBS search asked for open OBS rows: a Gitea
+        // summary, a declined summary, and repeated identities
+        // never upsert records; each counts unresolved once —
+        // a repeat that is also malformed does not count twice
+        // — so the arm never reads as a clean complete scan.
+        let path = tmp_path("obs-wrong-arm");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let config = test_config();
+        let mut declined = summary(PullRequestRef::Obs(2), "declined", "devel:foo/foo");
+        declined.status = PullRequestStatus::Declined;
+        let source = FakeSource::new(vec![
+            summary(
+                PullRequestRef::Gitea {
+                    owner: "alice".to_string(),
+                    repo: "foo".to_string(),
+                    number: 1,
+                },
+                "wrong arm",
+                "devel:foo/foo",
+            ),
+            declined.clone(),
+            declined,
+            summary(PullRequestRef::Obs(3), "bump foo", "devel:foo/foo"),
+            summary(PullRequestRef::Obs(3), "bump foo again", "devel:foo/foo"),
+        ]);
+        let report = discover_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &config,
+            &[],
+            &mut queue,
+            &dry(),
+            &BTreeSet::new(),
+        );
+        assert_eq!(report.searched, 5);
+        assert_eq!(report.in_scope, 1);
+        assert_eq!(report.new_records, 1);
+        assert_eq!(report.unresolved, 4);
+        assert!(queue.find("default", "obs:3").is_some());
+        assert!(queue.find("default", "obs:2").is_none());
+        assert!(queue.find("default", "gitea:alice/foo#1").is_none());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }

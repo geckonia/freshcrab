@@ -144,21 +144,32 @@ fn check_search_result(
     Ok(())
 }
 
-/// Map one pull-request summary to a queue item.
+/// Map one pull-request summary to a queue item: `None` when
+/// the summary is not an open row of this arm — the arm search
+/// asked for open rows on its own backend, so a summary from
+/// the other arm or carrying a non-open status is malformed
+/// for this poll and never ingests under this forge.
 fn summary_to_item(
     summary: &PullRequestSummary,
     forge: ForgeKind,
     instance: &str,
-) -> Result<SourceItem, SourceError> {
-    let handle = match &summary.reference {
-        PullRequestRef::Obs(id) => obs_handle(instance, *id),
-        PullRequestRef::Gitea {
-            owner,
-            repo,
-            number,
-        } => gitea_handle(instance, owner, repo, *number),
+) -> Option<SourceItem> {
+    if summary.status != PullRequestStatus::Open {
+        return None;
+    }
+    let handle = match (forge, &summary.reference) {
+        (ForgeKind::Obs, PullRequestRef::Obs(id)) => obs_handle(instance, *id),
+        (
+            ForgeKind::Gitea,
+            PullRequestRef::Gitea {
+                owner,
+                repo,
+                number,
+            },
+        ) => gitea_handle(instance, owner, repo, *number),
+        _ => return None,
     };
-    Ok(SourceItem::new(
+    Some(SourceItem::new(
         handle,
         forge,
         instance.to_string(),
@@ -168,6 +179,74 @@ fn summary_to_item(
         summary.status.as_str().to_string(),
         summary.target.repository.clone(),
     ))
+}
+
+/// One arm's summaries as a poll page: identity dedup, arm and
+/// status validation, and the scope filter all run before the
+/// limit, so a repeated, wrong-arm, non-open, or out-of-scope
+/// summary never consumes a limit slot a unique in-scope open
+/// summary needs. A repeat truncates the page — the raw list
+/// no longer proves complete enumeration, the same rule the
+/// REST polls' `RowDedup` carries — and drops only when a copy
+/// is already kept: a copy the validation or scope filters
+/// dropped never poisons a valid later copy. A wrong-arm or
+/// non-open summary truncates the same way: the arm asked for
+/// open rows on its own backend, so such a row is a malformed
+/// answer, checked before the scope filter so a named scope
+/// that cannot admit it still blocks a complete reading. The
+/// geectl search itself is unscoped (no per-project filter on
+/// the OBS arm, one repo at most on Gitea): the scope filter
+/// applies to the summaries here.
+fn summaries_to_page(
+    summaries: &[PullRequestSummary],
+    forge: ForgeKind,
+    instance: &str,
+    scope: &PollScope,
+) -> PollPage {
+    // The dedup key folds Gitea owner/repo case: those logins
+    // fold, so a case-variant reference is the same identity.
+    let key = |summary: &PullRequestSummary| match &summary.reference {
+        PullRequestRef::Obs(id) => format!("obs:{id}"),
+        PullRequestRef::Gitea {
+            owner,
+            repo,
+            number,
+        } => format!(
+            "gitea:{}/{}#{number}",
+            owner.to_lowercase(),
+            repo.to_lowercase()
+        ),
+    };
+    let mut raw: HashSet<String> = HashSet::new();
+    let mut kept: HashSet<String> = HashSet::new();
+    let mut truncated = false;
+    let mut items: Vec<SourceItem> = Vec::new();
+    for summary in summaries {
+        let identity = key(summary);
+        if !raw.insert(identity.clone()) {
+            truncated = true;
+            if kept.contains(&identity) {
+                continue;
+            }
+        }
+        let Some(item) = summary_to_item(summary, forge, instance) else {
+            truncated = true;
+            continue;
+        };
+        if !scope.admits(&summary.target.repository) {
+            continue;
+        }
+        kept.insert(identity);
+        items.push(item);
+    }
+    if scope.limit.is_some_and(|limit| items.len() > limit) {
+        truncated = true;
+    }
+    let items = match scope.limit {
+        Some(limit) => items.into_iter().take(limit).collect(),
+        None => items,
+    };
+    PollPage { items, truncated }
 }
 
 /// The OBS source: open submit requests via geectl's library.
@@ -213,23 +292,12 @@ impl ForgeSource for ObsSource<'_> {
         };
         let result = self.client.search(&query).map_err(map_search_error)?;
         check_search_result(&result, PullRequestBackend::Obs, "OBS")?;
-        // The geectl search itself is unscoped (no per-project
-        // filter on the OBS arm): the scope filter applies to the
-        // polled items. It runs on the summary's target before the
-        // map: an out-of-scope summary is never cloned into an
-        // item first.
-        let items: Vec<SourceItem> = result
-            .summaries
-            .iter()
-            .filter(|summary| scope.admits(&summary.target.repository))
-            .map(|summary| summary_to_item(summary, ForgeKind::Obs, &self.instance))
-            .collect::<Result<Vec<SourceItem>, SourceError>>()?;
-        let truncated = scope.limit.is_some_and(|limit| items.len() > limit);
-        let items = match scope.limit {
-            Some(limit) => items.into_iter().take(limit).collect(),
-            None => items,
-        };
-        Ok(PollPage { items, truncated })
+        Ok(summaries_to_page(
+            &result.summaries,
+            ForgeKind::Obs,
+            &self.instance,
+            scope,
+        ))
     }
 }
 
@@ -276,23 +344,12 @@ impl ForgeSource for GiteaSource<'_> {
         };
         let result = self.client.search(&query).map_err(map_search_error)?;
         check_search_result(&result, PullRequestBackend::Gitea, "Gitea")?;
-        // The geectl search itself is unscoped for a list of repos
-        // (its repo filter takes one repo): the scope filter applies
-        // to the polled items. It runs on the summary's target
-        // before the map: an out-of-scope summary is never cloned
-        // into an item first.
-        let items: Vec<SourceItem> = result
-            .summaries
-            .iter()
-            .filter(|summary| scope.admits(&summary.target.repository))
-            .map(|summary| summary_to_item(summary, ForgeKind::Gitea, &self.instance))
-            .collect::<Result<Vec<SourceItem>, SourceError>>()?;
-        let truncated = scope.limit.is_some_and(|limit| items.len() > limit);
-        let items = match scope.limit {
-            Some(limit) => items.into_iter().take(limit).collect(),
-            None => items,
-        };
-        Ok(PollPage { items, truncated })
+        Ok(summaries_to_page(
+            &result.summaries,
+            ForgeKind::Gitea,
+            &self.instance,
+            scope,
+        ))
     }
 }
 
@@ -826,6 +883,134 @@ mod tests {
     use crate::config::load_config_text;
     use crate::http::FakeHttpClient;
     use crate::test_support::token_map;
+
+    fn summary(
+        reference: PullRequestRef,
+        status: PullRequestStatus,
+        target: &str,
+    ) -> PullRequestSummary {
+        PullRequestSummary {
+            reference,
+            title: "title".to_string(),
+            author: "alice".to_string(),
+            status,
+            source: geectl::pull_request::PullRequestEndpoint {
+                repository: "home:alice/foo".to_string(),
+                branch: None,
+                commit: None,
+            },
+            target: geectl::pull_request::PullRequestEndpoint {
+                repository: target.to_string(),
+                branch: None,
+                commit: None,
+            },
+            action_count: 1,
+        }
+    }
+
+    #[test]
+    fn summaries_dedupe_identity_before_the_limit() {
+        // A repeated summary neither duplicates the item nor
+        // consumes a limit slot a unique summary needs; the
+        // repeat still truncates the page.
+        let summaries = vec![
+            summary(
+                PullRequestRef::Obs(1),
+                PullRequestStatus::Open,
+                "devel:foo/foo",
+            ),
+            summary(
+                PullRequestRef::Obs(1),
+                PullRequestStatus::Open,
+                "devel:foo/foo",
+            ),
+            summary(
+                PullRequestRef::Obs(2),
+                PullRequestStatus::Open,
+                "devel:bar/bar",
+            ),
+        ];
+        let scope = PollScope {
+            limit: Some(2),
+            ..PollScope::default()
+        };
+        let page = summaries_to_page(&summaries, ForgeKind::Obs, "default", &scope);
+        assert_eq!(page.items.len(), 2);
+        assert!(page.items[0].handle.ends_with(":1"));
+        assert!(page.items[1].handle.ends_with(":2"));
+        assert!(page.truncated);
+    }
+
+    #[test]
+    fn summaries_drop_wrong_arm_and_non_open_rows_truncated() {
+        // The arm search asked for open rows on its own backend:
+        // a summary from the other arm, or carrying a non-open
+        // status, is malformed for this poll. It drops before
+        // the limit and truncates, never ingests under this
+        // forge.
+        let summaries = vec![
+            summary(
+                PullRequestRef::Gitea {
+                    owner: "alice".to_string(),
+                    repo: "foo".to_string(),
+                    number: 1,
+                },
+                PullRequestStatus::Open,
+                "alice/foo",
+            ),
+            summary(
+                PullRequestRef::Obs(2),
+                PullRequestStatus::Declined,
+                "devel:foo/foo",
+            ),
+            summary(
+                PullRequestRef::Obs(3),
+                PullRequestStatus::Open,
+                "devel:foo/foo",
+            ),
+        ];
+        let scope = PollScope {
+            limit: Some(1),
+            ..PollScope::default()
+        };
+        let page = summaries_to_page(&summaries, ForgeKind::Obs, "default", &scope);
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].forge, ForgeKind::Obs);
+        assert!(page.items[0].handle.ends_with(":3"));
+        assert!(page.truncated);
+        // The Gitea arm mirrors it: an OBS summary drops there.
+        let page = summaries_to_page(&summaries, ForgeKind::Gitea, "default", &scope);
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].forge, ForgeKind::Gitea);
+        assert!(page.truncated);
+    }
+
+    #[test]
+    fn summaries_scope_dropped_copy_does_not_poison_a_later_copy() {
+        // A copy the scope filter drops never poisons a valid
+        // later copy of the same identity; the repeat still
+        // truncates.
+        let summaries = vec![
+            summary(
+                PullRequestRef::Obs(1),
+                PullRequestStatus::Open,
+                "devel:bar/bar",
+            ),
+            summary(
+                PullRequestRef::Obs(1),
+                PullRequestStatus::Open,
+                "devel:foo/foo",
+            ),
+        ];
+        let scope = PollScope {
+            repositories: vec!["devel:foo/foo".to_string()],
+            ..PollScope::default()
+        };
+        let page = summaries_to_page(&summaries, ForgeKind::Obs, "default", &scope);
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].target, "devel:foo/foo");
+        assert!(page.truncated);
+    }
 
     #[test]
     fn forge_instance_labels_maps_each_forge_once() {
