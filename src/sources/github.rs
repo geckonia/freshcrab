@@ -604,7 +604,12 @@ impl<'a> GitHubSource<'a> {
     /// pages until a short page. Page 1 omits the `page`
     /// parameter, like the list fetch. A full page at the cap
     /// reports truncated: the tail may hold a newer verdict, so
-    /// a prefix never collapses as the latest state. Path
+    /// a prefix never collapses as the latest state. A review
+    /// id may appear only once across pages: a repeated id
+    /// means the pages overlap, so the read fails instead of
+    /// collapsing a history missing the review the repeat
+    /// replaced; a row without an id cannot be checked for a
+    /// repeat and reports truncated, like a skipped row. Path
     /// segments are percent-encoded, like the list fetch. Every
     /// page charges against the shared enrichment budget
     /// (`pages`): a page attempted is a page spent, failed or
@@ -620,6 +625,10 @@ impl<'a> GitHubSource<'a> {
         pages: &mut u32,
     ) -> Result<Vec<GitHubReview>, SourceError> {
         let mut reviews = Vec::new();
+        // Review ids seen on earlier pages: a repeated id means
+        // the pages overlap, so the history is missing the
+        // review the repeat replaced.
+        let mut seen_ids: HashSet<i64> = HashSet::new();
         let mut page: u32 = 1;
         loop {
             let mut url = format!(
@@ -649,7 +658,7 @@ impl<'a> GitHubSource<'a> {
                     "github request failed",
                 )
             })?;
-            let (rows, skipped, raw_rows) =
+            let (rows, skipped, raw_rows): (Vec<GitHubReview>, bool, usize) =
                 parse_list_rows(&body, "github", "github reviews response")?;
             if skipped {
                 // A skipped row is a malformed review: the history
@@ -661,7 +670,28 @@ impl<'a> GitHubSource<'a> {
                 ));
             }
             let full = raw_rows >= GITHUB_MAX_PER_PAGE as usize;
-            reviews.extend(rows);
+            for row in rows {
+                // A review id the server already returned is a
+                // repeated row, not a second review: keeping it
+                // would let the repeat stand in for the review
+                // the shifted window dropped. A row without an
+                // id cannot be checked, so it reports truncated
+                // like a skipped row.
+                match row.id {
+                    Some(id) if seen_ids.insert(id) => {}
+                    Some(_) => {
+                        return Err(SourceError::WrongResponse(
+                            "github reviews response repeated a review".to_string(),
+                        ));
+                    }
+                    None => {
+                        return Err(SourceError::WrongResponse(
+                            "github reviews response truncated".to_string(),
+                        ));
+                    }
+                }
+                reviews.push(row);
+            }
             if !full {
                 break;
             }
@@ -1154,8 +1184,9 @@ impl<'a> GitHubSource<'a> {
         let base_share = MAX_POLL_PAGES / repo_count;
         let extra_pages = MAX_POLL_PAGES % repo_count;
         let mut pending: Vec<PendingPull> = Vec::new();
-        let mut seen_raw: HashSet<(String, String, u64)> = HashSet::new();
-        let mut seen_kept: HashSet<(String, String, u64)> = HashSet::new();
+        // Every unique pull is kept, so one seen set suffices:
+        // a repeat is always a copy already kept.
+        let mut seen: HashSet<(String, String, u64)> = HashSet::new();
         let mut foreign: usize = 0;
         let mut truncated = false;
         let mut pages: u32 = 0;
@@ -1179,6 +1210,11 @@ impl<'a> GitHubSource<'a> {
             if !scope.admits(&target) {
                 continue;
             }
+            // The dedup key folds case, normalized once per repo
+            // rather than per row: a repo listed twice under
+            // different casing repeats every pull.
+            let seen_owner = owner.to_ascii_lowercase();
+            let seen_name = name.to_ascii_lowercase();
             // The first `extra_pages` in-scope repos get one page
             // over the floor; the rest get the floor. The cap is
             // the allocation through this repo less the pages spent
@@ -1231,18 +1267,11 @@ impl<'a> GitHubSource<'a> {
                     // already kept is dropped before counting, so
                     // it neither duplicates the item nor inflates
                     // the foreign count.
-                    let seen_key = (
-                        owner.to_ascii_lowercase(),
-                        name.to_ascii_lowercase(),
-                        pull.number,
-                    );
-                    if !seen_raw.insert(seen_key.clone()) {
+                    let seen_key = (seen_owner.clone(), seen_name.clone(), pull.number);
+                    if !seen.insert(seen_key) {
                         truncated = true;
-                        if seen_kept.contains(&seen_key) {
-                            continue;
-                        }
+                        continue;
                     }
-                    seen_kept.insert(seen_key);
                     // Without an identity every item counts foreign:
                     // the limit may truncate, and the next cycle
                     // re-polls — never a silent loss.
@@ -1944,7 +1973,11 @@ mod tests {
     }
 
     fn many_reviews_json(count: u64) -> String {
-        let rows: Vec<String> = (1..=count)
+        many_reviews_json_from(1, count)
+    }
+
+    fn many_reviews_json_from(start: u64, count: u64) -> String {
+        let rows: Vec<String> = (start..start + count)
             .map(|n| {
                 format!(
                     r#"{{"user": {{"login": "reviewer{n}"}}, "state": "COMMENTED", "submitted_at": "2026-12-16T09:00:00Z", "id": {n}}}"#
@@ -1958,7 +1991,11 @@ mod tests {
     /// rotation test: every row approves `head`, so the
     /// collapse reads `approved` for the item.
     fn many_reviews_for_head_json(count: u64, head: &str) -> String {
-        let rows: Vec<String> = (1..=count)
+        many_reviews_for_head_json_from(1, count, head)
+    }
+
+    fn many_reviews_for_head_json_from(start: u64, count: u64, head: &str) -> String {
+        let rows: Vec<String> = (start..start + count)
             .map(|n| {
                 format!(
                     r#"{{"user": {{"login": "reviewer{n}"}}, "state": "APPROVED", "submitted_at": "2026-12-16T09:00:00Z", "id": {n}, "commit_id": "{head}"}}"#
@@ -3097,7 +3134,7 @@ mod tests {
             )
             .with(
                 &reviews_url_page("geckonia", "freshcrab", 10, 2),
-                &many_reviews_for_head_json(1, "head10"),
+                &many_reviews_for_head_json_from(101, 1, "head10"),
             )
             .with(
                 &check_runs_url("geckonia", "freshcrab", "head10"),
@@ -3284,6 +3321,44 @@ mod tests {
     }
 
     #[test]
+    fn fetch_reviews_reports_repeated_review_id() {
+        // Page two repeats the boundary review instead of
+        // returning the next one: the repeated id proves the
+        // pages overlap, so the read fails instead of collapsing
+        // a history that is missing a review as the latest state.
+        let first = many_reviews_json(100);
+        let second = r#"[{"user": {"login": "alice"}, "state": "CHANGES_REQUESTED", "submitted_at": "2026-12-16T10:00:00Z", "id": 100, "commit_id": "aaa1111"}]"#;
+        let http = FakeHttpClient::new()
+            .with(&reviews_url("geckonia", "freshcrab", 12), &first)
+            .with(&reviews_url_page("geckonia", "freshcrab", 12, 2), second);
+        let source = new_source(&http, &repos());
+        let mut pages = 0;
+        let error = source
+            .fetch_reviews(TOKEN, "geckonia", "freshcrab", 12, &mut pages)
+            .unwrap_err();
+        assert!(matches!(error, SourceError::WrongResponse(_)));
+        assert!(error.to_string().contains("repeated a review"));
+        assert_eq!(pages, 2);
+    }
+
+    #[test]
+    fn fetch_reviews_reports_idless_review_row() {
+        // A row without an id cannot be checked for a repeat, so
+        // the read reports truncated instead of collapsing a
+        // history it cannot prove complete.
+        let body = r#"[{"user": {"login": "alice"}, "state": "APPROVED", "submitted_at": "2026-12-16T09:00:00Z", "commit_id": "aaa1111"}]"#;
+        let http = FakeHttpClient::new().with(&reviews_url("geckonia", "freshcrab", 12), body);
+        let source = new_source(&http, &repos());
+        let mut pages = 0;
+        let error = source
+            .fetch_reviews(TOKEN, "geckonia", "freshcrab", 12, &mut pages)
+            .unwrap_err();
+        assert!(matches!(error, SourceError::WrongResponse(_)));
+        assert!(error.to_string().contains("truncated"));
+        assert_eq!(pages, 1);
+    }
+
+    #[test]
     fn fetch_reviews_parses_null_user_rows() {
         // A review by a deleted user (`"user": null`) is not a
         // malformed row: the fetch must parse the page instead
@@ -3431,11 +3506,11 @@ mod tests {
             )
             .with(
                 &reviews_url_page("geckonia", "freshcrab", 12, 2),
-                &many_reviews_json(100),
+                &many_reviews_json_from(101, 100),
             )
             .with(
                 &reviews_url_page("geckonia", "freshcrab", 12, 3),
-                &many_reviews_json(100),
+                &many_reviews_json_from(201, 100),
             );
         let source = new_source(&http, &repos());
         let mut pages = 0;
@@ -5248,5 +5323,35 @@ mod tests {
         let page = source.poll_listing(&PollScope::default()).unwrap();
         assert!(page.truncated);
         assert_eq!(page.items.len(), 2);
+    }
+
+    #[test]
+    fn poll_repo_listed_twice_truncates_and_dedupes() {
+        // The same repo listed twice under different casing:
+        // every pull repeats, so the poll reports truncated and
+        // keeps each pull once.
+        let body = pulls_json();
+        let http = FakeHttpClient::new()
+            .with(&user_url(), user_json())
+            .with(
+                &pulls_url("geckonia", "freshcrab", GITHUB_MAX_PER_PAGE),
+                body,
+            )
+            .with(
+                &pulls_url("Geckonia", "Freshcrab", GITHUB_MAX_PER_PAGE),
+                body,
+            );
+        let repos = vec![
+            "geckonia/freshcrab".to_string(),
+            "Geckonia/Freshcrab".to_string(),
+        ];
+        let source = new_source(&http, &repos);
+        let page = source.poll_listing(&PollScope::default()).unwrap();
+        assert!(page.truncated);
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(
+            page.items[0].handle,
+            "github:github.com:geckonia/freshcrab#12"
+        );
     }
 }

@@ -1128,4 +1128,25 @@ mod tests {
         assert!(page.truncated);
         assert_eq!(page.items.len(), 2);
     }
+
+    #[test]
+    fn poll_filtered_first_duplicate_keeps_valid_later_copy() {
+        // The first copy is filtered out (assigned to nobody
+        // configured); the valid later copy of the same bug is
+        // kept once, and the repeat still reports truncated: a
+        // dropped copy must not poison the valid one.
+        let search = "product:openSUSE Tumbleweed";
+        let body = r#"{"bugs": [
+            {"id": 1285892, "summary": "filtered copy", "status": "CONFIRMED", "creator": "alice@example.com", "assigned_to": "mallory@example.com", "product": "openSUSE Tumbleweed", "component": "foo"},
+            {"id": 1285892, "summary": "valid copy", "status": "CONFIRMED", "creator": "alice@example.com", "assigned_to": "alice@example.com", "product": "openSUSE Tumbleweed", "component": "foo"},
+            {"id": 914908, "summary": "outdated version", "status": "UNCONFIRMED", "creator": "bob@example.com", "assigned_to": "bob@example.com", "product": "openSUSE Tumbleweed", "component": "bar"}
+        ]}"#;
+        let http =
+            FakeHttpClient::new().with(&search_url(search, &assignees(), POLL_LIMIT + 1), body);
+        let source = BugwardenSource::new(&http, search, &assignees(), None);
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert!(page.truncated);
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.items[0].title, "valid copy");
+    }
 }

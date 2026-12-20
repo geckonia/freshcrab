@@ -1180,4 +1180,27 @@ mod tests {
         assert!(page.truncated);
         assert_eq!(page.items.len(), 2);
     }
+
+    #[test]
+    fn poll_filtered_first_duplicate_keeps_valid_later_copy() {
+        // The first copy names a project outside the scope; the
+        // valid later copy of the same merge request is kept
+        // once, and the repeat still reports truncated: a
+        // dropped copy must not poison the valid one.
+        let body = r#"[
+            {"iid": 7, "project_id": 42, "title": "filtered copy", "state": "opened", "author": {"username": "alice"}, "assignees": [], "reviewers": [], "references": {"short": "!7", "relative": "!7", "full": "other/project!7"}},
+            {"iid": 7, "project_id": 42, "title": "valid copy", "state": "opened", "author": {"username": "alice"}, "assignees": [], "reviewers": [], "references": {"short": "!7", "relative": "!7", "full": "group/project!7"}},
+            {"iid": 8, "project_id": 42, "title": "another", "state": "opened", "author": {"username": "dave"}, "assignees": [], "reviewers": [], "references": {"short": "!8", "relative": "!8", "full": "group/project!8"}}
+        ]"#;
+        let http = FakeHttpClient::new()
+            .with(&user_url(), user_json())
+            .with(&mrs_url(GITLAB_MAX_PER_PAGE), body);
+        let source = new_source(&http);
+        let scope = PollScope::listed(&["group/project".to_string()]);
+        let page = source.poll(&scope).unwrap();
+        assert!(page.truncated);
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.items[0].title, "valid copy");
+        assert_eq!(page.items[0].target, "group/project");
+    }
 }
