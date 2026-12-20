@@ -428,10 +428,11 @@ fn update_check_checks_the_browser_peer_before_proxying() {
     );
     let mut server = UiServer::new(daemon);
     let parse = |wire: &str| {
-        freshcrab::api::read_request(
+        freshcrab::api::read_request_ui(
             &mut wire.as_bytes(),
             std::time::Instant::now() + std::time::Duration::from_secs(5),
             loopback(),
+            false,
         )
     };
     let body = r#"{"instance":"obs/https/api.opensuse.org","package":"curl","target":"factory"}"#;
@@ -556,10 +557,11 @@ fn scope_protocol_is_set_only_for_authorized_posts() {
         let wire = format!(
             "POST /api/scope/{action} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nX-Freshcrab-Scope: 1\r\nContent-Length: 2\r\n\r\n{{}}"
         );
-        let mut request = freshcrab::api::read_request(
+        let mut request = freshcrab::api::read_request_ui(
             &mut wire.as_bytes(),
             std::time::Instant::now() + std::time::Duration::from_secs(5),
             loopback(),
+            false,
         )
         .unwrap();
         // A presented credential does not open scope at the
@@ -592,10 +594,11 @@ fn worker_controls_forward_only_the_worker_protocol() {
         let wire = format!(
             "POST {path} HTTP/1.1\r\nHost: localhost:8080\r\nOrigin: http://localhost:8080\r\nFreshcrab-Update-Check: v1\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
         );
-        let request = freshcrab::api::read_request(
+        let request = freshcrab::api::read_request_ui(
             &mut wire.as_bytes(),
             std::time::Instant::now() + std::time::Duration::from_secs(5),
             loopback(),
+            false,
         )
         .unwrap();
         assert_eq!(server.handle(&request, None).status, 403);
