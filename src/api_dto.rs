@@ -613,11 +613,16 @@ pub struct DecideResponse {
 
 /// `POST /api/review-decide` request: record a human decision
 /// (`approved` / `declined` / `dismissed`) on a review record.
+/// `fingerprint_hash` is the optional interactive-review
+/// binding the form sends; absent keeps the CLI-shaped direct
+/// decide.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewDecideRequest {
     pub instance: String,
     pub reference: String,
     pub decision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint_hash: Option<String>,
 }
 
 /// `POST /api/review-decide` response.

@@ -496,8 +496,29 @@ mod tests {
             instance: "default".to_string(),
             reference: "obs:1234567".to_string(),
             decision: "approved".to_string(),
+            fingerprint_hash: None,
         };
+        let json = serde_json::to_value(&review).expect("serialize");
+        assert!(json.get("fingerprint_hash").is_none());
         assert_eq!(round_trip(&review), review);
+        // The form-bound shape the review endpoint accepts: the
+        // optional binding must survive the DTO, not drop.
+        let bound: ReviewDecideRequest = serde_json::from_value(serde_json::json!({
+            "instance": "default",
+            "reference": "obs:1234567",
+            "decision": "approved",
+            "fingerprint_hash": "a".repeat(64),
+        }))
+        .expect("bound review decide");
+        assert_eq!(
+            bound.fingerprint_hash.as_deref(),
+            Some("a".repeat(64).as_str())
+        );
+        assert_eq!(round_trip(&bound), bound);
+        assert_eq!(
+            serde_json::to_value(&bound).expect("serialize")["fingerprint_hash"],
+            "a".repeat(64)
+        );
         let review_response = ReviewDecideResponse {
             instance: "default".to_string(),
             reference: "obs:1234567".to_string(),

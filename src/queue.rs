@@ -3112,6 +3112,34 @@ impl EntryMergeBaseline {
     }
 }
 
+/// What a handoff decision recorded on, named by the
+/// recorder that chose the target. Callers report this
+/// outcome; re-reading post-state mislabels a decide when an
+/// earlier recorded decision also satisfies the check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandoffDecisionOutcome {
+    /// An escalated entry unparked to pending.
+    Unparked,
+    /// A testing-review approve on a held filing.
+    TestingReviewApproved,
+    /// A testing-review approve on a held forward.
+    ForwardApproved,
+    /// Any other recorded decision (decline, waiver, feedback).
+    Recorded,
+}
+
+impl HandoffDecisionOutcome {
+    /// The outcome label the API and CLI report.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Unparked => "unparked",
+            Self::TestingReviewApproved => "testing-review-approved",
+            Self::ForwardApproved => "forward-approved",
+            Self::Recorded => "recorded",
+        }
+    }
+}
+
 /// The queue, backed by a JSON state file. Besides the updater
 /// entries and the review records, the store holds the pool-stamp
 /// records (see `PoolStamp`) — one file, one lock, one generation.
@@ -3146,34 +3174,6 @@ impl EntryMergeBaseline {
 /// file so a run never reads updater state and review state from
 /// different generations; the review queue (`ReviewQueue`) is a view
 /// over the records in this store, not a second file.
-/// What a handoff decision recorded on, named by the
-/// recorder that chose the target. Callers report this
-/// outcome; re-reading post-state mislabels a decide when an
-/// earlier recorded decision also satisfies the check.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HandoffDecisionOutcome {
-    /// An escalated entry unparked to pending.
-    Unparked,
-    /// A testing-review approve on a held filing.
-    TestingReviewApproved,
-    /// A testing-review approve on a held forward.
-    ForwardApproved,
-    /// Any other recorded decision (decline, waiver, feedback).
-    Recorded,
-}
-
-impl HandoffDecisionOutcome {
-    /// The outcome label the API and CLI report.
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Unparked => "unparked",
-            Self::TestingReviewApproved => "testing-review-approved",
-            Self::ForwardApproved => "forward-approved",
-            Self::Recorded => "recorded",
-        }
-    }
-}
-
 pub struct Queue {
     /// Progress hook the daemon installs; public only so the
     /// freshcrab-ui integration tests can clear it.
