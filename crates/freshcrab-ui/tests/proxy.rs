@@ -1121,6 +1121,10 @@ fn loopback_only_403_explains_itself_and_mapped_loopback_passes() {
     );
     let mut server = UiServer::new(daemon);
     let remote = Some("192.0.2.1:1234".parse().unwrap());
+    // Wrong-method requests are gated at the edge too:
+    // forwarding one would let the daemon see this process
+    // as its loopback peer and answer method advice for a
+    // refusal fixing the method cannot cure.
     for (method, path) in [
         ("GET", "/api/scope"),
         ("POST", "/api/scope/preview"),
@@ -1128,6 +1132,10 @@ fn loopback_only_403_explains_itself_and_mapped_loopback_passes() {
         ("POST", "/api/update-check"),
         ("POST", "/api/item/cancel"),
         ("POST", "/api/item/retry"),
+        ("GET", "/api/update-check"),
+        ("PUT", "/api/item/cancel"),
+        ("DELETE", "/api/item/retry"),
+        ("GET", "/api/scope/preview"),
     ] {
         let mut request = get(path);
         request.method = method.into();
@@ -1149,6 +1157,9 @@ fn loopback_only_403_explains_itself_and_mapped_loopback_passes() {
         ("POST", "/api/scope/preview"),
         ("POST", "/api/update-check"),
         ("POST", "/api/item/cancel"),
+        ("GET", "/api/update-check"),
+        ("PUT", "/api/item/cancel"),
+        ("DELETE", "/api/item/retry"),
     ] {
         let mut request = get(path);
         request.method = method.into();
@@ -1161,6 +1172,25 @@ fn loopback_only_403_explains_itself_and_mapped_loopback_passes() {
         assert!(
             body.contains("does not accept a credential"),
             "{method} {path} credential 403 must name the credential, got {body}"
+        );
+    }
+    // A remote wrong-method request presenting a
+    // credential names the credential; it is never
+    // forwarded with the credential silently stripped.
+    for (method, path) in [
+        ("GET", "/api/update-check"),
+        ("PUT", "/api/item/cancel"),
+        ("DELETE", "/api/item/retry"),
+    ] {
+        let mut request = get(path);
+        request.method = method.into();
+        request.authorization = Some("Bearer synthetic-scope-token".into());
+        let response = server.handle(&request, remote);
+        assert_eq!(response.status, 403, "{method} {path}");
+        let body = String::from_utf8(response.body).unwrap();
+        assert!(
+            body.contains("does not accept a credential"),
+            "{method} {path} remote credential 403 must name the credential, got {body}"
         );
     }
     // The mapped-loopback predicate, pinned as a table: only

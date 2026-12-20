@@ -1272,15 +1272,22 @@ fn parse_head(
     let worker_control = is_worker_control(path);
     let mutation = method == "POST" && is_mutation_path(path);
     let read = matches!(method, "GET" | "HEAD");
-    let gated = mutation || worker_control || read || scope_post;
+    // Every loopback-only route, any method: scope reads
+    // and wrong-method requests refuse on topology or a
+    // presented credential exactly like the POST routes,
+    // so their parse refusals defer the same way. Fixing
+    // the method or the Host cannot cure that refusal.
+    let scope_path = scope::handles(path);
+    let update_check_path = path == update_check::PATH;
+    let loopback_only_route = scope_read || scope_path || update_check_path || worker_control;
+    let gated = mutation || loopback_only_route || read;
     let mut protocol = None;
-    // A loopback-only POST refusal that must wait until the
+    // A loopback-only refusal that must wait until the
     // whole head is read: the topology/credential refusal
     // outranks protocol and cross-origin advice, and the
     // credential may arrive after the offending header.
     // The first such refusal wins; a later genuinely
     // malformed header still answers 400.
-    let loopback_only_post = scope_post || update_check || (worker_control && method == "POST");
     let mut deferred: Option<ParseError> = None;
     let mut authorization: Option<String> = None;
     let (mut host, mut origin, mut site) = (None, None, None);
@@ -1357,7 +1364,7 @@ fn parse_head(
                             Some(target.to_string()),
                         ));
                     }
-                } else if loopback_only_post {
+                } else if loopback_only_route {
                     if deferred.is_none() {
                         deferred = Some(ParseError::Malformed(Some(target.to_string())));
                     }
@@ -1374,11 +1381,11 @@ fn parse_head(
         local_host(host)
             && site.is_none_or(|value| matches!(value, "same-origin" | "none"))
             && origin.is_none_or(|o| o.strip_prefix("http://") == host)
-    } else if scope_post {
+    } else if scope_path {
         // Scope is loopback-only: no bearer token opens it, so
         // it never takes the token mutation origin allowance.
         local_host(host) && local_origin(host, origin, site)
-    } else if worker_control || update_check {
+    } else if worker_control || update_check_path {
         local_origin(host, origin, site)
     } else if mutation {
         // A token-authorized mutation from a non-loopback
@@ -1421,7 +1428,7 @@ fn parse_head(
         // combined failure names that refusal instead. The
         // loopback, credential-free request keeps the
         // original refusal unchanged.
-        if loopback_only_post {
+        if loopback_only_route {
             if authorization.is_some() {
                 return Err(ParseError::Forbidden(
                     LOOPBACK_ONLY_CREDENTIAL_MESSAGE,
