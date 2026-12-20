@@ -526,9 +526,10 @@ impl ForgeSource for JiraSource<'_> {
                 if !is_open_category_key(&fields.status.status_category.key) {
                     continue;
                 }
-                seen_kept.insert(key.clone());
+                let handle = jira_handle(&self.instance, &key);
+                seen_kept.insert(key);
                 items.push(SourceItem {
-                    handle: jira_handle(&self.instance, &key),
+                    handle,
                     forge: ForgeKind::Jira,
                     instance: self.instance.clone(),
                     instance_url: self.base_url.clone(),
@@ -1321,5 +1322,29 @@ mod tests {
         let page = source.poll(&PollScope::default()).unwrap();
         assert!(page.truncated);
         assert_eq!(page.items.len(), 2);
+    }
+
+    #[test]
+    fn poll_filtered_first_duplicate_keeps_valid_later_copy() {
+        // The first copy is filtered out (done status category);
+        // the valid later copy of the same issue is kept once,
+        // and the repeat still reports truncated: a dropped
+        // copy must not poison the valid one.
+        let body = page(
+            vec![
+                issue("FACTORY-1", "Done", "done", Some(account()), "FACTORY"),
+                issue("FACTORY-1", "Open", "new", Some(account()), "FACTORY"),
+                issue("FACTORY-2", "Open", "new", Some(account()), "FACTORY"),
+            ],
+            true,
+            None,
+        );
+        let http = FakeHttpClient::new().with(&expected_url(None, POLL_LIMIT), &body);
+        let source = configured_source(&http);
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert!(page.truncated);
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.items[0].handle, "jira:jira:FACTORY-1");
+        assert_eq!(page.items[0].status, "new");
     }
 }

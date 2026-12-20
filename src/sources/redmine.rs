@@ -351,9 +351,12 @@ impl ForgeSource for RedmineSource<'_> {
                         truncated = true;
                         continue;
                     }
+                    // A repeat within the leg reports truncated,
+                    // but only a copy already kept is dropped: a
+                    // copy the filters below dropped must not
+                    // poison a valid later copy in the same leg.
                     if !leg_seen.insert(issue.id) {
                         truncated = true;
-                        continue;
                     }
                     if seen.contains(&issue.id) {
                         continue;
@@ -646,6 +649,33 @@ mod tests {
         let poll = source.poll(&PollScope::default()).unwrap();
         assert!(!poll.truncated);
         assert_eq!(poll.items.len(), 1);
+        assert_eq!(poll.items[0].handle, "redmine:redmine:101");
+    }
+
+    #[test]
+    fn poll_filtered_first_duplicate_within_a_leg_keeps_valid_copy() {
+        // Within one leg, the first copy is filtered out
+        // (assigned elsewhere); the valid later copy of the
+        // same issue is kept once, and the repeat still
+        // reports truncated: a dropped copy must not poison
+        // the valid one.
+        let http = FakeHttpClient::new().with_header(
+            &search_url(base_url(), 7, POLL_LIMIT, 0),
+            API_KEY_HEADER,
+            "redmine-key-9",
+            &page(
+                vec![
+                    issue(101, "Factory", Some(42), None),
+                    issue(101, "Factory", Some(7), None),
+                    issue(102, "Factory", Some(7), None),
+                ],
+                3,
+            ),
+        );
+        let source = RedmineSource::new(&http, "redmine", base_url(), &[7], api_key());
+        let poll = source.poll(&PollScope::default()).unwrap();
+        assert!(poll.truncated);
+        assert_eq!(poll.items.len(), 2);
         assert_eq!(poll.items[0].handle, "redmine:redmine:101");
     }
 
