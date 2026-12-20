@@ -33,10 +33,14 @@
 //! the victim's browser; reads from a non-loopback peer keep the
 //! documented unauthenticated LAN/bridge behaviour. With
 //! browser password auth enabled, POSTs to the UI sign-in and
-//! logout routes face the same-origin rule too: the Basic
-//! exchange and logout carry no CSRF token, so the origin
-//! gate is what stops a cross-site form riding cached Basic
-//! credentials or clearing the session cookie. The
+//! logout routes face the same-origin rule too, and so does
+//! every `Authorization`-carrying request on any route:
+//! cached Basic credentials are ambient, so the origin gate
+//! is what stops a cross-site form or subresource riding
+//! them into a session mint, a cookie clear, or an argon2
+//! verify on a read or unknown route. Headerless,
+//! same-origin, and `Sec-Fetch-Site: none` requests pass
+//! that gate; the credential check still decides. The
 //! `freshcrab-ui` process renders HTML from `/api/state` and
 //! proxies `/api/*` here, adding `Freshcrab-Update-Check: v1`
 //! after validating update-check callers and the worker-control
@@ -1367,7 +1371,11 @@ fn parse_head(
     // routes and its parse is unchanged.
     let auth_post =
         browser_auth && method == "POST" && matches!(path, "/login" | "/login/basic" | "/logout");
-    let gated = mutation || loopback_only_route || read || auth_post;
+    // With browser auth enabled every route captures
+    // Host/Origin/Sec-Fetch-Site: the Authorization gate
+    // below applies to reads and unknown routes too, not
+    // only the routes the origin gate already names.
+    let gated = mutation || loopback_only_route || read || auth_post || browser_auth;
     let mut protocol = None;
     // A loopback-only refusal that must wait until the
     // whole head is read: the topology/credential refusal
@@ -1525,7 +1533,22 @@ fn parse_head(
     } else {
         true
     };
-    if !origin_allowed && deferred.is_none() {
+    // Cached Basic credentials are ambient on every route
+    // in their protection space, so under browser auth an
+    // Authorization-carrying request whose Origin or
+    // Sec-Fetch-Site names another site refuses here,
+    // whatever the method or path: reaching authenticate()
+    // would burn an argon2 verify, or record a failure
+    // toward lockout, before the handler answers a read or
+    // a 404. Headerless clients, same-origin browser
+    // requests, and Sec-Fetch-Site: none navigation pass;
+    // the credential check still decides. Without browser
+    // auth the parse is unchanged. The refusal defers like
+    // the origin refusal, so the topology/credential
+    // precedence below still names the actionable cause.
+    let authorization_allowed =
+        !browser_auth || authorization.is_none() || same_origin(host, origin, site);
+    if (!origin_allowed || !authorization_allowed) && deferred.is_none() {
         deferred = Some(if update_check {
             ParseError::Forbidden(CROSS_ORIGIN_UPDATE_CHECK_MESSAGE, Some(target.to_string()))
         } else {

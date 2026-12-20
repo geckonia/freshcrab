@@ -1031,3 +1031,128 @@ fn parser_auth_posts_refuse_cross_site() {
         }
     }
 }
+
+#[test]
+fn parser_authorization_refuses_cross_site_on_every_route() {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    // Cached Basic is ambient on every route in its
+    // protection space, not only the sign-in routes: a
+    // cross-site subresource or form riding it into a read
+    // or an unknown route would burn an argon2 verify (or
+    // record a failure toward lockout) in authenticate()
+    // before the handler answers. With browser auth
+    // enabled the parser refuses any Authorization-carrying
+    // request whose Origin/Sec-Fetch-Site names another
+    // site, whatever the method or path.
+    let authorization = basic_header("operator", PASSWORD);
+    let make_wire = |method: &str, path: &str, authorization: Option<&str>, headers: &str| {
+        let mut wire = format!("{method} {path} HTTP/1.1\r\nHost: dashboard.example\r\n");
+        if let Some(authorization) = authorization {
+            wire.push_str(&format!("Authorization: {authorization}\r\n"));
+        }
+        if !headers.is_empty() {
+            wire.push_str(headers);
+            wire.push_str("\r\n");
+        }
+        wire.push_str("Content-Length: 0\r\n\r\n");
+        wire
+    };
+    let routes = [
+        ("GET", "/login/x"),
+        ("POST", "/login/x"),
+        ("GET", "/api/queue"),
+        ("HEAD", "/api/queue"),
+        ("PUT", "/login/x"),
+        ("DELETE", "/api/queue"),
+        ("POST", "/unknown"),
+        ("GET", "/"),
+    ];
+    for (method, path) in routes {
+        for headers in [
+            "Origin: https://evil.example\r\nSec-Fetch-Site: cross-site",
+            "Origin: https://sub.dashboard.example\r\nSec-Fetch-Site: same-site",
+            "Sec-Fetch-Site: cross-site",
+            "Sec-Fetch-Site: same-site",
+            "Origin: https://evil.example",
+            "Origin: null",
+        ] {
+            let wire = make_wire(method, path, Some(&authorization), headers);
+            for peer in [remote(), loopback()] {
+                assert!(
+                    read_request_browser_auth(&mut wire.as_bytes(), deadline, peer, true).is_err(),
+                    "{method} {path} with Authorization and {headers:?} parsed for {peer:?}"
+                );
+            }
+        }
+        // Headerless clients, same-origin browser requests,
+        // and top-level navigation (Sec-Fetch-Site: none)
+        // still pass: the credential check decides.
+        for headers in [
+            "Origin: https://dashboard.example\r\nSec-Fetch-Site: same-origin",
+            "Origin: https://dashboard.example",
+            "Sec-Fetch-Site: none",
+            "",
+        ] {
+            let wire = make_wire(method, path, Some(&authorization), headers);
+            for peer in [remote(), loopback()] {
+                assert!(
+                    read_request_browser_auth(&mut wire.as_bytes(), deadline, peer, true).is_ok(),
+                    "{method} {path} with Authorization and {headers:?} refused for {peer:?}"
+                );
+            }
+        }
+    }
+    // Any Authorization value counts, not only parsable
+    // Basic: an unparsable credential records a failure
+    // toward lockout in authenticate().
+    for authorization in ["Bearer presented", "garbage", "Basic !!!", ""] {
+        let wire = make_wire(
+            "GET",
+            "/api/queue",
+            Some(authorization),
+            "Origin: https://evil.example\r\nSec-Fetch-Site: cross-site",
+        );
+        assert!(
+            read_request_browser_auth(&mut wire.as_bytes(), deadline, remote(), true).is_err(),
+            "GET /api/queue with Authorization {authorization:?} cross-site parsed"
+        );
+    }
+    // Duplicate origin headers on an otherwise ungated route
+    // are malformed, never picked between.
+    for headers in [
+        "Origin: https://dashboard.example\r\nOrigin: https://dashboard.example",
+        "Sec-Fetch-Site: same-origin\r\nSec-Fetch-Site: same-origin",
+    ] {
+        let wire = make_wire("POST", "/login/x", Some(&authorization), headers);
+        assert!(
+            read_request_browser_auth(&mut wire.as_bytes(), deadline, remote(), true).is_err(),
+            "POST /login/x with Authorization and {headers:?} parsed"
+        );
+    }
+    // No credential, nothing to ride: cross-site reads and
+    // unknown routes keep parsing and the handler challenges.
+    for (method, path) in [("GET", "/api/queue"), ("POST", "/login/x")] {
+        let wire = make_wire(
+            method,
+            path,
+            None,
+            "Origin: https://evil.example\r\nSec-Fetch-Site: cross-site",
+        );
+        assert!(
+            read_request_browser_auth(&mut wire.as_bytes(), deadline, remote(), true).is_ok(),
+            "{method} {path} without Authorization cross-site refused"
+        );
+        // Browser auth disabled (the daemon parse) is
+        // unchanged: the LAN read behaviour stands.
+        let wire = make_wire(
+            method,
+            path,
+            Some(&authorization),
+            "Origin: https://evil.example\r\nSec-Fetch-Site: cross-site",
+        );
+        assert!(
+            read_request_browser_auth(&mut wire.as_bytes(), deadline, remote(), false).is_ok(),
+            "{method} {path} with Authorization cross-site refused without browser auth"
+        );
+    }
+}
