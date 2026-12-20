@@ -66,14 +66,15 @@ pub const MAINTAINED_PROJECTS_LOOKUP_FAILED: &str = "cannot list maintained proj
 /// The static error maintained-project discovery fails with when
 /// no login is available: discovery needs a username, not just
 /// authentication — a bearer token alone authenticates but
-/// provides no username, and a configured API key in the same
-/// credential scope takes precedence over username credentials
-/// in that scope, so the diagnostic
-/// names removing the key instead of merely adding a username.
+/// provides no username: a configured API key in the same
+/// credential scope wins over Basic credentials there, and
+/// no Signature credential is configured there (Signature
+/// would win over the API key), so the diagnostic names
+/// removing the key instead of merely adding a username.
 /// The CLI adds the explicit `--project`
 /// alternative; the daemon has no such flag, so the shared
 /// diagnostic does not name it.
-pub const MISSING_LOGIN_FOR_MAINTAINED_PROJECT_DISCOVERY: &str = "cannot discover maintained projects without an OBS login: a bearer token alone authenticates but provides no username, and a configured API key in the same credential scope takes precedence over username credentials in that scope; remove that scope's API key (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_APIKEY[_FILE]_<ALIAS>) to use Basic or Signature credentials (GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_SSH_KEY, or their alias forms)";
+pub const MISSING_LOGIN_FOR_MAINTAINED_PROJECT_DISCOVERY: &str = "cannot discover maintained projects without an OBS login: a bearer token alone authenticates but provides no username, and a configured API key in the same credential scope wins over Basic credentials in that scope, and no Signature credential is configured there (Signature would win over the API key); remove that scope's API key (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_APIKEY[_FILE]_<ALIAS>) to use Basic credentials (GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE], or their alias forms), or configure an SSH key (GEECTL_OBS_USERNAME + GEECTL_OBS_SSH_KEY, or their alias forms) for Signature credentials";
 
 /// How many job-history entries to read per repository when dating
 /// the last success. The entries arrive newest-first — geectl's
@@ -2704,9 +2705,12 @@ mod tests {
         let err = resolve_hygiene_projects(&cfg, &[], None, &never_called).unwrap_err();
         assert_eq!(err, MISSING_LOGIN_FOR_MAINTAINED_PROJECT_DISCOVERY);
         assert!(err.contains("bearer token alone authenticates"), "{err}");
-        assert!(err.contains("Basic or Signature"), "{err}");
         assert!(
-            err.contains("configured API key in the same credential scope takes precedence"),
+            err.contains("Signature would win over the API key"),
+            "{err}"
+        );
+        assert!(
+            err.contains("configured API key in the same credential scope wins over Basic"),
             "{err}"
         );
         assert!(err.contains("remove that scope's API key"), "{err}");

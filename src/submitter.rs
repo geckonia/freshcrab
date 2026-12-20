@@ -2764,7 +2764,7 @@ fn evaluate_forward_for_record(
         .filter(|login| !login.trim().is_empty())
     else {
         let reason = format!(
-            "the forward state for {} could not be judged this cycle: the instance carries no acting login (a configured API key in the same credential scope takes precedence over username credentials in that scope; remove that scope's API key (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_APIKEY[_FILE]_<ALIAS>) to use Basic or Signature credentials)",
+            "the forward state for {} could not be judged this cycle: the instance carries no acting login (a configured API key in the same credential scope wins over Basic credentials in that scope, and no Signature credential is configured there (Signature would win over the API key); remove that scope's API key (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_APIKEY[_FILE]_<ALIAS>) to use Basic credentials, or configure an SSH key for Signature credentials)",
             candidate.package
         );
         set_submitter_retry(queue, candidate, &reason, dry_run)?;
