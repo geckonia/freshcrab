@@ -597,12 +597,22 @@ mod tests {
 
         let error = ErrorDto {
             error: "bad request".to_string(),
+            kind: None,
         };
         assert_eq!(
             serde_json::to_value(&error).expect("serialize"),
             serde_json::json!({"error": "bad request"})
         );
         assert_eq!(round_trip(&error), error);
+        let stale = ErrorDto {
+            error: "stale decision".to_string(),
+            kind: Some(ApiErrorKindDto::StaleDecision),
+        };
+        assert_eq!(
+            serde_json::to_value(&stale).expect("serialize"),
+            serde_json::json!({"error": "stale decision", "kind": "stale_decision"})
+        );
+        assert_eq!(round_trip(&stale), stale);
     }
     #[test]
     fn untagged_discriminants_pin_their_wire_strings() {
