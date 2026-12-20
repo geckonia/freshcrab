@@ -543,7 +543,9 @@ fn scan_dump_bounded<R: std::io::BufRead>(
         if let Some(row) = parse_copy_row(&line, cols)?
             && !row.shadow
         {
-            if !aggs.contains_key(&row.effname) && aggs.len() >= max_projects {
+            // Count first: rows below the cap avoid the
+            // extra aggregate lookup.
+            if aggs.len() >= max_projects && !aggs.contains_key(&row.effname) {
                 return Err(HttpError::Other(format!(
                     "repology dump project count exceeds the {max_projects}-project bound"
                 )));
