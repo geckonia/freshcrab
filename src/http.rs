@@ -1816,6 +1816,31 @@ impl geectl::http::HttpClient for FakeHttpClient {
         truncate_to_range(&body, headers)
     }
 
+    fn get_bytes_with_headers(
+        &self,
+        url: &str,
+        credentials: &geectl::auth::Credentials,
+        _headers: &[(&str, &str)],
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, geectl::error::GeectlError> {
+        // The capped byte read, net effect: the canned body as
+        // bytes (a URL marked non-UTF-8 still serves, like
+        // `get_bytes`), refusing past `max_bytes` with
+        // `ContentTooLarge` — the kind geectl's transport
+        // raises when the ranged body proves the file over the
+        // cap. Credentials decide the status mapping, like
+        // `get_with`.
+        let body =
+            <Self as geectl::http::HttpClient>::get_with(self, url, credentials)?.into_bytes();
+        if body.len() > max_bytes {
+            return Err(geectl::error::GeectlError::new(
+                geectl::error::ErrorKind::ContentTooLarge,
+                format!("response body exceeds the {max_bytes}-byte cap"),
+            ));
+        }
+        Ok(body)
+    }
+
     fn post(
         &self,
         url: &str,
