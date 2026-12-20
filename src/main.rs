@@ -173,6 +173,61 @@ fn refuse_unused_flags(
     None
 }
 
+/// The scope flags: they scope the one-shot watcher (and the
+/// status view's `--packages`) only. Every other command
+/// refuses all three together, through `refuse_scope_flags` —
+/// a hand-written list naming only `--packages` silently
+/// ignores `--packages-file` / `--maintainer`, which is how
+/// the event/claim/record-tokens holes opened.
+const SCOPE_FLAGS: &[&str] = &["packages", "packages_file", "maintainer"];
+
+/// Refuse every scope flag passed on the command line, in
+/// `SCOPE_FLAGS` order, with one reason for the command.
+fn refuse_scope_flags(matches: &clap::ArgMatches, command: &str, reason: &str) -> Option<ExitCode> {
+    for flag in SCOPE_FLAGS {
+        if let Some(code) = refuse_unused_flag(matches, flag, command, reason) {
+            return Some(code);
+        }
+    }
+    None
+}
+
+/// The shared unused-flag row for the operator commands
+/// (`decide`, `clear-backoff`, `record-verdict`, `heartbeat`,
+/// `event`, `claim`, `record-tokens`): each acts on one named
+/// item in the queue store (or the budget ledger), files
+/// nothing, and records no review decision, so the scope
+/// flags, the review ruleset, `--review-decide`, and the
+/// testing pair are all refused, in that order. One row shape
+/// for every operator command, so a new command cannot forget
+/// a flag the others refuse; only the reasons are per-command.
+/// `--config`, `--queue`, and `--live` / `--dry-run` are the
+/// consumed flags. Commands with a different used set
+/// (`daemon`, `status`, `forward-check`, `hygiene`, the bare
+/// `--review-decide`) compose their own row from the same
+/// helpers.
+fn refuse_operator_unused(
+    matches: &clap::ArgMatches,
+    command: &str,
+    scope_reason: &str,
+    ruleset_reason: &str,
+    review_decide_reason: &str,
+    testing_reason: &str,
+) -> Option<ExitCode> {
+    refuse_scope_flags(matches, command, scope_reason).or_else(|| {
+        refuse_unused_flags(
+            matches,
+            command,
+            &[
+                ("review_ruleset", ruleset_reason),
+                ("review_decide", review_decide_reason),
+                ("testing", testing_reason),
+                ("no_testing", testing_reason),
+            ],
+        )
+    })
+}
+
 /// Validate one `event` / `claim` / `record-tokens` text field
 /// against the board's rules (no control characters, at most
 /// `EVENT_TEXT_CAP` characters): a bad field is a usage error
@@ -489,25 +544,19 @@ fn main() -> ExitCode {
     // `--live` / `--dry-run` set the mode like the one-shot path.
     let mut daemon_config: Option<Option<String>> = None;
     if let Some(freshcrab::cli::Commands::Daemon { config }) = &cli.command {
-        if let Some(code) = refuse_unused_flags(
+        if let Some(code) = refuse_scope_flags(
             &matches,
             "daemon",
-            &[
-                (
-                    "packages",
-                    "the daemon polls the broad default from the config",
-                ),
-                (
-                    "packages_file",
-                    "the daemon polls the broad default from the config",
-                ),
-                (
-                    "maintainer",
-                    "the daemon polls the broad default from the config",
-                ),
-                ("review_decide", "record decisions with the one-shot path"),
-            ],
-        ) {
+            "the daemon polls the broad default from the config",
+        )
+        .or_else(|| {
+            refuse_unused_flag(
+                &matches,
+                "review_decide",
+                "daemon",
+                "record decisions with the one-shot path",
+            )
+        }) {
             return code;
         }
         daemon_config = Some(config.clone());
@@ -515,8 +564,12 @@ fn main() -> ExitCode {
     // The decide subcommand is detected before the hygiene branch
     // (which moves `cli.command`): it records a human decision on
     // an escalated update-queue item, like `--review-decide`
-    // records one on a review item. `--packages` and
-    // `--review-ruleset` do not apply to it; `--queue` names the
+    // records one on a review item. The scope flags and
+    // `--review-ruleset` do not apply to it, and
+    // `--review-decide` with it is refused (the two decision
+    // paths record on different queues; running only the
+    // review decision would silently drop the `decide`);
+    // `--queue` names the
     // store the decision lands in, and `--live` / `--dry-run` set
     // the mode like the one-shot path. `--testing` / `--no-testing`
     // do not apply either: the decision files nothing. The args are
@@ -533,17 +586,13 @@ fn main() -> ExitCode {
         snapshot_hash,
     }) = &cli.command
     {
-        if let Some(code) = refuse_unused_flags(
+        if let Some(code) = refuse_operator_unused(
             &matches,
             "decide",
-            &[
-                ("packages", "the decision answers one package"),
-                ("packages_file", "the decision answers one package"),
-                ("maintainer", "the decision answers one package"),
-                ("review_ruleset", "the decision lands in the queue store"),
-                ("testing", "the decision files nothing"),
-                ("no_testing", "the decision files nothing"),
-            ],
+            "the decision answers one package",
+            "the decision lands in the queue store",
+            "record one decision per run",
+            "the decision files nothing",
         ) {
             return code;
         }
@@ -643,22 +692,27 @@ fn main() -> ExitCode {
         {
             return code;
         }
-        if let Some(code) = refuse_unused_flags(
+        if let Some(code) = refuse_unused_flag(
             &matches,
+            "config",
             "forward-check",
-            &[
-                ("config", "forward-check reads no freshcrab config"),
-                ("packages", "the check answers one package"),
-                ("packages_file", "the check answers one package"),
-                ("maintainer", "the check answers one package"),
-                ("queue", "the check reads no queue store"),
-                ("review_ruleset", "the check reads no ruleset"),
-                ("review_decide", "the check records no human decision"),
-                ("dry_run", "the check is read-only"),
-                ("testing", "the check files nothing"),
-                ("no_testing", "the check files nothing"),
-            ],
-        ) {
+            "forward-check reads no freshcrab config",
+        )
+        .or_else(|| refuse_scope_flags(&matches, "forward-check", "the check answers one package"))
+        .or_else(|| {
+            refuse_unused_flags(
+                &matches,
+                "forward-check",
+                &[
+                    ("queue", "the check reads no queue store"),
+                    ("review_ruleset", "the check reads no ruleset"),
+                    ("review_decide", "the check records no human decision"),
+                    ("dry_run", "the check is read-only"),
+                    ("testing", "the check files nothing"),
+                    ("no_testing", "the check files nothing"),
+                ],
+            )
+        }) {
             return code;
         }
         forward_check_args = Some((package.clone(), instance.clone(), *json));
@@ -670,18 +724,13 @@ fn main() -> ExitCode {
     // mode resolves.
     let mut clear_backoff_package: Option<String> = None;
     if let Some(freshcrab::cli::Commands::ClearBackoff { package }) = &cli.command {
-        if let Some(code) = refuse_unused_flags(
+        if let Some(code) = refuse_operator_unused(
             &matches,
             "clear-backoff",
-            &[
-                ("packages", "name the package with --package"),
-                ("packages_file", "name the package with --package"),
-                ("maintainer", "name the package with --package"),
-                ("review_ruleset", "the command reads no ruleset"),
-                ("review_decide", "the command records no decision"),
-                ("testing", "the command files nothing"),
-                ("no_testing", "the command files nothing"),
-            ],
+            "name the package with --package",
+            "the command reads no ruleset",
+            "the command records no decision",
+            "the command files nothing",
         ) {
             return code;
         }
@@ -707,18 +756,13 @@ fn main() -> ExitCode {
         stamp_key,
     }) = &cli.command
     {
-        if let Some(code) = refuse_unused_flags(
+        if let Some(code) = refuse_operator_unused(
             &matches,
             "record-verdict",
-            &[
-                ("packages", "the grade answers one record"),
-                ("packages_file", "the grade answers one record"),
-                ("maintainer", "the grade answers one record"),
-                ("review_ruleset", "the grade stages on the queue store"),
-                ("review_decide", "record one verdict per run"),
-                ("testing", "the grade files nothing"),
-                ("no_testing", "the grade files nothing"),
-            ],
+            "the grade answers one record",
+            "the grade stages on the queue store",
+            "record one verdict per run",
+            "the grade files nothing",
         ) {
             return code;
         }
@@ -752,18 +796,13 @@ fn main() -> ExitCode {
         watcher,
     }) = &cli.command
     {
-        if let Some(code) = refuse_unused_flags(
+        if let Some(code) = refuse_operator_unused(
             &matches,
             "heartbeat",
-            &[
-                ("packages", "the report answers one target"),
-                ("packages_file", "the report answers one target"),
-                ("maintainer", "the report answers one target"),
-                ("review_ruleset", "the report lands in the queue store"),
-                ("review_decide", "record one report per run"),
-                ("testing", "the report files nothing"),
-                ("no_testing", "the report files nothing"),
-            ],
+            "the report answers one target",
+            "the report lands in the queue store",
+            "record one report per run",
+            "the report files nothing",
         ) {
             return code;
         }
@@ -812,16 +851,13 @@ fn main() -> ExitCode {
         upstream_version,
     }) = &cli.command
     {
-        if let Some(code) = refuse_unused_flags(
+        if let Some(code) = refuse_operator_unused(
             &matches,
             "event",
-            &[
-                ("packages", "the event names one package"),
-                ("review_ruleset", "the event lands in the queue store"),
-                ("review_decide", "record one event per run"),
-                ("testing", "the event files nothing"),
-                ("no_testing", "the event files nothing"),
-            ],
+            "the event names one package",
+            "the event lands in the queue store",
+            "record one event per run",
+            "the event files nothing",
         ) {
             return code;
         }
@@ -917,16 +953,13 @@ fn main() -> ExitCode {
         instance,
     }) = &cli.command
     {
-        if let Some(code) = refuse_unused_flags(
+        if let Some(code) = refuse_operator_unused(
             &matches,
             "claim",
-            &[
-                ("packages", "the claim names one package"),
-                ("review_ruleset", "the claim lands in the queue store"),
-                ("review_decide", "record one claim per run"),
-                ("testing", "the claim files nothing"),
-                ("no_testing", "the claim files nothing"),
-            ],
+            "the claim names one package",
+            "the claim lands in the queue store",
+            "record one claim per run",
+            "the claim files nothing",
         ) {
             return code;
         }
@@ -965,16 +998,13 @@ fn main() -> ExitCode {
         cache_write,
     }) = &cli.command
     {
-        if let Some(code) = refuse_unused_flags(
+        if let Some(code) = refuse_operator_unused(
             &matches,
             "record-tokens",
-            &[
-                ("packages", "the record names one package"),
-                ("review_ruleset", "the record lands in the budget ledger"),
-                ("review_decide", "record one report per run"),
-                ("testing", "the record files nothing"),
-                ("no_testing", "the record files nothing"),
-            ],
+            "the record names one package",
+            "the record lands in the budget ledger",
+            "record one report per run",
+            "the record files nothing",
         ) {
             return code;
         }
@@ -1002,6 +1032,34 @@ fn main() -> ExitCode {
             *cache_write,
         ));
     }
+    // A bare `--review-decide` (no subcommand) records one
+    // decision on one record: the scope flags, the review
+    // ruleset, and the testing pair have no effect on it and
+    // are refused here, before the config load, like every
+    // subcommand's row. With a subcommand, that subcommand's
+    // row refuses `--review-decide` itself, so this row is
+    // only the bare path's.
+    if cli.command.is_none()
+        && cli.review_decide.is_some()
+        && let Some(code) = refuse_scope_flags(
+            &matches,
+            "--review-decide",
+            "the decision answers one record",
+        )
+        .or_else(|| {
+            refuse_unused_flags(
+                &matches,
+                "--review-decide",
+                &[
+                    ("review_ruleset", "the decision lands in the queue store"),
+                    ("testing", "the decision files nothing"),
+                    ("no_testing", "the decision files nothing"),
+                ],
+            )
+        })
+    {
+        return code;
+    }
     if let Some(freshcrab::cli::Commands::Hygiene {
         config,
         project,
@@ -1011,8 +1069,8 @@ fn main() -> ExitCode {
         // A `--config` before `hygiene` is the top-level one: it
         // reaches the subcommand when the subcommand has none of its
         // own. Without `--enforce` the sweeps are report-only by
-        // nature, so the top-level dry-run flag parses before the
-        // subcommand and is ignored, and `--live` is refused. With
+        // nature, so the top-level `--dry-run` and `--live` flags
+        // parse before the subcommand and are refused. With
         // `--enforce` the run is the daemon's enforcement body on
         // demand: `--live` selects live enforcement (dry-run is the
         // default), and `--queue` names the queue store the run
@@ -1027,11 +1085,16 @@ fn main() -> ExitCode {
         // flag wins: the checks run from one
         // ordered list, not three statements that can drift
         // apart.
-        let refusals: [(&str, &str, bool); 9] = [
+        let refusals: [(&str, &str, bool); 10] = [
             (
                 "live",
                 "the sweeps are report-only without --enforce",
                 cli.live && !enforce,
+            ),
+            (
+                "dry-run",
+                "the sweeps are report-only without --enforce",
+                cli.dry_run && !enforce,
             ),
             (
                 "packages",
@@ -1318,8 +1381,8 @@ fn main() -> ExitCode {
     // it runs before the kill switch like --review-decide: a paused
     // pipeline must not block staging what a reviewer graded. The
     // grade records on the next daemon cycle. `--review-decide`
-    // with `record-verdict` is refused: the two paths record
-    // different things on the same record.
+    // with `record-verdict` is refused at detection: the two
+    // paths record different things on the same record.
     if let Some((
         instance,
         reference,
@@ -1334,14 +1397,6 @@ fn main() -> ExitCode {
         stamp_key,
     )) = &record_verdict_args
     {
-        if let Some(code) = refuse_unused_flag(
-            &matches,
-            "review_decide",
-            "record-verdict",
-            "record one verdict per run",
-        ) {
-            return code;
-        }
         let grade = PendingGrade {
             role: role.clone(),
             verdict: verdict.clone(),
@@ -1374,25 +1429,10 @@ fn main() -> ExitCode {
     // kill switch: a paused pipeline must not block recording what
     // a human decided.
     if let Some(values) = &cli.review_decide {
-        // `record-verdict` with `--review-decide` is refused in the
-        // record-verdict arm; this is the symmetric refusal, so the
-        // two paths stay one-verdict-per-run if the arms reorder.
-        if record_verdict_args.is_some() {
-            eprintln!(
-                "record-verdict has no effect with --review-decide: record one verdict per run"
-            );
-            return ExitCode::from(2);
-        }
-        if let Some(code) = refuse_unused_flags(
-            &matches,
-            "--review-decide",
-            &[
-                ("testing", "the decision files nothing"),
-                ("no_testing", "the decision files nothing"),
-            ],
-        ) {
-            return code;
-        }
+        // The unused flags (scope, ruleset, testing) are refused
+        // at detection; a subcommand beside `--review-decide`
+        // refuses it in that subcommand's row, so this arm is
+        // only the bare path.
         // A repeated flag keeps only the last triple (the clap
         // action is Set, so an earlier triple is replaced, never
         // accumulated); any other count is a loud error, never a
@@ -1425,8 +1465,9 @@ fn main() -> ExitCode {
     // recording what a human decided. The review-evidence pair
     // (--review-event-id with --snapshot-hash) travels together:
     // one without the other is a loud error, never a half-recorded
-    // triple. `--review-decide` with `decide` is refused: the two
-    // decision paths record on different queues.
+    // triple. `--review-decide` with `decide` is refused at
+    // detection: the two decision paths record on different
+    // queues.
     if let Some((
         package,
         fingerprint,
@@ -1437,14 +1478,6 @@ fn main() -> ExitCode {
         snapshot_hash,
     )) = decide_args
     {
-        if let Some(code) = refuse_unused_flag(
-            &matches,
-            "review_decide",
-            "decide",
-            "record one decision per run",
-        ) {
-            return code;
-        }
         if review_event_id.is_some() != snapshot_hash.is_some() {
             eprintln!(
                 "--review-event-id and --snapshot-hash travel together (the approval-evidence triple)"

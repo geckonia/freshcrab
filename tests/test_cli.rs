@@ -209,6 +209,32 @@ fn hygiene_live_without_enforce_exits_two() {
 }
 
 #[test]
+fn hygiene_dry_run_without_enforce_exits_two() {
+    // `--dry-run` is refused without `--enforce`, like `--live`:
+    // the sweeps are report-only then, so the flag selects
+    // nothing and must not be silently ignored. The refusal
+    // happens before any config load, so the test needs no
+    // fixtures.
+    let out = freshcrab()
+        .args(["--dry-run", "hygiene"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("--dry-run has no effect on hygiene"),
+        "stderr was: {stderr}"
+    );
+    assert!(
+        stderr.contains("report-only without --enforce"),
+        "stderr was: {stderr}"
+    );
+}
+
+#[test]
 fn help_lists_the_hygiene_subcommand() {
     // `freshcrab --help` lists hygiene: the subcommand is visible
     // without knowing it exists first.
@@ -983,13 +1009,12 @@ fn status_queue_flag_reads_held_filings() {
 }
 
 #[test]
-fn review_decide_ignores_invalid_packages() {
-    // --review-decide records a human decision on local state:
-    // it never reads --packages, so an invalid entry must not
-    // block it. The run is cwd-based (a minimal config, no queue
-    // file), so the decision itself fails opening the queue —
-    // what matters is that the failure is the queue open, never
-    // the --packages validation.
+fn review_decide_refuses_packages() {
+    // --review-decide records a human decision on one record:
+    // --packages has no effect on it and is refused as an
+    // unused scope flag, before the entry is ever validated —
+    // the refusal is the unused-flag message, never the
+    // --packages validation.
     let dir =
         freshcrab::test_support::test_tmp_fixture_dir("freshcrab-test-cli-review-decide-packages")
             .unwrap();
@@ -1010,6 +1035,11 @@ fn review_decide_ignores_invalid_packages() {
         .unwrap();
     let _ = std::fs::remove_dir_all(&dir);
     let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        stderr.contains("--packages has no effect on --review-decide"),
+        "stderr was: {stderr}"
+    );
     assert!(
         !stderr.contains("invalid --packages entry"),
         "stderr was: {stderr}"
@@ -2609,4 +2639,125 @@ fn review_decide_succeeds_while_the_daemon_holds_the_queue() {
     assert!(saved.contains("\"status\": \"terminal\""), "{saved}");
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn review_decide_with_decide_is_rejected() {
+    // `--review-decide` with `decide`: the two decision paths
+    // record on different queues, so the combination is refused
+    // at detection. Silently running only the review decision
+    // would drop the `decide` the operator asked for. The
+    // refusal precedes the config load, so no fixtures.
+    let out = freshcrab()
+        .args([
+            "--review-decide",
+            "api",
+            "obs:42",
+            "approve",
+            "decide",
+            "foo",
+            "--fingerprint",
+            "f",
+            "--decision",
+            "approve",
+            "--decided-by",
+            "alice",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("--review-decide has no effect on decide"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn scope_flags_with_operator_commands_are_rejected() {
+    // The scope flags (`--packages`, `--packages-file`,
+    // `--maintainer`) scope the one-shot watcher only. Every
+    // operator command naming one item refuses all three, not
+    // just `--packages`: a silently ignored scope flag would
+    // act on the named item while the operator believed the
+    // run was scoped. Refusals precede the config load.
+    let commands: &[(&str, &[&str])] = &[
+        ("event", &["event", "foo", "--to", "queued"]),
+        ("claim", &["claim", "foo", "--worker", "w1"]),
+        (
+            "record-tokens",
+            &[
+                "record-tokens",
+                "--package",
+                "foo",
+                "--step",
+                "build",
+                "--model",
+                "m",
+                "--backend",
+                "muse",
+                "--input",
+                "1",
+                "--output",
+                "1",
+            ],
+        ),
+    ];
+    for (command, args) in commands {
+        for (flag, value) in [
+            ("--packages", "foo"),
+            ("--packages-file", "pkgs.txt"),
+            ("--maintainer", "alice"),
+        ] {
+            let out = freshcrab()
+                .arg(flag)
+                .arg(value)
+                .args(*args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(2), "{flag} with {command}");
+            assert!(out.stdout.is_empty(), "{flag} with {command}");
+            let stderr = String::from_utf8(out.stderr).unwrap();
+            assert!(
+                stderr.contains(&format!("{flag} has no effect on {command}")),
+                "{flag} with {command}: {stderr}"
+            );
+        }
+    }
+}
+
+#[test]
+fn scope_flags_with_bare_review_decide_are_rejected() {
+    // A bare `--review-decide` (no subcommand) records one
+    // decision: the scope flags and the review ruleset have no
+    // effect on it and are refused, like `--testing` already
+    // was. The refusal precedes the config load, so no
+    // fixtures.
+    for (flag, value) in [
+        ("--packages", "foo"),
+        ("--packages-file", "pkgs.txt"),
+        ("--maintainer", "alice"),
+        ("--review-ruleset", "rules.json"),
+    ] {
+        let out = freshcrab()
+            .arg(flag)
+            .arg(value)
+            .args(["--review-decide", "api", "obs:42", "approve"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{flag}");
+        assert!(out.stdout.is_empty(), "{flag}");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            stderr.contains(&format!("{flag} has no effect on --review-decide")),
+            "{flag}: {stderr}"
+        );
+    }
 }
