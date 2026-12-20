@@ -3319,10 +3319,12 @@ fn interactive_review_renders_only_for_escalated_items() {
             findings: Vec::new(),
             truncated: false,
         },
-        comparison: freshcrab_api::ComparisonViewDto::Missing {
-            status: "unavailable".to_string(),
-            reason: "none".to_string(),
-        },
+        comparison: freshcrab_api::ComparisonViewDto::Missing(
+            freshcrab_api::ComparisonMissingDto {
+                status: freshcrab_api::UnavailableStatusDto,
+                reason: "none".to_string(),
+            },
+        ),
         decision: Some(freshcrab_api::DecisionViewDto {
             decision_revision: "a".repeat(64),
             options: vec!["retry".to_string(), "drop it".to_string()],

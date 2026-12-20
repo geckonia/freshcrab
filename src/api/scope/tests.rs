@@ -2013,11 +2013,11 @@ fn scope_bodies_deserialize_into_their_dtos() {
     );
     assert!(dto.impact.iter().any(|row| matches!(
         row,
-        ScopeImpactRowDto::Entry { package, pending_filing: false, .. } if package == "foo"
+        ScopeImpactRowDto::Entry(row) if !row.pending_filing && row.package == "foo"
     )));
     assert!(dto.impact.iter().any(|row| matches!(
         row,
-        ScopeImpactRowDto::Review { status, .. } if status == "Review record"
+        ScopeImpactRowDto::Review(row) if row.status.as_str() == "Review record"
     )));
     for row in preview["impact"].as_array().unwrap() {
         let expected: &[&str] = if row["status"] == "Review record" {
@@ -2057,7 +2057,7 @@ fn scope_bodies_deserialize_into_their_dtos() {
     let dto: ScopePreviewDto = serde_json::from_value(preview.clone()).unwrap();
     assert!(dto.impact.iter().any(|row| matches!(
         row,
-        ScopeImpactRowDto::Forward { status, .. } if status == "Factory forward"
+        ScopeImpactRowDto::Forward(row) if row.status.as_str() == "Factory forward"
     )));
     let row = preview["impact"]
         .as_array()
@@ -2091,7 +2091,11 @@ fn scope_bodies_deserialize_into_their_dtos() {
 
 #[test]
 fn confirmation_id_matches_legacy_value_form_with_nonempty_persisted_impact() {
-    use crate::api_dto::{ScopeEditDto, ScopeImpactRowDto, ScopePreviewDto, ScopeViewDto};
+    use crate::api_dto::{
+        FactoryForwardStatusDto, ReviewRecordStatusDto, ScopeEditDto, ScopeEntryImpactRowDto,
+        ScopeForwardImpactRowDto, ScopeImpactKindDto, ScopeImpactRowDto, ScopePreviewDto,
+        ScopeReviewImpactRowDto, ScopeViewDto,
+    };
     use std::collections::BTreeSet;
     let view = |revision: &str, packages: &[&str]| ScopeViewDto {
         revision: revision.into(),
@@ -2102,22 +2106,22 @@ fn confirmation_id_matches_legacy_value_form_with_nonempty_persisted_impact() {
         override_reasons: vec![],
     };
     let rows = vec![
-        ScopeImpactRowDto::Entry {
+        ScopeImpactRowDto::Entry(ScopeEntryImpactRowDto {
             package: "foo".into(),
             instance: "default".into(),
             status: "pending".into(),
             pending_filing: true,
             before: "in scope".into(),
             after: "out of scope".into(),
-        },
-        ScopeImpactRowDto::Forward {
+        }),
+        ScopeImpactRowDto::Forward(ScopeForwardImpactRowDto {
             package: "bar".into(),
             instance: "default".into(),
-            status: "Factory forward".into(),
+            status: FactoryForwardStatusDto,
             before: "requires OBS mapping check".into(),
             after: "out of scope".into(),
             last_destination: Some("bar".into()),
-            impact_kind: "known".into(),
+            impact_kind: ScopeImpactKindDto::Known,
             verdict_destination: Some("bar".into()),
             testing_destination: None,
             before_mode: "Explicit list".into(),
@@ -2128,14 +2132,14 @@ fn confirmation_id_matches_legacy_value_form_with_nonempty_persisted_impact() {
             after_shared: false,
             before_candidates: BTreeSet::from(["bar".to_string()]),
             after_candidates: BTreeSet::new(),
-        },
-        ScopeImpactRowDto::Review {
+        }),
+        ScopeImpactRowDto::Review(ScopeReviewImpactRowDto {
             package: "baz".into(),
             instance: "default".into(),
-            status: "Review record".into(),
+            status: ReviewRecordStatusDto,
             before: "in scope".into(),
             after: "out of scope".into(),
-        },
+        }),
     ];
     let legacy_rows = json!([
         {"package":"foo","instance":"default","status":"pending","pending_filing":true,"before":"in scope","after":"out of scope"},

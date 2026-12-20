@@ -1,7 +1,9 @@
 use super::*;
 use crate::api_dto::{
-    ScopeApplyRequest, ScopeEditDto, ScopeImpactRowDto, ScopeOverrideReasonDto, ScopePreviewDto,
-    ScopePreviewRequest, ScopeViewDto,
+    FactoryForwardStatusDto, ReviewRecordStatusDto, ScopeApplyRequest, ScopeEditDto,
+    ScopeEntryImpactRowDto, ScopeForwardImpactRowDto, ScopeImpactKindDto, ScopeImpactRowDto,
+    ScopeOverrideReasonDto, ScopePreviewDto, ScopePreviewRequest, ScopeReviewImpactRowDto,
+    ScopeViewDto,
 };
 use crate::config::{load_config_text, replace_config, strip_comment};
 use serde_json::{Value, json};
@@ -346,14 +348,14 @@ fn impact(
             (&lock.locked_by, &lock.locked_at, run)
         });
         Some((
-            ScopeImpactRowDto::Entry {
+            ScopeImpactRowDto::Entry(ScopeEntryImpactRowDto {
                 package: entry.package.clone(),
                 instance: entry.instance.clone(),
                 status: entry.status.clone(),
                 pending_filing: entry.pending_filing.is_some(),
                 before: old.to_string(),
                 after: new.to_string(),
-            },
+            }),
             json!([
                 entry.factory_version,
                 entry.upstream_version,
@@ -459,14 +461,18 @@ fn impact(
                     old.1.names.contains(name) != new.1.names.contains(name)
                 }
             });
-            let row = ScopeImpactRowDto::Forward {
+            let row = ScopeImpactRowDto::Forward(ScopeForwardImpactRowDto {
                 package: package.to_string(),
                 instance: record.instance.clone(),
-                status: "Factory forward".to_string(),
+                status: FactoryForwardStatusDto,
                 before: old.0.to_string(),
                 after: new.0.to_string(),
                 last_destination: last.map(str::to_string),
-                impact_kind: if known { "known" } else { "potential" }.to_string(),
+                impact_kind: if known {
+                    ScopeImpactKindDto::Known
+                } else {
+                    ScopeImpactKindDto::Potential
+                },
                 verdict_destination: verdict.map(str::to_string),
                 testing_destination: testing.map(str::to_string),
                 before_mode: mode(before).to_string(),
@@ -477,7 +483,7 @@ fn impact(
                 after_shared: new.1.shared,
                 before_candidates: old.1.names.iter().map(|name| name.to_string()).collect(),
                 after_candidates: new.1.names.iter().map(|name| name.to_string()).collect(),
-            };
+            });
             let identity = json!([
                 record.instance_url,
                 record.reference,
@@ -527,13 +533,13 @@ fn impact(
             .map(|binding| binding.target_repository.as_str())
             .unwrap_or_default();
         let package = crate::ident::last_segment_package(target);
-        let row = ScopeImpactRowDto::Review {
+        let row = ScopeImpactRowDto::Review(ScopeReviewImpactRowDto {
             package: package.to_string(),
             instance: record.instance.clone(),
-            status: "Review record".to_string(),
+            status: ReviewRecordStatusDto,
             before: if old { "in scope" } else { "out of scope" }.to_string(),
             after: if new { "in scope" } else { "out of scope" }.to_string(),
-        };
+        });
         let identity = json!([
             record.instance_url,
             record.reference,
@@ -615,8 +621,10 @@ fn change(
         && (!applying
             || serde_json::from_slice::<Value>(&request.body)
                 .ok()
-                .and_then(|body| body.get("proposal").cloned())
-                .is_some_and(|proposal| proposal.is_object()));
+                .is_some_and(|body| {
+                    body.get("proposal")
+                        .is_some_and(|proposal| proposal.is_object())
+                }));
     if !object_shaped {
         return Err(Response::bad_request(true));
     }

@@ -1201,10 +1201,11 @@ fn comparison_html(view: &EntryViewDto) -> String {
         freshcrab_api::ComparisonViewDto::Current(record) => {
             freshcrab::filing_diff::View::Current(record).html(escape_html)
         }
-        freshcrab_api::ComparisonViewDto::Missing { status, reason } => {
-            // The status word is the daemon's ("unavailable");
-            // the reason is the page text, as served today.
-            let _ = status;
+        freshcrab_api::ComparisonViewDto::Missing(missing) => {
+            // The status word is the daemon's ("unavailable"),
+            // pinned by its type; the reason is the page text,
+            // as served today.
+            let reason = &missing.reason;
             format!(
                 "<section aria-labelledby=\"filing-diff\"><h2 id=\"filing-diff\">Spec and changelog</h2><p>Unavailable: {}.</p></section>
 ",

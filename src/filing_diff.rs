@@ -532,14 +532,9 @@ pub(crate) fn store_if_current(queue: &str, expected: &str, entries: &mut [Queue
         && store(queue, expected, entries)
 }
 
-#[derive(Serialize)]
-#[serde(untagged)]
 pub enum View<'a> {
     Current(&'a Record),
-    Missing {
-        status: &'static str,
-        reason: &'static str,
-    },
+    Missing { reason: &'static str },
 }
 
 pub(crate) fn view(entry: &QueueEntry) -> View<'_> {
@@ -549,10 +544,7 @@ pub(crate) fn view(entry: &QueueEntry) -> View<'_> {
         (Some(_), None) => "Comparison missing or evicted",
         _ => "No pinned Factory comparison recorded",
     };
-    View::Missing {
-        status: "unavailable",
-        reason,
-    }
+    View::Missing { reason }
 }
 
 impl View<'_> {

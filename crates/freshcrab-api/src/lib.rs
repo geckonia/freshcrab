@@ -88,10 +88,10 @@ mod tests {
                 }],
                 truncated: true,
             },
-            comparison: ComparisonViewDto::Missing {
-                status: "unavailable".to_string(),
+            comparison: ComparisonViewDto::Missing(ComparisonMissingDto {
+                status: UnavailableStatusDto,
                 reason: "Comparison missing or evicted".to_string(),
-            },
+            }),
             decision: Some(DecisionViewDto {
                 decision_revision: "a".repeat(64),
                 options: vec!["retry".to_string()],
@@ -563,21 +563,21 @@ mod tests {
             edit: ScopeEditDto::AddPackage("bar".to_string()),
             expands: true,
             impact: vec![
-                ScopeImpactRowDto::Entry {
+                ScopeImpactRowDto::Entry(ScopeEntryImpactRowDto {
                     package: "bar".to_string(),
                     instance: String::new(),
                     status: "pending".to_string(),
                     pending_filing: false,
                     before: "out of scope".to_string(),
                     after: "in scope".to_string(),
-                },
-                ScopeImpactRowDto::Review {
+                }),
+                ScopeImpactRowDto::Review(ScopeReviewImpactRowDto {
                     package: "foo".to_string(),
                     instance: "default".to_string(),
-                    status: "Review record".to_string(),
+                    status: ReviewRecordStatusDto,
                     before: "in scope".to_string(),
                     after: "out of scope".to_string(),
-                },
+                }),
             ],
             shared_candidates: BTreeSet::new(),
             confirmation: Some("b".repeat(64)),
@@ -603,5 +603,82 @@ mod tests {
             serde_json::json!({"error": "bad request"})
         );
         assert_eq!(round_trip(&error), error);
+    }
+    #[test]
+    fn untagged_discriminants_pin_their_wire_strings() {
+        // The constant discriminants serialize as the exact
+        // strings the wire has always carried and refuse any
+        // other value, so they cannot drift from the untagged
+        // variant they name.
+        assert_eq!(
+            serde_json::to_value(FactoryForwardStatusDto).unwrap(),
+            serde_json::json!("Factory forward")
+        );
+        assert_eq!(
+            serde_json::to_value(ReviewRecordStatusDto).unwrap(),
+            serde_json::json!("Review record")
+        );
+        assert_eq!(
+            serde_json::to_value(UpdaterKindDto).unwrap(),
+            serde_json::json!("updater")
+        );
+        assert_eq!(
+            serde_json::to_value(ReviewKindDto).unwrap(),
+            serde_json::json!("review")
+        );
+        assert_eq!(
+            serde_json::to_value(ScopeImpactKindDto::Known).unwrap(),
+            serde_json::json!("known")
+        );
+        assert_eq!(
+            serde_json::to_value(ScopeImpactKindDto::Potential).unwrap(),
+            serde_json::json!("potential")
+        );
+        assert!(
+            serde_json::from_value::<FactoryForwardStatusDto>(serde_json::json!("Review record"))
+                .is_err()
+        );
+        assert!(serde_json::from_value::<UpdaterKindDto>(serde_json::json!("review")).is_err());
+        assert!(serde_json::from_value::<ScopeImpactKindDto>(serde_json::json!("maybe")).is_err());
+        // A forward impact row whose discriminant drifted
+        // matches no variant: it must not fall through to the
+        // review row and drop the forward fields.
+        let forward = serde_json::json!({
+            "package": "bar", "instance": "default",
+            "status": "Factory forward", "before": "in scope",
+            "after": "out of scope", "last_destination": "bar",
+            "impact_kind": "known", "verdict_destination": "bar",
+            "testing_destination": null, "before_mode": "Explicit list",
+            "after_mode": "Explicit list", "before_unrestricted": false,
+            "after_unrestricted": true, "before_shared": true,
+            "after_shared": false, "before_candidates": ["bar"],
+            "after_candidates": []
+        });
+        assert!(matches!(
+            serde_json::from_value::<ScopeImpactRowDto>(forward.clone()).unwrap(),
+            ScopeImpactRowDto::Forward(row)
+                if row.impact_kind == ScopeImpactKindDto::Known
+        ));
+        let mut drifted = forward.clone();
+        drifted["impact_kind"] = serde_json::json!("maybe");
+        assert!(serde_json::from_value::<ScopeImpactRowDto>(drifted).is_err());
+        let mut drifted = forward;
+        drifted["status"] = serde_json::json!("Review record");
+        assert!(serde_json::from_value::<ScopeImpactRowDto>(drifted).is_err());
+        // The comparison missing arm likewise: exact wire
+        // shape, drifted status or extra fields refuse.
+        let missing = serde_json::json!({
+            "status": "unavailable", "reason": "none recorded"
+        });
+        assert!(matches!(
+            serde_json::from_value::<ComparisonViewDto>(missing.clone()).unwrap(),
+            ComparisonViewDto::Missing(row) if row.reason == "none recorded"
+        ));
+        let mut drifted = missing.clone();
+        drifted["status"] = serde_json::json!("available");
+        assert!(serde_json::from_value::<ComparisonViewDto>(drifted).is_err());
+        let mut drifted = missing;
+        drifted["package"] = serde_json::json!("foo");
+        assert!(serde_json::from_value::<ComparisonViewDto>(drifted).is_err());
     }
 }
