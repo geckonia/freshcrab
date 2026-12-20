@@ -18955,9 +18955,10 @@ fn follow_up_write_obs(
         // The checkout content is target-controlled: a symlink
         // planted at `file` must not redirect this write
         // outside the checkout.
-        crate::atomic::write_regular_file_no_follow(&wc.root.join(file), &bytes).map_err(|e| {
-            FollowUpWriteError::Commit(format!("cannot write {file} into the checkout: {e}"))
-        })?;
+        // The helper's error already names the full path;
+        // wrapping it would repeat the "cannot write" prefix.
+        crate::atomic::write_regular_file_no_follow(&wc.root.join(file), &bytes)
+            .map_err(FollowUpWriteError::Commit)?;
     }
     let report = geectl::working_copy::commit(
         &mut wc,
