@@ -100,7 +100,8 @@ impl TagFilter {
     /// True when `tag` is on this stream and names `version`: the
     /// tag with the stream marker stripped (the matched prefix, or
     /// the text up to the end of the regex match), an optional
-    /// leading `v`/`V` stripped, compared with RPM comparison. A regex
+    /// leading `v`/`V` stripped from both sides, compared with
+    /// RPM comparison. A regex
     /// that consumes the version matches nothing, so anchor it to
     /// the stream prefix (e.g. `^rust-v`), never to the version
     /// itself. The match must start at the tag: an unanchored
@@ -120,8 +121,7 @@ impl TagFilter {
                 _ => return false,
             },
         };
-        let rest = rest.strip_prefix(['v', 'V']).unwrap_or(rest);
-        rpmvercmp(rest, version) == Ordering::Equal
+        rpmvercmp(strip_version_prefix(rest), strip_version_prefix(version)) == Ordering::Equal
     }
 }
 
@@ -156,10 +156,17 @@ fn truncated_error(kind: &str) -> HttpError {
     ))
 }
 
-/// True when `tag` names `version`: a leading `v`/`V` stripped, compared
-/// with RPM comparison.
+/// `version` without a leading `v`/`V` tag prefix.
+fn strip_version_prefix(version: &str) -> &str {
+    version.strip_prefix(['v', 'V']).unwrap_or(version)
+}
+
+/// True when `tag` names `version`: a leading `v`/`V` stripped
+/// from both — a candidate read as `v2.0` names the same
+/// release as `2.0`, whichever side carries the prefix —
+/// compared with RPM comparison.
 fn tag_matches(tag: &str, version: &str) -> bool {
-    rpmvercmp(tag.strip_prefix(['v', 'V']).unwrap_or(tag), version) == Ordering::Equal
+    rpmvercmp(strip_version_prefix(tag), strip_version_prefix(version)) == Ordering::Equal
 }
 
 /// An upstream check that confirms nothing.
@@ -776,6 +783,25 @@ mod tests {
         let filter = TagFilter::Prefix("rust-".to_string());
         let body = r#"[{"tag_name": "rust-V2.0", "draft": false, "prerelease": false}]"#;
         assert!(github_has_tagged_release(body, "2.0", &filter).unwrap());
+    }
+
+    #[test]
+    fn prefixed_candidate_version_matches() {
+        // The `v`/`V` prefix strips from the candidate as well
+        // as the tag: a candidate read as `v2.0` names the same
+        // release as `2.0`, whichever side carries the prefix,
+        // on both forges and on a tagged stream.
+        let body = r#"[{"tag_name": "v2.0", "draft": false, "prerelease": false}]"#;
+        assert!(github_has_release(body, "v2.0").unwrap());
+        assert!(github_has_release(body, "V2.0").unwrap());
+        let body = r#"[{"tag_name": "2.0", "draft": false, "prerelease": false}]"#;
+        assert!(github_has_release(body, "v2.0").unwrap());
+        assert!(gitlab_has_release(r#"[{"name": "2.0"}]"#, "V2.0").unwrap());
+        let filter = TagFilter::Prefix("rust-".to_string());
+        let body = r#"[{"tag_name": "rust-v2.0", "draft": false, "prerelease": false}]"#;
+        assert!(github_has_tagged_release(body, "v2.0", &filter).unwrap());
+        // A different version still does not match.
+        assert!(!github_has_release(body, "v2.1").unwrap());
     }
 
     #[test]
