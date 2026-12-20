@@ -1397,7 +1397,12 @@ pub fn render_item(
                     escape_html(&link)
                 ));
             }
-            if record.status == "escalated" {
+            // No revision, no form: a legacy escalated record
+            // (escalated before revisions existed) would render
+            // an empty binding the submit script drops, posting
+            // an unbound direct decide. It exposes no decision
+            // actions until re-escalated.
+            if freshcrab::api::review_decision_revision(record).is_some() {
                 out.push_str(&review_decision_html(record, mutation_token_configured));
             }
             let json = Response::pretty_json(record);
@@ -1488,7 +1493,7 @@ document.querySelectorAll("form[data-decide]").forEach(function (form) {
 /// Interactive review for one escalated updater entry: the
 /// escalation reason and time, the handoff options as choices
 /// (or a free-text answer), and the same decide endpoint the
-/// CLI records through, bound by fingerprint hash.
+/// CLI records through, bound by decision revision.
 fn updater_decision_html(
     entry: &freshcrab::queue::QueueEntry,
     decision: &freshcrab_api::DecisionViewDto,
@@ -1511,10 +1516,10 @@ fn updater_decision_html(
     }
     out.push_str("<form method=\"post\" data-decide=\"/api/decide\">\n");
     out.push_str(&format!(
-        "<input type=\"hidden\" name=\"package\" value=\"{}\">\n<input type=\"hidden\" name=\"instance\" value=\"{}\">\n<input type=\"hidden\" name=\"fingerprint_hash\" value=\"{}\">\n",
+        "<input type=\"hidden\" name=\"package\" value=\"{}\">\n<input type=\"hidden\" name=\"instance\" value=\"{}\">\n<input type=\"hidden\" name=\"decision_revision\" value=\"{}\">\n",
         escape_html(&entry.package),
         escape_html(&entry.instance),
-        escape_html(&decision.fingerprint_hash),
+        escape_html(&decision.decision_revision),
     ));
     if decision.options.is_empty() {
         out.push_str("<label>Decision <input type=\"text\" name=\"decision\" required></label>\n");
@@ -1564,11 +1569,11 @@ fn review_decision_html(
     }
     out.push_str("<form method=\"post\" data-decide=\"/api/review-decide\">\n");
     out.push_str(&format!(
-        "<input type=\"hidden\" name=\"instance\" value=\"{}\">\n<input type=\"hidden\" name=\"reference\" value=\"{}\">\n<input type=\"hidden\" name=\"fingerprint_hash\" value=\"{}\">\n",
+        "<input type=\"hidden\" name=\"instance\" value=\"{}\">\n<input type=\"hidden\" name=\"reference\" value=\"{}\">\n<input type=\"hidden\" name=\"decision_revision\" value=\"{}\">\n",
         escape_html(&record.instance),
         escape_html(&record.reference),
         escape_html(
-            &freshcrab::api::review_decision_binding_hash(record).unwrap_or_default()
+            &freshcrab::api::review_decision_revision(record).unwrap_or_default()
         ),
     ));
     out.push_str("<fieldset><legend>Decision</legend>\n");

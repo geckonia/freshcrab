@@ -93,7 +93,7 @@ mod tests {
                 reason: "Comparison missing or evicted".to_string(),
             },
             decision: Some(DecisionViewDto {
-                fingerprint_hash: "a".repeat(64),
+                decision_revision: "a".repeat(64),
                 options: vec!["retry".to_string()],
                 escalation_reason: Some("content silence".to_string()),
                 escalated_at: Some("1700000200".to_string()),
@@ -458,7 +458,7 @@ mod tests {
             package: "tmux".to_string(),
             instance: Some(String::new()),
             fingerprint: Some("fp".to_string()),
-            fingerprint_hash: None,
+            decision_revision: None,
             decision: "approve".to_string(),
             decided_by: "tom".to_string(),
             review_event_id: None,
@@ -482,7 +482,7 @@ mod tests {
         let decide_response = DecideResponse {
             package: "tmux".to_string(),
             fingerprint: Some("fp".to_string()),
-            fingerprint_hash: None,
+            decision_revision: None,
             decision: "approve".to_string(),
             decided_by: "tom".to_string(),
             outcome: "would-record".to_string(),
@@ -496,10 +496,10 @@ mod tests {
             instance: "default".to_string(),
             reference: "obs:1234567".to_string(),
             decision: "approved".to_string(),
-            fingerprint_hash: None,
+            decision_revision: None,
         };
         let json = serde_json::to_value(&review).expect("serialize");
-        assert!(json.get("fingerprint_hash").is_none());
+        assert!(json.get("decision_revision").is_none());
         assert_eq!(round_trip(&review), review);
         // The form-bound shape the review endpoint accepts: the
         // optional binding must survive the DTO, not drop.
@@ -507,16 +507,16 @@ mod tests {
             "instance": "default",
             "reference": "obs:1234567",
             "decision": "approved",
-            "fingerprint_hash": "a".repeat(64),
+            "decision_revision": "a".repeat(64),
         }))
         .expect("bound review decide");
         assert_eq!(
-            bound.fingerprint_hash.as_deref(),
+            bound.decision_revision.as_deref(),
             Some("a".repeat(64).as_str())
         );
         assert_eq!(round_trip(&bound), bound);
         assert_eq!(
-            serde_json::to_value(&bound).expect("serialize")["fingerprint_hash"],
+            serde_json::to_value(&bound).expect("serialize")["decision_revision"],
             "a".repeat(64)
         );
         let review_response = ReviewDecideResponse {

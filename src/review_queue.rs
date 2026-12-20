@@ -693,6 +693,17 @@ pub struct ReviewRecord {
     /// `classification_fingerprint_matches`).
     #[serde(default)]
     pub escalation_fingerprint: Option<String>,
+    /// Opaque per-question revision for interactive review,
+    /// minted fresh by `escalate` and cleared with the
+    /// escalation: a random token, never derived from the
+    /// reason, question or fingerprint, so serving it cannot
+    /// confirm guesses about withheld content. A
+    /// re-escalation mints a new one, which is what makes a
+    /// stale submission refuse. None on records escalated
+    /// before the field existed — those expose no decision
+    /// actions until re-escalated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escalation_revision: Option<String>,
     /// The human decision on this item, if a human acted (step
     /// 4): `approved` | `declined` | `dismissed` (dismissed as
     /// not a queue item). A decision moves the record to
@@ -1384,6 +1395,7 @@ impl ReviewRecord {
             escalated_at: None,
             escalation_question: None,
             escalation_fingerprint: None,
+            escalation_revision: None,
             human_decision: None,
             human_decision_at: None,
             approval_approver: None,
@@ -1759,8 +1771,9 @@ impl ReviewRecord {
     /// Whether an instance selector names this record: an
     /// omitted selector names any instance, the explicit empty
     /// selector names the default instance (queue entries spell
-    /// it empty, review records spell it `default`), and a
-    /// named selector must match exactly. The one normalization
+    /// it empty, review records spell it `default` — the
+    /// literal `default` selector names it too), and any
+    /// other named selector must match exactly. The one normalization
     /// at the review boundary, so the recorder, the API and the
     /// CLI cannot disagree on what a selector selects.
     pub fn matches_instance_selector(&self, selector: Option<&str>) -> bool {
@@ -4381,6 +4394,7 @@ impl<'a> ReviewQueue<'a> {
                     existing.escalated_at = None;
                     existing.escalation_question = None;
                     existing.escalation_fingerprint = None;
+                    existing.escalation_revision = None;
                     existing.verdict = None;
                     existing.verdict_role = String::new();
                     existing.verdict_grader = String::new();
@@ -4535,11 +4549,23 @@ impl<'a> ReviewQueue<'a> {
                 // refresh runs here, before any field is moved
                 // out of the incoming record below.
                 existing.refresh_polled_review_state(&mut record);
+                // The displayed identity is part of the viewed
+                // question: a title, author or instance-URL
+                // change on an escalated record re-mints the
+                // opaque decision revision, so a form viewed
+                // before the refresh refuses as stale.
+                let identity_changed = existing.title != record.title
+                    || existing.author != record.author
+                    || (!record.instance_url.is_empty()
+                        && existing.instance_url != record.instance_url);
                 existing.title = record.title;
                 existing.author = record.author;
                 existing.binding = incoming_binding;
                 if !record.instance_url.is_empty() {
                     existing.instance_url = record.instance_url;
+                }
+                if identity_changed && existing.status == "escalated" {
+                    existing.escalation_revision = Some(crate::queue::new_decision_revision());
                 }
                 // The credential reference re-fills the same way:
                 // a record written before the field existed, or
@@ -4886,6 +4912,7 @@ impl<'a> ReviewQueue<'a> {
                 existing.escalated_at = Some(now.clone());
                 existing.escalation_question = question.map(str::to_string);
                 existing.escalation_fingerprint = Some(fingerprint.to_string());
+                existing.escalation_revision = Some(crate::queue::new_decision_revision());
                 existing.lock = None;
                 // The human owns the record now: the intent is
                 // consumed by this handoff, so a later run never
@@ -4924,6 +4951,7 @@ impl<'a> ReviewQueue<'a> {
                 existing.escalated_at = None;
                 existing.escalation_question = None;
                 existing.escalation_fingerprint = None;
+                existing.escalation_revision = None;
                 // The escalation is void because the server state
                 // changed, so the reopened record starts a fresh
                 // refusal count: the old streak must never
@@ -20665,7 +20693,14 @@ mod tests {
         let mut store = Queue::open(&path).unwrap();
         let entry = store.find_for("foo", "default").unwrap();
         assert_eq!(entry.status, "escalated");
-        assert_eq!(entry.handoff, old);
+        // The handoff content is preserved; only the opaque
+        // decision revision is re-minted for the fresh
+        // escalation question.
+        let mut expected = old.clone().unwrap();
+        let revision = entry.handoff.as_ref().unwrap().decision_revision.clone();
+        assert_ne!(revision, expected.decision_revision);
+        expected.decision_revision = revision;
+        assert_eq!(entry.handoff, Some(expected));
         assert_eq!(
             route_hotfix_fix_work(&Config::default(), &mut store, &live())
                 .unwrap()
