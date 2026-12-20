@@ -282,10 +282,19 @@ pub(crate) fn is_symlink_loop(error: &std::io::Error) -> bool {
 /// regular file the fstat check admits. A missing file is
 /// created with the umask default mode, like `fs::write`; an
 /// existing regular file keeps its mode and is truncated only
-/// after the check. Not atomic: callers that need a torn-write
-/// proof use the rename-based writes above; this is for a
-/// scratch checkout whose commit re-reads the tree.
+/// after the check. Not atomic and not fsynced: callers that
+/// need a torn-write proof use the rename-based writes above.
+/// This is for a scratch checkout whose commit re-reads the
+/// tree on the same host, so the page cache is the handoff; a
+/// crash loses the scratch directory either way and the write
+/// is redone from its source, so per-file fsync would buy no
+/// durability, only latency.
 pub(crate) fn write_regular_file_no_follow(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    // One error prefix for every write refusal below: the
+    // caller surfaces it as-is instead of wrapping it in a
+    // second "cannot write" layer.
+    let not_regular = || format!("cannot write file {path:?}: not a regular file");
+    let write_failed = |e: std::io::Error| format!("cannot write file {path:?}: {e}");
     // Pre-check like the guarded read: the steady-state
     // non-regular entry refuses with the same message the
     // fstat check gives, instead of the raw open error (a
@@ -295,7 +304,7 @@ pub(crate) fn write_regular_file_no_follow(path: &Path, bytes: &[u8]) -> Result<
     if let Ok(metadata) = std::fs::symlink_metadata(path)
         && !metadata.is_file()
     {
-        return Err(format!("cannot write file {path:?}: not a regular file"));
+        return Err(not_regular());
     }
     let mut options = OpenOptions::new();
     options.write(true).create(true).truncate(false);
@@ -306,23 +315,19 @@ pub(crate) fn write_regular_file_no_follow(path: &Path, bytes: &[u8]) -> Result<
     }
     let mut file = options.open(path).map_err(|e| {
         if is_symlink_loop(&e) {
-            format!("cannot write file {path:?}: not a regular file")
+            not_regular()
         } else {
-            format!("cannot write file {path:?}: {e}")
+            write_failed(e)
         }
     })?;
     let opened = file
         .metadata()
         .map_err(|e| format!("cannot read metadata for {path:?}: {e}"))?;
     if !opened.is_file() {
-        return Err(format!("cannot write file {path:?}: not a regular file"));
+        return Err(not_regular());
     }
-    file.set_len(0)
-        .map_err(|e| format!("cannot write file {path:?}: {e}"))?;
-    file.write_all(bytes)
-        .map_err(|e| format!("cannot write file {path:?}: {e}"))?;
-    file.sync_all()
-        .map_err(|e| format!("cannot fsync file {path:?}: {e}"))?;
+    file.set_len(0).map_err(write_failed)?;
+    file.write_all(bytes).map_err(write_failed)?;
     Ok(())
 }
 
@@ -1051,6 +1056,29 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"longer contents\n");
         write_regular_file_no_follow(&path, b"short\n").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"short\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_regular_file_no_follow_preserves_existing_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("pkg.spec");
+        // Modes neither the umask default nor the private
+        // atomic write's 0600: a checkout file's mode (an
+        // executable script, a group-readable spec) survives
+        // the in-place truncation instead of being reset.
+        for mode in [0o751, 0o640] {
+            std::fs::write(&path, "longer contents\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            write_regular_file_no_follow(&path, b"short\n").unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), b"short\n");
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                mode,
+                "existing mode {mode:o} must survive truncation"
+            );
+        }
     }
 
     #[cfg(unix)]
