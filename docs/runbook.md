@@ -170,7 +170,12 @@ browser's `Authorization: Bearer <token>` header on mutation
 requests for the daemon to validate. A presented token must
 validate even when the UI reaches the daemon over loopback:
 a wrong token is refused, and with no token configured any
-presented token is refused. Without a configured token that
+presented token is refused. Upgrade the daemon before the
+UI: a presented token is forwarded only when the daemon
+advertises token validation, so a new UI against an older
+daemon refuses presented-token mutations at the edge instead
+of letting the older daemon trust the loopback hop. Without
+a configured token that
 deployment is read-only and priority/decide/review-decide
 answer 403 off loopback.
 `POST /api/update-check` stays loopback-only either way.

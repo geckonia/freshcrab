@@ -2421,6 +2421,100 @@ fn decide_graduation_refuses_ineligible_package() {
 }
 
 #[test]
+fn decide_held_forward_empty_and_omitted_instance_selectors() {
+    // Held forward on the default review record, with queue
+    // entries for the package on two instances: the explicit
+    // empty selector selects the default record, and the
+    // omitted selector records by fingerprint instead of the
+    // entry-side ambiguity error.
+    use freshcrab::dry_run::DryRun;
+    use freshcrab::queue::{DedupChecks, Queue, QueueEntry, UpdateKind};
+    use freshcrab::review_queue::{ReviewBinding, ReviewRecord, SignalSnapshot};
+    use freshcrab::target::Target;
+    for (tag, selector) in [("empty", Some("")), ("omitted", None)] {
+        let dir = freshcrab::test_support::test_tmp_fixture_dir(&format!(
+            "freshcrab-test-cli-held-forward-{tag}"
+        ))
+        .unwrap();
+        std::fs::write(dir.join("config.yaml"), "").unwrap();
+        let queue_path = dir.join("queue.json");
+        let path = queue_path.to_str().unwrap().to_string();
+        let dry = DryRun::new(false);
+        let fingerprint = {
+            let mut queue = Queue::open(&path).unwrap();
+            for instance in ["", "other"] {
+                let mut entry = QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                );
+                entry.instance = instance.to_string();
+                queue.add(entry, DedupChecks::none(), &dry).unwrap();
+            }
+            let mut record = ReviewRecord::new(
+                "obs:123",
+                "default",
+                "obs",
+                "bump foo",
+                "someone",
+                Some(ReviewBinding {
+                    source_repository: "home:alice:branches:devel:foo/foo".to_string(),
+                    source_commit: Some("abc".to_string()),
+                    target_repository: "devel:foo/foo".to_string(),
+                    target_commit: Some("def".to_string()),
+                }),
+            );
+            record.signal_snapshot =
+                Some(serde_json::to_value(SignalSnapshot::unknown(vec![])).unwrap());
+            record.ruleset_version = Some("1".to_string());
+            record.testing_held = true;
+            let fingerprint = record
+                .testing_review_fingerprint()
+                .expect("held with a snapshot");
+            queue.reviews_mut().push(record);
+            queue.save(&dry).unwrap();
+            fingerprint
+        };
+        let mut args = vec![
+            "--queue",
+            &path,
+            "--live",
+            "decide",
+            "foo",
+            "--fingerprint",
+            &fingerprint,
+            "--decision",
+            "approve",
+            "--decided-by",
+            "tom",
+        ];
+        if let Some(instance) = selector {
+            args.push("--instance");
+            args.push(instance);
+        }
+        let out = freshcrab()
+            .args(&args)
+            .current_dir(&dir)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{tag} stderr was: {stderr}");
+        assert!(
+            stderr.contains("recorded testing-review approval for foo; the submitter files the held forward next cycle"),
+            "{tag} stderr was: {stderr}"
+        );
+        let queue = Queue::open(&path).unwrap();
+        assert!(queue.reviews()[0].testing_review_approved(), "{tag}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
 fn record_verdict_succeeds_while_the_daemon_holds_the_queue() {
     // The daemon holds Queue::open for its whole run, so an
     // exclusive lock on the record-verdict path would always

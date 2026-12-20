@@ -1223,7 +1223,11 @@ live in the daemon alone, so the dashboard unit is secret-less.
   use, the same save afterwards — no new decision kinds, no
   second path. An omitted instance selects the package's one
   entry; several entries on different instances refuse as
-  ambiguous until the instance is named. After a successful save the handler refreshes
+  ambiguous until the instance is named, unless a held
+  forward answers the fingerprint (its key binds the
+  instance). The explicit empty instance also selects the
+  default held forward, whose review record spells the
+  instance `default`. After a successful save the handler refreshes
   the published queue snapshot — an RCU swap that always lands —
   so the next GET reads the decision back instead of the
   pre-decision publication.
@@ -1234,7 +1238,9 @@ live in the daemon alone, so the dashboard unit is secret-less.
   A direct fingerprint decide for a package with no entry and
   no answering forward record is 404; a hash-bound decide
   whose viewed entry no longer resolves (gone, no longer
-  escalated, or re-escalated with a new unknown) is 400
+  escalated, or the handoff replaced — the hash binds the
+  displayed question's full identity, options and reason
+  included, not only step and unknown) is 400
   `stale decision`, so the form can say the question changed
   instead of implying the decision was rejected; a decision
   the recorders refuse is a plain 400. A decide that
@@ -1261,7 +1267,12 @@ live in the daemon alone, so the dashboard unit is secret-less.
   validate even when the UI reaches the daemon over loopback
   (same host / host networking): the loopback hop never
   launders a wrong token, and with no token configured any
-  presented token is refused. `POST /api/update-check`,
+  presented token is refused. The UI forwards a presented
+  token only when the daemon's state advertises token
+  validation (`mutation_token_configured`): an older daemon
+  ignores `Authorization` and trusts its loopback peer, so a
+  mixed-version pair fails closed at the UI edge instead of
+  laundering any bearer value. `POST /api/update-check`,
   worker-control cancel/retry and scope preview/apply stay
   loopback-only at both hops; a bearer token does not open
   them. No forwarded-for header is

@@ -1764,6 +1764,24 @@ impl ReviewRecord {
     /// decision recorded before the target pin was learned still
     /// answers the forward (see
     /// `testing_review_fingerprint_matches`).
+    /// Whether an instance selector names this record: an
+    /// omitted selector names any instance, the explicit empty
+    /// selector names the default instance (queue entries spell
+    /// it empty, review records spell it `default`), and a
+    /// named selector must match exactly. The one normalization
+    /// at the review boundary, so the recorder, the API and the
+    /// CLI cannot disagree on what a selector selects.
+    pub fn matches_instance_selector(&self, selector: Option<&str>) -> bool {
+        selector.is_none_or(|selector| {
+            self.instance
+                == if selector.is_empty() {
+                    "default"
+                } else {
+                    selector
+                }
+        })
+    }
+
     pub fn answers_forward_decision(&self, package: &str, fingerprint: &str) -> bool {
         self.forward_package().is_some_and(|p| p == package)
             && self.testing_review_fingerprint_matches(fingerprint)

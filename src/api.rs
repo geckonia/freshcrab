@@ -1766,9 +1766,10 @@ pub fn mutation_authorized(
 }
 
 /// Whether a mutation may pass the UI edge: a loopback peer,
-/// or a well-formed bearer header for the daemon to validate.
+/// or a well-formed bearer token for the daemon to validate.
 /// The UI holds no credential, so it cannot validate the token
-/// itself; it forwards it transiently and the daemon decides.
+/// itself; it forwards it transiently only when the daemon
+/// advertises token validation, and the daemon decides.
 pub fn mutation_edge_authorized(remote: Option<SocketAddr>, authorization: Option<&str>) -> bool {
     remote.is_some_and(|addr| addr.ip().is_loopback()) || bearer_token(authorization).is_some()
 }
@@ -1960,22 +1961,58 @@ fn required_body_field(
 }
 
 /// The SHA-256 hex digest binding an interactive-review
-/// decision to one handoff fingerprint without serving the
-/// fingerprint itself (see `DecisionViewDto`).
-fn fingerprint_hash(fingerprint: &str) -> String {
+/// decision to the displayed question's full identity without
+/// serving the fingerprint itself (see `DecisionViewDto`):
+/// the entry identity, the escalation reason and time, and
+/// the whole handoff record — step and unknown, but also the
+/// options, evidence, attempt and writer. Replacing a handoff
+/// with the same step and unknown but changed options or
+/// reason therefore voids a viewed binding instead of letting
+/// a stale submission answer a question nobody read. The
+/// reason and options enter scrubbed, as displayed.
+fn decision_binding_hash(entry: &QueueEntry) -> Option<String> {
     use sha2::{Digest, Sha256};
-    Sha256::digest(fingerprint.as_bytes())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    let handoff = entry.handoff.as_ref()?;
+    let identity = serde_json::json!([
+        entry.package,
+        entry.instance,
+        entry.created_at,
+        entry.escalated_at,
+        ocr::reason(entry),
+        handoff.kind,
+        handoff.step,
+        ocr::scrubbed(&handoff.unknown),
+        handoff.fingerprint,
+        handoff
+            .options
+            .iter()
+            .map(|option| ocr::scrubbed(option))
+            .collect::<Vec<_>>(),
+        handoff.evidence,
+        handoff.tried,
+        handoff.progress,
+        handoff.attempt,
+        handoff.worker,
+        handoff.at,
+    ]);
+    Some(
+        Sha256::digest(identity.to_string().as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+    )
 }
 
-/// Whether a presented fingerprint hash binds this handoff:
-/// digest comparison, so a wrong hash leaks no prefix timing.
-fn fingerprint_hash_matches(presented: &str, fingerprint: &str) -> bool {
+/// Whether a presented binding hash binds this entry's
+/// displayed question: digest comparison, so a wrong hash
+/// leaks no prefix timing.
+fn decision_binding_matches(presented: &str, entry: &QueueEntry) -> bool {
     use sha2::{Digest, Sha256};
+    let Some(expected_hash) = decision_binding_hash(entry) else {
+        return false;
+    };
     let presented = Sha256::digest(presented.as_bytes());
-    let expected = Sha256::digest(fingerprint_hash(fingerprint).as_bytes());
+    let expected = Sha256::digest(expected_hash.as_bytes());
     presented
         .iter()
         .zip(expected.iter())
@@ -1992,8 +2029,8 @@ fn fingerprint_hash_matches(presented: &str, fingerprint: &str) -> bool {
 enum DecideBinding {
     /// The CLI form: the raw handoff fingerprint.
     Fingerprint(String),
-    /// The interactive-review form: the SHA-256 hex of the
-    /// viewed handoff fingerprint.
+    /// The interactive-review form: the SHA-256 hex binding
+    /// the viewed question's full identity.
     FingerprintHash(String),
 }
 
@@ -2177,11 +2214,11 @@ fn handle_decide(
                 (entry.package == body.package
                     && entry.instance == instance
                     && entry.status == "escalated"
-                    && entry.kind != UpdateKind::Hotfix)
-                    .then_some(entry.handoff.as_ref())
-                    .flatten()
-                    .filter(|handoff| fingerprint_hash_matches(hash, &handoff.fingerprint))
-                    .map(|handoff| handoff.fingerprint.clone())
+                    && entry.kind != UpdateKind::Hotfix
+                    && decision_binding_matches(hash, entry))
+                .then_some(entry.handoff.as_ref())
+                .flatten()
+                .map(|handoff| handoff.fingerprint.clone())
             });
             match resolved {
                 Some(fingerprint) => fingerprint,
@@ -2208,9 +2245,7 @@ fn handle_decide(
                 .as_deref()
                 .is_none_or(|instance| entry.instance == instance)
     }) || locked.reviews().iter().any(|record| {
-        body.instance
-            .as_deref()
-            .is_none_or(|instance| record.instance == instance)
+        record.matches_instance_selector(body.instance.as_deref())
             && record.answers_forward_decision(&body.package, &fingerprint)
     });
     if !decidable {
@@ -2271,10 +2306,7 @@ fn handle_decide(
                     "testing-review-approved"
                 } else if locked.reviews().iter().any(|record| {
                     record.status != "terminal"
-                        && body
-                            .instance
-                            .as_deref()
-                            .is_none_or(|instance| record.instance == instance)
+                        && record.matches_instance_selector(body.instance.as_deref())
                         && record.testing_review_approved()
                         && record.answers_forward_decision(&body.package, &fingerprint)
                 }) {
@@ -4273,15 +4305,17 @@ fn entry_view(
     let decision = (entry.status == "escalated" && entry.kind != UpdateKind::Hotfix)
         .then_some(entry.handoff.as_ref())
         .flatten()
-        .map(|handoff| DecisionViewDto {
-            fingerprint_hash: fingerprint_hash(&handoff.fingerprint),
-            options: handoff
-                .options
-                .iter()
-                .map(|option| ocr::scrubbed(option))
-                .collect(),
-            escalation_reason: ocr::reason(entry).map(str::to_owned),
-            escalated_at: entry.escalated_at.clone(),
+        .and_then(|handoff| {
+            Some(DecisionViewDto {
+                fingerprint_hash: decision_binding_hash(entry)?,
+                options: handoff
+                    .options
+                    .iter()
+                    .map(|option| ocr::scrubbed(option))
+                    .collect(),
+                escalation_reason: ocr::reason(entry).map(str::to_owned),
+                escalated_at: entry.escalated_at.clone(),
+            })
         });
     EntryViewDto {
         worker_control: enabled
@@ -7068,7 +7102,8 @@ mod tests {
         // The `forward-approved` outcome: a decision for a held
         // forward on a review record — no queue entry for the
         // package — records on the record and reports
-        // `forward-approved`.
+        // `forward-approved`. The explicit empty instance
+        // selects the default review record.
         let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json");
         let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
@@ -7084,6 +7119,7 @@ mod tests {
         };
         let body_text = serde_json::json!({
             "package": "foo",
+            "instance": "",
             "fingerprint": fingerprint,
             "decision": "approve",
             "decided_by": "tom",
@@ -8531,7 +8567,10 @@ mod tests {
     #[test]
     fn decide_by_fingerprint_hash_binds_the_current_handoff() {
         let (queue, _dir, _path) = decide_test_queue();
-        let hash = fingerprint_hash("build:why?");
+        let hash = {
+            let locked = queue.lock().unwrap();
+            decision_binding_hash(locked.find("esc-pkg").unwrap()).unwrap()
+        };
         // The entry view carries the binding, never the raw
         // fingerprint; a non-escalated entry carries none.
         {
@@ -8572,9 +8611,76 @@ mod tests {
     }
 
     #[test]
+    fn decide_by_fingerprint_hash_rejects_a_replaced_question() {
+        // The binding covers the displayed question's full
+        // identity, not only step + unknown: replacing the
+        // handoff with the same step and unknown but changed
+        // options and escalation reason voids the viewed hash.
+        let (queue, _dir, _path) = decide_test_queue();
+        let viewed_hash = {
+            let locked = queue.lock().unwrap();
+            let entry = locked.find("esc-pkg").unwrap();
+            entry_view(entry, &live_config(), false, &queue)
+                .decision
+                .expect("escalated binding")
+                .fingerprint_hash
+        };
+        {
+            // Replacement: same step and unknown, changed
+            // options and reason.
+            let mut locked = queue.lock().unwrap();
+            let replacement = HandoffRecord::new(
+                HandoffKind::Human,
+                "build",
+                HandoffProgress::default(),
+                vec![],
+                "why?",
+                "",
+                2,
+                "worker-2",
+                None,
+            )
+            .with_options(vec!["ship it".to_string(), "drop it".to_string()]);
+            locked
+                .escalate_with_handoff_for(
+                    "esc-pkg",
+                    "",
+                    "a different reason",
+                    Some(replacement),
+                    &DryRun::new(false),
+                )
+                .unwrap();
+        }
+        let body = format!(
+            r#"{{"package":"esc-pkg","instance":"","fingerprint_hash":"{viewed_hash}","decision":"retry","decided_by":"tom"}}"#
+        );
+        let response = route_decide_test(
+            &post_decide("/api/decide", &body),
+            &queue,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 400, "{}", response.body);
+        assert!(
+            response.body.contains("stale decision"),
+            "{}",
+            response.body
+        );
+        let locked = queue.lock().unwrap();
+        let entry = locked.find("esc-pkg").unwrap();
+        assert_eq!(entry.status, "escalated");
+        assert!(entry.handoff_decision.is_none());
+    }
+
+    #[test]
     fn decide_by_wrong_or_ambiguous_fingerprint_hash_is_400() {
         let (queue, _dir, _path) = decide_test_queue();
-        let wrong = fingerprint_hash("build:something-else");
+        let wrong = "0".repeat(64);
+        let hash = {
+            let locked = queue.lock().unwrap();
+            decision_binding_hash(locked.find("esc-pkg").unwrap()).unwrap()
+        };
         for body in [
             format!(
                 r#"{{"package":"esc-pkg","instance":"","fingerprint_hash":"{wrong}","decision":"retry","decided_by":"tom"}}"#
@@ -8582,12 +8688,12 @@ mod tests {
             // Hash without the viewed instance: unbound, refused.
             format!(
                 r#"{{"package":"esc-pkg","fingerprint_hash":"{}","decision":"retry","decided_by":"tom"}}"#,
-                fingerprint_hash("build:why?")
+                hash
             ),
             // Both bindings: ambiguous, never resolved by picking one.
             format!(
                 r#"{{"package":"esc-pkg","fingerprint":"build:why?","fingerprint_hash":"{}","decision":"retry","decided_by":"tom"}}"#,
-                fingerprint_hash("build:why?")
+                hash
             ),
             // Neither binding.
             r#"{"package":"esc-pkg","decision":"retry","decided_by":"tom"}"#.to_string(),
@@ -8615,7 +8721,10 @@ mod tests {
         // direct fingerprint mismatch on an existing entry is a
         // plain 400 refusal, not stale.
         let (queue, _dir, _path) = decide_test_queue();
-        let hash = fingerprint_hash("build:why?");
+        let hash = {
+            let locked = queue.lock().unwrap();
+            decision_binding_hash(locked.find("esc-pkg").unwrap()).unwrap()
+        };
         for (body, status, error) in [
             (
                 r#"{"package":"missing","fingerprint":"build:why?","decision":"retry","decided_by":"tom"}"#
@@ -8700,11 +8809,18 @@ mod tests {
                     .is_none()
             );
         }
-        let hash = fingerprint_hash("build:why?");
+        let (hot_hash, other_hash) = {
+            let locked = queue.lock().unwrap();
+            (
+                decision_binding_hash(locked.find_for("esc-pkg", "hot").unwrap()).unwrap(),
+                decision_binding_hash(locked.find_for("esc-pkg", "other").unwrap()).unwrap(),
+            )
+        };
+        assert_ne!(hot_hash, other_hash);
         // The Hotfix instance's hash decide is refused and
         // records nothing.
         let body = format!(
-            r#"{{"package":"esc-pkg","instance":"hot","fingerprint_hash":"{hash}","decision":"retry","decided_by":"tom"}}"#
+            r#"{{"package":"esc-pkg","instance":"hot","fingerprint_hash":"{hot_hash}","decision":"retry","decided_by":"tom"}}"#
         );
         let response = route_decide_test(
             &post_decide("/api/decide", &body),
@@ -8717,7 +8833,7 @@ mod tests {
         // Naming the second instance unparks that entry only,
         // never the first package match.
         let body = format!(
-            r#"{{"package":"esc-pkg","instance":"other","fingerprint_hash":"{hash}","decision":"retry","decided_by":"tom"}}"#
+            r#"{{"package":"esc-pkg","instance":"other","fingerprint_hash":"{other_hash}","decision":"retry","decided_by":"tom"}}"#
         );
         let response = route_decide_test(
             &post_decide("/api/decide", &body),
@@ -8961,11 +9077,11 @@ mod tests {
     #[test]
     fn http_request_debug_redacts_the_authorization_header() {
         let request = parse_request(
-            b"POST /api/decide HTTP/1.1\r\nAuthorization: Bearer <redacted>\r\nContent-Length: 2\r\n\r\n{}",
+            b"POST /api/decide HTTP/1.1\r\nAuthorization: Bearer synthetic-debug-token-12345\r\nContent-Length: 2\r\n\r\n{}",
         )
         .unwrap();
         let debug = format!("{request:?}");
-        assert!(!debug.contains("secret-token-value"), "{debug}");
+        assert!(!debug.contains("synthetic-debug-token-12345"), "{debug}");
         assert!(!debug.contains("Bearer"), "{debug}");
         assert!(debug.contains("<redacted>"), "{debug}");
     }
