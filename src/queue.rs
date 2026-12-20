@@ -8414,6 +8414,26 @@ impl Queue {
         {
             return Ok(changed);
         }
+        // An omitted selector with several entries is ambiguous
+        // on the entry side, but a held forward answering the
+        // fingerprint is not: its key binds instance and
+        // reference. Record the forward instead of the
+        // ambiguity error when no entry answers the same
+        // fingerprint.
+        if instance.is_none()
+            && self.entries.iter().filter(|e| e.package == package).count() > 1
+            && !self.entries.iter().any(|e| {
+                e.package == package
+                    && (e.handoff.as_ref().is_some_and(|h| {
+                        truncate_handoff_text(&h.fingerprint) == decision.fingerprint
+                    }) || e.testing_review_fingerprint().as_deref()
+                        == Some(decision.fingerprint.as_str()))
+            })
+            && let Some(changed) =
+                self.try_record_forward_testing_decision(package, instance, &decision, dry_run)?
+        {
+            return Ok(changed);
+        }
         let at = self.decidable_entry(package, instance, "handoff")?;
         // Testing-review path: a pending testing-held entry answers
         // a `testing-review` decision for its held filing's tree.
@@ -8652,7 +8672,7 @@ impl Queue {
         // fingerprint — the fingerprint itself names the
         // instance it answers.
         let Some(i) = self.reviews.iter().position(|record| {
-            instance.is_none_or(|instance| record.instance == instance)
+            record.matches_instance_selector(instance)
                 && record.answers_forward_decision(package, &decision.fingerprint)
         }) else {
             return Ok(None);
@@ -15694,6 +15714,43 @@ mod tests {
         assert!(!q.reviews()[0].testing_review_approved());
         assert!(
             !q.record_handoff_decision_for("foo", Some("default"), decision(), &live())
+                .unwrap()
+        );
+        assert!(q.reviews()[0].testing_review_approved());
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn record_handoff_decision_empty_instance_selects_the_default_forward() {
+        // The explicit empty selector names the default
+        // instance for entries; review records spell it
+        // `default`. The held forward on the default record
+        // answers the empty selector, and an omitted selector
+        // answers it too even when several queue entries for
+        // the package make the entry side ambiguous — the
+        // forward fingerprint names its own instance.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        let mut other = q.entries[0].clone();
+        other.instance = "other".to_string();
+        q.entries.push(other);
+        q.reviews_mut().push(held_forward_record());
+        let fingerprint = q.reviews()[0]
+            .testing_review_fingerprint()
+            .expect("held with a snapshot");
+        let decision = || HandoffDecision::new(&fingerprint, "approve", "tom", None, None);
+        assert!(
+            !q.record_handoff_decision_for("foo", Some(""), decision(), &live())
+                .unwrap()
+        );
+        assert!(q.reviews()[0].testing_review_approved());
+        // Omitted, several entries: a fresh held forward still
+        // answers by fingerprint instead of the ambiguity error.
+        q.reviews_mut()[0].testing_review_decision = None;
+        assert!(
+            !q.record_handoff_decision_for("foo", None, decision(), &live())
                 .unwrap()
         );
         assert!(q.reviews()[0].testing_review_approved());

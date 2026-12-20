@@ -37,7 +37,12 @@
 //! never laundered by the loopback hop, and with no token
 //! configured on the daemon any presented token is refused.
 //! With no token configured, off-loopback mutations answer
-//! 403 and the deployment is read-only.
+//! 403 and the deployment is read-only. A presented token is
+//! forwarded only when the daemon's state advertises token
+//! validation (`mutation_token_configured`): an older daemon
+//! ignores `Authorization` and trusts its loopback peer, so
+//! forwarding a presented token to it would launder any
+//! bearer value — remote or loopback — into a mutation.
 
 pub mod webui;
 
@@ -836,6 +841,36 @@ impl UiServer {
                     );
                 }
                 return RawResponse::from_response(&Response::unsupported_media_type(true));
+            }
+            // A presented credential is forwarded only to a
+            // daemon that advertises token validation. An older
+            // daemon's state carries no
+            // `mutation_token_configured` (decoding as false)
+            // and it ignores `Authorization`, trusting this
+            // process as its loopback peer: forwarding would
+            // launder any bearer value, from a remote peer or a
+            // loopback one presenting an invalid credential.
+            // Fail closed on a readable state without the
+            // advertisement; a state that cannot be read at all
+            // is the usual daemon-unreachable 503, and the
+            // mutation is never forwarded either way.
+            if !loopback_only && request.authorization.is_some() {
+                match fetch_state(&self.daemon) {
+                    Ok(state) if state.mutation_token_configured => {}
+                    Ok(_) => {
+                        eprintln!(
+                            "freshcrab-ui: refused mutation {} from {remote_str} (daemon does not advertise token validation)",
+                            sanitize_for_log(&request.path)
+                        );
+                        return RawResponse::from_response(&Response::forbidden(true));
+                    }
+                    Err(error) => {
+                        return RawResponse::from_response(&Response::service_unavailable(
+                            true,
+                            &format!("daemon unreachable: {error}"),
+                        ));
+                    }
+                }
             }
         }
         let target = request_target(request);

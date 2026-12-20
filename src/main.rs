@@ -1524,9 +1524,7 @@ fn main() -> ExitCode {
                     // and the recorder can never disagree
                     // about what a decision answers.
                     record.status != "terminal"
-                        && instance
-                            .as_deref()
-                            .is_none_or(|instance| record.instance == instance)
+                        && record.matches_instance_selector(instance.as_deref())
                         && record.testing_review_approved()
                         && record.answers_forward_decision(&package, &fingerprint)
                 });
