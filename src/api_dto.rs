@@ -284,19 +284,21 @@ pub struct EntryViewDto {
     pub decision: Option<DecisionViewDto>,
 }
 
-/// The interactive-review binding for one escalated entry,
-/// computed daemon-side. The raw handoff fingerprint never
-/// crosses the wire — the served record scrubs it when it
-/// carries withheld evidence — so the decision binds by a
-/// SHA-256 hex digest of the displayed question's full
-/// identity instead: the daemon resolves the digest back to
-/// the current handoff and runs
-/// the same recorder path as a fingerprint decide. Options
-/// and the escalation reason are scrubbed exactly as the
-/// served record scrubs them.
+/// The interactive-review binding for one escalated entry.
+/// The raw handoff fingerprint never crosses the wire — the
+/// served record scrubs it when it carries withheld
+/// evidence — so the decision binds by the opaque
+/// per-question revision minted with the handoff record: a
+/// random token, never a digest of the fingerprint,
+/// evidence or any other field, so it cannot confirm
+/// guesses about withheld content. The daemon resolves the
+/// revision back to the current handoff and runs the same
+/// recorder path as a fingerprint decide. Options and the
+/// escalation reason are scrubbed exactly as the served
+/// record scrubs them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DecisionViewDto {
-    pub fingerprint_hash: String,
+    pub decision_revision: String,
     pub options: Vec<String>,
     pub escalation_reason: Option<String>,
     pub escalated_at: Option<String>,
@@ -567,7 +569,7 @@ pub struct PriorityResponse {
 
 /// `POST /api/decide` request: record a human decision on an
 /// updater entry. Exactly one of `fingerprint` (the CLI form)
-/// and `fingerprint_hash` (the interactive-review binding,
+/// and `decision_revision` (the interactive-review binding,
 /// see `DecisionViewDto`) is present; both or neither is
 /// malformed. The approval-evidence pair travels together;
 /// one without the other is malformed.
@@ -575,13 +577,13 @@ pub struct PriorityResponse {
 pub struct DecideRequest {
     pub package: String,
     /// The entry instance the decision binds to; required
-    /// with `fingerprint_hash`, optional with `fingerprint`.
+    /// with `decision_revision`, optional with `fingerprint`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fingerprint_hash: Option<String>,
+    pub decision_revision: Option<String>,
     pub decision: String,
     pub decided_by: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -597,12 +599,12 @@ pub struct DecideRequest {
 pub struct DecideResponse {
     pub package: String,
     /// Echoed only when the request presented the raw
-    /// fingerprint; a hash-bound decide never gets the raw
+    /// fingerprint; a revision-bound decide never gets the raw
     /// fingerprint back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fingerprint_hash: Option<String>,
+    pub decision_revision: Option<String>,
     pub decision: String,
     pub decided_by: String,
     pub outcome: String,
@@ -613,7 +615,7 @@ pub struct DecideResponse {
 
 /// `POST /api/review-decide` request: record a human decision
 /// (`approved` / `declined` / `dismissed`) on a review record.
-/// `fingerprint_hash` is the optional interactive-review
+/// `decision_revision` is the optional interactive-review
 /// binding the form sends; absent keeps the CLI-shaped direct
 /// decide.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -622,7 +624,7 @@ pub struct ReviewDecideRequest {
     pub reference: String,
     pub decision: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fingerprint_hash: Option<String>,
+    pub decision_revision: Option<String>,
 }
 
 /// `POST /api/review-decide` response.

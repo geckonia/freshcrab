@@ -2938,7 +2938,7 @@ fn interactive_review_renders_only_for_escalated_items() {
     let config = canned_config();
     let mut snapshot = canned_snapshot();
     // Escalated updater with a decision binding: options,
-    // decided_by, token explanation, hash-bound form.
+    // decided_by, token explanation, revision-bound form.
     let mut entry = test_entry("esc-pkg", UpdateKind::Routine);
     entry.status = "escalated".to_string();
     entry.escalated_at = Some("1700000200".to_string());
@@ -2961,7 +2961,7 @@ fn interactive_review_renders_only_for_escalated_items() {
             reason: "none".to_string(),
         },
         decision: Some(freshcrab_api::DecisionViewDto {
-            fingerprint_hash: "a".repeat(64),
+            decision_revision: "a".repeat(64),
             options: vec!["retry".to_string(), "drop it".to_string()],
             escalation_reason: Some("content silence".to_string()),
             escalated_at: Some("1700000200".to_string()),
@@ -2977,7 +2977,7 @@ fn interactive_review_renders_only_for_escalated_items() {
     );
     assert!(html.contains("Interactive review"), "{html}");
     assert!(html.contains("data-decide=\"/api/decide\""), "{html}");
-    assert!(html.contains("name=\"fingerprint_hash\""), "{html}");
+    assert!(html.contains("name=\"decision_revision\""), "{html}");
     assert!(html.contains("name=\"instance\""), "{html}");
     assert!(html.contains("value=\"retry\""), "{html}");
     assert!(html.contains("value=\"drop it\""), "{html}");
@@ -3013,6 +3013,7 @@ fn interactive_review_renders_only_for_escalated_items() {
     record.status = "escalated".to_string();
     record.escalated_at = Some("1700000200".to_string());
     record.escalation_reason = Some("needs a human".to_string());
+    record.escalation_revision = Some("a".repeat(64));
     snapshot.reviews = vec![record];
     let html = freshcrab_ui::webui::render_item(
         &snapshot,
@@ -3038,6 +3039,18 @@ fn interactive_review_renders_only_for_escalated_items() {
         true,
     );
     assert_decision_form(&html, "/api/review-decide");
+    // Legacy escalated record without a revision: no form —
+    // an empty binding would post an unbound direct decide.
+    snapshot.reviews[0].escalation_revision = None;
+    let html = freshcrab_ui::webui::render_item(
+        &snapshot,
+        &config,
+        Item::Reviewer(&snapshot.reviews[0]),
+        None,
+        None,
+        false,
+    );
+    assert!(!html.contains("data-decide"), "{html}");
     // Non-escalated review record: no decision actions.
     snapshot.reviews[0].status = "open".to_string();
     let html = freshcrab_ui::webui::render_item(

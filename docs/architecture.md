@@ -1211,13 +1211,13 @@ live in the daemon alone, so the dashboard unit is secret-less.
   state. Each adjustment is logged to stderr (handle, old → new
   effective priority, remote address).
 - The decisions: `POST /api/decide {package, instance?,
-  fingerprint | fingerprint_hash, decision, decided_by,
+  fingerprint | decision_revision, decision, decided_by,
   review_event_id?, snapshot_hash?}` (exactly one binding;
-  the hash form is the interactive-review binding and must
+  the revision form is the interactive-review binding and must
   name the viewed instance, the empty string for the default
   instance) and
   `POST /api/review-decide {instance, reference, decision,
-  fingerprint_hash?}` (the hash binds the viewed escalation
+  decision_revision?}` (the revision binds the viewed escalation
   the same way)
   record a human decision through the exact CLI sequence — the
   same queue recorders `freshcrab decide [--instance …]` and
@@ -1238,11 +1238,11 @@ live in the daemon alone, so the dashboard unit is secret-less.
   `graduated`, `graduation-recorded`, or the `would-` forms in
   dry-run) plus whether it was recorded and the next-cycle bound.
   A direct fingerprint decide for a package with no entry and
-  no answering forward record is 404; a hash-bound decide
+  no answering forward record is 404; a revision-bound decide
   whose viewed entry no longer resolves (gone, no longer
-  escalated, or the handoff replaced — the hash binds the
-  displayed question's full identity, options and reason
-  included, not only step and unknown) is 400
+  escalated, or the handoff replaced — the revision is the
+  opaque per-question token minted with the handoff, so a
+  replacement question carries a new one) is 400
   `stale decision`, so the form can say the question changed
   instead of implying the decision was rejected; a decision
   the recorders refuse is a plain 400. A decide that

@@ -1133,6 +1133,18 @@ pub struct HandoffRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) crash_log_run_id: Option<String>,
     pub fingerprint: String,
+    /// Opaque per-question revision for interactive review: a
+    /// random token minted with the record, served in the
+    /// decision view and presented back by the form. It is not
+    /// derived from the fingerprint, evidence or any other
+    /// record field, so it cannot confirm guesses about
+    /// withheld content; a replacement handoff is a new record
+    /// with a new revision, which is what makes a stale
+    /// submission refuse. Empty on records written before the
+    /// field existed — those expose no decision actions until
+    /// re-escalated.
+    #[serde(default)]
+    pub decision_revision: String,
     pub attempt: u32,
     pub worker: String,
     pub at: String,
@@ -1160,6 +1172,23 @@ pub struct HandoffRecord {
     /// `with_micros_remaining`).
     #[serde(default)]
     pub micros_remaining: Option<u64>,
+}
+
+/// A fresh opaque decision revision: 32 random bytes from
+/// the OS source, hex. Empty when the OS source is
+/// unreadable: no revision, no decision actions — fail
+/// closed rather than mint a predictable token from time
+/// and pid.
+pub(crate) fn new_decision_revision() -> String {
+    use std::io::Read as _;
+    let mut bytes = [0u8; 32];
+    if std::fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut bytes))
+        .is_err()
+    {
+        return String::new();
+    }
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 impl HandoffRecord {
@@ -1225,6 +1254,7 @@ impl HandoffRecord {
             evidence: truncate_handoff_text(evidence),
             crash_log_run_id: None,
             fingerprint: Self::fingerprint_for(step, &unknown),
+            decision_revision: new_decision_revision(),
             attempt,
             worker: truncate_handoff_text(worker),
             at: now_iso(),
@@ -5776,6 +5806,12 @@ impl Queue {
                     existing.testing = false;
                     existing.escalation_reason = Some(reason.clone());
                     existing.escalated_at = Some(now_iso());
+                    // A fresh escalation is a fresh question:
+                    // mint a new opaque decision revision so a
+                    // form viewed before it refuses as stale.
+                    if let Some(handoff) = &mut existing.handoff {
+                        handoff.decision_revision = new_decision_revision();
+                    }
                     existing.lock = None;
                     existing.action_intent = None;
                     existing.updated_at = now_iso();
@@ -8086,6 +8122,17 @@ impl Queue {
                 crate::outcomes::Run::Failed,
             );
         }
+        let fresh_question = entry.status != "escalated"
+            || entry.escalation_reason.as_deref() != Some(reason)
+            || handoff.is_some()
+            // A legacy record with no revision re-escalating
+            // the same question still mints one: empty means
+            // no decision actions until re-escalated, and
+            // this is that re-escalation.
+            || entry
+                .handoff
+                .as_ref()
+                .is_some_and(|handoff| handoff.decision_revision.is_empty());
         entry.status = "escalated".to_string();
         // An escalated entry keeps no pending filing: the human
         // owns the triage now, and the submitter must not file it
@@ -8101,6 +8148,14 @@ impl Queue {
             // record and the decision answering it.
             entry.handoff = Some(handoff);
             entry.handoff_decision = None;
+        }
+        // A fresh question — a new escalation, a changed
+        // reason, or a replacement handoff — mints a new
+        // opaque decision revision so a form viewed before it
+        // refuses as stale. Re-escalating the same question
+        // keeps the revision (and the viewed form valid).
+        if fresh_question && let Some(handoff) = &mut entry.handoff {
+            handoff.decision_revision = new_decision_revision();
         }
         entry.lock = None;
         // The human owns the entry now: the intent is consumed by
@@ -15845,6 +15900,47 @@ mod tests {
             .unwrap()
         );
         assert!(q.reviews()[0].testing_review_approved());
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn legacy_entry_without_revision_mints_one_on_reescalation() {
+        // A pre-field escalated entry carries no revision and
+        // exposes no decision actions; re-escalating the same
+        // question mints one instead of keeping it empty.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        let record = HandoffRecord::new(
+            HandoffKind::Llm,
+            "build",
+            HandoffProgress::default(),
+            vec![],
+            "question?",
+            "",
+            1,
+            "dispatcher",
+            None,
+        );
+        q.escalate_with_handoff_for("foo", "", "needs judgment", Some(record), &live())
+            .unwrap();
+        q.entries[0]
+            .handoff
+            .as_mut()
+            .unwrap()
+            .decision_revision
+            .clear();
+        q.escalate_with_handoff_for("foo", "", "needs judgment", None, &live())
+            .unwrap();
+        assert!(
+            !q.entries[0]
+                .handoff
+                .as_ref()
+                .unwrap()
+                .decision_revision
+                .is_empty()
+        );
         drop(q);
         let _ = fs::remove_file(&path);
     }
