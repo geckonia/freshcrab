@@ -15788,6 +15788,51 @@ mod tests {
     }
 
     #[test]
+    fn record_handoff_decision_refuses_a_terminal_held_forward() {
+        // A terminal record retains its testing hold, but the
+        // submitter files no terminal forward: approving it
+        // must not report `ForwardApproved` (the CLI would
+        // promise next-cycle filing). The decision is refused
+        // and nothing records; the same fingerprint approves
+        // once the record is live again.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        q.reviews_mut().push(held_forward_record());
+        let fingerprint = q.reviews()[0]
+            .testing_review_fingerprint()
+            .expect("held with a snapshot");
+        q.reviews_mut()[0].status = "terminal".to_string();
+        for value in ["approve", "decline"] {
+            assert!(
+                q.record_handoff_decision_outcome_for(
+                    "foo",
+                    None,
+                    HandoffDecision::new(&fingerprint, value, "tom", None, None),
+                    &live(),
+                )
+                .is_err(),
+                "terminal held forward answered a {value} decision"
+            );
+        }
+        assert!(q.reviews()[0].testing_review_decision.is_none());
+        assert!(!q.reviews()[0].testing_review_approved());
+        q.reviews_mut()[0].status = "open".to_string();
+        assert_eq!(
+            q.record_handoff_decision_outcome_for(
+                "foo",
+                None,
+                HandoffDecision::new(&fingerprint, "approve", "tom", None, None),
+                &live(),
+            )
+            .unwrap(),
+            HandoffDecisionOutcome::ForwardApproved
+        );
+        assert!(q.reviews()[0].testing_review_approved());
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
     fn record_handoff_decision_for_binds_the_forward_instance() {
         // A decide naming an instance lands only on that
         // instance's held forward; another instance's record

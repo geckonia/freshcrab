@@ -7195,6 +7195,47 @@ mod tests {
     }
 
     #[test]
+    fn decide_refuses_a_terminal_held_forward() {
+        // A terminal record retains its testing hold, but the
+        // submitter files no terminal forward: the decide must
+        // not report `forward-approved` for it. With no queue
+        // entry for the package there is nothing to decide on,
+        // so the answer is the same 404 as a missing package
+        // and nothing records.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let mut record = held_forward_record();
+        let fingerprint = record
+            .testing_review_fingerprint()
+            .expect("held with a snapshot");
+        record.status = "terminal".to_string();
+        queue.reviews_mut().push(record);
+        let dry_run = DryRun::new(false);
+        queue.save(&dry_run).unwrap();
+        let queue = Mutex::new(queue);
+        let body_text = serde_json::json!({
+            "package": "foo",
+            "instance": "",
+            "fingerprint": fingerprint,
+            "decision": "approve",
+            "decided_by": "tom",
+        })
+        .to_string();
+        let response = route_decide_test(
+            &post_decide("/api/decide", &body_text),
+            &queue,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 404);
+        let locked = lock_queue(&queue);
+        assert!(locked.reviews()[0].testing_review_decision.is_none());
+        assert!(!locked.reviews()[0].testing_review_approved());
+    }
+
+    #[test]
     fn lock_queue_or_503_locks_free_and_refuses_held() {
         // The one lock-or-refuse rule: a free queue hands the
         // guard over, a held queue answers 503 with the retry
