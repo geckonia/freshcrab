@@ -10,6 +10,12 @@
 # (bare `vX.Y.Z`), tagged with the version tag. No publishing on
 # main pushes, no `:main` tag. Pull-request builds stay push-free.
 #
+# The image builds through the shared docker-build action:
+# buildx with the scoped GitHub Actions layer cache, loaded
+# into the local daemon so the tag path can save it for the
+# publish job. Pull request runs restore the cache without
+# writing it.
+#
 # A tag push publishes only after the `validate` job passes the same
 # checks release.yml's check-version runs: the tag (minus `v`) must
 # equal the manifest version, the tag commit must be main's tip, and
@@ -25,8 +31,9 @@ on:
   # No paths filter on push: a release tag points at a commit already
   # on main, so the tag push carries no changed files and a paths
   # filter would match nothing — the workflow would never run for a
-  # release tag. Main pushes run unfiltered too; only tag pushes
-  # publish, so the extra builds cost minutes, not images.
+  # release tag. Main pushes are gated in the validate job
+  # instead, on the same paths the pull request trigger lists;
+  # tag pushes and pull requests always build.
   push:
     branches:
       - main
@@ -43,20 +50,22 @@ on:
       - '!v*.*.*-*'
       - '!v*.*.*.*'
   pull_request:
+    # Every path the Dockerfile copies, plus this workflow: a
+    # change to the build job itself must retrigger it. The
+    # validate job gates main pushes on the same list.
     paths:
       - Dockerfile
       - Cargo.toml
-      - crates/freshcrab-api/Cargo.toml
-      - crates/freshcrab-ui/Cargo.toml
-      - 'crates/freshcrab-ui/src/**'
-      - 'crates/freshcrab-api/src/**'
       - Cargo.lock
+      - 'crates/**'
       - 'src/**'
       - 'config.yaml'
       - 'worker/brief.md'
       - 'worker/muse-spawn-template.md'
+      - 'worker/muse-ocr-delegate-template.md'
       - 'worker/external-spawn-template.md'
       - 'worker/external-delegate-template.md'
+      - '.github/workflows/docker-image.yml'
 
 permissions:
   contents: read
@@ -80,10 +89,53 @@ jobs:
       # commands. `version` stays the stripped form for the manifest
       # comparison only.
       tag: ${{ steps.version.outputs.tag }}
+      # Main pushes build only when an image input changed;
+      # tag pushes and pull requests always build.
+      build: ${{ steps.gate.outputs.build }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # The paths gate diffs the push range locally.
+          fetch-depth: 0
+      # The push trigger cannot carry the paths filter (a tag
+      # push would match nothing), so a main push is gated
+      # here on the pull request trigger's path list. Anything
+      # that is not a main-branch push builds unconditionally,
+      # and a filter failure fails this job rather than
+      # silently skipping the build.
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        id: changes
+        if: github.event_name == 'push' && github.ref_type == 'branch'
+        with:
+          filters: |
+            image:
+              - 'Dockerfile'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'crates/**'
+              - 'src/**'
+              - 'config.yaml'
+              - 'worker/brief.md'
+              - 'worker/muse-spawn-template.md'
+              - 'worker/muse-ocr-delegate-template.md'
+              - 'worker/external-spawn-template.md'
+              - 'worker/external-delegate-template.md'
+              - '.github/workflows/docker-image.yml'
+      - name: Decide whether to build
+        id: gate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          IMAGE_CHANGED: ${{ steps.changes.outputs.image }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = push ] && [ "$REF_TYPE" = branch ] \
+            && [ "$IMAGE_CHANGED" != true ]; then
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
       - name: Derive and check the version
         id: version
         run: |
@@ -133,29 +185,28 @@ jobs:
 
   build:
     needs: validate
+    if: needs.validate.outputs.build == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # Buildx with the scoped layer cache; load puts the image
+      # in the local daemon under the local tag, and the save
+      # step below retags it with the validated version tag.
+      # Nothing is pushed here: the publish job alone holds
+      # packages: write. Pull requests restore the cache
+      # without writing a generation main cannot read.
       - name: Build image
-        env:
-          IMAGE_NAME: ghcr.io/geckonia/freshcrab
-          IMAGE_TAG: ${{ needs.validate.outputs.tag }}
-        run: |
-          set -euo pipefail
-          # Always built with the local tag; a version-tag push also
-          # tags the registry image with the validated version tag.
-          # Tagging locally is harmless on main pushes and pull
-          # requests — nothing is pushed there.
-          tags="--tag freshcrab:ci"
-          if [ -n "$IMAGE_TAG" ]; then
-            tags="$tags --tag $IMAGE_NAME:$IMAGE_TAG"
-          fi
-          # Word-splitting is intended: $tags is a list of --tag flags.
-          # shellcheck disable=SC2086
-          docker build $tags .
+        uses: geckonia/shared-ci-actions/docker-build@50368889481ba1cbb9c70c4ba1773c7340cbdf5e # v3.0.0
+        with:
+          context: .
+          tags: freshcrab:ci
+          cache-scope: freshcrab
+          cache-save-if-main: "true"
+          load: "true"
+          push: "false"
       - name: Save image for the publish job
         if: github.event_name == 'push' && github.ref_type == 'tag'
         env:
@@ -164,6 +215,7 @@ jobs:
         run: |
           set -euo pipefail
           test -n "$IMAGE_TAG" || { echo "no validated version; refusing to save" >&2; exit 1; }
+          docker tag freshcrab:ci "$IMAGE_NAME:$IMAGE_TAG"
           docker save "$IMAGE_NAME:$IMAGE_TAG" -o image.tar
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: github.event_name == 'push' && github.ref_type == 'tag'
