@@ -1645,7 +1645,11 @@ fn dashboard_shows_cycle_and_poll_status() {
     // The client refresh matches the server fallback for a
     // failed/skipped poll without a reason.
     assert!(
-        html.contains("forge poll failed") && !html.contains("reason ?? poll.latest.outcome"),
+        html.contains("forge poll failed")
+            && html.contains(
+                "poll.latest.outcome === \"failed\" ? \"forge poll failed\" : \"skipped\""
+            )
+            && !html.contains("reason ?? poll.latest.outcome"),
         "client poll fallback must match the server: {html}"
     );
     let html = html.split("<script>").next().unwrap();
@@ -1720,15 +1724,23 @@ fn dashboard_shows_cycle_and_poll_status() {
     assert!(html.contains("No poll recorded yet."), "got: {html}");
     // A failed, then skipped, attempt keeps the retained
     // counters labelled with the success's own time.
-    for attempt in [
-        PollAttempt::Failed {
-            at: 1_700_000_900,
-            reason: "forge poll failed",
-        },
-        PollAttempt::Skipped {
-            at: 1_700_001_200,
-            reason: "kill switch on",
-        },
+    for (attempt, label, reason) in [
+        (
+            PollAttempt::Failed {
+                at: 1_700_000_900,
+                reason: "forge unreachable",
+            },
+            "Latest poll failed",
+            "forge unreachable",
+        ),
+        (
+            PollAttempt::Skipped {
+                at: 1_700_001_200,
+                reason: "kill switch on",
+            },
+            "Latest poll skipped",
+            "kill switch on",
+        ),
     ] {
         let mut retained = poll.clone();
         retained.record(attempt);
@@ -1751,22 +1763,21 @@ fn dashboard_shows_cycle_and_poll_status() {
             &freshcrab::api_dto::EfficiencyMetricsDto::default(),
         );
         let html = html.split("<script>").next().unwrap();
-        assert!(
-            html.contains("Latest poll failed") || html.contains("Latest poll skipped"),
-            "got: {html}"
-        );
+        assert!(html.contains(label), "outcome label: {html}");
+        assert!(html.contains(reason), "poll reason: {html}");
         assert!(html.contains("Last successful poll at"), "got: {html}");
         assert!(html.contains("7 items from 1 forge"), "got: {html}");
     }
     // Failed and skipped attempts before any success render
     // their outcome and reason with no retained counters.
-    for (attempt, label) in [
+    for (attempt, label, reason) in [
         (
             PollAttempt::Failed {
                 at: 1_700_000_900,
-                reason: "forge poll failed",
+                reason: "forge unreachable",
             },
             "Latest poll failed",
+            "forge unreachable",
         ),
         (
             PollAttempt::Skipped {
@@ -1774,6 +1785,7 @@ fn dashboard_shows_cycle_and_poll_status() {
                 reason: "kill switch on",
             },
             "Latest poll skipped",
+            "kill switch on",
         ),
     ] {
         let poll = PollState::from_attempt(attempt);
@@ -1792,7 +1804,8 @@ fn dashboard_shows_cycle_and_poll_status() {
             &freshcrab::api_dto::EfficiencyMetricsDto::default(),
         );
         let html = html.split("<script>").next().unwrap();
-        assert!(html.contains(label), "got: {html}");
+        assert!(html.contains(label), "outcome label: {html}");
+        assert!(html.contains(reason), "poll reason: {html}");
         assert!(
             html.contains("No successful poll recorded yet."),
             "got: {html}"
@@ -2917,7 +2930,19 @@ fn assert_decision_form(html: &str, endpoint: &str) {
         html.contains("<button type=\"submit\" disabled>Record decision</button>"),
         "{html}"
     );
+    assert!(
+        html.contains("document.currentScript.closest(\"section\")"),
+        "decision handler is not scoped to its section: {html}"
+    );
+    assert!(
+        !html.contains("document.querySelectorAll(\"form[data-decide]\")"),
+        "decision handler binds every form on the page: {html}"
+    );
+    let bound = html
+        .find("if (form.dataset.decisionBound) return;")
+        .expect("one-binding guard");
     let handler = html.find("addEventListener").expect("submit handler");
+    assert!(bound < handler, "one-binding guard after handler: {html}");
     let enable = html.find("disabled = false").expect("enable submit");
     assert!(handler < enable, "submit enabled before handler: {html}");
     assert!(html.contains("querySelector(\"[data-token]\")"), "{html}");
@@ -2997,6 +3022,7 @@ fn interactive_review_renders_only_for_escalated_items() {
     assert!(html.contains("name=\"decided_by\""), "{html}");
     assert_decision_form(&html, "/api/decide");
     assert!(!html.contains("localStorage"), "{html}");
+    let updater_page = html.clone();
     // No token configured: read-only explanation, no token field.
     let html = freshcrab_ui::webui::render_item(
         &snapshot,
@@ -3069,6 +3095,40 @@ fn interactive_review_renders_only_for_escalated_items() {
         true,
     );
     assert_decision_form(&html, "/api/review-decide");
+    // Two decision sections on one page each carry a scoped,
+    // one-binding script; neither script selects every form in
+    // the document and double-binds the other section.
+    let combined = format!("{updater_page}{html}");
+    assert_eq!(
+        combined
+            .matches("form method=\"post\" data-decide=")
+            .count(),
+        2
+    );
+    assert_eq!(
+        combined
+            .matches("if (form.dataset.decisionBound) return;")
+            .count(),
+        2
+    );
+    assert!(
+        !combined.contains("document.querySelectorAll(\"form[data-decide]\")"),
+        "{combined}"
+    );
+    assert_eq!(
+        combined
+            .matches("id=\"interactive-review-updater\"")
+            .count(),
+        1
+    );
+    assert_eq!(
+        combined.matches("id=\"interactive-review-review\"").count(),
+        1
+    );
+    assert!(
+        !combined.contains("id=\"interactive-review\""),
+        "duplicate decision-section id: {combined}"
+    );
     // Legacy escalated record without a revision: no form —
     // an empty binding would post an unbound direct decide.
     snapshot.reviews[0].escalation_revision = None;

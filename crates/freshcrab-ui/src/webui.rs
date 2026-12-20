@@ -1448,9 +1448,14 @@ fn decision_auth_html(mutation_token_configured: bool) -> String {
 /// implying anything was persisted. A form whose decision
 /// revision is missing or empty never submits: empty fields
 /// drop out of the serialized body, so posting would record
-/// the decision without its binding.
+/// the decision without its binding. Each section binds only
+/// its own form and marks it bound, so two decision sections
+/// on one page cannot attach duplicate submit handlers.
 const DECISION_SCRIPT: &str = r#"<script>
-document.querySelectorAll("form[data-decide]").forEach(function (form) {
+var decisionSection = document.currentScript && document.currentScript.closest("section");
+(decisionSection ? decisionSection.querySelectorAll("form[data-decide]") : []).forEach(function (form) {
+  if (form.dataset.decisionBound) return;
+  form.dataset.decisionBound = "true";
   form.addEventListener("submit", function (event) {
     event.preventDefault();
     var result = form.querySelector("[data-result]");
@@ -1515,7 +1520,7 @@ fn updater_decision_html(
     mutation_token_configured: bool,
 ) -> String {
     let mut out = String::from(
-        "<section aria-labelledby=\"interactive-review\"><h2 id=\"interactive-review\">Interactive review</h2>\n",
+        "<section aria-labelledby=\"interactive-review-updater\"><h2 id=\"interactive-review-updater\">Interactive review</h2>\n",
     );
     if let Some(reason) = &decision.escalation_reason {
         out.push_str(&format!(
@@ -1568,7 +1573,7 @@ fn review_decision_html(
     mutation_token_configured: bool,
 ) -> String {
     let mut out = String::from(
-        "<section aria-labelledby=\"interactive-review\"><h2 id=\"interactive-review\">Interactive review</h2>\n",
+        "<section aria-labelledby=\"interactive-review-review\"><h2 id=\"interactive-review-review\">Interactive review</h2>\n",
     );
     if let Some(reason) = &record.escalation_reason {
         out.push_str(&format!(
