@@ -1292,8 +1292,13 @@ deployment, the daemon bearer token server-side (see Auth).
   ridden cross-site) and `POST /logout`, which answers
   unauthenticated as a no-op that clears nothing: only a
   CSRF-valid session or a valid Basic header logs out.
-  Cross-site POSTs to the sign-in and logout routes refuse
-  at the request parser's origin gate. Sessions are
+  Cross-site and same-site POSTs to the sign-in and logout
+  routes, and any cross-site or same-site request carrying
+  an `Authorization` header on any route, refuse at the
+  request parser's origin gate, so cached Basic cannot be
+  ridden into an argon2 verify or a lockout failure;
+  headerless, same-origin, and navigation requests pass.
+  Sessions are
   server-side, 12-hour absolute expiry, cookie HttpOnly +
   SameSite=Strict + `Secure` when `X-Forwarded-Proto:
   https`; logout invalidates server-side. Session caps
