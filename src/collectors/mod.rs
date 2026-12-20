@@ -326,7 +326,8 @@ pub fn pypi_name(package: &str) -> Option<String> {
 /// shape — optional `v`, optional epoch (`1!2.0`), a numeric core,
 /// then pre (`a`/`b`/`c`/`rc`/`alpha`/`beta`/`pre`/`preview`, with
 /// or without a number: `1.0a` is `1.0a0`), post (`.postN`, `-N`)
-/// and dev (`.devN`) segments, with `.`/`-`/`_`/no separator. A
+/// and dev (`.devN`) segments — each at most once, in that
+/// order — with `.`/`-`/`_`/no separator. A
 /// dev segment is a pre-release even after a post segment
 /// (`1.0.post1.dev1`). The local segment after `+` is ignored:
 /// `1.0.0+beta.1` is a stable release with metadata, not a beta.
@@ -410,12 +411,17 @@ fn pep440_is_prerelease(version: &str) -> bool {
         return true;
     };
     let mut prerelease = false;
+    // Segment phases in PEP 440 order: pre, then post, then
+    // dev, each at most once. An explicit `.postN` and an
+    // implicit `-N` are the same post segment, so `1.0-1-2`,
+    // `1.0.post1.post2` and the mixed forms are outside the
+    // core, as is a dev segment before a post segment.
+    let mut phase = 0u8;
     while !rest.is_empty() {
-        // One optional separator before the segment.
-        let separator = rest
-            .chars()
-            .next()
-            .filter(|c| matches!(c, '.' | '-' | '_' | '~'));
+        // One optional separator before the segment. `~` is
+        // not a PEP 440 separator: `1.0~post1` is unparsable,
+        // never a stable post-release.
+        let separator = rest.chars().next().filter(|c| matches!(c, '.' | '-' | '_'));
         if separator.is_some() {
             rest = &rest[1..];
         }
@@ -425,9 +431,10 @@ fn pep440_is_prerelease(version: &str) -> bool {
         if rest.as_bytes()[0].is_ascii_digit() {
             // `-N` is the implicit post-release; digits behind any
             // other separator are outside the core.
-            if separator != Some('-') {
+            if separator != Some('-') || phase >= 2 {
                 return true;
             }
+            phase = 2;
             rest = take_digits(rest).unwrap_or("");
             continue;
         }
@@ -450,12 +457,18 @@ fn pep440_is_prerelease(version: &str) -> bool {
         if let Some(after_digits) = take_digits(rest) {
             rest = after_digits;
         }
-        match word {
-            "a" | "alpha" | "b" | "beta" | "c" | "rc" | "pre" | "preview" | "next" | "dev" => {
-                prerelease = true;
-            }
-            "post" | "rev" | "r" => {}
+        let segment_phase = match word {
+            "a" | "alpha" | "b" | "beta" | "c" | "rc" | "pre" | "preview" | "next" => 1,
+            "post" | "rev" | "r" => 2,
+            "dev" => 3,
             _ => return true,
+        };
+        if segment_phase <= phase {
+            return true;
+        }
+        phase = segment_phase;
+        if segment_phase != 2 {
+            prerelease = true;
         }
     }
     prerelease
@@ -749,6 +762,26 @@ mod tests {
         assert!(is_prerelease_version("1.0.dev"));
         assert!(is_prerelease_version("1.0.post1.dev1"));
         assert!(is_prerelease_version("1.0a1.post1.dev1"));
+        // Repeated or mixed post segments are not PEP 440: an
+        // explicit `.postN` and an implicit `-N` are the same
+        // segment, so at most one of either may appear. `~` is
+        // not a PEP 440 separator at all.
+        for version in [
+            "1.0-1-2",
+            "1.0.post1.post2",
+            "1.0-1.post2",
+            "1.0.post1-2",
+            "1.0~post1",
+            "1.0a1a2",
+            "1.0.dev1.dev2",
+            "1.0.dev1.post1",
+        ] {
+            assert!(is_prerelease_version(version), "{version:?} PEP 440");
+        }
+        // One pre, one post and one dev segment, in that order,
+        // is the accepted shape.
+        assert!(is_prerelease_version("1.0a1.post1"));
+        assert!(is_prerelease_version("1.0a1.dev1"));
         // Post-releases and epochs stay stable.
         assert!(!is_prerelease_version("1.0.post1"));
         assert!(!is_prerelease_version("1!2.0"));
