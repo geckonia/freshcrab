@@ -1,4 +1,6 @@
-use super::{Item, ItemLookupError, QueueSnapshot, Response, item_from_query};
+use super::{
+    Item, ItemLookupError, QueueSnapshot, Response, has_duplicate_query_keys, item_from_query,
+};
 use crate::api_dto::{WorkerLogEventDto, WorkerLogPageDto};
 use crate::config::AgentBackend;
 use crate::worker_log::{self, Event, Sample, Samples};
@@ -167,8 +169,7 @@ pub(crate) fn handle(snapshot: &QueueSnapshot, request: &super::HttpRequest) -> 
             .find(|(k, _)| k == key)
             .map(|(_, v)| v.as_str())
     };
-    let mut seen = std::collections::HashSet::new();
-    if query.iter().any(|(key, _)| !seen.insert(key)) {
+    if has_duplicate_query_keys(query) {
         return Response::bad_request(true);
     }
     let (Some(id), Ok(after), Ok(limit)) = (
@@ -227,8 +228,7 @@ pub fn handle_initial(snapshot: &QueueSnapshot, request: &super::HttpRequest) ->
             .find(|(k, _)| k == key)
             .map(|(_, v)| v.as_str())
     };
-    let mut seen = std::collections::HashSet::new();
-    if query.iter().any(|(key, _)| !seen.insert(key)) {
+    if has_duplicate_query_keys(query) {
         return Response::bad_request(true);
     }
     let (Some(package), Some(created_at)) = (get("package"), get("created_at")) else {
