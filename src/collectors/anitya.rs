@@ -10,6 +10,7 @@
 
 use crate::collectors::{Candidate, Collector, VersionOutcome, encode_query};
 use crate::http::{HttpClient, HttpError};
+use crate::version::strip_version_prefix;
 use serde::Deserialize;
 
 pub const ANITYA_API: &str = "https://release-monitoring.org/api/v2";
@@ -50,7 +51,11 @@ impl AnityaProject {
             Some(version) if version.trim().is_empty() => Err(HttpError::Other(
                 "invalid Anitya response: empty stable version".to_string(),
             )),
-            Some(version) => Ok(Some(version.trim().to_string())),
+            // Normalized like the other collectors: `v2.0`
+            // and `2.0` name one release, so duplicate
+            // projects spelling it differently agree instead
+            // of reading as a disagreement.
+            Some(version) => Ok(Some(strip_version_prefix(version.trim()).to_string())),
         }
     }
 }
@@ -150,6 +155,22 @@ impl<'a> Collector for AnityaCollector<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duplicate_projects_agree_across_v_prefix_spelling() {
+        // Duplicate matching projects naming `v2.0` and `2.0`
+        // agree on the release; only a real disagreement is
+        // Lost.
+        let body = r#"{
+            "items": [
+                {"name": "foo", "stable_versions": ["v2.0"]},
+                {"name": "foo", "stable_versions": ["2.0"]}
+            ],
+            "total_items": 2
+        }"#;
+        let candidate = parse_anitya_response(body, "foo").unwrap().unwrap();
+        assert_eq!(candidate.version, "2.0");
+    }
 
     #[test]
     fn first_item_version() {

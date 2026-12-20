@@ -845,8 +845,12 @@ impl<'a> Watcher<'a> {
             // A pin caps the version that may queue: a candidate
             // newer than the pin yields a note, not an entry. A
             // candidate at or below the pin queues normally.
+            // The pin is an operator spelling of the upstream
+            // version, so it normalizes like the candidate:
+            // `v2.0` caps at 2.0, and the plain candidate at
+            // the pin does not read as newer than it.
             if let Some(pin) = package_override.and_then(|entry| entry.pin.as_ref())
-                && rpmvercmp(&upstream_version, pin) == Ordering::Greater
+                && rpmvercmp(&upstream_version, strip_version_prefix(pin)) == Ordering::Greater
             {
                 let note = WatcherNote {
                     package: package.to_string(),
@@ -3741,6 +3745,20 @@ mod tests {
         assert!(entries.is_empty());
         assert_eq!(coverage.notes.len(), 1);
         assert_eq!(coverage.notes[0].override_applied, OverrideKind::Pin);
+    }
+
+    #[test]
+    fn v_prefixed_pin_at_the_candidate_queues() {
+        // A pin spelled `v2.0` caps at the 2.0 release: the
+        // plain-spelled candidate at the pin queues, it does
+        // not read as newer than the pin and suppress.
+        let http = sweep_http(&[("foo", "1.8", "2.0")]);
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live());
+        let overrides = overrides_for("package_overrides:\n  foo:\n    pin: v2.0\n");
+        let (entries, coverage) = watcher.check_packages(&["foo"], &overrides);
+        assert_eq!(entries.len(), 1);
+        assert!(coverage.notes.is_empty(), "{:?}", coverage.notes);
     }
 
     #[test]

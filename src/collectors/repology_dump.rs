@@ -48,7 +48,7 @@
 use crate::collectors::Candidate;
 use crate::collectors::repology_limiter::utc_date_string;
 use crate::http::{HttpClient, HttpError, StreamIdentity};
-use crate::version::rpmvercmp;
+use crate::version::{rpmvercmp, strip_version_prefix};
 use fs2::FileExt;
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -519,6 +519,11 @@ impl ProjectAgg {
     /// keeps its strings instead of copying them and dropping
     /// the originals.
     fn add(&mut self, repo: String, version: String, versionclass: i64) {
+        // Normalized once, at aggregation entry, like the
+        // API parse: `v2.0` and `2.0` name one release, and
+        // the raw compare would never count the two repos
+        // as reporting the same best version.
+        let version = strip_version_prefix(&version).to_string();
         if versionclass == VERSIONCLASS_NEWEST {
             match &self.newest_best {
                 Some(best) => match rpmvercmp(&version, best) {
@@ -1334,6 +1339,26 @@ mod tests {
         let candidate = agg.candidate().unwrap();
         assert_eq!(candidate.version, "2.1");
         assert!(candidate.multi_source);
+    }
+
+    #[test]
+    fn v_prefixed_newest_versions_confirm_across_repos() {
+        // The dump path normalizes like the API parse: `v2.0`
+        // in one repo and `2.0` in another are two repos at
+        // the same best version, not one repo at a greater
+        // raw spelling.
+        for prefixed in ["v2.0", "V2.0"] {
+            let mut agg = ProjectAgg::default();
+            agg.add(
+                "fedora".to_string(),
+                prefixed.to_string(),
+                VERSIONCLASS_NEWEST,
+            );
+            agg.add("debian".to_string(), "2.0".to_string(), VERSIONCLASS_NEWEST);
+            let candidate = agg.candidate().unwrap();
+            assert_eq!(candidate.version, "2.0", "{prefixed}");
+            assert!(candidate.multi_source, "{prefixed}");
+        }
     }
 
     #[test]

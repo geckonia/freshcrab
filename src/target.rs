@@ -15,7 +15,7 @@
 //! watcher that produces Leap entries — see `Target::is_implemented`
 //! and `docs/leap-and-cve.md`.
 
-use crate::version::is_newer;
+use crate::version::{is_newer, strip_version_prefix};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -182,7 +182,12 @@ pub struct FactoryPolicy;
 
 impl UpdatePolicy for FactoryPolicy {
     fn needs_update(&self, current: &str, candidate: &str) -> bool {
-        is_newer(candidate, current)
+        // The candidate is a collector spelling: `v2.0`
+        // names the 2.0 release, and the raw compare reads
+        // the prefix as an older version than any plain
+        // spelling. The current version is the spec's own
+        // `Version:` and keeps its spelling.
+        is_newer(strip_version_prefix(candidate), current)
     }
 }
 
@@ -357,5 +362,9 @@ mod tests {
         assert!(policy.needs_update("1.9", "1.10"));
         assert!(!policy.needs_update("2.0", "2.0"));
         assert!(!policy.needs_update("1.0", "1.0~rc1"));
+        // A collector candidate spelled `v2.0` is the 2.0
+        // release: newer than 1.9, not older by its prefix.
+        assert!(policy.needs_update("1.9", "v2.0"));
+        assert!(!policy.needs_update("2.0", "V2.0"));
     }
 }
