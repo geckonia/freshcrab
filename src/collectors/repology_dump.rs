@@ -1219,9 +1219,9 @@ impl<'a> RepologyDump<'a> {
             // The copy was bounded by the stated total, so a
             // mismatch is a body that ended short of it: a
             // partial download, kept with its identity so the
-            // next attempt resumes from it. A rollover in the
-            // meantime is caught by the identity comparison,
-            // and a shrunk dump by the 416 path.
+            // next attempt resumes from it. A rollover is
+            // caught by the identity comparison, and a shrunk
+            // dump by the 416 path.
             return Err(HttpError::Other(format!(
                 "repology dump download size mismatch: got {final_size} bytes, expected {total}"
             )));
