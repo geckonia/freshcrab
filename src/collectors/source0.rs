@@ -443,139 +443,12 @@ pub fn source_registry(source0: &str) -> Option<Forge> {
 
 /// The spec facts the upstream resolution reads: the homepage `URL:`
 /// and the `Source0:` (or bare `Source:`) tarball URL, macro-expanded.
-/// `Version:` is read by `crate::factory::parse_spec_version`, not
-/// here.
+/// `Version:` is read by `crate::version::parse_spec_version`, not
+/// here; both readers share the macro machinery there.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SpecSources {
     pub url: Option<String>,
     pub source0: Option<String>,
-}
-
-/// One `%define` / `%global` line: `(name, value)`, or None when the
-/// line is not a definition. Mirrors the skill's `MACRO_DEF`: the
-/// keyword is lowercase, the name is one word, the value is the rest
-/// of the line.
-fn macro_definition(line: &str) -> Option<(String, String)> {
-    let trimmed = line.trim_start();
-    let after_keyword = trimmed
-        .strip_prefix("%define")
-        .or_else(|| trimmed.strip_prefix("%global"))?;
-    if !after_keyword.is_empty() && !after_keyword.starts_with(char::is_whitespace) {
-        return None;
-    }
-    let mut parts = after_keyword.split_whitespace();
-    let name = parts.next()?;
-    // The value is the rest of the line after the name, with a
-    // trailing comment stripped (the skill's `(\S.*?)\s*$`).
-    let rest = after_keyword.trim_start();
-    let rest = rest[name.len()..].trim_start();
-    let value = rest.split('#').next().unwrap_or("").trim();
-    if value.is_empty() {
-        return None;
-    }
-    Some((name.to_string(), value.to_string()))
-}
-
-/// Expand the spec's own `%define` / `%global` macros in `value`:
-/// `%{name}` and `%name` from the definitions, `%{version}` left as
-/// written (the tag scheme is read from it elsewhere), an unknown
-/// `%{name}` left literal, `%{?name}` empty when undefined. A value
-/// defined twice with different text, or one rpm evaluates (`%(...)`,
-/// `%{lua`), leaves the use literal. `%%` is the escape for a literal
-/// `%`: it is copied through the passes untouched and collapsed only
-/// after the last one, so it is never re-expanded — not even when
-/// another macro in the same value expands. Mirrors the skill's
-/// `expand_macros`.
-fn expand_macros(value: &str, defs: &std::collections::HashMap<String, Option<String>>) -> String {
-    // Byte-wise: the output is built from slices of the (valid UTF-8)
-    // input and definition values, so it stays valid UTF-8 without
-    // ever decoding a character.
-    let mut value = value.to_string();
-    for _ in 0..5 {
-        let mut out: Vec<u8> = Vec::with_capacity(value.len());
-        let bytes = value.as_bytes();
-        let mut i = 0;
-        let mut changed = false;
-        while i < bytes.len() {
-            if bytes[i] == b'%' && i + 1 < bytes.len() && bytes[i + 1] == b'%' {
-                // `%%` is the escape for a literal `%`: copy both
-                // bytes and never re-expand them — the collapsed
-                // `%` is restored after the loop, so a `%{name}`
-                // the collapse produces (or one another macro's
-                // expansion in the same pass sits next to) stays
-                // literal.
-                out.extend_from_slice(b"%%");
-                i += 2;
-            } else if bytes[i] == b'%' && i + 1 < bytes.len() {
-                // `%{?name}`, `%{name}`, or `%name`.
-                let (name, conditional, end) = if bytes[i + 1] == b'{' {
-                    let Some(close) = value[i + 2..].find('}') else {
-                        out.push(b'%');
-                        i += 1;
-                        continue;
-                    };
-                    let inner = &value[i + 2..i + 2 + close];
-                    let (conditional, name) = match inner.strip_prefix('?') {
-                        Some(rest) => (true, rest),
-                        None => (false, inner),
-                    };
-                    (name.to_string(), conditional, i + 2 + close + 1)
-                } else {
-                    let rest = &value[i + 1..];
-                    let len = rest
-                        .chars()
-                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                        .map(char::len_utf8)
-                        .sum::<usize>();
-                    if len == 0 {
-                        out.push(b'%');
-                        i += 1;
-                        continue;
-                    }
-                    (rest[..len].to_string(), false, i + 1 + len)
-                };
-                if name == "version" {
-                    out.extend_from_slice(&value.as_bytes()[i..end]);
-                    i = end;
-                    continue;
-                }
-                match defs.get(&name) {
-                    Some(Some(def)) if !def.contains("%(") && !def.contains("%{lua") => {
-                        out.extend_from_slice(def.as_bytes());
-                        changed = true;
-                    }
-                    Some(None) => {
-                        // Defined twice with different text: leave
-                        // the use literal.
-                        out.extend_from_slice(&value.as_bytes()[i..end]);
-                    }
-                    None if conditional => {
-                        changed = true;
-                    }
-                    None => {
-                        out.extend_from_slice(&value.as_bytes()[i..end]);
-                    }
-                    _ => {
-                        out.extend_from_slice(&value.as_bytes()[i..end]);
-                    }
-                }
-                i = end;
-            } else {
-                out.push(bytes[i]);
-                i += 1;
-            }
-        }
-        let expanded = String::from_utf8(out)
-            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
-        if !changed || expanded == value {
-            value = expanded;
-            break;
-        }
-        value = expanded;
-    }
-    // The `%%` escapes survive the passes untouched; collapse them
-    // to literal `%` only now that no further expansion runs.
-    value.replace("%%", "%")
 }
 
 /// The first whitespace token of a `Tag:` line, or None. The tag
@@ -612,7 +485,7 @@ pub fn parse_spec_sources(spec_text: &str) -> SpecSources {
     let mut url: Option<String> = None;
     let mut source0: Option<String> = None;
     for line in spec_text.lines() {
-        if let Some((key, value)) = macro_definition(line) {
+        if let Some((key, value)) = crate::version::spec_macro_definition(line) {
             match defs.get(&key) {
                 Some(Some(existing)) if *existing != value => {
                     defs.insert(key, None);
@@ -636,14 +509,17 @@ pub fn parse_spec_sources(spec_text: &str) -> SpecSources {
         }
     }
     if let Some(name) = name {
-        let expanded = expand_macros(&name, &defs);
+        let expanded = crate::version::expand_spec_macros(&name, &defs, true);
         defs.insert("name".to_string(), Some(expanded));
     }
     if let Some(url) = url {
-        defs.insert("url".to_string(), Some(expand_macros(&url, &defs)));
+        defs.insert(
+            "url".to_string(),
+            Some(crate::version::expand_spec_macros(&url, &defs, true)),
+        );
     }
     let url = defs.get("url").cloned().flatten();
-    let source0 = source0.map(|src| expand_macros(&src, &defs));
+    let source0 = source0.map(|src| crate::version::expand_spec_macros(&src, &defs, true));
     SpecSources { url, source0 }
 }
 
@@ -1262,13 +1138,16 @@ mod tests {
     }
 
     #[test]
-    fn expand_macros_double_escaped_percent_stays_literal() {
+    fn expand_spec_macros_double_escaped_percent_stays_literal() {
         // `%%%%{name}` is two `%%` escapes plus a literal
         // `{name}`: the collapsed `%%` must not re-expand, so the
         // result is `%%{name}`, not `foo`.
         let mut defs = std::collections::HashMap::new();
         defs.insert("name".to_string(), Some("foo".to_string()));
-        assert_eq!(expand_macros("%%%%{name}", &defs), "%%{name}");
+        assert_eq!(
+            crate::version::expand_spec_macros("%%%%{name}", &defs, true),
+            "%%{name}"
+        );
     }
 
     #[test]
