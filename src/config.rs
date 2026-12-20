@@ -5185,6 +5185,17 @@ mod tests {
         )
         .unwrap();
         assert!(cfg.github_repos_for_host("ghe.example.com").is_empty());
+        // An Enterprise owner named like a github.com top-level
+        // route is a real owner on that host: the route list
+        // names github.com paths, not explicit repositories.
+        let cfg = load_config_text(
+            "forges:\n  - github:ghe.example.com\ngithub_repos_GHE_EXAMPLE_COM:\n  - mobile/foo\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.github_repos_for_host("ghe.example.com"),
+            vec!["mobile/foo".to_string()]
+        );
     }
 
     #[test]
