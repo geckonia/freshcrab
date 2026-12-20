@@ -1418,7 +1418,7 @@ pub fn render_item(
 /// stores it.
 fn decision_auth_html(mutation_token_configured: bool) -> String {
     if mutation_token_configured {
-        "<p>Deciding from loopback needs no token. From anywhere else, enter the daemon API token; it is sent with this decision only and never stored.</p>\n<label>API token (off-loopback only) <input type=\"password\" name=\"token\" autocomplete=\"off\"></label>\n".to_string()
+        "<p>Deciding from loopback needs no token. From anywhere else, enter the daemon API token; it is sent with this decision only and never stored.</p>\n<label>API token (off-loopback only) <input type=\"password\" data-token autocomplete=\"off\"></label>\n".to_string()
     } else {
         "<p>Decisions require a loopback connection: no API token is configured on the daemon, so this deployment is read-only off loopback.</p>\n".to_string()
     }
@@ -1426,32 +1426,53 @@ fn decision_auth_html(mutation_token_configured: bool) -> String {
 
 /// The submit script shared by both decision forms: POST the
 /// form fields as JSON to the form's endpoint, with the token
-/// as a bearer header when one was entered, and reload on
-/// success so the recorded decision reads back.
+/// as a bearer <redacted> when one was entered. The token input is
+/// unnamed, so native form serialization never carries it, the
+/// form posts (never GETs), and the submit button starts
+/// disabled and is enabled only once this handler is attached
+/// — without the script the form cannot submit at all. A 2xx
+/// is read back: only `recorded: true` reloads; a dry-run
+/// `recorded: false` shows the simulated outcome without
+/// implying anything was persisted.
 const DECISION_SCRIPT: &str = r#"<script>
 document.querySelectorAll("form[data-decide]").forEach(function (form) {
   form.addEventListener("submit", function (event) {
     event.preventDefault();
     var result = form.querySelector("[data-result]");
+    var button = form.querySelector("button[type=submit]");
     var fields = new FormData(form);
-    var token = fields.get("token");
-    fields.delete("token");
+    var tokenInput = form.querySelector("[data-token]");
+    var token = tokenInput ? tokenInput.value : "";
     var body = {};
     fields.forEach(function (value, key) { if (value || key === "instance") body[key] = value; });
     var headers = { "Content-Type": "application/json" };
     if (token) headers["Authorization"] = "Bearer " + token;
     result.textContent = "Recording…";
+    button.disabled = true;
     fetch(form.dataset.decide, {
       method: "POST",
       headers: headers,
       body: JSON.stringify(body)
     }).then(function (response) {
-      if (response.ok) { window.location.reload(); return; }
-      result.textContent = "Refused (" + response.status + "): the decision was not recorded. Reload the page and check the escalation is still current.";
+      return response.json().catch(function () { return null; }).then(function (data) {
+        if (response.ok && data && data.recorded === true) { window.location.reload(); return; }
+        button.disabled = false;
+        if (response.ok && data && data.recorded === false) {
+          result.textContent = "Dry run: simulated outcome " + (data.outcome || "would-record") + " — not recorded, nothing was persisted.";
+          return;
+        }
+        if (response.ok) {
+          result.textContent = "The daemon answered without confirming the decision was recorded; reload the page to check.";
+          return;
+        }
+        result.textContent = "Refused (" + response.status + "): the decision was not recorded. Reload the page and check the escalation is still current.";
+      });
     }).catch(function () {
+      button.disabled = false;
       result.textContent = "The daemon could not be reached; the decision was not recorded.";
     });
   });
+  form.querySelector("button[type=submit]").disabled = false;
 });
 </script>
 "#;
@@ -1480,7 +1501,7 @@ fn updater_decision_html(
             escape_html(&format_cycle_time(at))
         ));
     }
-    out.push_str("<form data-decide=\"/api/decide\">\n");
+    out.push_str("<form method=\"post\" data-decide=\"/api/decide\">\n");
     out.push_str(&format!(
         "<input type=\"hidden\" name=\"package\" value=\"{}\">\n<input type=\"hidden\" name=\"instance\" value=\"{}\">\n<input type=\"hidden\" name=\"fingerprint_hash\" value=\"{}\">\n",
         escape_html(&entry.package),
@@ -1503,7 +1524,7 @@ fn updater_decision_html(
     out.push_str("<label>Decided by <input type=\"text\" name=\"decided_by\" required></label>\n");
     out.push_str(&decision_auth_html(mutation_token_configured));
     out.push_str(
-        "<button type=\"submit\">Record decision</button> <span data-result role=\"status\"></span>\n</form>\n",
+        "<button type=\"submit\" disabled>Record decision</button> <span data-result role=\"status\"></span>\n</form>\n",
     );
     out.push_str(DECISION_SCRIPT);
     out.push_str("</section>\n");
@@ -1533,7 +1554,7 @@ fn review_decision_html(
             escape_html(&format_cycle_time(at))
         ));
     }
-    out.push_str("<form data-decide=\"/api/review-decide\">\n");
+    out.push_str("<form method=\"post\" data-decide=\"/api/review-decide\">\n");
     out.push_str(&format!(
         "<input type=\"hidden\" name=\"instance\" value=\"{}\">\n<input type=\"hidden\" name=\"reference\" value=\"{}\">\n",
         escape_html(&record.instance),
@@ -1552,7 +1573,7 @@ fn review_decision_html(
     out.push_str("</fieldset>\n");
     out.push_str(&decision_auth_html(mutation_token_configured));
     out.push_str(
-        "<button type=\"submit\">Record decision</button> <span data-result role=\"status\"></span>\n</form>\n",
+        "<button type=\"submit\" disabled>Record decision</button> <span data-result role=\"status\"></span>\n</form>\n",
     );
     out.push_str(DECISION_SCRIPT);
     out.push_str("</section>\n");

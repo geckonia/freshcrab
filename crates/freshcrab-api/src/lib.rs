@@ -274,6 +274,25 @@ mod tests {
     }
 
     #[test]
+    fn state_dto_without_mutation_token_configured_decodes_as_unconfigured() {
+        // Mixed peers at API v4: an older daemon's state has no
+        // `mutation_token_configured`; it decodes as unconfigured
+        // (loopback-only, the older daemon's rule), never as a
+        // shape the UI cannot read. An older entry view likewise
+        // has no `decision` binding.
+        let mut json = serde_json::to_value(state()).expect("serialize");
+        json.as_object_mut()
+            .unwrap()
+            .remove("mutation_token_configured");
+        let back: StateDto = serde_json::from_value(json).expect("older state decodes");
+        assert!(!back.mutation_token_configured);
+        let mut view_json = serde_json::to_value(entry_view()).expect("serialize");
+        view_json.as_object_mut().unwrap().remove("decision");
+        let view: EntryViewDto = serde_json::from_value(view_json).expect("older view decodes");
+        assert!(view.decision.is_none());
+    }
+
+    #[test]
     fn state_dto_carries_scan_failure_and_config_error() {
         let mut state = state();
         state.instances = InstancesDto {

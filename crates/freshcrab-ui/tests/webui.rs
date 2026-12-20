@@ -2891,6 +2891,39 @@ fn cohort_page_links_pin_membership_across_appends() {
     assert_eq!(rows["cohort_rows"][0]["id"], "101");
 }
 
+/// Both decision forms: the token input is unnamed, so native
+/// form serialization can never carry it (and the form posts,
+/// never GETs, so nothing lands in the URL); the submit button
+/// starts disabled and the script enables it only after
+/// attaching the handler; a 2xx is read back and a dry-run
+/// (`recorded: false`) is shown as simulated, never reloaded
+/// as if persisted.
+fn assert_decision_form(html: &str, endpoint: &str) {
+    assert!(
+        html.contains(&format!(
+            "<form method=\"post\" data-decide=\"{endpoint}\">"
+        )),
+        "{html}"
+    );
+    assert!(html.contains("type=\"password\" data-token"), "{html}");
+    assert!(!html.contains("name=\"token\""), "{html}");
+    assert!(
+        html.contains("<button type=\"submit\" disabled>Record decision</button>"),
+        "{html}"
+    );
+    let handler = html.find("addEventListener").expect("submit handler");
+    let enable = html.find("disabled = false").expect("enable submit");
+    assert!(handler < enable, "submit enabled before handler: {html}");
+    assert!(html.contains("querySelector(\"[data-token]\")"), "{html}");
+    assert!(html.contains("data.recorded === false"), "{html}");
+    assert!(html.contains("Dry run"), "{html}");
+    assert!(html.contains("not recorded"), "{html}");
+    assert!(
+        !html.contains("if (response.ok) { window.location.reload(); return; }"),
+        "{html}"
+    );
+}
+
 #[test]
 fn interactive_review_renders_only_for_escalated_items() {
     let config = canned_config();
@@ -2940,7 +2973,7 @@ fn interactive_review_renders_only_for_escalated_items() {
     assert!(html.contains("value=\"retry\""), "{html}");
     assert!(html.contains("value=\"drop it\""), "{html}");
     assert!(html.contains("name=\"decided_by\""), "{html}");
-    assert!(html.contains("type=\"password\" name=\"token\""), "{html}");
+    assert_decision_form(&html, "/api/decide");
     assert!(!html.contains("localStorage"), "{html}");
     // No token configured: read-only explanation, no token field.
     let html = freshcrab_ui::webui::render_item(
@@ -2952,7 +2985,7 @@ fn interactive_review_renders_only_for_escalated_items() {
         false,
     );
     assert!(html.contains("read-only off loopback"), "{html}");
-    assert!(!html.contains("name=\"token\""), "{html}");
+    assert!(!html.contains("type=\"password\" data-token"), "{html}");
     // No decision binding: no form at all.
     let mut plain = view.clone();
     plain.decision = None;
@@ -2987,6 +3020,15 @@ fn interactive_review_renders_only_for_escalated_items() {
     for kind in ["approved", "declined", "dismissed"] {
         assert!(html.contains(&format!("value=\"{kind}\"")), "{html}");
     }
+    let html = freshcrab_ui::webui::render_item(
+        &snapshot,
+        &config,
+        Item::Reviewer(&snapshot.reviews[0]),
+        None,
+        None,
+        true,
+    );
+    assert_decision_form(&html, "/api/review-decide");
     // Non-escalated review record: no decision actions.
     snapshot.reviews[0].status = "open".to_string();
     let html = freshcrab_ui::webui::render_item(

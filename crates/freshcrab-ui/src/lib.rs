@@ -808,17 +808,15 @@ impl UiServer {
             // wake, cancel/retry or scope endpoints, and the
             // daemon would otherwise see this process as its
             // loopback peer.
-            let edge_authorized = if scope
-                || request.path == "/api/update-check"
-                || freshcrab::api::is_worker_control(&request.path)
-            {
+            let loopback_only = freshcrab::api::is_loopback_only_mutation_path(&request.path);
+            let edge_authorized = if loopback_only {
                 remote.is_some_and(|addr| addr.ip().is_loopback())
             } else {
                 mutation_edge_authorized(remote, request.authorization.as_deref())
             };
             if !edge_authorized {
                 eprintln!(
-                    "freshcrab-ui: refused mutation {} from {remote_str} (not loopback, no bearer token)",
+                    "freshcrab-ui: refused mutation {} from {remote_str} (mutation not authorized)",
                     sanitize_for_log(&request.path)
                 );
                 return RawResponse::from_response(&Response::forbidden(true));
@@ -853,12 +851,9 @@ impl UiServer {
             // not need, and the loopback-only routes
             // (update-check, worker-control, scope) never carry
             // one.
-            (mutation
-                && !scope
-                && request.path != "/api/update-check"
-                && !freshcrab::api::is_worker_control(&request.path))
-            .then_some(request.authorization.as_deref())
-            .flatten(),
+            (mutation && !freshcrab::api::is_loopback_only_mutation_path(&request.path))
+                .then_some(request.authorization.as_deref())
+                .flatten(),
         ) {
             Ok(response) => response,
             Err(_) if scope => {
