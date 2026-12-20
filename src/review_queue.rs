@@ -2343,9 +2343,14 @@ fn expansion_provider<'a>(
 /// the same 1 MiB bound the follow-up path enforces on the
 /// same file types (`MAX_FOLLOW_UP_FILE_BYTES`) — a
 /// submitter-controlled file is never materialized whole past
-/// this size. The listing size is the pre-check, the read text
-/// length the post-check, and either refusal fails closed to
-/// unknown like the follow-up enforcement.
+/// this size. The bound is the capped read itself
+/// (`source_file_capped` through geectl's `cat_capped`): a
+/// file over the cap refuses with `ContentTooLarge` before
+/// its whole text is read, and the refusal fails closed to
+/// unknown like the follow-up enforcement. The cap bounds
+/// the encoded bytes read; a `.changes` file transcoded from
+/// a legacy encoding can decode past it, and the total-bytes
+/// budget below counts the decoded text actually held.
 const MAX_VALIDATOR_FILE_BYTES: usize = 1_048_576;
 
 /// The total bytes of `.spec`/`.changes` content the validator
@@ -2356,134 +2361,54 @@ const MAX_VALIDATOR_FILE_BYTES: usize = 1_048_576;
 /// full-size files is orders of magnitude above any legitimate
 /// submission (a package reads a handful of spec and changes
 /// files, tens of KiB each), while capping the per-refresh
-/// allocation at 16 MiB. Listing sizes are charged before
-/// each read, so the bound fires before the bytes are
-/// materialized; the charge is reconciled to the actual read
-/// size after the read (`reconcile_validator_content_bytes`),
-/// so the budget bounds the bytes actually graded — a listing
-/// size is only ever a pre-read estimate, never the final
-/// charge, and one over-long read can transiently materialize
-/// up to one file's excess past the budget before the
-/// reconcile refuses. Over the budget the run fails closed to
-/// unknown, like the per-file cap.
+/// allocation at 16 MiB. The budget counts the decoded text
+/// actually read, cumulatively across both sides: the read
+/// that pushes the total over the budget is refused after it
+/// is read, so the overrun stays bounded by one capped file
+/// and every further read stops. Over the budget the run
+/// fails closed to unknown, like the per-file cap.
 const MAX_VALIDATOR_CONTENT_BYTES: u64 = 16 * 1_048_576;
 
-/// Refuse a validator content read the listing already sizes
-/// over the cap: the pre-check, so an oversized file is never
-/// read at all. `None` carries no size to check, so the read
-/// fails closed: a size the
-/// listing does not carry cannot prove the file fits the cap,
-/// and the read would materialize the whole file before the
-/// post-check in `read_validator_content` bounds the text.
-/// `listing` names the listing the size came from — the side
-/// listing, or the expanded listing for a link — so the refusal
-/// never blames the wrong one. A refusal records a
-/// `read_errors` entry and the unknown reason, like a failed
-/// read. Returns the size the read may charge: the listing
-/// size, proved to fit the cap.
-fn check_validator_file_size(
-    file: &str,
-    size: Option<u64>,
-    listing: &str,
-    read_errors: &mut Vec<String>,
-) -> Result<u64, String> {
-    match size {
-        Some(size) if size > MAX_VALIDATOR_FILE_BYTES as u64 => {
-            let reason = format!(
-                "validator: refusing {file:?} over the 1 MiB validator cap ({size} bytes in the {listing} listing)"
-            );
-            read_errors.push(reason.clone());
-            Err(reason)
-        }
-        Some(size) => Ok(size),
-        None => {
-            let reason = format!(
-                "validator: refusing {file:?}: the {listing} listing carries no size for it, so the bounded read cannot prove it fits the 1 MiB validator cap"
-            );
-            read_errors.push(reason.clone());
-            Err(reason)
-        }
-    }
-}
-
 /// One `.spec`/`.changes` file's content, read at `rev`
-/// through the gateway. A failed read is a fetch failure: it
-/// records a `read_errors` entry and the unknown reason.
-/// A read past the 1 MiB validator cap is refused the same
-/// way: the listing size is the pre-check
-/// (`check_validator_file_size`), the read text length is the
-/// post-check. `Err` is the unknown reason.
+/// through the capped read (`MAX_VALIDATOR_FILE_BYTES`): a
+/// file over the cap refuses with `ContentTooLarge`, mapped
+/// to the validator-cap refusal. The decoded text counts
+/// against the shared total-bytes budget
+/// (`MAX_VALIDATOR_CONTENT_BYTES`); the read that pushes the
+/// total over the budget is refused and stops every further
+/// read. A failed read is a fetch failure. Every refusal
+/// records a `read_errors` entry and the unknown reason;
+/// `Err` is that reason.
 fn read_validator_content(
     source: &dyn PullRequestSource,
     project: &str,
     package: &str,
     file: &str,
     rev: Option<&str>,
+    content_bytes: &mut u64,
     read_errors: &mut Vec<String>,
 ) -> Result<String, String> {
-    match source.source_file(project, package, file, rev) {
+    match source.source_file_capped(project, package, file, rev, MAX_VALIDATOR_FILE_BYTES) {
         Ok(text) => {
-            if text.len() > MAX_VALIDATOR_FILE_BYTES {
+            *content_bytes = content_bytes.saturating_add(text.len() as u64);
+            if *content_bytes > MAX_VALIDATOR_CONTENT_BYTES {
                 let reason = format!(
-                    "validator: refusing {file:?} over the 1 MiB validator cap ({} bytes)",
-                    text.len()
+                    "validator: refusing {file:?}: the validator content reads for this submission exceed the {MAX_VALIDATOR_CONTENT_BYTES}-byte total budget"
                 );
                 read_errors.push(reason.clone());
                 return Err(reason);
             }
             Ok(text)
         }
+        Err(e) if e.kind() == ErrorKind::ContentTooLarge => {
+            let reason = format!("validator: refusing {file:?} over the 1 MiB validator cap: {e}");
+            read_errors.push(reason.clone());
+            Err(reason)
+        }
         Err(e) => {
             crate::error::note_geectl_auth_rejection(&e);
             read_errors.push(format!("validator: source file {file}: {e}"));
             Err(format!("validator: source file read failed: {e}"))
-        }
-    }
-}
-
-/// The size the provider level's listing carries for `file`:
-/// the expanded merge carries no sizes, so the validator
-/// pre-check sizes from the level listing at the pinned rev
-/// instead — the same revision the content read pins to, so
-/// there is no check-then-act window between the listing and
-/// the read. `cache` holds the listings already read, one per
-/// level. A failed provider listing read, or a provider listing
-/// carrying no entry for the file, fails closed to unknown
-/// with a read error: an expansion the listing does not back
-/// cannot be sized.
-fn provider_file_size(
-    source: &dyn PullRequestSource,
-    project: &str,
-    package: &str,
-    rev: &str,
-    file: &str,
-    cache: &mut BTreeMap<(String, String, String), DirectoryListing>,
-    read_errors: &mut Vec<String>,
-) -> Result<Option<u64>, String> {
-    let key = (project.to_string(), package.to_string(), rev.to_string());
-    if !cache.contains_key(&key) {
-        match source.list_files(project, package, Some(rev)) {
-            Ok(listing) => {
-                cache.insert(key.clone(), listing);
-            }
-            Err(e) => {
-                crate::error::note_geectl_auth_rejection(&e);
-                let reason =
-                    format!("validator: provider listing {project}/{package} at {rev}: {e}");
-                read_errors.push(reason.clone());
-                return Err(reason);
-            }
-        }
-    }
-    let listing = cache.get(&key).expect("provider listing just cached");
-    match listing.entries.iter().find(|entry| entry.name == file) {
-        Some(entry) => Ok(entry.size),
-        None => {
-            let reason = format!(
-                "validator: provider listing {project}/{package} at {rev} carries no entry for {file:?}"
-            );
-            read_errors.push(reason.clone());
-            Err(reason)
         }
     }
 }
@@ -2495,7 +2420,7 @@ fn provider_file_size(
 /// side is refused without reading a single file. The bytes
 /// those reads materialize are bounded separately by the
 /// total-bytes budget shared across both sides
-/// (`charge_validator_content_bytes`): each read is capped
+/// (`MAX_VALIDATOR_CONTENT_BYTES`): each read is capped
 /// at 1 MiB, but the count alone would still allow ~10 GiB
 /// per refresh. Over the cap the run fails closed to
 /// unknown, like an oversized file.
@@ -2514,86 +2439,17 @@ fn check_validator_content_count(
     Ok(())
 }
 
-/// Charge one validator content read against the total-bytes
-/// budget shared across both sides of the run
-/// (`MAX_VALIDATOR_CONTENT_BYTES`): `size` is the listing
-/// size the per-file pre-check already proved fits the 1 MiB
-/// cap, charged before the read so the bound fires before
-/// the bytes are materialized — the aggregate form of the
-/// listing pre-check, and the bounded read the
-/// materialize-then-check post-check in
-/// `read_validator_content` cannot give (the
-/// `PullRequestSource` text read has no capped form; geectl's
-/// capped read returns raw bytes, and the `.changes`
-/// transcoding the text read applies is not a public decode).
-/// Over the budget the run
-/// fails closed to unknown, like an oversized file.
-fn charge_validator_content_bytes(
-    content_bytes: &mut u64,
-    file: &str,
-    size: u64,
-    read_errors: &mut Vec<String>,
-) -> Result<(), String> {
-    if content_bytes.saturating_add(size) > MAX_VALIDATOR_CONTENT_BYTES {
-        let reason = format!(
-            "validator: refusing {file:?}: the validator content reads for this submission exceed the {MAX_VALIDATOR_CONTENT_BYTES}-byte total budget"
-        );
-        read_errors.push(reason.clone());
-        return Err(reason);
-    }
-    *content_bytes += size;
-    Ok(())
-}
-
-/// Reconcile one validator content read's charge with the
-/// bytes actually read: the pre-read charge is the listing
-/// size, an estimate — the read can return fewer bytes than
-/// the listing claims (a stale or overstated size, or a
-/// decoded string shorter than the raw file) or more (the
-/// provider level's file differing from the listing that
-/// sized it). The budget bounds the bytes actually
-/// materialized, so the charge is corrected to the read size:
-/// a short read refunds the difference, an over-long read
-/// charges the excess — and an excess that pushes the total
-/// over the budget fails the run closed to unknown, like an
-/// oversized file. The bytes are already materialized at that
-/// point, but the refusal stops every further read, so the
-/// overrun stays bounded by one file's excess.
-fn reconcile_validator_content_bytes(
-    content_bytes: &mut u64,
-    file: &str,
-    charged: u64,
-    actual: u64,
-    read_errors: &mut Vec<String>,
-) -> Result<(), String> {
-    if actual > charged {
-        let excess = actual - charged;
-        if content_bytes.saturating_add(excess) > MAX_VALIDATOR_CONTENT_BYTES {
-            let reason = format!(
-                "validator: refusing {file:?}: the validator content reads for this submission exceed the {MAX_VALIDATOR_CONTENT_BYTES}-byte total budget (read {actual} bytes, charged {charged})"
-            );
-            read_errors.push(reason.clone());
-            return Err(reason);
-        }
-        *content_bytes += excess;
-    } else {
-        *content_bytes = content_bytes.saturating_sub(charged - actual);
-    }
-    Ok(())
-}
-
 /// The effective package of one side of a submission: the
 /// listing's files resolved — expanded through the link when
 /// the listing carries one — with `.spec`/`.changes` contents
 /// read at the revision the listing pins. Every other file is
 /// present by name only with empty content, which is all the
 /// file-reference checks need; a source tarball is never read
-/// over the API. `.spec`/`.changes` contents are bounded to
-/// the 1 MiB validator cap (listing size pre-checked, read
-/// length post-checked); an oversized file, a file the listing
-/// carries no size for, or a side naming more than
-/// `MAX_DIFF_FILES` content files fails closed to unknown —
-/// the count is checked before any read on the side. A
+/// over the API. `.spec`/`.changes` contents are read through
+/// the 1 MiB-capped read; an oversized file or a side naming
+/// more than `MAX_DIFF_FILES` content files fails closed to
+/// unknown — the count is checked before any read on the
+/// side. A
 /// spec-less source side returns the names with empty
 /// contents before the count check instead: the registry run
 /// is skipped downstream on `has_spec`, so its contents
@@ -2601,13 +2457,10 @@ fn reconcile_validator_content_bytes(
 /// never skipped this way — its `.changes` contents feed the
 /// diff validators even when it carries no `.spec` file. The
 /// validator content reads for one submission share a 16 MiB
-/// total budget across both sides (listing sizes charged
-/// before each read, reconciled to the actual read size
-/// after); over the budget the run fails closed to unknown. An
-/// expanded file sizes from its provider level's listing at
-/// the pinned rev — the merge itself carries no sizes. A
-/// rev-less expansion level fails closed too: its files are
-/// never read at latest. `Err` is the unknown reason:
+/// total budget across both sides, counted on the text
+/// actually read; over the budget the run fails closed to
+/// unknown. A rev-less expansion level fails closed too:
+/// its files are never read at latest. `Err` is the unknown reason:
 /// a broken link or an unresolvable expansion records the
 /// reason and no read error; a failed read records both.
 #[allow(clippy::too_many_arguments)]
@@ -2631,11 +2484,6 @@ fn read_effective_package(
     }
     let linked = listing_is_link(listing);
     let mut files: Vec<(String, String)> = Vec::new();
-    // The provider listings already sized, keyed by the
-    // (project, package, rev) the level pins: one listing read
-    // per level per side, not one per file.
-    let mut provider_listings: BTreeMap<(String, String, String), DirectoryListing> =
-        BTreeMap::new();
     if linked {
         let expanded = match source.expand_link(project, package, pin) {
             Ok(expanded) => expanded,
@@ -2655,7 +2503,7 @@ fn read_effective_package(
         // `has_spec`, so every content read here would be
         // thrown away. Return the expanded names with empty
         // contents before the count check and before any
-        // provider listing or content read. The target side
+        // content read. The target side
         // is never skipped this way: its `.changes` contents
         // feed the diff validators even when it carries no
         // `.spec` file.
@@ -2708,66 +2556,15 @@ fn read_effective_package(
                     read_errors.push(reason.clone());
                     return Err(reason);
                 };
-                // The expanded merge carries no sizes, so the
-                // pre-check sizes from the provider level's
-                // listing at the pinned rev instead — the same
-                // listing the content read pins to, so there is
-                // no check-then-act window.
-                // When the level is this side's own package at
-                // the srcmd5 the already-read listing pins, that
-                // listing IS the provider listing: its size is
-                // used instead of re-reading the same tree at
-                // the md5 rev. A file it omits still falls
-                // through to the provider read — the expansion
-                // can carry a file the raw listing does not,
-                // such as a service-generated one.
-                let seeded_size = if level_project == project
-                    && level_package == package
-                    && listing.srcmd5.as_deref() == Some(level_rev.as_str())
-                {
-                    listing
-                        .entries
-                        .iter()
-                        .find(|listed| listed.name == entry.name)
-                        .map(|listed| listed.size)
-                } else {
-                    None
-                };
-                let size = match seeded_size {
-                    Some(size) => size,
-                    None => provider_file_size(
-                        source,
-                        level_project,
-                        level_package,
-                        &level_rev,
-                        &entry.name,
-                        &mut provider_listings,
-                        read_errors,
-                    )?,
-                };
-                let size = check_validator_file_size(
-                    &entry.name,
-                    size,
-                    &format!("expanded {side}"),
-                    read_errors,
-                )?;
-                charge_validator_content_bytes(content_bytes, &entry.name, size, read_errors)?;
-                let text = read_validator_content(
+                read_validator_content(
                     source,
                     level_project,
                     level_package,
                     &entry.name,
                     Some(&level_rev),
-                    read_errors,
-                )?;
-                reconcile_validator_content_bytes(
                     content_bytes,
-                    &entry.name,
-                    size,
-                    text.len() as u64,
                     read_errors,
-                )?;
-                text
+                )?
             } else {
                 String::new()
             };
@@ -2804,24 +2601,15 @@ fn read_effective_package(
         )?;
         for entry in &listing.entries {
             let text = if is_spec_or_changes(&entry.name) {
-                let size = check_validator_file_size(&entry.name, entry.size, side, read_errors)?;
-                charge_validator_content_bytes(content_bytes, &entry.name, size, read_errors)?;
-                let text = read_validator_content(
+                read_validator_content(
                     source,
                     project,
                     package,
                     &entry.name,
                     pin,
-                    read_errors,
-                )?;
-                reconcile_validator_content_bytes(
                     content_bytes,
-                    &entry.name,
-                    size,
-                    text.len() as u64,
                     read_errors,
-                )?;
-                text
+                )?
             } else {
                 String::new()
             };
@@ -2865,8 +2653,7 @@ fn panic_payload_message(payload: &Box<dyn std::any::Any + Send>) -> String {
 /// source, no source rev — fails closed to unknown instead of
 /// reading at latest. The validator content reads for this
 /// submission share one 16 MiB total budget across both
-/// sides, charged from the listing sizes before each read and
-/// reconciled to the actual read size after.
+/// sides, counted on the text actually read.
 fn read_validator_signal(
     source: &dyn PullRequestSource,
     request: &Request,
@@ -6971,20 +6758,26 @@ pub trait PullRequestSource {
         rev: Option<&str>,
     ) -> Result<DirectoryListing, GeectlError>;
     /// One source file's content, at a revision when given
-    /// (`None` reads the current files), through geectl's
-    /// `ObsClient::cat`: the read the validator signal builds
-    /// its effective packages through — `.spec`/`.changes`
-    /// contents ride the registry run, every other file is
-    /// present by name only. The revision pins the read the way
-    /// `list_files` pins the listing: a 32-hex srcmd5 reads the
-    /// revision carrying that hash, a number reads that revision.
-    /// A file that does not exist is an error, never empty.
-    fn source_file(
+    /// (`None` reads the current files), bounded to
+    /// `max_bytes` encoded bytes through geectl's
+    /// `ObsClient::cat_capped`: the read the validator signal
+    /// builds its effective packages through —
+    /// `.spec`/`.changes` contents ride the registry run, every
+    /// other file is present by name only. A file over the cap
+    /// refuses with `ContentTooLarge` before its whole text is
+    /// read; a `.changes` file transcodes legacy encodings to
+    /// UTF-8, and every other file must be valid UTF-8. The
+    /// revision pins the read the way `list_files` pins the
+    /// listing: a 32-hex srcmd5 reads the revision carrying
+    /// that hash, a number reads that revision. A file that
+    /// does not exist is an error, never empty.
+    fn source_file_capped(
         &self,
         project: &str,
         package: &str,
         file: &str,
         rev: Option<&str>,
+        max_bytes: usize,
     ) -> Result<String, GeectlError>;
     /// The expanded file set of `package` in `project` at
     /// revision `rev` (`None` reads the latest), through geectl's
@@ -7206,12 +6999,13 @@ impl<'a> PullRequestSource for PullRequestClient<'a> {
         })
     }
 
-    fn source_file(
+    fn source_file_capped(
         &self,
         project: &str,
         package: &str,
         file: &str,
         rev: Option<&str>,
+        max_bytes: usize,
     ) -> Result<String, GeectlError> {
         crate::error::guarded_geectl(|| {
             let obs = self.obs().ok_or_else(|| {
@@ -7221,7 +7015,7 @@ impl<'a> PullRequestSource for PullRequestClient<'a> {
                 )
             })?;
             let spec = rev.map(RevisionSpec::parse).transpose()?;
-            obs.cat(project, package, file, spec)
+            obs.cat_capped(project, package, file, spec, max_bytes)
         })
     }
 
@@ -34272,38 +34066,57 @@ mod tests {
         target_changes: &str,
         target_files: &[(&str, &str)],
     ) -> FakeSource {
-        capture_source(
-            Ok(test_listing(Some(&"a".repeat(32)), source_files, None)),
-            Ok(test_listing(Some(&"d".repeat(32)), target_files, None)),
+        validator_contents(
+            capture_source(
+                Ok(test_listing(Some(&"a".repeat(32)), source_files, None)),
+                Ok(test_listing(Some(&"d".repeat(32)), target_files, None)),
+            ),
+            source_spec,
+            source_changes,
+            target_spec,
+            target_changes,
         )
-        .with_source_file(
-            "home:alice",
-            "foo",
-            "foo.spec",
-            Some(&"a".repeat(32)),
-            Ok(source_spec.to_string()),
-        )
-        .with_source_file(
-            "home:alice",
-            "foo",
-            "foo.changes",
-            Some(&"a".repeat(32)),
-            Ok(source_changes.to_string()),
-        )
-        .with_source_file(
-            "devel:foo",
-            "foo",
-            "foo.spec",
-            Some(&"d".repeat(32)),
-            Ok(target_spec.to_string()),
-        )
-        .with_source_file(
-            "devel:foo",
-            "foo",
-            "foo.changes",
-            Some(&"d".repeat(32)),
-            Ok(target_changes.to_string()),
-        )
+    }
+
+    /// Can the `.spec`/`.changes` contents both sides read at
+    /// their listings' srcmd5 pins (`a` source, `d` target) on
+    /// a capture source whose listings a test shaped itself.
+    fn validator_contents(
+        source: FakeSource,
+        source_spec: &str,
+        source_changes: &str,
+        target_spec: &str,
+        target_changes: &str,
+    ) -> FakeSource {
+        source
+            .with_source_file(
+                "home:alice",
+                "foo",
+                "foo.spec",
+                Some(&"a".repeat(32)),
+                Ok(source_spec.to_string()),
+            )
+            .with_source_file(
+                "home:alice",
+                "foo",
+                "foo.changes",
+                Some(&"a".repeat(32)),
+                Ok(source_changes.to_string()),
+            )
+            .with_source_file(
+                "devel:foo",
+                "foo",
+                "foo.spec",
+                Some(&"d".repeat(32)),
+                Ok(target_spec.to_string()),
+            )
+            .with_source_file(
+                "devel:foo",
+                "foo",
+                "foo.changes",
+                Some(&"d".repeat(32)),
+                Ok(target_changes.to_string()),
+            )
     }
 
     #[test]
@@ -35165,11 +34978,11 @@ mod tests {
     }
 
     #[test]
-    fn read_signals_validator_oversized_spec_listing_is_unknown() {
-        // The source listing already sizes the spec over the
-        // 1 MiB validator cap: the pre-check refuses it before
-        // any byte is read, and the run fails closed to unknown
-        // with the source stamp kept.
+    fn read_signals_validator_oversized_spec_listing_size_is_ignored() {
+        // The source listing sizes the spec over the 1 MiB
+        // validator cap, but the capped read returns the small
+        // spec: the listing size no longer gates the read, the
+        // cap on the read itself does, so the run grades.
         let listing = DirectoryListing {
             entries: vec![
                 SourceFile {
@@ -35184,6 +34997,12 @@ mod tests {
                     mtime: None,
                     md5: Some("c".repeat(32)),
                 },
+                SourceFile {
+                    name: "foo-1.2.tar.gz".to_string(),
+                    size: Some(1),
+                    mtime: None,
+                    md5: Some("t".repeat(32)),
+                },
             ],
             linkinfo: None,
             link_error: None,
@@ -35192,47 +35011,38 @@ mod tests {
             serviceinfo: None,
             srcmd5: Some("a".repeat(32)),
         };
-        let source = capture_source(
-            Ok(listing),
-            Ok(test_listing(
-                Some(&"d".repeat(32)),
-                &[("foo.spec", &"e".repeat(32))],
-                None,
-            )),
+        let source = validator_contents(
+            capture_source(
+                Ok(listing),
+                Ok(test_listing(
+                    Some(&"d".repeat(32)),
+                    &[
+                        ("foo.spec", &"e".repeat(32)),
+                        ("foo.changes", &"g".repeat(32)),
+                        ("foo-1.1.tar.gz", &"h".repeat(32)),
+                    ],
+                    None,
+                )),
+            ),
+            &validator_spec("1.2", "foo-1.2.tar.gz", false),
+            &validator_changes_history("1.2", "1.1"),
+            &validator_spec("1.1", "foo-1.1.tar.gz", true),
+            &validator_changes_on("1.1", "Mon Nov 30 12:00:00 UTC 2026"),
         );
         let snapshot = validator_snapshot(&source);
-        assert_eq!(snapshot.validator.status, "unknown");
-        assert!(
-            snapshot
-                .validator
-                .reason
-                .as_deref()
-                .unwrap_or_default()
-                .contains("over the 1 MiB validator cap"),
-            "reason: {:?}",
-            snapshot.validator.reason
-        );
-        assert!(
-            snapshot
-                .read_errors
-                .iter()
-                .any(|e| e.contains("over the 1 MiB validator cap")),
-            "read_errors: {:?}",
-            snapshot.read_errors
-        );
+        assert_eq!(snapshot.validator.status, "warnings");
         assert_eq!(
-            snapshot.validator.source_srcmd5,
-            Some("a".repeat(32)),
-            "the already-read source stamp is kept"
+            snapshot.validator.rules,
+            vec!["copyright-holder-removed".to_string()]
         );
+        assert_eq!(snapshot.validator.source_srcmd5, Some("a".repeat(32)));
     }
 
     #[test]
     fn read_signals_validator_oversized_spec_read_is_unknown() {
-        // The listing sizes the spec small, but the read returns
-        // past the 1 MiB validator cap: the post-check refuses
-        // the text, and the run fails closed to unknown with
-        // the source stamp kept.
+        // The capped read refuses the spec past the 1 MiB
+        // validator cap (`ContentTooLarge`): the run fails
+        // closed to unknown with the source stamp kept.
         let source = capture_source(
             Ok(test_listing(
                 Some(&"a".repeat(32)),
@@ -35275,11 +35085,11 @@ mod tests {
     }
 
     #[test]
-    fn read_signals_validator_sizeless_spec_is_unknown() {
+    fn read_signals_validator_sizeless_spec_grades() {
         // The source listing carries no size for the spec: the
-        // bounded read cannot prove it fits the 1 MiB validator
-        // cap, so the run fails closed to unknown with the
-        // source stamp kept.
+        // capped read bounds the bytes itself, so no listing
+        // size is needed to prove the file fits and the run
+        // grades.
         let listing = DirectoryListing {
             entries: vec![
                 SourceFile {
@@ -35294,6 +35104,12 @@ mod tests {
                     mtime: None,
                     md5: Some("c".repeat(32)),
                 },
+                SourceFile {
+                    name: "foo-1.2.tar.gz".to_string(),
+                    size: Some(1),
+                    mtime: None,
+                    md5: Some("t".repeat(32)),
+                },
             ],
             linkinfo: None,
             link_error: None,
@@ -35302,39 +35118,31 @@ mod tests {
             serviceinfo: None,
             srcmd5: Some("a".repeat(32)),
         };
-        let source = capture_source(
-            Ok(listing),
-            Ok(test_listing(
-                Some(&"d".repeat(32)),
-                &[("foo.spec", &"e".repeat(32))],
-                None,
-            )),
+        let source = validator_contents(
+            capture_source(
+                Ok(listing),
+                Ok(test_listing(
+                    Some(&"d".repeat(32)),
+                    &[
+                        ("foo.spec", &"e".repeat(32)),
+                        ("foo.changes", &"g".repeat(32)),
+                        ("foo-1.1.tar.gz", &"h".repeat(32)),
+                    ],
+                    None,
+                )),
+            ),
+            &validator_spec("1.2", "foo-1.2.tar.gz", false),
+            &validator_changes_history("1.2", "1.1"),
+            &validator_spec("1.1", "foo-1.1.tar.gz", true),
+            &validator_changes_on("1.1", "Mon Nov 30 12:00:00 UTC 2026"),
         );
         let snapshot = validator_snapshot(&source);
-        assert_eq!(snapshot.validator.status, "unknown");
-        assert!(
-            snapshot
-                .validator
-                .reason
-                .as_deref()
-                .unwrap_or_default()
-                .contains("carries no size"),
-            "reason: {:?}",
-            snapshot.validator.reason
-        );
-        assert!(
-            snapshot
-                .read_errors
-                .iter()
-                .any(|e| e.contains("carries no size")),
-            "read_errors: {:?}",
-            snapshot.read_errors
-        );
+        assert_eq!(snapshot.validator.status, "warnings");
         assert_eq!(
-            snapshot.validator.source_srcmd5,
-            Some("a".repeat(32)),
-            "the already-read source stamp is kept"
+            snapshot.validator.rules,
+            vec!["copyright-holder-removed".to_string()]
         );
+        assert_eq!(snapshot.validator.source_srcmd5, Some("a".repeat(32)));
     }
 
     #[test]
@@ -35500,33 +35308,10 @@ mod tests {
     }
 
     #[test]
-    fn read_signals_validator_oversized_target_spec_names_target_listing() {
-        // The target listing already sizes the spec over the
-        // 1 MiB validator cap: the pre-check refuses it, and
-        // the refusal names the target listing — the same check
-        // on the source side names the source listing.
-        let target = DirectoryListing {
-            entries: vec![
-                SourceFile {
-                    name: "foo.spec".to_string(),
-                    size: Some(MAX_VALIDATOR_FILE_BYTES as u64 + 1),
-                    mtime: None,
-                    md5: Some("e".repeat(32)),
-                },
-                SourceFile {
-                    name: "foo.changes".to_string(),
-                    size: Some(1),
-                    mtime: None,
-                    md5: Some("g".repeat(32)),
-                },
-            ],
-            linkinfo: None,
-            link_error: None,
-            link_present: false,
-            link_lsrcmd5: None,
-            serviceinfo: None,
-            srcmd5: Some("d".repeat(32)),
-        };
+    fn read_signals_validator_oversized_target_spec_read_is_unknown() {
+        // The target spec's capped read refuses past the 1 MiB
+        // validator cap: the run fails closed to unknown with
+        // both stamps kept.
         let source = capture_source(
             Ok(test_listing(
                 Some(&"a".repeat(32)),
@@ -35536,7 +35321,14 @@ mod tests {
                 ],
                 None,
             )),
-            Ok(target),
+            Ok(test_listing(
+                Some(&"d".repeat(32)),
+                &[
+                    ("foo.spec", &"e".repeat(32)),
+                    ("foo.changes", &"g".repeat(32)),
+                ],
+                None,
+            )),
         )
         .with_source_file(
             "home:alice",
@@ -35551,19 +35343,16 @@ mod tests {
             "foo.changes",
             Some(&"a".repeat(32)),
             Ok(validator_changes_history("1.2", "1.1")),
+        )
+        .with_source_file(
+            "devel:foo",
+            "foo",
+            "foo.spec",
+            Some(&"d".repeat(32)),
+            Ok("x".repeat(MAX_VALIDATOR_FILE_BYTES + 1)),
         );
         let snapshot = validator_snapshot(&source);
         assert_eq!(snapshot.validator.status, "unknown");
-        assert!(
-            snapshot
-                .validator
-                .reason
-                .as_deref()
-                .unwrap_or_default()
-                .contains("in the target listing"),
-            "reason: {:?}",
-            snapshot.validator.reason
-        );
         assert!(
             snapshot
                 .validator
@@ -35587,10 +35376,10 @@ mod tests {
     }
 
     /// A link source whose spec rides the base level, with the
-    /// base provider listing sizing the spec at `size`: the
-    /// delta level sizes its own files, so only the spec's size
-    /// varies between the sizeless and oversized cases.
-    fn link_source_with_base_spec_size(size: Option<u64>) -> FakeSource {
+    /// base spec's content canned as `base_spec`: the expanded
+    /// merge carries no sizes, so the capped read is the only
+    /// size bound on the expanded spec.
+    fn link_source_with_base_spec(base_spec: String) -> FakeSource {
         capture_source(
             Ok(test_listing(
                 Some(&"a".repeat(32)),
@@ -35610,39 +35399,6 @@ mod tests {
                 ],
                 None,
             )),
-        )
-        .with_list_files(
-            "home:alice",
-            "base",
-            Some(&"b".repeat(32)),
-            Ok(DirectoryListing {
-                entries: vec![
-                    SourceFile {
-                        name: "foo.spec".to_string(),
-                        size,
-                        mtime: None,
-                        md5: Some("s".repeat(32)),
-                    },
-                    SourceFile {
-                        name: "foo.changes".to_string(),
-                        size: Some(1),
-                        mtime: None,
-                        md5: Some("c".repeat(32)),
-                    },
-                    SourceFile {
-                        name: "foo-1.2.tar.gz".to_string(),
-                        size: Some(1),
-                        mtime: None,
-                        md5: Some("t".repeat(32)),
-                    },
-                ],
-                linkinfo: None,
-                link_error: None,
-                link_present: false,
-                link_lsrcmd5: None,
-                serviceinfo: None,
-                srcmd5: Some("b".repeat(32)),
-            }),
         )
         .with_expand_link(
             "home:alice",
@@ -35707,53 +35463,60 @@ mod tests {
             Some(&"a".repeat(32)),
             Ok(validator_changes_history("1.2", "1.1")),
         )
+        .with_source_file(
+            "home:alice",
+            "base",
+            "foo.spec",
+            Some(&"b".repeat(32)),
+            Ok(base_spec),
+        )
+        .with_source_file(
+            "devel:foo",
+            "foo",
+            "foo.spec",
+            Some(&"d".repeat(32)),
+            Ok(validator_spec("1.1", "foo-1.1.tar.gz", true)),
+        )
+        .with_source_file(
+            "devel:foo",
+            "foo",
+            "foo.changes",
+            Some(&"d".repeat(32)),
+            Ok(validator_changes_on("1.1", "Mon Nov 30 12:00:00 UTC 2026")),
+        )
     }
 
     #[test]
-    fn read_signals_validator_sizeless_expanded_spec_is_unknown() {
-        // The expanded merge carries no sizes, so the spec's
-        // size comes from its provider level's listing — and
-        // that listing carries none: the run fails closed to
-        // unknown with the source stamp kept.
-        let source = link_source_with_base_spec_size(None);
+    fn read_signals_validator_sizeless_expanded_spec_grades() {
+        // The expanded merge carries no sizes: the capped read
+        // bounds the expanded spec itself, so the run grades
+        // without a provider listing read.
+        let source = link_source_with_base_spec(validator_spec("1.2", "foo-1.2.tar.gz", false));
         let snapshot = validator_snapshot(&source);
-        assert_eq!(snapshot.validator.status, "unknown");
-        assert!(
-            snapshot
-                .validator
-                .reason
-                .as_deref()
-                .unwrap_or_default()
-                .contains("carries no size"),
-            "reason: {:?}",
-            snapshot.validator.reason
+        assert_eq!(snapshot.validator.status, "warnings");
+        assert_eq!(
+            snapshot.validator.rules,
+            vec!["copyright-holder-removed".to_string()]
         );
         assert_eq!(
             snapshot.validator.source_srcmd5,
             Some("a".repeat(32)),
             "the already-read source stamp is kept"
         );
+        assert_eq!(
+            source.list_files_calls(),
+            2,
+            "the source and target listings only; no provider listing is read to size the spec"
+        );
     }
 
     #[test]
-    fn read_signals_validator_oversized_expanded_spec_names_expanded_listing() {
-        // The provider level's listing already sizes the
-        // expanded spec over the 1 MiB validator cap: the
-        // pre-check refuses it, and the refusal names the
-        // expanded source listing.
-        let source = link_source_with_base_spec_size(Some(MAX_VALIDATOR_FILE_BYTES as u64 + 1));
+    fn read_signals_validator_oversized_expanded_spec_is_unknown() {
+        // The expanded spec's capped read refuses past the
+        // 1 MiB validator cap: the run fails closed to unknown.
+        let source = link_source_with_base_spec("x".repeat(MAX_VALIDATOR_FILE_BYTES + 1));
         let snapshot = validator_snapshot(&source);
         assert_eq!(snapshot.validator.status, "unknown");
-        assert!(
-            snapshot
-                .validator
-                .reason
-                .as_deref()
-                .unwrap_or_default()
-                .contains("in the expanded source listing"),
-            "reason: {:?}",
-            snapshot.validator.reason
-        );
         assert!(
             snapshot
                 .validator
@@ -35855,11 +35618,10 @@ mod tests {
         // per-file cap bounds one read and the file-count cap
         // bounds the reads, but neither bounds the bytes —
         // seventeen 1 MiB files would allocate 17 MiB before
-        // any check fired. The listing sizes are charged
-        // before each read, so the seventeenth file is refused
-        // without being read. The fake returns full-size
-        // content here, so the charged sizes are the bytes
-        // read and the reconcile changes nothing.
+        // any check fired. The budget counts the bytes actually
+        // read, so the seventeenth file is read and its bytes
+        // push the total over the budget: the refusal comes
+        // after that read and stops every further read.
         let mut entries = Vec::with_capacity(17);
         for i in 0..17 {
             entries.push(SourceFile {
@@ -35901,8 +35663,8 @@ mod tests {
         );
         assert_eq!(
             source.source_file_calls(),
-            16,
-            "the refused seventeenth file is never read"
+            17,
+            "the seventeenth file is read; its bytes trip the budget"
         );
         assert_eq!(
             snapshot.validator.source_srcmd5,
@@ -35972,19 +35734,17 @@ mod tests {
         );
         assert_eq!(
             source.source_file_calls(),
-            16,
-            "nine source reads plus seven target reads; the refused eighth target file is never read"
+            17,
+            "nine source reads plus eight target reads; the eighth target file's bytes trip the budget"
         );
     }
 
     #[test]
-    fn read_signals_validator_content_bytes_reconcile_refunds_short_reads() {
-        // The charge is the listing size, an estimate: when the
-        // read returns fewer bytes than the listing claims, the
-        // difference is refunded, so the budget bounds the bytes
-        // actually materialized. Seventeen 1 MiB listings whose
-        // reads return empty do not trip the budget — every
-        // named file is read and no total-budget refusal fires.
+    fn read_signals_validator_content_bytes_counts_actual_reads() {
+        // The budget counts the bytes actually read, never the
+        // listing sizes: seventeen 1 MiB listings whose reads
+        // return empty do not trip the budget — every named
+        // file is read and no total-budget refusal fires.
         let mut entries = Vec::with_capacity(17);
         for i in 0..17 {
             entries.push(SourceFile {
@@ -36030,15 +35790,13 @@ mod tests {
     }
 
     #[test]
-    fn read_signals_validator_content_bytes_reconcile_charges_long_reads() {
-        // The other direction: when the read returns more bytes
-        // than the listing claims, the excess is charged, and an
-        // excess that pushes the total over the budget fails the
-        // run closed — after the read, so the refused file was
-        // read, unlike the pre-read charge refusal. Seventeen
-        // 1-byte listings whose reads return 1,000,000 bytes
-        // each total 17,000,000 bytes; the seventeenth read's
-        // reconcile pushes past the 16 MiB budget.
+    fn read_signals_validator_content_bytes_counts_long_reads() {
+        // The other direction: the listing sizes are ignored,
+        // so reads returning more than the listing claims count
+        // in full. Seventeen 1-byte listings whose reads return
+        // 1,000,000 bytes each total 17,000,000 bytes; the
+        // seventeenth read pushes past the 16 MiB budget and
+        // the run fails closed after that read.
         let mut entries = Vec::with_capacity(17);
         for i in 0..17 {
             entries.push(SourceFile {
@@ -36080,7 +35838,7 @@ mod tests {
         assert_eq!(
             source.source_file_calls(),
             17,
-            "every named file is read; the refusal comes from the reconcile after the seventeenth read, not the pre-read charge"
+            "every named file is read; the refusal comes after the seventeenth read trips the budget"
         );
     }
 
@@ -36123,13 +35881,12 @@ mod tests {
     #[test]
     fn read_signals_linked_lists_each_listing_once() {
         // A linked source reads its listings once too: the
-        // source and target listings plus the base level's
-        // provider listing — the delta level's size comes from
-        // the already-read source listing, not a re-read at
-        // the md5 rev.
-        let source = link_source_with_base_spec_size(Some(1));
+        // source and target listings only — sizing an expanded
+        // file needs no provider listing, the capped read
+        // bounds it.
+        let source = link_source_with_base_spec(validator_spec("1.2", "foo-1.2.tar.gz", false));
         let _snapshot = validator_snapshot(&source);
-        assert_eq!(source.list_files_calls(), 3);
+        assert_eq!(source.list_files_calls(), 2);
     }
 
     #[test]
@@ -36340,9 +36097,9 @@ mod tests {
         // delta's own names cannot decide spec presence, since
         // a spec could arrive through the link — and before any
         // content
-        // read. No content read or provider listing is canned
-        // on purpose: an uncanned read fails into unknown, so
-        // the clean outcome proves neither happened. The
+        // read. No content read is canned on purpose: an
+        // uncanned read fails into unknown, so the clean
+        // outcome proves none happened. The
         // target is never read.
         let source = capture_source(
             Ok(test_listing(
