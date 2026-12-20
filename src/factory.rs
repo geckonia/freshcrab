@@ -119,6 +119,15 @@ mod tests {
     }
 
     #[test]
+    fn version_tag_expands_once_not_against_its_own_seed() {
+        // The frozen tag value is the expansion where the
+        // tag stands: re-expanding the raw tag against a
+        // map seeded with that value would read 1.2.3.3.
+        let spec = "%define version 1.2\nName: foo\nVersion: %{version}.3\n";
+        assert_eq!(parse_spec_version(spec), Some("1.2.3".to_string()));
+    }
+
+    #[test]
     fn version_macro_defined_after_tag() {
         // The slot freezes where the tag stands: a `version`
         // macro defined only after the tag does not expand

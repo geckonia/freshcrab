@@ -648,14 +648,6 @@ pub(crate) fn collect_spec_macros_and_tags(
             }
             apply_undefine(&mut defs, &mut snapshot, &name, *guarded);
         } else if let Some((name, value, global)) = spec_macro_definition_parts(line) {
-            // A define after a tag overrides the tag's macro
-            // outright, in either duplicate policy: the seed
-            // is not a competing definition.
-            if seeded_tags.contains(name.as_str()) {
-                defs.remove(&name);
-                sync(&mut snapshot, &name, None);
-            }
-            seeded_tags.remove(&name);
             if !*guarded && let Some(bcond) = name.strip_prefix("with_") {
                 overridden_bconds.remove(bcond);
             }
@@ -688,6 +680,22 @@ pub(crate) fn collect_spec_macros_and_tags(
             } else {
                 (value, *guarded)
             };
+            // A define after a tag overrides the tag's macro
+            // outright, in either duplicate policy: the seed
+            // is not a competing definition. The seed stays
+            // in force until here, so a `%global` snapshot
+            // above expands against it, and a guarded define
+            // restating it exactly changes nothing either
+            // way instead of losing the seeded value.
+            let restates_seed = guarded
+                && seeded_tags.contains(name.as_str())
+                && !value.contains('%')
+                && matches!(defs.get(&name), Some(State::Value(existing)) if *existing == value);
+            if seeded_tags.contains(name.as_str()) && !restates_seed {
+                defs.remove(&name);
+                sync(&mut snapshot, &name, None);
+                seeded_tags.remove(&name);
+            }
             if policy == MacroDuplicatePolicy::LastWins && name.eq_ignore_ascii_case("version") {
                 apply_define(
                     &mut defs,

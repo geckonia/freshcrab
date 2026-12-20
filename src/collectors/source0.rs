@@ -1775,6 +1775,48 @@ mod tests {
     }
 
     #[test]
+    fn spec_sources_guarded_tag_ambiguity_and_seed_restatement() {
+        // Every guarded tag counts against the slot: two
+        // guarded URLs naming different values poison it,
+        // so an unguarded tag matching only the second
+        // still loses to the first.
+        let spec = "%if 0%{?fedora}\nURL: https://example.com/a\n%endif\n%if 0%{?suse}\nURL: https://example.com/b\n%endif\nURL: https://example.com/b\nSource0: https://example.com/foo.tar.gz\n";
+        assert_eq!(parse_spec_sources(spec).url, None);
+        // A guarded define restating the tag seed exactly
+        // changes nothing either way: the macro stays the
+        // seeded value instead of going unresolvable.
+        let spec = "Name: foo\n%if 0%{?fedora}\n%define name foo\n%endif\nSource0: https://example.com/%{name}-1.0.tar.gz\n";
+        assert_eq!(
+            parse_spec_sources(spec).source0,
+            Some("https://example.com/foo-1.0.tar.gz".to_string())
+        );
+        // The seed is in force where a later define stands:
+        // a `%global` snapshot referencing it expands
+        // against the seeded value, and a guarded `%global`
+        // restating it exactly is no conflict either.
+        let spec =
+            "Name: foo\n%global name %{name}bar\nSource0: https://example.com/%{name}-1.0.tar.gz\n";
+        assert_eq!(
+            parse_spec_sources(spec).source0,
+            Some("https://example.com/foobar-1.0.tar.gz".to_string())
+        );
+        let spec = "Name: foo\n%if 0%{?fedora}\n%global name foo\n%endif\nSource0: https://example.com/%{name}-1.0.tar.gz\n";
+        assert_eq!(
+            parse_spec_sources(spec).source0,
+            Some("https://example.com/foo-1.0.tar.gz".to_string())
+        );
+        // A guarded define naming a different value than
+        // the seed is branch-dependent and stays
+        // unresolvable.
+        let spec = "Name: foo\n%if 0%{?fedora}\n%define name bar\n%endif\nSource0: https://example.com/%{name}-1.0.tar.gz\n";
+        let source0 = parse_spec_sources(spec).source0;
+        assert!(
+            source0.as_deref().is_none_or(|value| value.contains("%")),
+            "guarded redefinition must stay unresolvable: {source0:?}"
+        );
+    }
+
+    #[test]
     fn resolve_upstream_forge_from_url_when_source0_is_registry() {
         // URL: names the forge, Source0: names the registry: the
         // registry decides, the forge gets the checker.
