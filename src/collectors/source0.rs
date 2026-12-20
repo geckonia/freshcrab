@@ -84,12 +84,14 @@ pub struct UpstreamResolution {
 }
 
 /// One parsed URL: the lowercased host (no port), the host with an
-/// explicit non-default port, and the path. The query and fragment
-/// are not part of the path: `github.com/owner?x=1/repo` names the
-/// path `/owner` alone, never a repo hiding in the query.
+/// explicit non-default port, whether such a port is present, and
+/// the path. The query and fragment are not part of the path:
+/// `github.com/owner?x=1/repo` names the path `/owner` alone,
+/// never a repo hiding in the query.
 struct ParsedUrl {
     host: String,
     host_with_port: String,
+    non_default_port: bool,
     path: String,
 }
 
@@ -115,6 +117,11 @@ fn parse_url(url: &str) -> Option<ParsedUrl> {
         }
     };
     let host = parsed.host_str()?.to_ascii_lowercase();
+    // `port()` is the explicit non-default port for the
+    // scheme: `https://github.com:443` and
+    // `http://github.com:80` carry none, every other
+    // spelled-out port is a different authority.
+    let non_default_port = parsed.port().is_some();
     let host_with_port = match parsed.port() {
         Some(port) => format!("{host}:{port}"),
         None => host.clone(),
@@ -122,6 +129,7 @@ fn parse_url(url: &str) -> Option<ParsedUrl> {
     Some(ParsedUrl {
         host,
         host_with_port,
+        non_default_port,
         path: parsed.path().to_string(),
     })
 }
@@ -135,12 +143,24 @@ fn host_matches(host: &str, target: &str) -> bool {
     host == target || host.strip_prefix("www.") == Some(target)
 }
 
+/// True when `url` names the fixed authority `target`:
+/// the host matches (see `host_matches`) and no
+/// non-default port is spelled out. A fixed authority
+/// (GitHub, a registry, a known GitLab host) serves on
+/// its default port only, so `github.com:8443` is a
+/// different authority than the one the checker would
+/// query and names nothing; a self-hosted `gitlab.<host>`
+/// keeps its explicit port (see `find_gitlab_host`).
+fn fixed_host_matches(url: &ParsedUrl, target: &str) -> bool {
+    !url.non_default_port && host_matches(&url.host, target)
+}
+
 /// The path after the host in `url`, or None when the URL does not
 /// name that host. The host match is a whole host: a
 /// `notgithub.com` host never matches `github.com`. A bare host
 /// names no path and never matches.
 fn find_host_path<'a>(url: &'a ParsedUrl, host: &str) -> Option<&'a str> {
-    if !host_matches(&url.host, host) {
+    if !fixed_host_matches(url, host) {
         return None;
     }
     url.path.strip_prefix('/').filter(|path| !path.is_empty())
@@ -170,6 +190,11 @@ fn find_gitlab_host(url: &ParsedUrl) -> Option<(String, &str)> {
         .strip_prefix("www.")
         .unwrap_or(&url.host_with_port);
     if KNOWN_GITLAB_HOSTS.contains(&host) || host == "gitlab.com" {
+        // A fixed GitLab authority on a non-default port
+        // names nothing, like every other fixed authority.
+        if url.non_default_port {
+            return None;
+        }
         return Some((host_with_port.to_string(), path));
     }
     let rest = host.strip_prefix("gitlab.")?;
@@ -213,12 +238,11 @@ fn valid_registry_component(component: &str, allow_tilde: bool) -> bool {
 /// name.
 fn parse_npm_name(url: &ParsedUrl) -> Option<String> {
     let path = url.path.as_str();
-    let host = url.host.as_str();
     // The npm hosts carry a path prefix after the host: the registry
     // host names the package directly, npmjs.com under `/package/`.
-    let rest = if host_matches(host, "registry.npmjs.org") {
+    let rest = if fixed_host_matches(url, "registry.npmjs.org") {
         path.strip_prefix('/')?
-    } else if host_matches(host, "npmjs.com") {
+    } else if fixed_host_matches(url, "npmjs.com") {
         path.strip_prefix("/package/")?
     } else {
         return None;
@@ -283,10 +307,9 @@ fn parse_npm_name(url: &ParsedUrl) -> Option<String> {
 /// form; the API form names the same registry, so it resolves too.)
 fn parse_crates_name(url: &ParsedUrl) -> Option<String> {
     let path = url.path.as_str();
-    let host = url.host.as_str();
-    let rest = if host_matches(host, "static.crates.io") {
+    let rest = if fixed_host_matches(url, "static.crates.io") {
         path.strip_prefix("/crates/")?
-    } else if host_matches(host, "crates.io") {
+    } else if fixed_host_matches(url, "crates.io") {
         path.strip_prefix("/api/v1/crates/")
             .or_else(|| path.strip_prefix("/crates/"))?
     } else {
@@ -308,11 +331,10 @@ fn parse_crates_name(url: &ParsedUrl) -> Option<String> {
 /// `pypi.org/project/`, `pypi.org/pypi/`, or `pypi.python.org/pypi/`.
 fn parse_pypi_name(url: &ParsedUrl) -> Option<String> {
     let path = url.path.as_str();
-    let host = url.host.as_str();
-    if !host_matches(host, "files.pythonhosted.org")
-        && !host_matches(host, "pythonhosted.org")
-        && !host_matches(host, "pypi.org")
-        && !host_matches(host, "pypi.python.org")
+    if !fixed_host_matches(url, "files.pythonhosted.org")
+        && !fixed_host_matches(url, "pythonhosted.org")
+        && !fixed_host_matches(url, "pypi.org")
+        && !fixed_host_matches(url, "pypi.python.org")
     {
         return None;
     }
@@ -744,6 +766,71 @@ mod tests {
                 project: "group/foo".to_string(),
             })
         );
+    }
+
+    #[test]
+    fn non_default_port_on_a_fixed_authority_names_nothing() {
+        // A fixed authority serves on its default port only:
+        // `github.com:8443` (and every registry / known
+        // GitLab host likewise) is a different authority
+        // than the one the checker would query, so it names
+        // nothing instead of borrowing the fixed identity.
+        for url in [
+            "https://github.com:8443/owner/repo",
+            "https://www.github.com:8443/owner/repo",
+            "https://codeload.github.com:8443/owner/repo/tar.gz/v1.0",
+            "github.com:8443/owner/repo",
+            "https://gitlab.com:8443/group/foo",
+            "https://www.gitlab.com:8443/group/foo",
+            "https://invent.kde.org:8443/group/foo",
+            "https://salsa.debian.org:8443/group/foo",
+            "https://registry.npmjs.org:8443/foo",
+            "https://npmjs.com:8443/package/foo",
+            "https://static.crates.io:8443/crates/foo/foo-1.0.crate",
+            "https://crates.io:8443/crates/foo",
+            "https://files.pythonhosted.org:8443/packages/source/f/foo/foo-1.0.tar.gz",
+            "https://pypi.org:8443/project/foo/",
+            "https://pypi.python.org:8443/pypi/foo/",
+            "https://pythonhosted.org:8443/packages/source/f/foo/foo-1.0.tar.gz",
+            "https://www.pypi.org:8443/project/foo/",
+            "https://www.crates.io:8443/crates/foo",
+        ] {
+            assert_eq!(parse_forge_url(url), None, "{url} must name nothing");
+        }
+        // The default port spelled out is the same authority,
+        // and a self-hosted GitLab keeps its explicit port.
+        assert_eq!(
+            parse_forge_url("https://gitlab.com:443/group/foo"),
+            Some(Forge::GitLab {
+                host: "gitlab.com".to_string(),
+                project: "group/foo".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_forge_url("https://registry.npmjs.org:443/foo"),
+            Some(Forge::Npm {
+                name: "foo".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_forge_url("https://www.gitlab.example.com:8443/group/foo"),
+            Some(Forge::GitLab {
+                host: "gitlab.example.com:8443".to_string(),
+                project: "group/foo".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn glued_if_guard_covers_source0() {
+        // The Source0 reader shares the preamble guard
+        // tracking: a source under `%if0...` is guarded, so
+        // standing alone it is unresolvable and beside an
+        // unguarded source it conflicts instead of winning.
+        let spec = "Name: foo\nVersion: 1.0\n%if0%{?fedora}\nSource0: https://github.com/owner/foo/archive/v1.0.tar.gz\n%endif\n";
+        assert_eq!(parse_spec_sources(spec).source0, None);
+        let spec = "%if0%{?fedora}\nSource0: https://example.com/b.tar.gz\n%elif0%{?suse}\nSource0: https://example.com/c.tar.gz\n%else\nSource0: https://example.com/a.tar.gz\n%endif\nSource0: https://example.com/a.tar.gz\n";
+        assert_eq!(parse_spec_sources(spec).source0, None);
     }
 
     #[test]
