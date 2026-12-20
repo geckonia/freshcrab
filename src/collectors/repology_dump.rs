@@ -365,9 +365,14 @@ struct Row {
 
 /// Unescape one COPY text-format field: `\N` is NULL, `\\`, `\t`,
 /// `\n`, `\r`, `\b`, `\f`, `\v` are the escapes pg_dump emits.
-fn unescape_copy_field(field: &str) -> Option<String> {
+/// A field with no escape borrows the line instead of allocating
+/// a copy of itself per row.
+fn unescape_copy_field(field: &str) -> Option<std::borrow::Cow<'_, str>> {
     if field == "\\N" {
         return None;
+    }
+    if !field.contains('\\') {
+        return Some(std::borrow::Cow::Borrowed(field));
     }
     let mut out = String::with_capacity(field.len());
     let mut chars = field.chars();
@@ -388,7 +393,7 @@ fn unescape_copy_field(field: &str) -> Option<String> {
             None => out.push('\\'),
         }
     }
-    Some(out)
+    Some(std::borrow::Cow::Owned(out))
 }
 
 /// Parse the `COPY public.packages (cols...) FROM stdin;` header.
@@ -473,10 +478,14 @@ fn parse_copy_row(line: &str, cols: &Columns) -> Result<Option<Row>, HttpError> 
     // Repo and effname trim like version, as on the API path:
     // a padded repo is the same source as its unpadded form,
     // and a padded effname aggregates with its project.
+    let owned_trimmed = |value: std::borrow::Cow<'_, str>| match value {
+        std::borrow::Cow::Owned(value) => crate::collectors::trim_owned(value),
+        std::borrow::Cow::Borrowed(value) => value.trim().to_string(),
+    };
     Ok(Some(Row {
-        repo: repo.trim().to_string(),
-        effname: effname.trim().to_string(),
-        version: version.trim().to_string(),
+        repo: owned_trimmed(repo),
+        effname: owned_trimmed(effname),
+        version: owned_trimmed(version),
         versionclass,
         shadow,
     }))
@@ -497,53 +506,56 @@ struct ProjectAgg {
 }
 
 impl ProjectAgg {
-    fn add(&mut self, repo: &str, version: &str, versionclass: i64) {
+    /// The row's owned repo/version move in: a storing row
+    /// keeps its strings instead of copying them and dropping
+    /// the originals.
+    fn add(&mut self, repo: String, version: String, versionclass: i64) {
         if versionclass == VERSIONCLASS_NEWEST {
             match &self.newest_best {
-                Some(best) => match rpmvercmp(version, best) {
+                Some(best) => match rpmvercmp(&version, best) {
                     Ordering::Greater => {
-                        self.newest_best = Some(version.to_string());
+                        self.newest_best = Some(version);
                         self.newest_repos.clear();
-                        self.newest_repos.insert(repo.to_string());
+                        self.newest_repos.insert(repo);
                     }
                     Ordering::Equal => {
                         // Only two distinct repos are ever
                         // needed to prove multi-source; storing
                         // more lets a hostile stream grow the
                         // set with distinct repo strings.
-                        if self.newest_repos.len() < 2 {
-                            self.newest_repos.insert(repo.to_string());
+                        if self.newest_repos.len() < 2 && !self.newest_repos.contains(&repo) {
+                            self.newest_repos.insert(repo);
                         }
                     }
                     Ordering::Less => {}
                 },
                 None => {
-                    self.newest_best = Some(version.to_string());
-                    self.newest_repos.insert(repo.to_string());
+                    self.newest_best = Some(version);
+                    self.newest_repos.insert(repo);
                 }
             }
         } else if RELEASE_CLASSES.contains(&versionclass) {
             let better = match &self.release_best {
-                Some(best) => rpmvercmp(version, best) == Ordering::Greater,
+                Some(best) => rpmvercmp(&version, best) == Ordering::Greater,
                 None => true,
             };
             if better {
-                self.release_best = Some(version.to_string());
+                self.release_best = Some(version);
             }
         }
     }
 
-    fn candidate(&self) -> Option<Candidate> {
-        if let Some(version) = &self.newest_best {
+    fn candidate(self) -> Option<Candidate> {
+        if let Some(version) = self.newest_best {
             return Some(Candidate {
                 collector: "repology",
-                version: version.clone(),
+                version,
                 multi_source: self.newest_repos.len() >= 2,
             });
         }
-        self.release_best.as_ref().map(|version| Candidate {
+        self.release_best.map(|version| Candidate {
             collector: "repology",
-            version: version.clone(),
+            version,
             multi_source: false,
         })
     }
@@ -638,11 +650,16 @@ fn scan_dump_bounded<R: std::io::BufRead>(
                     "repology dump project count exceeds the {max_projects}-project bound"
                 )));
             }
-            aggs.entry(row.effname.clone()).or_default().add(
-                &row.repo,
-                &row.version,
-                row.versionclass,
-            );
+            let Row {
+                repo,
+                effname,
+                version,
+                versionclass,
+                ..
+            } = row;
+            aggs.entry(effname)
+                .or_default()
+                .add(repo, version, versionclass);
         }
     }
     if columns.is_none() {
@@ -1264,10 +1281,22 @@ mod tests {
     #[test]
     fn unescape_copy_fields() {
         assert_eq!(unescape_copy_field("\\N"), None);
-        assert_eq!(unescape_copy_field("a\\tb"), Some("a\tb".to_string()));
-        assert_eq!(unescape_copy_field("a\\\\b"), Some("a\\b".to_string()));
-        assert_eq!(unescape_copy_field("a\\nb"), Some("a\nb".to_string()));
-        assert_eq!(unescape_copy_field("plain"), Some("plain".to_string()));
+        assert_eq!(
+            unescape_copy_field("a\\tb"),
+            Some(std::borrow::Cow::Owned("a\tb".to_string()))
+        );
+        assert_eq!(
+            unescape_copy_field("a\\\\b"),
+            Some(std::borrow::Cow::Owned("a\\b".to_string()))
+        );
+        assert_eq!(
+            unescape_copy_field("a\\nb"),
+            Some(std::borrow::Cow::Owned("a\nb".to_string()))
+        );
+        assert_eq!(
+            unescape_copy_field("plain"),
+            Some(std::borrow::Cow::Borrowed("plain"))
+        );
     }
 
     #[test]

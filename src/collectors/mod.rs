@@ -56,6 +56,19 @@ const QUERY_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'.')
     .remove(b'~');
 
+/// Trim an owned string in place, reusing its allocation:
+/// an unpadded value keeps the exact buffer it arrived in
+/// instead of paying a second allocation for an equal copy,
+/// and a padded one is drained/truncated in the same buffer.
+pub(crate) fn trim_owned(mut value: String) -> String {
+    let trimmed = value.trim();
+    let start = trimmed.as_ptr() as usize - value.as_ptr() as usize;
+    let end = start + trimmed.len();
+    value.drain(..start);
+    value.truncate(end - start);
+    value
+}
+
 pub mod anitya;
 pub mod crates;
 pub mod distrowatch;
@@ -546,6 +559,18 @@ mod tests {
             version: version.to_string(),
             multi_source,
         }
+    }
+
+    #[test]
+    fn trim_owned_reuses_the_allocation() {
+        let unpadded = String::from("debian");
+        let ptr = unpadded.as_ptr();
+        let trimmed = trim_owned(unpadded);
+        assert_eq!(trimmed, "debian");
+        assert_eq!(trimmed.as_ptr(), ptr, "unpadded value keeps its buffer");
+        assert_eq!(trim_owned(String::from("  tmux\t")), "tmux");
+        assert_eq!(trim_owned(String::from("   ")), "");
+        assert_eq!(trim_owned(String::new()), "");
     }
 
     #[test]

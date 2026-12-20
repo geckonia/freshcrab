@@ -95,9 +95,9 @@ pub fn parse_repology_response(body: &str) -> Result<Option<Candidate>, HttpErro
     // entering the collector is normalized once, and every
     // compare below reads the normalized value.
     for package in &mut packages {
-        package.repo = package.repo.trim().to_string();
-        package.version = package.version.trim().to_string();
-        package.status = package.status.trim().to_string();
+        package.repo = crate::collectors::trim_owned(std::mem::take(&mut package.repo));
+        package.version = crate::collectors::trim_owned(std::mem::take(&mut package.version));
+        package.status = crate::collectors::trim_owned(std::mem::take(&mut package.status));
     }
     if packages.is_empty() {
         return Ok(None);
@@ -154,9 +154,10 @@ pub fn parse_repology_response(body: &str) -> Result<Option<Candidate>, HttpErro
 fn max_version(packages: &[&RepologyPackage]) -> Option<String> {
     packages
         .iter()
-        .map(|p| p.version.clone())
+        .map(|p| p.version.as_str())
         .filter(|version| !version.is_empty())
         .max_by(|a, b| rpmvercmp(a, b))
+        .map(str::to_string)
 }
 
 /// The Repology API client: every request goes through the shared

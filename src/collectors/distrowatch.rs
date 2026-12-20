@@ -412,13 +412,15 @@ fn parse_versions(html: &str) -> Result<Versions, HttpError> {
     let mut saw_complete_row = false;
     let mut versions = Versions::new();
     for cells in sink.rows.into_inner() {
-        if let [name, version, ..] = cells.as_slice() {
+        if cells.len() >= 2 {
             saw_complete_row = true;
-            let version = version.trim();
+            let mut cells = cells.into_iter();
+            let name = cells.next().unwrap_or_default();
+            let version = crate::collectors::trim_owned(cells.next().unwrap_or_default());
             if !version.is_empty() {
                 versions
-                    .entry(name.trim().to_owned())
-                    .or_insert_with(|| version.to_owned());
+                    .entry(crate::collectors::trim_owned(name))
+                    .or_insert(version);
             }
         }
     }
