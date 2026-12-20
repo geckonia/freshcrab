@@ -2263,6 +2263,17 @@ impl<C: Collector> SourceProbe for CollectorProbe<C> {
 
     fn probe(&self, package: &str) -> SourceRead {
         match self.collector.latest_version(package) {
+            // The same collector-boundary sanity as the
+            // watcher path: an insane candidate is a garbage
+            // answer, not an answered source.
+            Ok(VersionOutcome::Found(candidate))
+                if !crate::collectors::sane_candidate_version(&candidate.version) =>
+            {
+                SourceRead::Lost(format!(
+                    "invalid {} response: candidate version is not sane",
+                    self.collector.name()
+                ))
+            }
             Ok(VersionOutcome::Found(_)) => SourceRead::Ok,
             Ok(VersionOutcome::NotFound) => SourceRead::NotFound,
             // Present but no stable release: the source answered, so
@@ -3736,6 +3747,31 @@ mod tests {
         fn probe(&self, _package: &str) -> SourceRead {
             self.read.clone()
         }
+    }
+
+    #[test]
+    fn collector_probe_reads_insane_candidate_as_lost() {
+        // The discovery probe discards the version, but an
+        // insane candidate is still a garbage answer: it
+        // must not mark the source answered/determined.
+        struct InsaneCollector;
+        impl Collector for InsaneCollector {
+            fn name(&self) -> &'static str {
+                "canned"
+            }
+            fn latest_version(
+                &self,
+                _package: &str,
+            ) -> Result<VersionOutcome, crate::http::HttpError> {
+                Ok(VersionOutcome::Found(crate::collectors::Candidate {
+                    collector: "canned",
+                    version: "1.0/foo".to_string(),
+                    multi_source: true,
+                }))
+            }
+        }
+        let probe = CollectorProbe::new(InsaneCollector);
+        assert!(matches!(probe.probe("foo"), SourceRead::Lost(_)));
     }
 
     #[test]
