@@ -105,7 +105,14 @@ header nav a, nav[aria-label="Dashboard"] a, #summary a {
 header nav a:hover, nav[aria-label="Dashboard"] a:hover, #summary a:hover {
   border-color: var(--line-strong);
 }
-[aria-current="page"], [aria-current="true"] {
+/* Named at the specificity of the nav/summary link rules
+   above, which a bare [aria-current] selector loses to:
+   border and underline must survive on the current link. */
+header nav a[aria-current="page"], header nav a[aria-current="true"],
+nav[aria-label="Dashboard"] a[aria-current="page"],
+nav[aria-label="Dashboard"] a[aria-current="true"],
+#summary a[aria-current="page"], #summary a[aria-current="true"],
+a[aria-current="page"], a[aria-current="true"] {
   color: var(--success); font-weight: 700;
   border-color: var(--success);
   text-decoration: underline; text-decoration-thickness: 3px;
@@ -153,8 +160,11 @@ summary {
 }
 summary:hover { color: var(--text); }
 dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 16px; }
-dt { font-weight: 650; }
-dd { margin: 0; color: var(--muted); white-space: pre-wrap; min-width: 0; }
+/* Explicit columns: a term with several descriptions (scope
+   override reasons) keeps them all in the description
+   column instead of auto-placing into the term column. */
+dt { grid-column: 1; font-weight: 650; }
+dd { grid-column: 2; margin: 0; color: var(--muted); white-space: pre-wrap; min-width: 0; }
 ul, ol { padding-left: 1.5rem; }
 li { margin: 4px 0; }
 .overflow-auto, [role="region"] { overflow-x: auto; max-width: 100%; }

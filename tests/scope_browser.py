@@ -148,6 +148,22 @@ def check(browser, daemon, url, overrides_url, repository_url):
         expect(
             reasons.locator("em, input, button, select, textarea, [contenteditable]")
         ).to_have_count(0)
+        # Unequal reason counts (foo: one, bar: three) must not
+        # shift columns: every term starts in the term column
+        # and every description in the description column.
+        boxes = page.evaluate(
+            """[...document.querySelectorAll('#reasons dt, #reasons dd')]
+               .map(el => [el.tagName, el.textContent,
+                           el.getBoundingClientRect().x])"""
+        )
+        assert [tag for tag, _, _ in boxes] == [
+            "DT", "DD", "DT", "DD", "DD", "DD",
+        ], boxes
+        term_x = boxes[0][2]
+        description_x = boxes[1][2]
+        assert description_x > term_x, boxes
+        for tag, _, x in boxes:
+            assert abs(x - (term_x if tag == "DT" else description_x)) < 1, boxes
         assert "secret" not in page.content()
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         page.goto(url.removesuffix("scope"))

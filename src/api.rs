@@ -10785,6 +10785,18 @@ mod tests {
         let html = spend::render(&panel, &page);
         assert!(html.contains("pkg24"));
         assert!(!html.contains("pkg23"));
+        // Both spend navs (period and pagination) get the flex
+        // layout and link spacing, and numeric cells align
+        // right on the cells themselves: the theme sheet sets
+        // th/td text-align, so table inheritance cannot do it.
+        assert!(html.contains("<nav aria-label=\"Spend pages\">"));
+        for rule in [
+            "nav[aria-label=\"Spend period\"], nav[aria-label=\"Spend pages\"]",
+            "nav[aria-label=\"Spend period\"] a, nav[aria-label=\"Spend pages\"] a",
+            "th, td { text-align: right;",
+        ] {
+            assert!(html.contains(rule), "spend sheet must carry {rule}");
+        }
         let detail = parse_query("package=foo&page=2");
         let json = serde_json::to_value(budget_response(&panel, &detail)).unwrap();
         assert_eq!(json["package_totals"]["month"][0]["cost_micros"], 26);

@@ -151,4 +151,36 @@ mod tests {
             "narrow tables must opt out of the wide min-width"
         );
     }
+
+    #[test]
+    fn definition_lists_and_current_links_keep_their_columns_and_style() {
+        // A term can carry several descriptions (the scope
+        // page's override reasons: one package, many reasons).
+        // Explicit column placement keeps every description in
+        // the description column and every term in the term
+        // column, whatever the counts per term.
+        assert!(
+            THEME_CSS.contains("dt { grid-column: 1;"),
+            "terms must be placed in the first grid column"
+        );
+        assert!(
+            THEME_CSS.contains("dd { grid-column: 2;"),
+            "descriptions must be placed in the second grid column"
+        );
+        // The Dashboard and summary link rules outrank a bare
+        // [aria-current] selector, so the current-link rule
+        // names those contexts (and the plain spend-period
+        // link) at matching-or-higher specificity.
+        for selector in [
+            "header nav a[aria-current=\"page\"]",
+            "nav[aria-label=\"Dashboard\"] a[aria-current=\"page\"]",
+            "#summary a[aria-current=\"true\"]",
+            "a[aria-current=\"true\"]",
+        ] {
+            assert!(
+                THEME_CSS.contains(selector),
+                "current-link rule must cover {selector}"
+            );
+        }
+    }
 }

@@ -1,13 +1,14 @@
 /* Spend-page components on the shared tokens (theme.css). */
-nav[aria-label="Spend period"] {
+nav[aria-label="Spend period"], nav[aria-label="Spend pages"] {
   display: flex; align-items: center; flex-wrap: wrap; gap: 16px;
 }
-nav[aria-label="Spend period"] a { padding-block: 10px; }
+nav[aria-label="Spend period"] a, nav[aria-label="Spend pages"] a { padding-block: 10px; }
 [role="region"] {
   background: var(--panel); border: 1px solid var(--line);
   border-radius: var(--radius-s);
 }
-table { text-align: right; }
-th, td { white-space: nowrap; }
+/* On the cells: the theme sheet sets th/td text-align,
+   which table inheritance cannot override. */
+th, td { text-align: right; white-space: nowrap; }
 th:first-child { text-align: left; min-width: 8rem; white-space: normal; }
 td:nth-last-child(5) { font-weight: 700; }
