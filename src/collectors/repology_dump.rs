@@ -154,7 +154,10 @@ fn copy_bounded<R: std::io::Read, W: std::io::Write>(
 ) -> Result<u64, CopyBoundedError> {
     let mut remaining = limit.saturating_add(1);
     let mut copied: u64 = 0;
-    let mut buf = [0u8; 64 * 1024];
+    // Heap-allocated: the copy sits deep in the collector
+    // call chain, and a 64 KiB stack array is a needless
+    // claim on the spawned-thread stack budget.
+    let mut buf = vec![0u8; 64 * 1024];
     while remaining > 0 {
         let want = remaining.min(buf.len() as u64) as usize;
         let read = match reader.read(&mut buf[..want]) {
@@ -523,7 +526,7 @@ impl ProjectAgg {
                         // needed to prove multi-source; storing
                         // more lets a hostile stream grow the
                         // set with distinct repo strings.
-                        if self.newest_repos.len() < 2 && !self.newest_repos.contains(&repo) {
+                        if self.newest_repos.len() < 2 {
                             self.newest_repos.insert(repo);
                         }
                     }
