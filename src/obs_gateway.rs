@@ -740,25 +740,30 @@ pub(crate) fn is_missing_gitea_arm(err: &GeectlError) -> bool {
 }
 
 /// What a scmsync URL's endpoint is: a well-formed endpoint,
-/// a bare path (no host at all), or a malformed explicit host.
-/// The three cases must stay distinct: a bare path names no
-/// endpoint and is read as-is, but a malformed host names an
-/// endpoint that cannot be spelled — collapsing it to "no
-/// endpoint" would let a caller read through a client the URL
-/// never named, and collapsing it to a kept-whole string would
-/// let it compare equal to the same garbage spelled in config.
-/// Callers fail closed on `Malformed`.
+/// a bare path (no host at all), or a malformed URL. The three
+/// cases must stay distinct: a bare path names no endpoint and
+/// is read as-is, but a malformed URL names an endpoint that
+/// cannot be spelled — collapsing it to "no endpoint" would
+/// let a caller read through a client the URL never named, and
+/// collapsing it to a kept-whole string would let it compare
+/// equal to the same garbage spelled in config. Callers fail
+/// closed on `Malformed`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ScmsyncEndpoint {
-    /// A well-formed endpoint: `scheme://host[:port]` for a
-    /// `scheme://` URL, or the bare host of a scp-like URL.
+    /// A well-formed endpoint, always spelled
+    /// `scheme://host:port` with the effective port: a
+    /// scmsync URL geectl accepts, or a client base URL.
     Named(String),
-    /// A bare OBS path (`devel:foo/foo`): no host, no endpoint.
+    /// A bare OBS path naming a valid owner/repo pair
+    /// (`devel:foo/foo`), or the empty string: no host, no
+    /// endpoint.
     BarePath,
-    /// An explicit host that is malformed: a bracket that never
-    /// closes, garbage after a closing bracket, an empty host,
-    /// an invalid port, or a `user@host` with no separator
-    /// colon.
+    /// A URL that names no usable endpoint: one geectl's
+    /// scmsync parse rejects (extra path segments, invalid
+    /// names, an ssh/scp form, a malformed authority), a
+    /// bare-shaped path that is not exactly two valid names,
+    /// or a base URL carrying a path or a malformed
+    /// authority.
     Malformed,
 }
 
@@ -833,22 +838,20 @@ fn strip_url_suffix(url: &str) -> &str {
 /// `Malformed`, never a kept-whole endpoint. The one local
 /// reading left is the client base URL (scheme plus authority,
 /// no owner/repo path for geectl to parse) and the bare OBS
-/// path, which names no endpoint at all.
+/// path, which names no endpoint at all — but only a bare
+/// path that names a valid owner/repo pair (see
+/// [`bare_scmsync_owner_repo`]): a bare-shaped string with
+/// extra segments or invalid names is `Malformed`, like the
+/// URL form geectl rejects. The empty string names no
+/// endpoint and stays `BarePath`.
 pub fn scmsync_endpoint(url: &str) -> ScmsyncEndpoint {
     let stripped = strip_url_suffix(url);
     if is_bare_obs_path(stripped) {
-        // A bare path never carries `@` or `[` before its
-        // first `/`: either one attempted an explicit host and
-        // failed — malformed, not a bare path. An OBS project
-        // name contains neither.
-        if stripped
-            .split('/')
-            .next()
-            .is_some_and(|head| head.contains('@') || head.contains('['))
-        {
-            return ScmsyncEndpoint::Malformed;
-        }
-        return ScmsyncEndpoint::BarePath;
+        return if stripped.is_empty() || bare_scmsync_owner_repo(stripped).is_some() {
+            ScmsyncEndpoint::BarePath
+        } else {
+            ScmsyncEndpoint::Malformed
+        };
     }
     if let Ok(parsed) = geectl::gitea::parse_scmsync_url(url) {
         let scheme = normalized_scheme(stripped);
@@ -986,8 +989,9 @@ fn split_host_port(hostport: &str) -> (&str, Option<&str>) {
 /// reading (extra segments taken as the last two, ssh/scp
 /// forms, invalid names) fails closed instead of naming a
 /// repo geectl would refuse. The bare OBS path
-/// (`devel:foo/foo`) stays local: geectl's parse requires a
-/// scheme, and the project name — colon included — is the
+/// (`devel:foo/foo`) stays local under the same discipline
+/// (see [`bare_scmsync_owner_repo`]): geectl's parse requires
+/// a scheme, and the project name — colon included — is the
 /// owner there. An unparsable URL fails the gate closed: the
 /// git leg cannot be resolved, so it is unknown, not absent.
 pub fn scmsync_owner_repo(url: &str) -> Option<(String, String)> {
@@ -996,18 +1000,50 @@ pub fn scmsync_owner_repo(url: &str) -> Option<(String, String)> {
         let parsed = geectl::gitea::parse_scmsync_url(url).ok()?;
         return Some((parsed.owner, parsed.repo));
     }
-    // Bare path: the last two segments, without a trailing
-    // `.git`. A colon in the repo segment is malformed — a
-    // package name never contains one — and fails closed; the
-    // colon lives in the owner (project) position only.
-    let path = stripped.strip_suffix(".git").unwrap_or(stripped);
+    bare_scmsync_owner_repo(stripped)
+}
+
+/// The owner/repo of a bare OBS path, under the URL form's
+/// discipline: exactly two segments (empty segments filter
+/// out, as geectl's parse filters them), a trailing `.git`
+/// stripped from the repo, and geectl's name rules — the
+/// owner may carry the project colon, the repo may not, and
+/// neither is `.` or `..`. Extra segments are never dropped
+/// to the last two, and an invalid name names no repo.
+fn bare_scmsync_owner_repo(path: &str) -> Option<(String, String)> {
     let mut segments = path.split('/').filter(|segment| !segment.is_empty());
-    let repo = segments.next_back()?;
-    let owner = segments.next_back()?;
-    if repo.contains(':') {
+    let owner = segments.next()?;
+    let repo = segments.next()?;
+    if segments.next().is_some() {
+        return None;
+    }
+    let repo = repo.strip_suffix(".git").unwrap_or(repo);
+    if !valid_scmsync_owner_name(owner) || !valid_scmsync_repo_name(repo) {
         return None;
     }
     Some((owner.to_string(), repo.to_string()))
+}
+
+/// Geectl's scmsync owner rule: alphanumerics plus `-_.:`,
+/// never `.` or `..` — the colon is the OBS project name.
+fn valid_scmsync_owner_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
+}
+
+/// Geectl's repo rule: alphanumerics plus `-_.`, never `.`
+/// or `..` — a package name carries no colon.
+fn valid_scmsync_repo_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
 /// True when `url` is a bare OBS path, not a git URL: no scheme,
@@ -1875,12 +1911,6 @@ mod tests {
         }
     }
 
-    /// A malformed explicit host is `Malformed`, never a bare
-    /// path and never a kept-whole endpoint, and yields no
-    /// owner/repo: no maintainership read can occur for it,
-    /// and no caller can silently skip the endpoint binding
-    /// the way a bare path legitimately does.
-
     #[test]
     fn scmsync_url_form_routes_through_geectl_parse() {
         // The URL form is geectl's parse, not a local weaker
@@ -1917,6 +1947,34 @@ mod tests {
             scmsync_endpoint("https://src.opensuse.org"),
             ScmsyncEndpoint::Named("https://src.opensuse.org:443".to_string())
         );
+    }
+
+    #[test]
+    fn bare_scmsync_requires_exactly_two_valid_names() {
+        // The bare path gets the URL form's discipline: exactly
+        // one owner and one repo, with geectl's name rules
+        // (owner may carry the project colon, repo may not).
+        // Extra segments are not silently dropped to the last
+        // two, and an invalid name names no repo.
+        assert_eq!(
+            scmsync_owner_repo("devel:foo/foo.git/"),
+            Some(("devel:foo".to_string(), "foo".to_string()))
+        );
+        for url in [
+            "extra/pool/foo",
+            "pool",
+            "pool/foo bar",
+            "pool bar/foo",
+            "../foo",
+            "pool/..",
+            "./foo",
+            "pool/.",
+            "pool/foo+bar",
+            "pool/.git",
+        ] {
+            assert_eq!(scmsync_owner_repo(url), None, "{url}");
+            assert_eq!(scmsync_endpoint(url), ScmsyncEndpoint::Malformed, "{url}");
+        }
     }
 
     #[test]

@@ -1294,10 +1294,9 @@ fn git_maintained_packages_for_group(
     // to: a scmsync URL on another endpoint would 404 here and read
     // as "no file" (abstain), silently dropping the git leg. A
     // URL naming no endpoint cannot be checked and is read as-is.
-    // A malformed endpoint is not a bare path: the group can carry
-    // coordinates (a `user@host` with no separator colon still
-    // parses them through the bare-path rule), so the endpoint is
-    // stored as the tri-state and refused here, before any read.
+    // A malformed endpoint is not a bare path: it is refused
+    // here, before any read, never read as-is the way a bare
+    // path legitimately is.
     // A named URL reads only through a client that proves the
     // same endpoint: an unprovable client endpoint defers the leg,
     // exactly like a proven mismatch -- the binding is proven,
@@ -1793,10 +1792,9 @@ fn resolve_git_repo_groups(
     let mut first_error: Option<String> = None;
     let mut unresolved_packages: Vec<String> = Vec::new();
     // The key carries the endpoint tri-state, not its collapsed
-    // string: a malformed endpoint and a bare path both stringify
-    // to "" but must never merge into one group — the malformed
-    // package's scope would otherwise be decided by a read the
-    // bare-path package's group performs as-is.
+    // string: a named endpoint and a bare path naming the same
+    // owner/repo must never merge into one group — each group's
+    // scope is decided by the read its own endpoint proves.
     let mut by_repo: BTreeMap<(crate::obs_gateway::ScmsyncEndpoint, String, String), GitRepoGroup> =
         BTreeMap::new();
     for package in packages {
@@ -2897,12 +2895,10 @@ mod tests {
         );
     }
 
-    /// A malformed endpoint and a bare path with the same
-    /// coordinates stay separate groups: the grouping key carries
-    /// the endpoint tri-state, so a `git@host/...` package (whose
-    /// coordinates still parse) never merges into the bare-path
-    /// package's group and gets its scope decided by a read its
-    /// URL never named.
+    /// A malformed URL names no coordinates geectl accepts, so
+    /// its package is unresolved instead of merging into the
+    /// bare-path package's group and getting its scope decided
+    /// by a read its URL never named.
     #[test]
     fn resolve_git_repo_groups_malformed_url_unresolved_bare_resolves() {
         use crate::http::FakeHttpClient;

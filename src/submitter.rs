@@ -3128,11 +3128,8 @@ fn forward_input_for_project(
     let mut git_package_maintainers = Vec::new();
     if let Some(url) = gateway.package_scmsync(devel_project, devel_package)? {
         // The endpoint binds before any coordinate is read: a
-        // malformed explicit host abstains here, so no
-        // maintainership read can occur for it — the coordinate
-        // parse alone cannot be trusted to fail first (a
-        // `user@host` with no separator colon still parses its
-        // coordinates through the bare-path rule). A bare path
+        // malformed endpoint abstains here, so no
+        // maintainership read can occur for it. A bare path
         // names no endpoint and is read as-is, like the hygiene
         // leg. The git leg reuses this gateway's Gitea instance:
         // a scmsync URL on another endpoint must not read that
