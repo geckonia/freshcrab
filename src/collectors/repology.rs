@@ -42,7 +42,7 @@ use crate::collectors::repology_dump::RepologyDump;
 use crate::collectors::repology_limiter::{DAILY_CAP, MIN_INTERVAL, RepologyLimiter};
 use crate::collectors::{Candidate, Collector, VersionOutcome, encode_path};
 use crate::http::{HttpClient, HttpError};
-use crate::version::rpmvercmp;
+use crate::version::{rpmvercmp, strip_version_prefix};
 use serde::Deserialize;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -90,13 +90,18 @@ pub fn parse_repology_response(body: &str) -> Result<Option<Candidate>, HttpErro
     // would fail equality against the trimmed best and drop a
     // distinct repo, a padded status would miss `newest`, and
     // the same repo padded and unpadded would count as two
-    // sources. Normalizing at every compare instead kept
-    // producing a new untrimmed compare each round; a field
-    // entering the collector is normalized once, and every
-    // compare below reads the normalized value.
+    // sources. A `v`/`V` tag prefix is the same class: `v2.0`
+    // in one repo and `2.0` in another name one release, and
+    // the raw compare reads them as different versions, so
+    // the two repos never counted as one best version.
+    // Normalizing at every compare instead kept producing a
+    // new unnormalized compare each round; a field entering
+    // the collector is normalized once, and every compare
+    // below reads the normalized value.
     for package in &mut packages {
         package.repo = crate::collectors::trim_owned(std::mem::take(&mut package.repo));
-        package.version = crate::collectors::trim_owned(std::mem::take(&mut package.version));
+        let version = crate::collectors::trim_owned(std::mem::take(&mut package.version));
+        package.version = strip_version_prefix(&version).to_string();
         package.status = crate::collectors::trim_owned(std::mem::take(&mut package.status));
     }
     if packages.is_empty() {
@@ -399,6 +404,24 @@ mod tests {
         let candidate = parse_repology_response(body).unwrap().unwrap();
         assert_eq!(candidate.version, "2.0");
         assert!(candidate.multi_source);
+    }
+
+    #[test]
+    fn v_prefixed_newest_versions_confirm_across_repos() {
+        // `v2.0` and `2.0` name the same release: the prefix is
+        // normalized at parse, so two repos spelling it
+        // differently still self-confirm at the plain version.
+        for prefixed in ["v2.0", "V2.0"] {
+            let body = format!(
+                r#"[
+                    {{"repo": "fedora_41", "version": "{prefixed}", "status": "newest"}},
+                    {{"repo": "debian_12", "version": "2.0", "status": "newest"}}
+                ]"#
+            );
+            let candidate = parse_repology_response(&body).unwrap().unwrap();
+            assert_eq!(candidate.version, "2.0", "{prefixed}");
+            assert!(candidate.multi_source, "{prefixed}");
+        }
     }
 
     #[test]
