@@ -1360,6 +1360,55 @@ pub fn is_loopback_only_mutation_path(path: &str) -> bool {
     ) || is_worker_control(path)
 }
 
+/// Every loopback-only route, any method: the scope page
+/// and scope reads beside the loopback-only mutations.
+/// The one route set the parser's deferred refusal, the
+/// UI auth guard and the UI proxy edge all name, so the
+/// naming cannot drift per route or per hop.
+pub fn is_loopback_only_route(path: &str) -> bool {
+    matches!(path, "/scope" | "/api/scope") || is_loopback_only_mutation_path(path)
+}
+
+/// The named loopback-only refusal for this peer and
+/// presented credential, or None when no loopback-only
+/// refusal names the cause. A presented credential is
+/// named only where it is not a legitimate sign-in: the
+/// daemon parse and the no-password UI
+/// (`browser_auth=false`) never accept one on these
+/// routes. Under browser password auth the header is the
+/// Basic sign-in, so it is never named as a credential
+/// to remove — a non-loopback peer gets the topology
+/// message, and a loopback peer keeps whatever original
+/// refusal (public Host, origin, protocol) deferred.
+fn loopback_only_message(
+    remote: Option<SocketAddr>,
+    authorization: Option<&str>,
+    browser_auth: bool,
+) -> Option<&'static str> {
+    if authorization.is_some() && !browser_auth {
+        Some(LOOPBACK_ONLY_CREDENTIAL_MESSAGE)
+    } else if !is_loopback_peer(remote) {
+        Some(LOOPBACK_ONLY_MESSAGE)
+    } else {
+        None
+    }
+}
+
+/// [`loopback_only_message`] for a route: None when the
+/// route is not loopback-only at all. The one decision
+/// the parser's deferred refusal and the UI auth guard
+/// share.
+pub fn loopback_only_refusal_message(
+    path: &str,
+    remote: Option<SocketAddr>,
+    authorization: Option<&str>,
+    browser_auth: bool,
+) -> Option<&'static str> {
+    is_loopback_only_route(path)
+        .then(|| loopback_only_message(remote, authorization, browser_auth))
+        .flatten()
+}
+
 /// Parse the request line and the headers of one head (including
 /// its trailing blank line): the method, the target, the
 /// Content-Length (0 when absent), and the `Content-Type` header
@@ -1450,7 +1499,7 @@ fn parse_head(
     // the method or the Host cannot cure that refusal.
     let scope_path = scope::handles(path);
     let update_check_path = path == update_check::PATH;
-    let loopback_only_route = scope_read || scope_path || update_check_path || worker_control;
+    let loopback_only_route = is_loopback_only_route(path);
     // UI sign-in/logout POSTs under browser password auth:
     // state-changing (session mint, cookie clear) with no
     // CSRF token on the Basic exchange or logout, so they
@@ -1683,19 +1732,10 @@ fn parse_head(
         // combined failure names that refusal instead. The
         // loopback, credential-free request keeps the
         // original refusal unchanged.
-        if loopback_only_route {
-            if authorization.is_some() {
-                return Err(ParseError::Forbidden(
-                    LOOPBACK_ONLY_CREDENTIAL_MESSAGE,
-                    Some(target.to_string()),
-                ));
-            }
-            if !is_loopback_peer(peer) {
-                return Err(ParseError::Forbidden(
-                    LOOPBACK_ONLY_MESSAGE,
-                    Some(target.to_string()),
-                ));
-            }
+        if let Some(message) =
+            loopback_only_refusal_message(path, peer, authorization.as_deref(), browser_auth)
+        {
+            return Err(ParseError::Forbidden(message, Some(target.to_string())));
         }
         if matches!(
             &refusal,
@@ -2007,13 +2047,11 @@ impl Response {
         remote: Option<SocketAddr>,
         authorization: Option<&str>,
     ) -> Option<Self> {
-        if authorization.is_some() {
-            Some(Self::loopback_only_credential_forbidden())
-        } else if !is_loopback_peer(remote) {
-            Some(Self::loopback_only_forbidden())
-        } else {
-            None
-        }
+        // The daemon handlers and the UI proxy edge: no
+        // browser sign-in reaches here, so a presented
+        // credential is named, as before.
+        loopback_only_message(remote, authorization, false)
+            .map(|message| Self::forbidden_message(true, message))
     }
 
     /// A 500 for a mutation the server could not store: the
@@ -10794,6 +10832,22 @@ mod tests {
             "/api/scope",
         ] {
             assert!(!is_loopback_only_mutation_path(path), "{path}");
+        }
+        // The route set adds the scope page and scope read
+        // to the mutations; nothing else is loopback-only.
+        for path in [
+            "/scope",
+            "/api/scope",
+            "/api/scope/preview",
+            "/api/scope/apply",
+            "/api/update-check",
+            "/api/item/cancel",
+            "/api/item/retry",
+        ] {
+            assert!(is_loopback_only_route(path), "{path}");
+        }
+        for path in ["/", "/api/priority", "/api/decide", "/api/review-decide"] {
+            assert!(!is_loopback_only_route(path), "{path}");
         }
     }
 
