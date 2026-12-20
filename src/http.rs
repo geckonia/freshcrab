@@ -283,17 +283,16 @@ fn map_body_read_error(e: ureq::Error) -> HttpError {
 /// error page stall the poll.
 const RATE_LIMIT_BODY_CAP: u64 = 65536;
 
-/// Whether a 403 response carries a rate-limit signal: a
-/// `Retry-After` header, an `X-RateLimit-Remaining: 0` header, or
-/// a body whose error message names the rate limit. GitHub
-/// answers a secondary rate limit — and an exhausted primary
-/// quota — with 403, not 429, so the status alone cannot tell a
-/// throttled token from a rejected one. The body is read capped;
-/// the check keys on the signal, never on the error text beyond
-/// the fixed "rate limit" phrase in the error's own message:
-/// incidental help text elsewhere in the body must not read as
-/// a throttle, so only a confirmed throttle stops enrichment
-/// globally.
+/// Whether a 403 response carries a rate-limit signal (see
+/// `rate_limit_header_signal` and `rate_limit_body_signal`).
+/// GitHub answers a secondary rate limit — and an exhausted
+/// primary quota — with 403, not 429, so the status alone
+/// cannot tell a throttled token from a rejected one. The body
+/// is read capped; the check keys on the signal, never on the
+/// error text beyond the fixed "rate limit" phrase in the
+/// error's own message: incidental help text elsewhere in the
+/// body must not read as a throttle, so only a confirmed
+/// throttle stops enrichment globally.
 /// The error's own `message` from a JSON error body, which may
 /// be cut short by the read cap: the strict parse first, so a
 /// well-formed body reads exactly its top-level message; on a
@@ -452,6 +451,11 @@ fn error_message_from_prefix(body: &str) -> Option<String> {
     let chars: Vec<char> = body.chars().collect();
     let mut i = 0;
     let mut depth = 0usize;
+    // Duplicate top-level keys keep the last value, like the
+    // strict parse above: the verdict must not depend on
+    // whether the cap cut the body. A last duplicate whose
+    // value is not a string therefore clears the message.
+    let mut message: Option<String> = None;
     while i < chars.len() {
         match chars[i] {
             '{' | '[' => {
@@ -475,11 +479,16 @@ fn error_message_from_prefix(body: &str) -> Option<String> {
                             j += 1;
                         }
                         if j < chars.len() && chars[j] == '"' {
-                            let (message, _, _) = read_prefix_string(&chars, j);
-                            return Some(message);
+                            let (value, after, _) = read_prefix_string(&chars, j);
+                            message = Some(value);
+                            i = after;
+                            continue;
                         }
-                        // A non-string value is not a message:
-                        // keep scanning from the value.
+                        // A non-string value is not a message,
+                        // and as the last duplicate it clears
+                        // any earlier one: keep scanning from
+                        // the value for a later duplicate.
+                        message = None;
                         i = j;
                         continue;
                     }
@@ -491,18 +500,69 @@ fn error_message_from_prefix(body: &str) -> Option<String> {
             }
         }
     }
-    None
+    message
+}
+
+/// True when a `Retry-After` value is well-formed: delay
+/// seconds (a non-negative integer) or an HTTP-date. Anything
+/// else — empty, signed, prose — is not a signal at all.
+fn valid_retry_after(value: &str) -> bool {
+    let value = value.trim();
+    (!value.is_empty()
+        && value.bytes().all(|byte| byte.is_ascii_digit())
+        && value.parse::<u64>().is_ok())
+        || time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc2822)
+            .is_ok()
+}
+
+/// The header half of the 403 rate-limit signal, over
+/// `(name, value)` pairs in arrival order (the first
+/// occurrence of each name decides, like `HeaderMap::get`):
+/// an exhausted `X-RateLimit-Remaining: 0`, or a valid
+/// `Retry-After` corroborated by the rate-limit header family
+/// (a numeric `X-RateLimit-Remaining`, quota remaining or
+/// not — GitHub's secondary limit). A bare `Retry-After`
+/// never suffices: WAFs and maintenance pages send it on
+/// plain 403s for every forge, and reading it as a throttle
+/// would downgrade a loud forbidden to a quiet skip.
+fn rate_limit_header_signal<'a>(headers: impl Iterator<Item = (&'a str, &'a str)>) -> bool {
+    let mut retry_after: Option<&str> = None;
+    let mut remaining: Option<&str> = None;
+    for (name, value) in headers {
+        if retry_after.is_none() && name.eq_ignore_ascii_case("retry-after") {
+            retry_after = Some(value);
+        } else if remaining.is_none() && name.eq_ignore_ascii_case("x-ratelimit-remaining") {
+            remaining = Some(value);
+        }
+    }
+    let remaining = remaining.and_then(|value| value.trim().parse::<u64>().ok());
+    remaining == Some(0) || (remaining.is_some() && retry_after.is_some_and(valid_retry_after))
+}
+
+/// The body half of the signal: the error's own top-level
+/// `message` names the rate limit (see `error_body_message`).
+fn rate_limit_body_signal(body: &str) -> bool {
+    error_body_message(body).is_some_and(|message| message.to_lowercase().contains("rate limit"))
+}
+
+/// Whether a credentialed 403 is a rate limit: the header
+/// signal, or a body whose error message names the limit.
+/// One rule for the real client and the fake, so a canned 403
+/// reads the way production reads the same answer.
+fn credentialed_403_is_rate_limited<'a>(
+    headers: impl Iterator<Item = (&'a str, &'a str)>,
+    body: &str,
+) -> bool {
+    rate_limit_header_signal(headers) || rate_limit_body_signal(body)
 }
 
 fn response_is_rate_limited(resp: &mut ureq::http::Response<ureq::Body>) -> bool {
-    let signalled = {
-        let headers = resp.headers();
-        headers.contains_key("retry-after")
-            || headers
-                .get("x-ratelimit-remaining")
-                .is_some_and(|value| value.as_bytes() == b"0")
-    };
-    if signalled {
+    let header_signal = rate_limit_header_signal(
+        resp.headers()
+            .iter()
+            .filter_map(|(name, value)| value.to_str().ok().map(|value| (name.as_str(), value))),
+    );
+    if header_signal {
         return true;
     }
     use std::io::Read as _;
@@ -524,7 +584,7 @@ fn response_is_rate_limited(resp: &mut ureq::http::Response<ureq::Body>) -> bool
     // throttle. A body cut by the cap is not well-formed JSON,
     // so a strict parse would miss a message the cap did
     // deliver: the message is read out of the prefix instead.
-    error_body_message(&body).is_some_and(|message| message.to_lowercase().contains("rate limit"))
+    rate_limit_body_signal(&body)
 }
 
 /// Map a credentialed error response to [`HttpError`]: the status
@@ -1243,6 +1303,14 @@ pub struct FakeHttpClient {
     /// changes.
     stream_identities: HashMap<String, String>,
     post_responses: HashMap<String, (u16, String)>,
+    /// Response headers for canned GETs, by URL: the fake's
+    /// model of a header-carrying answer (a GitHub 403
+    /// throttle), so the credentialed 403 mapping reads the
+    /// same signal production reads.
+    response_headers: HashMap<String, Vec<(String, String)>>,
+    /// Response headers for canned POSTs, by URL, like
+    /// `response_headers` for the POST path.
+    post_response_headers: HashMap<String, Vec<(String, String)>>,
     put_responses: HashMap<String, (u16, String)>,
     delete_responses: HashMap<String, (u16, String)>,
     /// URLs whose header read fails as non-UTF-8: the fake's model
@@ -1296,6 +1364,27 @@ impl FakeHttpClient {
         self.responses
             .insert(url.to_string(), (status, body.to_string()));
         self
+    }
+
+    /// Add a canned GET response with response headers: a 403
+    /// carrying the GitHub throttle headers reads rate-limited
+    /// on a credentialed call, exactly as production maps it;
+    /// a bare `Retry-After` stays forbidden.
+    pub fn with_status_headers(
+        mut self,
+        url: &str,
+        status: u16,
+        headers: &[(&str, &str)],
+        body: &str,
+    ) -> Self {
+        self.response_headers.insert(
+            url.to_string(),
+            headers
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect(),
+        );
+        self.with_status(url, status, body)
     }
 
     /// Add a canned byte response for `get_stream` to `url`: the
@@ -1448,6 +1537,7 @@ impl FakeHttpClient {
             .push((url.to_string(), body.to_string()));
         canned(
             &self.post_responses,
+            Some(&self.post_response_headers),
             url,
             "no canned POST response",
             credentialed,
@@ -1464,6 +1554,25 @@ impl FakeHttpClient {
         self.post_responses
             .insert(url.to_string(), (status, body.to_string()));
         self
+    }
+
+    /// Add a canned POST response with response headers, like
+    /// `with_status_headers` for the POST path.
+    pub fn with_post_status_headers(
+        mut self,
+        url: &str,
+        status: u16,
+        headers: &[(&str, &str)],
+        body: &str,
+    ) -> Self {
+        self.post_response_headers.insert(
+            url.to_string(),
+            headers
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect(),
+        );
+        self.with_post_status(url, status, body)
     }
 
     /// Add a canned response for a PUT to `url`.
@@ -1534,7 +1643,13 @@ impl FakeHttpClient {
         self.authed_gets.lock().unwrap().push(url.to_string());
         self.check_header_required(url, None)?;
         self.check_bearer_required(url, None, true)?;
-        canned(&self.responses, url, "no canned response", true)
+        canned(
+            &self.responses,
+            Some(&self.response_headers),
+            url,
+            "no canned response",
+            true,
+        )
     }
 
     /// The URLs fetched with Basic or Signature auth, in order.
@@ -1644,6 +1759,7 @@ fn geectl_credentialed(
 #[cfg(any(test, feature = "test-support"))]
 fn canned(
     responses: &HashMap<String, (u16, String)>,
+    headers: Option<&HashMap<String, Vec<(String, String)>>>,
     url: &str,
     missing: &str,
     auth: bool,
@@ -1659,9 +1775,30 @@ fn canned(
         401 if auth => Err(HttpError::AuthRejected(format!(
             "http status: {status} for {url}"
         ))),
-        403 if auth => Err(HttpError::Forbidden(format!(
-            "http status: {status} for {url}"
-        ))),
+        403 if auth => {
+            // The credentialed 403 mapping is production's: a
+            // corroborated throttle signal (headers or the
+            // error message) reads rate-limited, a bare
+            // Retry-After or a plain denial reads forbidden.
+            let canned_headers: &[(String, String)] = headers
+                .and_then(|headers| headers.get(url))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if credentialed_403_is_rate_limited(
+                canned_headers
+                    .iter()
+                    .map(|(name, value)| (name.as_str(), value.as_str())),
+                body,
+            ) {
+                Err(HttpError::RateLimited(format!(
+                    "http status: {status} (rate limited) for {url}"
+                )))
+            } else {
+                Err(HttpError::Forbidden(format!(
+                    "http status: {status} for {url}"
+                )))
+            }
+        }
         404 => Err(HttpError::NotFound(format!(
             "http status: {status} for {url}"
         ))),
@@ -1742,7 +1879,13 @@ impl HttpClient for FakeHttpClient {
         self.gets.lock().unwrap().push(url.to_string());
         self.check_header_required(url, None)?;
         self.check_bearer_required(url, None, false)?;
-        canned(&self.responses, url, "no canned response", false)
+        canned(
+            &self.responses,
+            Some(&self.response_headers),
+            url,
+            "no canned response",
+            false,
+        )
     }
 
     fn get_keyed(&self, url: &str) -> Result<String, HttpError> {
@@ -1750,7 +1893,13 @@ impl HttpClient for FakeHttpClient {
         self.gets.lock().unwrap().push(url.to_string());
         self.check_header_required(url, None)?;
         self.check_bearer_required(url, None, true)?;
-        canned(&self.responses, url, "no canned response", true)
+        canned(
+            &self.responses,
+            Some(&self.response_headers),
+            url,
+            "no canned response",
+            true,
+        )
     }
 
     fn get_stream(&self, url: &str, range_from: Option<u64>) -> Result<StreamedGet, HttpError> {
@@ -1819,7 +1968,13 @@ impl HttpClient for FakeHttpClient {
         self.bearer_gets.lock().unwrap().push(url.to_string());
         self.check_header_required(url, None)?;
         self.check_bearer_required(url, Some(token), true)?;
-        canned(&self.responses, url, "no canned response", true)
+        canned(
+            &self.responses,
+            Some(&self.response_headers),
+            url,
+            "no canned response",
+            true,
+        )
     }
 
     fn get_header(&self, url: &str, name: &str, value: &str) -> Result<String, HttpError> {
@@ -1833,7 +1988,13 @@ impl HttpClient for FakeHttpClient {
             .push((url.to_string(), name.to_string()));
         self.check_header_required(url, Some((name, value)))?;
         self.check_bearer_required(url, None, true)?;
-        canned(&self.responses, url, "no canned response", true)
+        canned(
+            &self.responses,
+            Some(&self.response_headers),
+            url,
+            "no canned response",
+            true,
+        )
     }
 
     fn post(&self, url: &str, body: &str, auth: Option<(&str, &str)>) -> Result<String, HttpError> {
@@ -2049,6 +2210,7 @@ impl geectl::http::HttpClient for FakeHttpClient {
             .push((url.to_string(), body.to_string()));
         canned(
             &self.put_responses,
+            None,
             url,
             "no canned put response",
             credentialed,
@@ -2077,6 +2239,7 @@ impl geectl::http::HttpClient for FakeHttpClient {
         self.deletes.lock().unwrap().push(url.to_string());
         canned(
             &self.delete_responses,
+            None,
             url,
             "no canned delete response",
             credentialed,
@@ -4123,9 +4286,9 @@ mod tests {
         // GitHub answers a secondary rate limit — and an exhausted
         // primary quota — with 403, not 429. A 403 that carries a
         // rate-limit signal is a throttle, never an auth rejection:
-        // the poll retries it instead of aborting. The signal is a
-        // `Retry-After` header, an `X-RateLimit-Remaining: 0`
-        // header, or a body naming the rate limit.
+        // the poll retries it instead of aborting. The signal is
+        // an `X-RateLimit-Remaining: 0` header, a corroborated
+        // `Retry-After`, or a body naming the rate limit.
         scripted_gets(
             &[
                 "403 Forbidden\r\nRetry-After: 60\r\n\r\n{\"message\": \"You have exceeded a secondary rate limit. Please wait a few minutes before you try again.\"}",
@@ -4140,6 +4303,129 @@ mod tests {
                 }
             },
         );
+    }
+
+    #[test]
+    fn credentialed_get_maps_retry_after_only_403_to_forbidden() {
+        // A bare Retry-After is not a throttle signal: WAFs and
+        // maintenance pages send it on plain 403s for every
+        // forge, and reading it as a rate limit would downgrade
+        // a loud forbidden to a quiet skip. GitHub's throttle
+        // corroborates it — a rate-limit message or the
+        // X-RateLimit-Remaining header family.
+        scripted_gets(
+            &[
+                "403 Forbidden\r\nRetry-After: 60\r\n\r\n{\"message\": \"Resource not accessible by integration\"}",
+                "403 Forbidden\r\nRetry-After: soon\r\nX-RateLimit-Remaining: 5\r\n\r\n{\"message\": \"Forbidden\"}",
+                "403 Forbidden\r\nRetry-After: -5\r\nX-RateLimit-Remaining: 5\r\n\r\n{\"message\": \"Forbidden\"}",
+            ],
+            |client, url| {
+                for _ in 0..3 {
+                    let err = client.get_bearer(url, "token").unwrap_err();
+                    assert!(err.is_forbidden(), "{err:?}");
+                    assert!(!err.is_rate_limited(), "{err:?}");
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn credentialed_get_maps_corroborated_retry_after_403_to_rate_limited() {
+        // GitHub's secondary limit: a valid Retry-After (delay
+        // seconds or an HTTP-date) alongside the rate-limit
+        // header family, even when the message does not name
+        // the limit and quota remains.
+        scripted_gets(
+            &[
+                "403 Forbidden\r\nRetry-After: 60\r\nX-RateLimit-Remaining: 5\r\n\r\n{\"message\": \"Forbidden\"}",
+                "403 Forbidden\r\nRetry-After: Wed, 21 Oct 2015 07:28:00 GMT\r\nX-RateLimit-Remaining: 5\r\n\r\n{\"message\": \"Forbidden\"}",
+            ],
+            |client, url| {
+                for _ in 0..2 {
+                    let err = client.get_bearer(url, "token").unwrap_err();
+                    assert!(err.is_rate_limited(), "{err:?}");
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn error_body_message_duplicate_keys_last_wins_in_prefix_and_strict() {
+        // Duplicate top-level message keys: the strict parse
+        // keeps the last, so the truncated-prefix recovery must
+        // too — otherwise the same body reads as a throttle or
+        // not depending on whether the cap cut it.
+        assert_eq!(
+            error_body_message(r#"{"message": "Forbidden", "message": "API rate limit exceeded"}"#),
+            Some("API rate limit exceeded".to_string())
+        );
+        assert_eq!(
+            error_body_message(
+                r#"{"message": "Forbidden", "message": "API rate limit exceeded", "pad": ""#
+            ),
+            Some("API rate limit exceeded".to_string())
+        );
+        assert_eq!(
+            error_body_message(
+                r#"{"message": "API rate limit exceeded", "message": "Forbidden", "pad": ""#
+            ),
+            Some("Forbidden".to_string())
+        );
+        // A last duplicate that is not a string has no message,
+        // like the strict parse.
+        assert_eq!(
+            error_body_message(
+                r#"{"message": "API rate limit exceeded", "message": {"text": "x"}, "pad": ""#
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn fake_credentialed_403_with_rate_limit_message_is_rate_limited() {
+        // The fake mirrors the real credentialed mapper: a
+        // canned 403 whose message names the rate limit is a
+        // throttle there too, so a source test can can the
+        // GitHub shape instead of only a plain forbidden.
+        let http = FakeHttpClient::new().with_status(
+            "https://example.invalid/limited",
+            403,
+            r#"{"message": "API rate limit exceeded"}"#,
+        );
+        let err = http
+            .get_bearer("https://example.invalid/limited", "token")
+            .unwrap_err();
+        assert!(err.is_rate_limited(), "{err:?}");
+    }
+
+    #[test]
+    fn fake_credentialed_403_header_signal_matches_production() {
+        // The fake cans response headers, so the header half
+        // of the throttle signal is testable without a socket:
+        // corroborated Retry-After reads rate-limited, a bare
+        // Retry-After reads forbidden — production's verdicts.
+        let http = FakeHttpClient::new()
+            .with_status_headers(
+                "https://example.invalid/throttled",
+                403,
+                &[("Retry-After", "60"), ("X-RateLimit-Remaining", "5")],
+                r#"{"message": "Forbidden"}"#,
+            )
+            .with_status_headers(
+                "https://example.invalid/denied",
+                403,
+                &[("Retry-After", "60")],
+                r#"{"message": "Forbidden"}"#,
+            );
+        let err = http
+            .get_bearer("https://example.invalid/throttled", "token")
+            .unwrap_err();
+        assert!(err.is_rate_limited(), "{err:?}");
+        let err = http
+            .get_bearer("https://example.invalid/denied", "token")
+            .unwrap_err();
+        assert!(err.is_forbidden(), "{err:?}");
+        assert!(!err.is_rate_limited(), "{err:?}");
     }
 
     #[test]
@@ -4320,7 +4606,7 @@ mod tests {
             stream.read_exact(&mut body).unwrap();
             stream
                 .write_all(
-                    b"HTTP/1.1 403 Forbidden\r\nRetry-After: 60\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    b"HTTP/1.1 403 Forbidden\r\nRetry-After: 60\r\nX-RateLimit-Remaining: 5\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 )
                 .unwrap();
             stream.flush().unwrap();
