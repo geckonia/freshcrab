@@ -679,14 +679,23 @@ pub(super) fn handle(
     queue: &Mutex<Queue>,
     remote: Option<SocketAddr>,
     replaced: &mut bool,
+    scope_protocol: bool,
 ) -> Response {
     let path = Path::new(path);
     // Scope is loopback-only: no bearer token opens it, and a
     // presented header fails closed rather than being
-    // laundered by a loopback proxy hop.
+    // laundered by a loopback proxy hop. Topology and
+    // credential refusals outrank the protocol-header
+    // advice, which cannot fix either.
     if let Some(refusal) = Response::loopback_only_refusal(remote, request.authorization.as_deref())
     {
         return refusal;
+    }
+    // A legacy UI proxy forwards JSON from a loopback peer
+    // but cannot send the protocol header: name the
+    // upgrade, not the topology rule already satisfied.
+    if request.method == "POST" && !scope_protocol {
+        return Response::forbidden_message(true, SCOPE_PROTOCOL_MESSAGE);
     }
     if request.path == "/api/scope" {
         if request.method != "GET" {

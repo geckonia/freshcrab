@@ -166,6 +166,37 @@ def check(browser, daemon, url, overrides_url, repository_url):
             assert abs(x - (term_x if tag == "DT" else description_x)) < 1, boxes
         assert "secret" not in page.content()
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        # An unbroken package name wraps inside a bounded
+        # term column instead of pushing the description
+        # out of the viewport, and the generic input
+        # padding does not shrink the 20px checkbox.
+        geometry = page.evaluate(
+            """() => {
+              const dl = document.createElement("dl");
+              dl.innerHTML =
+                "<dt>" + "x".repeat(80) + "</dt>" +
+                "<dd>" + "y".repeat(80) + "</dd>";
+              document.querySelector("#overrides").append(dl);
+              const term = dl.querySelector("dt").getBoundingClientRect();
+              const desc = dl.querySelector("dd").getBoundingClientRect();
+              const result = {
+                termRight: term.right,
+                descLeft: desc.left,
+                descRight: desc.right,
+                innerWidth,
+                scrollWidth: document.documentElement.scrollWidth,
+                padding: getComputedStyle(
+                  document.querySelector("#expand")
+                ).padding,
+              };
+              dl.remove();
+              return result;
+            }"""
+        )
+        assert geometry["descLeft"] >= geometry["termRight"] - 1, geometry
+        assert geometry["descRight"] <= geometry["innerWidth"] + 1, geometry
+        assert geometry["scrollWidth"] <= geometry["innerWidth"], geometry
+        assert geometry["padding"] == "0px", geometry
         page.goto(url.removesuffix("scope"))
         page.get_by_role("link", name="Updater Scope").click()
         expect(page.locator("#mode")).to_have_text("Explicit list")

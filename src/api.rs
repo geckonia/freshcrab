@@ -853,12 +853,14 @@ impl std::fmt::Debug for HttpRequest {
 /// line, a bad header, a non-UTF-8 head), oversized (past the
 /// caps), or incomplete (EOF or timeout). Keep the target when
 /// known so the listener can audit refusals and return JSON for `/api/*`.
-/// `Forbidden` is an update-check parse refusal (cross-origin
-/// or a bad protocol header) and carries the named 403 body
-/// both hops answer with, never a bare "forbidden".
+/// `Forbidden` is a named parse refusal (a bad protocol
+/// header, a cross-origin update check, or the loopback-only
+/// topology/credential refusal that outranks both) and
+/// carries the named 403 body both hops answer with, never
+/// a bare "forbidden", plus the target for the audit lines.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ParseError {
-    Forbidden(&'static str),
+    Forbidden(&'static str, Option<String>),
     Malformed(Option<String>),
     Oversized(Option<String>),
     Incomplete(Option<String>),
@@ -960,7 +962,11 @@ pub fn read_request<R: Read>(
     peer: Option<SocketAddr>,
 ) -> Result<HttpRequest, ParseError> {
     let result = read_request_at(reader, deadline, false, peer).map(|(request, _)| request);
-    if let Err(ParseError::Malformed(Some(target)) | ParseError::Oversized(Some(target))) = &result
+    if let Err(
+        ParseError::Malformed(Some(target))
+        | ParseError::Oversized(Some(target))
+        | ParseError::Forbidden(_, Some(target)),
+    ) = &result
         && let Some(path) = target
             .split('?')
             .next()
@@ -1238,6 +1244,14 @@ fn parse_head(
     let read = matches!(method, "GET" | "HEAD");
     let gated = mutation || worker_control || read || scope_post;
     let mut protocol = None;
+    // A loopback-only POST refusal that must wait until the
+    // whole head is read: the topology/credential refusal
+    // outranks protocol and cross-origin advice, and the
+    // credential may arrive after the offending header.
+    // The first such refusal wins; a later genuinely
+    // malformed header still answers 400.
+    let loopback_only_post = scope_post || update_check || (worker_control && method == "POST");
+    let mut deferred: Option<ParseError> = None;
     let mut authorization: Option<String> = None;
     let (mut host, mut origin, mut site) = (None, None, None);
     for line in lines {
@@ -1254,8 +1268,9 @@ fn parse_head(
         if scope_post
             && name.eq_ignore_ascii_case("x-freshcrab-scope")
             && scope_protocol.replace(value.trim()).is_some()
+            && deferred.is_none()
         {
-            return Err(ParseError::Malformed(Some(target.to_string())));
+            deferred = Some(ParseError::Malformed(Some(target.to_string())));
         }
         if name.eq_ignore_ascii_case("content-length") {
             if content_length.is_some() {
@@ -1281,9 +1296,15 @@ fn parse_head(
             authorization = Some(value.trim().to_string());
         } else if update_check && name.eq_ignore_ascii_case("Freshcrab-Update-Check") {
             if update_check_v1 || value.trim_matches([' ', '\t']) != "v1" {
-                return Err(ParseError::Forbidden(UPDATE_CHECK_PROTOCOL_MESSAGE));
+                if deferred.is_none() {
+                    deferred = Some(ParseError::Forbidden(
+                        UPDATE_CHECK_PROTOCOL_MESSAGE,
+                        Some(target.to_string()),
+                    ));
+                }
+            } else {
+                update_check_v1 = true;
             }
-            update_check_v1 = true;
         } else if gated {
             let slot = if name.eq_ignore_ascii_case("host") {
                 &mut host
@@ -1300,10 +1321,19 @@ fn parse_head(
             };
             if slot.replace(value.trim()).is_some() {
                 if update_check {
-                    eprintln!("refused cross-origin update check");
-                    return Err(ParseError::Forbidden(CROSS_ORIGIN_UPDATE_CHECK_MESSAGE));
+                    if deferred.is_none() {
+                        deferred = Some(ParseError::Forbidden(
+                            CROSS_ORIGIN_UPDATE_CHECK_MESSAGE,
+                            Some(target.to_string()),
+                        ));
+                    }
+                } else if loopback_only_post {
+                    if deferred.is_none() {
+                        deferred = Some(ParseError::Malformed(Some(target.to_string())));
+                    }
+                } else {
+                    return Err(ParseError::Malformed(Some(target.to_string())));
                 }
-                return Err(ParseError::Malformed(Some(target.to_string())));
             }
         }
     }
@@ -1338,20 +1368,51 @@ fn parse_head(
     } else {
         true
     };
-    if !origin_allowed {
-        if update_check {
-            eprintln!("refused cross-origin update check");
-            return Err(ParseError::Forbidden(CROSS_ORIGIN_UPDATE_CHECK_MESSAGE));
-        }
-        return Err(ParseError::Malformed(Some(target.to_string())));
+    if !origin_allowed && deferred.is_none() {
+        deferred = Some(if update_check {
+            ParseError::Forbidden(CROSS_ORIGIN_UPDATE_CHECK_MESSAGE, Some(target.to_string()))
+        } else {
+            ParseError::Malformed(Some(target.to_string()))
+        });
     }
     // The daemon sees a loopback proxy even when the browser peer was remote.
     if daemon
         && worker_control
         && method == "POST"
         && protocol != Some(crate::api_dto::WORKER_CONTROL_PROTOCOL)
+        && deferred.is_none()
     {
-        return Err(ParseError::Malformed(Some(target.to_string())));
+        deferred = Some(ParseError::Malformed(Some(target.to_string())));
+    }
+    if let Some(refusal) = deferred {
+        // Topology/credential precedence: protocol and
+        // cross-origin advice cannot fix a refusal the peer
+        // or the presented credential already causes, so a
+        // combined failure names that refusal instead. The
+        // loopback, credential-free request keeps the
+        // original refusal unchanged.
+        if loopback_only_post {
+            if authorization.is_some() {
+                return Err(ParseError::Forbidden(
+                    LOOPBACK_ONLY_CREDENTIAL_MESSAGE,
+                    Some(target.to_string()),
+                ));
+            }
+            if !is_loopback_peer(peer) {
+                return Err(ParseError::Forbidden(
+                    LOOPBACK_ONLY_MESSAGE,
+                    Some(target.to_string()),
+                ));
+            }
+        }
+        if matches!(
+            &refusal,
+            ParseError::Forbidden(message, _)
+                if *message == CROSS_ORIGIN_UPDATE_CHECK_MESSAGE
+        ) {
+            eprintln!("refused cross-origin update check");
+        }
+        return Err(refusal);
     }
     Ok(RequestHead {
         method: method.to_string(),
@@ -4231,18 +4292,14 @@ fn handle_connection(
             let _request_timer = state.metrics.timer_quiet(crate::metrics::STAGE_API_REQUEST);
             let remote = peer;
             let mut replaced = false;
-            // Legacy proxies forward JSON from unchecked peers but cannot send this header.
-            let response = if request.method == "POST" && !scope_protocol {
-                Response::forbidden_message(true, SCOPE_PROTOCOL_MESSAGE)
-            } else {
-                scope::handle(
-                    &request,
-                    &state.config_path,
-                    &state.queue,
-                    remote,
-                    &mut replaced,
-                )
-            };
+            let response = scope::handle(
+                &request,
+                &state.config_path,
+                &state.queue,
+                remote,
+                &mut replaced,
+                scope_protocol,
+            );
             if request.method == "POST" || response.status >= 400 {
                 audit_scope_request(
                     "freshcrab-api",
@@ -4273,7 +4330,19 @@ fn handle_connection(
             )
         }
 
-        Err(ParseError::Forbidden(message)) => Some(Response::forbidden_message(true, message)),
+        Err(ParseError::Forbidden(message, target)) => {
+            audit_scope_request(
+                "freshcrab-api",
+                target.as_deref(),
+                stream.peer_addr().ok(),
+                403,
+            );
+            Some(refused_request(
+                stream,
+                target.as_deref(),
+                Response::forbidden_message(true, message),
+            ))
+        }
         Err(ParseError::Oversized(target)) => {
             audit_scope_request(
                 "freshcrab-api",
@@ -5330,7 +5399,9 @@ mod tests {
         let mut request = get("/api/update-check");
         let snapshot = canned_snapshot();
         let config = canned_config();
-        assert_eq!(route_test(&request, &snapshot, &config).status, 405);
+        // route_test has no verified peer: the topology
+        // refusal outranks the method advice, as on scope.
+        assert_eq!(route_test(&request, &snapshot, &config).status, 403);
         request.method = "POST".into();
         request.content_type = Some("application/json".into());
         request.update_check_v1 = true;

@@ -40,6 +40,7 @@ impl Fixture {
             &self.queue,
             Some("127.0.0.1:1234".parse().unwrap()),
             &mut replaced,
+            true,
         );
         assert_eq!(response.status, status, "{}", response.body);
         assert_eq!(replaced, action == "/apply" && status == 200);
@@ -609,6 +610,7 @@ fn scope_bodies_reject_unknown_and_duplicate_fields() {
             &f.queue,
             Some("127.0.0.1:1234".parse().unwrap()),
             &mut replaced,
+            true,
         );
         assert!(!replaced);
         response.status
@@ -1565,6 +1567,7 @@ fn large_scope_preview_shares_forward_candidates() {
         &f.queue,
         Some("127.0.0.1:1234".parse().unwrap()),
         &mut false,
+        true,
     );
     assert_eq!(response.status, 200);
     eprintln!("{} bytes in {:?}", response.body.len(), start.elapsed());
@@ -1675,7 +1678,7 @@ fn scope_get_requires_a_loopback_peer() {
     let f = Fixture::new("packages:\n  - foo\n");
     let request = parse_request(b"GET /api/scope HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
     for peer in [None, Some("192.0.2.1:1234".parse().unwrap())] {
-        let response = handle(&request, &f.path, &f.queue, peer, &mut false);
+        let response = handle(&request, &f.path, &f.queue, peer, &mut false, false);
         assert_eq!(response.status, 403);
         assert!(!response.body.contains("foo"));
     }
@@ -1697,8 +1700,47 @@ fn scope_bearer_token_does_not_open_scope() {
     ] {
         for action in ["", "/preview", "/apply"] {
             request.path = format!("/api/scope{action}");
-            let response = handle(&request, &f.path, &f.queue, peer, &mut false);
+            let response = handle(&request, &f.path, &f.queue, peer, &mut false, false);
             assert_eq!(response.status, 403, "{action} {peer:?}");
+            assert!(!response.body.contains("foo"));
+        }
+    }
+}
+
+#[test]
+fn scope_protocol_refusal_yields_to_topology_and_credential() {
+    // Combined failures: a remote peer or a presented
+    // credential is named before the protocol-header
+    // upgrade advice, which cannot fix either refusal.
+    // Only the loopback, credential-free legacy proxy
+    // hears about the missing header.
+    let f = Fixture::new("packages:\n  - foo\n");
+    let loopback = Some("127.0.0.1:1234".parse().unwrap());
+    let remote = Some("192.0.2.1:1234".parse().unwrap());
+    for action in ["", "/preview", "/apply"] {
+        for (peer, authorization, named) in [
+            (remote, None, "host networking"),
+            (None, None, "host networking"),
+            (loopback, Some("Bearer x"), "does not accept a credential"),
+            (remote, Some("Bearer x"), "does not accept a credential"),
+            (loopback, None, "protocol header"),
+        ] {
+            let request = HttpRequest {
+                update_check_v1: false,
+                authorization: authorization.map(str::to_string),
+                path: format!("/api/scope{action}"),
+                method: "POST".into(),
+                query: vec![],
+                content_type: Some("application/json".into()),
+                body: b"{}".to_vec(),
+            };
+            let response = handle(&request, &f.path, &f.queue, peer, &mut false, false);
+            assert_eq!(response.status, 403, "{action} {peer:?} {authorization:?}");
+            assert!(
+                response.body.contains(named),
+                "{action} {peer:?} {authorization:?} must name {named:?}, got {}",
+                response.body
+            );
             assert!(!response.body.contains("foo"));
         }
     }
@@ -1745,24 +1787,24 @@ fn strict_browser_posts_only() {
     let remote = Some("127.0.0.1:1234".parse().unwrap());
     let mut replaced = false;
     assert_eq!(
-        handle(&request, &f.path, &f.queue, None, &mut replaced).status,
+        handle(&request, &f.path, &f.queue, None, &mut replaced, false).status,
         403
     );
     let peer = Some("192.0.2.1:1234".parse().unwrap());
     for action in ["", "/preview", "/apply"] {
         request.path = format!("/api/scope{action}");
         assert_eq!(
-            handle(&request, &f.path, &f.queue, peer, &mut replaced).status,
+            handle(&request, &f.path, &f.queue, peer, &mut replaced, false).status,
             403
         );
     }
     assert_eq!(
-        handle(&request, &f.path, &f.queue, remote, &mut replaced).status,
+        handle(&request, &f.path, &f.queue, remote, &mut replaced, true).status,
         415
     );
     request.method = "GET".into();
     assert_eq!(
-        handle(&request, &f.path, &f.queue, remote, &mut replaced).status,
+        handle(&request, &f.path, &f.queue, remote, &mut replaced, false).status,
         405
     );
     assert!(!replaced);

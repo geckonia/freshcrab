@@ -52,9 +52,6 @@ fn post(
     remote: Option<SocketAddr>,
     resolve: impl FnOnce() -> Option<String>,
 ) -> Response {
-    if request.method != "POST" {
-        return Response::method_not_allowed_post(true);
-    }
     // A loopback connection alone does not establish that the UI checked its caller.
     // Update-check is loopback-only: no bearer token opens it,
     // and a presented header fails closed rather than being
@@ -62,6 +59,9 @@ fn post(
     if let Some(refusal) = Response::loopback_only_refusal(remote, request.authorization.as_deref())
     {
         return refusal;
+    }
+    if request.method != "POST" {
+        return Response::method_not_allowed_post(true);
     }
     // A legacy UI proxy forwards from a loopback peer but
     // cannot send the protocol header: name the upgrade,
@@ -211,7 +211,7 @@ mod tests {
                 Some(peer.parse().unwrap()),
             ) {
                 Ok(request) => request,
-                Err(ParseError::Forbidden(message)) => {
+                Err(ParseError::Forbidden(message, _)) => {
                     return Response::forbidden_message(true, message);
                 }
                 Err(e) => panic!("unexpected parse error: {e:?}"),
@@ -289,6 +289,62 @@ mod tests {
             "credentialed 403 must name the credential, got {}",
             credentialed_remote.body
         );
+        // Combined failures: topology/credential refusal
+        // outranks the protocol and cross-origin advice,
+        // which cannot fix a refusal the peer or the
+        // presented credential already causes. Header order
+        // must not matter: the credential may arrive after
+        // the offending protocol or origin header.
+        for (headers, peer, named) in [
+            (
+                "Freshcrab-Update-Check: v2\r\n",
+                "192.0.2.1:1234",
+                "host networking",
+            ),
+            (
+                "Freshcrab-Update-Check: v1\r\nfreshcrab-update-check: v1\r\n",
+                "192.0.2.1:1234",
+                "host networking",
+            ),
+            (
+                "Freshcrab-Update-Check: v1\r\nOrigin: https://other.example\r\n",
+                "192.0.2.1:1234",
+                "host networking",
+            ),
+            (
+                "Freshcrab-Update-Check: v2\r\nAuthorization: Bearer x\r\n",
+                local,
+                "does not accept a credential",
+            ),
+            (
+                "Authorization: Bearer x\r\nFreshcrab-Update-Check: v2\r\n",
+                local,
+                "does not accept a credential",
+            ),
+            (
+                "Freshcrab-Update-Check: v1\r\nfreshcrab-update-check: v1\r\nAuthorization: Bearer x\r\n",
+                local,
+                "does not accept a credential",
+            ),
+            (
+                "Freshcrab-Update-Check: v1\r\nOrigin: https://other.example\r\nAuthorization: Bearer x\r\n",
+                local,
+                "does not accept a credential",
+            ),
+            (
+                "Freshcrab-Update-Check: v1\r\nOrigin: http://localhost:8081\r\nOrigin: http://localhost:8081\r\nAuthorization: Bearer x\r\n",
+                local,
+                "does not accept a credential",
+            ),
+        ] {
+            let response = send_with(BODY, peer, headers);
+            assert_eq!(response.status, 403, "{headers:?} from {peer}");
+            assert!(
+                response.body.contains(named),
+                "{headers:?} from {peer} must name {named:?}, got {}",
+                response.body
+            );
+        }
         assert!(queue.lock().unwrap().update_checks.is_empty());
         assert!(published.load().snapshot.is_none());
         assert!(requests.try_recv().is_err());

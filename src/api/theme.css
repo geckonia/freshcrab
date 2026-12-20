@@ -142,7 +142,7 @@ input:not([type="checkbox"]):not([type="radio"]), select, textarea {
   display: block; width: 100%; margin-top: 4px;
 }
 input[type="checkbox"], input[type="radio"] {
-  width: 20px; height: 20px; min-height: 0;
+  width: 20px; height: 20px; min-height: 0; padding: 0;
   vertical-align: middle; accent-color: var(--accent);
 }
 button {
@@ -165,12 +165,18 @@ summary {
   color: var(--link); padding: 10px 0; font-weight: 600;
 }
 summary:hover { color: var(--text); }
-dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 16px; }
-/* Explicit columns: a term with several descriptions (scope
-   override reasons) keeps them all in the description
-   column instead of auto-placing into the term column. */
-dt { grid-column: 1; font-weight: 650; }
-dd { grid-column: 2; margin: 0; color: var(--muted); white-space: pre-wrap; min-width: 0; }
+/* Bounded term track: an unbroken package name (scope
+   override reasons) wraps inside it instead of pushing
+   descriptions out of a narrow viewport. Explicit
+   columns: a term with several descriptions keeps them
+   all in the description column instead of auto-placing
+   into the term column. */
+dl {
+  display: grid; gap: 4px 16px;
+  grid-template-columns: minmax(0, min(16rem, 40%)) minmax(0, 1fr);
+}
+dt { grid-column: 1; font-weight: 650; min-width: 0; overflow-wrap: anywhere; }
+dd { grid-column: 2; margin: 0; color: var(--muted); white-space: pre-wrap; min-width: 0; overflow-wrap: anywhere; }
 ul, ol { padding-left: 1.5rem; }
 li { margin: 4px 0; }
 .overflow-auto, [role="region"] { overflow-x: auto; max-width: 100%; }
