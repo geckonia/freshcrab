@@ -84,7 +84,7 @@ pub(crate) fn utc_today() -> String {
     utc_date_string(SystemTime::now())
 }
 
-fn utc_date_string(now: SystemTime) -> String {
+pub(crate) fn utc_date_string(now: SystemTime) -> String {
     let secs = now
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
