@@ -7909,6 +7909,58 @@ mod tests {
     }
 
     #[test]
+    fn run_maintenance_gitea_incomplete_tree_escalates_without_filing() {
+        // The worker caller boundary for an incomplete tree:
+        // geectl's complete tree read refuses a partial listing,
+        // the gate run cannot stamp a cut tree, and the worker
+        // escalates with the refusal named — it does not defer
+        // (the submitter boundary defers a recorded filing; here
+        // no filing exists yet) and never hands a filing over.
+        struct CompletedExecutor;
+        impl UpdateExecutor for CompletedExecutor {
+            fn execute(
+                &self,
+                _plan: &UpdatePlan,
+                _gateway: &dyn ObsGateway,
+                _dry_run: &DryRun,
+                _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
+                _handoff: Option<&HandoffRecord>,
+                _handoff_decision: Option<&HandoffDecision>,
+            ) -> Result<Execution, String> {
+                Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
+            }
+        }
+        let dry = DryRun::new(false);
+        let mut gateway = gateway_for_leap_16_foo();
+        gateway.gitea_branch_files = Err(GeectlError::new(
+            ErrorKind::ServerError,
+            "Gitea tree listing for scarabeus_iv/foo@d0c6c7f90b3073d4768ae8eebb4fb2431e467c4 \
+             does not match the advertised total: the server advertises 2 entries but 1 \
+             were read; refusing a partial listing",
+        ));
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        match worker.run(&leap_16_entry("foo"), &mut test_queue()) {
+            WorkerOutcome::Escalated { reason, .. } => {
+                assert!(
+                    reason.contains("gate run failed for foo"),
+                    "escalation names the gate run: {reason}"
+                );
+                assert!(
+                    reason.contains("gate tree read failed for foo"),
+                    "escalation names the tree read: {reason}"
+                );
+                assert!(
+                    reason.contains("refusing a partial listing"),
+                    "escalation carries the incomplete-tree refusal: {reason}"
+                );
+            }
+            other => panic!("expected Escalated, got {other:?}"),
+        }
+        assert!(gateway.file_maintenance_update_calls().is_empty());
+    }
+
+    #[test]
     fn run_maintenance_gitea_without_gate_stamp_escalates_without_filing() {
         // No gate stamp and no readable changelog on the branch: the
         // worker records the gate run itself, the run is not proven,

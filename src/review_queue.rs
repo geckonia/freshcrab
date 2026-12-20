@@ -17249,7 +17249,10 @@ const APPROVAL_CLOCK_SKEW_SECS: i64 = 300;
 /// before any byte is read (`check_follow_up_file_sizes`), and
 /// the read itself is bounded to this cap
 /// (`read_follow_up_file`) — the listing is a pre-check, the
-/// bounded read is the enforcement.
+/// bounded read is the enforcement. There is deliberately no
+/// post-read size guard: the capped read refuses over-cap
+/// content instead of returning it, so bytes it returns are
+/// within the cap by construction.
 const MAX_FOLLOW_UP_FILE_BYTES: usize = 1_048_576;
 
 /// The non-self approvals in `review`: approved reviews whose
@@ -18700,19 +18703,6 @@ fn check_follow_up_file_sizes(
     Ok(())
 }
 
-/// Refuse a follow-up file over the size cap before any byte
-/// is written: a `.changes` file is small text. Deterministic
-/// for the record at this revision, so `Validation`.
-fn check_follow_up_file_size(file: &str, bytes: &[u8]) -> Result<(), FollowUpWriteError> {
-    if bytes.len() > MAX_FOLLOW_UP_FILE_BYTES {
-        return Err(FollowUpWriteError::Validation(format!(
-            "refusing {file:?} over the 1 MiB follow-up cap ({} bytes)",
-            bytes.len()
-        )));
-    }
-    Ok(())
-}
-
 /// Read one follow-up file from the source package at `rev`,
 /// bounded to the size cap through geectl's capped byte read:
 /// a file over the cap refuses with `ContentTooLarge`, mapped
@@ -18860,7 +18850,6 @@ fn follow_up_write_obs(
             file,
             &source_rev,
         )?;
-        check_follow_up_file_size(file, &bytes)?;
         fs::write(wc.root.join(file), bytes).map_err(|e| {
             FollowUpWriteError::Commit(format!("cannot write {file} into the checkout: {e}"))
         })?;
@@ -47601,20 +47590,6 @@ mod tests {
                 ],
             )
             .is_ok()
-        );
-    }
-
-    #[test]
-    fn check_follow_up_file_size_refuses_over_the_cap() {
-        assert!(
-            check_follow_up_file_size("foo.changes", &vec![b'x'; MAX_FOLLOW_UP_FILE_BYTES]).is_ok()
-        );
-        let err =
-            check_follow_up_file_size("foo.changes", &vec![b'x'; MAX_FOLLOW_UP_FILE_BYTES + 1])
-                .unwrap_err();
-        assert!(
-            matches!(err, FollowUpWriteError::Validation(ref reason) if reason.contains("over the 1 MiB follow-up cap")),
-            "{err:?}"
         );
     }
 
