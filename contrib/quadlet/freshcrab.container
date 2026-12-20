@@ -11,10 +11,11 @@
 #   toolstate, scratch — plus a tmpfs for cache and a read-only
 #   config volume;
 # - the secrets enter the daemon process as its environment; the
-#   live executor passes only the OBS and provider-key subset on
-#   to worker containers as environment (forge tokens stay
-#   daemon-only), and no secret is mounted as a file into any
-#   worker sandbox (see README.md).
+#   live executor passes only the winning OBS credential form
+#   and the provider key on to worker containers (forge tokens
+#   stay daemon-only), mounting only that form's credential
+#   file, companion private key, or agent socket read-only
+#   into the worker sandbox (see README.md).
 #   The skill's human-run `secrets` provisioning flow does not
 #   transfer: the operator creates the podman secrets.
 #   Podman keeps secrets unencrypted under the home directory
@@ -56,8 +57,11 @@ Network=host
 # start; the optional source and webhook secrets may hold a
 # single space, which the daemon reads as unconfigured. The OBS
 # pair may hold a single space when the API-key drop-in is set
-# (the key takes precedence, the pair is never validated); a
-# single-space Gitea token is recorded as a credential
+# (Bearer wins over Basic, the pair is never validated), but
+# not beside an SSH-key drop-in: a password beside an SSH key
+# is refused even when blank, so Signature needs a local unit
+# copy without the password Secret= line. A single-space
+# Gitea token is recorded as a credential
 # misconfiguration, not as unconfigured. The
 # credential names the unit cannot list (the OBS API key
 # alternative, per-alias and per-host tokens, the provider key)

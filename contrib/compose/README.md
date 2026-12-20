@@ -120,19 +120,26 @@ below as here: the mode never depends on the shell's umask,
 which a later block or a rotation in a fresh shell would not
 carry.
 
-The OBS login is required in one of its forms. Username/password
+The OBS login is required in one of its forms, in geectl's
+precedence order — Signature, then Bearer, then Basic, with a
+password beside an SSH key refused. Username/password
 is the default above: the password is the secret file, and the
 username — not secret, and read by geectl only as the plain
 `GEECTL_OBS_USERNAME` variable, with no `_FILE` form — goes in
-`daemon.env`. For the API-key form, create
+`daemon.env`. For the API-key (Bearer) form, create
 `secrets/obs_apikey.txt` at mode `0600`, uncomment the
 `obs_apikey` secret and
 `GEECTL_OBS_APIKEY_FILE` in `compose.yaml`, leave
 `GEECTL_OBS_USERNAME` blank, and set `home_project` in
-`config/config.yaml` (a key provides no login to derive it from). For
-the SSH-key (Signature) form, put the key at
+`config/config.yaml` (a key provides no login to derive it from);
+Bearer wins over Basic, so the password secret may stay, but
+enabling exactly one form keeps the deployment unambiguous.
+For the SSH-key (Signature) form, put the key at
 `secrets/obs_ssh_key` at mode `0600`, uncomment its mount and
-`GEECTL_OBS_SSH_KEY`, and keep the username in `daemon.env`.
+`GEECTL_OBS_SSH_KEY`, keep the username in `daemon.env`, and
+comment out `GEECTL_OBS_PASSWORD_FILE` and the `obs_password`
+secret: a password source beside an SSH key is refused, even
+a blank placeholder one.
 A blank geectl credential is rejected, not
 read as unconfigured: with no Gitea deployment, the token file
 holds a single space and that arm stays unscannable, the same

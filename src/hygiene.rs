@@ -1882,9 +1882,10 @@ fn resolve_git_repo_groups(
 /// are kept here; `run_hygiene` dedupes them.
 /// `login` is the authenticated OBS username (None when the
 /// selected credentials provide no username — a bearer token
-/// alone authenticates but provides no username, and a
-/// configured API key in the same credential scope takes
-/// precedence over username credentials in that scope, so discovery
+/// alone authenticates but provides no username: a configured
+/// API key in the same credential scope wins over Basic
+/// credentials there, with no Signature credential configured
+/// (Signature would win over the API key), so discovery
 /// fails with [`MISSING_LOGIN_FOR_MAINTAINED_PROJECT_DISCOVERY`]
 /// unless explicit `--project` values are given);
 /// `maintained_projects` lists that login's maintained
