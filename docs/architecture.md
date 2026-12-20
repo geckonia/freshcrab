@@ -1216,7 +1216,9 @@ live in the daemon alone, so the dashboard unit is secret-less.
   the hash form is the interactive-review binding and must
   name the viewed instance, the empty string for the default
   instance) and
-  `POST /api/review-decide {instance, reference, decision}`
+  `POST /api/review-decide {instance, reference, decision,
+  fingerprint_hash?}` (the hash binds the viewed escalation
+  the same way)
   record a human decision through the exact CLI sequence — the
   same queue recorders `freshcrab decide [--instance …]` and
   `--review-decide`
@@ -1257,7 +1259,7 @@ live in the daemon alone, so the dashboard unit is secret-less.
   authorized by a loopback peer or by the daemon's bearer
   token: the operator configures `FRESHCRAB_API_TOKEN` or
   `FRESHCRAB_API_TOKEN_FILE` in the daemon environment at
-  startup (32–512 characters, no whitespace; malformed refuses
+  startup (32–512 ASCII printable characters, no whitespace; malformed refuses
   startup; unset means loopback-only). The browser presents
   `Authorization: Bearer <token>`; the UI edge allows a
   loopback peer or a well-formed bearer header and forwards
@@ -1274,8 +1276,8 @@ live in the daemon alone, so the dashboard unit is secret-less.
   mixed-version pair fails closed at the UI edge instead of
   laundering any bearer value. `POST /api/update-check`,
   worker-control cancel/retry and scope preview/apply stay
-  loopback-only at both hops; a bearer token does not open
-  them. No forwarded-for header is
+  loopback-only at both hops; a presented credential there
+  fails closed at both hops, never stripped and laundered. No forwarded-for header is
   trusted anywhere. Anything else is refused with 403 and
   logged; audit logs name the auth method, never the token.
   The state DTO carries only whether a token is configured.

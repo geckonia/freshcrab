@@ -515,11 +515,15 @@ fn scope_protocol_is_set_only_for_authorized_posts() {
             loopback(),
         )
         .unwrap();
-        // A bearer token does not open scope at the edge, and
-        // a loopback scope post never carries one onward.
-        request.authorization = Some("Bearer 0123456789abcdef0123456789abcdef".into());
+        // A presented credential does not open scope at the
+        // edge, and fails closed even from loopback, matching
+        // the daemon handlers: it is never stripped and
+        // laundered through the loopback hop.
+        request.authorization = Some("Bearer synthetic-scope-token".into());
         let remote = Some("192.0.2.1:1234".parse().unwrap());
         assert_eq!(server.handle(&request, remote).status, 403);
+        assert_eq!(server.handle(&request, loopback()).status, 403);
+        request.authorization = None;
         assert_eq!(server.handle(&request, loopback()).status, 200);
     }
     handle.join().unwrap();

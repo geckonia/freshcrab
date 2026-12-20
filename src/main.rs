@@ -1495,40 +1495,21 @@ fn main() -> ExitCode {
             }
             return ExitCode::from(0);
         }
-        // The approval the message reports is read inside the act,
-        // while the queue is open: an approved entry files the held
-        // filing, an approved forward files the held forward — the
-        // two branches report different filings, so they stay
-        // separate flags.
-        let (unparked, entry_approved, forward_approved) = match run_queue_action(
+        // The message reports the target the recorder chose,
+        // never a post-state re-read an earlier recorded
+        // decision may also satisfy.
+        let outcome = match run_queue_action(
             &queue_path,
             &dry_run,
             Notifier::from_env_with_ui_base(config.ui_base_url.clone()),
             |queue| {
-                let unparked = queue.record_handoff_decision_for(
+                let outcome = queue.record_handoff_decision_outcome_for(
                     &package,
                     instance.as_deref(),
                     record.clone(),
                     &dry_run,
                 )?;
-                let entry_approved = queue
-                    .find_decided(&package, instance.as_deref())
-                    .is_some_and(|entry| entry.testing_review_approved());
-                let forward_approved = queue.reviews().iter().any(|record| {
-                    // Only the forward this decide just
-                    // recorded: an approved forward answering
-                    // this (package, fingerprint), and never a
-                    // terminal record (the submitter files no
-                    // terminal forward). The answering rule is
-                    // the one the recorder reads, so the arm
-                    // and the recorder can never disagree
-                    // about what a decision answers.
-                    record.status != "terminal"
-                        && record.matches_instance_selector(instance.as_deref())
-                        && record.testing_review_approved()
-                        && record.answers_forward_decision(&package, &fingerprint)
-                });
-                Ok(((unparked, entry_approved, forward_approved), true))
+                Ok((outcome, true))
             },
         ) {
             Ok(value) => value,
@@ -1536,20 +1517,27 @@ fn main() -> ExitCode {
         };
         if dry_run.enabled() {
             eprintln!("would record handoff decision for {package} (fingerprint {fingerprint})");
-        } else if unparked {
-            eprintln!("recorded handoff decision for {package}; entry unparked to pending");
-        } else if entry_approved {
-            eprintln!(
-                "recorded testing-review approval for {package}; the submitter files the held filing next cycle"
-            );
-        } else if forward_approved {
-            eprintln!(
-                "recorded testing-review approval for {package}; the submitter files the held forward next cycle"
-            );
         } else {
-            eprintln!(
-                "recorded testing-review decision for {package}; the worker resumes from the feedback next dispatch"
-            );
+            match outcome {
+                freshcrab::queue::HandoffDecisionOutcome::Unparked => {
+                    eprintln!("recorded handoff decision for {package}; entry unparked to pending");
+                }
+                freshcrab::queue::HandoffDecisionOutcome::TestingReviewApproved => {
+                    eprintln!(
+                        "recorded testing-review approval for {package}; the submitter files the held filing next cycle"
+                    );
+                }
+                freshcrab::queue::HandoffDecisionOutcome::ForwardApproved => {
+                    eprintln!(
+                        "recorded testing-review approval for {package}; the submitter files the held forward next cycle"
+                    );
+                }
+                freshcrab::queue::HandoffDecisionOutcome::Recorded => {
+                    eprintln!(
+                        "recorded testing-review decision for {package}; the worker resumes from the feedback next dispatch"
+                    );
+                }
+            }
         }
         return ExitCode::from(0);
     }

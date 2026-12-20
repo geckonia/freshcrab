@@ -1756,14 +1756,6 @@ impl ReviewRecord {
         blanked == fingerprint
     }
 
-    /// True when this forward answers a handoff decision for
-    /// (package, fingerprint): the forward's package and its
-    /// testing-review fingerprint both match. The one answering
-    /// rule: the handoff-decision recorder and the decide arm
-    /// both read it, so what a decision answers changes once. A
-    /// decision recorded before the target pin was learned still
-    /// answers the forward (see
-    /// `testing_review_fingerprint_matches`).
     /// Whether an instance selector names this record: an
     /// omitted selector names any instance, the explicit empty
     /// selector names the default instance (queue entries spell
@@ -1782,6 +1774,14 @@ impl ReviewRecord {
         })
     }
 
+    /// True when this forward answers a handoff decision for
+    /// (package, fingerprint): the forward's package and its
+    /// testing-review fingerprint both match. The one answering
+    /// rule: the handoff-decision recorder and the decide arm
+    /// both read it, so what a decision answers changes once. A
+    /// decision recorded before the target pin was learned still
+    /// answers the forward (see
+    /// `testing_review_fingerprint_matches`).
     pub fn answers_forward_decision(&self, package: &str, fingerprint: &str) -> bool {
         self.forward_package().is_some_and(|p| p == package)
             && self.testing_review_fingerprint_matches(fingerprint)

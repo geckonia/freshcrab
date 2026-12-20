@@ -287,9 +287,10 @@ pub struct EntryViewDto {
 /// The interactive-review binding for one escalated entry,
 /// computed daemon-side. The raw handoff fingerprint never
 /// crosses the wire — the served record scrubs it when it
-/// carries withheld evidence — so the decision binds by the
-/// fingerprint's SHA-256 hex digest instead: the daemon
-/// resolves the digest back to the current handoff and runs
+/// carries withheld evidence — so the decision binds by a
+/// SHA-256 hex digest of the displayed question's full
+/// identity instead: the daemon resolves the digest back to
+/// the current handoff and runs
 /// the same recorder path as a fingerprint decide. Options
 /// and the escalation reason are scrubbed exactly as the
 /// served record scrubs them.

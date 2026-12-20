@@ -3146,6 +3146,34 @@ impl EntryMergeBaseline {
 /// file so a run never reads updater state and review state from
 /// different generations; the review queue (`ReviewQueue`) is a view
 /// over the records in this store, not a second file.
+/// What a handoff decision recorded on, named by the
+/// recorder that chose the target. Callers report this
+/// outcome; re-reading post-state mislabels a decide when an
+/// earlier recorded decision also satisfies the check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandoffDecisionOutcome {
+    /// An escalated entry unparked to pending.
+    Unparked,
+    /// A testing-review approve on a held filing.
+    TestingReviewApproved,
+    /// A testing-review approve on a held forward.
+    ForwardApproved,
+    /// Any other recorded decision (decline, waiver, feedback).
+    Recorded,
+}
+
+impl HandoffDecisionOutcome {
+    /// The outcome label the API and CLI report.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Unparked => "unparked",
+            Self::TestingReviewApproved => "testing-review-approved",
+            Self::ForwardApproved => "forward-approved",
+            Self::Recorded => "recorded",
+        }
+    }
+}
+
 pub struct Queue {
     /// Progress hook the daemon installs; public only so the
     /// freshcrab-ui integration tests can clear it.
@@ -8383,7 +8411,10 @@ impl Queue {
         decision: HandoffDecision,
         dry_run: &DryRun,
     ) -> Result<bool, QueueError> {
-        self.record_handoff_decision_for(package, None, decision, dry_run)
+        Ok(
+            self.record_handoff_decision_outcome_for(package, None, decision, dry_run)?
+                == HandoffDecisionOutcome::Unparked,
+        )
     }
 
     /// `record_handoff_decision` bound to one entry instance:
@@ -8397,6 +8428,21 @@ impl Queue {
         decision: HandoffDecision,
         dry_run: &DryRun,
     ) -> Result<bool, QueueError> {
+        Ok(
+            self.record_handoff_decision_outcome_for(package, instance, decision, dry_run)?
+                == HandoffDecisionOutcome::Unparked,
+        )
+    }
+
+    /// `record_handoff_decision_for` naming the target it
+    /// recorded on, for the outcome the caller reports.
+    pub fn record_handoff_decision_outcome_for(
+        &mut self,
+        package: &str,
+        instance: Option<&str>,
+        decision: HandoffDecision,
+        dry_run: &DryRun,
+    ) -> Result<HandoffDecisionOutcome, QueueError> {
         // The entry existence, Hotfix kind, and fingerprint checks
         // run before the dry-run gate, so a dry-run decision for a
         // missing, Hotfix, or mismatched entry errors like the live
@@ -8503,7 +8549,7 @@ impl Queue {
                 dry_run,
                 |entry, decision| entry.handoff_decision = Some(decision),
             ) {
-                return Ok(false);
+                return Ok(HandoffDecisionOutcome::Recorded);
             }
             let entry = &mut self.entries[at];
             if !is_approve {
@@ -8516,7 +8562,11 @@ impl Queue {
                 QueueEvent::now(package, &instance, from, to, "resolved", &decided_by);
             journal.next = Some(decision_text);
             self.push_event(at, journal);
-            return Ok(false);
+            return Ok(if is_approve {
+                HandoffDecisionOutcome::TestingReviewApproved
+            } else {
+                HandoffDecisionOutcome::Recorded
+            });
         }
         if self.entries[at].status == "escalated" {
             if let Some(stored) = self.entries[at]
@@ -8561,7 +8611,7 @@ impl Queue {
                 dry_run,
                 |entry, decision| entry.handoff_decision = Some(decision),
             ) {
-                return Ok(true);
+                return Ok(HandoffDecisionOutcome::Unparked);
             }
             let entry = &mut self.entries[at];
             entry.status = "pending".to_string();
@@ -8583,7 +8633,7 @@ impl Queue {
                 QueueEvent::now(package, &instance, from, to, "resolved", &decided_by);
             journal.next = Some(decision_text);
             self.push_event(at, journal);
-            return Ok(true);
+            return Ok(HandoffDecisionOutcome::Unparked);
         }
         // OCR-review path: a pending entry parked with an
         // ocr-review handoff answers a decision for that
@@ -8623,7 +8673,7 @@ impl Queue {
                 journal.next = Some(decision_text);
                 self.push_event(at, journal);
             }
-            return Ok(false);
+            return Ok(HandoffDecisionOutcome::Recorded);
         }
         // The entry is in no decidable state: the decision may
         // answer a held forward on a review record.
@@ -8663,7 +8713,7 @@ impl Queue {
         instance: Option<&str>,
         decision: &HandoffDecision,
         dry_run: &DryRun,
-    ) -> Result<Option<bool>, QueueError> {
+    ) -> Result<Option<HandoffDecisionOutcome>, QueueError> {
         // A named instance binds the fallback too: only that
         // instance's record answers. An omitted instance is
         // not a guess either: the testing-forward key binds
@@ -8678,6 +8728,7 @@ impl Queue {
             return Ok(None);
         };
         let reference = self.reviews[i].reference.clone();
+        let approved = decision.decision.trim().eq_ignore_ascii_case("approve");
         if !Self::record_decision_tail(
             &mut self.reviews[i],
             "record handoff decision",
@@ -8686,9 +8737,13 @@ impl Queue {
             dry_run,
             |record, decision| record.testing_review_decision = Some(decision),
         ) {
-            return Ok(Some(false));
+            return Ok(Some(HandoffDecisionOutcome::Recorded));
         }
-        Ok(Some(false))
+        Ok(Some(if approved {
+            HandoffDecisionOutcome::ForwardApproved
+        } else {
+            HandoffDecisionOutcome::Recorded
+        }))
     }
 
     /// Record a human's graduation decision for a package:
