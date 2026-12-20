@@ -131,7 +131,7 @@ mod tests {
         let spec = "%define major 1\n%define minor 2\nVersion: %major.%minor\n";
         assert_eq!(parse_spec_version(spec), Some("1.2".to_string()));
         // A define after the tag still resolves, and a version
-        // macro defined through another macro expands in passes.
+        // macro defined through another macro expands through it.
         let spec = "Version: %{version}\n%define version %{major}.0\n%define major 3\n";
         assert_eq!(parse_spec_version(spec), Some("3.0".to_string()));
     }
@@ -275,6 +275,209 @@ mod tests {
         );
         assert_eq!(
             parse_spec_version("%define dist 1\nVersion: 1.0%{dist:.fc}\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn version_global_expands_at_definition_define_lazily() {
+        // RPM timing: `%global` expands its body when defined,
+        // `%define` when used. A later redefinition therefore
+        // changes a define-built version but not a global-built
+        // one, and undefinition after a global cannot take the
+        // snapshot back.
+        let spec = "%define a 1\n%global b %{a}\n%define a 2\nVersion: %{b}.0\n";
+        assert_eq!(parse_spec_version(spec), Some("1.0".to_string()));
+        let spec = "%define a 1\n%define b %{a}\n%define a 2\nVersion: %{b}.0\n";
+        assert_eq!(parse_spec_version(spec), Some("2.0".to_string()));
+        let spec = "%define a 1\n%global b %{a}\n%undefine a\nVersion: %{b}.0\n";
+        assert_eq!(parse_spec_version(spec), Some("1.0".to_string()));
+        // A global naming a not-yet-defined macro keeps it
+        // literal in the snapshot, so a later definition still
+        // expands at use; an escaped macro in a global likewise
+        // expands at use (the escape is consumed by the
+        // definition-time expansion), while in a define it
+        // stays literal.
+        let spec = "%global b %{a}\n%define a 2\nVersion: %{b}.0\n";
+        assert_eq!(parse_spec_version(spec), Some("2.0".to_string()));
+        let spec = "%define b 2\n%global a %%{b}\n%define b 3\nVersion: %{a}.0\n";
+        assert_eq!(parse_spec_version(spec), Some("3.0".to_string()));
+        let spec = "%define b 2\n%define a %%{b}\nVersion: %{a}.0\n";
+        assert_eq!(parse_spec_version(spec), None);
+        // A global can build on the value it replaces.
+        let spec = "%define a 1\n%global a %{a}2\nVersion: %{a}.0\n";
+        assert_eq!(parse_spec_version(spec), Some("12.0".to_string()));
+    }
+
+    #[test]
+    fn version_adjacent_percent_expansions() {
+        // Adjacent macros expand independently, braced or bare.
+        let spec = "%define a 1\n%define b 2\nVersion: %{a}%{b}\n";
+        assert_eq!(parse_spec_version(spec), Some("12".to_string()));
+        let spec = "%define a 1\n%define b 2\nVersion: %a%b\n";
+        assert_eq!(parse_spec_version(spec), Some("12".to_string()));
+        // A `%` produced by an expansion does not form a macro
+        // with the text after it: RPM reads `%{a}{b}` with
+        // `a` = `%` as the literal `%{b}`, never as `b`'s value.
+        let spec = "%define a %\n%define b 2\nVersion: %{a}{b}\n";
+        assert_eq!(parse_spec_version(spec), None);
+        let spec = "%define a %\n%define b 2\nVersion: %{a}b\n";
+        assert_eq!(parse_spec_version(spec), None);
+        // An escaped percent next to a macro stays literal.
+        let spec = "%define a 1\nVersion: %%%{a}\n";
+        assert_eq!(parse_spec_version(spec), None);
+    }
+
+    #[test]
+    fn version_conditional_syntax_forms() {
+        // The bare negated form expands to nothing either way,
+        // an empty conditional value is the bare form, and a
+        // conditional value may itself carry a macro.
+        assert_eq!(
+            parse_spec_version("%define dist .fc\nVersion: 1.0%{!?dist}\n"),
+            Some("1.0".to_string())
+        );
+        assert_eq!(
+            parse_spec_version("Version: 1.0%{!?dist}\n"),
+            Some("1.0".to_string())
+        );
+        assert_eq!(
+            parse_spec_version("%define dist .fc\nVersion: 1.0%{?dist:}\n"),
+            Some("1.0.fc".to_string())
+        );
+        assert_eq!(
+            parse_spec_version("Version: 1.0%{?dist:}\n"),
+            Some("1.0".to_string())
+        );
+        assert_eq!(
+            parse_spec_version("%define dist 1\n%define sfx .fc\nVersion: 1.0%{?dist:%{sfx}}\n"),
+            Some("1.0.fc".to_string())
+        );
+        assert_eq!(
+            parse_spec_version("%define sfx .fc\nVersion: 1.0%{?dist:%{sfx}}\n"),
+            Some("1.0".to_string())
+        );
+        assert_eq!(
+            parse_spec_version("%define sfx .fc\nVersion: 1.0%{!?dist:%{sfx}}\n"),
+            Some("1.0.fc".to_string())
+        );
+        // The defined/with builtins answer 1/0.
+        assert_eq!(
+            parse_spec_version("%define dist 1\nVersion: 1.0%{defined dist}\n"),
+            Some("1.01".to_string())
+        );
+        assert_eq!(
+            parse_spec_version("Version: 1.0%{undefined dist}\n"),
+            Some("1.01".to_string())
+        );
+        assert_eq!(
+            parse_spec_version("%define with_dist 1\nVersion: 1.0%{with dist}\n"),
+            Some("1.01".to_string())
+        );
+        assert_eq!(
+            parse_spec_version("%define without_dist 1\nVersion: 1.0%{without dist}\n"),
+            Some("1.01".to_string())
+        );
+        // `%bcond_without` defines `with_<name>`,
+        // `%bcond_with` defines nothing, and
+        // `%{nil}` is the empty macro, defined for the
+        // conditional forms.
+        assert_eq!(
+            parse_spec_version("%bcond_with dist\nVersion: 1.0%{with dist}\n"),
+            Some("1.00".to_string())
+        );
+        assert_eq!(
+            parse_spec_version("%bcond_without dist\nVersion: 1.0%{with dist}\n"),
+            Some("1.01".to_string())
+        );
+        assert_eq!(
+            parse_spec_version("Version: 1.0%{?nil:.fc}%{nil}\n"),
+            Some("1.0.fc".to_string())
+        );
+        // A global naming a guarded macro snapshots a value
+        // the reader cannot know: unresolvable, not the
+        // branch that happens to come last.
+        let spec = "%if 0%{?fedora}\n%define a 1\n%else\n%define a 2\n%endif\n%global b %{a}\nVersion: %{b}.0\n";
+        assert_eq!(parse_spec_version(spec), None);
+    }
+
+    #[test]
+    fn version_global_snapshot_does_not_launder_unresolvable() {
+        // A snapshot that captured a value this reader cannot
+        // know — guarded, rpm-evaluated, or a builtin over a
+        // guarded macro, even through another define — stays
+        // unresolvable; a later redefinition cannot launder
+        // the literal leftover into a plausible version.
+        let spec = "%if 0%{?fedora}\n%define a 1\n%else\n%define a 2\n%endif\n%define c %{a}\n%global b %{c}\n%define a 3\nVersion: %{b}.0\n";
+        assert_eq!(parse_spec_version(spec), None);
+        let spec = "%define c %{lua:print(7)}\n%global b %{c}\n%define c 2\nVersion: %{b}.0\n";
+        assert_eq!(parse_spec_version(spec), None);
+        let spec = "%if 0%{?fedora}\n%define a 1\n%endif\n%global b %{defined a}\n%undefine a\nVersion: 1.0%{b}\n";
+        assert_eq!(parse_spec_version(spec), None);
+    }
+
+    #[test]
+    fn version_bcond_and_without_follow_rpm() {
+        // `%{without foo}` is "not defined with_foo";
+        // `%bcond_with` defines nothing, `%bcond_without`
+        // defines `with_foo`.
+        assert_eq!(
+            parse_spec_version("Version: 1.0%{without dist}\n"),
+            Some("1.01".to_string())
+        );
+        assert_eq!(
+            parse_spec_version(
+                "%bcond_with dist\nVersion: 1.0%{defined without_dist}%{without dist}\n"
+            ),
+            Some("1.001".to_string())
+        );
+        assert_eq!(
+            parse_spec_version(
+                "%define with_dist 1\n%define without_dist 1\nVersion: 1.0%{without dist}\n"
+            ),
+            Some("1.00".to_string())
+        );
+        assert_eq!(
+            parse_spec_version("Version: 1.0%{defined nil}%{undefined nil}\n"),
+            Some("1.010".to_string())
+        );
+        // A `#` smuggled through a conditional value is not a
+        // version.
+        assert_eq!(
+            parse_spec_version("%define dist 1\nVersion: 1.0%{?dist:.fc#x}\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn version_guarded_restate_with_references_stays_unresolvable() {
+        // A guarded definition restating a lazy define whose
+        // body references another macro is not a restatement:
+        // the referenced value can still change.
+        let spec = "%if 0%{?fedora}\n%define c 1\n%else\n%define c 2\n%endif\n%define b %{c}\n%global b %{c}\n%define c 3\nVersion: %{b}.0\n";
+        assert_eq!(parse_spec_version(spec), None);
+        // Epoch and the other preamble tags define their
+        // macros; `_with_` definitions feed `%{with}`.
+        assert_eq!(
+            parse_spec_version("Epoch: 2\nVersion: 1.0%{defined epoch}\n"),
+            Some("1.01".to_string())
+        );
+        assert_eq!(
+            parse_spec_version(
+                "%define _with_dist 1\n%bcond_with dist\nVersion: 1.0%{with dist}\n"
+            ),
+            Some("1.01".to_string())
+        );
+        // `%undefine nil` removes the empty macro: the
+        // conditional forms no longer read it as defined.
+        assert_eq!(
+            parse_spec_version("%undefine nil\nVersion: 1.0%{defined nil}\n"),
+            None
+        );
+        // Characters RPM rejects in a version do not read as
+        // one through a conditional value.
+        assert_eq!(
+            parse_spec_version("%define dist 1\nVersion: 1.0%{?dist:-1}\n"),
             None
         );
     }

@@ -97,19 +97,37 @@ pub fn spec_release_line(line: &str) -> Option<String> {
     spec_tag_line(line, "release:")
 }
 
+/// The first token of a spec tag value: whitespace and a
+/// trailing `#` comment end it, except inside a `%{...}`
+/// macro, whose body may carry spaces (`%{defined dist}`).
+/// This is the one token reader every spec tag value uses.
+pub(crate) fn spec_value_token(rest: &str) -> &str {
+    let rest = rest.trim_start();
+    let mut nesting = 0usize;
+    let mut previous = '\0';
+    for (offset, ch) in rest.char_indices() {
+        match ch {
+            '{' if previous == '%' => nesting += 1,
+            '}' => nesting = nesting.saturating_sub(1),
+            '#' if nesting == 0 => return &rest[..offset],
+            ch if nesting == 0 && ch.is_whitespace() => return &rest[..offset],
+            _ => {}
+        }
+        previous = ch;
+    }
+    rest
+}
+
 /// The value of one `Tag:` spec line: the tag matches
 /// ASCII-casefolded, a trailing comment is not part of the
-/// value, and the value is the first whitespace token after
-/// the tag.
+/// value, and the value is the first token after the tag.
 fn spec_tag_line(line: &str, tag: &str) -> Option<String> {
     let trimmed = line.trim_start();
     // `to_ascii_lowercase` preserves byte length, so offsets in
     // the lowercased line are offsets in the original.
     let lower = trimmed.to_ascii_lowercase();
     lower.strip_prefix(tag)?;
-    let rest = &trimmed[tag.len()..];
-    let value = rest.split('#').next().unwrap_or(rest).trim();
-    let value = value.split_whitespace().next().unwrap_or("");
+    let value = spec_value_token(&trimmed[tag.len()..]);
     if value.is_empty() {
         return None;
     }
@@ -123,21 +141,22 @@ pub fn is_version_macro_reference(value: &str) -> bool {
     value.eq_ignore_ascii_case("%{version}") || value.eq_ignore_ascii_case("%version")
 }
 
-/// One `%define` / `%global` line: `(name, value)`, the value
-/// `None` when the definition carries none, or `None` when the
-/// line is not a definition. The keyword matches
+/// One `%define` / `%global` line: `(name, value, global)`,
+/// the value `None` when the definition carries none, or
+/// `None` when the line is not a definition. The keyword matches
 /// ASCII-casefolded and needs a following space
 /// (`%defineversion` is a macro invocation, not a definition);
 /// the name is one word and the value is the rest of the line
 /// with a trailing comment stripped. This is the one macro
 /// definition reader: the `Version:` expansion below and the
 /// Source0 resolution both read definitions through it.
-fn spec_macro_definition_parts(line: &str) -> Option<(String, Option<String>)> {
+fn spec_macro_definition_parts(line: &str) -> Option<(String, Option<String>, bool)> {
     let trimmed = line.trim_start();
     let lower = trimmed.to_ascii_lowercase();
-    let after_keyword = lower
-        .strip_prefix("%define")
-        .or_else(|| lower.strip_prefix("%global"))?;
+    let (after_keyword, global) = match lower.strip_prefix("%define") {
+        Some(rest) => (rest, false),
+        None => (lower.strip_prefix("%global")?, true),
+    };
     if !after_keyword.is_empty() && !after_keyword.starts_with(char::is_whitespace) {
         return None;
     }
@@ -153,7 +172,7 @@ fn spec_macro_definition_parts(line: &str) -> Option<(String, Option<String>)> {
     } else {
         Some(value.to_string())
     };
-    Some((name.to_string(), value))
+    Some((name.to_string(), value, global))
 }
 
 /// The macro name of one `%undefine` line, or `None` when the
@@ -175,7 +194,8 @@ fn spec_macro_undefinition(line: &str) -> Option<String> {
 /// name is exactly `version` (either case) — whether or not
 /// it carries a value.
 pub fn is_spec_version_macro(line: &str) -> bool {
-    spec_macro_definition_parts(line).is_some_and(|(name, _)| name.eq_ignore_ascii_case("version"))
+    spec_macro_definition_parts(line)
+        .is_some_and(|(name, _, _)| name.eq_ignore_ascii_case("version"))
         || spec_macro_undefinition(line).is_some_and(|name| name.eq_ignore_ascii_case("version"))
 }
 
@@ -185,12 +205,13 @@ pub fn is_spec_version_macro(line: &str) -> bool {
 /// None when the line does not define the `version` macro, or
 /// when it defines it with no value.
 pub fn spec_version_macro_value(line: &str) -> Option<String> {
-    let (name, value) = spec_macro_definition_parts(line)?;
+    let (name, value, _) = spec_macro_definition_parts(line)?;
     if !name.eq_ignore_ascii_case("version") {
         return None;
     }
     let value = value?;
-    value.split_whitespace().next().map(str::to_string)
+    let token = spec_value_token(&value);
+    (!token.is_empty()).then(|| token.to_string())
 }
 
 /// A spec section header line (`%description`, `%changelog`,
@@ -281,32 +302,153 @@ pub(crate) enum MacroDuplicatePolicy {
     Ambiguous,
 }
 
+/// One `%bcond_with` / `%bcond_without` line: `(name, with)`,
+/// or `None` when the line is neither. The keyword matches
+/// ASCII-casefolded and needs a following space, like the
+/// definition reader.
+fn spec_bcond(line: &str) -> Option<(String, bool)> {
+    let trimmed = line.trim_start();
+    let lower = trimmed.to_ascii_lowercase();
+    // `%bcond_without` first: it carries `%bcond_with` as a
+    // prefix.
+    let (after_keyword, with) = match lower.strip_prefix("%bcond_without") {
+        Some(rest) => (rest, false),
+        None => (lower.strip_prefix("%bcond_with")?, true),
+    };
+    if !after_keyword.is_empty() && !after_keyword.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let after_keyword = &trimmed[trimmed.len() - after_keyword.len()..];
+    after_keyword
+        .split_whitespace()
+        .next()
+        .map(|name| (name.to_string(), with))
+}
+
+/// One `%bcond_override_default` line's macro name, or
+/// `None` when the line is not one.
+fn spec_bcond_override(line: &str) -> Option<String> {
+    let trimmed = line.trim_start();
+    let lower = trimmed.to_ascii_lowercase();
+    let after_keyword = lower.strip_prefix("%bcond_override_default")?;
+    if !after_keyword.is_empty() && !after_keyword.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let after_keyword = &trimmed[trimmed.len() - after_keyword.len()..];
+    after_keyword.split_whitespace().next().map(str::to_string)
+}
+
+/// The macro a preamble tag line defines, with its value:
+/// the preamble tags define their macros (`%name`,
+/// `%version`, `%epoch`, `%summary`, `%SOURCE0`, ...) where
+/// they stand. The value is the first token, except
+/// `Summary:`, whose macro is the whole line.
+fn spec_tag_macro(line: &str) -> Option<(&'static str, String)> {
+    for (tag, macro_name) in [
+        ("name:", "name"),
+        ("version:", "version"),
+        ("release:", "release"),
+        ("epoch:", "epoch"),
+        ("url:", "url"),
+        ("license:", "license"),
+        ("group:", "group"),
+        ("vendor:", "vendor"),
+        ("distribution:", "distribution"),
+        ("packager:", "packager"),
+        ("buildarch:", "buildarch"),
+        ("source0:", "SOURCE0"),
+        ("source:", "SOURCE0"),
+        ("patch0:", "PATCH0"),
+        ("patch:", "PATCH0"),
+    ] {
+        if let Some(value) = spec_tag_line(line, tag) {
+            return Some((macro_name, value));
+        }
+    }
+    let trimmed = line.trim_start();
+    // The same ASCII-casefolded `strip_prefix` the other tag
+    // readers use: slicing at the tag length first would
+    // panic on a non-ASCII character straddling that byte.
+    // `to_ascii_lowercase` preserves byte length, so the
+    // remainder's length locates the value in the original.
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("summary:") {
+        let value = trimmed[trimmed.len() - rest.len()..].trim();
+        if !value.is_empty() {
+            return Some(("summary", value.to_string()));
+        }
+    }
+    None
+}
+
+/// How one macro stands while the preamble is collected.
+#[derive(Clone, PartialEq)]
+enum CollectState {
+    Value(String),
+    // Guarded: the value in force depends on a condition
+    // this reader does not evaluate.
+    Guarded,
+    // Defined twice with different text under the
+    // ambiguous-duplicates policy.
+    Ambiguous,
+}
+
 /// Collect the preamble's `%define` / `%global` definitions
 /// into the map `expand_spec_macros` reads. An empty
 /// definition defines the macro as empty, clearing any
 /// earlier value; `%undefine` removes it. A guarded
 /// definition or undefinition makes the macro unresolvable
 /// (`None` in the map, so uses stay literal) unless it
-/// restates the value already in force: the condition is not
-/// evaluated, so neither branch of an `%if`/`%else` pair can
-/// be trusted, while an unguarded definition after the guard
-/// overwrites either branch and resolves again.
+/// restates the literal value already in force: the
+/// condition is not evaluated, so neither branch of an
+/// `%if`/`%else` pair can be trusted, while an unguarded
+/// definition after the guard overwrites either branch and
+/// resolves again. The preamble tags seed their macros in
+/// order, and `%bcond_with` / `%bcond_without` follow RPM's
+/// `with_<name>` model.
 pub(crate) fn collect_spec_macros(
     lines: &[(&str, bool)],
     policy: MacroDuplicatePolicy,
 ) -> std::collections::HashMap<String, Option<String>> {
-    #[derive(Clone, PartialEq)]
-    enum State {
-        Value(String),
-        // Guarded: the value in force depends on a condition
-        // this reader does not evaluate.
-        Guarded,
-        // Defined twice with different text under the
-        // ambiguous-duplicates policy.
-        Ambiguous,
+    collect_spec_macros_and_tags(lines, policy).0
+}
+
+/// `collect_spec_macros` plus the frozen tag values: the
+/// first unguarded tag's expanded value per tag macro,
+/// removed when a guarded tag conflicts with it. The tag
+/// value stays the tag's even when a later `%define`
+/// overrides the macro.
+pub(crate) fn collect_spec_macros_and_tags(
+    lines: &[(&str, bool)],
+    policy: MacroDuplicatePolicy,
+) -> (
+    std::collections::HashMap<String, Option<String>>,
+    std::collections::HashMap<String, String>,
+) {
+    type State = CollectState;
+    // The expansion map, kept in step with `defs` on every
+    // mutation so a `%global` snapshot borrows it instead of
+    // cloning every definition per global.
+    fn sync(
+        snapshot: &mut std::collections::HashMap<String, Option<String>>,
+        key: &str,
+        state: Option<&State>,
+    ) {
+        match state {
+            Some(State::Value(value)) => {
+                snapshot.insert(key.to_string(), Some(value.clone()));
+            }
+            Some(State::Guarded | State::Ambiguous) => {
+                snapshot.insert(key.to_string(), None);
+            }
+            None => {
+                snapshot.remove(key);
+            }
+        }
     }
     fn apply_define(
         defs: &mut std::collections::HashMap<String, State>,
+        snapshot: &mut std::collections::HashMap<String, Option<String>>,
         key: String,
         value: &str,
         guarded: bool,
@@ -314,7 +456,13 @@ pub(crate) fn collect_spec_macros(
     ) {
         let next = if guarded {
             match defs.get(&key) {
-                Some(State::Value(existing)) if existing == value => return,
+                // Restating the literal value in force changes
+                // nothing either way. A body carrying macro
+                // references is no restatement: what it
+                // references can still change.
+                Some(State::Value(existing)) if existing == value && !value.contains('%') => {
+                    return;
+                }
                 Some(State::Ambiguous) => return,
                 _ => State::Guarded,
             }
@@ -329,13 +477,23 @@ pub(crate) fn collect_spec_macros(
                 _ => State::Value(value.to_string()),
             }
         };
+        sync(snapshot, &key, Some(&next));
         defs.insert(key, next);
     }
     fn apply_undefine(
         defs: &mut std::collections::HashMap<String, State>,
+        snapshot: &mut std::collections::HashMap<String, Option<String>>,
         key: &str,
         guarded: bool,
     ) {
+        if key == "nil" {
+            // `%{nil}` is RPM's empty macro; undefining it
+            // must not leave the expander reading it as
+            // defined. A guarded tombstone fails closed.
+            defs.insert(key.to_string(), State::Guarded);
+            sync(snapshot, key, Some(&State::Guarded));
+            return;
+        }
         if guarded {
             match defs.get(key) {
                 // Removing an absent macro, or one already
@@ -343,60 +501,220 @@ pub(crate) fn collect_spec_macros(
                 None | Some(State::Guarded | State::Ambiguous) => {}
                 Some(State::Value(_)) => {
                     defs.insert(key.to_string(), State::Guarded);
+                    sync(snapshot, key, Some(&State::Guarded));
                 }
             }
         } else {
             defs.remove(key);
+            sync(snapshot, key, None);
         }
     }
     let mut defs: std::collections::HashMap<String, State> = std::collections::HashMap::new();
+    let mut snapshot: std::collections::HashMap<String, Option<String>> =
+        std::collections::HashMap::new();
+    // Tag macros already seeded unguarded (first tag wins,
+    // as the tag readers read them) and the values guarded
+    // tags seeded, so a later tag can tell a restatement
+    // from a conflict. A define/undefine of the macro clears
+    // both: the macro is the define's from there.
+    let mut seeded_tags: std::collections::HashSet<&'static str> = std::collections::HashSet::new();
+    let mut guarded_tags: std::collections::HashMap<&'static str, Option<String>> =
+        std::collections::HashMap::new();
+    let mut tag_values: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
     for (line, guarded) in lines {
         if let Some(name) = spec_macro_undefinition(line) {
+            seeded_tags.retain(|macro_name| *macro_name != name);
+            guarded_tags.retain(|macro_name, _| *macro_name != name);
             // The `version` macro also answers to its canonical
             // lowercase name, whichever case named it.
             if policy == MacroDuplicatePolicy::LastWins && name.eq_ignore_ascii_case("version") {
-                apply_undefine(&mut defs, "version", *guarded);
+                apply_undefine(&mut defs, &mut snapshot, "version", *guarded);
             }
-            apply_undefine(&mut defs, &name, *guarded);
-        } else if let Some((name, value)) = spec_macro_definition_parts(line) {
+            apply_undefine(&mut defs, &mut snapshot, &name, *guarded);
+        } else if let Some((name, value, global)) = spec_macro_definition_parts(line) {
+            // A define after a tag overrides the tag's macro
+            // outright, in either duplicate policy: the seed
+            // is not a competing definition.
+            if seeded_tags.contains(name.as_str()) {
+                defs.remove(&name);
+                sync(&mut snapshot, &name, None);
+            }
+            seeded_tags.retain(|macro_name| *macro_name != name);
+            guarded_tags.retain(|macro_name, _| *macro_name != name);
             let value = value.unwrap_or_default();
+            // RPM timing: a `%global` body expands when it is
+            // defined, a `%define` body when it is used. An
+            // unguarded global therefore snapshots the
+            // definitions in force here — a later redefinition
+            // or undefinition cannot change it, while a macro
+            // not yet defined (or an escaped `%%{name}`, whose
+            // escape the snapshot consumes) stays literal in
+            // the snapshot and expands at use. A snapshot that
+            // captured a value this reader cannot know —
+            // guarded, ambiguous, rpm-evaluated, over budget,
+            // even through another define — is unresolvable
+            // like a guarded definition, never laundered into
+            // a plausible value by a later redefinition. The
+            // Source0 reader keeps `%{version}` literal
+            // through the snapshot, as it does at use.
+            let (value, guarded) = if global && !guarded {
+                match expand_spec_macros_checked(
+                    &value,
+                    &snapshot,
+                    policy == MacroDuplicatePolicy::Ambiguous,
+                ) {
+                    Some(expanded) => (expanded, false),
+                    None => (value, true),
+                }
+            } else {
+                (value, *guarded)
+            };
             if policy == MacroDuplicatePolicy::LastWins && name.eq_ignore_ascii_case("version") {
-                apply_define(&mut defs, "version".to_string(), &value, *guarded, policy);
+                apply_define(
+                    &mut defs,
+                    &mut snapshot,
+                    "version".to_string(),
+                    &value,
+                    guarded,
+                    policy,
+                );
             }
-            apply_define(&mut defs, name, &value, *guarded, policy);
+            apply_define(&mut defs, &mut snapshot, name, &value, guarded, policy);
+        } else if let Some((name, with)) = spec_bcond(line) {
+            // RPM's model: `%bcond_without foo` defines
+            // `with_foo` unless `_without_foo` is defined,
+            // `%bcond_with foo` defines `with_foo` only when
+            // `_with_foo` is defined, and `%{without foo}`
+            // reads "not defined with_foo" — there is no
+            // `without_foo` macro.
+            let (gate, define_when_defined) = if with {
+                (format!("_with_{name}"), true)
+            } else {
+                (format!("_without_{name}"), false)
+            };
+            let define = match defs.get(&gate) {
+                Some(State::Value(_)) => Some(define_when_defined),
+                Some(State::Guarded | State::Ambiguous) => None,
+                None => Some(!define_when_defined),
+            };
+            match define {
+                Some(true) => apply_define(
+                    &mut defs,
+                    &mut snapshot,
+                    format!("with_{name}"),
+                    "1",
+                    *guarded,
+                    policy,
+                ),
+                Some(false) => {}
+                None => apply_define(
+                    &mut defs,
+                    &mut snapshot,
+                    format!("with_{name}"),
+                    "1",
+                    true,
+                    policy,
+                ),
+            }
+        } else if let Some(name) = spec_bcond_override(line) {
+            // `%bcond_override_default` can flip the default
+            // this reader does not evaluate: `with_<name>`
+            // becomes unresolvable instead of guessed.
+            apply_define(
+                &mut defs,
+                &mut snapshot,
+                format!("with_{name}"),
+                "1",
+                true,
+                policy,
+            );
+        } else if let Some((macro_name, token)) = spec_tag_macro(line) {
+            // The preamble tags define their macros where
+            // they stand, so a `%global` after them snapshots
+            // the tag value and `%{defined version}` sees the
+            // tag. The token expands against the definitions
+            // in force here; a guarded tag, or a token this
+            // reader cannot resolve, seeds an unresolvable
+            // macro. The first unguarded tag wins; a guarded
+            // tag conflicting with the unguarded one makes
+            // the macro unresolvable in either order.
+            let expanded = expand_spec_macros_checked(
+                &token,
+                &snapshot,
+                policy == MacroDuplicatePolicy::Ambiguous,
+            )
+            .filter(|value| {
+                !matches!(macro_name, "version" | "release" | "epoch") || !value.contains('#')
+            });
+            if *guarded {
+                let conflict = match (&expanded, defs.get(macro_name)) {
+                    (Some(value), Some(State::Value(existing))) => existing != value,
+                    (Some(_), None) => false,
+                    _ => true,
+                };
+                guarded_tags.insert(macro_name, expanded);
+                if conflict {
+                    tag_values.remove(macro_name);
+                }
+                if conflict && !matches!(defs.get(macro_name), Some(State::Ambiguous)) {
+                    defs.insert(macro_name.to_string(), State::Guarded);
+                    sync(&mut snapshot, macro_name, Some(&State::Guarded));
+                }
+            } else if seeded_tags.contains(macro_name) {
+                // First unguarded tag wins.
+            } else {
+                seeded_tags.insert(macro_name);
+                let guarded_conflict = guarded_tags
+                    .get(macro_name)
+                    .is_some_and(|guarded_value| guarded_value != &expanded);
+                match expanded {
+                    Some(value) if !guarded_conflict => {
+                        tag_values.insert(macro_name.to_string(), value.clone());
+                        let state = State::Value(value);
+                        sync(&mut snapshot, macro_name, Some(&state));
+                        defs.insert(macro_name.to_string(), state);
+                    }
+                    _ => {
+                        if !matches!(defs.get(macro_name), Some(State::Ambiguous)) {
+                            defs.insert(macro_name.to_string(), State::Guarded);
+                            sync(&mut snapshot, macro_name, Some(&State::Guarded));
+                        }
+                    }
+                }
+            }
         }
     }
-    defs.into_iter()
-        .map(|(name, state)| {
-            let value = match state {
-                State::Value(value) => Some(value),
-                State::Guarded | State::Ambiguous => None,
-            };
-            (name, value)
-        })
-        .collect()
+    (snapshot, tag_values)
 }
 
 /// Expand the spec's own `%define` / `%global` macros in
-/// `value`: `%{name}` and `%name` from the definitions, an
-/// unknown `%{name}` left literal, `%{?name}` empty when
-/// undefined, `%{?name:value}` the value when defined and
-/// empty when not, `%{!?name:value}` the inverse. A
-/// definition recorded as `None` (an ambiguous duplicate or
-/// a guarded definition) or one rpm evaluates
-/// (`%(...)`, `%{lua`) leaves the use literal. `%%` is the
-/// escape for a literal `%`: it is copied through the passes
-/// untouched and collapsed only after the last one, so it is
-/// never re-expanded — not even when another macro in the same
-/// value expands. With `preserve_version`, `%{version}` is
-/// left as written: the Source0 reader reads the tag scheme
-/// from it, while the `Version:` reader expands it like any
-/// other macro. The output of every pass is bounded
-/// (`MAX_EXPANDED_SPEC_VALUE_BYTES`): repeated macro
-/// references multiply on each pass, so a value that would
-/// grow past the budget stays unresolved — the input is
-/// returned as written, macro and all, and the caller fails
-/// closed on it instead of allocating the product.
+/// `value`: `%{name}` and `%name` from the definitions,
+/// `%{?name}` empty when undefined, `%{?name:value}` the
+/// value when defined and empty when not, `%{!?name:value}`
+/// the inverse, the bare `%{!?name}` empty either way, an
+/// empty conditional value reading as the bare form, and
+/// the `%{defined name}` / `%{undefined name}` /
+/// `%{with name}` / `%{without name}` builtins answering
+/// 1/0. A conditional value may itself carry macros. An
+/// unknown plain macro, a definition recorded as `None`
+/// (an ambiguous duplicate or a guarded definition), and
+/// one rpm evaluates (`%(...)`, `%{lua`) stay literal, so
+/// the caller fails closed instead of reading a
+/// wrong-but-plausible value. `%%` is the escape for a
+/// literal `%` and is never re-expanded. Expansion is
+/// recursive, as RPM's is: a macro body expands in place
+/// and the result is never rescanned, so a `%` an expansion
+/// produces does not form a macro with the text after it
+/// (`%{a}{b}` with `a` = `%` is the literal `%{b}`). With
+/// `preserve_version`, `%{version}` is left as written: the
+/// Source0 reader reads the tag scheme from it, while the
+/// `Version:` reader expands it like any other macro. The
+/// output is bounded (`MAX_EXPANDED_SPEC_VALUE_BYTES`):
+/// repeated macro references multiply, so a value that
+/// would grow past the budget stays unresolved — the input
+/// is returned as written, macro and all, and the caller
+/// fails closed on it instead of allocating the product.
 pub(crate) fn expand_spec_macros(
     value: &str,
     defs: &std::collections::HashMap<String, Option<String>>,
@@ -409,220 +727,415 @@ pub(crate) fn expand_spec_macros(
 /// The values expanded here are a `Version:`, a `Name:`, a
 /// `URL:`, and a `Source0:` — all far under this in a real
 /// spec; the budget exists so repeated macro references
-/// cannot multiply the allocation on every pass.
+/// cannot multiply the allocation.
 const MAX_EXPANDED_SPEC_VALUE_BYTES: usize = 64 * 1024;
+
+/// The deepest macro nesting expansion follows. A cycle or
+/// a chain past this leaves the use literal, so the caller
+/// fails closed instead of recursing without bound.
+const MAX_MACRO_EXPANSION_DEPTH: usize = 32;
 
 /// `expand_spec_macros` with its output budget stated: every
 /// append is checked against `max_bytes` before the buffer
-/// grows, and a pass that would exceed it returns the input
-/// unresolved instead of the partial expansion.
+/// grows, and an expansion that would exceed it returns the
+/// input unresolved instead of the partial expansion.
 fn expand_spec_macros_bounded(
     value: &str,
     defs: &std::collections::HashMap<String, Option<String>>,
     preserve_version: bool,
     max_bytes: usize,
 ) -> String {
-    // Append `chunk` only while the output stays within the
-    // budget; false means the expansion is over budget and
-    // the caller returns the input unresolved.
-    fn append(out: &mut Vec<u8>, chunk: &[u8], max_bytes: usize) -> bool {
-        if chunk.len() > max_bytes.saturating_sub(out.len()) {
+    let mut expander = Expander::new(defs, preserve_version, max_bytes);
+    let mut out: Vec<u8> = Vec::with_capacity(value.len().min(max_bytes));
+    if expander.expand(value, 0, &mut out) {
+        String::from_utf8(out)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+    } else {
+        value.to_string()
+    }
+}
+
+/// `expand_spec_macros` for a `%global` snapshot: `None`
+/// when the expansion captured a value this reader cannot
+/// know — a guarded or ambiguous macro, one rpm evaluates,
+/// an unexpandable form, or an over-budget expansion — so
+/// the snapshot is unresolvable instead of a literal
+/// leftover a later redefinition could launder. A macro
+/// not yet defined stays literal and is not unresolvable:
+/// it expands at use, as RPM's snapshot does.
+fn expand_spec_macros_checked(
+    value: &str,
+    defs: &std::collections::HashMap<String, Option<String>>,
+    preserve_version: bool,
+) -> Option<String> {
+    let mut expander = Expander::new(defs, preserve_version, MAX_EXPANDED_SPEC_VALUE_BYTES);
+    let mut out: Vec<u8> = Vec::with_capacity(value.len().min(MAX_EXPANDED_SPEC_VALUE_BYTES));
+    if expander.expand(value, 0, &mut out) && !expander.unresolved {
+        String::from_utf8(out).ok()
+    } else {
+        None
+    }
+}
+
+/// The most macro uses one expansion follows. The output
+/// budget bounds bytes, not work: a doubling chain ending
+/// in an empty macro expands exponentially many empty
+/// leaves under it, so the uses are budgeted too and an
+/// over-budget expansion stays unresolved.
+const MAX_MACRO_EXPANSIONS: usize = 8192;
+
+/// One recursive expansion: the definitions, the output
+/// budget, the work budget, whether anything unresolvable
+/// was captured along the way, and the per-macro
+/// rpm-evaluated verdicts already computed.
+struct Expander<'a> {
+    defs: &'a std::collections::HashMap<String, Option<String>>,
+    preserve_version: bool,
+    max_bytes: usize,
+    expansions: usize,
+    unresolved: bool,
+    rpm_evaluated: std::collections::HashMap<String, bool>,
+}
+
+impl<'a> Expander<'a> {
+    fn new(
+        defs: &'a std::collections::HashMap<String, Option<String>>,
+        preserve_version: bool,
+        max_bytes: usize,
+    ) -> Self {
+        Expander {
+            defs,
+            preserve_version,
+            max_bytes,
+            expansions: 0,
+            unresolved: false,
+            rpm_evaluated: std::collections::HashMap::new(),
+        }
+    }
+
+    /// Append `chunk` only while the output stays within the
+    /// budget; false means the expansion is over budget and
+    /// the caller returns the input unresolved.
+    fn append(&mut self, out: &mut Vec<u8>, chunk: &[u8]) -> bool {
+        if chunk.len() > self.max_bytes.saturating_sub(out.len()) {
+            self.unresolved = true;
             return false;
         }
         out.extend_from_slice(chunk);
         true
     }
-    // Byte-wise: the output is built from slices of the (valid UTF-8)
-    // input and definition values, so it stays valid UTF-8 without
-    // ever decoding a character.
-    let original = value;
-    let mut value = value.to_string();
-    // Whether a definition is one rpm evaluates (`%(...)`,
-    // `%{lua`), checked once per macro: the check scans the
-    // whole definition, so repeating it per reference is
-    // quadratic in references × definition length, and the
-    // output budget does not bound that scanning. The
-    // definitions do not change across passes.
-    let mut rpm_evaluated: std::collections::HashMap<String, bool> =
-        std::collections::HashMap::new();
-    for _ in 0..5 {
-        let mut out: Vec<u8> = Vec::with_capacity(value.len().min(max_bytes));
-        let bytes = value.as_bytes();
+
+    /// Whether rpm evaluates `name`'s definition
+    /// (`%(...)`, `%{lua`), checked once per macro: the
+    /// check scans the whole definition, so repeating it
+    /// per reference is quadratic in references ×
+    /// definition length, and neither budget bounds that
+    /// scanning — a rpm-evaluated use expands nothing and
+    /// charges one use. The definitions do not change
+    /// during an expansion.
+    fn def_is_rpm_evaluated(&mut self, name: &str) -> bool {
+        if let Some(&evaluated) = self.rpm_evaluated.get(name) {
+            return evaluated;
+        }
+        let evaluated = match self.defs.get(name) {
+            Some(Some(def)) => def.contains("%(") || def.contains("%{lua"),
+            _ => false,
+        };
+        self.rpm_evaluated.insert(name.to_string(), evaluated);
+        evaluated
+    }
+
+    /// Count one macro use against the work budget; false
+    /// when it runs out.
+    fn count_expansion(&mut self) -> bool {
+        self.expansions += 1;
+        if self.expansions > MAX_MACRO_EXPANSIONS {
+            self.unresolved = true;
+            return false;
+        }
+        true
+    }
+
+    /// Expand `input` into `out`, recursively. False means a
+    /// budget ran out; the caller discards the partial
+    /// output and returns the original input unresolved.
+    /// Byte-wise: the output is built from slices of the
+    /// (valid UTF-8) input and definition values, so it
+    /// stays valid UTF-8 without ever decoding a character.
+    fn expand(&mut self, input: &str, depth: usize, out: &mut Vec<u8>) -> bool {
+        // Charge the scan itself: a discarded conditional
+        // body or a huge literal is work even when it
+        // expands nothing.
+        self.expansions += input.len() / 64;
+        if self.expansions > MAX_MACRO_EXPANSIONS {
+            self.unresolved = true;
+            return false;
+        }
+        let bytes = input.as_bytes();
         let mut i = 0;
-        let mut changed = false;
-        // Once a braced opener finds no closing brace, no
-        // later opener in this pass can find one either — its
-        // suffix is a subset — so the search runs once per
-        // pass, not once per opener over the whole remaining
-        // suffix. Plain macros and `%%` escapes after an
-        // unclosed opener still read as written.
-        let mut no_closing_brace = false;
+        // The matching `}` for every `{`, computed once on
+        // the first braced opener (see `matching_braces`).
+        let mut brace_matches: Option<std::collections::HashMap<usize, usize>> = None;
         while i < bytes.len() {
-            if bytes[i] == b'%' && i + 1 < bytes.len() && bytes[i + 1] == b'%' {
-                // `%%` is the escape for a literal `%`: copy both
-                // bytes and never re-expand them — the collapsed
-                // `%` is restored after the loop, so a `%{name}`
-                // the collapse produces (or one another macro's
-                // expansion in the same pass sits next to) stays
-                // literal.
-                if !append(&mut out, b"%%", max_bytes) {
-                    return original.to_string();
+            if bytes[i] != b'%' {
+                // Copy the literal run up to the next `%` whole.
+                let start = i;
+                while i < bytes.len() && bytes[i] != b'%' {
+                    i += 1;
+                }
+                if !self.append(out, &bytes[start..i]) {
+                    return false;
+                }
+                continue;
+            }
+            if i + 1 >= bytes.len() {
+                return self.append(out, b"%");
+            }
+            if bytes[i + 1] == b'%' {
+                // `%%` is the escape for a literal `%`: append
+                // the percent and never re-expand it, so a
+                // following `{name}` stays literal text.
+                if !self.append(out, b"%") {
+                    return false;
                 }
                 i += 2;
-            } else if bytes[i] == b'%' && i + 1 < bytes.len() {
-                // `%{?name}`, `%{?name:value}`, `%{!?name:value}`,
-                // `%{name}`, or `%name`. A braced form whose name
-                // is not a macro name (`%{lua:...}`, `%{name:value}`
-                // without the `?`), or whose conditional value
-                // itself carries a macro, is not expanded here:
-                // it stays literal, so the caller fails closed
-                // instead of reading a wrong-but-plausible value.
-                let (name, conditional, end) = if bytes[i + 1] == b'{' {
-                    let close = if no_closing_brace {
-                        None
-                    } else {
-                        let close = value[i + 2..].find('}');
-                        no_closing_brace = close.is_none();
-                        close
-                    };
-                    let Some(close) = close else {
-                        if !append(&mut out, b"%", max_bytes) {
-                            return original.to_string();
-                        }
-                        i += 1;
-                        continue;
-                    };
-                    let inner = &value[i + 2..i + 2 + close];
-                    let end = i + 2 + close + 1;
-                    let (negated, body) = match inner.strip_prefix("!?") {
-                        Some(rest) => (true, rest),
-                        None => (false, inner),
-                    };
-                    let (conditional, body) = match body.strip_prefix('?') {
-                        Some(rest) => (true, rest),
-                        None if negated => (true, body),
-                        None => (false, body),
-                    };
-                    let (name, conditional_value) = match body.split_once(':') {
-                        Some((name, text)) if conditional => (name, Some(text.to_string())),
-                        Some(_) => (body, None),
-                        None => (body, None),
-                    };
-                    let valid_name = !name.is_empty()
-                        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-                    let valid_value = conditional_value
-                        .as_deref()
-                        .is_none_or(|text| !text.contains('%') && !text.contains('{'));
-                    if !valid_name || !valid_value || (negated && conditional_value.is_none()) {
-                        if !append(&mut out, &value.as_bytes()[i..end], max_bytes) {
-                            return original.to_string();
-                        }
-                        i = end;
-                        continue;
+                continue;
+            }
+            if bytes[i + 1] == b'{' {
+                // The matching close, counting nested braces
+                // so a conditional value carrying a macro
+                // (`%{?dist:%{sfx}}`) parses whole.
+                let matches = brace_matches.get_or_insert_with(|| matching_braces(bytes));
+                let Some(&close) = matches.get(&(i + 1)) else {
+                    if !self.append(out, b"%") {
+                        return false;
                     }
-                    (
-                        name.to_string(),
-                        conditional.then_some((negated, conditional_value)),
-                        end,
-                    )
-                } else {
-                    let rest = &value[i + 1..];
-                    let len = rest
-                        .chars()
-                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                        .map(char::len_utf8)
-                        .sum::<usize>();
-                    if len == 0 {
-                        if !append(&mut out, b"%", max_bytes) {
-                            return original.to_string();
-                        }
-                        i += 1;
-                        continue;
-                    }
-                    (rest[..len].to_string(), None, i + 1 + len)
-                };
-                if preserve_version && name == "version" {
-                    if !append(&mut out, &value.as_bytes()[i..end], max_bytes) {
-                        return original.to_string();
-                    }
-                    i = end;
+                    i += 1;
                     continue;
-                }
-                let definition = defs.get(&name);
-                let def_is_rpm_evaluated = match definition {
-                    Some(Some(def)) => match rpm_evaluated.get(&name) {
-                        Some(&evaluated) => evaluated,
-                        None => {
-                            let evaluated = def.contains("%(") || def.contains("%{lua");
-                            rpm_evaluated.insert(name.clone(), evaluated);
-                            evaluated
-                        }
-                    },
-                    _ => false,
                 };
-                match (definition, &conditional) {
-                    // Defined: `%{?name:value}` expands the
-                    // value, `%{!?name:value}` nothing, and the
-                    // plain forms the definition itself — unless
-                    // rpm evaluates it, which stays literal.
-                    (Some(Some(_)), Some((false, Some(text)))) => {
-                        if !append(&mut out, text.as_bytes(), max_bytes) {
-                            return original.to_string();
-                        }
-                        changed = true;
-                    }
-                    (Some(Some(_)), Some((true, Some(_)))) => {
-                        changed = true;
-                    }
-                    (Some(Some(def)), _) if !def_is_rpm_evaluated => {
-                        if !append(&mut out, def.as_bytes(), max_bytes) {
-                            return original.to_string();
-                        }
-                        changed = true;
-                    }
-                    // Undefined: the conditional forms expand
-                    // their value (or nothing) instead of
-                    // staying literal.
-                    // `%{?name}` / `%{?name:value}` with no
-                    // definition expands nothing; the value is
-                    // for the defined case above.
-                    (None, Some((false, _))) => {
-                        changed = true;
-                    }
-                    (None, Some((true, Some(text)))) => {
-                        if !append(&mut out, text.as_bytes(), max_bytes) {
-                            return original.to_string();
-                        }
-                        changed = true;
-                    }
-                    _ => {
-                        // Ambiguous or guarded definition, an
-                        // undefined plain macro, or a definition
-                        // rpm evaluates: leave the use literal.
-                        if !append(&mut out, &value.as_bytes()[i..end], max_bytes) {
-                            return original.to_string();
-                        }
-                    }
+                let inner = &input[i + 2..close];
+                let literal = &input[i..=close];
+                if !self.count_expansion() || !self.expand_braced(inner, literal, depth, out) {
+                    return false;
                 }
-                i = end;
-            } else {
-                if !append(&mut out, &bytes[i..i + 1], max_bytes) {
-                    return original.to_string();
+                i = close + 1;
+                continue;
+            }
+            // Bare `%name`.
+            let rest = &input[i + 1..];
+            let len = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .map(char::len_utf8)
+                .sum::<usize>();
+            if len == 0 {
+                if !self.append(out, b"%") {
+                    return false;
                 }
                 i += 1;
+                continue;
+            }
+            let name = &rest[..len];
+            let literal = &input[i..i + 1 + len];
+            if !self.count_expansion() || !self.expand_plain(name, literal, depth, out) {
+                return false;
+            }
+            i += 1 + len;
+        }
+        true
+    }
+
+    /// Expand one plain macro use (`%name` or `%{name}`):
+    /// the definition, expanded recursively, or the literal
+    /// use when the macro is unknown, unresolvable,
+    /// rpm-evaluated, preserved, or nested past the depth
+    /// bound. `%{nil}` is RPM's empty macro.
+    fn expand_plain(&mut self, name: &str, literal: &str, depth: usize, out: &mut Vec<u8>) -> bool {
+        if self.preserve_version && name == "version" {
+            return self.append(out, literal.as_bytes());
+        }
+        // The definition borrows for `'a`, not for the
+        // `&mut self` call, so it expands in place without
+        // a per-reference clone.
+        let defs = self.defs;
+        match defs.get(name) {
+            Some(Some(def)) if depth < MAX_MACRO_EXPANSION_DEPTH => {
+                if self.def_is_rpm_evaluated(name) {
+                    self.unresolved = true;
+                    self.append(out, literal.as_bytes())
+                } else {
+                    self.expand(def, depth + 1, out)
+                }
+            }
+            None if name == "nil" => true,
+            Some(_) => {
+                // Guarded/ambiguous, or nested past the depth
+                // bound: captured unknown, not merely absent.
+                self.unresolved = true;
+                self.append(out, literal.as_bytes())
+            }
+            None => self.append(out, literal.as_bytes()),
+        }
+    }
+
+    /// Expand one braced macro use, `inner` being the text
+    /// between the braces and `literal` the whole
+    /// `%{...}`: the conditional forms, the defined/with
+    /// builtins, and plain `%{name}`. A form this reader
+    /// does not expand (`%{lua:...}`, `%{name:value}`
+    /// without the `?`) stays literal, so the caller fails
+    /// closed.
+    fn expand_braced(
+        &mut self,
+        inner: &str,
+        literal: &str,
+        depth: usize,
+        out: &mut Vec<u8>,
+    ) -> bool {
+        // `%{defined name}`, `%{undefined name}`,
+        // `%{with name}`, `%{without name}` answer 1/0:
+        // `with` is "defined with_<name>", `without` its
+        // negation. A guarded or ambiguous definition is
+        // neither known-defined nor known-absent, so the use
+        // stays literal. `%{nil}` counts as defined.
+        let builtin_form = inner.split_once(' ').and_then(|(builtin, name)| {
+            (matches!(builtin, "defined" | "undefined" | "with" | "without")
+                && valid_macro_name(name))
+            .then_some((builtin, name))
+        });
+        if let Some((builtin, name)) = builtin_form {
+            let key = match builtin {
+                "with" | "without" => format!("with_{name}"),
+                _ => name.to_string(),
+            };
+            let answer = match self.defs.get(&key) {
+                Some(Some(_)) => Some(true),
+                None if builtin == "defined" || builtin == "undefined" => Some(name == "nil"),
+                None => Some(false),
+                Some(None) => None,
+            };
+            return match answer {
+                Some(defined) => {
+                    let yes = defined == matches!(builtin, "defined" | "with");
+                    self.append(out, if yes { b"1" } else { b"0" })
+                }
+                None => {
+                    self.unresolved = true;
+                    self.append(out, literal.as_bytes())
+                }
+            };
+        }
+        let (negated, body) = match inner.strip_prefix("!?") {
+            Some(rest) => (true, rest),
+            None => (false, inner),
+        };
+        let (conditional, body) = match body.strip_prefix('?') {
+            Some(rest) => (true, rest),
+            None if negated => (true, body),
+            None => (false, body),
+        };
+        let (name, conditional_value) = match body.split_once(':') {
+            Some((name, text)) if conditional => {
+                // An empty conditional value is the bare
+                // form: `%{?name:}` expands the definition
+                // itself.
+                (name, (!text.is_empty()).then_some(text))
+            }
+            Some(_) => (body, None),
+            None => (body, None),
+        };
+        if !valid_macro_name(name) {
+            self.unresolved = true;
+            return self.append(out, literal.as_bytes());
+        }
+        if !conditional {
+            return self.expand_plain(name, literal, depth, out);
+        }
+        if self.preserve_version && name == "version" {
+            return self.append(out, literal.as_bytes());
+        }
+        // `%{nil}` counts as defined (empty), so its
+        // conditional forms take the defined branch.
+        enum Definition<'a> {
+            Defined(&'a str),
+            Unresolvable,
+            Undefined,
+        }
+        let defs = self.defs;
+        let definition = match defs.get(name) {
+            Some(Some(def)) => Definition::Defined(def),
+            Some(None) => Definition::Unresolvable,
+            None if name == "nil" => Definition::Defined(""),
+            None => Definition::Undefined,
+        };
+        match (definition, negated, conditional_value) {
+            // Defined: `%{?name:value}` expands the value,
+            // `%{!?name...}` nothing, and the bare `%{?name}`
+            // the definition itself — unless rpm evaluates
+            // it.
+            (Definition::Defined(_), false, Some(text)) if depth < MAX_MACRO_EXPANSION_DEPTH => {
+                self.expand(text, depth + 1, out)
+            }
+            (Definition::Defined(_), true, _) => true,
+            (Definition::Defined(def), false, None) if depth < MAX_MACRO_EXPANSION_DEPTH => {
+                if self.def_is_rpm_evaluated(name) {
+                    self.unresolved = true;
+                    self.append(out, literal.as_bytes())
+                } else {
+                    self.expand(def, depth + 1, out)
+                }
+            }
+            // Undefined: `%{?name...}` expands nothing,
+            // `%{!?name:value}` the value, `%{!?name}`
+            // nothing.
+            (Definition::Undefined, false, _) => true,
+            (Definition::Undefined, true, Some(text)) if depth < MAX_MACRO_EXPANSION_DEPTH => {
+                self.expand(text, depth + 1, out)
+            }
+            (Definition::Undefined, true, None) => true,
+            // A guarded or ambiguous definition: the branch
+            // depends on a condition this reader does not
+            // evaluate, except the bare negated form, which
+            // is empty either way.
+            (Definition::Unresolvable, true, None) => true,
+            _ => {
+                self.unresolved = true;
+                self.append(out, literal.as_bytes())
             }
         }
-        let expanded = String::from_utf8(out)
-            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
-        if !changed || expanded == value {
-            value = expanded;
-            break;
-        }
-        value = expanded;
     }
-    // The `%%` escapes survive the passes untouched; collapse them
-    // to literal `%` only now that no further expansion runs.
-    value.replace("%%", "%")
+}
+
+/// The matching `}` index for every `{` in `bytes` that
+/// has one, counting nested braces. One stack pass:
+/// searching from each braced opener instead rescans the
+/// suffix per opener, quadratic on repeated unclosed
+/// openers (`%{` repeated), and an unclosed opener charges
+/// no macro use, so neither budget bounds that scanning.
+/// A later opener can still match when an earlier one does
+/// not (`%{unclosed %{a}`), so one failed search does not
+/// settle the rest; the whole matching is computed once.
+fn matching_braces(bytes: &[u8]) -> std::collections::HashMap<usize, usize> {
+    let mut open: Vec<usize> = Vec::new();
+    let mut matches = std::collections::HashMap::new();
+    for (at, byte) in bytes.iter().enumerate() {
+        match byte {
+            b'{' => open.push(at),
+            b'}' => {
+                if let Some(start) = open.pop() {
+                    matches.insert(start, at);
+                }
+            }
+            _ => {}
+        }
+    }
+    matches
+}
+
+/// True for a macro name this reader expands: non-empty,
+/// ASCII alphanumerics and `_`.
+fn valid_macro_name(name: &str) -> bool {
+    !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// Extract the Version field from a spec file, macro-expanded.
@@ -664,7 +1177,14 @@ pub fn parse_spec_version(spec_text: &str) -> Option<String> {
         return None;
     }
     let expanded = expand_spec_macros(&raw, &defs, false);
-    if expanded.is_empty() || expanded.contains('%') || expanded.chars().any(char::is_whitespace) {
+    // RPM's version charset: alphanumerics and `. _ + ~ ^`.
+    // Anything else (`-`, `:`, `#`, a leftover `%`, ...)
+    // is not a version, however it was spelled.
+    if expanded.is_empty()
+        || !expanded
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '~' | '^'))
+    {
         return None;
     }
     Some(expanded)
@@ -938,10 +1458,10 @@ mod tests {
 
     #[test]
     fn spec_version_macro_expansion_is_bounded() {
-        // Repeated macro references multiply on every pass:
-        // each level names the previous eight times, so the
-        // five passes turn `%{l4}` into 8^4 copies of a
-        // 64-byte value. Past the expansion budget the value
+        // Repeated macro references multiply: each level
+        // names the previous eight times, so `%{l4}` would
+        // expand to 8^4 copies of a 64-byte value. Past the
+        // expansion budget the value
         // stays unresolved and reads as no version, instead
         // of allocating the product.
         let leaf = "1".repeat(64);
@@ -952,11 +1472,30 @@ mod tests {
     }
 
     #[test]
+    fn spec_version_macro_expansion_work_is_bounded() {
+        // A doubling chain ending in an empty macro expands
+        // exponentially many empty leaves: the output budget
+        // never trips, so the work budget is what keeps the
+        // expansion from hanging. Over it, the value stays
+        // unresolved and reads as no version.
+        let mut spec = String::from("%define a31 %{nil}\n");
+        for level in (0..31).rev() {
+            spec.push_str(&format!(
+                "%define a{level} %{{a{}}}%{{a{}}}\n",
+                level + 1,
+                level + 1
+            ));
+        }
+        spec.push_str("Name: foo\nVersion: 1.0%{a0}\n");
+        assert_eq!(parse_spec_version(&spec), None);
+    }
+
+    #[test]
     fn expand_spec_macros_bounded_returns_unresolved_past_the_budget() {
         // The budget is checked before the buffer grows: an
         // expansion that fits exactly expands, one byte past
-        // it returns the input unresolved, and growth on a
-        // later pass is bounded the same way.
+        // it returns the input unresolved, and growth through
+        // a nested macro is bounded the same way.
         let mut defs = std::collections::HashMap::new();
         defs.insert("a".to_string(), Some("12345678".to_string()));
         defs.insert("b".to_string(), Some("%{a}%{a}".to_string()));
@@ -997,6 +1536,13 @@ mod tests {
             expand_spec_macros("%{a} %{unclosed %{a", &defs, false),
             "1 %{unclosed %{a"
         );
+        // A later opener can match when an earlier one does
+        // not: the unclosed opener stays literal and the
+        // closed one still expands.
+        assert_eq!(
+            expand_spec_macros("%{unclosed %{a}", &defs, false),
+            "%{unclosed 1"
+        );
     }
 
     #[test]
@@ -1004,8 +1550,8 @@ mod tests {
         // Repeated unclosed openers: each one searching the
         // whole remaining suffix for a closing brace is
         // quadratic in the input, and the output budget does
-        // not bound that scanning. One failed search settles
-        // every later opener in the pass. Repeated references
+        // not bound that scanning; the brace matching is
+        // computed once. Repeated references
         // to a definition rpm evaluates are the same shape:
         // the evaluable check scans the definition once, not
         // once per reference.
@@ -1020,6 +1566,22 @@ mod tests {
         assert_eq!(
             expand_spec_macros_bounded(&references, &defs, false, references.len()),
             references
+        );
+        // The conditional bare form reads the same cached
+        // verdict, not a fresh scan per reference.
+        let conditional = "%{?a}".repeat(40_000);
+        assert_eq!(
+            expand_spec_macros_bounded(&conditional, &defs, false, conditional.len()),
+            conditional
+        );
+        // Repeated unclosed openers inside the work budget:
+        // searching the suffix from each opener is quadratic
+        // in the input, and an unclosed opener charges no
+        // macro use. The brace matching is one pass.
+        let unclosed = "%{".repeat(60_000);
+        assert_eq!(
+            expand_spec_macros_bounded(&unclosed, &defs, false, unclosed.len()),
+            unclosed
         );
     }
 
@@ -1038,5 +1600,20 @@ mod tests {
         // ...but a bare `%define version` still defines the macro.
         assert!(is_spec_version_macro("%define version"));
         assert!(!is_spec_version_macro("%define foo_version 1"));
+    }
+
+    #[test]
+    fn spec_tag_macro_non_ascii_comment_does_not_panic() {
+        // The `é` straddles byte 8, where the `summary:` prefix
+        // check used to slice: a preamble comment is not a tag
+        // line, and reading it must not panic.
+        assert_eq!(spec_tag_macro("# abcdeé comment"), None);
+        // The summary seed still reads, case and non-ASCII
+        // value preserved.
+        assert_eq!(
+            spec_tag_macro("Summary: Café Tool"),
+            Some(("summary", "Café Tool".to_string()))
+        );
+        assert_eq!(spec_tag_macro("summary:"), None);
     }
 }

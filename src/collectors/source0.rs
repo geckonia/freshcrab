@@ -590,13 +590,7 @@ fn spec_tag_value<'a>(line: &'a str, tag: &str) -> Option<&'a str> {
     // The token comes from the original line, not the lowered copy:
     // offsets match because lowercasing preserves byte length.
     let original_rest = &trimmed[tag.len()..];
-    let token = original_rest
-        .split('#')
-        .next()
-        .unwrap_or("")
-        .split_whitespace()
-        .next()
-        .unwrap_or("");
+    let token = crate::version::spec_value_token(original_rest);
     if token.is_empty() { None } else { Some(token) }
 }
 
@@ -611,7 +605,7 @@ fn spec_tag_value<'a>(line: &'a str, tag: &str) -> Option<&'a str> {
 /// so a source built from one stays macro-tainted.
 pub fn parse_spec_sources(spec_text: &str) -> SpecSources {
     let lines = crate::version::spec_preamble_lines(spec_text);
-    let mut defs = crate::version::collect_spec_macros(
+    let (defs, tag_values) = crate::version::collect_spec_macros_and_tags(
         &lines,
         crate::version::MacroDuplicatePolicy::Ambiguous,
     );
@@ -638,33 +632,20 @@ pub fn parse_spec_sources(spec_text: &str) -> SpecSources {
             Some(value)
         }
     }
-    let mut name = TagSlot::default();
-    let mut url = TagSlot::default();
     let mut source0 = TagSlot::default();
     for (line, guarded) in &lines {
-        if let Some(value) = spec_tag_value(line, "Name:") {
-            name.offer(value.to_string(), *guarded);
-        }
-        if let Some(value) = spec_tag_value(line, "URL:") {
-            url.offer(value.to_string(), *guarded);
-        }
         if let Some(value) =
             spec_tag_value(line, "Source0:").or_else(|| spec_tag_value(line, "Source:"))
         {
             source0.offer(value.to_string(), *guarded);
         }
     }
-    if let Some(name) = name.resolve() {
-        let expanded = crate::version::expand_spec_macros(&name, &defs, true);
-        defs.insert("name".to_string(), Some(expanded));
-    }
-    if let Some(url) = url.resolve() {
-        defs.insert(
-            "url".to_string(),
-            Some(crate::version::expand_spec_macros(&url, &defs, true)),
-        );
-    }
-    let url = defs.get("url").cloned().flatten();
+    // The `URL:` tag value, frozen where the tag stands;
+    // `%url` in the source follows the macro, which a later
+    // `%define url` may override. `%name` likewise comes
+    // from the collected definitions, where the `Name:` tag
+    // seeded it in order.
+    let url = tag_values.get("url").cloned();
     let source0 = source0
         .resolve()
         .map(|src| crate::version::expand_spec_macros(&src, &defs, true));
@@ -983,6 +964,34 @@ mod tests {
     }
 
     #[test]
+    fn gitlab_archive_subgroup_with_download_cuts_at_the_marker() {
+        // A subgroup named `archive` whose project serves a
+        // legacy archive download: the first `archive` has no
+        // namespace/project pair before it, so it is the
+        // subgroup; the second is the download marker.
+        assert_eq!(
+            parse_forge_url("https://gitlab.com/group/archive/foo/archive/1.0/foo-1.0.tar.gz"),
+            Some(Forge::GitLab {
+                host: "gitlab.com".to_string(),
+                project: "group/archive/foo".to_string(),
+            })
+        );
+        // A download-shaped `archive` as the second segment
+        // with no marker after it names no project.
+        assert_eq!(
+            parse_forge_url("https://gitlab.com/group/archive/1.0/archive-1.0.tar.gz"),
+            None
+        );
+        assert_eq!(
+            parse_forge_url("https://gitlab.com/group/archive/archive/1.0/archive-1.0.tar.gz"),
+            Some(Forge::GitLab {
+                host: "gitlab.com".to_string(),
+                project: "group/archive".to_string(),
+            })
+        );
+    }
+
+    #[test]
     fn gitlab_single_component_is_not_a_project() {
         // A GitLab project is namespace/project: a bare group names
         // no project and must not become a checker target.
@@ -1022,9 +1031,24 @@ mod tests {
             "https://github.com/wiki/foo",
             "https://github.com/mirrors/foo",
             "https://github.com/guides/foo",
+            // The advisories database is a top-level route:
+            // `advisories/GHSA-...` names no repository.
+            "https://github.com/advisories/GHSA-xxxx-yyyy-zzzz",
+            "https://github.com/security/advisories/GHSA-xxxx-yyyy-zzzz",
         ] {
             assert_eq!(parse_forge_url(url), None, "{url}");
         }
+        // A repository's own advisories path still names the
+        // repository.
+        assert_eq!(
+            parse_forge_url(
+                "https://github.com/owner/repo/security/advisories/GHSA-xxxx-yyyy-zzzz"
+            ),
+            Some(Forge::GitHub {
+                owner: "owner".to_string(),
+                repo: "repo".to_string(),
+            })
+        );
         // A repository named like a route is still a repository.
         assert_eq!(
             parse_forge_url("https://github.com/owner/topics"),
@@ -1099,6 +1123,10 @@ mod tests {
             // `tree` as the namespace is a project path, not a
             // marker: no pair sits before it.
             ("https://gitlab.com/tree/main", "tree/main"),
+            (
+                "https://gitlab.com/group/tree/foo/tree/main/README.md",
+                "group/tree/foo",
+            ),
         ] {
             assert_eq!(
                 parse_forge_url(url),
@@ -1624,6 +1652,57 @@ mod tests {
             crate::version::expand_spec_macros("%%%%{name}", &defs, true),
             "%%{name}"
         );
+    }
+
+    #[test]
+    fn spec_sources_global_snapshots_at_definition() {
+        // RPM timing through the Source0 reader too: the
+        // `%global` source snapshots `flavor` as defined
+        // there, so the later redefinition (which makes the
+        // define itself ambiguous for this reader) cannot
+        // change the source it named.
+        let spec = "%define flavor stable\n%global src https://example.com/%{flavor}/foo-1.0.tar.gz\n%define flavor beta\nName: foo\nSource0: %{src}\n";
+        assert_eq!(
+            parse_spec_sources(spec).source0,
+            Some("https://example.com/stable/foo-1.0.tar.gz".to_string())
+        );
+    }
+
+    #[test]
+    fn spec_sources_tag_macros_seed_in_order() {
+        // The `Name:` / `Version:` tags define their macros
+        // where they stand: a `%global` after them snapshots
+        // the tag values, and `%{defined version}` sees the
+        // tag.
+        let spec = "Name: foo\n%global flavor %{?name}\nVersion: 1.0\nSource0: https://example.com/%{flavor}/%{defined version}.tar.gz\n";
+        assert_eq!(
+            parse_spec_sources(spec).source0,
+            Some("https://example.com/foo/1.tar.gz".to_string())
+        );
+    }
+
+    #[test]
+    fn spec_sources_later_define_overrides_tag_macro() {
+        // A `%define name` after the `Name:` tag wins for
+        // `%{name}` in the source, and the tag value itself
+        // is frozen at the tag: a later flavor redefinition
+        // does not re-expand it.
+        let spec =
+            "Name: foo\n%define name custom\nSource0: https://example.com/%{name}-1.0.tar.gz\n";
+        assert_eq!(
+            parse_spec_sources(spec).source0,
+            Some("https://example.com/custom-1.0.tar.gz".to_string())
+        );
+        let spec = "%define flavor stable\nName: %{flavor}foo\n%define flavor beta\nSource0: https://example.com/%{name}-1.0.tar.gz\n";
+        assert_eq!(
+            parse_spec_sources(spec).source0,
+            Some("https://example.com/stablefoo-1.0.tar.gz".to_string())
+        );
+        // A guarded `URL:` tag differing from the unguarded
+        // one makes the URL unresolvable, whichever order
+        // they stand in.
+        let spec = "%if 0%{?fedora}\nURL: https://example.com/a\n%endif\nURL: https://example.com/b\nSource0: https://example.com/foo-1.0.tar.gz\n";
+        assert_eq!(parse_spec_sources(spec).url, None);
     }
 
     #[test]

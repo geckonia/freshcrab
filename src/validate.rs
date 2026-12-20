@@ -47,6 +47,7 @@ pub fn is_email_like(value: &str) -> bool {
 /// may have a real owner named `mobile`.
 const GITHUB_RESERVED_OWNERS: &[&str] = &[
     "about",
+    "advisories",
     "account",
     "admin",
     "api",
@@ -287,6 +288,7 @@ mod tests {
             "wiki",
             "mirrors",
             "guides",
+            "advisories",
         ] {
             assert!(is_github_reserved_owner(owner), "{owner}");
             assert!(is_owner_repo(&format!("{owner}/foo")), "{owner}");
