@@ -126,11 +126,13 @@ fn parse_url(url: &str) -> Option<ParsedUrl> {
     })
 }
 
-/// True when `host` (already lowercased) is `target` or a subdomain
-/// of it: `www.github.com` matches `github.com`, while
-/// `notgithub.com` and `github.com.evil.com` do not.
+/// True when `host` (already lowercased) is `target` or its
+/// `www.` form: `www.github.com` names the GitHub authority,
+/// while a subdomain such as `api.github.com` is a different
+/// host and names nothing here, as do `notgithub.com` and
+/// `github.com.evil.com`.
 fn host_matches(host: &str, target: &str) -> bool {
-    host == target || host.ends_with(&format!(".{target}"))
+    host == target || host.strip_prefix("www.") == Some(target)
 }
 
 /// The path after the host in `url`, or None when the URL does not
@@ -144,16 +146,33 @@ fn find_host_path<'a>(url: &'a ParsedUrl, host: &str) -> Option<&'a str> {
     url.path.strip_prefix('/').filter(|path| !path.is_empty())
 }
 
-/// The `(host, path)` of a `gitlab.<host>/<project>` URL, or None.
-/// The host is the `gitlab.<suffix>` authority, explicit port
-/// included; the project is the path after it.
+/// GitLab instances whose host does not start `gitlab.`: KDE
+/// Invent and Debian Salsa. The allowlist is exact — an
+/// unlisted host is not assumed to speak the GitLab API.
+const KNOWN_GITLAB_HOSTS: &[&str] = &["invent.kde.org", "salsa.debian.org"];
+
+/// The `(host, path)` of a GitLab URL, or None: a
+/// `gitlab.<host>/<project>` URL, a known GitLab host, or
+/// `www.gitlab.com` (normalized to `gitlab.com`). The host is
+/// the authority, explicit port included; the project is the
+/// path after it.
 fn find_gitlab_host(url: &ParsedUrl) -> Option<(String, &str)> {
-    let rest = url.host.strip_prefix("gitlab.")?;
-    if rest.is_empty() {
-        return None;
-    }
     let path = url.path.strip_prefix('/')?;
     if path.is_empty() {
+        return None;
+    }
+    if url.host == "www.gitlab.com" {
+        let host = match url.host_with_port.strip_prefix("www.gitlab.com") {
+            Some(port) => format!("gitlab.com{port}"),
+            None => "gitlab.com".to_string(),
+        };
+        return Some((host, path));
+    }
+    if KNOWN_GITLAB_HOSTS.contains(&url.host.as_str()) {
+        return Some((url.host_with_port.clone(), path));
+    }
+    let rest = url.host.strip_prefix("gitlab.")?;
+    if rest.is_empty() {
         return None;
     }
     Some((url.host_with_port.clone(), path))
@@ -289,7 +308,8 @@ fn parse_crates_name(url: &ParsedUrl) -> Option<String> {
 fn parse_pypi_name(url: &ParsedUrl) -> Option<String> {
     let path = url.path.as_str();
     let host = url.host.as_str();
-    if !host_matches(host, "pythonhosted.org")
+    if !host_matches(host, "files.pythonhosted.org")
+        && !host_matches(host, "pythonhosted.org")
         && !host_matches(host, "pypi.org")
         && !host_matches(host, "pypi.python.org")
     {
@@ -356,7 +376,7 @@ pub fn parse_forge_url(url: &str) -> Option<Forge> {
             });
         }
     }
-    // GitLab: gitlab.<host>/<project>, the project running to `/-/`
+    // GitLab: a GitLab host's <project>, running to `/-/`
     // or `/archive/`, or the end of the URL. A trailing `.git` is a
     // suffix, not a marker: a clone-style
     // `group/foo.git/-/archive/…` names `group/foo`, while
@@ -386,6 +406,21 @@ pub fn parse_forge_url(url: &str) -> Option<Forge> {
             if is_download && cut.is_none_or(|earliest| at >= earliest) {
                 cut = Some(cut.map_or(at, |earliest: usize| earliest.min(at)));
             }
+        }
+        // The legacy route: `group/foo/tree/<ref>` names the
+        // project `group/foo`. `tree` needs a namespace/project
+        // pair before it and a ref after it — `group/tree/foo`
+        // is a subgroup named `tree` — and a `/-/` boundary
+        // anywhere proves the project runs to it, so a `tree`
+        // before one is a subgroup, not the legacy marker.
+        if !project.contains("/-/")
+            && let Some(at) = project.find("/tree/")
+            && project[..at].contains('/')
+            && !project[at + "/tree/".len()..]
+                .trim_end_matches('/')
+                .is_empty()
+        {
+            cut = Some(cut.map_or(at, |earliest: usize| earliest.min(at)));
         }
         if let Some(at) = cut {
             project = &project[..at];
@@ -811,6 +846,137 @@ mod tests {
         assert_eq!(
             parse_forge_url("https://gitlab.com/group/-/tree/main"),
             None
+        );
+    }
+
+    #[test]
+    fn github_reserved_owners_name_no_repo() {
+        // `orgs` and `topics` are GitHub top-level routes, not
+        // owners: `github.com/orgs/foo` names an organization
+        // page, never the repository `orgs/foo`.
+        for url in [
+            "https://github.com/orgs/foo",
+            "https://github.com/topics/rust",
+            "https://github.com/Orgs/foo",
+            "https://github.com/explore/foo",
+            "https://github.com/marketplace/foo",
+            "https://github.com/settings/profile",
+        ] {
+            assert_eq!(parse_forge_url(url), None, "{url}");
+        }
+        // A repository named like a route is still a repository.
+        assert_eq!(
+            parse_forge_url("https://github.com/owner/topics"),
+            Some(Forge::GitHub {
+                owner: "owner".to_string(),
+                repo: "topics".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn gitlab_legacy_tree_paths_cut_to_the_project() {
+        for (url, project) in [
+            ("https://gitlab.com/group/foo/tree/main", "group/foo"),
+            (
+                "https://gitlab.com/group/foo/tree/main/README.md",
+                "group/foo",
+            ),
+            (
+                "https://gitlab.com/group/sub/foo/tree/v1.0",
+                "group/sub/foo",
+            ),
+            // `tree` as the second segment is a subgroup name.
+            ("https://gitlab.com/group/tree/foo", "group/tree/foo"),
+            // A `/-/` boundary proves the project runs to it:
+            // `tree` before it is a subgroup, not a legacy marker.
+            (
+                "https://gitlab.com/group/sub/tree/foo/-/archive/1.0/foo-1.0.tar.gz",
+                "group/sub/tree/foo",
+            ),
+        ] {
+            assert_eq!(
+                parse_forge_url(url),
+                Some(Forge::GitLab {
+                    host: "gitlab.com".to_string(),
+                    project: project.to_string(),
+                }),
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn known_gitlab_hosts_parse() {
+        // GitLab instances whose host does not start `gitlab.`:
+        // KDE Invent and Debian Salsa.
+        assert_eq!(
+            parse_forge_url("https://invent.kde.org/plasma/kwin"),
+            Some(Forge::GitLab {
+                host: "invent.kde.org".to_string(),
+                project: "plasma/kwin".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_forge_url("https://invent.kde.org/plasma/kwin/-/archive/1.0/kwin-1.0.tar.gz"),
+            Some(Forge::GitLab {
+                host: "invent.kde.org".to_string(),
+                project: "plasma/kwin".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_forge_url("https://salsa.debian.org/debian/foo/tree/master"),
+            Some(Forge::GitLab {
+                host: "salsa.debian.org".to_string(),
+                project: "debian/foo".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_forge_url("https://www.gitlab.com/group/foo"),
+            Some(Forge::GitLab {
+                host: "gitlab.com".to_string(),
+                project: "group/foo".to_string(),
+            })
+        );
+        // An unlisted non-`gitlab.` host is not assumed GitLab.
+        assert_eq!(parse_forge_url("https://example.com/group/foo"), None);
+    }
+
+    #[test]
+    fn subdomain_is_not_the_registry_or_github_authority() {
+        // Only the exact host, or its `www.` form, names the
+        // authority: a subdomain is a different host.
+        for url in [
+            "https://api.github.com/owner/repo",
+            "https://evil.github.com/owner/repo",
+            "https://sub.registry.npmjs.org/foo",
+            "https://sub.npmjs.com/package/foo",
+            "https://foo.crates.io/crates/foo",
+            "https://sub.static.crates.io/crates/foo/foo-1.0.crate",
+            "https://evil.pythonhosted.org/packages/source/f/foo/foo-1.0.tar.gz",
+            "https://sub.pypi.org/project/foo/",
+            "https://sub.pypi.python.org/pypi/foo",
+        ] {
+            assert_eq!(parse_forge_url(url), None, "{url}");
+        }
+        assert_eq!(
+            parse_forge_url("https://www.github.com/owner/repo"),
+            Some(Forge::GitHub {
+                owner: "owner".to_string(),
+                repo: "repo".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_forge_url("https://www.crates.io/crates/foo"),
+            Some(Forge::Crates {
+                name: "foo".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_forge_url("https://www.pypi.org/project/foo/"),
+            Some(Forge::Pypi {
+                name: "foo".to_string(),
+            })
         );
     }
 
