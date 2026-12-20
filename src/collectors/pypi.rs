@@ -3,10 +3,11 @@
 //! Endpoint: `GET https://pypi.org/pypi/<name>/json` returns a JSON object
 //! with `info.version` and a `releases` map. `info.version` is the
 //! latest release by version order — including pre-releases — so a
-//! pre-release `info.version` falls back to the newest dated stable
-//! version from `releases` (the same latest-stable rule as the npm
-//! and crates.io collectors); when no stable release exists there is
-//! no candidate. A fully yanked release is never a candidate, on
+//! pre-release `info.version` falls back to the highest stable
+//! version by PEP 440 order from `releases`, with the upload date
+//! breaking ties between PEP 440-equal versions (the same
+//! latest-stable rule as the npm and crates.io collectors); when
+//! no stable release exists there is no candidate. A fully yanked release is never a candidate, on
 //! either path (the crates.io live-list rule). Only used for
 //! packages whose OBS name starts with
 //! `python3-` or `python-` (see `crate::collectors::pypi_name`); the
@@ -14,11 +15,18 @@
 
 use crate::collectors::{Candidate, Collector, VersionOutcome, encode_path, is_prerelease_version};
 use crate::http::{HttpClient, HttpError};
-use crate::version::{parse_rfc3339_to_epoch, rpmvercmp};
+use crate::version::parse_rfc3339_to_epoch;
 use serde::Deserialize;
 use std::collections::HashMap;
 
 pub const PYPI_API: &str = "https://pypi.org/pypi";
+
+/// Largest project-JSON body read, in bytes. The body lists every
+/// release file ever uploaded, so it grows without bound as a
+/// project ages; the cap sits well past plain `get`'s 10 MiB read
+/// cap and a body past it errors instead of truncating, so a
+/// partial release list can never read as complete.
+const MAX_PYPI_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
 struct PypiResponse {
@@ -94,6 +102,14 @@ where
     deserializer.deserialize_any(Yanked)
 }
 
+/// Parse `version` as PEP 440, or None when it does not parse:
+/// classification and ordering share `pep440_rs`, the same parser
+/// behind `is_prerelease_version`.
+fn parse_pep440(version: &str) -> Option<pep440_rs::Version> {
+    use std::str::FromStr;
+    pep440_rs::Version::from_str(version.trim()).ok()
+}
+
 /// Parse a PyPI JSON response. Returns the latest stable version,
 /// `NotFound` for a genuine miss (an empty version and no stable
 /// release), or `NoStable` when the project answered but has no
@@ -102,22 +118,25 @@ where
 /// `VersionOutcome`).
 /// A body that fails to parse is an error, never a miss: a
 /// 200-with-garbage must read Lost, not NotFound (see
-/// `collect_outcomes`). Tolerated boundary: a fully-shaped body whose
-/// release files carry no upload time still reads as
-/// present-but-no-stable (`NoStable`, which vetoes the fallback)
-/// when `info.version` is unusable — per-file dates are tolerated as
-/// absent by the date fallback, so a dateless response is
-/// indistinguishable from a package with no dated stable release.
+/// `collect_outcomes`). The fallback orders by PEP 440, so a
+/// stable release whose files carry no upload time still counts;
+/// its date only breaks ties between PEP 440-equal versions.
 /// But no releases at all is incomplete when `info.version` names a
 /// version the fallback must resolve: a pre-release version with an
-/// empty releases map reads Lost. A stable version absent from a
-/// populated releases map, or backed by no files, is contradictory
-/// evidence and reads Lost too. (A fully yanked version cannot
+/// empty releases map reads Lost. A stable version with no
+/// PEP 440-equal release in a populated releases map (`1.0` is
+/// corroborated by a `1.0.0` release), or backed by no files, is
+/// contradictory evidence and reads Lost too. (A fully yanked version cannot
 /// reach the guard: with no releases map yanked-ness is unknowable,
 /// so a stable version returns via the early return.) An empty
 /// `info.version` with no releases stays a genuine miss, and a
 /// usable stable version needs no releases map.
 pub fn parse_pypi_response(body: &str, package: &str) -> Result<VersionOutcome, HttpError> {
+    if body.len() > MAX_PYPI_BYTES {
+        return Err(HttpError::Other(format!(
+            "invalid PyPI response: body exceeds {MAX_PYPI_BYTES} bytes"
+        )));
+    }
     let response: PypiResponse = serde_json::from_str(body)
         .map_err(|e| HttpError::Other(format!("invalid PyPI response: {e}")))?;
     if normalize_pypi_name(&response.info.name) != normalize_pypi_name(package) {
@@ -136,7 +155,26 @@ pub fn parse_pypi_response(body: &str, package: &str) -> Result<VersionOutcome, 
             .is_some_and(|files| !files.is_empty() && files.iter().all(|file| file.yanked))
     };
     let version = response.info.version.trim().to_string();
-    if !version.is_empty() && !is_prerelease_version(&version) && !fully_yanked(&version) {
+    // The releases that are the same version as `info.version`
+    // under PEP 440: `1.0` and `1.0.0` are one version, so its
+    // files may sit under either key — corroboration and
+    // yanked-ness aggregate over every equal key.
+    let parsed_info = parse_pep440(&version);
+    let equal_releases: Vec<&Vec<PypiReleaseFile>> = match &parsed_info {
+        Some(parsed) => response
+            .releases
+            .iter()
+            .filter(|(release, _)| parse_pep440(release).as_ref() == Some(parsed))
+            .map(|(_, files)| files)
+            .collect(),
+        None => Vec::new(),
+    };
+    let info_fully_yanked = equal_releases.iter().any(|files| !files.is_empty())
+        && equal_releases
+            .iter()
+            .flat_map(|files| files.iter())
+            .all(|file| file.yanked);
+    if !version.is_empty() && !is_prerelease_version(&version) && !info_fully_yanked {
         // Corroborate against a populated releases map: a version
         // the map never published, or one backed by no files, is
         // contradictory evidence and reads Lost, never a queued
@@ -144,18 +182,15 @@ pub fn parse_pypi_response(body: &str, package: &str) -> Result<VersionOutcome, 
         // either way, so a stable version still returns (see
         // `version_extracted`).
         if !response.releases.is_empty() {
-            match response.releases.get(&version) {
-                None => {
-                    return Err(HttpError::Other(format!(
-                        "invalid PyPI response: version {version} not in releases"
-                    )));
-                }
-                Some(files) if files.is_empty() => {
-                    return Err(HttpError::Other(format!(
-                        "invalid PyPI response: version {version} has no files"
-                    )));
-                }
-                Some(_) => {}
+            if equal_releases.is_empty() {
+                return Err(HttpError::Other(format!(
+                    "invalid PyPI response: version {version} not in releases"
+                )));
+            }
+            if equal_releases.iter().all(|files| files.is_empty()) {
+                return Err(HttpError::Other(format!(
+                    "invalid PyPI response: version {version} has no files"
+                )));
             }
         }
         return Ok(VersionOutcome::Found(Candidate {
@@ -165,7 +200,7 @@ pub fn parse_pypi_response(body: &str, package: &str) -> Result<VersionOutcome, 
         }));
     }
     // `info.version` names a version but is unusable (a pre-release
-    // or fully yanked): the dated fallback needs the releases map,
+    // or fully yanked): the fallback needs the releases map,
     // so a body with no releases at all is structurally incomplete
     // and reads Lost, not a miss. An empty `info.version` with no
     // releases stays a genuine miss (see `empty_version_is_none`),
@@ -177,32 +212,45 @@ pub fn parse_pypi_response(body: &str, package: &str) -> Result<VersionOutcome, 
             "invalid PyPI response: empty releases".to_string(),
         ));
     }
-    // `info.version` is a pre-release (or absent): the newest dated
-    // stable version is the latest stable instead. A version's date
-    // is its newest file upload.
-    let mut dated: Vec<(i64, String)> = response
+    // `info.version` is a pre-release (or absent): the highest
+    // stable version by PEP 440 order is the latest stable
+    // instead — a backport uploaded after it does not win on
+    // date. The upload date breaks ties between PEP 440-equal
+    // versions (`1.0` against `1.0.0`); a version's date is its
+    // newest file upload, and a release with no parseable date
+    // loses that tie-break but still counts on order. A release
+    // backed by no files is not downloadable and never counts.
+    let mut stable: Vec<(pep440_rs::Version, i64, String)> = response
         .releases
         .iter()
-        .filter(|(version, _)| !version.trim().is_empty())
-        .filter(|(version, _)| !is_prerelease_version(version))
+        .filter(|(_, files)| !files.is_empty())
         .filter(|(version, _)| !fully_yanked(version))
         .filter_map(|(version, files)| {
+            let parsed = parse_pep440(version)?;
+            if parsed.any_prerelease() {
+                return None;
+            }
             let epoch = files
                 .iter()
                 .filter_map(|file| file.upload_time_iso_8601.as_deref())
                 .filter_map(parse_rfc3339_to_epoch)
-                .max()?;
-            Some((epoch, version.clone()))
+                .max()
+                .unwrap_or(i64::MIN);
+            Some((parsed, epoch, version.trim().to_string()))
         })
         .collect();
-    dated.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| rpmvercmp(&a.1, &b.1)));
-    match dated.pop() {
-        Some((_, version)) => Ok(VersionOutcome::Found(Candidate {
+    stable.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    match stable.pop() {
+        Some((_, _, version)) => Ok(VersionOutcome::Found(Candidate {
             collector: "pypi",
             version,
             multi_source: false,
         })),
-        // No dated stable version: a miss only when the response
+        // No stable version: a miss only when the response
         // carries nothing at all (an empty version with no
         // releases). A named version or a populated releases map
         // means the project answered — present-but-no-stable.
@@ -242,7 +290,10 @@ impl<'a> Collector for PypiCollector<'a> {
         // the endpoint or table is gone, so it reads Lost (see
         // `collect_outcomes`). A 200 with no stable version is not
         // a 404: the parse returns `NoStable` for that.
-        match self.http.get(&url) {
+        // The read is bounded well past plain `get`'s cap (see
+        // `MAX_PYPI_BYTES`): a large project body reads whole, a
+        // body past the bound errors rather than truncating.
+        match self.http.get_bounded(&url, MAX_PYPI_BYTES) {
             Ok(body) => parse_pypi_response(&body, package),
             Err(e) if e.is_not_found() => Ok(VersionOutcome::NotFound),
             Err(e) => Err(e),
@@ -266,7 +317,7 @@ mod tests {
     }
 
     #[test]
-    fn prerelease_info_version_falls_back_to_newest_dated_stable() {
+    fn prerelease_info_version_falls_back_to_highest_stable() {
         let body = r#"{
             "info": {"name": "requests", "version": "2.0rc1"},
             "releases": {
@@ -337,7 +388,7 @@ mod tests {
     #[test]
     fn fully_yanked_release_excluded_from_fallback() {
         // `info.version` is a pre-release, so the fallback runs. The
-        // newest dated stable (2.0) is fully yanked — one file yanked
+        // highest stable (2.0) is fully yanked — one file yanked
         // by flag, one by reason string — so the live 1.9 wins.
         let body = r#"{
             "info": {"name": "requests", "version": "2.0rc1"},
@@ -484,7 +535,7 @@ mod tests {
     }
 
     #[test]
-    fn blank_release_key_excluded_from_dated_fallback() {
+    fn blank_release_key_excluded_from_fallback() {
         let body = r#"{
             "info": {"name": "requests", "version": "2.0rc1"},
             "releases": {
@@ -523,5 +574,166 @@ mod tests {
         );
         let edge = r#"{"info": {"name": "-foo-bar", "version": "1.0"}, "releases": {"1.0": [{"upload_time_iso_8601": "2024-01-15T10:30:00Z"}]}}"#;
         assert!(parse_pypi_response(edge, "foo-bar").is_err());
+    }
+
+    #[test]
+    fn prerelease_info_fallback_picks_highest_stable_not_backport() {
+        // The fallback orders by PEP 440, not by date: 1.9.1 is a
+        // backport uploaded after 2.0, so the highest stable
+        // release is 2.0.
+        let body = r#"{
+            "info": {"name": "requests", "version": "3.0rc1"},
+            "releases": {
+                "1.9.1": [{"upload_time_iso_8601": "2024-06-01T00:00:00Z"}],
+                "2.0": [{"upload_time_iso_8601": "2024-01-15T10:30:00Z"}],
+                "3.0rc1": [{"upload_time_iso_8601": "2024-07-01T00:00:00Z"}]
+            }
+        }"#;
+        let candidate = parse_pypi_response(body, "requests")
+            .unwrap()
+            .candidate()
+            .unwrap();
+        assert_eq!(candidate.version, "2.0");
+    }
+
+    #[test]
+    fn pep440_equal_release_corroborates_info_version() {
+        // PEP 440: `1.0` and `1.0.0` are the same version, so a
+        // releases map keyed `1.0.0` corroborates `info.version`
+        // `1.0` instead of reading as an unpublished version.
+        let body = r#"{
+            "info": {"name": "requests", "version": "1.0"},
+            "releases": {
+                "1.0.0": [{"upload_time_iso_8601": "2024-01-15T10:30:00Z"}]
+            }
+        }"#;
+        let candidate = parse_pypi_response(body, "requests")
+            .unwrap()
+            .candidate()
+            .unwrap();
+        assert_eq!(candidate.version, "1.0");
+    }
+
+    #[test]
+    fn pep440_equal_fully_yanked_release_falls_back() {
+        // Yanked-ness aggregates over PEP 440-equal keys: a
+        // fully yanked `1.0.0` release yanks `info.version`
+        // `1.0`, so the live 0.9 wins.
+        let body = r#"{
+            "info": {"name": "requests", "version": "1.0"},
+            "releases": {
+                "0.9": [{"upload_time_iso_8601": "2023-05-01T00:00:00Z", "yanked": false}],
+                "1.0.0": [{"upload_time_iso_8601": "2024-06-01T00:00:00Z", "yanked": "withdrawn"}]
+            }
+        }"#;
+        let candidate = parse_pypi_response(body, "requests")
+            .unwrap()
+            .candidate()
+            .unwrap();
+        assert_eq!(candidate.version, "0.9");
+    }
+
+    #[test]
+    fn pep440_equal_release_with_no_files_is_err() {
+        // Corroboration by an equal key backed by no files is
+        // still no downloadable release: it reads Lost.
+        let body = r#"{
+            "info": {"name": "requests", "version": "1.0"},
+            "releases": {"1.0.0": []}
+        }"#;
+        assert!(parse_pypi_response(body, "requests").is_err());
+    }
+
+    #[test]
+    fn dateless_stable_counts_in_fallback() {
+        // PEP 440 order needs no date: a stable release whose
+        // files carry no upload time is still the fallback
+        // candidate, not present-but-no-stable.
+        let body = r#"{
+            "info": {"name": "requests", "version": "3.0rc1"},
+            "releases": {
+                "2.0": [{}],
+                "3.0rc1": [{"upload_time_iso_8601": "2024-06-01T00:00:00Z"}]
+            }
+        }"#;
+        let candidate = parse_pypi_response(body, "requests")
+            .unwrap()
+            .candidate()
+            .unwrap();
+        assert_eq!(candidate.version, "2.0");
+    }
+
+    #[test]
+    fn pep440_epoch_orders_the_fallback() {
+        // PEP 440 grammar, not string or RPM order: an epoch
+        // release outranks a higher plain release uploaded later.
+        let body = r#"{
+            "info": {"name": "requests", "version": "3.0rc1"},
+            "releases": {
+                "2.0": [{"upload_time_iso_8601": "2024-06-01T00:00:00Z"}],
+                "1!1.0": [{"upload_time_iso_8601": "2023-05-01T00:00:00Z"}],
+                "3.0rc1": [{"upload_time_iso_8601": "2024-07-01T00:00:00Z"}]
+            }
+        }"#;
+        let candidate = parse_pypi_response(body, "requests")
+            .unwrap()
+            .candidate()
+            .unwrap();
+        assert_eq!(candidate.version, "1!1.0");
+    }
+
+    #[test]
+    fn pep440_equal_fallback_tie_breaks_by_date() {
+        // `1.0` and `1.0.0` are PEP 440-equal, so the fallback
+        // tie-breaks on upload date.
+        let body = r#"{
+            "info": {"name": "requests", "version": "3.0rc1"},
+            "releases": {
+                "1.0": [{"upload_time_iso_8601": "2024-06-01T00:00:00Z"}],
+                "1.0.0": [{"upload_time_iso_8601": "2024-01-15T10:30:00Z"}],
+                "3.0rc1": [{"upload_time_iso_8601": "2024-07-01T00:00:00Z"}]
+            }
+        }"#;
+        let candidate = parse_pypi_response(body, "requests")
+            .unwrap()
+            .candidate()
+            .unwrap();
+        assert_eq!(candidate.version, "1.0");
+    }
+
+    #[test]
+    fn fallback_candidate_version_is_trimmed() {
+        let body = r#"{
+            "info": {"name": "requests", "version": "3.0rc1"},
+            "releases": {
+                " 2.0 ": [{"upload_time_iso_8601": "2024-01-15T10:30:00Z"}],
+                "3.0rc1": [{"upload_time_iso_8601": "2024-06-01T00:00:00Z"}]
+            }
+        }"#;
+        let candidate = parse_pypi_response(body, "requests")
+            .unwrap()
+            .candidate()
+            .unwrap();
+        assert_eq!(candidate.version, "2.0");
+    }
+
+    #[test]
+    fn project_json_past_the_plain_get_cap_still_reads() {
+        // The project JSON lists every release file ever
+        // uploaded, so it grows past plain `get`'s 10 MiB read
+        // cap as a project ages and would read Lost. The
+        // collector's bounded read sits well past that cap.
+        use crate::http::DefaultCappedHttpClient;
+        let pad = "x".repeat(11 * 1024 * 1024);
+        let body = format!(
+            r#"{{"info": {{"name": "foo", "version": "1.0"}}, "releases": {{"1.0": [{{"upload_time_iso_8601": "2024-01-15T10:30:00Z"}}]}}, "pad": "{pad}"}}"#
+        );
+        let http = DefaultCappedHttpClient::new(body);
+        let candidate = PypiCollector::new(&http)
+            .latest_version("foo")
+            .unwrap()
+            .candidate()
+            .unwrap();
+        assert_eq!(candidate.version, "1.0");
     }
 }

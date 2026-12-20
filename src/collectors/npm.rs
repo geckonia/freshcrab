@@ -4,21 +4,32 @@
 //! `dist-tags.latest` is the latest stable, `versions` lists every
 //! published version with `time` giving each version's publication
 //! date. A `latest` tag that points at a pre-release falls back to the
-//! newest dated stable version (the skill's `probe_npm` rule); when
-//! no stable version exists there is no candidate.
+//! highest stable version by SemVer precedence, with the publication
+//! date breaking ties between equal-precedence versions; when no
+//! stable version exists there is no candidate.
 //!
 //! Only used where `Source0` needs it (see
 //! `crate::collectors::source0`): the package name is the registry
 //! name from the `Source0` URL, scoped names included (`@scope/name`).
 
-use crate::collectors::{Candidate, Collector, VersionOutcome, is_semver_prerelease_version};
+use crate::collectors::{
+    Candidate, Collector, VersionOutcome, is_semver_prerelease_version, parse_semver_version,
+};
 use crate::http::{HttpClient, HttpError};
-use crate::version::{parse_rfc3339_to_epoch, rpmvercmp};
+use crate::version::parse_rfc3339_to_epoch;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Deserialize;
 use std::collections::HashMap;
 
 pub const NPM_API: &str = "https://registry.npmjs.org";
+
+/// Largest packument body read, in bytes. The packument lists
+/// every version ever published with its metadata, so a
+/// long-lived package runs past plain `get`'s 10 MiB read cap
+/// (typescript past 16 MiB); the cap sits well past that and a
+/// body past it errors instead of truncating, so a partial
+/// version list can never read as complete.
+const MAX_PACKUMENT_BYTES: usize = 64 * 1024 * 1024;
 
 /// Bytes percent-encoded in an npm name: everything except
 /// alphanumerics and `-_.~@` — the registry's own form keeps `@`
@@ -38,7 +49,7 @@ struct NpmPackument {
     // result — `{}` or a proxy error object must read Lost, never
     // a clean miss (the Anitya `items` rule). The `dist-tags`
     // rename stays: without it serde never populates the field and
-    // every packument silently falls through to the date fallback.
+    // every packument silently falls through to the fallback.
     #[serde(rename = "dist-tags")]
     dist_tags: NpmDistTags,
     versions: HashMap<String, serde_json::Value>,
@@ -62,15 +73,16 @@ struct NpmDistTags {
 /// must read Lost, not NotFound (see `collect_outcomes`). A *stable*
 /// `latest` tag naming a version absent from `versions` is
 /// contradictory evidence and reads Lost too; a pre-release `latest`
-/// absent from `versions` is ignored and the dated fallback runs
-/// instead. Tolerated
-/// boundary: a fully-shaped body whose `time` map carries no date
-/// for any version still reads as present-but-no-stable (`NoStable`,
-/// which vetoes the fallback) when the latest tag is unusable —
-/// per-version dates are tolerated as absent by the date fallback,
-/// so a dateless packument is indistinguishable from a package with
-/// no dated stable version.
+/// absent from `versions` is ignored and the fallback runs
+/// instead. The fallback orders by SemVer precedence, so a stable
+/// version with no `time` entry still counts; its date only
+/// breaks ties between equal-precedence versions.
 pub fn parse_npm_response(body: &str, package: &str) -> Result<VersionOutcome, HttpError> {
+    if body.len() > MAX_PACKUMENT_BYTES {
+        return Err(HttpError::Other(format!(
+            "invalid npm response: body exceeds {MAX_PACKUMENT_BYTES} bytes"
+        )));
+    }
     let packument: NpmPackument = serde_json::from_str(body)
         .map_err(|e| HttpError::Other(format!("invalid npm response: {e}")))?;
     if !packument.name.eq_ignore_ascii_case(package) {
@@ -96,7 +108,7 @@ pub fn parse_npm_response(body: &str, package: &str) -> Result<VersionOutcome, H
     if let Some(version) = latest {
         if is_semver_prerelease_version(&version) {
             // The `latest` tag points at a pre-release: fall through
-            // to the dated fallback below.
+            // to the fallback below.
         } else if packument.versions.contains_key(&version) {
             return Ok(VersionOutcome::Found(Candidate {
                 collector: "npm",
@@ -113,26 +125,43 @@ pub fn parse_npm_response(body: &str, package: &str) -> Result<VersionOutcome, H
         }
     }
     // The `latest` tag points at a pre-release (or is absent): the
-    // newest dated stable version is the latest stable instead.
-    let mut dated: Vec<(i64, String)> = packument
+    // highest stable version by SemVer precedence is the latest
+    // stable instead — a backport published after it does not win
+    // on date. The publication date breaks ties between
+    // equal-precedence versions (build-metadata variants, padded
+    // legacy cores); a version with no parseable date loses that
+    // tie-break but still counts on precedence.
+    let mut stable: Vec<(semver::Version, i64, String)> = packument
         .versions
         .keys()
-        .filter(|version| !version.trim().is_empty())
-        .filter(|version| !is_semver_prerelease_version(version))
         .filter_map(|version| {
-            let date = packument.time.get(version)?;
-            let epoch = parse_rfc3339_to_epoch(date)?;
-            Some((epoch, version.clone()))
+            let parsed = parse_semver_version(version)?;
+            if !parsed.pre.is_empty() {
+                return None;
+            }
+            let epoch = packument
+                .time
+                .get(version)
+                .and_then(|date| parse_rfc3339_to_epoch(date))
+                .unwrap_or(i64::MIN);
+            Some((parsed, epoch, version.trim().to_string()))
         })
         .collect();
-    dated.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| rpmvercmp(&a.1, &b.1)));
-    match dated.pop() {
-        Some((_, version)) => Ok(VersionOutcome::Found(Candidate {
+    // `cmp_precedence`, not `Ord`: the total order compares
+    // build metadata, which carries no precedence and must not
+    // outrank the date tie-break.
+    stable.sort_by(|a, b| {
+        a.0.cmp_precedence(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    match stable.pop() {
+        Some((_, _, version)) => Ok(VersionOutcome::Found(Candidate {
             collector: "npm",
             version,
             multi_source: false,
         })),
-        // No dated stable version: the packument answered, so the
+        // No stable version: the packument answered, so the
         // package exists — present-but-no-stable, not a miss.
         None => Ok(VersionOutcome::NoStable),
     }
@@ -166,7 +195,10 @@ impl<'a> Collector for NpmCollector<'a> {
         // the endpoint or table is gone, so it reads Lost (see
         // `collect_outcomes`). A 200 with no stable version is not a
         // 404: the parse returns `NoStable` for that.
-        match self.http.get(&url) {
+        // The read is bounded well past plain `get`'s cap (see
+        // `MAX_PACKUMENT_BYTES`): a large packument reads whole,
+        // a body past the bound errors rather than truncating.
+        match self.http.get_bounded(&url, MAX_PACKUMENT_BYTES) {
             Ok(body) => parse_npm_response(&body, package),
             Err(e) if e.is_not_found() => Ok(VersionOutcome::NotFound),
             Err(e) => Err(e),
@@ -193,7 +225,7 @@ mod tests {
     fn stable_tag_wins_over_later_dated_backport() {
         // `latest` is 2.0.0; 1.9.1 is a backport dated later. The tag
         // must win: without the `dist-tags` rename the tag never
-        // deserializes and the date fallback returns 1.9.1.
+        // deserializes and the fallback runs instead.
         let body = r#"{
             "name": "foo",
             "dist-tags": {"latest": "2.0.0"},
@@ -211,7 +243,7 @@ mod tests {
     }
 
     #[test]
-    fn prerelease_latest_falls_back_to_newest_dated_stable() {
+    fn prerelease_latest_falls_back_to_highest_stable() {
         let body = r#"{
             "name": "foo",
             "dist-tags": {"latest": "3.0.0-beta.1"},
@@ -377,9 +409,9 @@ mod tests {
     }
 
     #[test]
-    fn numeric_post_release_dated_is_prerelease() {
-        // The dated fallback applies the same SemVer rule: the
-        // newest dated version must be a stable one.
+    fn numeric_post_release_in_fallback_is_prerelease() {
+        // The fallback applies the same SemVer rule: the highest
+        // version must be a stable one.
         let body = r#"{
             "name": "foo",
             "dist-tags": {"latest": "3.0.0-beta.1"},
@@ -412,10 +444,10 @@ mod tests {
     }
 
     #[test]
-    fn prerelease_latest_absent_from_versions_falls_back_to_dated_stable() {
+    fn prerelease_latest_absent_from_versions_falls_back_to_highest_stable() {
         // A pre-release `latest` absent from `versions` is not
         // contradictory evidence: the tag is ignored and the
-        // dated fallback returns the newest dated stable — only
+        // fallback returns the highest stable — only
         // a *stable* absent `latest` reads Lost (see the sibling
         // test above).
         let body = r#"{
@@ -432,8 +464,8 @@ mod tests {
     }
 
     #[test]
-    fn blank_version_key_excluded_from_dated_fallback() {
-        // A blank key in `versions` is not a version: the dated
+    fn blank_version_key_excluded_from_fallback() {
+        // A blank key in `versions` is not a version: the
         // fallback must skip it, not return "" as the candidate.
         let body = r#"{
             "name": "foo",
@@ -460,5 +492,92 @@ mod tests {
             r#"{"name": "bar", "dist-tags": {"latest": "9.9.9"}, "versions": {"9.9.9": {}}, "time": {"9.9.9": "2024-01-15T10:30:00Z"}}"#,
         );
         assert!(NpmCollector::new(&http).latest_version("foo").is_err());
+    }
+
+    #[test]
+    fn prerelease_latest_fallback_picks_highest_stable_not_backport() {
+        // The fallback orders by SemVer, not by date: 1.9.1 is a
+        // backport published after 2.0.0, so the highest stable
+        // version is 2.0.0.
+        let body = r#"{
+            "name": "foo",
+            "dist-tags": {"latest": "3.0.0-beta.1"},
+            "versions": {"1.9.1": {}, "2.0.0": {}, "3.0.0-beta.1": {}},
+            "time": {
+                "1.9.1": "2024-06-01T00:00:00Z",
+                "2.0.0": "2024-01-15T10:30:00Z",
+                "3.0.0-beta.1": "2024-07-01T00:00:00Z"
+            }
+        }"#;
+        let candidate = parse_npm_response(body, "foo")
+            .unwrap()
+            .candidate()
+            .unwrap();
+        assert_eq!(candidate.version, "2.0.0");
+    }
+
+    #[test]
+    fn dateless_stable_counts_in_fallback() {
+        // Precedence needs no date: a stable version with no
+        // `time` entry is still the fallback candidate, not
+        // present-but-no-stable.
+        let body = r#"{"name": "foo", "dist-tags": {"latest": "3.0.0-beta.1"}, "versions": {"2.0.0": {}, "3.0.0-beta.1": {}}, "time": {}}"#;
+        let candidate = parse_npm_response(body, "foo")
+            .unwrap()
+            .candidate()
+            .unwrap();
+        assert_eq!(candidate.version, "2.0.0");
+    }
+
+    #[test]
+    fn equal_precedence_fallback_tie_breaks_by_date() {
+        // Build metadata carries no SemVer precedence, so the
+        // later-published equal-precedence version (`build.1`,
+        // against string order) wins the fallback.
+        let body = r#"{
+            "name": "foo",
+            "dist-tags": {"latest": "3.0.0-beta.1"},
+            "versions": {"2.0.0+build.1": {}, "2.0.0+build.2": {}, "3.0.0-beta.1": {}},
+            "time": {
+                "2.0.0+build.1": "2024-06-01T00:00:00Z",
+                "2.0.0+build.2": "2024-01-15T10:30:00Z",
+                "3.0.0-beta.1": "2024-07-01T00:00:00Z"
+            }
+        }"#;
+        let candidate = parse_npm_response(body, "foo")
+            .unwrap()
+            .candidate()
+            .unwrap();
+        assert_eq!(candidate.version, "2.0.0+build.1");
+    }
+
+    #[test]
+    fn fallback_candidate_version_is_trimmed() {
+        let body = r#"{"name": "foo", "dist-tags": {"latest": "3.0.0-beta.1"}, "versions": {" 2.0.0 ": {}, "3.0.0-beta.1": {}}, "time": {" 2.0.0 ": "2024-01-15T10:30:00Z", "3.0.0-beta.1": "2024-06-01T00:00:00Z"}}"#;
+        let candidate = parse_npm_response(body, "foo")
+            .unwrap()
+            .candidate()
+            .unwrap();
+        assert_eq!(candidate.version, "2.0.0");
+    }
+
+    #[test]
+    fn packument_past_the_plain_get_cap_still_reads() {
+        // The packument lists every version ever published, so a
+        // long-lived package (typescript, past 16 MiB) exceeds
+        // plain `get`'s 10 MiB read cap and reads Lost. The
+        // collector's bounded read sits well past that size.
+        use crate::http::DefaultCappedHttpClient;
+        let pad = "x".repeat(17 * 1024 * 1024);
+        let body = format!(
+            r#"{{"name": "foo", "dist-tags": {{"latest": "1.0.0"}}, "versions": {{"1.0.0": {{"pad": "{pad}"}}}}, "time": {{"1.0.0": "2024-01-15T10:30:00Z"}}}}"#
+        );
+        let http = DefaultCappedHttpClient::new(body);
+        let candidate = NpmCollector::new(&http)
+            .latest_version("foo")
+            .unwrap()
+            .candidate()
+            .unwrap();
+        assert_eq!(candidate.version, "1.0.0");
     }
 }
