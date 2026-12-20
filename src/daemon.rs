@@ -1275,19 +1275,37 @@ pub struct PollCounters {
 }
 
 impl PollCounters {
+    /// Exhaustive by construction: the destructure names every
+    /// `PollSummary` field, so a new summary field fails to
+    /// compile here until it is either carried into the
+    /// counters or explicitly dropped like `down`.
     pub fn from_summary(summary: &PollSummary) -> Self {
+        let PollSummary {
+            items,
+            polled_forges,
+            skipped_down,
+            skipped_not_configured,
+            skipped_wrong_response,
+            down: _,
+            upserted,
+            updated,
+            skipped_unknown,
+            truncated_forges,
+            skipped_out_of_scope,
+            marked_terminal,
+        } = summary;
         Self {
-            items: summary.items,
-            polled_forges: summary.polled_forges,
-            skipped_down: summary.skipped_down,
-            skipped_not_configured: summary.skipped_not_configured,
-            skipped_wrong_response: summary.skipped_wrong_response,
-            upserted: summary.upserted,
-            updated: summary.updated,
-            skipped_unknown: summary.skipped_unknown,
-            truncated_forges: summary.truncated_forges,
-            skipped_out_of_scope: summary.skipped_out_of_scope,
-            marked_terminal: summary.marked_terminal,
+            items: *items,
+            polled_forges: *polled_forges,
+            skipped_down: *skipped_down,
+            skipped_not_configured: *skipped_not_configured,
+            skipped_wrong_response: *skipped_wrong_response,
+            upserted: *upserted,
+            updated: *updated,
+            skipped_unknown: *skipped_unknown,
+            truncated_forges: *truncated_forges,
+            skipped_out_of_scope: *skipped_out_of_scope,
+            marked_terminal: *marked_terminal,
         }
     }
 }

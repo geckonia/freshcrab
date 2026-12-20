@@ -29,7 +29,6 @@ use freshcrab::api::{
     utc_time,
 };
 use freshcrab::config::{Config, Priority};
-use freshcrab::daemon::{PollCounters, PollLatestOutcome, PollState};
 use freshcrab::forward::ForwardVerdict;
 use freshcrab::notify::submission_url;
 use freshcrab::queue::{day_key, now_unix};
@@ -39,7 +38,8 @@ use freshcrab::status::{
     in_progress_entries, in_progress_records, orphaned_records, parked_records,
 };
 use freshcrab_api::{
-    ConfigViewDto, EfficiencyMetricsDto, EntryViewDto, StateDto, ToolMetricsDto, WorkerLogPageDto,
+    ConfigViewDto, EfficiencyMetricsDto, EntryViewDto, PollCounters, PollLatestOutcome, PollState,
+    StateDto, ToolMetricsDto, WorkerLogPageDto,
 };
 
 /// The config rendering reads, rebuilt from the daemon's
@@ -401,7 +401,7 @@ fn poll_counters_line(counters: &PollCounters, at: u64, latest: bool) -> String 
         )
     };
     format!(
-        "<p>{label}: {} items from {} ({} down, {} unconfigured, {} truncated, {} malformed); ingest: {} new, {} updated, {} skipped, {} out of scope, {} marked terminal.</p>\n",
+        "{label}: {} items from {} ({} down, {} unconfigured, {} truncated, {} malformed); ingest: {} new, {} updated, {} skipped, {} out of scope, {} marked terminal.",
         counters.items,
         forges,
         counters.skipped_down,
@@ -465,35 +465,28 @@ fn render_cycle(
         Some(poll) => {
             let latest = &poll.latest;
             let at = escape_html(&format_cycle_time(&latest.at.to_string()));
-            match latest.outcome {
-                PollLatestOutcome::Succeeded => {
-                    out.push_str(&format!("<p>Last poll succeeded at {at}.</p>\n"));
-                }
-                PollLatestOutcome::Failed => {
-                    out.push_str(&format!(
-                        "<p>Latest poll failed at {at}: {}.</p>\n",
-                        escape_html(latest.reason.as_deref().unwrap_or("forge poll failed"))
-                    ));
-                }
-                PollLatestOutcome::Skipped => {
-                    out.push_str(&format!(
-                        "<p>Latest poll skipped at {at}: {}.</p>\n",
-                        escape_html(latest.reason.as_deref().unwrap_or("skipped"))
-                    ));
-                }
-            }
-            match &poll.last_success {
-                Some(success) => {
-                    out.push_str(&poll_counters_line(
-                        &success.counters,
-                        success.at,
-                        latest.outcome == PollLatestOutcome::Succeeded,
-                    ));
-                }
-                None => {
-                    out.push_str("<p>No successful poll recorded yet.</p>\n");
-                }
-            }
+            // One paragraph, matching the client refresh, so a
+            // refresh never leaves a stale second line behind.
+            let outcome = match latest.outcome {
+                PollLatestOutcome::Succeeded => format!("Last poll succeeded at {at}."),
+                PollLatestOutcome::Failed => format!(
+                    "Latest poll failed at {at}: {}.",
+                    escape_html(latest.reason.as_deref().unwrap_or("forge poll failed"))
+                ),
+                PollLatestOutcome::Skipped => format!(
+                    "Latest poll skipped at {at}: {}.",
+                    escape_html(latest.reason.as_deref().unwrap_or("skipped"))
+                ),
+            };
+            let retained = match &poll.last_success {
+                Some(success) => poll_counters_line(
+                    &success.counters,
+                    success.at,
+                    latest.outcome == PollLatestOutcome::Succeeded,
+                ),
+                None => "No successful poll recorded yet.".to_string(),
+            };
+            out.push_str(&format!("<p>{outcome} {retained}</p>\n"));
         }
         None => {
             out.push_str("<p>No poll recorded yet.</p>\n");

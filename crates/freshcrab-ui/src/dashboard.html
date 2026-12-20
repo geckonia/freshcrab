@@ -189,12 +189,25 @@
         cycle.firstElementChild.textContent = in_progress
             ? `Cycle in progress${started_at == null ? "" : " since " + utc(started_at)}${last ? " — " + last : ""}.`
             : last ? `Last cycle finished at ${utc(finished_at)}.` : "No cycle completed yet.";
-        byId("poll-state").firstElementChild.textContent = poll
-            ? `Last poll: ${poll.items} items from ${poll.polled_forges} forge${poll.polled_forges === 1 ? "" : "s"} ` +
-              `(${poll.skipped_down} down, ${poll.skipped_not_configured} unconfigured, ${poll.truncated_forges} truncated, ` +
-              `${poll.skipped_wrong_response} malformed); ingest: ${poll.upserted} new, ${poll.updated} updated, ` +
-              `${poll.skipped_unknown} skipped, ${poll.skipped_out_of_scope} out of scope, ${poll.marked_terminal} marked terminal.`
-            : "No poll recorded for the last cycle.";
+        const counters = (c, label) =>
+            `${label}: ${c.items} items from ${c.polled_forges} forge${c.polled_forges === 1 ? "" : "s"} ` +
+            `(${c.skipped_down} down, ${c.skipped_not_configured} unconfigured, ${c.truncated_forges} truncated, ` +
+            `${c.skipped_wrong_response} malformed); ingest: ${c.upserted} new, ${c.updated} updated, ` +
+            `${c.skipped_unknown} skipped, ${c.skipped_out_of_scope} out of scope, ${c.marked_terminal} marked terminal.`;
+        const pollText = !poll
+            ? "No poll recorded yet."
+            : poll.latest.outcome === "succeeded"
+              ? `Last poll succeeded at ${utc(poll.latest.at)}. ` +
+                counters(poll.last_success, "Last poll")
+              : `Latest poll ${poll.latest.outcome} at ${utc(poll.latest.at)}: ` +
+                `${poll.latest.reason ?? poll.latest.outcome}. ` +
+                (poll.last_success
+                    ? counters(poll.last_success,
+                          `Last successful poll at ${utc(poll.last_success.at)}`)
+                    : "No successful poll recorded yet.");
+        const pollLine = document.createElement("p");
+        pollLine.textContent = pollText;
+        byId("poll-state").replaceChildren(pollLine);
     }
 
     const count = n => Number.isSafeInteger(n) && n >= 0;
@@ -202,6 +215,15 @@
     const pollFields = ["items", "polled_forges", "skipped_down", "skipped_not_configured",
         "truncated_forges", "skipped_wrong_response", "upserted", "updated", "skipped_unknown",
         "skipped_out_of_scope", "marked_terminal"];
+    // The shared wire shape: an unknown outcome is invalid, never
+    // read as skipped; retained counters nest in last_success.
+    const validPoll = poll => poll === null || (
+        ["succeeded", "failed", "skipped"].includes(poll?.latest?.outcome) &&
+        timestamp(poll.latest.at) &&
+        (poll.latest.reason == null || typeof poll.latest.reason === "string") &&
+        (poll.last_success === null || (timestamp(poll.last_success?.at) &&
+            pollFields.every(field => count(poll.last_success[field])))) &&
+        (poll.latest.outcome !== "succeeded" || poll.last_success !== null));
 
     function validRow(row) {
         return row && ["handle", "instance", "queue", "title", "state", "phase", "kind", "priority",
@@ -219,7 +241,7 @@
             !count(data.total) || data.total < data.shown || !count(data.page) || data.page < 1 ||
             !timestamp(data.snapshot_at) || typeof data.cycle?.in_progress !== "boolean" ||
             ![data.cycle.started_at, data.cycle.finished_at].every(t => t === null || timestamp(t)) ||
-            !(data.poll === null || pollFields.every(field => count(data.poll?.[field]))) ||
+            !validPoll(data.poll) ||
             !data.rows.every(validRow)) {
             throw new Error("Invalid queue");
         }

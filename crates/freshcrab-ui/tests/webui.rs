@@ -1375,6 +1375,32 @@ fn dashboard_browser() {
         let html = route_test(&get(&format!("/?{query}")), &snapshot, &config).body;
         std::fs::write(dir.path().join(format!("{name}.html")), html).unwrap();
     }
+    // The cycle fixture starts from a recorded poll, so the
+    // browser sequence exercises refresh over a non-null
+    // server-rendered poll line, not only the empty shape.
+    let initial_poll = PollState::from_attempt(PollAttempt::succeeded(
+        1_700_000_000,
+        PollSummary {
+            items: 17,
+            polled_forges: 1,
+            ..Default::default()
+        },
+    ));
+    let cycle_html = freshcrab_ui::webui::render_dashboard(
+        &snapshot,
+        &canned_panel(&snapshot, &config),
+        &config,
+        &ListQuery {
+            tab: Some("cycle"),
+            ..Default::default()
+        },
+        None,
+        &CycleStatus::default(),
+        Some(&initial_poll),
+        &freshcrab::api_dto::ToolMetricsDto::default(),
+        &freshcrab::api_dto::EfficiencyMetricsDto::default(),
+    );
+    std::fs::write(dir.path().join("cycle.html"), cycle_html).unwrap();
     let capture = |name| {
         let response =
             route_decide_published_test(&request, &state, &config, None, Some(loopback_addr()));
@@ -1711,6 +1737,47 @@ fn dashboard_shows_cycle_and_poll_status() {
         );
         assert!(html.contains("Last successful poll at"), "got: {html}");
         assert!(html.contains("7 items from 1 forge"), "got: {html}");
+    }
+    // Failed and skipped attempts before any success render
+    // their outcome and reason with no retained counters.
+    for (attempt, label) in [
+        (
+            PollAttempt::Failed {
+                at: 1_700_000_900,
+                reason: "forge poll failed",
+            },
+            "Latest poll failed",
+        ),
+        (
+            PollAttempt::Skipped {
+                at: 1_700_001_200,
+                reason: "kill switch on",
+            },
+            "Latest poll skipped",
+        ),
+    ] {
+        let poll = PollState::from_attempt(attempt);
+        let html = freshcrab_ui::webui::render_dashboard(
+            &snapshot,
+            &canned_panel(&snapshot, &config),
+            &config,
+            &ListQuery {
+                tab: Some("cycle"),
+                ..Default::default()
+            },
+            None,
+            &CycleStatus::default(),
+            Some(&poll),
+            &freshcrab::api_dto::ToolMetricsDto::default(),
+            &freshcrab::api_dto::EfficiencyMetricsDto::default(),
+        );
+        let html = html.split("<script>").next().unwrap();
+        assert!(html.contains(label), "got: {html}");
+        assert!(
+            html.contains("No successful poll recorded yet."),
+            "got: {html}"
+        );
+        assert!(!html.contains("items from"), "got: {html}");
     }
 }
 

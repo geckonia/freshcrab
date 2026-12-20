@@ -83,7 +83,7 @@
 
 use crate::api::CycleStatus;
 use crate::config::PriorityOverride;
-use crate::daemon::PollState;
+pub use crate::daemon::{PollCounters, PollLatest, PollLatestOutcome, PollState, PollSuccess};
 use crate::filing_diff::Record as ComparisonRecord;
 use crate::observer::BudgetSnapshot;
 use crate::queue::{LastCycleDispatch, QueueEntry};
