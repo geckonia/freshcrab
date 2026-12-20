@@ -2265,7 +2265,7 @@ fn handle_decide(
                 } else if unparked {
                     "unparked"
                 } else if locked
-                    .find_for(&body.package, body.instance.as_deref().unwrap_or_default())
+                    .find_decided(&body.package, body.instance.as_deref())
                     .is_some_and(|entry| entry.testing_review_approved())
                 {
                     "testing-review-approved"
@@ -6981,6 +6981,59 @@ mod tests {
         assert_eq!(body["outcome"], "testing-review-approved");
         let locked = lock_queue(&queue);
         assert!(locked.find("test-pkg").unwrap().testing_review_approved());
+    }
+
+    #[test]
+    fn decide_omitted_instance_reports_testing_review_on_resolved_instance() {
+        // An omitted-instance decide landing on a non-default
+        // instance's testing-held entry reports
+        // `testing-review-approved`: the outcome label reads
+        // the entry the selector resolved to, not the default
+        // instance's entry.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let mut held = test_entry("test-pkg", UpdateKind::Routine);
+        held.instance = "other".to_string();
+        held.testing = true;
+        held.pending_filing = Some(test_filing());
+        queue
+            .add(held, DedupChecks::none(), &DryRun::new(false))
+            .unwrap();
+        queue.save(&DryRun::new(false)).unwrap();
+        let queue = Mutex::new(queue);
+        let fingerprint = {
+            let locked = lock_queue(&queue);
+            locked
+                .find_for("test-pkg", "other")
+                .unwrap()
+                .testing_review_fingerprint()
+                .unwrap()
+        };
+        let body_text = serde_json::json!({
+            "package": "test-pkg",
+            "fingerprint": fingerprint,
+            "decision": "approve",
+            "decided_by": "tom",
+        })
+        .to_string();
+        let response = route_decide_test(
+            &post_decide("/api/decide", &body_text),
+            &queue,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 200);
+        let body: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(body["outcome"], "testing-review-approved");
+        let locked = lock_queue(&queue);
+        assert!(
+            locked
+                .find_for("test-pkg", "other")
+                .unwrap()
+                .testing_review_approved()
+        );
     }
 
     /// A review record whose forward the submitter held in a

@@ -1511,11 +1511,9 @@ fn main() -> ExitCode {
                     record.clone(),
                     &dry_run,
                 )?;
-                let entry_approved = match instance.as_deref() {
-                    Some(instance) => queue.find_for(&package, instance),
-                    None => queue.find(&package),
-                }
-                .is_some_and(|entry| entry.testing_review_approved());
+                let entry_approved = queue
+                    .find_decided(&package, instance.as_deref())
+                    .is_some_and(|entry| entry.testing_review_approved());
                 let forward_approved = queue.reviews().iter().any(|record| {
                     // Only the forward this decide just
                     // recorded: an approved forward answering
