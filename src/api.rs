@@ -1982,7 +1982,7 @@ fn required_body_field(
 /// until it re-escalates.
 fn decision_revision_of(entry: &QueueEntry) -> Option<String> {
     let revision = &entry.handoff.as_ref()?.decision_revision;
-    (!revision.is_empty()).then(|| revision.clone())
+    (!revision.trim().is_empty()).then(|| revision.clone())
 }
 
 /// Whether a presented revision binds this entry's
@@ -2009,7 +2009,7 @@ pub fn review_decision_revision(record: &ReviewRecord) -> Option<String> {
     record
         .escalation_revision
         .clone()
-        .filter(|revision| !revision.is_empty())
+        .filter(|revision| !revision.trim().is_empty())
 }
 
 /// Whether a presented revision binds this record's
@@ -2069,12 +2069,19 @@ struct DecideBody {
 /// non-empty strings; both bindings or neither is malformed;
 /// the optional pair travels together (one without the other
 /// is malformed, like the CLI's refusal), and a
-/// present-but-mistyped optional field is malformed too.
-/// Anything else — malformed JSON, a missing or mistyped
-/// required field — is a 400, never a guess.
+/// present-but-mistyped optional field is malformed too. A
+/// presented `fingerprint_hash` is malformed whatever its
+/// value: it is not a binding this endpoint honors, so
+/// dropping it would record the decision under a different
+/// binding than the one presented. Anything else —
+/// malformed JSON, a missing or mistyped required field —
+/// is a 400, never a guess.
 fn parse_decide_body(body: &[u8]) -> Option<DecideBody> {
     let value: serde_json::Value = serde_json::from_slice(body).ok()?;
     let object = value.as_object()?;
+    if object.contains_key("fingerprint_hash") {
+        return None;
+    }
     let package = required_body_field(object, "package")?;
     let fingerprint = match object.get("fingerprint") {
         None => None,
@@ -2385,11 +2392,18 @@ fn handle_decide(
 /// "decision", "decision_revision"?}` with the first three
 /// present non-empty strings. The revision is the
 /// interactive-review binding; absent keeps the CLI-shaped
-/// direct decide. Anything else — malformed JSON, missing or
-/// mistyped fields — is a 400, never a guess.
+/// direct decide. A presented `fingerprint_hash` is
+/// malformed whatever its value: it is not a binding this
+/// endpoint honors, so dropping it would record a terminal
+/// decision without the binding the caller presented.
+/// Anything else — malformed JSON, missing or mistyped
+/// fields — is a 400, never a guess.
 fn parse_review_decide_body(body: &[u8]) -> Option<(String, String, String, Option<String>)> {
     let value: serde_json::Value = serde_json::from_slice(body).ok()?;
     let object = value.as_object()?;
+    if object.contains_key("fingerprint_hash") {
+        return None;
+    }
     let revision = match object.get("decision_revision") {
         None => None,
         Some(_) => Some(required_body_field(object, "decision_revision")?),
@@ -7463,6 +7477,119 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&response.body).unwrap();
         assert_eq!(parsed["error"], "stale decision");
         let locked = queue.lock().unwrap();
+        let record = locked.find_review("default", "obs:9").unwrap();
+        assert_eq!(record.status, "escalated");
+        assert!(record.human_decision.is_none());
+    }
+
+    #[test]
+    fn presented_fingerprint_hash_is_400_never_an_unbound_decide() {
+        // `fingerprint_hash` is not a binding either decide
+        // endpoint honors: a body presenting it must refuse,
+        // never drop it and record the decision unbound (the
+        // review form) or under a different binding than the
+        // one presented (the updater form). Presence refuses
+        // whatever the value — empty, null, mistyped, or beside
+        // a valid current binding. An empty presented revision
+        // refuses the same way: presented-but-empty is not the
+        // absent-revision direct decide.
+        let (queue, _dir, _path) = decide_test_queue();
+        let revision = {
+            let mut locked = queue.lock().unwrap();
+            let mut records = ReviewQueue::new(&mut locked);
+            assert!(records.escalate(
+                "default",
+                "obs:9",
+                "needs a human",
+                Some("ship it?"),
+                "fp-1",
+            ));
+            records.save(&DryRun::new(false)).unwrap();
+            review_decision_revision(locked.find_review("default", "obs:9").unwrap()).unwrap()
+        };
+        let updater_revision = {
+            let locked = queue.lock().unwrap();
+            decision_revision_of(locked.find("esc-pkg").unwrap()).unwrap()
+        };
+        for (path, body) in [
+            (
+                "/api/review-decide",
+                r#"{"instance":"default","reference":"obs:9","decision":"approved","fingerprint_hash":"abc"}"#
+                    .to_string(),
+            ),
+            (
+                "/api/review-decide",
+                r#"{"instance":"default","reference":"obs:9","decision":"approved","fingerprint_hash":""}"#
+                    .to_string(),
+            ),
+            (
+                "/api/review-decide",
+                r#"{"instance":"default","reference":"obs:9","decision":"approved","fingerprint_hash":null}"#
+                    .to_string(),
+            ),
+            (
+                "/api/review-decide",
+                r#"{"instance":"default","reference":"obs:9","decision":"approved","fingerprint_hash":123}"#
+                    .to_string(),
+            ),
+            (
+                "/api/review-decide",
+                format!(
+                    r#"{{"instance":"default","reference":"obs:9","decision":"approved","decision_revision":"{revision}","fingerprint_hash":"abc"}}"#
+                ),
+            ),
+            (
+                "/api/review-decide",
+                r#"{"instance":"default","reference":"obs:9","decision":"approved","decision_revision":""}"#
+                    .to_string(),
+            ),
+            (
+                "/api/review-decide",
+                r#"{"instance":"default","reference":"obs:9","decision":"approved","decision_revision":"   "}"#
+                    .to_string(),
+            ),
+            (
+                "/api/review-decide",
+                r#"{"instance":"default","reference":"obs:9","decision":"approved","decision_revision":null}"#
+                    .to_string(),
+            ),
+            (
+                "/api/decide",
+                r#"{"package":"esc-pkg","fingerprint":"build:why?","fingerprint_hash":"abc","decision":"retry","decided_by":"tom"}"#
+                    .to_string(),
+            ),
+            (
+                "/api/decide",
+                format!(
+                    r#"{{"package":"esc-pkg","instance":"","decision_revision":"{updater_revision}","fingerprint_hash":"abc","decision":"retry","decided_by":"tom"}}"#
+                ),
+            ),
+            (
+                "/api/decide",
+                r#"{"package":"esc-pkg","fingerprint_hash":"abc","decision":"retry","decided_by":"tom"}"#
+                    .to_string(),
+            ),
+            (
+                "/api/decide",
+                r#"{"package":"esc-pkg","instance":"","decision_revision":"","decision":"retry","decided_by":"tom"}"#
+                    .to_string(),
+            ),
+        ] {
+            let response = route_decide_test(
+                &post_decide(path, &body),
+                &queue,
+                &live_config(),
+                None,
+                Some(loopback_addr()),
+            );
+            assert_eq!(response.status, 400, "{path} {body}: {}", response.body);
+            let parsed: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+            assert_eq!(parsed["error"], "bad request", "{path} {body}");
+        }
+        let locked = queue.lock().unwrap();
+        let entry = locked.find("esc-pkg").unwrap();
+        assert_eq!(entry.status, "escalated");
+        assert!(entry.handoff_decision.is_none());
         let record = locked.find_review("default", "obs:9").unwrap();
         assert_eq!(record.status, "escalated");
         assert!(record.human_decision.is_none());

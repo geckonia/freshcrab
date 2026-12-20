@@ -1218,7 +1218,9 @@ live in the daemon alone, so the dashboard unit is secret-less.
   instance) and
   `POST /api/review-decide {instance, reference, decision,
   decision_revision?}` (the revision binds the viewed escalation
-  the same way)
+  the same way; a presented `fingerprint_hash` on either
+  endpoint is a 400, never dropped into an unbound decide, and
+  an empty revision renders and submits no form)
   record a human decision through the exact CLI sequence — the
   same queue recorders `freshcrab decide [--instance …]` and
   `--review-decide`
