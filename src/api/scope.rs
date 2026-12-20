@@ -1,9 +1,9 @@
 use super::*;
 use crate::api_dto::{
     FactoryForwardStatusDto, ReviewRecordStatusDto, ScopeApplyRequest, ScopeEditDto,
-    ScopeEntryImpactRowDto, ScopeForwardImpactRowDto, ScopeImpactKindDto, ScopeImpactRowDto,
-    ScopeOverrideReasonDto, ScopePreviewDto, ScopePreviewRequest, ScopeReviewImpactRowDto,
-    ScopeViewDto,
+    ScopeEntryImpactRowDto, ScopeEntryStatusDto, ScopeForwardImpactRowDto, ScopeImpactKindDto,
+    ScopeImpactRowDto, ScopeOverrideReasonDto, ScopePreviewDto, ScopePreviewRequest,
+    ScopeReviewImpactRowDto, ScopeViewDto,
 };
 use crate::config::{load_config_text, replace_config, strip_comment};
 use serde_json::{Value, json};
@@ -282,16 +282,20 @@ impl<'a> ForwardScope<'a> {
 }
 
 // Pair each public row with the private work identity it confirms.
+// `None` when an impacted entry carries a status outside the
+// entry vocabulary: the preview fails closed instead of
+// dropping the row (and its identity) from the confirmation.
 fn impact(
     queue: &Queue,
     old_scope: &ForwardScope,
     new_scope: &ForwardScope,
     shared: &BTreeSet<&str>,
-) -> (Vec<ScopeImpactRowDto>, Vec<Value>, [u8; 32]) {
+) -> Option<(Vec<ScopeImpactRowDto>, Vec<Value>, [u8; 32])> {
     let (before, after) = (old_scope.config, new_scope.config);
-    let entries = queue.entries().iter().filter_map(|entry| {
+    let mut entries = Vec::new();
+    for entry in queue.entries() {
         if entry.status == "done" && entry.pending_filing.is_none() {
-            return None;
+            continue;
         }
         let (old, new) = if let crate::queue::EntryScope::Repository(target, record) =
             queue.entry_scope(entry)
@@ -313,14 +317,14 @@ fn impact(
                 (status, names, repository)
             });
             if old == new {
-                return None;
+                continue;
             }
             (old.0, new.0)
         } else {
             let old = eligibility(queue, before, entry);
             let new = eligibility(queue, after, entry);
             if old == new {
-                return None;
+                continue;
             }
             (old, new)
         };
@@ -347,11 +351,14 @@ fn impact(
                 .and_then(|event| event.next.as_deref());
             (&lock.locked_by, &lock.locked_at, run)
         });
-        Some((
+        let Ok(status) = ScopeEntryStatusDto::try_from(entry.status.as_str()) else {
+            return None;
+        };
+        entries.push((
             ScopeImpactRowDto::Entry(ScopeEntryImpactRowDto {
                 package: entry.package.clone(),
                 instance: entry.instance.clone(),
-                status: entry.status.clone(),
+                status,
                 pending_filing: entry.pending_filing.is_some(),
                 before: old.to_string(),
                 after: new.to_string(),
@@ -388,8 +395,8 @@ fn impact(
                     ])
                 }),
             ]),
-        ))
-    });
+        ));
+    }
     let mut forward_targets = HashSet::new();
     let mut shared_instances = HashSet::new();
     let mut unrestricted_before = HashSet::new();
@@ -559,7 +566,7 @@ fn impact(
         ]);
         Some((row, identity))
     });
-    let (rows, identities) = entries.chain(forwards).chain(reviews).unzip();
+    let (rows, identities) = entries.into_iter().chain(forwards).chain(reviews).unzip();
     // Unknown aliases can inherit graduation. Hash each destination once across all forwards.
     let mut graduations = Sha256::new();
     for entry in queue.entries() {
@@ -581,7 +588,7 @@ fn impact(
             );
         }
     }
-    (rows, identities, graduations.finalize().into())
+    Some((rows, identities, graduations.finalize().into()))
 }
 
 fn stale() -> Response {
@@ -664,9 +671,10 @@ fn change(
     let mut old = ForwardScope::new(&before, &after);
     let mut new = ForwardScope::new(&after, &before);
     let shared = old.split_shared(&mut new);
-    let persisted = impact(&disk, &old, &new, &shared);
+    let persisted = impact(&disk, &old, &new, &shared).ok_or_else(unavailable)?;
     let merged = queue.merged_scope_view(&disk).map_err(|_| unavailable())?;
-    let (rows, identities, graduations) = impact(&merged, &old, &new, &shared);
+    let (rows, identities, graduations) =
+        impact(&merged, &old, &new, &shared).ok_or_else(unavailable)?;
     let mut preview = ScopePreviewDto {
         before: view(&before, &text),
         after: view(&after, &updated),

@@ -984,13 +984,62 @@ pub struct ScopeForwardImpactRowDto {
     pub after_candidates: BTreeSet<String>,
 }
 
-/// The updater-entry queue-impact row.
+/// The queue-entry status an updater-entry impact row
+/// carries: the entry vocabulary only, so an entry row can
+/// never carry another arm's discriminant (`Factory forward`
+/// / `Review record`) or an unknown word and blur the
+/// untagged arms. The wire values are the entry statuses
+/// the row has always carried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScopeEntryStatusDto {
+    Pending,
+    InProgress,
+    Done,
+    Blocked,
+    Escalated,
+    Cancelled,
+}
+
+impl ScopeEntryStatusDto {
+    /// The wire value this status carries.
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::InProgress => "in_progress",
+            Self::Done => "done",
+            Self::Blocked => "blocked",
+            Self::Escalated => "escalated",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+impl TryFrom<&str> for ScopeEntryStatusDto {
+    type Error = ();
+
+    fn try_from(status: &str) -> Result<Self, Self::Error> {
+        match status {
+            "pending" => Ok(Self::Pending),
+            "in_progress" => Ok(Self::InProgress),
+            "done" => Ok(Self::Done),
+            "blocked" => Ok(Self::Blocked),
+            "escalated" => Ok(Self::Escalated),
+            "cancelled" => Ok(Self::Cancelled),
+            _ => Err(()),
+        }
+    }
+}
+
+/// The updater-entry queue-impact row; its `status` is the
+/// typed entry vocabulary, disjoint from the other arms'
+/// discriminants.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScopeEntryImpactRowDto {
     pub package: String,
     pub instance: String,
-    pub status: String,
+    pub status: ScopeEntryStatusDto,
     pub pending_filing: bool,
     pub before: String,
     pub after: String,
@@ -1011,8 +1060,9 @@ pub struct ScopeReviewImpactRowDto {
 /// One queue-impact row of a scope preview: an updater entry,
 /// a Factory forward, or a contributor review record whose
 /// eligibility the edit changes. Untagged, so each row is the
-/// bare object the scope page reads; variant order is
-/// load-bearing on deserialize.
+/// bare object the scope page reads; the arms are disjoint by
+/// their typed `status` vocabularies and field sets, so no
+/// row matches two arms.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ScopeImpactRowDto {
