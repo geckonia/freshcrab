@@ -3115,8 +3115,8 @@ pub type ListFilesAnswer = (
     Result<DirectoryListing, GeectlError>,
 );
 
-/// A canned `source_file` answer, as ((project, package, file,
-/// rev), answer).
+/// A canned `source_file_capped` answer, as ((project,
+/// package, file, rev), answer).
 pub type SourceFileAnswer = (
     (String, String, String, Option<String>),
     Result<String, GeectlError>,
@@ -3164,14 +3164,14 @@ pub struct FakeSource {
     /// `list_files` calls served, so a test pins when the
     /// listings a refresh reads are read once.
     list_files_calls: std::cell::Cell<u32>,
-    /// `source_file` calls served, so a test pins when a
-    /// validator read is refused before the file is read.
+    /// `source_file_capped` calls served, so a test pins when
+    /// a validator read is refused before the file is read.
     source_file_calls: std::cell::Cell<u32>,
-    /// Canned `source_file` answers, as ((project, package, file,
-    /// rev), answer) tuples: the file contents a validator run
-    /// reads through the fake.
+    /// Canned `source_file_capped` answers, as ((project,
+    /// package, file, rev), answer) tuples: the file contents
+    /// a validator run reads through the fake.
     source_file_answers: Vec<SourceFileAnswer>,
-    /// Default `source_file` content for files with no canned
+    /// Default `source_file_capped` content for files with no canned
     /// answer, when a test needs every read to succeed (a
     /// listing too large to answer file by file).
     source_file_default: Option<String>,
@@ -3932,14 +3932,29 @@ impl PullRequestSource for FakeSource {
         ))
     }
 
-    fn source_file(
+    fn source_file_capped(
         &self,
         project: &str,
         package: &str,
         file: &str,
         rev: Option<&str>,
+        max_bytes: usize,
     ) -> Result<String, GeectlError> {
         self.source_file_calls.set(self.source_file_calls.get() + 1);
+        // The cap refuses like geectl's `cat_capped`: canned
+        // text over the cap is a `ContentTooLarge`, never the
+        // whole text. The canned text stands in for the
+        // encoded bytes, so its length is what the cap bounds.
+        let capped = |text: &str| -> Result<String, GeectlError> {
+            if text.len() > max_bytes {
+                Err(GeectlError::new(
+                    ErrorKind::ContentTooLarge,
+                    format!("file {project}/{package}/{file} exceeds the {max_bytes}-byte cap"),
+                ))
+            } else {
+                Ok(text.to_string())
+            }
+        };
         for ((stored_project, stored_package, stored_file, stored_rev), answer) in
             &self.source_file_answers
         {
@@ -3949,17 +3964,17 @@ impl PullRequestSource for FakeSource {
                 && stored_rev.as_deref() == rev
             {
                 return match answer {
-                    Ok(text) => Ok(text.clone()),
+                    Ok(text) => capped(text),
                     Err(e) => Err(GeectlError::new(e.kind(), e.to_string())),
                 };
             }
         }
         if let Some(text) = &self.source_file_default {
-            return Ok(text.clone());
+            return capped(text);
         }
         Err(GeectlError::new(
             ErrorKind::NotFound,
-            format!("fake source has no source_file answer for {project}/{package}/{file}"),
+            format!("fake source has no source_file_capped answer for {project}/{package}/{file}"),
         ))
     }
 
