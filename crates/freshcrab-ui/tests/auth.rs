@@ -1393,6 +1393,109 @@ fn parser_public_host_reverse_proxy_limits() {
     }
 }
 
+#[test]
+fn parser_browser_auth_loopback_only_refusal_naming() {
+    // Under browser password auth the Authorization header
+    // is the legitimate Basic sign-in, so a deferred
+    // loopback-only refusal must not name it as a credential
+    // to remove: a loopback peer keeps the original refusal
+    // (the public-Host/origin/protocol cause), and a
+    // non-loopback peer gets the topology message. The
+    // credential arm is only the daemon parse and the
+    // no-password UI (`browser_auth=false`), unchanged.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let authorization = basic_header("operator", PASSWORD);
+    let routes = [
+        ("GET", "/scope"),
+        ("GET", "/api/scope"),
+        ("POST", "/api/scope/preview"),
+        ("POST", "/api/scope/apply"),
+        ("POST", "/api/update-check"),
+        ("POST", "/api/item/cancel"),
+        ("POST", "/api/item/retry"),
+    ];
+    for (method, path) in routes {
+        let wire = format!(
+            "{method} {path} HTTP/1.1\r\nHost: dashboard.example\r\nOrigin: https://dashboard.example\r\nSec-Fetch-Site: same-origin\r\nX-Forwarded-Proto: https\r\nAuthorization: {authorization}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
+        );
+        // Browser auth, loopback peer (the public-Host proxy
+        // shape): refused, but never with the credential
+        // message.
+        let result = read_request_browser_auth(&mut wire.as_bytes(), deadline, loopback(), true);
+        match result {
+            Err(freshcrab::api::ParseError::Forbidden(message, _)) => assert!(
+                !message.contains("does not accept a credential")
+                    && !message.contains("remove the Authorization"),
+                "{method} {path} browser-auth loopback refusal named the credential: {message}"
+            ),
+            Err(_) => {}
+            Ok(_) => panic!("{method} {path} under a public Host parsed with browser auth"),
+        }
+        // Browser auth, remote peer: the topology message
+        // names the cause, not the sign-in credential.
+        let result = read_request_browser_auth(&mut wire.as_bytes(), deadline, remote(), true);
+        assert!(
+            matches!(
+                result,
+                Err(freshcrab::api::ParseError::Forbidden(message, _))
+                    if message.contains("requires a loopback connection")
+                        && !message.contains("does not accept a credential")
+            ),
+            "{method} {path} browser-auth remote refusal must name the topology: {result:?}"
+        );
+        // No browser auth (daemon parse / no-password UI):
+        // the credential naming is unchanged, loopback or
+        // remote.
+        for peer in [loopback(), remote()] {
+            let result = read_request_browser_auth(&mut wire.as_bytes(), deadline, peer, false);
+            assert!(
+                matches!(
+                    result,
+                    Err(freshcrab::api::ParseError::Forbidden(message, _))
+                        if message.contains("does not accept a credential")
+                ),
+                "{method} {path} without browser auth must name the credential: {result:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn no_password_scope_page_credential_is_named() {
+    // With no UI password a presented credential fails
+    // closed, and every loopback-only route names that —
+    // the `/scope` page included, not only `/api/scope`
+    // and the loopback-only mutations.
+    let mut server = UiServer::new(DaemonUrl::parse("http://127.0.0.1:1").unwrap());
+    for (method, path) in [
+        ("GET", "/scope"),
+        ("GET", "/api/scope"),
+        ("POST", "/api/scope/preview"),
+        ("POST", "/api/scope/apply"),
+        ("POST", "/api/update-check"),
+        ("POST", "/api/item/cancel"),
+        ("POST", "/api/item/retry"),
+    ] {
+        for peer in [loopback(), remote()] {
+            let mut req = request(method, path);
+            req.authorization = Some("Bearer presented".to_string());
+            let response = server.handle(&req, peer);
+            assert_eq!(response.status, 403, "{method} {path}");
+            assert!(
+                body(&response).contains("does not accept a credential"),
+                "{method} {path} credential refusal must name the credential: {}",
+                body(&response)
+            );
+        }
+    }
+    // A non-loopback-only route keeps the bare forbidden.
+    let mut req = request("GET", "/");
+    req.authorization = Some("Bearer presented".to_string());
+    let response = server.handle(&req, loopback());
+    assert_eq!(response.status, 403);
+    assert!(!body(&response).contains("does not accept a credential"));
+}
+
 fn run_hash_password(stdin: &[u8]) -> std::process::Output {
     use std::io::Write as _;
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_freshcrab-ui"))

@@ -876,13 +876,19 @@ impl UiServer {
                 );
                 // Loopback-only routes never accept a
                 // credential; name that instead of the
-                // topology rule, matching the daemon.
-                if request.path == "/api/scope"
-                    || freshcrab::api::is_loopback_only_mutation_path(&request.path)
-                {
-                    return Err(RawResponse::from_response(
-                        &Response::loopback_only_credential_forbidden(),
-                    ));
+                // topology rule, matching the daemon. The
+                // shared route/credential decision names
+                // every loopback-only route, the `/scope`
+                // page included.
+                if let Some(message) = freshcrab::api::loopback_only_refusal_message(
+                    &request.path,
+                    remote,
+                    request.authorization.as_deref(),
+                    false,
+                ) {
+                    return Err(RawResponse::from_response(&Response::forbidden_message(
+                        true, message,
+                    )));
                 }
                 return Err(RawResponse::from_response(&Response::forbidden(
                     is_api_target(Some(&request.path)),
@@ -1336,8 +1342,7 @@ impl UiServer {
         // beside a live session, or a no-password refusal
         // naming the credential), so only the topology
         // refusal remains to name here.
-        let loopback_only_path =
-            scope || freshcrab::api::is_loopback_only_mutation_path(&request.path);
+        let loopback_only_path = freshcrab::api::is_loopback_only_route(&request.path);
         if loopback_only_path && let Some(refusal) = Response::loopback_only_refusal(remote, None) {
             if scope {
                 freshcrab::api::audit_scope_request(
