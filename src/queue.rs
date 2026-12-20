@@ -5867,11 +5867,13 @@ impl Queue {
         // above would have skipped), refresh it in place instead of
         // pushing a duplicate. A duplicate pending entry would also
         // make `set_status` act on the wrong (first) entry.
-        if let Some(existing) = self
+        if let Some(at) = self
             .entries
-            .iter_mut()
-            .filter(|e| e.matches_work_item(&entry.package, &entry.instance))
-            .min_by_key(|e| !e.matches_identity(&entry.package, &entry.instance))
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.matches_work_item(&entry.package, &entry.instance))
+            .min_by_key(|(_, e)| !e.matches_identity(&entry.package, &entry.instance))
+            .map(|(at, _)| at)
         {
             if !dry_run.allow(&format!(
                 "update {} {} -> {} (source: {}){kind_suffix}",
@@ -5879,6 +5881,138 @@ impl Queue {
             )) {
                 return Ok(None);
             }
+            // A retained spawn belongs to the old version: the
+            // entry was parked (escalated, done, blocked) with
+            // its spawn kept for triage, and collect only runs
+            // pending/in-progress entries, so refreshing to
+            // pending with the spawn still recorded would
+            // collect the old run against the new version.
+            // Retire it through the spawn-clearing funnel
+            // before the refresh, revoking its handover first
+            // like reclaim does; a claimed handover parks the
+            // refresh for the attestation window instead, so a
+            // completion landing just after the revoke probe
+            // is never collected against either version. A
+            // spawn with no handover file to revoke (opencode,
+            // or a pathless pre-handover record) may still be
+            // running, and an unusable or permanently
+            // unreadable handover is an anomaly for triage:
+            // both park the refresh and escalate with the
+            // spawn kept, never clear it and move on — the
+            // queue owns no container kill, so clearing would
+            // orphan a live agent with no record.
+            if let Some(spawn) = self.entries[at].spawn_record.clone() {
+                let package = self.entries[at].package.clone();
+                let instance = self.entries[at].instance.clone();
+                match &spawn.handover_path {
+                    None => {
+                        let container = spawn
+                            .container()
+                            .map(|container| format!(", container {container}"))
+                            .unwrap_or_default();
+                        let reason = format!(
+                            "superseded by a newer upstream version, but the old {} spawn (run {}{container}) has no handover file to revoke and may still be running; cancel or unpark it for reclaim before the refresh can retire it",
+                            spawn.backend.as_str(),
+                            spawn.run_id,
+                        );
+                        self.park_refresh_for_triage(&package, &instance, &reason, dry_run);
+                        return Ok(None);
+                    }
+                    Some(path) => {
+                        let reason = "superseded by a newer upstream version";
+                        match crate::handover::revoke_handover_file(
+                            std::path::Path::new(path),
+                            &spawn.run_id,
+                            reason,
+                        ) {
+                            Ok(
+                                crate::handover::RevokeOutcome::Revoked
+                                | crate::handover::RevokeOutcome::RevokedWithCompletion,
+                            ) => {
+                                let parked = self.park_revoked_for_attestation(
+                                    &package,
+                                    &instance,
+                                    now_unix(),
+                                    dry_run,
+                                );
+                                if !matches!(parked, Ok(false)) {
+                                    dry_run.note(&format!(
+                                        "would-skip {}: old spawn revoked, awaiting watcher attestation before the newer version refreshes",
+                                        entry.package
+                                    ));
+                                    return Ok(None);
+                                }
+                            }
+                            Ok(crate::handover::RevokeOutcome::RevokedWithUnusableCompletion) => {
+                                // No completion can ever attest
+                                // from the anomaly at the
+                                // completion path: escalate with
+                                // the spawn and evidence kept,
+                                // like reclaim, instead of
+                                // clearing as if the run never
+                                // finished. Triage removing the
+                                // anomaly lets the next refresh
+                                // revoke cleanly.
+                                let reason = format!(
+                                    "handover file {path} revoked with an unusable completion sidecar (not a regular file); escalating for triage, the newer-version refresh is parked until triage clears it"
+                                );
+                                self.park_refresh_for_triage(&package, &instance, &reason, dry_run);
+                                return Ok(None);
+                            }
+                            Ok(
+                                crate::handover::RevokeOutcome::Removed
+                                | crate::handover::RevokeOutcome::Gone
+                                | crate::handover::RevokeOutcome::Completed
+                                | crate::handover::RevokeOutcome::Failed,
+                            ) => {
+                                // Removed/gone: no worker was
+                                // ever claimed. Completed/failed:
+                                // the watcher attested the stop.
+                                // Either way no live agent
+                                // survives the clear below.
+                            }
+                            Err(e) if e.is_permanent() => {
+                                // Permanently unreadable: the
+                                // file will fail the same way
+                                // every cycle, so escalate with
+                                // the spawn and file kept for
+                                // triage, like reclaim, instead
+                                // of dropping both silently.
+                                // Triage fixing or removing the
+                                // file lets the next refresh
+                                // retire the spawn.
+                                let reason = format!(
+                                    "handover file {path} permanently unreadable: {}; escalating for triage, the newer-version refresh is parked until triage clears it",
+                                    e.message()
+                                );
+                                self.park_refresh_for_triage(&package, &instance, &reason, dry_run);
+                                return Ok(None);
+                            }
+                            Err(e) => {
+                                eprintln!(
+                                    "refresh: cannot revoke handover file {path}: {}; parking the refresh",
+                                    e.message()
+                                );
+                                return Ok(None);
+                            }
+                        }
+                    }
+                }
+                self.cancel_run_except(&package, &instance, None);
+                if let Err(e) = self.clear_spawn_for(&package, &instance, dry_run) {
+                    // Fail closed: the old spawn is still
+                    // recorded, so the refresh parks and the
+                    // next poll retries the retirement instead
+                    // of flipping the entry pending with the
+                    // spawn retained.
+                    eprintln!(
+                        "refresh: cannot retire the old spawn for {}: {}; parking the refresh",
+                        entry.package, e.0
+                    );
+                    return Ok(None);
+                }
+            }
+            let existing = &mut self.entries[at];
             // Same-tree routine filings reuse their proof. A restricted review
             // must not outlive the classification that protects its findings.
             if existing.ocr_evidence_sensitive() || entry.ocr_evidence_sensitive() {
@@ -5924,6 +6058,18 @@ impl Queue {
             existing.cves = entry.cves.clone();
             existing.escalation_reason = None;
             existing.escalated_at = None;
+            // The one-per-decision markers belong to the old
+            // escalation too, like the unpark clear: a stale
+            // marker would suppress the notification of a
+            // re-escalation of the new version with the same
+            // reason and options. The revocation timestamp is
+            // the old spawn's attestation window; the funnel
+            // above already took it with the spawn, and a
+            // spawnless residue must not start the next run's
+            // window from the old revoke.
+            existing.escalation_notified = None;
+            existing.escalation_pending = None;
+            existing.revoked_at = None;
             // A refresh is a new update: the decline was for the
             // old version's filing, so it clears with the
             // escalation — a newer version files normally (#731).
@@ -7686,6 +7832,103 @@ impl Queue {
             }
         };
         Ok(sidecar_age_secs.max(since_revoke))
+    }
+
+    /// Park a newer-version refresh whose retained spawn
+    /// cannot be retired safely: escalate the entry with the
+    /// reason and keep the spawn for triage, so the anomaly
+    /// reaches a human instead of being cleared silently. A
+    /// repeat park on the same escalation is a no-op — the
+    /// question is already asked, and re-escalating would
+    /// journal it every poll. A terminal entry (done,
+    /// cancelled) cannot escalate through `escalate_for` by
+    /// design, so it escalates inline, like the
+    /// declined-filing gate in `add`: a log-only park would
+    /// wedge every refresh with no escalation, notification,
+    /// or journal event for triage to act on.
+    fn park_refresh_for_triage(
+        &mut self,
+        package: &str,
+        instance: &str,
+        reason: &str,
+        dry_run: &DryRun,
+    ) {
+        let already = self.find_for(package, instance).is_some_and(|entry| {
+            entry.status == "escalated" && entry.escalation_reason.as_deref() == Some(reason)
+        });
+        if already {
+            eprintln!("refresh: {package}: {reason}; parking the refresh");
+            return;
+        }
+        let Some(at) = self
+            .entries
+            .iter()
+            .position(|e| e.matches_identity(package, instance))
+        else {
+            eprintln!("refresh: {package}: {reason}; no entry to escalate, parking the refresh");
+            return;
+        };
+        let terminal = self.entries[at].status == "done"
+            || self.entries[at].cancelled()
+            || self.entries[at].cancelling();
+        if !terminal {
+            if let Err(e) = self.escalate_for(package, instance, reason, dry_run) {
+                eprintln!(
+                    "refresh: {package}: {reason}; cannot escalate ({e}), parking the refresh"
+                );
+            }
+            return;
+        }
+        if !dry_run.allow(&format!("escalate {package}: {reason}")) {
+            let event = NotifyEvent::blocked_package(&self.entries[at], reason);
+            self.notifier.notify(&event);
+            return;
+        }
+        let from = Self::board_phase(&self.entries[at]);
+        let entry = &mut self.entries[at];
+        entry.status = "escalated".to_string();
+        entry.pending_filing = None;
+        entry.testing = false;
+        entry.escalation_reason = Some(reason.to_string());
+        entry.escalated_at = Some(now_iso());
+        if let Some(handoff) = &mut entry.handoff {
+            handoff.decision_revision = new_decision_revision();
+        }
+        entry.lock = None;
+        entry.action_intent = None;
+        entry.updated_at = now_iso();
+        let event = NotifyEvent::blocked_package(entry, reason);
+        let marker = event.escalation_marker();
+        let already_notified = entry.escalation_notified.as_ref() == marker.as_ref();
+        let worker = entry
+            .handoff
+            .as_ref()
+            .map(|handoff| handoff.worker.clone())
+            .unwrap_or_default();
+        let ask = entry
+            .handoff
+            .as_ref()
+            .map(|handoff| handoff.unknown.clone());
+        let options = entry
+            .handoff
+            .as_ref()
+            .map(|handoff| handoff.options.clone())
+            .unwrap_or_default();
+        if !already_notified && self.notifier.notify(&event) {
+            entry.escalation_pending = marker;
+        }
+        let mut journal = QueueEvent::now(
+            &entry.package,
+            &entry.instance,
+            from,
+            "waiting-user",
+            "escalated",
+            &worker,
+        );
+        journal.blocker = Some(reason.to_string());
+        journal.ask = ask;
+        journal.options = options;
+        self.push_event(at, journal);
     }
 
     /// The bounded attestation window for a revoked run without a
@@ -18407,6 +18650,464 @@ mod tests {
         assert_eq!(refreshed.escalated_at, None);
         drop(q);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn escalated_entry_with_spawn_refresh_retires_the_old_spawn() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        // A handover spawn whose file is gone: no worker can
+        // exist, so the refresh may retire it outright.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_path = dir.path().join("run-old.json");
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new_muse("run-old", handover_path.to_str().unwrap(), "."),
+            &live(),
+        )
+        .unwrap();
+        q.escalate("foo", "worker stuck", &live()).unwrap();
+        // The escalation keeps the spawn for triage, with its
+        // revocation timestamp and notification markers.
+        let entry = q.entries.iter_mut().find(|e| e.package == "foo").unwrap();
+        assert!(entry.spawn_record.is_some());
+        entry.revoked_at = Some("1000".to_string());
+        entry.escalation_notified = Some(EscalationMarker {
+            reason: "worker stuck".into(),
+            fingerprint: "fp".into(),
+            options: vec![],
+        });
+        entry.escalation_pending = entry.escalation_notified.clone();
+        // A newer version refreshes: the old spawn must not
+        // survive onto the pending entry, or collect would run
+        // it against the new version.
+        let refreshed = q
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.1",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &live(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(refreshed.status, "pending");
+        assert_eq!(refreshed.upstream_version, "2.1");
+        assert!(refreshed.spawn_record.is_none());
+        assert_eq!(refreshed.revoked_at, None);
+        assert_eq!(refreshed.escalation_notified, None);
+        assert_eq!(refreshed.escalation_pending, None);
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn escalated_entry_with_claimed_handover_parks_refresh_until_window() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut q = Queue::open(path.to_str().unwrap()).unwrap();
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        // A claimed handover: the watcher renamed the request
+        // and a worker may still be running the old version.
+        write_test_handover(dir.path(), "run-1.claimed.json", "run-1", "requested");
+        let handover_path = dir.path().join("run-1.json");
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new_muse("run-1", handover_path.to_str().unwrap(), "."),
+            &live(),
+        )
+        .unwrap();
+        q.escalate("foo", "worker stuck", &live()).unwrap();
+        let newer = || {
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.1",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            )
+        };
+        // The refresh revokes the claimed handover and parks
+        // for the attestation window: the entry stays
+        // escalated on the old version with its spawn, so no
+        // collect runs the old run against either version.
+        assert!(
+            q.add(newer(), DedupChecks::none(), &live())
+                .unwrap()
+                .is_none()
+        );
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        assert_eq!(entry.upstream_version, "2.0");
+        assert!(entry.spawn_record.is_some());
+        assert!(entry.revoked_at.is_some());
+        let claimed = std::fs::read_to_string(dir.path().join("run-1.claimed.json")).unwrap();
+        assert!(claimed.contains("\"state\": \"revoked\""), "{claimed}");
+        // Past the window the next refresh retires the spawn
+        // and lands the newer version.
+        let entry = q.entries.iter_mut().find(|e| e.package == "foo").unwrap();
+        entry.revoked_at =
+            Some((now_unix() - crate::handover::ATTESTATION_WINDOW_SECS - 1).to_string());
+        let refreshed = q
+            .add(newer(), DedupChecks::none(), &live())
+            .unwrap()
+            .unwrap();
+        assert_eq!(refreshed.status, "pending");
+        assert_eq!(refreshed.upstream_version, "2.1");
+        assert!(refreshed.spawn_record.is_none());
+        assert_eq!(refreshed.revoked_at, None);
+    }
+
+    #[test]
+    fn escalated_entry_with_opencode_spawn_parks_refresh_and_escalates() {
+        // An opencode spawn has no handover file to revoke and
+        // its container may still be running: clearing the
+        // record would orphan the live agent, so the refresh
+        // parks and escalates with the spawn kept for triage.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_entry(&mut q, "foo", UpdateKind::Routine);
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new("run-old", "container-id", "container-name", "."),
+            &live(),
+        )
+        .unwrap();
+        q.escalate("foo", "worker stuck", &live()).unwrap();
+        let newer = || {
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.1",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            )
+        };
+        assert!(
+            q.add(newer(), DedupChecks::none(), &live())
+                .unwrap()
+                .is_none()
+        );
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        assert_eq!(entry.upstream_version, "2.0");
+        let spawn = entry.spawn_record.as_ref().unwrap();
+        assert_eq!(spawn.run_id, "run-old");
+        assert_eq!(spawn.container(), Some("container-id"));
+        let reason = entry.escalation_reason.clone().unwrap();
+        assert!(reason.contains("no handover file"), "{reason}");
+        assert!(reason.contains("may still be running"), "{reason}");
+        // A repeated refresh parks on the same escalation: no
+        // second journal event for the same question.
+        let events = entry.events.len();
+        assert!(
+            q.add(newer(), DedupChecks::none(), &live())
+                .unwrap()
+                .is_none()
+        );
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.escalation_reason.as_deref(), Some(reason.as_str()));
+        assert_eq!(entry.events.len(), events);
+        assert!(entry.spawn_record.is_some());
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn escalated_entry_with_pathless_spawn_parks_refresh_and_escalates() {
+        // A pre-handover record loads with no handover path:
+        // there is no file to revoke, so the worker may still
+        // be running and the refresh must not clear the spawn.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_entry(&mut q, "foo", UpdateKind::Routine);
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new_muse("run-old", "/srv/handover/run-old.json", "."),
+            &live(),
+        )
+        .unwrap();
+        q.escalate("foo", "worker stuck", &live()).unwrap();
+        let entry = q.entries.iter_mut().find(|e| e.package == "foo").unwrap();
+        entry.spawn_record.as_mut().unwrap().handover_path = None;
+        assert!(
+            q.add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.1",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &live(),
+            )
+            .unwrap()
+            .is_none()
+        );
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        assert_eq!(entry.upstream_version, "2.0");
+        assert!(entry.spawn_record.is_some());
+        assert!(
+            entry
+                .escalation_reason
+                .as_deref()
+                .unwrap()
+                .contains("no handover file"),
+            "{:?}",
+            entry.escalation_reason
+        );
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn escalated_entry_with_unusable_completion_parks_refresh_and_escalates() {
+        // A directory at the completion path can never attest:
+        // the anomaly escalates with the spawn and evidence
+        // kept, instead of clearing the spawn and refreshing
+        // as if the run never finished.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut q = Queue::open(path.to_str().unwrap()).unwrap();
+        add_entry(&mut q, "foo", UpdateKind::Routine);
+        write_test_handover(dir.path(), "run-1.claimed.json", "run-1", "requested");
+        let sidecar = dir
+            .path()
+            .join("work")
+            .join("run-1")
+            .join("completion.json");
+        std::fs::create_dir(&sidecar).unwrap();
+        let handover_path = dir.path().join("run-1.json");
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new_muse("run-1", handover_path.to_str().unwrap(), "."),
+            &live(),
+        )
+        .unwrap();
+        q.escalate("foo", "worker stuck", &live()).unwrap();
+        let newer = || {
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.1",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            )
+        };
+        assert!(
+            q.add(newer(), DedupChecks::none(), &live())
+                .unwrap()
+                .is_none()
+        );
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        assert_eq!(entry.upstream_version, "2.0");
+        assert!(entry.spawn_record.is_some());
+        assert!(
+            entry
+                .escalation_reason
+                .as_deref()
+                .unwrap()
+                .contains("unusable completion sidecar"),
+            "{:?}",
+            entry.escalation_reason
+        );
+        assert!(sidecar.is_dir());
+        // Triage removes the anomaly: the next refresh revokes
+        // cleanly and parks for the attestation window, and
+        // past the window the newer version lands.
+        std::fs::remove_dir(&sidecar).unwrap();
+        assert!(
+            q.add(newer(), DedupChecks::none(), &live())
+                .unwrap()
+                .is_none()
+        );
+        let entry = q.entries.iter_mut().find(|e| e.package == "foo").unwrap();
+        assert!(entry.revoked_at.is_some());
+        entry.revoked_at =
+            Some((now_unix() - crate::handover::ATTESTATION_WINDOW_SECS - 1).to_string());
+        let refreshed = q
+            .add(newer(), DedupChecks::none(), &live())
+            .unwrap()
+            .unwrap();
+        assert_eq!(refreshed.status, "pending");
+        assert_eq!(refreshed.upstream_version, "2.1");
+        assert!(refreshed.spawn_record.is_none());
+    }
+
+    #[test]
+    fn escalated_entry_with_permanent_handover_parks_refresh_and_escalates() {
+        // A permanently unreadable handover escalates with the
+        // spawn and file kept for triage, like reclaim; the
+        // refresh does not clear the spawn and move on.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut q = Queue::open(path.to_str().unwrap()).unwrap();
+        add_entry(&mut q, "foo", UpdateKind::Routine);
+        let handover_path = dir.path().join("run-1.json");
+        std::fs::write(&handover_path, "{not json").unwrap();
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new_muse("run-1", handover_path.to_str().unwrap(), "."),
+            &live(),
+        )
+        .unwrap();
+        q.escalate("foo", "worker stuck", &live()).unwrap();
+        let newer = || {
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.1",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            )
+        };
+        assert!(
+            q.add(newer(), DedupChecks::none(), &live())
+                .unwrap()
+                .is_none()
+        );
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        assert_eq!(entry.upstream_version, "2.0");
+        assert!(entry.spawn_record.is_some());
+        assert!(
+            entry
+                .escalation_reason
+                .as_deref()
+                .unwrap()
+                .contains("permanently unreadable"),
+            "{:?}",
+            entry.escalation_reason
+        );
+        assert!(handover_path.exists());
+        // Triage removes the unreadable file: the next refresh
+        // retires the spawn and lands the newer version.
+        std::fs::remove_file(&handover_path).unwrap();
+        let refreshed = q
+            .add(newer(), DedupChecks::none(), &live())
+            .unwrap()
+            .unwrap();
+        assert_eq!(refreshed.status, "pending");
+        assert_eq!(refreshed.upstream_version, "2.1");
+        assert!(refreshed.spawn_record.is_none());
+    }
+
+    #[test]
+    fn terminal_entry_with_opencode_spawn_parks_refresh_and_escalates() {
+        // A done or cancelled entry cannot escalate through
+        // `escalate_for`, but a retained spawn that cannot be
+        // retired must not wedge the refresh log-only: the park
+        // escalates inline, like the declined-filing gate, so
+        // the anomaly reaches a human with a journal event.
+        for status in ["done", "cancelled"] {
+            let path = tmp_path();
+            let mut q = Queue::open(&path).unwrap();
+            add_entry(&mut q, "foo", UpdateKind::Routine);
+            q.record_spawn_for(
+                "foo",
+                "",
+                SpawnRecord::new("run-old", "container-id", "container-name", "."),
+                &live(),
+            )
+            .unwrap();
+            q.entries
+                .iter_mut()
+                .find(|e| e.package == "foo")
+                .unwrap()
+                .status = status.to_string();
+            let hook = "https://discord.example/hook";
+            let client = Arc::new(FakeHttpClient::new().with_post(hook, ""));
+            q.set_notifier(Notifier::with_urls(Some(hook.into()), None, client.clone()));
+            let newer = || {
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.1",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                )
+            };
+            assert!(
+                q.add(newer(), DedupChecks::none(), &live())
+                    .unwrap()
+                    .is_none(),
+                "{status}"
+            );
+            q.save_and_flush_last(&live()).unwrap();
+            let entry = q.find("foo").unwrap();
+            assert_eq!(entry.status, "escalated", "{status}");
+            assert_eq!(entry.upstream_version, "2.0", "{status}");
+            assert!(entry.spawn_record.is_some(), "{status}");
+            let reason = entry.escalation_reason.clone().unwrap();
+            assert!(reason.contains("no handover file"), "{status}: {reason}");
+            let mut events = entry.events.iter().filter(|e| e.event == "escalated");
+            let event = events.next().unwrap();
+            assert_eq!(event.to, "waiting-user", "{status}");
+            assert_eq!(event.blocker.as_deref(), Some(reason.as_str()), "{status}");
+            assert!(events.next().is_none(), "{status}");
+            assert_eq!(client.posted().len(), 1, "{status}");
+            // A repeated refresh parks on the same escalation:
+            // no second journal event or notification.
+            let events = entry.events.len();
+            assert!(
+                q.add(newer(), DedupChecks::none(), &live())
+                    .unwrap()
+                    .is_none(),
+                "{status}"
+            );
+            q.save_and_flush_last(&live()).unwrap();
+            let entry = q.find("foo").unwrap();
+            assert_eq!(entry.status, "escalated", "{status}");
+            assert_eq!(entry.events.len(), events, "{status}");
+            assert_eq!(client.posted().len(), 1, "{status}");
+            drop(q);
+            let _ = fs::remove_file(&path);
+        }
     }
 
     #[test]
