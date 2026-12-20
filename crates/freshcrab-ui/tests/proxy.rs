@@ -505,6 +505,11 @@ fn scope_protocol_is_set_only_for_authorized_posts() {
         }
     }
     assert_eq!(server.handle(&get("/api/scope"), loopback()).status, 200);
+    // A presented credential on the loopback-only scope read
+    // fails closed at this edge, like the daemon direct.
+    let mut credentialed = get("/api/scope");
+    credentialed.authorization = Some("Bearer synthetic-scope-token".into());
+    assert_eq!(server.handle(&credentialed, loopback()).status, 403);
     for action in ["preview", "apply"] {
         let wire = format!(
             "POST /api/scope/{action} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nX-Freshcrab-Scope: 1\r\nContent-Length: 2\r\n\r\n{{}}"

@@ -26,7 +26,7 @@
 //! bearer token (`FRESHCRAB_API_TOKEN[_FILE]`, unset means
 //! loopback-only; an unknown peer is non-loopback) for
 //! priority/decide/review-decide; update-check, worker-control
-//! cancel/retry and scope preview/apply are loopback-only and
+//! cancel/retry and scope read/preview/apply are loopback-only and
 //! a bearer token does not open them. The UI enforces the edge
 //! half before proxying a mutation — loopback peer or a
 //! well-formed bearer header, forwarded transiently, never
