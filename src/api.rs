@@ -855,6 +855,25 @@ pub struct HttpRequest {
     /// (trimmed). Mutations read it for the bearer-token rule;
     /// the value is never logged.
     pub authorization: Option<String>,
+    /// The `Cookie` header value, if one was sent (trimmed).
+    /// Captured only when browser password auth is enabled;
+    /// the daemon parse and the no-password UI ignore the
+    /// header entirely. The UI session guard reads it; the
+    /// value is never logged and never forwarded to the
+    /// daemon.
+    pub cookie: Option<String>,
+    /// The `X-CSRF-Token` header value, if one was sent
+    /// (trimmed), captured only under browser password auth
+    /// like `cookie`. The UI mutation guard compares it
+    /// against the session token; never logged, never
+    /// forwarded.
+    pub csrf_token: Option<String>,
+    /// The `X-Forwarded-Proto` header value, if one was sent
+    /// (trimmed), captured only under browser password auth
+    /// like `cookie`. The UI reads it only to decide the
+    /// session cookie `Secure` flag behind a TLS-terminating
+    /// proxy.
+    pub forwarded_proto: Option<String>,
 }
 
 /// Redacted: the authorization value, the query values and
@@ -876,6 +895,12 @@ impl std::fmt::Debug for HttpRequest {
                 "authorization",
                 &self.authorization.as_ref().map(|_| "<redacted>"),
             )
+            .field("cookie", &self.cookie.as_ref().map(|_| "<redacted>"))
+            .field(
+                "csrf_token",
+                &self.csrf_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("forwarded_proto", &self.forwarded_proto)
             .finish()
     }
 }
@@ -992,7 +1017,24 @@ pub fn read_request<R: Read>(
     deadline: Instant,
     peer: Option<SocketAddr>,
 ) -> Result<HttpRequest, ParseError> {
-    let result = read_request_at(reader, deadline, false, peer).map(|(request, _)| request);
+    read_request_browser_auth(reader, deadline, peer, false)
+}
+
+/// `read_request` for a UI with browser password auth enabled:
+/// a same-origin browser request is origin-allowed even when
+/// the peer is loopback under a non-local `Host` (a TLS
+/// reverse proxy on the same host), because the session cookie
+/// and Basic credentials are bound to the dashboard host — a
+/// DNS-rebound site carries neither. Loopback-only routes
+/// (scope, update-check, worker control) keep the local rules.
+pub fn read_request_browser_auth<R: Read>(
+    reader: &mut R,
+    deadline: Instant,
+    peer: Option<SocketAddr>,
+    browser_auth: bool,
+) -> Result<HttpRequest, ParseError> {
+    let result =
+        read_request_at(reader, deadline, false, peer, browser_auth).map(|(request, _)| request);
     if let Err(
         ParseError::Malformed(Some(target))
         | ParseError::Oversized(Some(target))
@@ -1033,6 +1075,7 @@ fn read_request_at<R: Read>(
     deadline: Instant,
     daemon: bool,
     peer: Option<SocketAddr>,
+    browser_auth: bool,
 ) -> Result<(HttpRequest, bool), ParseError> {
     let mut head: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -1065,7 +1108,10 @@ fn read_request_at<R: Read>(
         update_check_v1,
         scope_protocol,
         authorization,
-    } = parse_head(&head[..head_end], daemon, peer)?;
+        cookie,
+        csrf_token,
+        forwarded_proto,
+    } = parse_head(&head[..head_end], daemon, peer, browser_auth)?;
 
     if content_length > MAX_BODY_BYTES {
         return Err(ParseError::Oversized(Some(target.clone())));
@@ -1099,6 +1145,9 @@ fn read_request_at<R: Read>(
             content_type,
             update_check_v1,
             authorization,
+            cookie,
+            csrf_token,
+            forwarded_proto,
         },
         scope_protocol,
     ))
@@ -1112,6 +1161,9 @@ struct RequestHead {
     update_check_v1: bool,
     scope_protocol: bool,
     authorization: Option<String>,
+    cookie: Option<String>,
+    csrf_token: Option<String>,
+    forwarded_proto: Option<String>,
 }
 
 #[cfg(test)]
@@ -1140,6 +1192,26 @@ fn local_origin(host: Option<&str>, origin: Option<&str>, site: Option<&str>) ->
     }
     let Some(origin) = origin else { return true };
     local_host(host) && origin.strip_prefix("http://") == host
+}
+
+/// Same-origin browser request under any Host: the `Origin`,
+/// when present, names this Host over http or https, and a
+/// supplied `Sec-Fetch-Site` is `same-origin` or `none`
+/// (top-level navigation). A headerless client passes; the
+/// auth guard still decides. With browser password auth the
+/// session/Basic credential is bound to the dashboard host,
+/// so this allowance (the TLS reverse-proxy shape, loopback
+/// peer under a public Host) cannot be ridden by a
+/// DNS-rebound site, which carries no such credential.
+fn same_origin(host: Option<&str>, origin: Option<&str>, site: Option<&str>) -> bool {
+    if site.is_some_and(|value| !matches!(value, "same-origin" | "none")) {
+        return false;
+    }
+    let Some(origin) = origin else { return true };
+    host.is_some_and(|host| {
+        origin.strip_prefix("http://") == Some(host)
+            || origin.strip_prefix("https://") == Some(host)
+    })
 }
 
 /// Browser reads: a loopback (or unknown) peer carrying browser
@@ -1208,6 +1280,7 @@ fn parse_head(
     bytes: &[u8],
     daemon: bool,
     peer: Option<SocketAddr>,
+    browser_auth: bool,
 ) -> Result<RequestHead, ParseError> {
     if bytes.len() > MAX_REQUEST_BYTES {
         return Err(ParseError::Oversized(partial_scope_target(bytes)));
@@ -1291,6 +1364,9 @@ fn parse_head(
     // malformed header still answers 400.
     let mut deferred: Option<ParseError> = None;
     let mut authorization: Option<String> = None;
+    let mut cookie: Option<String> = None;
+    let mut csrf_token: Option<String> = None;
+    let mut forwarded_proto: Option<String> = None;
     let (mut host, mut origin, mut site) = (None, None, None);
     for line in lines {
         if line.is_empty() && !gated {
@@ -1310,6 +1386,12 @@ fn parse_head(
         {
             deferred = Some(ParseError::Malformed(Some(target.to_string())));
         }
+        // Cookie, X-CSRF-Token and X-Forwarded-Proto are
+        // browser-auth inputs: captured, with duplicates
+        // refused, only when browser auth is enabled. The
+        // daemon parse and the no-password UI ignore them
+        // entirely, duplicates included, as before browser
+        // auth existed.
         if name.eq_ignore_ascii_case("content-length") {
             if content_length.is_some() {
                 return Err(ParseError::Malformed(Some(target.to_string())));
@@ -1332,6 +1414,21 @@ fn parse_head(
                 return Err(ParseError::Malformed(Some(target.to_string())));
             }
             authorization = Some(value.trim().to_string());
+        } else if browser_auth && name.eq_ignore_ascii_case("cookie") {
+            if cookie.is_some() {
+                return Err(ParseError::Malformed(Some(target.to_string())));
+            }
+            cookie = Some(value.trim().to_string());
+        } else if browser_auth && name.eq_ignore_ascii_case("x-csrf-token") {
+            if csrf_token.is_some() {
+                return Err(ParseError::Malformed(Some(target.to_string())));
+            }
+            csrf_token = Some(value.trim().to_string());
+        } else if browser_auth && name.eq_ignore_ascii_case("x-forwarded-proto") {
+            if forwarded_proto.is_some() {
+                return Err(ParseError::Malformed(Some(target.to_string())));
+            }
+            forwarded_proto = Some(value.trim().to_string());
         } else if update_check && name.eq_ignore_ascii_case("Freshcrab-Update-Check") {
             if update_check_v1 || value.trim_matches([' ', '\t']) != "v1" {
                 if deferred.is_none() {
@@ -1401,8 +1498,10 @@ fn parse_head(
                 && origin.is_some_and(|origin| {
                     host.is_some_and(|host| origin.strip_prefix("http://") == Some(host))
                 }))
+            || (browser_auth && same_origin(host, origin, site))
     } else if read {
         read_origin_allowed(host, origin, site, peer)
+            || (browser_auth && same_origin(host, origin, site))
     } else {
         true
     };
@@ -1460,6 +1559,9 @@ fn parse_head(
         update_check_v1,
         scope_protocol: scope_protocol == Some("1"),
         authorization,
+        cookie,
+        csrf_token,
+        forwarded_proto,
     })
 }
 
@@ -1984,11 +2086,12 @@ pub fn mutation_authorized(
     is_loopback_peer(remote).then_some(MutationAuth::Loopback)
 }
 
-/// Whether a mutation may pass the UI edge: a loopback peer,
-/// or a well-formed bearer token for the daemon to validate.
-/// The UI holds no credential, so it cannot validate the token
-/// itself; it forwards it transiently only when the daemon
-/// advertises token validation, and the daemon decides.
+/// Whether a mutation may pass an edge that holds no
+/// credential of its own: a loopback peer, or a well-formed
+/// bearer token for the daemon to validate. The UI edge
+/// itself decides by authenticated caller (session, Basic,
+/// or loopback when no password is configured) and forwards
+/// only its server-side token, never a browser credential.
 pub fn mutation_edge_authorized(remote: Option<SocketAddr>, authorization: Option<&str>) -> bool {
     is_loopback_peer(remote) || bearer_token(authorization).is_some()
 }
@@ -4372,6 +4475,7 @@ fn handle_connection(
         deadline,
         true,
         peer,
+        false,
     ) {
         Ok((request, scope_protocol)) if scope::handles(&request.path) => {
             let _request_timer = state.metrics.timer_quiet(crate::metrics::STAGE_API_REQUEST);
@@ -5314,6 +5418,9 @@ mod tests {
         HttpRequest {
             update_check_v1: false,
             authorization: None,
+            cookie: None,
+            csrf_token: None,
+            forwarded_proto: None,
             method: "GET".to_string(),
             path: path.to_string(),
             query: parse_query(query),
@@ -5329,6 +5436,9 @@ mod tests {
         HttpRequest {
             update_check_v1: false,
             authorization: None,
+            cookie: None,
+            csrf_token: None,
+            forwarded_proto: None,
             method: "POST".to_string(),
             path: "/api/priority".to_string(),
             query: Vec::new(),
@@ -5343,6 +5453,9 @@ mod tests {
         HttpRequest {
             update_check_v1: false,
             authorization: None,
+            cookie: None,
+            csrf_token: None,
+            forwarded_proto: None,
             method: "POST".to_string(),
             path: "/api/priority".to_string(),
             query: Vec::new(),
@@ -7447,6 +7560,9 @@ mod tests {
         HttpRequest {
             update_check_v1: false,
             authorization: None,
+            cookie: None,
+            csrf_token: None,
+            forwarded_proto: None,
             method: "POST".to_string(),
             path: path.to_string(),
             query: Vec::new(),
@@ -7461,6 +7577,9 @@ mod tests {
         HttpRequest {
             update_check_v1: false,
             authorization: None,
+            cookie: None,
+            csrf_token: None,
+            forwarded_proto: None,
             method: "POST".to_string(),
             path: path.to_string(),
             query: Vec::new(),
@@ -9002,6 +9121,9 @@ mod tests {
             &HttpRequest {
                 update_check_v1: false,
                 authorization: None,
+                cookie: None,
+                csrf_token: None,
+                forwarded_proto: None,
                 method: "GET".to_string(),
                 path: "/api/queue".to_string(),
                 query: Vec::new(),
@@ -9049,6 +9171,9 @@ mod tests {
             &HttpRequest {
                 update_check_v1: false,
                 authorization: None,
+                cookie: None,
+                csrf_token: None,
+                forwarded_proto: None,
                 method: "GET".to_string(),
                 path: "/api/queue".to_string(),
                 query: Vec::new(),
@@ -9273,6 +9398,9 @@ mod tests {
             &HttpRequest {
                 update_check_v1: false,
                 authorization: None,
+                cookie: None,
+                csrf_token: None,
+                forwarded_proto: None,
                 method: "GET".to_string(),
                 path: "/api/queue".to_string(),
                 query: Vec::new(),
@@ -9340,6 +9468,9 @@ mod tests {
             &HttpRequest {
                 update_check_v1: false,
                 authorization: None,
+                cookie: None,
+                csrf_token: None,
+                forwarded_proto: None,
                 method: "GET".to_string(),
                 path: "/api/queue".to_string(),
                 query: Vec::new(),
@@ -11819,14 +11950,20 @@ mod tests {
             "POST /api/scope/preview HTTP/1.1\r\nHost: evil.example\r\nContent-Length: 0\r\n\r\n",
             "GET /api/scope HTTP/1.1\r\nHost: localhost\r\nHost: evil.example\r\n\r\n",
         ] {
-            assert!(parse_head(head.as_bytes(), false, None).is_err(), "{head}");
+            assert!(
+                parse_head(head.as_bytes(), false, None, false).is_err(),
+                "{head}"
+            );
         }
         for head in [
             "GET /api/scope HTTP/1.1\r\nHost: localhost:8080\r\n\r\n",
             "GET /api/scope HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nOrigin: http://127.0.0.1:8080\r\n\r\n",
             "GET /scope HTTP/1.1\r\nHost: [::1]:8080\r\nSec-Fetch-Site: none\r\n\r\n",
         ] {
-            assert!(parse_head(head.as_bytes(), false, None).is_ok(), "{head}");
+            assert!(
+                parse_head(head.as_bytes(), false, None, false).is_ok(),
+                "{head}"
+            );
         }
     }
 
