@@ -1,6 +1,6 @@
 //! Read-only OBS views shared by JSON routes and the standalone dashboard.
 use super::{QueueEntry, Serialize};
-use crate::obs_build::{Counts, Observation};
+pub use crate::obs_build::{Counts, Observation, Row};
 
 pub fn observation(entry: &QueueEntry) -> Option<&Observation> {
     Observation::for_entry(entry)
