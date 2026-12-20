@@ -3323,8 +3323,9 @@ fn assert_decision_form(html: &str, endpoint: &str) {
         .find("fetch(priority || form.dataset.decide")
         .expect("fetch");
     assert!(guard < fetch, "binding guard after fetch: {html}");
-    // A stale question is distinguished from other refusals.
-    assert!(html.contains("stale decision"), "{html}");
+    // A stale question is distinguished from other refusals,
+    // by the error kind, not the message text.
+    assert!(html.contains(r#"data.kind === "stale_decision""#), "{html}");
     assert!(html.contains("changed since this page loaded"), "{html}");
 }
 

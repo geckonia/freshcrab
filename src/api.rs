@@ -93,14 +93,15 @@ use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode
 use serde::{Deserialize, Serialize};
 
 use crate::api_dto::{
-    API_VERSION, AlwaysNull, BudgetDto, BudgetPacingDto, BudgetResponseDto, ComparisonMissingDto,
-    ComparisonViewDto, ConfigViewDto, DailySrCapDto, DecideRequest, DecideResponse,
-    DecisionViewDto, EfficiencyMetricsDto, EntryViewDto, ErrorDto, GeectlMetricsDto, InstancesDto,
-    ItemResponseDto, ItemReviewResponseDto, ItemUpdaterResponseDto, ObsBuildSummaryDto, OcrViewDto,
-    PackageCoverageDto, PackageTotalDto, PackageTotalsDto, PriorityRequest, PriorityResponse,
-    QueueResponseDto, QueueRowDto, ReviewActionCapDto, ReviewActionTotalDto, ReviewDecideRequest,
-    ReviewDecideResponse, ReviewKindDto, SnapshotDto, StateDto, TokensMicrosCapDto,
-    TokensMicrosDto, ToolMetricsDto, UnavailableStatusDto, UpdaterKindDto,
+    API_VERSION, AlwaysNull, ApiErrorKindDto, BudgetDto, BudgetPacingDto, BudgetResponseDto,
+    ComparisonMissingDto, ComparisonViewDto, ConfigViewDto, DailySrCapDto, DecideRequest,
+    DecideResponse, DecisionViewDto, EfficiencyMetricsDto, EntryViewDto, ErrorDto,
+    GeectlMetricsDto, InstancesDto, ItemResponseDto, ItemReviewResponseDto, ItemUpdaterResponseDto,
+    ObsBuildSummaryDto, OcrViewDto, PackageCoverageDto, PackageTotalDto, PackageTotalsDto,
+    PriorityRequest, PriorityResponse, QueueResponseDto, QueueRowDto, ReviewActionCapDto,
+    ReviewActionTotalDto, ReviewDecideRequest, ReviewDecideResponse, ReviewKindDto, SnapshotDto,
+    StateDto, TokensMicrosCapDto, TokensMicrosDto, ToolMetricsDto, UnavailableStatusDto,
+    UpdaterKindDto,
 };
 mod update_check;
 pub use crate::api_dto::{ActivityStats, DayActivity};
@@ -1909,8 +1910,16 @@ impl Response {
     /// named error builds its JSON body here, never a hand-written
     /// literal.
     pub fn json_error_body(message: &str) -> String {
+        Self::json_error_body_with_kind(message, None)
+    }
+
+    /// The JSON error body with a machine-readable `kind` for
+    /// the errors a client branches on; `None` serves the
+    /// plain `{ "error": "..." }` shape.
+    pub fn json_error_body_with_kind(message: &str, kind: Option<ApiErrorKindDto>) -> String {
         serde_json::to_string(&ErrorDto {
             error: message.to_string(),
+            kind,
         })
         .expect("error value holds only a string, so serialization cannot fail")
     }
@@ -1989,19 +1998,24 @@ impl Response {
         )
     }
 
-    /// A 400 for a revision-bound decision whose viewed question no
+    /// A 409 for a revision-bound decision whose viewed question no
     /// longer resolves (entry gone, no longer escalated, Hotfix,
-    /// or re-escalated with a new unknown): distinct from a
-    /// plain refusal, so the UI can say the question is stale
-    /// instead of implying the decision itself was rejected. A
-    /// direct fingerprint decide for a missing entry is 404
-    /// instead — there is no viewed question to be stale.
+    /// or re-escalated with a new unknown): the request conflicts
+    /// with the current state, distinct from a plain 400 refusal,
+    /// so the UI can say the question is stale instead of implying
+    /// the decision itself was rejected. The body carries
+    /// `kind: "stale_decision"` for the UI branch. A direct
+    /// fingerprint decide for a missing entry is 404 instead —
+    /// there is no viewed question to be stale.
     pub fn stale_decision(json: bool) -> Self {
         Self::error(
-            400,
-            "Bad Request",
+            409,
+            "Conflict",
             json,
-            &Self::json_error_body("stale decision"),
+            &Self::json_error_body_with_kind(
+                "stale decision",
+                Some(ApiErrorKindDto::StaleDecision),
+            ),
             || "stale decision".into(),
         )
     }
@@ -2738,7 +2752,7 @@ fn parse_decide_body(body: &[u8]) -> Option<DecideBody> {
 /// 503, retry after the cycle, instead of blocking on it. A
 /// direct fingerprint decide for a package with nothing to
 /// decide on is 404; a revision-bound decide whose viewed entry
-/// no longer resolves is 400 `stale decision` (the question
+/// no longer resolves is 409 `stale decision` (the question
 /// changed since it was viewed, not a missing package). A
 /// decision the
 /// recorders refuse (Hotfix, fingerprint mismatch, already
@@ -2805,7 +2819,7 @@ fn handle_decide(
     // handoff under the lock: the revision must bind the exact
     // escalation the reviewer saw, so a stale page (the entry
     // gone, no longer escalated, or re-escalated with a new
-    // unknown) is a 400 stale decision, never a decision
+    // unknown) is a 409 stale decision, never a decision
     // recorded against a question nobody read. The raw
     // fingerprint stays daemon-side from here on.
     let (fingerprint, decision_revision) = match binding {
@@ -3068,7 +3082,7 @@ fn handle_review_decide(
     // record under the lock, like the updater form: the revision
     // must bind the exact escalation the reviewer saw, so a
     // stale page (record gone, no longer escalated, or
-    // re-escalated with a changed reason) is a 400 stale
+    // re-escalated with a changed reason) is a 409 stale
     // decision, never a terminal decision on a new question.
     if let Some(revision) = &binding_revision {
         let binds = locked
@@ -8848,9 +8862,10 @@ mod tests {
             None,
             Some(loopback_addr()),
         );
-        assert_eq!(response.status, 400, "{}", response.body);
+        assert_eq!(response.status, 409, "{}", response.body);
         let parsed: serde_json::Value = serde_json::from_str(&response.body).unwrap();
         assert_eq!(parsed["error"], "stale decision");
+        assert_eq!(parsed["kind"], "stale_decision");
         let locked = queue.lock().unwrap();
         let record = locked.find_review("default", "obs:9").unwrap();
         assert_eq!(record.status, "escalated");
@@ -10519,12 +10534,10 @@ mod tests {
             None,
             Some(loopback_addr()),
         );
-        assert_eq!(response.status, 400, "{}", response.body);
-        assert!(
-            response.body.contains("stale decision"),
-            "{}",
-            response.body
-        );
+        assert_eq!(response.status, 409, "{}", response.body);
+        let parsed: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(parsed["error"], "stale decision");
+        assert_eq!(parsed["kind"], "stale_decision");
         let locked = queue.lock().unwrap();
         let entry = locked.find("esc-pkg").unwrap();
         assert_eq!(entry.status, "escalated");
@@ -10532,29 +10545,42 @@ mod tests {
     }
 
     #[test]
-    fn decide_by_wrong_or_ambiguous_decision_revision_is_400() {
+    fn decide_by_wrong_or_ambiguous_decision_revision_refuses() {
         let (queue, _dir, _path) = decide_test_queue();
         let wrong = "0".repeat(64);
         let revision = {
             let locked = queue.lock().unwrap();
             decision_revision_of(locked.find("esc-pkg").unwrap()).unwrap()
         };
-        for body in [
-            format!(
-                r#"{{"package":"esc-pkg","instance":"","decision_revision":"{wrong}","decision":"retry","decided_by":"tom"}}"#
+        for (body, status) in [
+            // A revision that binds nothing current is stale.
+            (
+                format!(
+                    r#"{{"package":"esc-pkg","instance":"","decision_revision":"{wrong}","decision":"retry","decided_by":"tom"}}"#
+                ),
+                409,
             ),
             // Hash without the viewed instance: unbound, refused.
-            format!(
-                r#"{{"package":"esc-pkg","decision_revision":"{}","decision":"retry","decided_by":"tom"}}"#,
-                revision
+            (
+                format!(
+                    r#"{{"package":"esc-pkg","decision_revision":"{}","decision":"retry","decided_by":"tom"}}"#,
+                    revision
+                ),
+                400,
             ),
             // Both bindings: ambiguous, never resolved by picking one.
-            format!(
-                r#"{{"package":"esc-pkg","fingerprint":"build:why?","decision_revision":"{}","decision":"retry","decided_by":"tom"}}"#,
-                revision
+            (
+                format!(
+                    r#"{{"package":"esc-pkg","fingerprint":"build:why?","decision_revision":"{}","decision":"retry","decided_by":"tom"}}"#,
+                    revision
+                ),
+                400,
             ),
             // Neither binding.
-            r#"{"package":"esc-pkg","decision":"retry","decided_by":"tom"}"#.to_string(),
+            (
+                r#"{"package":"esc-pkg","decision":"retry","decided_by":"tom"}"#.to_string(),
+                400,
+            ),
         ] {
             let response = route_decide_test(
                 &post_decide("/api/decide", &body),
@@ -10563,7 +10589,7 @@ mod tests {
                 None,
                 Some(loopback_addr()),
             );
-            assert_eq!(response.status, 400, "{body}");
+            assert_eq!(response.status, status, "{body}: {}", response.body);
         }
         let locked = queue.lock().unwrap();
         let entry = locked.find("esc-pkg").unwrap();
@@ -10574,7 +10600,7 @@ mod tests {
     #[test]
     fn decide_missing_entry_status_differs_by_binding() {
         // Missing entry: a direct fingerprint decide is 404
-        // (nothing to decide on); a revision-bound decide is 400
+        // (nothing to decide on); a revision-bound decide is 409
         // stale (the viewed question no longer resolves). A
         // direct fingerprint mismatch on an existing entry is a
         // plain 400 refusal, not stale.
@@ -10594,14 +10620,14 @@ mod tests {
                 format!(
                     r#"{{"package":"missing","instance":"","decision_revision":"{revision}","decision":"retry","decided_by":"tom"}}"#
                 ),
-                400,
+                409,
                 "stale decision",
             ),
             (
                 format!(
                     r#"{{"package":"esc-pkg","instance":"other","decision_revision":"{revision}","decision":"retry","decided_by":"tom"}}"#
                 ),
-                400,
+                409,
                 "stale decision",
             ),
             (
@@ -10621,6 +10647,11 @@ mod tests {
             assert_eq!(response.status, status, "{body}: {}", response.body);
             let parsed: serde_json::Value = serde_json::from_str(&response.body).unwrap();
             assert_eq!(parsed["error"], error, "{body}");
+            if error == "stale decision" {
+                assert_eq!(parsed["kind"], "stale_decision", "{body}");
+            } else {
+                assert!(parsed.get("kind").is_none(), "{body}: {parsed}");
+            }
         }
     }
 
@@ -10687,7 +10718,7 @@ mod tests {
             None,
             Some(loopback_addr()),
         );
-        assert_eq!(response.status, 400, "{}", response.body);
+        assert_eq!(response.status, 409, "{}", response.body);
         // Naming the second instance unparks that entry only,
         // never the first package match.
         let body = format!(

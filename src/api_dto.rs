@@ -854,11 +854,27 @@ pub struct ReviewDecideResponse {
     pub next_cycle_within_secs: u64,
 }
 
-/// The `/api/*` error body: `{ "error": "..." }`, as every API
-/// error serves today.
+/// The machine-readable kind of an `/api/*` error a client
+/// branches on, so the branch keys on this value, never on
+/// the human-readable message. Additive: only errors a
+/// client distinguishes carry one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiErrorKindDto {
+    /// A revision-bound decision whose viewed question no
+    /// longer resolves (409).
+    StaleDecision,
+}
+
+/// The `/api/*` error body: `{ "error": "..." }`, plus a
+/// `kind` on the errors a client branches on. The kind is
+/// additive — absent on every other error, so existing
+/// readers see the shape they always saw.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorDto {
     pub error: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ApiErrorKindDto>,
 }
 
 /// `POST /api/update-check` request: queue one Factory check
