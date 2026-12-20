@@ -59,15 +59,23 @@ instance's alias names for any other) and the agent provider
 key. The forge tokens (plain and per-host), the Gitea token,
 the Bugzilla, Redmine and Jira source keys, and the webhook
 URLs stay in the daemon process only — no forge token passes
-to a worker. No secret is mounted as a file into any worker
-sandbox.
+to a worker. Only the winning OBS credential form's file (an
+SSH key file with its companion private key or agent socket,
+or a `_FILE` secret) mounts read-only into a worker sandbox;
+no other secret is mounted as a file.
 
-The OBS login is required in one of its two forms. With a
+The OBS login is required in one of its forms, in geectl's
+precedence order — Signature, then Bearer, then Basic. With a
 username/password pair, both secrets hold real values. With
-the `GEECTL_OBS_APIKEY` drop-in below instead, the key takes
-precedence and the pair is never validated, but the unit still
-names both secrets, so they are still created, each holding a
-single space. The Gitea token secret likewise always exists:
+the `GEECTL_OBS_APIKEY` drop-in below instead, the key wins
+over the Basic pair and the pair is never validated, but the
+unit still names both secrets, so they are still created,
+each holding a single space. The SSH-key drop-in below does
+not compose with that placeholder: a password source beside
+an SSH key is refused even when blank, and the shipped unit
+always names the password secret, so the Signature form
+needs a local unit copy with the password `Secret=` line
+removed (the username secret then holds the real username). The Gitea token secret likewise always exists:
 a real token when the deployment uses Gitea, otherwise a
 single space — geectl rejects a blank token rather than
 reading it as unconfigured, so the daemon records a Gitea
@@ -105,12 +113,16 @@ printf '%s' "${FRESHCRAB_SLACK_WEBHOOK_URL:- }" | podman secret create freshcrab
 
 Some credential names depend on the deployment, so the unit
 cannot name them: the OBS API key alternative
-(`GEECTL_OBS_APIKEY`, which takes precedence over the
+(`GEECTL_OBS_APIKEY`: Bearer auth, which wins over the
 username/password pair when both are set), the OBS SSH key
 alternative (`GEECTL_OBS_SSH_KEY`, with `GEECTL_OBS_USERNAME`:
-Signature auth, used when no API key or password is set; its
-value names a key file or an agent-held key fingerprint, so a
-container deployment must also make that key available), the
+Signature auth, which wins over an API key, with a password
+beside the key refused — see the placeholder warning above;
+its value names a private key file, a public-key file whose
+companion private key or agent signs, or an agent-held key
+fingerprint, so a container deployment must also make that
+key, companion, or agent socket available to the daemon and
+its worker containers), the
 per-instance alias variables (`GEECTL_OBS_USERNAME_<ALIAS>`,
 `GEECTL_OBS_PASSWORD_<ALIAS>`, `GEECTL_OBS_APIKEY_<ALIAS>`,
 `GEECTL_OBS_SSH_KEY_<ALIAS>`, `GEECTL_GITEA_TOKEN_<ALIAS>`), the per-host forge tokens
@@ -151,11 +163,14 @@ Without it, an alias's credentials are never enumerated and
 that instance is never polled.
 
 Only add a drop-in secret that holds a real value: a blank
-geectl credential (`GEECTL_OBS_APIKEY`, the alias variables) is
-rejected, not read as unconfigured — the one exception is a
-blank alias username/password pair beside a real alias API
-key, which is never validated, the same precedence as the
-plain names. The `_FILE` credential
+winning geectl credential (`GEECTL_OBS_APIKEY`, the alias
+variables) is rejected, not read as unconfigured. A blank
+losing form is never validated — a blank alias
+username/password pair beside a real alias API key resolves
+as Bearer, and a blank alias API key beside an alias SSH key
+resolves as Signature, the same precedence as the plain
+names — but a blank alias password beside an alias SSH key
+is refused, like the plain names. The `_FILE` credential
 variants name host paths and are not used in the container;
 the secret is the file's content, delivered as the plain
 variable.

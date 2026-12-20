@@ -1091,13 +1091,14 @@ OBS client is built, so the Factory and devel-project reads are authenticated
 reads. The credentials for the default instance resolve through geectl's
 per-URL resolver over the config file's `[instances]` table and the
 environment — the alias variables and the `_FILE` variants work the same
-for the watcher, the pipeline, and the review queue, a username with an
-SSH key (`GEECTL_OBS_SSH_KEY`) authenticates with HTTP Signature when no
-API key or password is set, and an API key
-(`GEECTL_OBS_APIKEY[_FILE]`) authenticates with a Bearer token and
-takes precedence over username credentials in the same
-credential scope when both are configured, while a
-username/password pair uses HTTP Basic auth. Without any credentials the
+for the watcher, the pipeline, and the review queue, in geectl's
+precedence order — Signature, then Bearer, then Basic: a username
+with an SSH key (`GEECTL_OBS_SSH_KEY`) authenticates with HTTP
+Signature and wins over an API key in the same credential scope,
+an API key (`GEECTL_OBS_APIKEY[_FILE]`) authenticates with a
+Bearer token and wins over Basic credentials in that scope, and a
+username/password pair uses HTTP Basic auth. A password source
+beside an SSH key in one scope is refused. Without any credentials the
 OBS client cannot be constructed at all, so the run fails at startup
 before any package is processed — there is no per-package anonymous
 dedup search, and no package is queued on an unchecked dedup. The
@@ -1118,14 +1119,20 @@ never logged.
   restart on failure, and a nightly update timer the operator enables
   deliberately.
 - Credentials enter the daemon process as its environment. The
-  live executor passes the OBS login/API key (plain names for
-  the default instance, per-instance alias names for any
-  other) and the agent provider key on to worker containers as
-  environment variables; the GitHub/GitLab tokens (plain and
-  per-host names), the Gitea token, the
+  live executor passes only the winning OBS credential form's
+  names (plain names for the default instance, per-instance
+  alias names for any other) and the agent provider key on to
+  worker containers: process-environment values by `-e NAME`,
+  `.env`-supplied values materialized into the podman child's
+  environment and passed by the same `-e NAME`, never in argv.
+  The winning form's credential file — an SSH key file with its
+  companion private key or agent socket, or a `_FILE` secret —
+  mounts read-only under `/run/secrets/freshcrab/` with its
+  variable set to the mount path. The GitHub/GitLab tokens
+  (plain and per-host names), the Gitea token, the
   Bugzilla/Redmine/Jira source keys and the webhook URLs stay
-  daemon-only — no forge token passes to a worker. No secret
-  is mounted as a file into an agent or worker sandbox.
+  daemon-only — no forge token passes to a worker, and no other
+  secret is mounted as a file into an agent or worker sandbox.
 
 ## Web UI
 

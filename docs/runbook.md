@@ -1316,11 +1316,13 @@ the build results and the request search are authenticated reads,
 and without them the run fails closed. Discovery with no
 `--project` needs a username, so it needs Basic or Signature
 credentials: an API key authenticates but provides no username
-and takes precedence over username credentials in the same
-credential scope when both are configured, so remove that
-scope's API key (`GEECTL_OBS_APIKEY[_FILE]` or
-`GEECTL_OBS_APIKEY[_FILE]_<ALIAS>`) to use the username
-credentials in that scope; explicit `--project` is the alternative.
+and wins over Basic credentials in the same credential scope,
+with no Signature credential configured there (Signature would
+win over the API key), so remove that scope's API key
+(`GEECTL_OBS_APIKEY[_FILE]` or
+`GEECTL_OBS_APIKEY[_FILE]_<ALIAS>`) to use Basic credentials,
+or configure an SSH key for Signature credentials; explicit
+`--project` is the alternative.
 The package list comes from geectl's authenticated read, so a project that
 is not visible to these credentials cannot be swept — the run fails instead of
 reporting an unchecked result.
@@ -1399,10 +1401,11 @@ The check needs OBS credentials
 `GEECTL_OBS_USERNAME` / `GEECTL_OBS_SSH_KEY`, or
 `GEECTL_OBS_APIKEY`): without any credentials the OBS client
 cannot be built and the run exits 1. An API key authenticates
-but carries no login and takes precedence over username
-credentials in the same credential scope when both are
-configured, so the check reads UNREADABLE until that scope's
-API key is removed — the gate
+but carries no login and wins over Basic credentials in the
+same credential scope, with no Signature credential
+configured there (Signature would win over the API key), so
+the check reads UNREADABLE until that scope's API key is
+removed or an SSH key is configured — the gate
 cannot judge maintainership for an unknown caller.
 
 ## Change updater scope
@@ -1662,13 +1665,16 @@ are authenticated reads. The credentials for the default instance resolve
 through geectl's per-URL resolver (`EnvObsAuth::credentials_for_url`) over
 the config file's `[instances]` table and the environment, so the alias
 variables and the `_FILE` variants work the same for the watcher, the
-pipeline, and the review queue: a username/password pair authenticates
-with HTTP Basic, a username with an SSH key (`GEECTL_OBS_SSH_KEY`, a key
-file path or an agent-held key fingerprint) authenticates with HTTP
-Signature when no API key or password is set, and an API key
-(`GEECTL_OBS_APIKEY[_FILE]`) authenticates
-with a Bearer token and takes precedence over username credentials
-in the same credential scope when both are configured — a deployment that supplies only an API key runs dedup
+pipeline, and the review queue, in geectl's precedence order —
+Signature, then Bearer, then Basic: a username with an SSH key
+(`GEECTL_OBS_SSH_KEY`, a key file path or an agent-held key
+fingerprint) authenticates with HTTP Signature and wins over an
+API key in the same credential scope, an API key
+(`GEECTL_OBS_APIKEY[_FILE]`) authenticates with a Bearer token
+and wins over Basic credentials in that scope, and a
+username/password pair authenticates with HTTP Basic. A password
+source beside an SSH key in one scope is refused, never read as
+either form — a deployment that supplies only an API key runs dedup
 authenticated, not unauthenticated. Without any credentials the OBS client
 cannot be constructed at all (`MissingCredentials`), so the run fails at
 startup ("cannot build the OBS client") before any package is processed —
@@ -1693,27 +1699,39 @@ key — never pass into a worker container by name: the daemon mounts
 the named file read-only under `/run/secrets/freshcrab/` in the
 worker and sets the variable to the mount path, scoped to the
 resolved instance like the value variables. Only the winning
-credential form's file mounts — the API key outranks a password
-source, which outranks the SSH key, and any variable of a
-configured alias set selects that alias scope wholesale over the
-plain variables, as geectl resolves it — the synthesized
-`default` instance has no alias scope, so stray `_DEFAULT`
-variables are ignored and the plain variables apply — so a
-shadowed scope's or losing form's file
-is neither mounted nor validated. An SSH key named by an agent
-fingerprint (`SHA256:...`) or by its public-key file cannot
-mount, so a Signature-only deployment using either fails the
-worker spawn closed naming the variable; set a private key file
-path instead, ideally a dedicated OBS-only key (mode 0600,
-readable by the worker container user), since the worker agent
-can read the mounted file.
-Blank geectl credentials are rejected, not
-read as unconfigured: a blank `GEECTL_OBS_APIKEY` or alias variable
-fails resolution, and a blank username/password pair fails unless a
-real API key is set beside it — the key takes precedence and the
-pair is then never validated. The same precedence holds per alias:
-a blank alias pair beside a real alias API key is never validated,
-while a blank alias credential on its own is rejected.
+credential form's file mounts — Signature wins over Bearer,
+which wins over Basic, a password beside an SSH key is refused,
+and any variable of a configured alias set selects that alias
+scope wholesale over the plain variables, as geectl resolves
+it — the synthesized `default` instance has no alias scope, so
+stray `_DEFAULT` variables are ignored and the plain variables
+apply — so a shadowed scope's or losing form's file is neither
+mounted nor validated. The Signature key kind decides the
+private half's route into the worker: a private key file mounts
+alone (ideally a dedicated OBS-only key, mode 0600, readable by
+the worker container user, since the worker agent can read the
+mounted file); a public-key file mounts with its companion
+private key beside it when one exists (the companion must not
+be group- or other-readable), and with the agent socket when no
+companion exists; an agent fingerprint (`SHA256:...`) mounts
+the agent socket alone, the fingerprint variable itself passing
+through. The socket is the one `SSH_AUTH_SOCK` names in the
+daemon's environment, mounted read-only with the variable set
+to the mount path; no socket, or a path that is not a socket,
+fails the worker spawn closed naming both variables.
+Blank geectl credentials are rejected, not read as
+unconfigured, when they are the winning form: a blank
+`GEECTL_OBS_APIKEY` with no Signature credential configured
+fails resolution instead of resurrecting the Basic pair, and a
+blank username/password pair on its own fails. A blank losing
+form is never validated: a blank username/password pair beside
+a real API key (Bearer wins over Basic, no SSH key configured)
+and a blank API key beside an SSH key (Signature wins over
+Bearer) both resolve as the winning form. The same holds per
+alias. A blank password beside an SSH key is the exception
+that is not a losing form: the password-beside-SSH refusal is
+presence-based, so even a blank placeholder password refuses
+beside an SSH key — unset the password variable entirely.
 
 Logging excludes the values. Without them the run fails at startup as
 above, and any live filing attempt fails loudly.
@@ -1755,15 +1773,15 @@ The live executor passes only the credentials the worker task reads
 into the worker container: the winning credential form's names in the
 resolved instance's effective scope — the alias scope when any alias
 variable is set, else the plain scope for the default instance, with
-the API key outranking a password source, which outranks the SSH key,
-exactly as the credential-file mounts select — and the provider key
-derived from the configured model (`<PROVIDER>_API_KEY`). A shadowed
-scope's variables and a losing form's secret never pass, and neither
-does another instance's; the username passes beside a password source
-or SSH key, never beside an API key, which needs none. Presence
-selects the scope and form, blank values included, so a blank winning
-credential shadows the losing forms even though the blank value itself
-is not passed. No forge token passes: the worker task is an
+Signature winning over Bearer, Bearer over Basic, and a password
+beside an SSH key refused, exactly as the credential-file mounts
+select — and the provider key derived from the configured model
+(`<PROVIDER>_API_KEY`). A shadowed scope's variables and a losing
+form's secret never pass, and neither does another instance's; the
+username passes beside a password source or SSH key, never beside
+an API key, which needs none. A blank winning credential refuses
+resolution and fails the spawn closed instead of shadowing the
+losing forms. No forge token passes: the worker task is an
 OBS package update, forge polling runs in the daemon, and the plan
 names no forge host a GitHub or GitLab token could be scoped to, so
 plain and per-host forge tokens stay in the daemon. The Gitea
@@ -1772,12 +1790,17 @@ notification webhooks stay in the daemon the same way — including when the mod
 derive `BUGZILLA_API_KEY` or `REDMINE_API_KEY` as the provider key:
 those names are reserved, no provider key passes, and the agent
 fails at its first LLM call instead of running on a daemon
-credential. Only names present with a non-blank value
-are passed; credential values never leave the daemon's environment
-except through podman's `-e NAME` passthrough, and host-path
-credential files (the SSH key and the `_FILE` variants) reach the
-worker only as the read-only mounts above, never as a host path in
-the environment. The worker
+credential. Only names present with a non-blank value are passed.
+A process-environment value reaches the worker through podman's
+`-e NAME` passthrough; a value supplied by the opt-in `.env` file
+is not in the process environment to forward, so it materializes
+into the podman child's environment and passes by the same
+`-e NAME` — the value itself never enters the podman argv either
+way, and a blank `.env` provider key is dropped like a blank
+process-environment one. Host-path credential files (the SSH key,
+its companion private key, the agent socket, and the `_FILE`
+variants) reach the worker only as the read-only mounts above,
+never as a host path in the environment. The worker
 re-resolves from the names in its own environment, pinned to the URL
 the daemon resolved, as an explicit `GEECTL_OBS_URL` value on the
 container.

@@ -142,10 +142,12 @@ is built, so the Factory and devel-project reads are authenticated reads. The
 open-submit-request dedup check uses the OBS search API, which has no
 public equivalent — without OBS credentials the check fails and the
 package is skipped (fail-closed) instead of being queued on an
-unchecked dedup. The credentials are read from the `GEECTL_OBS_USERNAME` /
-`GEECTL_OBS_PASSWORD` environment variables, or from `GEECTL_OBS_APIKEY`
-when that is set instead (the key takes precedence); filing a submit
-request needs them too.
+unchecked dedup. The credentials resolve in geectl's precedence
+order — Signature (`GEECTL_OBS_USERNAME` / `GEECTL_OBS_SSH_KEY`),
+then Bearer (`GEECTL_OBS_APIKEY`, which wins over Basic), then
+Basic (`GEECTL_OBS_USERNAME` / `GEECTL_OBS_PASSWORD`), with a
+password beside an SSH key refused; filing a submit request
+needs them too.
 
 ## Deployment
 
