@@ -636,6 +636,24 @@ mod tests {
             "button:active:not(:disabled) { filter: brightness(.95); }",
             "active feedback must skip disabled buttons",
         );
+        // Pressed must read distinct from hover: at equal
+        // specificity the active rule has to follow hover, or
+        // a hovered press keeps the hover brightness.
+        let sheet = css_normalized(THEME_CSS);
+        let hover_at = sheet
+            .find(&css_normalized(
+                "button:hover:not(:disabled) { filter: brightness(1.08); }",
+            ))
+            .expect("hover rule");
+        let pressed_at = sheet
+            .find(&css_normalized(
+                "button:active:not(:disabled) { filter: brightness(.95); }",
+            ))
+            .expect("pressed rule");
+        assert!(
+            pressed_at > hover_at,
+            "pressed rule must follow hover at equal specificity"
+        );
         // Plain disabled means unavailable, not working: the
         // wait cursor belongs to aria-busy alone.
         assert_rule(

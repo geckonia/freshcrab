@@ -133,7 +133,7 @@ fn apply(
             "Conflict",
             true,
             &Response::json_error_body("stale or ineligible run"),
-            "",
+            || "".into(),
         );
     }
     match queue.request_run_action(action, body, &DryRun::new(false)) {
@@ -146,7 +146,7 @@ fn apply(
             "Conflict",
             true,
             &Response::json_error_body("stale or ineligible run"),
-            "stale or ineligible run",
+            || "stale or ineligible run".into(),
         ),
         Err(e) => {
             eprintln!(

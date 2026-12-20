@@ -585,6 +585,30 @@ fn component_fragments_distinguish_disabled_from_busy() {
         }
     }
     let run_controls = include_str!("../src/webui/run_controls.html");
+    // Pressed is distinct from hover: hover alone fills the
+    // inset background with no filter, while pressing (hover
+    // included, so the later equal-specificity rule must win)
+    // darkens it. An active rule that only repeats the hover
+    // background reads as no press at all.
+    let sheet = css_normalized(run_controls);
+    let hover = css_normalized(
+        "#worker-control button:hover:not(:disabled) \
+         { border-color: var(--link); background: var(--inset); filter: none; }",
+    );
+    let pressed = css_normalized(
+        "#worker-control button:active:not(:disabled) \
+         { border-color: var(--link); background: var(--inset); \
+           filter: brightness(.92); }",
+    );
+    let hover_at = sheet.find(&hover).expect("run_controls lacks hover rule");
+    let pressed_at = sheet
+        .find(&pressed)
+        .expect("run_controls lacks pressed rule");
+    assert!(
+        pressed_at > hover_at,
+        "pressed rule must follow hover at equal specificity, \
+         or hover filter:none overrides the pressed darkening"
+    );
     assert!(run_controls.contains("button.setAttribute('aria-busy', 'true')"));
     assert!(run_controls.contains("button.removeAttribute('aria-busy')"));
     let set = run_controls
