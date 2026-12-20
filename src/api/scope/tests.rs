@@ -2214,3 +2214,31 @@ fn preview_refuses_an_impacted_entry_with_an_unknown_status() {
         503,
     );
 }
+
+#[test]
+fn scope_read_refuses_duplicate_query_keys() {
+    let f = Fixture::new("packages:\n  - foo\n");
+    let request = HttpRequest {
+        update_check_v1: false,
+        authorization: None,
+        cookie: None,
+        csrf_token: None,
+        forwarded_proto: None,
+        path: "/api/scope".into(),
+        method: "GET".into(),
+        query: vec![("page".into(), "1".into()), ("page".into(), "2".into())],
+        content_type: None,
+        body: Vec::new(),
+    };
+    let mut replaced = false;
+    let response = handle(
+        &request,
+        &f.path,
+        &f.queue,
+        Some("127.0.0.1:1234".parse().unwrap()),
+        &mut replaced,
+        true,
+    );
+    assert_eq!(response.status, 400, "{}", response.body);
+    assert!(!replaced);
+}

@@ -759,6 +759,9 @@ pub(super) fn handle(
         if request.method != "GET" {
             return Response::method_not_allowed(true);
         }
+        if has_duplicate_query_keys(&request.query) {
+            return Response::bad_request(true);
+        }
         return match read(path) {
             Ok(text) => match load_config_text(&text) {
                 Ok(config) => Response::json(&view(&config, &text)),

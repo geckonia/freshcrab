@@ -1856,6 +1856,16 @@ pub fn parse_query(query: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Whether a query repeats a key. The API read policy is one
+/// rule everywhere a query is consumed: a duplicate key is a
+/// 400, never first- or last-wins. The HTML filter pages keep
+/// their lenient fallback parsers; the API routes refuse
+/// before those parsers run.
+pub fn has_duplicate_query_keys(query: &[(String, String)]) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    query.iter().any(|(key, _)| !seen.insert(key))
+}
+
 fn decode_query_component(value: &str) -> String {
     let plus_as_space = value.replace('+', " ");
     percent_decode_str(&plus_as_space)
@@ -3199,12 +3209,19 @@ pub fn updater_by_identity<'a>(
 /// `Err(ItemLookupError::BadRequest)` is a missing or unknown
 /// `kind`, or a missing package/ref (400);
 /// `Err(ItemLookupError::Ambiguous)` is a query matching more
-/// than one item (400). The instance narrows within a package
-/// or ref. An explicit empty updater instance pins the unstamped row.
+/// than one item (400); a duplicated query key is a malformed
+/// query (400), never first-wins. The instance rule is one
+/// rule for both kinds: an absent instance matches any
+/// instance, a present one — empty included — pins exactly
+/// that instance, so an explicit empty instance names the
+/// unstamped row.
 pub fn item_from_query<'a>(
     snapshot: &'a QueueSnapshot,
     query: &[(String, String)],
 ) -> Result<Option<Item<'a>>, ItemLookupError> {
+    if has_duplicate_query_keys(query) {
+        return Err(ItemLookupError::BadRequest);
+    }
     let get = |key: &str| {
         query
             .iter()
@@ -3212,11 +3229,11 @@ pub fn item_from_query<'a>(
             .map(|(_, value)| value.as_str())
     };
     let kind = get("kind").ok_or(ItemLookupError::BadRequest)?;
-    let instance = get("instance").unwrap_or("");
+    let instance = get("instance");
     match kind {
         "updater" => {
             let package = get("package").ok_or(ItemLookupError::BadRequest)?;
-            updater_by_identity(snapshot, package, get("instance"))
+            updater_by_identity(snapshot, package, instance)
         }
         "review" => {
             let reference = get("ref").ok_or(ItemLookupError::BadRequest)?;
@@ -3225,7 +3242,7 @@ pub fn item_from_query<'a>(
                 .iter()
                 .filter(|record| {
                     record.reference == reference
-                        && (instance.is_empty() || record.instance == instance)
+                        && instance.is_none_or(|pin| record.instance == pin)
                 })
                 .collect();
             match matches.as_slice() {
@@ -5025,8 +5042,7 @@ fn handle_entry_view(
             .find(|(k, _)| k == key)
             .map(|(_, v)| v.as_str())
     };
-    let mut seen = std::collections::HashSet::new();
-    if request.query.iter().any(|(key, _)| !seen.insert(key)) {
+    if has_duplicate_query_keys(&request.query) {
         return Response::bad_request(true);
     }
     let (Some(package), Some(created_at)) = (get("package"), get("created_at")) else {
@@ -5224,6 +5240,14 @@ pub fn route_api(
     }
     if request.method != "GET" {
         return Response::method_not_allowed(true);
+    }
+    // One duplicate-query policy for every API read, the
+    // filter-shaped ones included: a repeated key is a 400,
+    // never the list/activity/spend parsers' last- or
+    // first-wins. Those parsers stay lenient for the HTML
+    // filter pages, which never reach this route.
+    if has_duplicate_query_keys(&request.query) {
+        return Response::bad_request(true);
     }
     match request.path.as_str() {
         "/api/state" => {
@@ -14240,6 +14264,62 @@ mod tests {
             &canned_config(),
         );
         assert_eq!(response.status, 400);
+    }
+
+    #[test]
+    fn api_get_routes_refuse_duplicate_query_keys() {
+        // One duplicate-query policy for every API read: a
+        // repeated key is a 400, never first- or last-wins.
+        let snapshot = canned_snapshot();
+        for path in [
+            "/api/state?include=activity&include=activity",
+            "/api/metrics?page=1&page=2",
+            "/api/entry-view?package=alpha&package=beta&created_at=1",
+            "/api/worker-log?package=alpha&package=beta&created_at=1",
+            "/api/queue?page=1&page=2",
+            "/api/budget?page=1&page=2",
+            "/api/item?kind=updater&kind=review&package=alpha",
+            "/api/item/log?run_id=a&run_id=b",
+            "/api/activity?range=7&range=30",
+        ] {
+            let response = route_test(&get(path), &snapshot, &canned_config());
+            assert_eq!(response.status, 400, "{path}: {}", response.body);
+        }
+        // The shared item lookup refuses duplicates itself, so
+        // the item page follows the same policy.
+        for query in [
+            "kind=updater&kind=updater&package=alpha",
+            "kind=updater&package=alpha&package=beta",
+            "kind=review&ref=obs:1&instance=default&instance=other",
+        ] {
+            assert!(
+                matches!(
+                    item_from_query(&snapshot, &parse_query(query)),
+                    Err(ItemLookupError::BadRequest)
+                ),
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn review_item_lookup_pins_an_explicit_empty_instance() {
+        // The instance rule is one rule for both kinds: absent
+        // matches any instance, an explicit empty value pins
+        // the unstamped row.
+        let mut snapshot = canned_snapshot();
+        snapshot.reviews.push(test_record("obs:1", ""));
+        assert!(matches!(
+            item_from_query(&snapshot, &parse_query("kind=review&ref=obs:1")),
+            Err(ItemLookupError::Ambiguous)
+        ));
+        let item = item_from_query(&snapshot, &parse_query("kind=review&ref=obs:1&instance="))
+            .unwrap()
+            .unwrap();
+        let Item::Reviewer(record) = item else {
+            panic!("reviewer item");
+        };
+        assert_eq!(record.instance, "");
     }
 
     #[test]
