@@ -106,7 +106,7 @@ impl std::fmt::Display for PollError {
 /// pipeline, cleanup) while the credential fingerprint is
 /// unchanged, until one probe cycle after
 /// [`AUTH_BREAKER_PROBE_SECONDS`]. A changed fingerprint (rotated
-/// token, edited config) probes immediately. The fingerprint is
+/// token, changed forge/instance selection) probes immediately. The fingerprint is
 /// a hash of credential material; it is never logged.
 #[derive(Debug)]
 pub struct AuthBreaker {
@@ -579,19 +579,58 @@ fn is_token_env_name(name: &str, token_env: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with("_"))
 }
 
+/// The credential-relevant selection in the freshcrab config:
+/// which forges and instances the daemon presents credentials
+/// to (`forges`, `maintenance_gitea_host`, `jira_base_url`,
+/// `redmine_base_url`), as a length-prefixed encoding. Nothing
+/// else in the config selects a credential: scope, priority
+/// overrides, caps, and the agent model do not, so a UI
+/// priority/scope write must not flip the fingerprint and
+/// re-probe rejected credentials. Forge entries sort, so
+/// reordering the list is not a selection change either.
+fn credential_selection(config: &Config) -> Vec<u8> {
+    fn field(out: &mut Vec<u8>, bytes: &[u8]) {
+        out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        out.extend_from_slice(bytes);
+    }
+    let mut forges: Vec<(&str, &str)> = config
+        .forges
+        .iter()
+        .map(|entry| (entry.forge.as_str(), entry.instance.as_str()))
+        .collect();
+    forges.sort_unstable();
+    let mut out = Vec::new();
+    out.extend_from_slice(&(forges.len() as u64).to_le_bytes());
+    for (forge, instance) in forges {
+        field(&mut out, forge.as_bytes());
+        field(&mut out, instance.as_bytes());
+    }
+    field(&mut out, config.maintenance_gitea_host.as_bytes());
+    field(&mut out, config.jira_base_url.as_bytes());
+    field(&mut out, config.redmine_base_url.as_bytes());
+    out
+}
+
 /// Fingerprint of the credential material the daemon would
 /// present this cycle: every credential-bearing environment
-/// variable plus the config file bytes, as a salted SHA-256
-/// hex digest under the breaker's `salt`. Hashed, never
-/// logged; only equality matters (changed credentials probe
-/// at once). The value is persisted in the auth-breaker state
-/// under a per-install salt, so the digest differs across
-/// installs and precomputed guess tables do not transfer; the
-/// salt is persisted beside the digest, so this is change
-/// detection, not password storage. SHA-256 is fixed by its
-/// specification, never std's `DefaultHasher`, whose algorithm
-/// std does not guarantee across releases.
-fn credential_fingerprint(config_path: &str, salt: &[u8; 16]) -> String {
+/// variable, the secret files they name, the geectl config
+/// file (instance credentials resolve from it), and the
+/// freshcrab config's forge/instance selection
+/// (`credential_selection`) — never the whole freshcrab
+/// config, whose UI-written scope/priority fields would
+/// re-probe rejected credentials on every write. The config
+/// is the effective one (the last good reload), so a broken
+/// edit mid-flight changes nothing until it loads. Salted
+/// SHA-256 hex digest under the breaker's `salt`. Hashed,
+/// never logged; only equality matters (changed credentials
+/// probe at once). The value is persisted in the auth-breaker
+/// state under a per-install salt, so the digest differs
+/// across installs and precomputed guess tables do not
+/// transfer; the salt is persisted beside the digest, so this
+/// is change detection, not password storage. SHA-256 is
+/// fixed by its specification, never std's `DefaultHasher`,
+/// whose algorithm std does not guarantee across releases.
+fn credential_fingerprint(config: &Config, salt: &[u8; 16]) -> String {
     // vars_os: a non-Unicode value must not panic the daemon
     // loop (a crash loop would also reset the breaker).
     let mut vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
@@ -613,7 +652,7 @@ fn credential_fingerprint(config_path: &str, salt: &[u8; 16]) -> String {
             .ok()
             .and_then(|path| std::fs::read(path).ok()),
     );
-    files.push(std::fs::read(config_path).ok());
+    files.push(Some(credential_selection(config)));
     credential_fingerprint_of(&vars, &files, salt)
 }
 
@@ -636,7 +675,7 @@ fn credential_fingerprint_of(
         hasher.update(bytes);
     }
     let mut hasher = Sha256::new();
-    field(&mut hasher, b"freshcrab-auth-breaker-fingerprint-v1");
+    field(&mut hasher, b"freshcrab-auth-breaker-fingerprint-v2");
     field(&mut hasher, salt);
     hasher.update((vars.len() as u64).to_le_bytes());
     for (name, value) in vars {
@@ -3216,7 +3255,7 @@ pub fn run_daemon(
     // re-present rejected credentials (see `AuthBreaker::save`).
     let breaker_path = auth_breaker_state_path(queue_path);
     let mut auth_breaker = AuthBreaker::load(&breaker_path, now_unix(), &|salt| {
-        credential_fingerprint(config_path, salt)
+        credential_fingerprint(&current, salt)
     });
     let mut requested = false;
     let mut last_poll = std::time::Instant::now();
@@ -3325,7 +3364,7 @@ pub fn run_daemon(
             if let Some(dir) = crate::watcher::repology_state_dir(queue_path) {
                 watcher = watcher.with_repology_state_dir(dir);
             }
-            let fingerprint = credential_fingerprint(config_path, auth_breaker.salt());
+            let fingerprint = credential_fingerprint(&current, auth_breaker.salt());
             let (outcome, mut clean, poll) = cycle(
                 geectl_http,
                 http,
@@ -8661,6 +8700,10 @@ mod tests {
         // an algorithm or encoding change must be a deliberate
         // edit here, never a silent flip that makes a restored
         // breaker probe rejected credentials as if rotated.
+        // The v2 domain separator is the deliberate break: v1
+        // hashed the whole freshcrab config, so a UI
+        // priority/scope write flipped it; a tripped breaker
+        // probes once on upgrade, like a probe-interval expiry.
         let vars = vec![
             (
                 std::ffi::OsString::from("GEECTL_OBS_USERNAME"),
@@ -8679,7 +8722,7 @@ mod tests {
         let salt: [u8; 16] = std::array::from_fn(|index| index as u8);
         assert_eq!(
             credential_fingerprint_of(&vars, &files, &salt),
-            "0384d84ee3a3f4d8d82a689bd8264d61a6859c20b3f9d84f535b9f2947a41f92"
+            "a1a735c4b7512732a156d1a96a8c24277a36b47a510c7041828dd194f7b6852a"
         );
         // A different salt is a different fingerprint for the
         // same credentials: the persisted digest differs per
@@ -8710,14 +8753,29 @@ mod tests {
     }
 
     #[test]
-    fn credential_fingerprint_tracks_config_file_contents() {
-        let dir = crate::test_support::test_tempdir().unwrap();
-        let path = dir.path().join("config.yaml");
-        std::fs::write(&path, "a: 1\n").unwrap();
+    fn credential_fingerprint_tracks_selection_not_ui_writes() {
+        // A priority/scope write (the UI mutations) must not flip
+        // the fingerprint: only credential-relevant selection
+        // does, or every UI write re-probes rejected credentials.
         let salt: [u8; 16] = std::array::from_fn(|index| 7u8 + index as u8);
-        let first = credential_fingerprint(path.to_str().unwrap(), &salt);
-        std::fs::write(&path, "a: 2\n").unwrap();
-        assert_ne!(first, credential_fingerprint(path.to_str().unwrap(), &salt));
+        let base = load_config_text("forges:\n  - obs\n  - github\n").unwrap();
+        let first = credential_fingerprint(&base, &salt);
+        let ui_write = load_config_text(
+            "forges:\n  - github\n  - obs\npackages:\n  - foo\nexclusions:\n  - bar\n\
+             priority_overrides:\n  - foo:security\nconcurrency: 9\nkill_switch: true\n",
+        )
+        .unwrap();
+        assert_eq!(first, credential_fingerprint(&ui_write, &salt));
+        for changed in [
+            "forges:\n  - obs:api.example.org\n  - github\n",
+            "forges:\n  - obs\n",
+            "forges:\n  - obs\n  - github\nmaintenance_gitea_host: pool\n",
+            "forges:\n  - obs\n  - github\njira_base_url: https://example.atlassian.net\n",
+            "forges:\n  - obs\n  - github\nredmine_base_url: https://progress.example.org\n",
+        ] {
+            let config = load_config_text(changed).unwrap();
+            assert_ne!(first, credential_fingerprint(&config, &salt), "{changed}");
+        }
     }
 
     #[test]
