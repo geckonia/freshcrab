@@ -4085,7 +4085,8 @@ fn payload_from_plan(plan: &UpdatePlan) -> Result<SrPayload, GeectlError> {
         GeectlError::new(
             ErrorKind::InvalidInput,
             "cannot build an SR payload: the branch project is unresolved \
-             (set home_project in config.yaml, or remove that scope's API key \
+             (set home_project in config.yaml; a configured API key in the same credential scope \
+             takes precedence over username credentials in that scope, so remove that scope's API key \
              (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_APIKEY[_FILE]_<ALIAS>) \
              to use GEECTL_OBS_USERNAME/GEECTL_OBS_PASSWORD or \
              GEECTL_OBS_USERNAME/GEECTL_OBS_SSH_KEY, or their alias forms)",
@@ -4149,7 +4150,8 @@ fn maintenance_incident_payload_from_plan(
         GeectlError::new(
             ErrorKind::InvalidInput,
             "cannot build a maintenance incident payload: the branch project is unresolved \
-             (set home_project in config.yaml, or remove that scope's API key \
+             (set home_project in config.yaml; a configured API key in the same credential scope \
+             takes precedence over username credentials in that scope, so remove that scope's API key \
              (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_APIKEY[_FILE]_<ALIAS>) \
              to use Basic or Signature username credentials)",
         )
@@ -7091,6 +7093,12 @@ mod tests {
         );
         assert!(format!("{err}").contains("GEECTL_OBS_SSH_KEY"), "{err}");
         assert!(
+            format!("{err}").contains(
+                "a configured API key in the same credential scope takes precedence over username credentials in that scope"
+            ),
+            "{err}"
+        );
+        assert!(
             format!("{err}").contains("remove that scope's API key"),
             "{err}"
         );
@@ -8051,6 +8059,12 @@ mod tests {
         let mut unresolved = plan.clone();
         unresolved.branch_project = None;
         let err = maintenance_incident_payload_from_plan(&unresolved, &instance).unwrap_err();
+        assert!(
+            format!("{err}").contains(
+                "a configured API key in the same credential scope takes precedence over username credentials in that scope"
+            ),
+            "{err}"
+        );
         assert!(
             format!("{err}").contains("remove that scope's API key"),
             "{err}"
