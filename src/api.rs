@@ -67,6 +67,7 @@ mod scope;
 pub mod spend;
 pub mod theme;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
@@ -1551,23 +1552,29 @@ impl Response {
     /// One error constructor. The error shape follows the path,
     /// like `not_found` and `method_not_allowed`: `/api/*` errors
     /// are JSON, page errors are HTML or text. `json` selects the
-    /// JSON body (application/json); otherwise `page_body` is the
-    /// page body, sent as text/html when it is HTML, text/plain
-    /// otherwise. Every named error delegates here, so the branch
-    /// and the page content-type contract live in one place.
-    pub fn error(
+    /// JSON body (application/json); otherwise `page_body` builds
+    /// the page body, sent as text/html when it is HTML, text/plain
+    /// otherwise. The page body is a closure called only for page
+    /// clients, so a themed error page is never rendered for a
+    /// JSON error that would discard it. Every named error
+    /// delegates here, so the branch and the page content-type
+    /// contract live in one place.
+    pub fn error<'a>(
         status: u16,
         reason: &'static str,
         json: bool,
         json_body: &str,
-        page_body: &str,
+        page_body: impl FnOnce() -> Cow<'a, str>,
     ) -> Self {
         let (content_type, body) = if json {
             ("application/json", format!("{json_body}\n"))
-        } else if page_body.trim_start().starts_with("<!DOCTYPE html>") {
-            ("text/html; charset=utf-8", format!("{page_body}\n"))
         } else {
-            ("text/plain; charset=utf-8", format!("{page_body}\n"))
+            let page_body = page_body();
+            if page_body.trim_start().starts_with("<!DOCTYPE html>") {
+                ("text/html; charset=utf-8", format!("{page_body}\n"))
+            } else {
+                ("text/plain; charset=utf-8", format!("{page_body}\n"))
+            }
         };
         Self {
             status,
@@ -1583,7 +1590,7 @@ impl Response {
             "Bad Request",
             json,
             &Self::json_error_body("bad request"),
-            "bad request",
+            || "bad request".into(),
         )
     }
 
@@ -1596,7 +1603,7 @@ impl Response {
             "Bad Request",
             json,
             &Self::json_error_body("ambiguous item"),
-            "ambiguous item",
+            || "ambiguous item".into(),
         )
     }
 
@@ -1613,7 +1620,7 @@ impl Response {
             "Bad Request",
             json,
             &Self::json_error_body("stale decision"),
-            "stale decision",
+            || "stale decision".into(),
         )
     }
 
@@ -1638,7 +1645,7 @@ impl Response {
             "Not Found",
             json,
             &Self::json_error_body("no such item"),
-            &Self::not_found_page("no such item"),
+            || Self::not_found_page("no such item").into(),
         )
     }
 
@@ -1651,7 +1658,7 @@ impl Response {
             "Not Found",
             json,
             &Self::json_error_body("no such route"),
-            &Self::not_found_page("no such route"),
+            || Self::not_found_page("no such route").into(),
         )
     }
 
@@ -1661,7 +1668,7 @@ impl Response {
             "Method Not Allowed",
             json,
             &Self::json_error_body("method not allowed, use GET"),
-            "method not allowed, use GET",
+            || "method not allowed, use GET".into(),
         )
     }
 
@@ -1673,7 +1680,7 @@ impl Response {
             "Method Not Allowed",
             json,
             &Self::json_error_body("method not allowed, use POST"),
-            "method not allowed, use POST",
+            || "method not allowed, use POST".into(),
         )
     }
 
@@ -1686,7 +1693,7 @@ impl Response {
             "Unsupported Media Type",
             json,
             &Self::json_error_body("unsupported media type, use application/json"),
-            "unsupported media type, use application/json",
+            || "unsupported media type, use application/json".into(),
         )
     }
 
@@ -1705,7 +1712,7 @@ impl Response {
             "Forbidden",
             json,
             &Self::json_error_body(message),
-            message,
+            || message.into(),
         )
     }
 
@@ -1753,7 +1760,7 @@ impl Response {
             "Internal Server Error",
             json,
             &Self::json_error_body("internal error"),
-            "internal error",
+            || "internal error".into(),
         )
     }
 
@@ -1763,7 +1770,7 @@ impl Response {
             "Payload Too Large",
             json,
             &Self::json_error_body("request too large"),
-            "request too large",
+            || "request too large".into(),
         )
     }
 
@@ -1773,7 +1780,7 @@ impl Response {
             "Service Unavailable",
             json,
             &Self::json_error_body(message),
-            message,
+            || message.into(),
         )
     }
 
@@ -12484,6 +12491,43 @@ mod tests {
                 "404 page lacks the shared theme-color pair"
             );
             assert_eq!(page.body.matches("theme-color").count(), 2);
+        }
+    }
+
+    #[test]
+    fn error_page_body_is_built_only_for_page_clients() {
+        // The themed 404 page inlines the whole token sheet;
+        // a JSON 404 must not render it just to discard it.
+        // The page closure runs only on the page branch.
+        let built = std::cell::Cell::new(0);
+        let page = || {
+            built.set(built.get() + 1);
+            Response::not_found_page("no such item").into()
+        };
+        let json = Response::error(
+            404,
+            "Not Found",
+            true,
+            &Response::json_error_body("no such item"),
+            page,
+        );
+        assert_eq!(built.get(), 0, "JSON error built the themed page");
+        assert_eq!(json.content_type, "application/json");
+        assert!(!json.body.contains("theme-color"));
+        let html = Response::error(
+            404,
+            "Not Found",
+            false,
+            &Response::json_error_body("no such item"),
+            page,
+        );
+        assert_eq!(built.get(), 1, "page error must build the page once");
+        assert_eq!(html.content_type, "text/html; charset=utf-8");
+        assert!(html.body.contains("404 no such item"));
+        // Both named 404s answer JSON without the sheet.
+        for json in [Response::not_found(true), Response::not_found_route(true)] {
+            assert_eq!(json.content_type, "application/json");
+            assert!(!json.body.contains(super::theme::THEME_CSS));
         }
     }
 

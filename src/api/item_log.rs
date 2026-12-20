@@ -206,7 +206,7 @@ pub(crate) fn handle(snapshot: &QueueSnapshot, request: &super::HttpRequest) -> 
             "Conflict",
             true,
             &Response::json_error_body("Run unavailable or replaced; reload the item"),
-            "",
+            || "".into(),
         ),
     }
 }
