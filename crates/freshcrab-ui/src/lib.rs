@@ -48,7 +48,11 @@
 //! already authorizes the request), and never forwarded.
 //! Update-check, worker-control and scope stay
 //! loopback-peer-only at both hops and never carry the
-//! token onward. No `X-Forwarded-For` trust anywhere;
+//! token onward; under a public-Host reverse proxy their
+//! local-Host origin rules also refuse the browser shape,
+//! signed in or not, and a cross-site deep link through
+//! that proxy refuses at the parser. No `X-Forwarded-For`
+//! trust anywhere;
 //! `X-Forwarded-Proto: https` only sets the session cookie
 //! `Secure` flag. When the daemon is unreachable, HTML routes
 //! render the last successful state under a stale banner, or

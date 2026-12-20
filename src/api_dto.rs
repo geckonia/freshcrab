@@ -30,13 +30,16 @@
 //! bearer token (`FRESHCRAB_API_TOKEN[_FILE]`, unset means
 //! loopback-only; an unknown peer is non-loopback) for
 //! priority/decide/review-decide; update-check, worker-control
-//! cancel/retry and scope read/preview/apply are loopback-only and
-//! a bearer token does not open them. The UI enforces the edge
-//! half before proxying a mutation — loopback peer or a
-//! well-formed bearer header, forwarded transiently, never
-//! held — and the daemon validates a presented token against
-//! its own configuration even on a loopback peer, so the UI's
-//! loopback hop never launders a wrong token; no
+//! cancel/retry and scope read/preview/apply are loopback-only
+//! and a bearer credential does not open them. The UI
+//! enforces the edge half before proxying a mutation: with a dashboard password configured,
+//! sign-in applies to every peer, loopback included; with
+//! none, a loopback peer authorizes. The daemon credential is
+//! held server-side by the UI and forwarded only on authorized
+//! priority/decide/review-decide mutations, and the daemon
+//! validates a presented credential against its own
+//! configuration even on a loopback peer, so the UI's
+//! loopback hop never launders a wrong one; no
 //! `X-Forwarded-For` trust anywhere. Without the UI-edge check
 //! the daemon would see the UI process as a loopback peer for
 //! every browser and the rule would silently widen to anyone
@@ -49,12 +52,15 @@
 //! `/api/scope/apply`), both hops also reject a supplied
 //! `Sec-Fetch-Site` other than `same-origin` and a browser
 //! `Origin` that is not the UI's own (loopback UI for a
-//! loopback peer, same-origin `Origin`/`Host` for a
-//! non-loopback token mutation); scope additionally requires
-//! a local `Host` at both hops. A client with no `Origin`
-//! passes that gate. Browser reads from a loopback peer face
-//! the same origin rule. The UI adds
-//! `Freshcrab-Update-Check: v1` after validating an
+//! loopback peer without dashboard auth; same-origin
+//! `Origin`/`Host` under any `Host` with it, the public-Host
+//! reverse-proxy shape); scope, update-check and worker
+//! control keep the local-`Host` rules either way, so the
+//! browser shape cannot use them through that proxy. A
+//! client with no `Origin` passes that gate. Browser reads
+//! from a loopback peer face the same origin rule, so a
+//! cross-site deep link through the proxy refuses there. The
+//! UI adds `Freshcrab-Update-Check: v1` after validating an
 //! update-check caller and the worker-control protocol header
 //! after validating a cancel/retry caller; the daemon
 //! requires exactly one such header on each of those routes,
