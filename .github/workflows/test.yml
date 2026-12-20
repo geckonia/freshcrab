@@ -28,7 +28,7 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       # Pinned to the v4 tag's commit so the action stays fixed;
       # Dependabot tracks SHA pins and proposes updates.
@@ -60,10 +60,10 @@ jobs:
         run: python3 scripts/check-tool-pins-test.py
       # The licence-allowlist mirror check is Python, not Rust:
       # its tests and the check itself run here too - before the
-      # toolchain install - so deny.toml / dependency-review
-      # allowlist drift fails fast instead of after the Rust suite.
-      # test.yml also runs on pushes to main, which the PR-only
-      # dependency-review workflow does not cover.
+      # toolchain install - so deny.toml / lint allowlist drift
+      # fails fast instead of after the Rust suite. The
+      # dependency-review check in lint.yml is PR-only; this job
+      # covers pushes to main as well.
       - name: Run the licence allowlist check tests
         run: python3 scripts/check-license-allowlist-test.py
       - name: Check the licence allowlist mirrors deny.toml
@@ -84,6 +84,51 @@ jobs:
           checks: fmt,clippy,test
           test-args: --workspace --locked
           extra-test-args: perf_ -- --ignored --nocapture --test-threads=1
+      # Dependency policy as a CI gate (not only the weekly freshness
+      # workflow): licenses, advisories, sources. Matches rpmcrab's
+      # rust-deny job. The shared action installs the pinned prebuilt
+      # cargo-deny binary directly; the cargo-deny-action Docker image
+      # pulls from Docker Hub and hits 429 rate limits on hosted runners.
+      # Runs even when an earlier step failed, so one failure does not
+      # mask the policy result.
+      - name: rust-deny
+        if: ${{ !cancelled() }}
+        uses: geckonia/shared-ci-actions/rust-deny@0860d3aa1de7183e2bda79be973095c05d026814 # main
+      # The man pages and shell completions are checked in under
+      # {man,completions}; regenerate them from the clap Command and
+      # fail if the committed assets drifted. Matches geectl's
+      # assets-drift job. The toolchain is derived from Cargo.toml
+      # `rust-version` (the single source of truth) by the shared
+      # read-rust-version step, which also exports RUSTUP_TOOLCHAIN so
+      # the derived version outranks the `stable` channel in
+      # rust-toolchain.toml.
+      - uses: geckonia/shared-ci-actions/read-rust-version@0860d3aa1de7183e2bda79be973095c05d026814 # main
+        if: ${{ !cancelled() }}
+        id: toolchain
+      # The generator tests only exist behind `--features gen`, and no
+      # other job enables it: run them here, and lint the bin, so the
+      # generator stays covered in CI.
+      - uses: geckonia/shared-ci-actions/rust-checks@0860d3aa1de7183e2bda79be973095c05d026814 # main
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        env:
+          RUSTFLAGS: -D warnings
+        with:
+          toolchain: ${{ steps.toolchain.outputs.value }}
+          components: clippy
+          cache: "true"
+          checks: clippy,test
+          clippy-args: --all-targets --locked --features gen -- -D warnings
+          test-args: --locked --features gen --bin freshcrab-gen
+      # Regenerate into a scratch directory and fail if the committed
+      # assets differ: a clap change must regenerate man/ and
+      # completions/ in the same PR. Regenerate locally with
+      # `cargo run --features gen --bin freshcrab-gen` and commit the result.
+      - uses: geckonia/shared-ci-actions/assets-drift@0860d3aa1de7183e2bda79be973095c05d026814 # main
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        env:
+          RUSTFLAGS: -D warnings
+        with:
+          gen-bin: freshcrab-gen
 
   # Devel (beta) compiler, non-failing: an early-warning leg for upcoming
   # toolchain breaks. rust-toolchain.toml outranks the dtolnay default, so
@@ -147,17 +192,3 @@ jobs:
           cache: "true"
           checks: clippy,test
           test-args: --workspace --locked
-
-  # Dependency policy as a CI gate (not only the weekly freshness
-  # workflow): licenses, advisories, sources. Matches rpmcrab's
-  # rust-deny job. The shared action installs the pinned prebuilt
-  # cargo-deny binary directly; the cargo-deny-action Docker image
-  # pulls from Docker Hub and hits 429 rate limits on hosted runners.
-  rust-deny:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: geckonia/shared-ci-actions/rust-deny@0860d3aa1de7183e2bda79be973095c05d026814 # main

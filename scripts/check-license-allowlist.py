@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
 """Fail when the dependency-review licence allowlist drifts from deny.toml.
 
-.github/workflows/dependency-review.yml states that its
-`allow-licenses` list mirrors the `[licenses] allow` list in
-deny.toml: deny.toml is the compile-time floor (cargo-deny in the
-rust-deny and freshness jobs), the workflow guards the PR-time
-dependency graph. Two hand-maintained copies of one policy drift
-silently, so this check compares them as sets and fails on any
-difference in either direction. It runs in the dependency-review
-workflow itself and in test.yml (which also covers pushes to main).
+.github/workflows/lint.yml states that its
+`dependency-review-allow-licenses` list mirrors the `[licenses]
+allow` list in deny.toml: deny.toml is the compile-time floor
+(cargo-deny in the test and freshness jobs), the lint workflow
+guards the PR-time dependency graph. Two hand-maintained copies
+of one policy drift silently, so this check compares them as
+sets and fails on any difference in either direction. It runs in
+the lint workflow itself and in test.yml (which also covers
+pushes to main).
 
 Parsing is fail-closed: anything this script cannot read exactly
 as the one expected shape -- a missing or duplicated
-`allow-licenses` line, a quoted or block-scalar value, duplicate
-or empty entries, a missing `[licenses] allow` list, or per-crate
+`dependency-review-allow-licenses` line, a quoted or
+block-scalar value, duplicate or empty entries, a missing `[licenses] allow` list, or per-crate
 `[[licenses.exceptions]]` in deny.toml (a licence allowed there
 for one crate must not silently become a global workflow allow)
 -- fails the check instead of being approximated.
@@ -26,9 +27,12 @@ import re
 import sys
 import tomllib
 
-# Anchored so `allow-dependencies-licenses:` (the per-package
-# exception input) never matches: that list is PURLs, not licences.
-ALLOW_LINE_RE = re.compile(r"^\s*allow-licenses: +(?P<value>\S.*?)\s*$")
+# Anchored so `dependency-review-allow-dependencies-licenses:`
+# (the per-package exception input) never matches: that list is
+# PURLs, not licences.
+ALLOW_LINE_RE = re.compile(
+    r"^\s*dependency-review-allow-licenses: +(?P<value>\S.*?)\s*$"
+)
 
 
 def fail(message):
@@ -76,8 +80,8 @@ def workflow_licenses(path):
     ]
     if len(values) != 1:
         return None, (
-            f"expected exactly one allow-licenses line in {path}, "
-            f"found {len(values)}"
+            f"expected exactly one dependency-review-allow-licenses "
+            f"line in {path}, found {len(values)}"
         )
     value = values[0]
     # Only the plain comma-separated scalar is the mirrored shape;
@@ -85,21 +89,25 @@ def workflow_licenses(path):
     # would need real YAML semantics, so refuse them outright.
     if any(char in value for char in "\"'[]{}|>#" ):
         return None, (
-            f"allow-licenses in {path} is not a plain "
+            f"dependency-review-allow-licenses in {path} is not a plain "
             f"comma-separated list: {value!r}"
         )
     entries = [entry.strip() for entry in value.split(",")]
     if not all(entries):
-        return None, f"allow-licenses in {path} has an empty entry"
+        return None, (
+            f"dependency-review-allow-licenses in {path} has an empty entry"
+        )
     if len(set(entries)) != len(entries):
-        return None, f"allow-licenses in {path} has duplicate entries"
+        return None, (
+            f"dependency-review-allow-licenses in {path} has duplicate entries"
+        )
     return set(entries), None
 
 
 def main():
     deny_path = os.environ.get("LICENSE_DENY_TOML", "deny.toml")
     workflow_path = os.environ.get(
-        "LICENSE_WORKFLOW_YML", ".github/workflows/dependency-review.yml"
+        "LICENSE_WORKFLOW_YML", ".github/workflows/lint.yml"
     )
     deny, error = deny_licenses(deny_path)
     if error:
@@ -114,8 +122,8 @@ def main():
         )
         return 0
     lines = [
-        "licence allowlist drift: the dependency-review "
-        "allow-licenses list does not mirror deny.toml "
+        "licence allowlist drift: the "
+        "dependency-review-allow-licenses list does not mirror deny.toml "
         "[licenses] allow."
     ]
     if missing := sorted(deny - workflow):

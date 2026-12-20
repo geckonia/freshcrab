@@ -434,8 +434,9 @@ fi
 
 # The man pages stamp the version in their `.TH` header, so they are
 # a version surface too — regenerated, never edited: the generator is
-# the single source of truth for their content (the assets-drift job
-# fails if the committed pages differ from a fresh generation).
+# the single source of truth for their content (the assets-drift
+# step in the test job fails if the committed pages differ from a
+# fresh generation).
 # Generate into a temp dir and copy only the pages over; the
 # completions carry no version string and stay untouched. This runs
 # after the manifest edits, so the generator builds against the new
