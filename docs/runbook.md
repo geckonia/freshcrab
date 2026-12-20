@@ -202,6 +202,16 @@ proxy and have it set (overwrite) `X-Forwarded-Proto`, or
 the password and session cookie cross the network in clear.
 On loopback with no password configured the dashboard is
 unchanged: no sign-in, loopback-peer rules as before.
+Through a public-Host reverse proxy (loopback peer, public
+`Host`) the browser shape still cannot use scope,
+update-check or worker controls, signed in or not: those
+keep the local-Host origin rules, so use the loopback
+dashboard directly for them. A deep link followed from
+another site into the dashboard through that proxy is
+refused at the request parser — its `Origin` /
+`Sec-Fetch-Site` names the other site — while typed or
+bookmarked navigation and same-origin links pass to the
+sign-in guard.
 
 On a bridge neither mutation hop sees loopback (the browser
 arrives via the bridge gateway, the UI via its container
@@ -236,8 +246,9 @@ The dashboard is a read-first view of the queue
 (docs/architecture.md); the writes it offers are the priority
 override, [updater scope](#change-updater-scope) and human decisions (`POST /api/decide` and `POST
 /api/review-decide`, the same decisions as the `freshcrab decide`
-CLI), authorized by a loopback peer or a signed-in dashboard
-session (the daemon token itself stays server-side);
+CLI), authorized by dashboard sign-in when a password is
+configured, loopback included, or by a loopback peer when
+none is (the daemon token itself stays server-side);
 updater scope stays loopback-peer-only at both hops. In dry-run
 the decisions validate and report would-do instead of
 writing. Escalated items carry an interactive-review form

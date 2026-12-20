@@ -3250,6 +3250,21 @@ fn assert_decision_form(html: &str, endpoint: &str) {
     assert!(!html.contains("data-token"), "{html}");
     assert!(!html.contains("name=\"token\""), "{html}");
     assert!(html.contains("daemon token stays on the server"), "{html}");
+    // The explanation must not imply loopback alone suffices
+    // once a password is configured: sign-in then applies to
+    // every peer, loopback included.
+    assert!(
+        html.contains("sign-in when a password is configured, loopback included"),
+        "{html}"
+    );
+    assert!(
+        html.contains("with no password configured, a loopback connection suffices"),
+        "{html}"
+    );
+    assert!(
+        !html.contains("needs a loopback connection or a signed-in"),
+        "{html}"
+    );
     assert!(
         html.contains("<button type=\"submit\" disabled>Record decision</button>"),
         "{html}"
@@ -3309,6 +3324,25 @@ fn assert_decision_form(html: &str, endpoint: &str) {
     // A stale question is distinguished from other refusals.
     assert!(html.contains("stale decision"), "{html}");
     assert!(html.contains("changed since this page loaded"), "{html}");
+}
+
+#[test]
+fn scope_page_script_sends_the_session_csrf_header() {
+    // The scope page's fetch carries the per-session CSRF
+    // token from the page chrome as a header, like every
+    // other mutation script; without it a signed-in scope
+    // preview/apply would refuse at the UI edge.
+    let snapshot = canned_snapshot();
+    let config = canned_config();
+    let html = route_test(&get("/scope"), &snapshot, &config).body;
+    assert!(
+        html.contains("meta[name=\"csrf-token\"]"),
+        "scope script does not read the CSRF meta tag: {html}"
+    );
+    assert!(
+        html.contains("headers['X-CSRF-Token'] = csrf.content"),
+        "scope script does not send the CSRF header: {html}"
+    );
 }
 
 #[test]
@@ -3372,7 +3406,10 @@ fn interactive_review_renders_only_for_escalated_items() {
         Some(&view),
         None,
     );
-    assert!(html.contains("signed-in dashboard session"), "{html}");
+    assert!(
+        html.contains("dashboard sign-in when a password is configured, loopback included"),
+        "{html}"
+    );
     assert!(!html.contains("data-token"), "{html}");
     // No decision binding: no form at all.
     let mut plain = view.clone();

@@ -1264,3 +1264,101 @@ fn loopback_only_403_explains_itself_and_mapped_loopback_passes() {
     assert_eq!(server.handle(&preview, mapped).status, 200);
     handle.join().unwrap();
 }
+
+#[test]
+fn session_scope_csrf_is_checked_at_the_edge_and_never_forwarded() {
+    // A signed-in scope preview/apply from loopback carries
+    // the session CSRF token to the UI edge; the daemon hop
+    // carries only the scope protocol header. The CSRF
+    // token, the session cookie and the server-side daemon
+    // token never ride along to the daemon on scope.
+    let server_token = "0123456789abcdef0123456789abcdef";
+    let (daemon, seen, handle) = canned_daemon(
+        vec![
+            (
+                "/api/state",
+                200,
+                "application/json",
+                state_json(freshcrab_api::API_VERSION),
+            ),
+            ("/api/scope/preview", 200, "application/json", "{}".into()),
+            ("/api/scope/apply", 200, "application/json", "{}".into()),
+        ],
+        3,
+    );
+    let mut server = auth_server(daemon, Some(server_token.to_string()));
+    // Log in through the form, then read the CSRF token from
+    // the authenticated page chrome, as the scope page does.
+    let response = server.handle(&get("/login"), loopback());
+    assert_eq!(response.status, 200);
+    let html = String::from_utf8_lossy(&response.body).into_owned();
+    let login_csrf = html
+        .split("name=\"csrf_token\" value=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("login form carries a CSRF token")
+        .to_string();
+    let login_cookie = response
+        .headers
+        .iter()
+        .find(|(key, value)| {
+            key.eq_ignore_ascii_case("set-cookie") && value.starts_with("freshcrab_login_csrf=")
+        })
+        .map(|(_, value)| value.split(';').next().unwrap().to_string())
+        .expect("login form sets the CSRF cookie");
+    let mut post = get("/login");
+    post.method = "POST".to_string();
+    post.content_type = Some("application/x-www-form-urlencoded".to_string());
+    post.cookie = Some(login_cookie);
+    post.body = format!(
+        "username=operator&password={}&csrf_token={}&next=%2F",
+        freshcrab::api::encode_query_value("correct horse battery"),
+        freshcrab::api::encode_query_value(&login_csrf)
+    )
+    .into_bytes();
+    let response = server.handle(&post, loopback());
+    assert_eq!(response.status, 303, "{:?}", response.body);
+    let session = response
+        .headers
+        .iter()
+        .find(|(key, value)| {
+            key.eq_ignore_ascii_case("set-cookie") && value.starts_with("freshcrab_session=")
+        })
+        .map(|(_, value)| value.split(';').next().unwrap().to_string())
+        .expect("login sets the session cookie");
+    let mut page = get("/");
+    page.cookie = Some(session.clone());
+    let response = server.handle(&page, loopback());
+    assert_eq!(response.status, 200, "{:?}", response.body);
+    let csrf = String::from_utf8_lossy(&response.body)
+        .split("<meta name=\"csrf-token\" content=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("authenticated page carries the CSRF meta tag")
+        .to_string();
+    for path in ["/api/scope/preview", "/api/scope/apply"] {
+        let mut request = get(path);
+        request.method = "POST".to_string();
+        request.content_type = Some("application/json".to_string());
+        request.body = b"{}".to_vec();
+        request.cookie = Some(session.clone());
+        request.csrf_token = Some(csrf.clone());
+        assert_eq!(server.handle(&request, loopback()).status, 200, "{path}");
+    }
+    handle.join().unwrap();
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 3, "{seen:?}");
+    for post in &seen[1..] {
+        assert_eq!(
+            post.matches("X-Freshcrab-Scope: 1\r\n").count(),
+            1,
+            "{post}"
+        );
+        assert!(!post.contains("X-CSRF-Token"), "{post}");
+        assert!(!post.contains(&csrf), "{post}");
+        assert!(!post.contains("Cookie:"), "{post}");
+        assert!(!post.contains(&session), "{post}");
+        assert!(!post.contains("Authorization:"), "{post}");
+        assert!(!post.contains(server_token), "{post}");
+    }
+}

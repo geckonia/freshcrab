@@ -1503,8 +1503,16 @@ fn parse_head(
     } else if scope_path {
         // Scope is loopback-only: no bearer token opens it, so
         // it never takes the token mutation origin allowance.
+        // Under a public-Host reverse proxy (loopback peer,
+        // public Host) the browser same-origin shape refuses
+        // here, signed in or not; scope is a loopback-
+        // dashboard control.
         local_host(host) && local_origin(host, origin, site)
     } else if worker_control || update_check_path {
+        // The same local-Host limit as scope for browser
+        // requests: a public-Host proxy shape refuses. A
+        // headerless client keeps the CLI shape and faces
+        // the peer, sign-in and CSRF checks at the UI edge.
         local_origin(host, origin, site)
     } else if mutation {
         // A token-authorized mutation from a non-loopback
@@ -2108,14 +2116,15 @@ pub fn is_loopback_peer(remote: Option<SocketAddr>) -> bool {
     remote.is_some_and(|addr| ip_is_loopback(addr.ip()))
 }
 
-/// Whether a mutation request is authorized. A presented
-/// `Authorization` header must validate against the configured
-/// mutation token even on a loopback peer: the UI forwards a
-/// remote browser's header over its own loopback hop, so
-/// loopback must never launder a wrong token — or any token
-/// when none is configured. Without a presented header, a
-/// loopback peer authorizes and every other peer (unknown
-/// included) is refused. Fail-closed on every other shape.
+/// Whether a mutation request is authorized at the daemon.
+/// A presented `Authorization` header must validate against
+/// the configured mutation token even on a loopback peer:
+/// the UI forwards its server-side token over its own
+/// loopback hop, so loopback must never launder a wrong
+/// token — or any token when none is configured. Without a
+/// presented header, a loopback peer authorizes and every
+/// other peer (unknown included) is refused. Fail-closed on
+/// every other shape.
 pub fn mutation_authorized(
     remote: Option<SocketAddr>,
     authorization: Option<&str>,
@@ -2127,16 +2136,6 @@ pub fn mutation_authorized(
         return token_matches(presented, configured).then_some(MutationAuth::Token);
     }
     is_loopback_peer(remote).then_some(MutationAuth::Loopback)
-}
-
-/// Whether a mutation may pass an edge that holds no
-/// credential of its own: a loopback peer, or a well-formed
-/// bearer token for the daemon to validate. The UI edge
-/// itself decides by authenticated caller (session, Basic,
-/// or loopback when no password is configured) and forwards
-/// only its server-side token, never a browser credential.
-pub fn mutation_edge_authorized(remote: Option<SocketAddr>, authorization: Option<&str>) -> bool {
-    is_loopback_peer(remote) || bearer_token(authorization).is_some()
 }
 
 /// Parse one mutation body as its strict request struct — the
@@ -10480,14 +10479,6 @@ mod tests {
                 "{authorization:?} / {configured:?}"
             );
         }
-        // The UI edge forwards a well-formed bearer header for
-        // the daemon to validate; anything else is refused.
-        assert!(mutation_edge_authorized(Some(remote_addr()), Some(&header)));
-        assert!(!mutation_edge_authorized(Some(remote_addr()), None));
-        assert!(!mutation_edge_authorized(
-            Some(remote_addr()),
-            Some("Basic abc")
-        ));
         // Configured-token validation fails closed.
         assert!(valid_mutation_token(token));
         assert!(!valid_mutation_token("short"));

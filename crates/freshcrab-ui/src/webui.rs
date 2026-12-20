@@ -1419,10 +1419,11 @@ pub fn render_item(
 
 /// The auth explanation every decision form carries. The
 /// daemon token is server-side and never reaches the
-/// browser; off-loopback deciding needs the dashboard
-/// sign-in, loopback needs nothing when no password is set.
+/// browser. With a password configured, sign-in applies to
+/// every peer, loopback included; loopback alone suffices
+/// only when no password is configured.
 fn decision_auth_html() -> &'static str {
-    "<p>Recording a decision needs a loopback connection or a signed-in dashboard session. The daemon token stays on the server and is never entered here.</p>\n"
+    "<p>Recording a decision needs dashboard sign-in when a password is configured, loopback included; with no password configured, a loopback connection suffices. The daemon token stays on the server and is never entered here.</p>\n"
 }
 
 /// The submit script shared by both decision forms: POST the

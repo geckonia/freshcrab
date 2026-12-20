@@ -1370,8 +1370,17 @@ deployment, the daemon bearer token server-side (see Auth).
   (the TLS reverse-proxy shape), because the session/Basic
   credential is bound to the dashboard host and a rebound
   site carries none. Scope, update-check and worker control
-  keep the local-Host rules either way. A client with no
-  `Origin` passes that gate and still faces the auth rule.
+  keep the local-Host rules either way, so through a
+  public-Host reverse proxy (loopback peer, public `Host`)
+  the browser same-origin shape cannot use them, signed in
+  or not; they are loopback-dashboard controls. A deep
+  link followed from another site through that proxy is
+  refused at the parser, because its `Origin` /
+  `Sec-Fetch-Site` names the other site; typed or
+  bookmarked navigation (`Sec-Fetch-Site: none`) and
+  same-origin links pass to the sign-in guard. A client
+  with no `Origin` passes that gate and still faces the
+  auth rule.
   After validating the caller, the UI adds
   `Freshcrab-Update-Check: v1` for update checks and the
   worker-control protocol header for cancel/retry. The daemon

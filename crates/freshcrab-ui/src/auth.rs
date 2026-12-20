@@ -76,7 +76,12 @@ impl UiAuth {
     /// operator-supplied, but every login attempt pays its
     /// cost, so parameters are bounded both ways.
     pub fn new(user: &str, password_hash: &str) -> Result<Self, String> {
-        if user.is_empty() || user.len() > 64 || user.chars().any(|c| c.is_control() || c == ':') {
+        // The limit is a character count, not a byte count:
+        // a multibyte username counts once per character.
+        if user.is_empty()
+            || user.chars().count() > 64
+            || user.chars().any(|c| c.is_control() || c == ':')
+        {
             return Err(
                 "UI username must be 1-64 characters with no colon or control characters"
                     .to_string(),
@@ -169,16 +174,17 @@ pub fn validate_bind(bind: IpAddr, auth: Option<&UiAuth>) -> Result<(), String> 
 
 /// Hash a password for `FRESHCRAB_UI_PASSWORD_HASH`: argon2id
 /// with the crate default parameters and a fresh random salt,
-/// as a PHC string. Passwords under 12 characters refuse.
+/// as a PHC string. Passwords under 12 characters refuse;
+/// the minimum counts characters, not UTF-8 bytes, so a
+/// multibyte character counts once.
 pub fn hash_password(password: &[u8]) -> Result<String, String> {
-    if password.len() < 12 {
+    let password_str =
+        std::str::from_utf8(password).map_err(|_| "password must be valid UTF-8".to_string())?;
+    if password_str.chars().count() < 12 {
         return Err("password must be at least 12 characters".to_string());
     }
-    if password.iter().any(|byte| byte.is_ascii_control()) {
+    if password_str.chars().any(char::is_control) {
         return Err("password must not contain control characters".to_string());
-    }
-    if std::str::from_utf8(password).is_err() {
-        return Err("password must be valid UTF-8".to_string());
     }
     let salt = random_salt()?;
     Argon2::default()
@@ -727,6 +733,35 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(UiAuth::new("operator", &weak).is_err(), "{weak}");
+    }
+
+    #[test]
+    fn character_limits_count_characters_not_bytes() {
+        // The advertised limits are character counts: a
+        // multibyte character counts once however many UTF-8
+        // bytes it takes. Eleven 4-byte characters are 44
+        // bytes and still under the 12-character minimum;
+        // twelve pass. A 64-character username passes at any
+        // byte length; 65 characters refuse.
+        let eleven = "\u{1f511}".repeat(11);
+        assert_eq!(eleven.chars().count(), 11);
+        assert!(eleven.len() > 12);
+        assert!(hash_password(eleven.as_bytes()).is_err());
+        let twelve = "\u{1f511}".repeat(12);
+        let hash = hash_password(twelve.as_bytes()).unwrap();
+        assert!(UiAuth::new(&"\u{e9}".repeat(64), &hash).is_ok());
+        assert!(UiAuth::new(&"\u{1f511}".repeat(64), &hash).is_ok());
+        assert!(UiAuth::new(&"\u{e9}".repeat(65), &hash).is_err());
+        assert!(UiAuth::new(&"a".repeat(64), &hash).is_ok());
+        assert!(UiAuth::new(&"a".repeat(65), &hash).is_err());
+        // ASCII boundaries stay as advertised.
+        assert!(hash_password(b"12345678901").is_err());
+        assert!(hash_password(b"123456789012").is_ok());
+        // A non-ASCII control character refuses like an ASCII
+        // one, and invalid UTF-8 refuses as such.
+        let control = "correct horse\u{85}battery";
+        assert!(hash_password(control.as_bytes()).is_err());
+        assert!(hash_password(&[0xff; 16]).is_err());
     }
 
     #[test]

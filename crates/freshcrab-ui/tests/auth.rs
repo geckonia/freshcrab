@@ -7,7 +7,7 @@
 //! daemon-unreachable 503, never by rendering state.
 
 use freshcrab::api::{HttpRequest, read_request, read_request_browser_auth};
-use freshcrab_ui::auth::{UiAuth, hash_password, validate_bind};
+use freshcrab_ui::auth::{DEFAULT_USER, UiAuth, hash_password, validate_bind};
 use freshcrab_ui::{DaemonUrl, RawResponse, UiServer};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
@@ -436,6 +436,29 @@ fn session_mutations_require_csrf_and_loopback_only_stays_loopback() {
             .status,
         503
     );
+    // The loopback-only mutations take the same session CSRF
+    // rule from loopback: missing and forged tokens refuse
+    // there too, scope included.
+    for path in [
+        "/api/update-check",
+        "/api/scope/preview",
+        "/api/scope/apply",
+        "/api/item/cancel",
+        "/api/item/retry",
+    ] {
+        assert_eq!(
+            server.handle(&mutation(path, None), loopback()).status,
+            403,
+            "{path} loopback without CSRF"
+        );
+        assert_eq!(
+            server
+                .handle(&mutation(path, Some("forged")), loopback())
+                .status,
+            403,
+            "{path} loopback with forged CSRF"
+        );
+    }
     // Loopback-only mutations stay loopback-peer-only even
     // authenticated with CSRF; from loopback they proceed.
     for path in [
@@ -1155,4 +1178,181 @@ fn parser_authorization_refuses_cross_site_on_every_route() {
             "{method} {path} with Authorization cross-site refused without browser auth"
         );
     }
+}
+
+#[test]
+fn parser_public_host_reverse_proxy_limits() {
+    // The same-host TLS reverse-proxy shape: the peer is
+    // loopback and the Host is public. Same-origin browser
+    // requests pass for reads and the decide family (the
+    // sign-in guard then decides), but scope, update-check
+    // and worker controls keep the local-Host rules, so the
+    // browser shape cannot use them through the proxy even
+    // signed in. Cross-site and same-site deep links refuse
+    // at the parser; typed/bookmarked navigation
+    // (Sec-Fetch-Site: none) and same-origin links pass to
+    // the guard.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let parse = |wire: &str, browser_auth: bool| {
+        read_request_browser_auth(&mut wire.as_bytes(), deadline, loopback(), browser_auth)
+    };
+    let browser = |method: &str, path: &str| {
+        format!(
+            "{method} {path} HTTP/1.1\r\nHost: dashboard.example\r\nOrigin: https://dashboard.example\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
+        )
+    };
+    for (method, path) in [
+        ("GET", "/scope"),
+        ("GET", "/api/scope"),
+        ("POST", "/api/scope/preview"),
+        ("POST", "/api/scope/apply"),
+        ("POST", "/api/update-check"),
+        ("POST", "/api/item/cancel"),
+        ("POST", "/api/item/retry"),
+    ] {
+        let wire = browser(method, path);
+        for browser_auth in [true, false] {
+            assert!(
+                parse(&wire, browser_auth).is_err(),
+                "{method} {path} under a public Host parsed (browser_auth={browser_auth})"
+            );
+        }
+    }
+    for path in ["/api/priority", "/api/decide", "/api/review-decide"] {
+        let wire = browser("POST", path);
+        assert!(
+            parse(&wire, true).is_ok(),
+            "POST {path} same-origin under a public Host refused with browser auth"
+        );
+    }
+    // Deep links through the loopback proxy: a link followed
+    // from another site names that site and refuses, with or
+    // without browser auth; navigation and same-origin pass.
+    for path in ["/", "/item?kind=updater&package=curl", "/api/queue"] {
+        for headers in [
+            "Sec-Fetch-Site: cross-site",
+            "Sec-Fetch-Site: same-site",
+            "Origin: https://evil.example\r\nSec-Fetch-Site: cross-site",
+            "Origin: https://evil.example",
+        ] {
+            let wire =
+                format!("GET {path} HTTP/1.1\r\nHost: dashboard.example\r\n{headers}\r\n\r\n");
+            for browser_auth in [true, false] {
+                assert!(
+                    parse(&wire, browser_auth).is_err(),
+                    "GET {path} with {headers:?} parsed via loopback proxy (browser_auth={browser_auth})"
+                );
+            }
+        }
+        for headers in [
+            "Sec-Fetch-Site: none",
+            "Origin: https://dashboard.example\r\nSec-Fetch-Site: same-origin",
+        ] {
+            let wire =
+                format!("GET {path} HTTP/1.1\r\nHost: dashboard.example\r\n{headers}\r\n\r\n");
+            assert!(
+                parse(&wire, true).is_ok(),
+                "GET {path} with {headers:?} refused via loopback proxy"
+            );
+        }
+    }
+    // The headerless non-browser shape is unchanged: scope
+    // still requires a local Host, while worker control and
+    // update-check parse and face the UI edge (loopback peer,
+    // sign-in, session CSRF) instead. No mutation check is
+    // relaxed for the browser shape above.
+    for path in ["/api/scope/preview", "/api/scope/apply"] {
+        let wire = format!(
+            "POST {path} HTTP/1.1\r\nHost: dashboard.example\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
+        );
+        assert!(
+            parse(&wire, true).is_err(),
+            "POST {path} headerless public Host parsed"
+        );
+    }
+    for path in ["/api/update-check", "/api/item/cancel", "/api/item/retry"] {
+        let wire = format!(
+            "POST {path} HTTP/1.1\r\nHost: dashboard.example\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
+        );
+        assert!(
+            parse(&wire, true).is_ok(),
+            "POST {path} headerless public Host refused"
+        );
+    }
+}
+
+fn run_hash_password(stdin: &[u8]) -> std::process::Output {
+    use std::io::Write as _;
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_freshcrab-ui"))
+        .arg("--hash-password")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(stdin).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn hash_password_reads_stdin_and_prints_a_usable_hash() {
+    // One trailing newline (LF or CRLF) is stripped; no
+    // trailing newline works too. The printed hash is a
+    // single PHC line the default username accepts, and the
+    // password itself never prints.
+    for stdin in [
+        PASSWORD.as_bytes().to_vec(),
+        format!("{PASSWORD}\n").into_bytes(),
+        format!("{PASSWORD}\r\n").into_bytes(),
+    ] {
+        let output = run_hash_password(&stdin);
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(!stdout.contains(PASSWORD), "{stdout}");
+        let hash = stdout.trim();
+        assert_eq!(stdout, format!("{hash}\n"));
+        assert!(hash.starts_with("$argon2id$"), "{hash}");
+        assert!(UiAuth::new(DEFAULT_USER, hash).is_ok());
+    }
+    // The character minimum applies to stdin too: eleven
+    // multibyte characters refuse, twelve hash.
+    let output = run_hash_password(format!("{}\n", "\u{1f511}".repeat(11)).as_bytes());
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(output.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("at least 12 characters"),
+        "{output:?}"
+    );
+    let output = run_hash_password(format!("{}\n", "\u{1f511}".repeat(12)).as_bytes());
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    // Only one trailing newline is stripped: a second one,
+    // an interior newline, or a bare CR is a control
+    // character in the password and refuses.
+    for stdin in [
+        format!("{PASSWORD}\n\n"),
+        "correct horse\nbattery staple\n".to_string(),
+        format!("{PASSWORD}\r"),
+        String::new(),
+        "short\n".to_string(),
+    ] {
+        let output = run_hash_password(stdin.as_bytes());
+        assert_eq!(output.status.code(), Some(2), "{stdin:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{stdin:?}");
+    }
+    // The stdin read is bounded at 64 KiB before the newline
+    // strip: 65535 bytes plus the newline hash, 65536 plus
+    // the newline refuse as too long.
+    let mut stdin = vec![b'a'; 64 * 1024 - 1];
+    stdin.push(b'\n');
+    let output = run_hash_password(&stdin);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let mut stdin = vec![b'a'; 64 * 1024];
+    stdin.push(b'\n');
+    let output = run_hash_password(&stdin);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("too long"),
+        "{output:?}"
+    );
 }

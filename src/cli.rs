@@ -462,6 +462,31 @@ mod tests {
     }
 
     #[test]
+    fn ui_defaults_and_hash_password_conflicts() {
+        let args = UiArgs::try_parse_from(["freshcrab-ui"]).unwrap();
+        assert_eq!(args.daemon_url, "http://127.0.0.1:8081");
+        assert_eq!(args.bind, "127.0.0.1");
+        assert_eq!(args.port, 8080);
+        assert!(!args.hash_password);
+        let args = UiArgs::try_parse_from(["freshcrab-ui", "--hash-password"]).unwrap();
+        assert!(args.hash_password);
+        // Hashing is a standalone mode: serving flags conflict
+        // with it instead of being silently ignored.
+        for flag in [
+            ["--daemon-url", "http://127.0.0.1:9999"],
+            ["--bind", "0.0.0.0"],
+            ["--port", "9999"],
+        ] {
+            assert!(
+                UiArgs::try_parse_from(["freshcrab-ui", "--hash-password", flag[0], flag[1]])
+                    .is_err(),
+                "--hash-password with {} parsed",
+                flag[0]
+            );
+        }
+    }
+
+    #[test]
     fn each_flag_parsed() {
         let cli = Cli::try_parse_from([
             "freshcrab",
