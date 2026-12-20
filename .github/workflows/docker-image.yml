@@ -11,9 +11,10 @@
 # main pushes, no `:main` tag. Pull-request builds stay push-free.
 #
 # The image builds through the shared docker-build action:
-# buildx with the scoped GitHub Actions layer cache, loaded
-# into the local daemon so the tag path can save it for the
-# publish job. Pull request runs restore the cache without
+# buildx with the scoped GitHub Actions layer cache. Only tag
+# runs load it into the local daemon, so the tag path can save
+# it for the publish job; main and pull request builds need no
+# local image. Pull request runs restore the cache without
 # writing it. Tag runs restore nothing: the tag build is
 # the published image, so it builds cold.
 #
@@ -67,6 +68,7 @@ on:
       - 'worker/external-spawn-template.md'
       - 'worker/external-delegate-template.md'
       - '.github/workflows/docker-image.yml'
+      - 'scripts/docker-image-gate.sh'
 
 permissions:
   contents: read
@@ -103,8 +105,9 @@ jobs:
       # push would match nothing), so a main push is gated
       # here on the pull request trigger's path list. Anything
       # that is not a main-branch push builds unconditionally,
-      # and a filter failure fails this job rather than
-      # silently skipping the build.
+      # a filter failure fails this job, and a missing or
+      # unexpected filter output builds rather than silently
+      # skipping: only an explicit false skips.
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         id: changes
         if: github.event_name == 'push' && github.ref_type == 'branch'
@@ -123,20 +126,14 @@ jobs:
               - 'worker/external-spawn-template.md'
               - 'worker/external-delegate-template.md'
               - '.github/workflows/docker-image.yml'
+              - 'scripts/docker-image-gate.sh'
       - name: Decide whether to build
         id: gate
         env:
           EVENT_NAME: ${{ github.event_name }}
           REF_TYPE: ${{ github.ref_type }}
           IMAGE_CHANGED: ${{ steps.changes.outputs.image }}
-        run: |
-          set -euo pipefail
-          if [ "$EVENT_NAME" = push ] && [ "$REF_TYPE" = branch ] \
-            && [ "$IMAGE_CHANGED" != true ]; then
-            echo "build=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "build=true" >> "$GITHUB_OUTPUT"
-          fi
+        run: bash scripts/docker-image-gate.sh
       - name: Derive and check the version
         id: version
         run: |
@@ -186,18 +183,22 @@ jobs:
 
   build:
     needs: validate
-    if: needs.validate.outputs.build == 'true'
+    # Skip only on the gate's explicit false: a missing or
+    # unexpected build output builds, never silently skips.
+    if: needs.validate.outputs.build != 'false'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # Buildx with the scoped layer cache; load puts the image
-      # in the local daemon under the local tag, and the save
-      # step below retags it with the validated version tag.
-      # Nothing is pushed here: the publish job alone holds
-      # packages: write. Pull requests restore the cache
+      # Buildx with the scoped layer cache. Only a tag push
+      # loads the image into the local daemon under the local
+      # tag, for the save step below to retag with the
+      # validated version tag; main and pull request builds
+      # only verify the build, and need no local image. Nothing
+      # is pushed here: the publish job alone
+      # holds packages: write. Pull requests restore the cache
       # without writing a generation main cannot read; tag
       # runs restore nothing, so the published image builds
       # cold.
@@ -209,7 +210,7 @@ jobs:
           cache-scope: freshcrab
           cache-restore: ${{ !startsWith(github.ref, 'refs/tags/') }}
           cache-save-if-main: "true"
-          load: "true"
+          load: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
           push: "false"
       - name: Save image for the publish job
         if: github.event_name == 'push' && github.ref_type == 'tag'

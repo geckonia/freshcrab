@@ -46,6 +46,12 @@ jobs:
       # instead of after the Rust suite.
       - name: Run the automation branch-lease tests
         run: bash .github/workflows/branch-lease-test.sh
+      # The docker image gate is shell, not Rust: its tests run
+      # here too - before the toolchain install - so a gate
+      # regression (a missing filter output silently skipping
+      # the image build) fails fast instead of after the suite.
+      - name: Run the docker image gate tests
+        run: bash scripts/docker-image-gate-test.sh
       # The tool-pin check/bump script is Python, not Rust: its
       # tests run here too - before the toolchain install - so a
       # pin-bump regression fails fast instead of after the Rust
