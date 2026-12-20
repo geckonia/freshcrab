@@ -656,9 +656,10 @@ maintenance_gitea_host: ""
 # (`GEECTL_OBS_USERNAME_<ALIAS>` / `GEECTL_OBS_PASSWORD_<ALIAS>` /
 # `GEECTL_OBS_APIKEY_<ALIAS>`). An entry whose instance has no
 # client escalates instead of filing through another instance's
-# credentials. Worker containers receive the alias variables and
-# the config file, mounted read-only, so the worker's geectl
-# reads the same instances table.
+# credentials. Worker containers receive the effective scope's winning
+# credential form (see Credentials) and the config file,
+# mounted read-only, so the worker's geectl reads the same
+# instances table.
 
 # The Bugzilla search the bugwarden source polls (quicksearch text,
 # e.g. a product/component query). Empty (the default) leaves the
@@ -1740,11 +1741,18 @@ Host resolution and worker passthrough are different steps. On the host,
 the daemon resolves the default instance's credentials through the
 per-URL resolver above and constructs the shared OBS client with them.
 The live executor passes only the credentials the worker task reads
-into the worker container: the resolved instance's OBS credential
-names (the plain `GEECTL_OBS_*` names for the default instance, the
-alias's `GEECTL_OBS_*_<ALIAS>` names for a named one — never another
-instance's) and the provider key derived from the configured model
-(`<PROVIDER>_API_KEY`). No forge token passes: the worker task is an
+into the worker container: the winning credential form's names in the
+resolved instance's effective scope — the alias scope when any alias
+variable is set, else the plain scope for the default instance, with
+the API key outranking a password source, which outranks the SSH key,
+exactly as the credential-file mounts select — and the provider key
+derived from the configured model (`<PROVIDER>_API_KEY`). A shadowed
+scope's variables and a losing form's secret never pass, and neither
+does another instance's; the username passes beside a password source
+or SSH key, never beside an API key, which needs none. Presence
+selects the scope and form, blank values included, so a blank winning
+credential shadows the losing forms even though the blank value itself
+is not passed. No forge token passes: the worker task is an
 OBS package update, forge polling runs in the daemon, and the plan
 names no forge host a GitHub or GitLab token could be scoped to, so
 plain and per-host forge tokens stay in the daemon. The Gitea
