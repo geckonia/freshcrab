@@ -185,6 +185,9 @@ fn get(path: &str) -> HttpRequest {
     HttpRequest {
         update_check_v1: false,
         authorization: None,
+        cookie: None,
+        csrf_token: None,
+        forwarded_proto: None,
         method: "GET".to_string(),
         path: path.to_string(),
         query: Vec::new(),
@@ -640,8 +643,53 @@ fn assert_mutation_edge(path: &str) {
     assert_eq!(response.status, 503);
 }
 
+fn basic_header(user: &str, password: &str) -> String {
+    use base64::Engine as _;
+    format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"))
+    )
+}
+
+fn auth_server(daemon: DaemonUrl, daemon_token: Option<String>) -> UiServer {
+    let hash = freshcrab_ui::auth::hash_password(b"correct horse battery").unwrap();
+    let auth = freshcrab_ui::auth::UiAuth::new("operator", &hash).unwrap();
+    UiServer::new(daemon).with_auth(Some(auth), daemon_token)
+}
+
 #[test]
-fn mutation_edge_forwards_bearer_token_on_mutations_only() {
+fn browser_bearer_token_is_refused_never_forwarded() {
+    // The daemon token lives server-side now: a browser
+    // presenting one fails closed at the edge, mutation or
+    // read, remote or loopback, and nothing is forwarded
+    // (the daemon address is dead; a forwarded request would
+    // answer 503, not 403).
+    let daemon = DaemonUrl::parse("http://127.0.0.1:1").unwrap();
+    let mut server = UiServer::new(daemon);
+    let remote: Option<SocketAddr> = Some("192.168.1.50:12345".parse().unwrap());
+    for peer in [remote, loopback()] {
+        let mut request = get("/api/decide");
+        request.method = "POST".to_string();
+        request.content_type = Some("application/json".to_string());
+        request.body = b"{}".to_vec();
+        request.authorization = Some("Bearer browser-presented-token".to_string());
+        assert_eq!(server.handle(&request, peer).status, 403);
+        let mut read = get("/api/queue");
+        read.authorization = Some("Bearer browser-presented-token".to_string());
+        assert_eq!(server.handle(&read, peer).status, 403);
+        // Update-check stays loopback-only either way.
+        let mut wake = get("/api/update-check");
+        wake.method = "POST".to_string();
+        wake.content_type = Some("application/json".to_string());
+        wake.body = b"{}".to_vec();
+        wake.authorization = Some("Bearer browser-presented-token".to_string());
+        assert_eq!(server.handle(&wake, peer).status, 403);
+    }
+}
+
+#[test]
+fn server_side_token_forwarded_on_authorized_mutations_only() {
+    let server_token = "0123456789abcdef0123456789abcdef";
     let (daemon, seen, handle) = canned_daemon(
         vec![
             (
@@ -651,98 +699,103 @@ fn mutation_edge_forwards_bearer_token_on_mutations_only() {
                 state_response_with_token(freshcrab_api::API_VERSION, false, true),
             ),
             ("/api/decide", 200, "application/json", "{}\n".to_string()),
+            ("/api/queue", 200, "application/json", "{}\n".to_string()),
         ],
         3,
     );
-    let mut server = UiServer::new(daemon);
+    let mut server = auth_server(daemon, Some(server_token.to_string()));
     let remote: Option<SocketAddr> = Some("192.168.1.50:12345".parse().unwrap());
-    // Remote mutation with a bearer header: forwarded intact
-    // for the daemon to validate; the UI holds no credential.
+    // Remote mutation by a Basic-authenticated operator: the
+    // server-side token is forwarded for the daemon to
+    // validate; the browser never sees it.
     let mut request = get("/api/decide");
     request.method = "POST".to_string();
     request.content_type = Some("application/json".to_string());
     request.body = b"{}".to_vec();
-    request.authorization = Some("Bearer abc".to_string());
+    request.authorization = Some(basic_header("operator", "correct horse battery"));
     let response = server.handle(&request, remote);
     assert_eq!(response.status, 200);
-    // A read never forwards a credential it does not need.
-    let mut read = get("/api/decide");
-    read.authorization = Some("Bearer abc".to_string());
-    let response = server.handle(&read, remote);
-    assert_eq!(response.status, 200);
+    assert!(
+        !String::from_utf8_lossy(&response.body).contains(server_token),
+        "token leaked in response body"
+    );
+    assert!(
+        response
+            .headers
+            .iter()
+            .all(|(_, value)| !value.contains(server_token)),
+        "token leaked in response headers: {:?}",
+        response.headers
+    );
+    // A read never forwards the token it does not need.
+    let mut read = get("/api/queue");
+    read.authorization = Some(basic_header("operator", "correct horse battery"));
+    assert_eq!(server.handle(&read, remote).status, 200);
     handle.join().unwrap();
     let seen = seen.lock().unwrap();
     assert!(seen[0].starts_with("GET /api/state"), "{}", seen[0]);
     assert!(!seen[0].contains("Authorization:"), "{}", seen[0]);
-    assert!(seen[1].contains("Authorization: Bearer abc"), "{}", seen[0]);
-    // Combined hops: the forwarded wrong token reaches the
-    // daemon over a loopback peer (same host / host
-    // networking) and must still be refused there — with a
-    // different token configured, and with none configured.
+    assert!(
+        seen[1].contains(&format!("Authorization: Bearer {server_token}")),
+        "{}",
+        seen[1]
+    );
+    assert!(!seen[2].contains("Authorization:"), "{}", seen[2]);
+    // Combined hops: the forwarded token validates only
+    // against the same configured token at the daemon.
     let forwarded = seen[1]
         .lines()
         .find_map(|line| line.strip_prefix("Authorization: "))
         .expect("forwarded authorization");
     let daemon_peer: Option<SocketAddr> = Some("127.0.0.1:12345".parse().unwrap());
-    let configured = "0123456789abcdef0123456789abcdef";
+    assert!(mutation_authorized(daemon_peer, Some(forwarded), Some(server_token)).is_some());
     assert_eq!(
-        mutation_authorized(daemon_peer, Some(forwarded), Some(configured)),
+        mutation_authorized(
+            daemon_peer,
+            Some(forwarded),
+            Some("fedcba9876543210fedcba9876543210")
+        ),
         None
     );
     assert_eq!(
         mutation_authorized(daemon_peer, Some(forwarded), None),
         None
     );
-    assert!(!seen[2].contains("Authorization:"), "{}", seen[2]);
-    // Update-check stays loopback-only: a bearer header does
-    // not open it at the edge.
-    let mut wake = get("/api/update-check");
-    wake.method = "POST".to_string();
-    wake.content_type = Some("application/json".to_string());
-    wake.body = b"{}".to_vec();
-    wake.authorization = Some("Bearer abc".to_string());
-    let response = server.handle(&wake, remote);
-    assert_eq!(response.status, 403);
-    // A malformed bearer header is refused at the edge.
-    let daemon = DaemonUrl::parse("http://127.0.0.1:1").unwrap();
-    let mut server = UiServer::new(daemon);
-    request.authorization = Some("Basic abc".to_string());
-    let response = server.handle(&request, remote);
-    assert_eq!(response.status, 403);
 }
 
 #[test]
-fn mutation_edge_refuses_presented_token_when_daemon_does_not_advertise_validation() {
-    // Mixed-version pair: a base v4 daemon state has no
-    // `mutation_token_configured` field and ignores
-    // Authorization, trusting its loopback peer. A presented
-    // token must never be forwarded to it — remote or loopback
-    // — or any bearer value would launder through this edge.
+fn server_side_token_refused_when_daemon_does_not_advertise_validation() {
+    // A token configured in the UI but not the daemon is a
+    // misconfiguration: an older daemon ignores Authorization
+    // and trusts its loopback peer, a current one with no
+    // token refuses any presented token. Either way the
+    // mutation fails closed at this edge, never forwarded.
+    let server_token = "0123456789abcdef0123456789abcdef";
     let mut old_state: serde_json::Value =
         serde_json::from_str(&state_json(freshcrab_api::API_VERSION)).unwrap();
     old_state
         .as_object_mut()
         .unwrap()
         .remove("mutation_token_configured");
-    for (remote, label) in [
-        (Some("192.168.1.50:12345".parse().unwrap()), "remote"),
-        (loopback(), "loopback"),
+    for (state, label) in [
+        (old_state.to_string(), "old daemon"),
+        (state_json(freshcrab_api::API_VERSION), "no daemon token"),
     ] {
         let (daemon, seen, handle) = canned_daemon(
             vec![
-                ("/api/state", 200, "application/json", old_state.to_string()),
+                ("/api/state", 200, "application/json", state),
                 ("/api/decide", 200, "application/json", "{}\n".to_string()),
             ],
             1,
         );
-        let mut server = UiServer::new(daemon);
+        let mut server = auth_server(daemon, Some(server_token.to_string()));
         let mut request = get("/api/decide");
         request.method = "POST".to_string();
         request.content_type = Some("application/json".to_string());
         request.body = b"{}".to_vec();
-        request.authorization = Some("Bearer synthetic-wrong-token".to_string());
-        let response = server.handle(&request, remote);
-        assert_eq!(response.status, 403, "{label}");
+        request.authorization = Some(basic_header("operator", "correct horse battery"));
+        let remote = Some("192.168.1.50:12345".parse().unwrap());
+        assert_eq!(server.handle(&request, remote).status, 403, "{label}");
         handle.join().unwrap();
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 1, "{label}: {seen:?}");
@@ -752,31 +805,8 @@ fn mutation_edge_refuses_presented_token_when_daemon_does_not_advertise_validati
             seen[0]
         );
         assert!(!seen[0].contains("Authorization:"), "{label}: {}", seen[0]);
+        assert!(!seen[0].contains(server_token), "{label}: {}", seen[0]);
     }
-    // A current daemon with no token configured advertises
-    // false: the same refusal, never a forwarded token.
-    let (daemon, seen, handle) = canned_daemon(
-        vec![
-            (
-                "/api/state",
-                200,
-                "application/json",
-                state_json(freshcrab_api::API_VERSION),
-            ),
-            ("/api/decide", 200, "application/json", "{}\n".to_string()),
-        ],
-        1,
-    );
-    let mut server = UiServer::new(daemon);
-    let mut request = get("/api/decide");
-    request.method = "POST".to_string();
-    request.content_type = Some("application/json".to_string());
-    request.body = b"{}".to_vec();
-    request.authorization = Some("Bearer synthetic-wrong-token".to_string());
-    let response = server.handle(&request, Some("192.168.1.50:12345".parse().unwrap()));
-    assert_eq!(response.status, 403);
-    handle.join().unwrap();
-    assert_eq!(seen.lock().unwrap().len(), 1);
 }
 
 /// Measure the incremental cost the token-capability check

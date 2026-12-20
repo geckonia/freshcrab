@@ -424,6 +424,11 @@ pub struct UiArgs {
     /// Port for the dashboard.
     #[arg(long, default_value_t = 8080)]
     pub port: u16,
+    /// Read a password from stdin and print its argon2id hash
+    /// for FRESHCRAB_UI_PASSWORD_HASH, then exit. Pipe the
+    /// password in; it is never taken from the command line.
+    #[arg(long, conflicts_with_all = ["daemon_url", "bind", "port"])]
+    pub hash_password: bool,
 }
 
 /// The `freshcrab-ui` clap command, for the asset generator.

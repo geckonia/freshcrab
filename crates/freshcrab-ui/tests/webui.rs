@@ -298,6 +298,9 @@ fn get(path: &str) -> HttpRequest {
     HttpRequest {
         update_check_v1: false,
         authorization: None,
+        cookie: None,
+        csrf_token: None,
+        forwarded_proto: None,
         method: "GET".to_string(),
         path: path.to_string(),
         query: parse_query(query),
@@ -768,6 +771,9 @@ fn post_decide(path: &str, body: &str) -> HttpRequest {
     HttpRequest {
         update_check_v1: false,
         authorization: None,
+        cookie: None,
+        csrf_token: None,
+        forwarded_proto: None,
         method: "POST".to_string(),
         path: path.to_string(),
         query: Vec::new(),
@@ -887,7 +893,6 @@ fn dashboard_pages_keep_escaped_details_and_empty_states() {
         Item::Updater(&snapshot.entries[0]),
         None,
         None,
-        false,
     );
     let queue = route_test(&get("/"), &snapshot, &config).body;
     for html in [&item, &queue] {
@@ -1619,7 +1624,7 @@ fn item_page_shows_every_field_and_the_forge_link() {
     let item = item_from_query(&snapshot, &parse_query("kind=review&ref=obs:123"))
         .unwrap()
         .unwrap();
-    let html = freshcrab_ui::webui::render_item(&snapshot, &config, item, None, None, false);
+    let html = freshcrab_ui::webui::render_item(&snapshot, &config, item, None, None);
     assert!(html.contains("Store-read snapshot as of"), "got: {html}");
     assert!(
         html.contains("https://build.opensuse.org/request/show/123"),
@@ -1632,7 +1637,7 @@ fn item_page_shows_every_field_and_the_forge_link() {
     let item = item_from_query(&snapshot, &parse_query("kind=updater&package=theta"))
         .unwrap()
         .unwrap();
-    let html = freshcrab_ui::webui::render_item(&snapshot, &config, item, None, None, false);
+    let html = freshcrab_ui::webui::render_item(&snapshot, &config, item, None, None);
     assert!(
         html.contains("https://build.opensuse.org/request/show/456"),
         "got: {html}"
@@ -1651,6 +1656,9 @@ fn dashboard_browser() {
     let request = HttpRequest {
         update_check_v1: false,
         authorization: None,
+        cookie: None,
+        csrf_token: None,
+        forwarded_proto: None,
         method: "GET".into(),
         path: "/api/queue".into(),
         query: parse_query("q=pkg&page=1"),
@@ -3224,8 +3232,8 @@ fn cohort_page_links_pin_membership_across_appends() {
     assert_eq!(rows["cohort_rows"][0]["id"], "101");
 }
 
-/// Both decision forms: the token input is unnamed, so native
-/// form serialization can never carry it (and the form posts,
+/// Both decision forms: no browser token field exists (the
+/// form posts,
 /// never GETs, so nothing lands in the URL); the submit button
 /// starts disabled and the script enables it only after
 /// attaching the handler; a 2xx is read back and a dry-run
@@ -3238,8 +3246,10 @@ fn assert_decision_form(html: &str, endpoint: &str) {
         )),
         "{html}"
     );
-    assert!(html.contains("type=\"password\" data-token"), "{html}");
+    // No browser token field: the daemon token is server-side.
+    assert!(!html.contains("data-token"), "{html}");
     assert!(!html.contains("name=\"token\""), "{html}");
+    assert!(html.contains("daemon token stays on the server"), "{html}");
     assert!(
         html.contains("<button type=\"submit\" disabled>Record decision</button>"),
         "{html}"
@@ -3270,7 +3280,12 @@ fn assert_decision_form(html: &str, endpoint: &str) {
         html.contains("button.removeAttribute(\"aria-busy\")"),
         "busy mark is never cleared: {html}"
     );
-    assert!(html.contains("querySelector(\"[data-token]\")"), "{html}");
+    assert!(
+        html.contains("meta[name=\"csrf-token\"]"),
+        "decision script does not send the CSRF header: {html}"
+    );
+    assert!(html.contains("X-CSRF-Token"), "{html}");
+    assert!(!html.contains("Authorization"), "{html}");
     assert!(html.contains("data.recorded === false"), "{html}");
     assert!(html.contains("Dry run"), "{html}");
     assert!(html.contains("not recorded"), "{html}");
@@ -3301,7 +3316,7 @@ fn interactive_review_renders_only_for_escalated_items() {
     let config = canned_config();
     let mut snapshot = canned_snapshot();
     // Escalated updater with a decision binding: options,
-    // decided_by, token explanation, revision-bound form.
+    // decided_by, auth explanation, revision-bound form.
     let mut entry = test_entry("esc-pkg", UpdateKind::Routine);
     entry.status = "escalated".to_string();
     entry.escalated_at = Some("1700000200".to_string());
@@ -3338,7 +3353,6 @@ fn interactive_review_renders_only_for_escalated_items() {
         Item::Updater(&snapshot.entries[0]),
         Some(&view),
         None,
-        true,
     );
     assert!(html.contains("Interactive review"), "{html}");
     assert!(html.contains("data-decide=\"/api/decide\""), "{html}");
@@ -3350,17 +3364,16 @@ fn interactive_review_renders_only_for_escalated_items() {
     assert_decision_form(&html, "/api/decide");
     assert!(!html.contains("localStorage"), "{html}");
     let updater_page = html.clone();
-    // No token configured: read-only explanation, no token field.
+    // The auth explanation never offers a browser token field.
     let html = freshcrab_ui::webui::render_item(
         &snapshot,
         &config,
         Item::Updater(&snapshot.entries[0]),
         Some(&view),
         None,
-        false,
     );
-    assert!(html.contains("read-only off loopback"), "{html}");
-    assert!(!html.contains("type=\"password\" data-token"), "{html}");
+    assert!(html.contains("signed-in dashboard session"), "{html}");
+    assert!(!html.contains("data-token"), "{html}");
     // No decision binding: no form at all.
     let mut plain = view.clone();
     plain.decision = None;
@@ -3370,7 +3383,6 @@ fn interactive_review_renders_only_for_escalated_items() {
         Item::Updater(&snapshot.entries[0]),
         Some(&plain),
         None,
-        true,
     );
     assert!(!html.contains("data-decide"), "{html}");
 
@@ -3386,7 +3398,6 @@ fn interactive_review_renders_only_for_escalated_items() {
             Item::Updater(&snapshot.entries[0]),
             Some(&blank),
             None,
-            true,
         );
         assert!(!html.contains("data-decide"), "{empty:?}: {html}");
     }
@@ -3404,7 +3415,6 @@ fn interactive_review_renders_only_for_escalated_items() {
         Item::Reviewer(&snapshot.reviews[0]),
         None,
         None,
-        false,
     );
     assert!(
         html.contains("data-decide=\"/api/review-decide\""),
@@ -3419,7 +3429,6 @@ fn interactive_review_renders_only_for_escalated_items() {
         Item::Reviewer(&snapshot.reviews[0]),
         None,
         None,
-        true,
     );
     assert_decision_form(&html, "/api/review-decide");
     // Two decision sections on one page each carry a scoped,
@@ -3465,7 +3474,6 @@ fn interactive_review_renders_only_for_escalated_items() {
         Item::Reviewer(&snapshot.reviews[0]),
         None,
         None,
-        false,
     );
     assert!(!html.contains("data-decide"), "{html}");
     // An empty or whitespace escalation revision renders no
@@ -3478,7 +3486,6 @@ fn interactive_review_renders_only_for_escalated_items() {
             Item::Reviewer(&snapshot.reviews[0]),
             None,
             None,
-            false,
         );
         assert!(!html.contains("data-decide"), "{empty:?}: {html}");
     }
@@ -3491,7 +3498,6 @@ fn interactive_review_renders_only_for_escalated_items() {
         Item::Reviewer(&snapshot.reviews[0]),
         None,
         None,
-        false,
     );
     assert!(!html.contains("data-decide"), "{html}");
 

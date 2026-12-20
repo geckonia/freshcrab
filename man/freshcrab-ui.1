@@ -4,7 +4,7 @@
 .SH NAME
 freshcrab\-ui \- Web dashboard for the freshcrab daemon, served from its JSON API
 .SH SYNOPSIS
-\fBfreshcrab\-ui\fR [\fB\-\-daemon\-url\fR] [\fB\-\-bind\fR] [\fB\-\-port\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fB\-V\fR|\fB\-\-version\fR] 
+\fBfreshcrab\-ui\fR [\fB\-\-daemon\-url\fR] [\fB\-\-bind\fR] [\fB\-\-port\fR] [\fB\-\-hash\-password\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fB\-V\fR|\fB\-\-version\fR] 
 .SH DESCRIPTION
 Web dashboard for the freshcrab daemon, served from its JSON API
 .SH OPTIONS
@@ -17,6 +17,9 @@ Bind address for the dashboard (IP literal)
 .TP
 \fB\-\-port\fR \fI<PORT>\fR [default: 8080]
 Port for the dashboard
+.TP
+\fB\-\-hash\-password\fR
+Read a password from stdin and print its argon2id hash for FRESHCRAB_UI_PASSWORD_HASH, then exit. Pipe the password in; it is never taken from the command line
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help

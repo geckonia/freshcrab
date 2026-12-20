@@ -27,6 +27,9 @@ impl Fixture {
         let request = HttpRequest {
             update_check_v1: false,
             authorization: None,
+            cookie: None,
+            csrf_token: None,
+            forwarded_proto: None,
             path: format!("/api/scope{action}"),
             method: if action.is_empty() { "GET" } else { "POST" }.into(),
             query: vec![],
@@ -591,6 +594,9 @@ fn scope_bodies_reject_unknown_and_duplicate_fields() {
         let request = HttpRequest {
             update_check_v1: false,
             authorization: None,
+            cookie: None,
+            csrf_token: None,
+            forwarded_proto: None,
             path: format!("/api/scope{action}"),
             method: "POST".into(),
             query: vec![],
@@ -1399,6 +1405,9 @@ fn graduation_without_a_filing_invalidates_forward_confirmation() {
                 let request = HttpRequest {
                     update_check_v1: false,
                     authorization: None,
+                    cookie: None,
+                    csrf_token: None,
+                    forwarded_proto: None,
                     method: "POST".into(), path: "/api/decide".into(), query: vec![],
                     content_type: Some("application/json".into()),
                     body: serde_json::to_vec(&json!({"package":"alias", "fingerprint":key, "decision":"approve", "decided_by":"secret-reviewer"})).unwrap(),
@@ -1548,6 +1557,9 @@ fn large_scope_preview_shares_forward_candidates() {
     let request = HttpRequest {
         update_check_v1: false,
         authorization: None,
+        cookie: None,
+        csrf_token: None,
+        forwarded_proto: None,
         method: "POST".into(),
         path: "/api/scope/preview".into(),
         query: vec![],
@@ -1727,6 +1739,9 @@ fn scope_protocol_refusal_yields_to_topology_and_credential() {
                 query: vec![],
                 content_type: Some("application/json".into()),
                 body: b"{}".to_vec(),
+                cookie: None,
+                csrf_token: None,
+                forwarded_proto: None,
             };
             let response = handle(&request, &f.path, &f.queue, peer, &mut false, false);
             assert_eq!(response.status, 403, "{action} {peer:?} {authorization:?}");
