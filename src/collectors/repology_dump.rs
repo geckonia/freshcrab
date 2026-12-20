@@ -186,14 +186,15 @@ const MAX_META_BYTES: u64 = 64 * 1024;
 fn read_bounded_string(path: &Path) -> Option<String> {
     use std::io::Read as _;
     let file = std::fs::File::open(path).ok()?;
-    let mut body = String::new();
-    file.take(MAX_META_BYTES + 1)
-        .read_to_string(&mut body)
-        .ok()?;
-    if body.len() as u64 > MAX_META_BYTES {
+    // Bound the raw bytes before decoding: a multi-byte
+    // character spanning the cutoff must read as oversized,
+    // not as a decode failure.
+    let mut bytes = Vec::new();
+    file.take(MAX_META_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > MAX_META_BYTES {
         return None;
     }
-    Some(body)
+    String::from_utf8(bytes).ok()
 }
 
 fn read_part_meta(path: &Path) -> Option<String> {
@@ -494,24 +495,36 @@ fn scan_dump_bounded<R: std::io::BufRead>(
     let mut terminated = false;
     let mut aggs: HashMap<String, ProjectAgg> = HashMap::new();
     let mut decompressed: u64 = 0;
-    // Lines are read with `read_line`, not `lines()`: the iterator
-    // takes the reader by value, and the drain to EOF below needs
-    // the reader still owned here.
-    let mut line = String::new();
+    // Lines are read as raw bytes with `read_until`, not
+    // `lines()`: the iterator takes the reader by value, and
+    // the drain to EOF below needs the reader still owned
+    // here. The bound applies to the raw bytes before
+    // decoding: a multi-byte character spanning the cutoff
+    // is an oversized line (structural, generation retained),
+    // never a decode failure reading as a corrupt dump.
+    let mut raw: Vec<u8> = Vec::new();
     loop {
-        line.clear();
+        raw.clear();
         // Bounded: a line past the cap fails the scan instead
         // of growing in memory until the stream ends.
-        let read_bytes = std::io::BufRead::read_line(
+        let read_bytes = std::io::BufRead::read_until(
             &mut std::io::Read::take(&mut read, MAX_DUMP_LINE_BYTES as u64 + 1),
-            &mut line,
+            b'\n',
+            &mut raw,
         )
         .map_err(|e| HttpError::Other(format!("repology dump read failed: {e}")))?;
-        if line.len() > MAX_DUMP_LINE_BYTES {
+        if raw.len() > MAX_DUMP_LINE_BYTES {
             return Err(HttpError::Other(format!(
                 "repology dump line exceeds the {MAX_DUMP_LINE_BYTES}-byte bound"
             )));
         }
+        // Invalid UTF-8 within the bound is a corrupt dump,
+        // the same classification `read_line` gave it.
+        let mut line = std::str::from_utf8(&raw).map_err(|e| {
+            HttpError::Other(format!(
+                "repology dump read failed: stream did not contain valid UTF-8: {e}"
+            ))
+        })?;
         decompressed = decompressed.saturating_add(read_bytes as u64);
         if decompressed > max_decompressed_bytes {
             return Err(HttpError::Other(format!(
@@ -523,14 +536,11 @@ fn scan_dump_bounded<R: std::io::BufRead>(
         }
         // `BufRead::lines` strips one trailing newline and carriage
         // return; the scan does the same by hand.
-        if line.ends_with('\n') {
-            line.pop();
-            if line.ends_with('\r') {
-                line.pop();
-            }
+        if let Some(stripped) = line.strip_suffix('\n') {
+            line = stripped.strip_suffix('\r').unwrap_or(stripped);
         }
         let Some(cols) = columns.as_ref() else {
-            match parse_copy_header(&line)? {
+            match parse_copy_header(line)? {
                 Some(cols) => columns = Some(cols),
                 None => continue,
             }
@@ -540,7 +550,7 @@ fn scan_dump_bounded<R: std::io::BufRead>(
             terminated = true;
             break;
         }
-        if let Some(row) = parse_copy_row(&line, cols)?
+        if let Some(row) = parse_copy_row(line, cols)?
             && !row.shadow
         {
             // Count first: rows below the cap avoid the
@@ -1119,6 +1129,30 @@ mod tests {
         let sql = format!("{HEADER}\n{}\n\\.\n", "x".repeat(2 * 1024 * 1024));
         let err = scan_dump(std::io::Cursor::new(sql)).unwrap_err();
         assert!(err.to_string().contains("exceeds"), "{err}");
+    }
+
+    #[test]
+    fn scan_oversized_line_split_utf8_is_a_bound_error() {
+        // A multi-byte character spanning the line bound must
+        // not turn the bound error into a decode failure: the
+        // raw bytes are bounded before decoding, so the error
+        // stays structural (generation retained) instead of
+        // reading as a corrupt dump (re-download). The prefix
+        // fills the bound exactly, so the first byte of the
+        // two-byte character is the excess byte the bounded
+        // read delivers.
+        let sql = format!("{}\u{e9}\n", "x".repeat(MAX_DUMP_LINE_BYTES));
+        let err = scan_dump(std::io::Cursor::new(sql)).unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds"),
+            "bound error expected, got: {err}"
+        );
+        assert!(!is_corrupt_dump_error(&err), "{err}");
+        // Invalid UTF-8 within the bound is still a corrupt
+        // dump: decoding still fails closed, it just happens
+        // after the bound check.
+        let err = scan_dump(std::io::Cursor::new(vec![0xff, b'\n'])).unwrap_err();
+        assert!(is_corrupt_dump_error(&err), "{err}");
     }
 
     #[test]
