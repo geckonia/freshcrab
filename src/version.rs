@@ -145,6 +145,28 @@ pub(crate) fn strip_ascii_case_prefix<'a>(text: &'a str, prefix: &str) -> Option
         .then(|| &text[prefix.len()..])
 }
 
+/// The rest of a keyword line (`%define`, `%bcond_with`, ...):
+/// the keyword matches ASCII-casefolded at the head of the
+/// trimmed line and needs a following space or end of line
+/// (the name readers then find no name), so a glued
+/// spelling (`%defineversion`, `%bcond_withfoo`) is a macro
+/// invocation, not the keyword. `None` when the line does not
+/// carry the keyword.
+fn strip_spec_keyword<'a>(line: &'a str, keyword: &str) -> Option<&'a str> {
+    let after_keyword = strip_ascii_case_prefix(line.trim_ascii_start(), keyword)?;
+    (after_keyword.is_empty() || after_keyword.starts_with(|c: char| c.is_ascii_whitespace()))
+        .then_some(after_keyword)
+}
+
+/// The macro name of a keyword line: the first word after the
+/// keyword, or `None` when the line does not carry it.
+fn spec_keyword_name(line: &str, keyword: &str) -> Option<String> {
+    strip_spec_keyword(line, keyword)?
+        .split_ascii_whitespace()
+        .next()
+        .map(str::to_string)
+}
+
 /// The value of one `Tag:` spec line: the tag matches
 /// ASCII-casefolded, a trailing comment is not part of the
 /// value, and the value is the first token after the tag.
@@ -198,14 +220,10 @@ fn strip_spec_comment(value: &str) -> &str {
 /// definition reader: the `Version:` expansion below and the
 /// Source0 resolution both read definitions through it.
 fn spec_macro_definition_parts(line: &str) -> Option<(String, Option<String>, bool)> {
-    let trimmed = line.trim_ascii_start();
-    let (after_keyword, global) = match strip_ascii_case_prefix(trimmed, "%define") {
+    let (after_keyword, global) = match strip_spec_keyword(line, "%define") {
         Some(rest) => (rest, false),
-        None => (strip_ascii_case_prefix(trimmed, "%global")?, true),
+        None => (strip_spec_keyword(line, "%global")?, true),
     };
-    if !after_keyword.is_empty() && !after_keyword.starts_with(|c: char| c.is_ascii_whitespace()) {
-        return None;
-    }
     let mut parts = after_keyword.split_ascii_whitespace();
     let name = parts.next()?;
     let rest = after_keyword.trim_ascii_start();
@@ -224,15 +242,7 @@ fn spec_macro_definition_parts(line: &str) -> Option<(String, Option<String>, bo
 /// ASCII-casefolded and needs a following space, like the
 /// definition reader.
 fn spec_macro_undefinition(line: &str) -> Option<String> {
-    let trimmed = line.trim_ascii_start();
-    let after_keyword = strip_ascii_case_prefix(trimmed, "%undefine")?;
-    if !after_keyword.is_empty() && !after_keyword.starts_with(|c: char| c.is_ascii_whitespace()) {
-        return None;
-    }
-    after_keyword
-        .split_ascii_whitespace()
-        .next()
-        .map(str::to_string)
+    spec_keyword_name(line, "%undefine")
 }
 
 /// True for a `%define` / `%global` / `%undefine` whose macro
@@ -343,10 +353,25 @@ pub(crate) fn spec_preamble_lines(spec_text: &str) -> Vec<(&str, bool)> {
 /// last definition, as RPM does; the Source0 reader treats
 /// differing duplicates as ambiguous, so a source built from
 /// either reading stays macro-tainted instead of picking one.
+/// The policy also states the reader, which is why it controls
+/// version preservation in expansion (see
+/// [`MacroDuplicatePolicy::preserve_version`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MacroDuplicatePolicy {
     LastWins,
     Ambiguous,
+}
+
+impl MacroDuplicatePolicy {
+    /// Whether expansion leaves `%{version}` as written. The
+    /// Source0 reader (`Ambiguous`) reads the tag scheme from
+    /// the literal reference, so expanding it would erase the
+    /// scheme it classifies by; the `Version:` reader
+    /// (`LastWins`) expands it like any other macro, since the
+    /// version value is what it is reading.
+    fn preserve_version(self) -> bool {
+        matches!(self, MacroDuplicatePolicy::Ambiguous)
+    }
 }
 
 /// One `%bcond_with` / `%bcond_without` line: `(name, with)`,
@@ -354,34 +379,18 @@ pub(crate) enum MacroDuplicatePolicy {
 /// ASCII-casefolded and needs a following space, like the
 /// definition reader.
 fn spec_bcond(line: &str) -> Option<(String, bool)> {
-    let trimmed = line.trim_ascii_start();
     // `%bcond_without` first: it carries `%bcond_with` as a
     // prefix.
-    let (after_keyword, with) = match strip_ascii_case_prefix(trimmed, "%bcond_without") {
-        Some(rest) => (rest, false),
-        None => (strip_ascii_case_prefix(trimmed, "%bcond_with")?, true),
-    };
-    if !after_keyword.is_empty() && !after_keyword.starts_with(|c: char| c.is_ascii_whitespace()) {
-        return None;
+    if let Some(name) = spec_keyword_name(line, "%bcond_without") {
+        return Some((name, false));
     }
-    after_keyword
-        .split_ascii_whitespace()
-        .next()
-        .map(|name| (name.to_string(), with))
+    spec_keyword_name(line, "%bcond_with").map(|name| (name, true))
 }
 
 /// One `%bcond_override_default` line's macro name, or
 /// `None` when the line is not one.
 fn spec_bcond_override(line: &str) -> Option<String> {
-    let trimmed = line.trim_ascii_start();
-    let after_keyword = strip_ascii_case_prefix(trimmed, "%bcond_override_default")?;
-    if !after_keyword.is_empty() && !after_keyword.starts_with(|c: char| c.is_ascii_whitespace()) {
-        return None;
-    }
-    after_keyword
-        .split_ascii_whitespace()
-        .next()
-        .map(str::to_string)
+    spec_keyword_name(line, "%bcond_override_default")
 }
 
 /// The macro a preamble tag line defines, with its value:
@@ -669,7 +678,7 @@ pub(crate) fn collect_spec_macros_and_tags(
                 match expand_spec_macros_checked(
                     &value,
                     &snapshot,
-                    policy == MacroDuplicatePolicy::Ambiguous,
+                    policy.preserve_version(),
                     &mut budget,
                 ) {
                     Some(expanded) => (expanded, false),
@@ -781,7 +790,7 @@ pub(crate) fn collect_spec_macros_and_tags(
                 expand_spec_macros_checked(
                     &token,
                     &snapshot,
-                    policy == MacroDuplicatePolicy::Ambiguous,
+                    policy.preserve_version(),
                     &mut budget,
                 )
                 .filter(|value| valid_tag_seed(&macro_name, value))
@@ -1428,6 +1437,29 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![false, true, true, false]
         );
+    }
+
+    #[test]
+    fn spec_bcond_lines_match_keyword_prefix() {
+        assert_eq!(
+            spec_bcond("%bcond_with dist"),
+            Some(("dist".to_string(), true))
+        );
+        assert_eq!(
+            spec_bcond("  %BCOND_WITHOUT dist"),
+            Some(("dist".to_string(), false))
+        );
+        // A glued spelling is a macro invocation, not a bcond,
+        // and the override line is not a bcond either.
+        assert_eq!(spec_bcond("%bcond_withdist"), None);
+        assert_eq!(spec_bcond("%bcond_withoutdist"), None);
+        assert_eq!(spec_bcond("%bcond_override_default dist"), None);
+        assert_eq!(
+            spec_bcond_override("%bcond_override_default dist"),
+            Some("dist".to_string())
+        );
+        assert_eq!(spec_bcond_override("%bcond_override_defaultdist"), None);
+        assert_eq!(spec_bcond("%bcond_with"), None);
     }
 
     #[test]

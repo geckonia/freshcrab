@@ -51,7 +51,7 @@ use crate::http::{HttpClient, HttpError, StreamIdentity};
 use crate::version::rpmvercmp;
 use fs2::FileExt;
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -504,7 +504,13 @@ fn parse_copy_row(line: &str, cols: &Columns) -> Result<Option<Row>, HttpError> 
 #[derive(Debug, Default)]
 struct ProjectAgg {
     newest_best: Option<String>,
-    newest_repos: HashSet<String>,
+    /// The first repo reporting `newest_best`, and whether a
+    /// second distinct repo has reported it. Only two distinct
+    /// repos are ever needed to prove multi-source, so the pair
+    /// replaces a set: no hash lookup per row, and a hostile
+    /// stream cannot grow retained repo strings past the first.
+    newest_repo: Option<String>,
+    newest_multi_source: bool,
     release_best: Option<String>,
 }
 
@@ -518,23 +524,22 @@ impl ProjectAgg {
                 Some(best) => match rpmvercmp(&version, best) {
                     Ordering::Greater => {
                         self.newest_best = Some(version);
-                        self.newest_repos.clear();
-                        self.newest_repos.insert(repo);
+                        self.newest_repo = Some(repo);
+                        self.newest_multi_source = false;
                     }
                     Ordering::Equal => {
-                        // Only two distinct repos are ever
-                        // needed to prove multi-source; storing
-                        // more lets a hostile stream grow the
-                        // set with distinct repo strings.
-                        if self.newest_repos.len() < 2 {
-                            self.newest_repos.insert(repo);
+                        // A best version always carries its
+                        // first repo; a second distinct repo
+                        // proves multi-source.
+                        if matches!(&self.newest_repo, Some(first) if *first != repo) {
+                            self.newest_multi_source = true;
                         }
                     }
                     Ordering::Less => {}
                 },
                 None => {
                     self.newest_best = Some(version);
-                    self.newest_repos.insert(repo);
+                    self.newest_repo = Some(repo);
                 }
             }
         } else if RELEASE_CLASSES.contains(&versionclass) {
@@ -553,7 +558,7 @@ impl ProjectAgg {
             return Some(Candidate {
                 collector: "repology",
                 version,
-                multi_source: self.newest_repos.len() >= 2,
+                multi_source: self.newest_multi_source,
             });
         }
         self.release_best.map(|version| Candidate {
@@ -1283,23 +1288,52 @@ mod tests {
 
     #[test]
     fn unescape_copy_fields() {
+        // Match the variant, not just the contents: `Cow`
+        // equality compares contents, so `assert_eq!` against
+        // `Cow::Borrowed` would pass for an owned copy too and
+        // never pin the borrow.
         assert_eq!(unescape_copy_field("\\N"), None);
-        assert_eq!(
+        assert!(matches!(
             unescape_copy_field("a\\tb"),
-            Some(std::borrow::Cow::Owned("a\tb".to_string()))
-        );
-        assert_eq!(
+            Some(std::borrow::Cow::Owned(value)) if value == "a\tb"
+        ));
+        assert!(matches!(
             unescape_copy_field("a\\\\b"),
-            Some(std::borrow::Cow::Owned("a\\b".to_string()))
-        );
-        assert_eq!(
+            Some(std::borrow::Cow::Owned(value)) if value == "a\\b"
+        ));
+        assert!(matches!(
             unescape_copy_field("a\\nb"),
-            Some(std::borrow::Cow::Owned("a\nb".to_string()))
-        );
-        assert_eq!(
+            Some(std::borrow::Cow::Owned(value)) if value == "a\nb"
+        ));
+        assert!(matches!(
             unescape_copy_field("plain"),
             Some(std::borrow::Cow::Borrowed("plain"))
-        );
+        ));
+    }
+
+    #[test]
+    fn newest_aggregation_needs_two_distinct_repos() {
+        let mut agg = ProjectAgg::default();
+        let add = |agg: &mut ProjectAgg, repo: &str, version: &str| {
+            agg.add(repo.to_string(), version.to_string(), VERSIONCLASS_NEWEST);
+        };
+        add(&mut agg, "fedora", "2.0");
+        // The same repo again is one source, however often it
+        // reports the best version.
+        add(&mut agg, "fedora", "2.0");
+        assert!(!agg.newest_multi_source);
+        add(&mut agg, "debian", "2.0");
+        assert!(agg.newest_multi_source);
+        // A greater version resets the proof to its one repo;
+        // a lesser version changes nothing.
+        add(&mut agg, "arch", "2.1");
+        assert!(!agg.newest_multi_source);
+        add(&mut agg, "debian", "2.0");
+        assert!(!agg.newest_multi_source);
+        add(&mut agg, "fedora", "2.1");
+        let candidate = agg.candidate().unwrap();
+        assert_eq!(candidate.version, "2.1");
+        assert!(candidate.multi_source);
     }
 
     #[test]
