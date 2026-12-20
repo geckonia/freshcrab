@@ -167,20 +167,21 @@ set `FRESHCRAB_UI_PASSWORD_HASH` (or
 `FRESHCRAB_UI_PASSWORD_HASH_FILE`, a file whose trimmed
 contents are the hash) in the UI environment;
 `FRESHCRAB_UI_USER` overrides the default username
-`freshcrab`. The browser signs in at `/login` (form, or HTTP
-Basic exchanged at `/login` / `/login/basic`) for a session
-cookie (HttpOnly, SameSite=Strict, 12 hours; `Secure` when
-the request carries `X-Forwarded-Proto: https`); per-request
-Basic also works for scripts. On guarded routes a live
-session takes precedence over any `Authorization`
-header riding along (cached browser Basic may be
-stale): the header is ignored while the session lives
-and the session CSRF rules still decide mutations. The
-sign-in POSTs are the exception: they verify the
-credential they present (form password or Basic
-exchange) even beside a live session, rotating it. The
-sign-in form itself expires after 30 minutes (a UI restart invalidates it
-too); submitting a stale form says the form has expired,
+`freshcrab`. The browser signs in at `/login` (form, or the
+browser Basic prompt via `/login/basic`, exchanged by POST)
+for a session cookie (HttpOnly, SameSite=Strict, 12 hours;
+`Secure` when the request carries `X-Forwarded-Proto:
+https`); per-request Basic also works for scripts. On
+guarded routes a live session takes precedence over any
+`Authorization` header riding along (cached browser
+Basic may be stale): the header is ignored while the
+session lives and the session CSRF rules still decide
+mutations. The sign-in POSTs are the exception: they
+verify the credential they present (form password or
+Basic exchange) even beside a live session, rotating
+it. The sign-in form itself expires after 30 minutes (a
+UI restart invalidates it too); submitting a stale form
+says the form has expired,
 with a fresh form to retry from, rather than reporting
 invalid credentials. Login failures are rate-limited per
 peer (5 in 15 minutes, locking 1 minute and doubling to
@@ -192,8 +193,10 @@ distributed guessing burst can lock correct sign-ins out
 from every peer until the global lock expires — live
 sessions keep working, and a successful sign-in clears
 only that peer's bucket, never the global one. With a
-password configured every route but `/login` requires
-sign-in from any peer, loopback included, so a same-host
+password configured every route but the
+sign-in routes themselves (`/login`, `/login/basic`, and
+the no-op unauthenticated `POST /logout`) requires sign-in
+from any peer, loopback included, so a same-host
 reverse proxy cannot bypass it — terminate TLS in that
 proxy and have it set (overwrite) `X-Forwarded-Proto`, or
 the password and session cookie cross the network in clear.
