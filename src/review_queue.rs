@@ -301,7 +301,6 @@ use geectl::pull_request::{
     ReviewComment, ReviewOpinion,
 };
 use geectl::validators::{EffectivePackage, ValidationCtx, ValidatorRegistry, target_kind_for};
-use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -2357,7 +2356,7 @@ const MAX_VALIDATOR_CONTENT_BYTES: u64 = 16 * 1_048_576;
 /// Refuse a validator content read the listing already sizes
 /// over the cap: the pre-check, so an oversized file is never
 /// read at all. `None` carries no size to check, so the read
-/// fails closed like `read_legacy_follow_up_file`: a size the
+/// fails closed: a size the
 /// listing does not carry cannot prove the file fits the cap,
 /// and the read would materialize the whole file before the
 /// post-check in `read_validator_content` bounds the text.
@@ -2509,8 +2508,10 @@ fn check_validator_content_count(
 /// listing pre-check, and the bounded read the
 /// materialize-then-check post-check in
 /// `read_validator_content` cannot give (the
-/// `PullRequestSource` read has no ranged form, and geectl
-/// 0.3.3 has no bounded byte read). Over the budget the run
+/// `PullRequestSource` text read has no capped form; geectl's
+/// capped read returns raw bytes, and the `.changes`
+/// transcoding the text read applies is not a public decode).
+/// Over the budget the run
 /// fails closed to unknown, like an oversized file.
 fn charge_validator_content_bytes(
     content_bytes: &mut u64,
@@ -17240,31 +17241,14 @@ fn parse_approval_timestamp(value: &str) -> Option<i64> {
 const APPROVAL_CLOCK_SKEW_SECS: i64 = 300;
 
 /// The largest single file the follow-up write reads: a
-/// `.changes` file is small text, and an unbounded `cat_bytes`
-/// would let a hostile submission exhaust memory on the read.
-/// Enforced twice: the source listing at the resolved revision
-/// is checked before any byte is read
-/// (`check_follow_up_file_sizes`), and the read itself is
-/// bounded to this cap plus one byte (`read_follow_up_file`),
-/// so an unlisted or unsized file never materializes whole —
-/// the listing is a pre-check, the bounded read is the
-/// enforcement, and the post-read check
-/// (`check_follow_up_file_size`) stays as the authority for a
-/// server that ignores the range.
+/// `.changes` file is small text, and an unbounded read would
+/// let a hostile submission exhaust memory. Enforced twice:
+/// the source listing at the resolved revision is checked
+/// before any byte is read (`check_follow_up_file_sizes`), and
+/// the read itself is bounded to this cap
+/// (`read_follow_up_file`) — the listing is a pre-check, the
+/// bounded read is the enforcement.
 const MAX_FOLLOW_UP_FILE_BYTES: usize = 1_048_576;
-
-/// Bytes percent-encoding encodes in an OBS path segment:
-/// everything non-alphanumeric except `-_.~:` — geectl's
-/// path-segment set, so the bounded read builds the same public
-/// source URL `cat_bytes` builds (`:` is the OBS project
-/// separator; `+` is encoded, unlike freshcrab's own
-/// `encode_path`, which passes it through).
-const OBS_PATH_SEGMENT_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
-    .remove(b'-')
-    .remove(b'_')
-    .remove(b'.')
-    .remove(b'~')
-    .remove(b':');
 
 /// The non-self approvals in `review`: approved reviews whose
 /// reviewer is not the asked reviewer (the acting identity's own
@@ -18714,11 +18698,9 @@ fn check_follow_up_file_sizes(
     Ok(())
 }
 
-/// Refuse a follow-up file over the size cap: the backstop for a
-/// server that ignores the range the bounded read sends — a
-/// `.changes` file is small text, and a body over the cap is
-/// refused before any byte is written. Deterministic for the
-/// record at this revision, so `Validation`.
+/// Refuse a follow-up file over the size cap before any byte
+/// is written: a `.changes` file is small text. Deterministic
+/// for the record at this revision, so `Validation`.
 fn check_follow_up_file_size(file: &str, bytes: &[u8]) -> Result<(), FollowUpWriteError> {
     if bytes.len() > MAX_FOLLOW_UP_FILE_BYTES {
         return Err(FollowUpWriteError::Validation(format!(
@@ -18729,123 +18711,40 @@ fn check_follow_up_file_size(file: &str, bytes: &[u8]) -> Result<(), FollowUpWri
     Ok(())
 }
 
-/// Percent-encode a value interpolated into an OBS URL path
-/// segment, with geectl's path-segment set (see
-/// `OBS_PATH_SEGMENT_ENCODE_SET`): the bounded read builds the
-/// same public source URL `cat_bytes` builds, so the encoding
-/// must match — freshcrab's own `encode_path` passes `+`
-/// through, which would address the same resource under a
-/// different URL string.
-fn encode_obs_path_segment(value: &str) -> String {
-    utf8_percent_encode(value, OBS_PATH_SEGMENT_ENCODE_SET).to_string()
-}
-
 /// Read one follow-up file from the source package at `rev`,
-/// bounding the read to the size cap plus one byte: the request
-/// carries `Range: bytes=0-<cap>` (an inclusive end, so at most
-/// cap + 1 bytes cross the wire), and the caller still refuses a
-/// body over the cap (`check_follow_up_file_size`) before any
-/// byte is written. Geectl 0.3.3 has no bounded byte read —
-/// `cat_bytes` reads whole, capped only by the transport's
-/// 100 MiB — so the bound lives here, on the only read the
-/// follow-up makes. OBS honors Range on the public source route
-/// (a ranged read answers 206 with a content-range, verified
-/// live); a server that ignored Range would still get its
-/// oversized body refused before the write, only after
-/// materializing it — the listing pre-check already refuses
-/// every oversized file the listing sizes.
-///
-/// A body that is not valid UTF-8 takes the legacy fallback
-/// (`read_legacy_follow_up_file`): the header read is strict
-/// UTF-8, but a `.changes` file need not be — the commit
-/// normalizes legacy bytes downstream (a Latin-1 entry and its
-/// UTF-8 twin read as the same entry), so refusing one here
-/// would break a write an unbounded read lands. Failures
-/// other than the UTF-8 refusal are `Commit` (the server, not
-/// the record, is at fault).
+/// bounded to the size cap through geectl's capped byte read:
+/// a file over the cap refuses with `ContentTooLarge`, mapped
+/// to `Validation` (deterministic for the record at this
+/// revision); any other failure is `Commit` (the server, not
+/// the record, is at fault). Raw bytes, so a legacy-encoded
+/// `.changes` file reads without a fallback path — the commit
+/// normalizes legacy bytes downstream.
 fn read_follow_up_file(
-    http: &dyn geectl::http::HttpClient,
-    client: &ObsClient,
-    instance_url: &str,
-    project: &str,
-    package: &str,
-    file: &str,
-    rev: &RevisionSpec,
-) -> Result<Vec<u8>, FollowUpWriteError> {
-    let url = format!(
-        "{}/public/source/{}/{}/{}?rev={}",
-        instance_url.trim_end_matches('/'),
-        encode_obs_path_segment(project),
-        encode_obs_path_segment(package),
-        encode_obs_path_segment(file),
-        crate::collectors::encode_query(&rev.to_string()),
-    );
-    let range = format!("bytes=0-{MAX_FOLLOW_UP_FILE_BYTES}");
-    match http.get_with_headers(&url, &[("Range", range.as_str())]) {
-        Ok(text) => Ok(text.into_bytes()),
-        Err(e) if is_utf8_error(&e) => {
-            read_legacy_follow_up_file(client, project, package, file, rev)
-        }
-        Err(e) => Err(FollowUpWriteError::Commit(format!(
-            "cannot read {file} from {project}/{package}: {e}"
-        ))),
-    }
-}
-
-/// Whether `e` is the transport's strict-UTF-8 refusal: geectl's
-/// header read fails a body that is not valid UTF-8 with a
-/// `ServerError` carrying "not valid UTF-8". Matching on kind
-/// plus that text, so a transport failure (any other kind or
-/// message) never takes the legacy fallback.
-fn is_utf8_error(e: &GeectlError) -> bool {
-    e.kind() == ErrorKind::ServerError && e.to_string().contains("not valid UTF-8")
-}
-
-/// Read a non-UTF-8 follow-up file as bytes, gated by the
-/// listing: the listing at the pinned revision carries the
-/// file's size, so a legacy-encoded file that fits the cap reads
-/// whole through `cat_bytes` exactly as before (the commit
-/// normalizes legacy bytes downstream); a file the listing
-/// omits, or one whose size it does not carry, is refused —
-/// its size cannot be proven, so the bounded read cannot take
-/// it. The size is exact for the pinned revision, so there is no
-/// check-then-act window between the listing and the read.
-/// Deterministic for the record at this revision, so
-/// `Validation` for the refusals; a listing failure is `Commit`.
-fn read_legacy_follow_up_file(
     client: &ObsClient,
     project: &str,
     package: &str,
     file: &str,
     rev: &RevisionSpec,
 ) -> Result<Vec<u8>, FollowUpWriteError> {
-    let listing = client
-        .list_files(project, package, Some(rev), false)
+    client
+        .cat_bytes_capped(
+            project,
+            package,
+            file,
+            Some(rev.clone()),
+            MAX_FOLLOW_UP_FILE_BYTES,
+        )
         .map_err(|e| {
-            FollowUpWriteError::Commit(format!(
-                "cannot list {project}/{package} to size the non-UTF-8 follow-up file {file:?}: {e}"
-            ))
-        })?;
-    let sized = listing
-        .entries
-        .iter()
-        .find(|e| e.name == *file)
-        .and_then(|e| e.size);
-    match sized {
-        Some(size) if size <= MAX_FOLLOW_UP_FILE_BYTES as u64 => client
-            .cat_bytes(project, package, file, Some(rev.clone()))
-            .map_err(|e| {
+            if e.kind() == ErrorKind::ContentTooLarge {
+                FollowUpWriteError::Validation(format!(
+                    "refusing {file:?} over the 1 MiB follow-up cap: {e}"
+                ))
+            } else {
                 FollowUpWriteError::Commit(format!(
                     "cannot read {file} from {project}/{package}: {e}"
                 ))
-            }),
-        Some(size) => Err(FollowUpWriteError::Validation(format!(
-            "refusing {file:?} over the 1 MiB follow-up cap ({size} bytes in the source listing)"
-        ))),
-        None => Err(FollowUpWriteError::Validation(format!(
-            "refusing non-UTF-8 {file:?}: the source listing carries no size for it, so the bounded read cannot prove it fits the 1 MiB follow-up cap"
-        ))),
-    }
+            }
+        })
 }
 
 /// Write the submission's trivial diff into the target package
@@ -18953,9 +18852,7 @@ fn follow_up_write_obs(
     })?;
     for file in files {
         let bytes = read_follow_up_file(
-            http,
             &client,
-            &instance.url,
             &inputs.source.0,
             &inputs.source.1,
             file,
@@ -47720,21 +47617,19 @@ mod tests {
     }
 
     #[test]
-    fn read_follow_up_file_is_bounded_by_the_range() {
-        // The read carries `Range: bytes=0-<cap>`, so a hostile
-        // file of cap + 100 bytes comes back as cap + 1 — the
-        // fake truncates to the range, modelling the server's
-        // 206 — and a small file comes back whole. The URL the
-        // helper builds is the one the fake has canned: a wrong
-        // encoding fails the lookup, not the assertion.
+    fn read_follow_up_file_is_bounded_by_the_cap() {
+        // The capped read refuses a file over the cap as
+        // `Validation`, and a small file comes back whole. The
+        // URL geectl builds is the one the fake has canned: a
+        // wrong route fails the lookup, not the assertion.
         let big = "x".repeat(MAX_FOLLOW_UP_FILE_BYTES + 100);
         let http = FakeHttpClient::new()
             .with(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.changes?rev=0123456789abcdef0123456789abcdef",
+                "https://api.opensuse.org/source/home:alice/foo/foo.changes?rev=0123456789abcdef0123456789abcdef",
                 &big,
             )
             .with(
-                "https://api.opensuse.org/public/source/home:alice/foo/small.changes?rev=0123456789abcdef0123456789abcdef",
+                "https://api.opensuse.org/source/home:alice/foo/small.changes?rev=0123456789abcdef0123456789abcdef",
                 "small",
             );
         let client = ObsClient::with_base_and_credentials(
@@ -47742,185 +47637,50 @@ mod tests {
             "https://api.opensuse.org",
             Credentials::Basic {
                 username: "freshcrab".to_string(),
-                password: "test".to_string(),
+                password: "secret".to_string(),
             },
         )
         .unwrap();
         let rev = RevisionSpec::parse("0123456789abcdef0123456789abcdef").unwrap();
-        let bytes = read_follow_up_file(
-            &http,
-            &client,
-            "https://api.opensuse.org",
-            "home:alice",
-            "foo",
-            "foo.changes",
-            &rev,
-        )
-        .unwrap();
-        assert_eq!(bytes.len(), MAX_FOLLOW_UP_FILE_BYTES + 1);
-        // The bound is the read; the post-read check is still the
-        // authority, so the capped body is refused before any write.
-        assert!(check_follow_up_file_size("foo.changes", &bytes).is_err());
-        let small = read_follow_up_file(
-            &http,
-            &client,
-            "https://api.opensuse.org",
-            "home:alice",
-            "foo",
-            "small.changes",
-            &rev,
-        )
-        .unwrap();
-        assert_eq!(small, b"small");
-    }
-
-    #[test]
-    fn read_follow_up_file_falls_back_to_bytes_for_legacy_encoding() {
-        // A non-UTF-8 body fails the header read, so the read
-        // falls back to the byte path — but only when the listing
-        // at the pinned revision proves the file fits the cap.
-        // The fake cannot hold non-UTF-8 bytes, so the file URL
-        // is marked invalid-UTF-8 (the header read fails) while
-        // the byte path still serves the canned body.
-        let http = FakeHttpClient::new()
-            .with(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.changes?rev=0123456789abcdef0123456789abcdef",
-                "legacy body",
-            )
-            .with_invalid_utf8(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.changes?rev=0123456789abcdef0123456789abcdef",
-            )
-            .with(
-                "https://api.opensuse.org/source/home:alice/foo?rev=0123456789abcdef0123456789abcdef",
-                "<directory srcmd5=\"0123456789abcdef0123456789abcdef\"><entry name=\"foo.changes\" size=\"100\"/></directory>",
-            )
-            .with(
-                "https://api.opensuse.org/source/home:alice/foo/foo.changes?rev=0123456789abcdef0123456789abcdef",
-                "legacy body",
-            );
-        let client = ObsClient::with_base_and_credentials(
-            &http,
-            "https://api.opensuse.org",
-            Credentials::Basic {
-                username: "freshcrab".to_string(),
-                password: "test".to_string(),
-            },
-        )
-        .unwrap();
-        let rev = RevisionSpec::parse("0123456789abcdef0123456789abcdef").unwrap();
-        let bytes = read_follow_up_file(
-            &http,
-            &client,
-            "https://api.opensuse.org",
-            "home:alice",
-            "foo",
-            "foo.changes",
-            &rev,
-        )
-        .unwrap();
-        assert_eq!(bytes, b"legacy body");
-    }
-
-    #[test]
-    fn read_follow_up_file_refuses_an_unlisted_legacy_file() {
-        // A non-UTF-8 file the listing omits cannot be proven to
-        // fit the cap, so the bounded read refuses it instead of
-        // reading it whole.
-        let http = FakeHttpClient::new()
-            .with(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.changes?rev=0123456789abcdef0123456789abcdef",
-                "legacy body",
-            )
-            .with_invalid_utf8(
-                "https://api.opensuse.org/public/source/home:alice/foo/foo.changes?rev=0123456789abcdef0123456789abcdef",
-            )
-            .with(
-                "https://api.opensuse.org/source/home:alice/foo?rev=0123456789abcdef0123456789abcdef",
-                "<directory srcmd5=\"0123456789abcdef0123456789abcdef\"><entry name=\"bar.changes\" size=\"100\"/></directory>",
-            );
-        let client = ObsClient::with_base_and_credentials(
-            &http,
-            "https://api.opensuse.org",
-            Credentials::Basic {
-                username: "freshcrab".to_string(),
-                password: "test".to_string(),
-            },
-        )
-        .unwrap();
-        let rev = RevisionSpec::parse("0123456789abcdef0123456789abcdef").unwrap();
-        let err = read_follow_up_file(
-            &http,
-            &client,
-            "https://api.opensuse.org",
-            "home:alice",
-            "foo",
-            "foo.changes",
-            &rev,
-        )
-        .unwrap_err();
-        assert!(
-            matches!(err, FollowUpWriteError::Validation(ref reason) if reason.contains("carries no size")),
-            "{err:?}"
-        );
-    }
-
-    #[test]
-    fn read_legacy_follow_up_file_refuses_an_oversized_listing_entry() {
-        // The listing already shows the file over the cap: the
-        // legacy fallback refuses without reading any byte.
-        let http = FakeHttpClient::new().with(
-            "https://api.opensuse.org/source/home:alice/foo?rev=0123456789abcdef0123456789abcdef",
-            "<directory srcmd5=\"0123456789abcdef0123456789abcdef\"><entry name=\"foo.changes\" size=\"1048577\"/></directory>",
-        );
-        let client = ObsClient::with_base_and_credentials(
-            &http,
-            "https://api.opensuse.org",
-            Credentials::Basic {
-                username: "freshcrab".to_string(),
-                password: "test".to_string(),
-            },
-        )
-        .unwrap();
-        let rev = RevisionSpec::parse("0123456789abcdef0123456789abcdef").unwrap();
-        let err = read_legacy_follow_up_file(&client, "home:alice", "foo", "foo.changes", &rev)
-            .unwrap_err();
+        let err =
+            read_follow_up_file(&client, "home:alice", "foo", "foo.changes", &rev).unwrap_err();
         assert!(
             matches!(err, FollowUpWriteError::Validation(ref reason) if reason.contains("over the 1 MiB follow-up cap")),
             "{err:?}"
         );
+        let small =
+            read_follow_up_file(&client, "home:alice", "foo", "small.changes", &rev).unwrap();
+        assert_eq!(small, b"small");
     }
 
     #[test]
-    fn is_utf8_error_pins_the_transports_refusal() {
-        // The detection matches geectl's strict-UTF-8 refusal
-        // (ServerError carrying "not valid UTF-8") and nothing
-        // else: another kind, or a ServerError with another
-        // message, never takes the legacy fallback.
-        assert!(is_utf8_error(&GeectlError::new(
-            ErrorKind::ServerError,
-            "response body is not valid UTF-8: invalid utf-8 sequence of 1 bytes from index 0"
-        )));
-        assert!(!is_utf8_error(&GeectlError::new(
-            ErrorKind::NetworkError,
-            "response body is not valid UTF-8: invalid utf-8 sequence of 1 bytes from index 0"
-        )));
-        assert!(!is_utf8_error(&GeectlError::new(
-            ErrorKind::ServerError,
-            "response status: 500"
-        )));
-    }
-
-    #[test]
-    fn encode_obs_path_segment_matches_geectl() {
-        // The bounded read builds the same public source URL
-        // `cat_bytes` builds: `:` passes through, `+` is
-        // encoded, `~` passes through, `/` is encoded.
-        assert_eq!(encode_obs_path_segment("home:alice"), "home:alice");
-        assert_eq!(encode_obs_path_segment("foo.changes"), "foo.changes");
-        assert_eq!(encode_obs_path_segment("a+b"), "a%2Bb");
-        assert_eq!(encode_obs_path_segment("a~b"), "a~b");
-        assert_eq!(encode_obs_path_segment("a/b"), "a%2Fb");
-        assert_eq!(encode_obs_path_segment("é.changes"), "%C3%A9.changes");
+    fn read_follow_up_file_reads_legacy_bytes_without_a_listing() {
+        // Raw bytes: a non-UTF-8 body reads whole through the
+        // capped byte path, with no listing size proof needed —
+        // the cap bounds the read itself. The fake cannot hold
+        // non-UTF-8 bytes, so the file URL is marked
+        // invalid-UTF-8 (a text read would fail) while the byte
+        // path still serves the canned body.
+        let http = FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/source/home:alice/foo/foo.changes?rev=0123456789abcdef0123456789abcdef",
+                "legacy body",
+            )
+            .with_invalid_utf8(
+                "https://api.opensuse.org/source/home:alice/foo/foo.changes?rev=0123456789abcdef0123456789abcdef",
+            );
+        let client = ObsClient::with_base_and_credentials(
+            &http,
+            "https://api.opensuse.org",
+            Credentials::Basic {
+                username: "freshcrab".to_string(),
+                password: "secret".to_string(),
+            },
+        )
+        .unwrap();
+        let rev = RevisionSpec::parse("0123456789abcdef0123456789abcdef").unwrap();
+        let bytes = read_follow_up_file(&client, "home:alice", "foo", "foo.changes", &rev).unwrap();
+        assert_eq!(bytes, b"legacy body");
     }
 
     #[test]
