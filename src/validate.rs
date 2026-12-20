@@ -39,7 +39,8 @@ pub fn is_email_like(value: &str) -> bool {
 /// digits, `-`, `_` or `.` and never all dots. This is the same
 /// grammar the GitHub releases checker validates before
 /// interpolating the repo into its request URL (a `?` or a second
-/// `/` in a segment would rewrite the request), so a value that
+/// `/` in a segment would rewrite the request; a segment
+/// with no alphanumeric character names nothing), so a value that
 /// passes here is one the checker accepts — config load and the
 /// checker never disagree. (The GitHub repos rule.)
 pub fn is_owner_repo(value: &str) -> bool {
@@ -49,7 +50,7 @@ pub fn is_owner_repo(value: &str) -> bool {
         return false;
     };
     [owner, repo].iter().all(|segment| {
-        !segment.chars().all(|ch| ch == '.')
+        segment.chars().any(|ch| ch.is_ascii_alphanumeric())
             && segment
                 .chars()
                 .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.')
@@ -58,7 +59,8 @@ pub fn is_owner_repo(value: &str) -> bool {
 
 /// True when the value is a GitLab project path:
 /// `namespace/project`, subgroups included — at least two
-/// segments, each non-empty, never all dots, and only ASCII
+/// segments, each carrying an alphanumeric character and
+/// only ASCII
 /// letters, digits, `-`, `_` or `.`. This is the same grammar
 /// the GitLab tags checker validates before interpolating the
 /// project into its request URL, so a project the Source0
@@ -69,8 +71,7 @@ pub fn is_gitlab_project(value: &str) -> bool {
         return false;
     };
     value.split('/').all(|segment| {
-        !segment.is_empty()
-            && !segment.chars().all(|ch| ch == '.')
+        segment.chars().any(|ch| ch.is_ascii_alphanumeric())
             && segment
                 .chars()
                 .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.')
@@ -160,6 +161,8 @@ mod tests {
         assert!(!is_owner_repo("owner/repo!"));
         assert!(!is_owner_repo("owner/repo#frag"));
         assert!(!is_owner_repo("owner:foo/repo"));
+        assert!(!is_owner_repo("-/repo"));
+        assert!(!is_owner_repo("owner/-"));
     }
 
     #[test]
@@ -173,6 +176,8 @@ mod tests {
         assert!(!is_gitlab_project("group//project"));
         assert!(!is_gitlab_project("group/../project"));
         assert!(!is_gitlab_project("group/project!"));
+        assert!(!is_gitlab_project("-/project"));
+        assert!(!is_gitlab_project("group/-"));
         assert!(!is_gitlab_project(""));
     }
 

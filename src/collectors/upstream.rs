@@ -1578,4 +1578,57 @@ mod tests {
         assert_eq!(checker.newer_by_date("foo", "2.0", "1.9").unwrap(), None);
         assert_eq!(http.gets().len(), 1);
     }
+
+    #[test]
+    fn github_date_scan_extends_the_confirmation_cache() {
+        // Confirmation matches on a full first page and stops;
+        // the date scan needs the current version on page 2, so
+        // it extends the cache by exactly that page.
+        let mut rows: Vec<String> = (0..99)
+            .map(|i| format!(r#"{{"tag_name": "v9.{i}.0"}}"#))
+            .collect();
+        rows.push(r#"{"tag_name": "v2.0", "published_at": "2009-01-15T00:00:00Z"}"#.to_string());
+        let page1 = format!("[{}]", rows.join(","));
+        let http = FakeHttpClient::new()
+            .with(&github_page_url(1), &page1)
+            .with(
+                &github_page_url(2),
+                r#"[{"tag_name": "v1.9", "published_at": "2021-06-01T00:00:00Z"}]"#,
+            );
+        let checker = GithubReleasesChecker::new(&http, "owner/foo");
+        assert!(checker.confirm("foo", "2.0").unwrap());
+        assert_eq!(http.gets().len(), 1);
+        assert_eq!(
+            checker.newer_by_date("foo", "2.0", "1.9").unwrap(),
+            Some(false)
+        );
+        assert_eq!(http.gets().len(), 2);
+        assert!(http.gets().len() <= MAX_UPSTREAM_PAGES as usize);
+    }
+
+    #[test]
+    fn gitlab_date_scan_extends_the_confirmation_cache() {
+        let mut rows: Vec<String> = (0..99)
+            .map(|i| format!(r#"{{"name": "v9.{i}.0"}}"#))
+            .collect();
+        rows.push(
+            r#"{"name": "v2.0", "commit": {"committed_date": "2009-01-15T00:00:00Z"}}"#.to_string(),
+        );
+        let page1 = format!("[{}]", rows.join(","));
+        let http = FakeHttpClient::new()
+            .with(&gitlab_page_url(1), &page1)
+            .with(
+                &gitlab_page_url(2),
+                r#"[{"name": "v1.9", "commit": {"committed_date": "2021-06-01T00:00:00Z"}}]"#,
+            );
+        let checker = GitlabTagsChecker::new(&http, "gitlab.com", "group/foo");
+        assert!(checker.confirm("foo", "2.0").unwrap());
+        assert_eq!(http.gets().len(), 1);
+        assert_eq!(
+            checker.newer_by_date("foo", "2.0", "1.9").unwrap(),
+            Some(false)
+        );
+        assert_eq!(http.gets().len(), 2);
+        assert!(http.gets().len() <= MAX_UPSTREAM_PAGES as usize);
+    }
 }
