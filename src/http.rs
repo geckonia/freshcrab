@@ -634,6 +634,7 @@ fn rate_limit_body_signal(body: &str) -> bool {
 /// fake's geectl domain never reads it: geectl's transport
 /// maps a 403 as an auth failure, so the rule must not leak
 /// there.
+#[cfg(any(test, feature = "test-support"))]
 fn credentialed_403_is_rate_limited<'a>(
     headers: impl Iterator<Item = (&'a str, Option<&'a str>)>,
     body: &str,
