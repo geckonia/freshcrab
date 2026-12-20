@@ -29,7 +29,30 @@ struct PypiResponse {
 
 #[derive(Debug, Deserialize)]
 struct PypiInfo {
+    name: String,
     version: String,
+}
+
+/// PEP 503 name normalization: lowercase, runs of `-`, `_` and `.`
+/// collapse to one `-`.
+fn normalize_pypi_name(name: &str) -> String {
+    let mut normalized = String::with_capacity(name.len());
+    let mut separator = false;
+    for ch in name.chars() {
+        if matches!(ch, '-' | '_' | '.') {
+            separator = true;
+        } else {
+            if separator {
+                normalized.push('-');
+            }
+            separator = false;
+            normalized.extend(ch.to_lowercase());
+        }
+    }
+    if separator {
+        normalized.push('-');
+    }
+    normalized
 }
 
 #[derive(Debug, Deserialize)]
@@ -94,9 +117,15 @@ where
 /// so a stable version returns via the early return.) An empty
 /// `info.version` with no releases stays a genuine miss, and a
 /// usable stable version needs no releases map.
-pub fn parse_pypi_response(body: &str) -> Result<VersionOutcome, HttpError> {
+pub fn parse_pypi_response(body: &str, package: &str) -> Result<VersionOutcome, HttpError> {
     let response: PypiResponse = serde_json::from_str(body)
         .map_err(|e| HttpError::Other(format!("invalid PyPI response: {e}")))?;
+    if normalize_pypi_name(&response.info.name) != normalize_pypi_name(package) {
+        return Err(HttpError::Other(format!(
+            "invalid PyPI response: name {} does not match {package}",
+            response.info.name
+        )));
+    }
     // A release is fully yanked when every file in it is yanked; a
     // yanked release is not consumable, so it is never a candidate.
     // A version absent from `releases` is not known-yanked.
@@ -214,7 +243,7 @@ impl<'a> Collector for PypiCollector<'a> {
         // `collect_outcomes`). A 200 with no stable version is not
         // a 404: the parse returns `NoStable` for that.
         match self.http.get(&url) {
-            Ok(body) => parse_pypi_response(&body),
+            Ok(body) => parse_pypi_response(&body, package),
             Err(e) if e.is_not_found() => Ok(VersionOutcome::NotFound),
             Err(e) => Err(e),
         }
@@ -228,7 +257,10 @@ mod tests {
     #[test]
     fn version_extracted() {
         let body = r#"{"info": {"name": "requests", "version": "2.32.3"}}"#;
-        let candidate = parse_pypi_response(body).unwrap().candidate().unwrap();
+        let candidate = parse_pypi_response(body, "requests")
+            .unwrap()
+            .candidate()
+            .unwrap();
         assert_eq!(candidate.version, "2.32.3");
         assert_eq!(candidate.collector, "pypi");
     }
@@ -242,7 +274,10 @@ mod tests {
                 "2.0rc1": [{"upload_time_iso_8601": "2024-06-01T00:00:00Z"}]
             }
         }"#;
-        let candidate = parse_pypi_response(body).unwrap().candidate().unwrap();
+        let candidate = parse_pypi_response(body, "requests")
+            .unwrap()
+            .candidate()
+            .unwrap();
         assert_eq!(candidate.version, "1.9");
     }
 
@@ -257,7 +292,10 @@ mod tests {
                 "2.0rc1": [{"upload_time_iso_8601": "2024-06-01T00:00:00Z"}]
             }
         }"#;
-        assert_eq!(parse_pypi_response(body).unwrap(), VersionOutcome::NoStable);
+        assert_eq!(
+            parse_pypi_response(body, "requests").unwrap(),
+            VersionOutcome::NoStable
+        );
     }
 
     #[test]
@@ -271,7 +309,10 @@ mod tests {
                 "2.0rc1": [{"upload_time_iso_8601": "2024-06-01T00:00:00Z"}]
             }
         }"#;
-        assert_eq!(parse_pypi_response(body).unwrap(), VersionOutcome::NoStable);
+        assert_eq!(
+            parse_pypi_response(body, "requests").unwrap(),
+            VersionOutcome::NoStable
+        );
     }
 
     #[test]
@@ -286,7 +327,10 @@ mod tests {
                 "11.0.0rc1": [{"upload_time_iso_8601": "2024-06-01T00:00:00Z"}]
             }
         }"#;
-        let candidate = parse_pypi_response(body).unwrap().candidate().unwrap();
+        let candidate = parse_pypi_response(body, "requests")
+            .unwrap()
+            .candidate()
+            .unwrap();
         assert_eq!(candidate.version, "10.0.0");
     }
 
@@ -306,7 +350,10 @@ mod tests {
                 "2.0rc1": [{"upload_time_iso_8601": "2024-06-01T00:00:00Z"}]
             }
         }"#;
-        let candidate = parse_pypi_response(body).unwrap().candidate().unwrap();
+        let candidate = parse_pypi_response(body, "requests")
+            .unwrap()
+            .candidate()
+            .unwrap();
         assert_eq!(candidate.version, "1.9");
     }
 
@@ -321,7 +368,10 @@ mod tests {
                 "2.0.0": [{"upload_time_iso_8601": "2024-06-01T00:00:00Z", "yanked": "withdrawn"}]
             }
         }"#;
-        let candidate = parse_pypi_response(body).unwrap().candidate().unwrap();
+        let candidate = parse_pypi_response(body, "requests")
+            .unwrap()
+            .candidate()
+            .unwrap();
         assert_eq!(candidate.version, "1.9.0");
     }
 
@@ -340,33 +390,39 @@ mod tests {
                 "2.0rc1": [{"upload_time_iso_8601": "2024-06-01T00:00:00Z"}]
             }
         }"#;
-        let candidate = parse_pypi_response(body).unwrap().candidate().unwrap();
+        let candidate = parse_pypi_response(body, "requests")
+            .unwrap()
+            .candidate()
+            .unwrap();
         assert_eq!(candidate.version, "2.0");
     }
 
     #[test]
     fn empty_version_is_none() {
         let body = r#"{"info": {"name": "requests", "version": ""}}"#;
-        assert_eq!(parse_pypi_response(body).unwrap(), VersionOutcome::NotFound);
+        assert_eq!(
+            parse_pypi_response(body, "requests").unwrap(),
+            VersionOutcome::NotFound
+        );
     }
 
     #[test]
     fn invalid_json_is_err() {
-        assert!(parse_pypi_response("not json").is_err());
+        assert!(parse_pypi_response("not json", "requests").is_err());
     }
 
     #[test]
     fn missing_releases_with_prerelease_version_is_err() {
         // A version with nothing to fall back to is structurally
         // incomplete, not a miss: the watcher must read pypi Lost.
-        let body = r#"{"info": {"version": "2.0rc1"}}"#;
-        assert!(parse_pypi_response(body).is_err());
+        let body = r#"{"info": {"name": "requests", "version": "2.0rc1"}}"#;
+        assert!(parse_pypi_response(body, "requests").is_err());
     }
 
     #[test]
     fn empty_releases_with_prerelease_version_is_err() {
-        let body = r#"{"info": {"version": "2.0rc1"}, "releases": {}}"#;
-        assert!(parse_pypi_response(body).is_err());
+        let body = r#"{"info": {"name": "requests", "version": "2.0rc1"}, "releases": {}}"#;
+        assert!(parse_pypi_response(body, "requests").is_err());
     }
 
     #[test]
@@ -374,13 +430,16 @@ mod tests {
         // The documented genuine miss: an empty version with no
         // stable release stays `NotFound`, it does not read Lost —
         // and it does not read `NoStable` either, nothing answered.
-        let body = r#"{"info": {"version": ""}, "releases": {}}"#;
-        assert_eq!(parse_pypi_response(body).unwrap(), VersionOutcome::NotFound);
+        let body = r#"{"info": {"name": "requests", "version": ""}, "releases": {}}"#;
+        assert_eq!(
+            parse_pypi_response(body, "requests").unwrap(),
+            VersionOutcome::NotFound
+        );
     }
 
     #[test]
     fn proxy_error_object_is_err() {
-        assert!(parse_pypi_response(r#"{"error": "proxy failure"}"#).is_err());
+        assert!(parse_pypi_response(r#"{"error": "proxy failure"}"#, "requests").is_err());
     }
 
     #[test]
@@ -393,7 +452,10 @@ mod tests {
                 "1.0-1": [{"upload_time_iso_8601": "2024-06-01T00:00:00Z"}]
             }
         }"#;
-        let candidate = parse_pypi_response(body).unwrap().candidate().unwrap();
+        let candidate = parse_pypi_response(body, "requests")
+            .unwrap()
+            .candidate()
+            .unwrap();
         assert_eq!(candidate.version, "1.0-1");
     }
 
@@ -407,7 +469,7 @@ mod tests {
                 "1.0.0": [{"upload_time_iso_8601": "2024-01-15T10:30:00Z"}]
             }
         }"#;
-        assert!(parse_pypi_response(body).is_err());
+        assert!(parse_pypi_response(body, "requests").is_err());
     }
 
     #[test]
@@ -418,7 +480,7 @@ mod tests {
             "info": {"name": "requests", "version": "1.0.0"},
             "releases": {"1.0.0": []}
         }"#;
-        assert!(parse_pypi_response(body).is_err());
+        assert!(parse_pypi_response(body, "requests").is_err());
     }
 
     #[test]
@@ -431,7 +493,35 @@ mod tests {
                 "2.0rc1": [{"upload_time_iso_8601": "2024-06-01T00:00:00Z"}]
             }
         }"#;
-        let candidate = parse_pypi_response(body).unwrap().candidate().unwrap();
+        let candidate = parse_pypi_response(body, "requests")
+            .unwrap()
+            .candidate()
+            .unwrap();
         assert_eq!(candidate.version, "1.9");
+    }
+
+    #[test]
+    fn wrong_project_name_is_err() {
+        use crate::http::FakeHttpClient;
+        let http = FakeHttpClient::new().with(
+            "https://pypi.org/pypi/foo/json",
+            r#"{"info": {"name": "bar", "version": "9.9.9"}, "releases": {"9.9.9": [{"upload_time_iso_8601": "2024-01-15T10:30:00Z"}]}}"#,
+        );
+        assert!(PypiCollector::new(&http).latest_version("foo").is_err());
+    }
+
+    #[test]
+    fn pep503_name_spelling_matches() {
+        let body = r#"{"info": {"name": "Foo_Bar", "version": "1.0"}, "releases": {"1.0": [{"upload_time_iso_8601": "2024-01-15T10:30:00Z"}]}}"#;
+        assert_eq!(
+            parse_pypi_response(body, "foo-bar")
+                .unwrap()
+                .candidate()
+                .unwrap()
+                .version,
+            "1.0"
+        );
+        let edge = r#"{"info": {"name": "-foo-bar", "version": "1.0"}, "releases": {"1.0": [{"upload_time_iso_8601": "2024-01-15T10:30:00Z"}]}}"#;
+        assert!(parse_pypi_response(edge, "foo-bar").is_err());
     }
 }

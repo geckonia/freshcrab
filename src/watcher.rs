@@ -1496,10 +1496,10 @@ mod tests {
                             r#"[{"repo":"a","version":"2","status":"newest"},{"repo":"b","version":"2","status":"newest"}]"#
                         } else if url.contains("release-monitoring.org") {
                             assert!(url.ends_with(name));
-                            r#"{"items":[{"version":"3"}]}"#
+                            &format!(r#"{{"items":[{{"name":"{name}","version":"3"}}]}}"#)
                         } else if url == "https://pypi.org/pypi/foo/json" {
                             assert_eq!(name, "python-foo");
-                            r#"{"info":{"version":"3"}}"#
+                            r#"{"info":{"name":"foo","version":"3"}}"#
                         } else {
                             assert!(url.contains("distrowatch.com"));
                             assert_eq!(name, "python-foo");
@@ -1659,7 +1659,7 @@ mod tests {
                     } else if url.contains("release-monitoring.org") {
                         r#"{"items":[]}"#
                     } else if url == "https://registry.npmjs.org/foo" {
-                        r#"{"dist-tags": {"latest": "2.0.0"}, "versions": {"2.0.0": {}}, "time": {"2.0.0": "2024-01-15T10:30:00Z"}}"#
+                        r#"{"name": "foo", "dist-tags": {"latest": "2.0.0"}, "versions": {"2.0.0": {}}, "time": {"2.0.0": "2024-01-15T10:30:00Z"}}"#
                     } else {
                         assert!(url.contains("distrowatch.com"));
                         "<table><tr><td>bar</td><td>1.0</td></tr></table>"
@@ -1743,7 +1743,7 @@ mod tests {
                     } else if url == "https://registry.npmjs.org/foo" {
                         // Prerelease-only packument: the package exists
                         // on npm, but there is no stable release.
-                        r#"{"dist-tags": {"latest": "3.0.0-beta.1"}, "versions": {"3.0.0-beta.1": {}}, "time": {"3.0.0-beta.1": "2024-06-01T00:00:00Z"}}"#
+                        r#"{"name": "foo", "dist-tags": {"latest": "3.0.0-beta.1"}, "versions": {"3.0.0-beta.1": {}}, "time": {"3.0.0-beta.1": "2024-06-01T00:00:00Z"}}"#
                     } else {
                         assert!(url.contains("distrowatch.com"));
                         "<table><tr><td>bar</td><td>1.0</td></tr></table>"
@@ -1827,7 +1827,7 @@ mod tests {
             )
             .with(
                 "https://registry.npmjs.org/foo",
-                r#"{"dist-tags": {"latest": "3.0.0-beta.1"}, "versions": {"3.0.0-beta.1": {}}, "time": {"3.0.0-beta.1": "2024-06-01T00:00:00Z"}}"#,
+                r#"{"name": "foo", "dist-tags": {"latest": "3.0.0-beta.1"}, "versions": {"3.0.0-beta.1": {}}, "time": {"3.0.0-beta.1": "2024-06-01T00:00:00Z"}}"#,
             )
             .with(
                 "https://distrowatch.com/table.php?distribution=opensuse",
@@ -1982,7 +1982,7 @@ mod tests {
                     } else if url.contains("release-monitoring.org") {
                         r#"{"items":[]}"#
                     } else if url == "https://crates.io/api/v1/crates/foo" {
-                        r#"{"crate": {"max_stable_version": "3.0.0-beta.1"}, "versions": [{"num": "3.0.0-beta.1", "yanked": false, "created_at": "2024-06-01T00:00:00Z"}]}"#
+                        r#"{"crate": {"name": "foo", "max_stable_version": "3.0.0-beta.1"}, "versions": [{"num": "3.0.0-beta.1", "yanked": false, "created_at": "2024-06-01T00:00:00Z"}]}"#
                     } else {
                         assert!(url.contains("distrowatch.com"));
                         "<table><tr><td>bar</td><td>1.0</td></tr></table>"
@@ -2065,7 +2065,7 @@ mod tests {
                     } else if url.contains("release-monitoring.org") {
                         r#"{"items":[]}"#
                     } else if url == "https://crates.io/api/v1/crates/foo" {
-                        r#"{"crate": {"max_stable_version": "2.0.0"}, "versions": [{"num": "1.0.0", "yanked": false, "created_at": "2022-01-01T00:00:00Z"}, {"num": "2.0.0", "yanked": false, "created_at": "2024-01-15T10:30:00Z"}]}"#
+                        r#"{"crate": {"name": "foo", "max_stable_version": "2.0.0"}, "versions": [{"num": "1.0.0", "yanked": false, "created_at": "2022-01-01T00:00:00Z"}, {"num": "2.0.0", "yanked": false, "created_at": "2024-01-15T10:30:00Z"}]}"#
                     } else {
                         assert!(url.contains("distrowatch.com"));
                         "<table><tr><td>bar</td><td>1.0</td></tr></table>"
@@ -3212,7 +3212,7 @@ mod tests {
         // other collectors still corroborate it.
         let http = sweep_http(&[("python3-requests", "1.9", "2.0")]).with(
             "https://pypi.org/pypi/requests/json",
-            r#"{"info": {"version": "2.0"}}"#,
+            r#"{"info": {"name": "requests", "version": "2.0"}}"#,
         );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
         let watcher = watcher_with_http(http, live());
@@ -3234,7 +3234,7 @@ mod tests {
         // noted, never silent.
         let http = sweep_http(&[("python3-requests", "1.9", "2.1")]).with(
             "https://pypi.org/pypi/requests/json",
-            r#"{"info": {"version": "2.0"}}"#,
+            r#"{"info": {"name": "requests", "version": "2.0"}}"#,
         );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
         let watcher = watcher_with_http(http, live());
@@ -3261,7 +3261,7 @@ mod tests {
         // claim the corroborator was ignored.
         let http = sweep_http(&[("python3-requests", "1.9", "2.0")]).with(
             "https://pypi.org/pypi/requests/json",
-            r#"{"info": {"version": "2.0"}}"#,
+            r#"{"info": {"name": "requests", "version": "2.0"}}"#,
         );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
         let watcher = watcher_with_http(http, live());
@@ -3285,7 +3285,7 @@ mod tests {
         let http = sweep_http(&[("python3-requests", "1.9", "2.0")])
             .with(
                 "https://pypi.org/pypi/requests/json",
-                r#"{"info": {"version": "2.0"}}"#,
+                r#"{"info": {"name": "requests", "version": "2.0"}}"#,
             )
             .with(
                 "https://release-monitoring.org/api/v2/projects/?name=python3-requests",
@@ -3807,7 +3807,7 @@ mod tests {
             )
             .with(
                 "https://crates.io/api/v1/crates/foo",
-                r#"{"crate": {"max_stable_version": "2.0.0"}}"#,
+                r#"{"crate": {"name": "foo", "max_stable_version": "2.0.0"}}"#,
             )
             .with(
                 "https://distrowatch.com/table.php?distribution=opensuse",
@@ -3849,7 +3849,7 @@ mod tests {
             )
             .with(
                 "https://pypi.org/pypi/foo/json",
-                r#"{"info": {"version": "2.0rc1"}}"#,
+                r#"{"info": {"name": "foo", "version": "2.0rc1"}}"#,
             )
             .with(
                 "https://distrowatch.com/table.php?distribution=opensuse",
@@ -3918,7 +3918,7 @@ mod tests {
             )
             .with(
                 "https://registry.npmjs.org/foo",
-                r#"{"dist-tags": {"latest": "2.0.0"}, "versions": {"2.0.0": {}}, "time": {"2.0.0": "2024-01-15T10:30:00Z"}}"#,
+                r#"{"name": "foo", "dist-tags": {"latest": "2.0.0"}, "versions": {"2.0.0": {}}, "time": {"2.0.0": "2024-01-15T10:30:00Z"}}"#,
             )
             .with(
                 "https://distrowatch.com/table.php?distribution=opensuse",
@@ -3951,7 +3951,7 @@ mod tests {
             )
             .with(
                 "https://registry.npmjs.org/@scope%2Fpkg",
-                r#"{"dist-tags": {"latest": "2.0.0"}, "versions": {"2.0.0": {}}, "time": {"2.0.0": "2024-01-15T10:30:00Z"}}"#,
+                r#"{"name": "@scope/pkg", "dist-tags": {"latest": "2.0.0"}, "versions": {"2.0.0": {}}, "time": {"2.0.0": "2024-01-15T10:30:00Z"}}"#,
             )
             .with(
                 "https://distrowatch.com/table.php?distribution=opensuse",
@@ -3984,7 +3984,7 @@ mod tests {
             )
             .with(
                 "https://registry.npmjs.org/@scope%2Fpkg",
-                r#"{"dist-tags": {"latest": "2.0.0"}, "versions": {"2.0.0": {}}, "time": {"2.0.0": "2024-01-15T10:30:00Z"}}"#,
+                r#"{"name": "@scope/pkg", "dist-tags": {"latest": "2.0.0"}, "versions": {"2.0.0": {}}, "time": {"2.0.0": "2024-01-15T10:30:00Z"}}"#,
             )
             .with(
                 "https://distrowatch.com/table.php?distribution=opensuse",
@@ -4014,7 +4014,7 @@ mod tests {
             )
             .with(
                 "https://crates.io/api/v1/crates/foo",
-                r#"{"crate": {"max_stable_version": "2.0.0"}, "versions": [{"num": "1.0.0", "yanked": false, "created_at": "2022-01-01T00:00:00Z"}, {"num": "2.0.0", "yanked": false, "created_at": "2024-01-15T10:30:00Z"}]}"#,
+                r#"{"crate": {"name": "foo", "max_stable_version": "2.0.0"}, "versions": [{"num": "1.0.0", "yanked": false, "created_at": "2022-01-01T00:00:00Z"}, {"num": "2.0.0", "yanked": false, "created_at": "2024-01-15T10:30:00Z"}]}"#,
             )
             .with(
                 "https://distrowatch.com/table.php?distribution=opensuse",

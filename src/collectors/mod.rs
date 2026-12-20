@@ -896,7 +896,7 @@ mod tests {
         use crate::http::FakeHttpClient;
         let http = FakeHttpClient::new().with(
             "https://registry.npmjs.org/foo",
-            r#"{"dist-tags": {"latest": "3.0.0-beta.1"}, "versions": {"3.0.0-beta.1": {}}, "time": {"3.0.0-beta.1": "2024-06-01T00:00:00Z"}}"#,
+            r#"{"name": "foo", "dist-tags": {"latest": "3.0.0-beta.1"}, "versions": {"3.0.0-beta.1": {}}, "time": {"3.0.0-beta.1": "2024-06-01T00:00:00Z"}}"#,
         );
         let collectors: Vec<Box<dyn Collector + '_>> =
             vec![Box::new(npm::NpmCollector::new(&http))];
