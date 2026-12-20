@@ -895,7 +895,11 @@ collectors confirm, and an unconfirmed newer candidate does not veto
 a confirmed older one. An upstream check that errors on one candidate
 is deferred while the remaining candidates are tried and surfaces in
 coverage whether or not an older candidate confirms — the fallback
-queues, but the failure is never silently dropped. A registry track
+queues, but the failure is never silently dropped. A candidate the
+tracked tag stream proves absent is named by a `track` note whenever
+nothing queues in the end — including when an older tracked
+candidate confirms but needs no update, and when the queued fallback
+is later dropped by lockstep. A registry track
 keeps its selected collector as the only candidate that may queue; the
 other collectors only corroborate it.
 
