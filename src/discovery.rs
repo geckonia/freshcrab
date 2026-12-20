@@ -34,7 +34,7 @@ use crate::collectors::VersionOutcome;
 use crate::ident::{package_of_target, split_repository};
 use crate::review_queue::PullRequestSource;
 use crate::sources::github::GitHubSource;
-use crate::sources::{ForgeKind, SourceItem};
+use crate::sources::{ForgeKind, RowDedup, RowVerdict, SourceItem};
 use geectl::error::GeectlError;
 use geectl::obs::{NamedRole, ObsClient, Request, RevisionSpec};
 use geectl::pull_request::{
@@ -1018,9 +1018,16 @@ pub(crate) fn discover_leg<R: DiscoveryRow>(
     // the open-only OBS/Gitea searches; a definitively closed
     // GitHub/GitLab review row drops without truncating, its
     // closure being the fresh list state.
-    let mut raw_handles: BTreeSet<String> = BTreeSet::new();
-    let mut kept_handles: BTreeSet<String> = BTreeSet::new();
+    // The shared RowDedup rule, not a local copy. The warning
+    // tracks each repeat's final disposition: a repeat is
+    // only "dropped" when a copy was already kept (or the
+    // filters drop this copy too); a repeat retained after
+    // every earlier copy was dropped says so — diagnostics
+    // align with the retained rows.
+    let mut dedup: RowDedup<String> = RowDedup::new();
     let mut duplicate = false;
+    let mut duplicate_dropped = false;
+    let mut duplicate_retained = false;
     let mut malformed = false;
     let mut kept_rows: Vec<R> = Vec::new();
     for row in rows {
@@ -1031,39 +1038,53 @@ pub(crate) fn discover_leg<R: DiscoveryRow>(
             ForgeKind::GitHub | ForgeKind::Gitea | ForgeKind::GitLab => row.handle().to_lowercase(),
             _ => row.handle(),
         };
-        if !raw_handles.insert(handle.clone()) {
-            duplicate = true;
-            if kept_handles.contains(&handle) {
+        let repeat = match dedup.observe(&handle, &mut duplicate) {
+            RowVerdict::Proceed => false,
+            RowVerdict::ProceedRepeat => true,
+            RowVerdict::DropKeptRepeat => {
+                duplicate_dropped = true;
                 continue;
             }
-        }
+        };
         match row.leg_row_state(forge) {
             LegRowState::Open => {}
-            LegRowState::Closed => continue,
+            LegRowState::Closed => {
+                duplicate_dropped |= repeat;
+                continue;
+            }
             LegRowState::Malformed => {
                 malformed = true;
+                duplicate_dropped |= repeat;
                 continue;
             }
         }
         if forge.logins_equal(row.author(), user) {
+            duplicate_dropped |= repeat;
             continue;
         }
-        kept_handles.insert(handle);
+        duplicate_retained |= repeat;
+        dedup.mark_kept(handle);
         kept_rows.push(row);
     }
     if duplicate || malformed {
-        let what = match (duplicate, malformed) {
-            (true, true) => "duplicate and malformed rows",
-            (true, false) => "duplicate rows",
-            _ => "malformed rows",
-        };
+        let mut parts: Vec<&str> = Vec::new();
+        if duplicate_dropped {
+            parts.push("duplicate rows dropped");
+        }
+        if duplicate_retained {
+            parts.push("duplicate rows retained after earlier copies were dropped");
+        }
+        if malformed {
+            parts.push("malformed rows dropped");
+        }
+        let what = parts.join(" and ");
         match host {
             Some(host) => discovery.warnings.push(format!(
-                "WARNING: {leg} reviewer-discovery leg truncated on {}: {what} dropped before the cap: enumeration unproven",
+                "WARNING: {leg} reviewer-discovery leg truncated on {}: {what} before the cap: enumeration unproven",
                 crate::notify::strip_newlines(host)
             )),
             None => discovery.warnings.push(format!(
-                "WARNING: {leg} reviewer-discovery leg truncated: {what} dropped before the cap: enumeration unproven"
+                "WARNING: {leg} reviewer-discovery leg truncated: {what} before the cap: enumeration unproven"
             )),
         }
     }
@@ -7351,6 +7372,68 @@ mod tests {
                 .warnings
                 .iter()
                 .any(|warning| warning.contains("duplicate"))
+        );
+    }
+
+    #[test]
+    fn discover_leg_duplicate_retained_after_dropped_copy_warns_retained() {
+        // The first copy is closed and drops; the repeat is
+        // the copy retained. The leg still truncates (the raw
+        // list no longer proves complete enumeration), but the
+        // warning must not claim the duplicate row was
+        // dropped: diagnostics align with the retained rows.
+        let mut discovery = ReviewerDiscovery::default();
+        let rows = vec![
+            review_row(
+                "github:github.com:geckonia/freshcrab#12",
+                "alice",
+                "geckonia/freshcrab",
+                "closed",
+                &["octocat"],
+                &[],
+                &[],
+            ),
+            review_row(
+                "github:github.com:geckonia/freshcrab#12",
+                "alice",
+                "geckonia/freshcrab",
+                "open",
+                &["octocat"],
+                &[],
+                &[],
+            ),
+        ];
+        let outcome = discover_leg(
+            || Ok::<Vec<ReviewRow>, String>(rows),
+            "github",
+            "GitHub",
+            None,
+            Some("octocat"),
+            0,
+            None,
+            ForgeKind::GitHub,
+            &mut discovery,
+            &mut |_user, row: &ReviewRow, leg_discovery| {
+                leg_discovery.bucket_github.push(row.clone());
+            },
+        );
+        assert_eq!(outcome, LegOutcome::Truncated { shown: 1 });
+        assert_eq!(discovery.bucket_github.len(), 1);
+        assert!(
+            discovery
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("duplicate") && warning.contains("retained")),
+            "{:?}",
+            discovery.warnings
+        );
+        assert!(
+            !discovery
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("duplicate rows dropped")),
+            "{:?}",
+            discovery.warnings
         );
     }
 

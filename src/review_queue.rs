@@ -281,7 +281,7 @@ use crate::queue::{
     ItemLock, Queue, QueueEntry, ReclaimReport, ReviewerDiscoveryRecord, TESTING_REVIEW_STEP,
     UpdateKind, is_today, now_iso, now_unix, unreadable_wait,
 };
-use crate::sources::ForgeKind;
+use crate::sources::{ForgeKind, RowDedup, RowVerdict};
 use crate::target::Target;
 use geectl::auth::{
     Credentials, EnvGiteaAuth, EnvObsAuth, GITEA_TOKEN_FILE_VAR, GITEA_TOKEN_VAR,
@@ -7310,8 +7310,13 @@ pub struct InstanceReport {
     pub new_records: usize,
     pub updated_records: usize,
     pub terminal_marked: usize,
-    /// Results whose target could not be read (a Gitea `show`
-    /// failed), so scope could not be decided: skipped, fail-closed.
+    /// Rows and stored records the scan could not resolve:
+    /// a target that could not be read (a Gitea `show`
+    /// failed, so scope could not be decided), a malformed,
+    /// mismatched, or repeated summary, or a stored record
+    /// whose re-check failed, mismatched, or could not be
+    /// parsed. Skipped or left as is, fail-closed: the arm
+    /// never reads as a clean complete scan over them.
     pub unresolved: usize,
     /// The search itself failed: no records from this arm.
     pub error: Option<String>,
@@ -7627,7 +7632,6 @@ struct DiscoveredItem {
     source_commit: Option<String>,
     target_repository: String,
     target_commit: Option<String>,
-    target_branch: Option<String>,
 }
 
 /// Scan one instance on one backend: search open submissions,
@@ -7658,6 +7662,14 @@ pub fn discover_on(
         queued_repositories,
         &crate::sources::env_token_set,
     )
+}
+
+/// The duplicate diagnostic: a repeat that is dropped — against
+/// a copy already kept, or by a silent disposition (scope,
+/// closed detail) after every earlier copy was dropped — counts
+/// unresolved, and this warning is what explains that count.
+fn warn_duplicate_summary_skipped(handle: &str, instance_alias: &str) {
+    eprintln!("warning: duplicate summary {handle} on {instance_alias}; skipping the repeat");
 }
 
 /// The injectable half of `discover_on`: `vars` reports whether a
@@ -7697,17 +7709,24 @@ fn discover_on_with_vars(
         }
     };
     report.searched = summaries.len();
+    // Seen is not in-scope. `seen` holds every resolved
+    // identity the search listed (folded, like the dedup
+    // key), in scope or not, so the re-check below can tell
+    // listed records from omitted ones. The shared RowDedup
+    // rule decides repeats: a repeat counts unresolved and
+    // drops only when a copy was already retained in scope
+    // (marked kept at upsert), so a copy the arm/status,
+    // detail, or scope filters dropped never poisons a valid
+    // later copy.
     let mut seen: HashSet<String> = HashSet::new();
-    // Every identity the search listed, kept or not: a repeat
-    // counts unresolved and drops only when a copy was already
-    // kept (`seen`), so a copy the arm/status validation
-    // dropped never poisons a valid later copy.
-    let mut listed: HashSet<String> = HashSet::new();
+    let mut dedup: RowDedup<String> = RowDedup::new();
     // Refs the search returned but that are out of scope: they are
     // not upserted, but they are still live refs, so the re-check
     // below still asks the server about them — a ref that later
     // merges or declines is marked terminal instead of staying open
-    // forever because it stopped being in scope.
+    // forever because it stopped being in scope. A later
+    // in-scope copy retained removes the identity again: the
+    // fresh record is not re-checked as out of scope.
     let mut out_of_scope_seen: HashSet<String> = HashSet::new();
     for (index, summary) in summaries.iter().enumerate() {
         if crate::error::auth_rejection_noted() {
@@ -7721,25 +7740,28 @@ fn discover_on_with_vars(
         let handle = summary.reference.to_string();
         // The dedup key folds Gitea owner/repo case, like the
         // registry poll: a case-variant reference is the same
-        // identity. `seen` keeps the listed spelling, so the
-        // kept check folds the same way.
+        // identity, and `seen`/`out_of_scope_seen` key on the
+        // same folded identity.
         let identity = match backend {
             PullRequestBackend::Gitea => handle.to_lowercase(),
             PullRequestBackend::Obs => handle.clone(),
         };
-        let duplicate = !listed.insert(identity.clone());
+        let mut repeat_truncates = false;
+        let verdict = dedup.observe(&identity, &mut repeat_truncates);
+        let duplicate = repeat_truncates;
         if duplicate {
+            // The repeat counts unresolved either way: the raw
+            // list no longer proves complete enumeration. The
+            // skipping warning fires when the repeat is actually
+            // dropped — here against a kept copy, or below when
+            // a silent disposition (scope, closed detail) drops
+            // it; malformed, mismatch, and read-failure drops
+            // warn for themselves. A repeat retained after every
+            // earlier copy was dropped is not skipped and gets
+            // no warning.
             report.unresolved += 1;
-            eprintln!(
-                "warning: duplicate summary {handle} on {instance_alias}; skipping the repeat"
-            );
-            let kept = match backend {
-                PullRequestBackend::Gitea => {
-                    seen.iter().any(|seen| seen.to_lowercase() == identity)
-                }
-                PullRequestBackend::Obs => seen.contains(&handle),
-            };
-            if kept {
+            if verdict == RowVerdict::DropKeptRepeat {
+                warn_duplicate_summary_skipped(&handle, instance_alias);
                 continue;
             }
         }
@@ -7768,25 +7790,70 @@ fn discover_on_with_vars(
             continue;
         }
         // Resolve the endpoints. The OBS summary carries them; the
-        // Gitea global search does not, so read the PR.
+        // Gitea global search does not, so read the PR. Scope
+        // is decided on the borrowed fields before any field
+        // is cloned into a DiscoveredItem: none of a rejected
+        // row's summary/detail fields are cloned into an item
+        // nobody keeps. `admit` records the identity seen
+        // (listed and resolved, in scope or not) and whether
+        // it stands out of scope for the re-check below.
+        let mut admit = |reference: &PullRequestRef,
+                         target_repository: &str,
+                         target_branch: &Option<String>|
+         -> bool {
+            seen.insert(identity.clone());
+            if in_scope(
+                target_repository,
+                target_branch,
+                reference,
+                config,
+                own_filings,
+                &instance.url,
+                queued_repositories,
+            ) {
+                out_of_scope_seen.remove(&identity);
+                true
+            } else {
+                out_of_scope_seen.insert(identity.clone());
+                false
+            }
+        };
         let item = match backend {
-            PullRequestBackend::Obs => DiscoveredItem {
-                reference: summary.reference.clone(),
-                title: summary.title.clone(),
-                author: summary.author.clone(),
-                source_repository: summary.source.repository.clone(),
-                source_commit: summary.source.commit.clone(),
-                target_repository: summary.target.repository.clone(),
-                target_commit: summary.target.commit.clone(),
-                target_branch: summary.target.branch.clone(),
-            },
+            PullRequestBackend::Obs => {
+                if !admit(
+                    &summary.reference,
+                    &summary.target.repository,
+                    &summary.target.branch,
+                ) {
+                    // Scope drops are silent; a repeat dropped
+                    // here still counts unresolved, so the
+                    // duplicate warning stands for it.
+                    if duplicate {
+                        warn_duplicate_summary_skipped(&handle, instance_alias);
+                    }
+                    continue;
+                }
+                DiscoveredItem {
+                    reference: summary.reference.clone(),
+                    title: summary.title.clone(),
+                    author: summary.author.clone(),
+                    source_repository: summary.source.repository.clone(),
+                    source_commit: summary.source.commit.clone(),
+                    target_repository: summary.target.repository.clone(),
+                    target_commit: summary.target.commit.clone(),
+                }
+            }
             PullRequestBackend::Gitea => match source.show(&summary.reference) {
                 Ok(pr) if pr.reference != summary.reference => {
                     // The detail answered a different pull
                     // request: its endpoints prove nothing about
                     // the listed row, so the row is unresolved,
-                    // never upserted on the wrong item.
-                    report.unresolved += 1;
+                    // never upserted on the wrong item. One row
+                    // counts once: a repeat already counted
+                    // above does not count again here.
+                    if !duplicate {
+                        report.unresolved += 1;
+                    }
                     eprintln!(
                         "warning: detail reference mismatch on {instance_alias}: listed {}, detail {}; skipping",
                         summary.reference, pr.reference
@@ -7797,24 +7864,44 @@ fn discover_on_with_vars(
                     // Listed open, closed on the fresher detail:
                     // not upserted and not seen, so a stored
                     // record re-checks below and terminal-marks
-                    // on the fresh state.
+                    // on the fresh state. The drop is silent; a
+                    // repeat dropped here still counts
+                    // unresolved, so the duplicate warning
+                    // stands for it.
+                    if duplicate {
+                        warn_duplicate_summary_skipped(&handle, instance_alias);
+                    }
                     continue;
                 }
-                Ok(pr) => DiscoveredItem {
-                    reference: pr.reference.clone(),
-                    title: pr.title.clone(),
-                    author: pr.author.clone(),
-                    source_repository: pr.source.repository.clone(),
-                    source_commit: pr.source.commit.clone(),
-                    target_repository: pr.target.repository.clone(),
-                    target_commit: pr.target.commit.clone(),
-                    target_branch: pr.target.branch.clone(),
-                },
+                Ok(pr) => {
+                    if !admit(&pr.reference, &pr.target.repository, &pr.target.branch) {
+                        // Scope drops are silent, as on the OBS
+                        // arm above.
+                        if duplicate {
+                            warn_duplicate_summary_skipped(&handle, instance_alias);
+                        }
+                        continue;
+                    }
+                    // The detail is owned: move its fields
+                    // instead of cloning them.
+                    DiscoveredItem {
+                        reference: pr.reference,
+                        title: pr.title,
+                        author: pr.author,
+                        source_repository: pr.source.repository,
+                        source_commit: pr.source.commit,
+                        target_repository: pr.target.repository,
+                        target_commit: pr.target.commit,
+                    }
+                }
                 Err(e) => {
                     crate::error::note_geectl_auth_rejection(&e);
                     // The target cannot be read, so scope cannot be
-                    // decided: skip the item, fail-closed, and say so.
-                    report.unresolved += 1;
+                    // decided: skip the item, fail-closed, and say
+                    // so. One row counts once, as above.
+                    if !duplicate {
+                        report.unresolved += 1;
+                    }
                     eprintln!(
                         "warning: cannot read {} on {}: {e}; skipping (scope undecidable)",
                         summary.reference, instance_alias
@@ -7823,19 +7910,9 @@ fn discover_on_with_vars(
                 }
             },
         };
-        seen.insert(item.reference.to_string());
-        if !in_scope(
-            &item.target_repository,
-            &item.target_branch,
-            &item.reference,
-            config,
-            own_filings,
-            &instance.url,
-            queued_repositories,
-        ) {
-            out_of_scope_seen.insert(item.reference.to_string());
-            continue;
-        }
+        // Retained in scope: only now is the identity kept, so
+        // a later repeat drops against this copy.
+        dedup.mark_kept(identity);
         report.in_scope += 1;
         let mut record = ReviewRecord::new(
             &item.reference.to_string(),
@@ -7876,20 +7953,48 @@ fn discover_on_with_vars(
         .entries()
         .iter()
         .filter(|r| {
-            r.instance.as_str() == instance_alias
-                && r.backend == backend.as_str()
-                && r.status != "terminal"
-                && (!seen.contains(&r.reference) || out_of_scope_seen.contains(&r.reference))
+            if r.instance.as_str() != instance_alias
+                || r.backend != backend.as_str()
+                || r.status == "terminal"
+            {
+                return false;
+            }
+            // `seen`/`out_of_scope_seen` key on the folded
+            // identity; fold the stored reference the same way.
+            let (listed, out_of_scope) = match backend {
+                PullRequestBackend::Gitea => {
+                    let identity = r.reference.to_lowercase();
+                    (
+                        seen.contains(&identity),
+                        out_of_scope_seen.contains(&identity),
+                    )
+                }
+                PullRequestBackend::Obs => (
+                    seen.contains(&r.reference),
+                    out_of_scope_seen.contains(&r.reference),
+                ),
+            };
+            !listed || out_of_scope
         })
         .map(|r| r.reference.clone())
         .collect();
-    for reference in recheck {
+    let recheck_len = recheck.len();
+    for (index, reference) in recheck.into_iter().enumerate() {
         if crate::error::auth_rejection_noted() {
+            // The references past the break are unverified:
+            // count them unresolved so the arm never reads as a
+            // clean complete scan, the same rule the summary
+            // loop applies to its unvisited tail.
+            report.unresolved += recheck_len - index;
             break;
         }
         let parsed: PullRequestRef = match reference.parse() {
             Ok(parsed) => parsed,
             Err(e) => {
+                // Unverifiable stored record: counts unresolved,
+                // like the bugwarden re-check, so the arm never
+                // reads complete over it.
+                report.unresolved += 1;
                 eprintln!(
                     "warning: cannot parse stored review ref {reference:?} on {instance_alias}: {e}; leaving it as is"
                 );
@@ -7900,7 +8005,10 @@ fn discover_on_with_vars(
             Ok(pr) if pr.reference != parsed => {
                 // The detail answered a different request: its
                 // status proves nothing about the stored record,
-                // which stays exactly as it is.
+                // which stays exactly as it is and counts
+                // unresolved — completeness is unproven for it,
+                // like a failed re-check read.
+                report.unresolved += 1;
                 eprintln!(
                     "warning: detail reference mismatch re-checking {reference} on {instance_alias}: detail {}; leaving it as is",
                     pr.reference
@@ -7965,6 +8073,7 @@ fn discover_on_with_vars(
             }
             Err(e) => {
                 crate::error::note_geectl_auth_rejection(&e);
+                report.unresolved += 1;
                 eprintln!(
                     "warning: cannot re-check {reference} on {instance_alias}: {e}; leaving it as is"
                 );
@@ -8039,8 +8148,14 @@ pub(crate) fn discover_bugwarden(
         .map(|r| (r.instance.clone(), r.reference.clone()))
         .collect();
     report.searched = recheck.len();
-    for (instance, reference) in recheck {
+    let recheck_len = recheck.len();
+    for (index, (instance, reference)) in recheck.into_iter().enumerate() {
         if crate::error::auth_rejection_noted() {
+            // The bugs past the break are unverified: count
+            // them unresolved, like the OBS/Gitea stored
+            // re-check, so the arm never reads complete over
+            // records it did not verify.
+            report.unresolved += recheck_len - index;
             break;
         }
         let id = match reference
@@ -29523,6 +29638,73 @@ mod tests {
     }
 
     #[test]
+    fn discover_bugwarden_auth_rejection_counts_unvisited_rechecks() {
+        // The first by-id re-check rejects the API key: the
+        // loop breaks so the key is not presented again, and
+        // the bugs it never visited count unresolved with the
+        // failed one, like the OBS/Gitea stored re-check.
+        let _ = crate::error::take_auth_rejection();
+        let path = tmp_path("bug-recheck-auth-break");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        for id in [1234567, 1234568, 1234569] {
+            queue.upsert(bug_record(&format!("bugzilla:{id}"), "CONFIRMED"));
+        }
+        let config = bugwarden_config();
+        let keyed = |id: u64| {
+            format!(
+                "{}&Bugzilla_api_key=secret-key-9",
+                crate::sources::bugwarden::bug_url(id)
+            )
+        };
+        let http = FakeHttpClient::new()
+            .with_status(&keyed(1234567), 401, "unauthorized")
+            .with(
+                &keyed(1234568),
+                &bug_json(
+                    1234568,
+                    "IN_PROGRESS",
+                    "alice@example.com",
+                    "openSUSE Tumbleweed",
+                    "foo",
+                ),
+            )
+            .with(
+                &keyed(1234569),
+                &bug_json(
+                    1234569,
+                    "IN_PROGRESS",
+                    "alice@example.com",
+                    "openSUSE Tumbleweed",
+                    "foo",
+                ),
+            );
+        let report = discover_bugwarden(
+            &http,
+            &config,
+            &mut queue,
+            &dry(),
+            Some("secret-key-9".to_string()),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(report.searched, 3);
+        assert_eq!(report.unresolved, 3);
+        assert_eq!(report.terminal_marked, 0);
+        assert_eq!(report.in_scope, 0);
+        for id in [1234567, 1234568, 1234569] {
+            let record = queue
+                .find("bugzilla.opensuse.org", &format!("bugzilla:{id}"))
+                .unwrap();
+            assert_eq!(record.status, "open");
+            assert_eq!(record.bugzilla_status, "CONFIRMED");
+        }
+        assert!(crate::error::take_auth_rejection().is_some());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
     fn discover_bugwarden_sends_the_api_key() {
         // The key travels as the Bugzilla_api_key query parameter,
         // the same as the poll: the fake only answers the exact URL
@@ -29651,6 +29833,377 @@ mod tests {
         assert!(queue.find("default", "obs:3").is_some());
         assert!(queue.find("default", "obs:2").is_none());
         assert!(queue.find("default", "gitea:alice/foo#1").is_none());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn discover_on_duplicate_after_out_of_scope_copy_is_retained() {
+        // Seen is not in-scope: a first copy the scope filter
+        // dropped never poisons a later in-scope copy of the
+        // same identity. The repeat still counts unresolved
+        // (enumeration unproven), but it is retained and
+        // upserted, and the freshly retained record is not
+        // re-checked as out of scope.
+        let path = tmp_path("obs-duplicate-out-of-scope-first");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let config = test_config();
+        let source = FakeSource::new(vec![
+            summary(PullRequestRef::Obs(3), "bump gcc", "devel:gcc/gcc"),
+            summary(PullRequestRef::Obs(3), "bump foo", "devel:foo/foo"),
+        ]);
+        let report = discover_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &config,
+            &[],
+            &mut queue,
+            &dry(),
+            &BTreeSet::new(),
+        );
+        assert_eq!(report.searched, 2);
+        assert_eq!(report.in_scope, 1);
+        assert_eq!(report.new_records, 1);
+        assert_eq!(report.unresolved, 1);
+        assert_eq!(report.terminal_marked, 0);
+        let record = queue.find("default", "obs:3").unwrap();
+        assert_eq!(record.title, "bump foo");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn discover_on_duplicate_detail_mismatch_counts_once_per_row() {
+        // A repeat whose detail also mismatches counts
+        // unresolved once for that row, like a repeat that is
+        // also malformed: the duplicate and the mismatch are
+        // the same row failing, not two rows.
+        let path = tmp_path("gitea-duplicate-mismatch");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let config = test_config();
+        let reference = PullRequestRef::Gitea {
+            owner: "alice".to_string(),
+            repo: "foo".to_string(),
+            number: 1,
+        };
+        let source = FakeSource::new(vec![
+            summary(reference.clone(), "bump foo", "devel:foo/foo"),
+            summary(reference, "bump foo again", "devel:foo/foo"),
+        ])
+        .with_show(
+            "gitea:alice/foo#1",
+            Ok(fake_pr(
+                PullRequestRef::Obs(99),
+                PullRequestStatus::Open,
+                "devel:foo/foo",
+                None,
+            )),
+        );
+        let report = discover_on(
+            &source,
+            PullRequestBackend::Gitea,
+            &test_instance(),
+            &config,
+            &[],
+            &mut queue,
+            &dry(),
+            &BTreeSet::new(),
+        );
+        assert_eq!(report.searched, 2);
+        assert_eq!(report.in_scope, 0);
+        assert_eq!(report.new_records, 0);
+        assert_eq!(report.unresolved, 2);
+        assert!(queue.find("default", "gitea:alice/foo#1").is_none());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn discover_on_duplicate_silent_drops_warn_skipping() {
+        // A repeat of copies all dropped (ProceedRepeat) that is
+        // then dropped by a silent disposition — the scope
+        // filter or a closed detail — still counts unresolved,
+        // so it carries the skipping-the-repeat warning: scope
+        // and closed-detail drops emit no diagnostic of their
+        // own, unlike malformed, mismatch, and read-failure
+        // drops. The rendered bytes are pinned by
+        // `discover_on_duplicate_silent_drop_warnings_reach_stderr`
+        // below.
+        let config = test_config();
+        // OBS scope: both copies out of scope.
+        let path = tmp_path("obs-duplicate-scope-drop");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let source = FakeSource::new(vec![
+            summary(PullRequestRef::Obs(31), "bump gcc", "devel:gcc/gcc"),
+            summary(PullRequestRef::Obs(31), "bump gcc again", "devel:gcc/gcc"),
+        ]);
+        let report = discover_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &config,
+            &[],
+            &mut queue,
+            &dry(),
+            &BTreeSet::new(),
+        );
+        assert_eq!(report.searched, 2);
+        assert_eq!(report.in_scope, 0);
+        assert_eq!(report.unresolved, 1);
+        assert!(queue.find("default", "obs:31").is_none());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+        // Gitea closed detail: listed open, closed on the
+        // fresher detail, both copies.
+        let path = tmp_path("gitea-duplicate-closed-drop");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let reference = PullRequestRef::Gitea {
+            owner: "alice".to_string(),
+            repo: "foo".to_string(),
+            number: 32,
+        };
+        let source = FakeSource::new(vec![
+            summary(reference.clone(), "bump foo", "devel:foo/foo"),
+            summary(reference.clone(), "bump foo again", "devel:foo/foo"),
+        ])
+        .with_show(
+            "gitea:alice/foo#32",
+            Ok(fake_pr(
+                reference,
+                PullRequestStatus::Merged,
+                "devel:foo/foo",
+                None,
+            )),
+        );
+        let report = discover_on(
+            &source,
+            PullRequestBackend::Gitea,
+            &test_instance(),
+            &config,
+            &[],
+            &mut queue,
+            &dry(),
+            &BTreeSet::new(),
+        );
+        assert_eq!(report.searched, 2);
+        assert_eq!(report.in_scope, 0);
+        assert_eq!(report.unresolved, 1);
+        assert!(queue.find("default", "gitea:alice/foo#32").is_none());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+        // Gitea scope: the detail is open but its target is
+        // out of scope, both copies.
+        let path = tmp_path("gitea-duplicate-scope-drop");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let reference = PullRequestRef::Gitea {
+            owner: "alice".to_string(),
+            repo: "bar".to_string(),
+            number: 33,
+        };
+        let source = FakeSource::new(vec![
+            summary(reference.clone(), "bump gcc", "devel:gcc/gcc"),
+            summary(reference.clone(), "bump gcc again", "devel:gcc/gcc"),
+        ])
+        .with_show(
+            "gitea:alice/bar#33",
+            Ok(fake_pr(
+                reference,
+                PullRequestStatus::Open,
+                "devel:gcc/gcc",
+                None,
+            )),
+        );
+        let report = discover_on(
+            &source,
+            PullRequestBackend::Gitea,
+            &test_instance(),
+            &config,
+            &[],
+            &mut queue,
+            &dry(),
+            &BTreeSet::new(),
+        );
+        assert_eq!(report.searched, 2);
+        assert_eq!(report.in_scope, 0);
+        assert_eq!(report.unresolved, 1);
+        assert!(queue.find("default", "gitea:alice/bar#33").is_none());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+        // Retained repeat: first copy out of scope, repeat in
+        // scope and upserted — not skipped, so no warning.
+        let path = tmp_path("obs-duplicate-retained-no-warning");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let source = FakeSource::new(vec![
+            summary(PullRequestRef::Obs(34), "bump gcc", "devel:gcc/gcc"),
+            summary(PullRequestRef::Obs(34), "bump foo", "devel:foo/foo"),
+        ]);
+        let report = discover_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &config,
+            &[],
+            &mut queue,
+            &dry(),
+            &BTreeSet::new(),
+        );
+        assert_eq!(report.in_scope, 1);
+        assert_eq!(report.unresolved, 1);
+        assert!(queue.find("default", "obs:34").is_some());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn discover_on_duplicate_silent_drop_warnings_reach_stderr() {
+        // The visibility half, pinned on the bytes: there is no
+        // in-process stderr capture in std, so run the scenario
+        // test above in a child process — the test binary
+        // itself — and assert its stderr carries exactly one
+        // skipping-the-repeat warning per silent-drop path.
+        let out = crate::test_support::run_child_test(
+            "review_queue::tests::discover_on_duplicate_silent_drops_warn_skipping",
+        );
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        for handle in ["obs:31", "gitea:alice/foo#32", "gitea:alice/bar#33"] {
+            let warning =
+                format!("warning: duplicate summary {handle} on default; skipping the repeat");
+            assert_eq!(stderr.matches(&warning).count(), 1, "stderr was: {stderr}");
+        }
+        // The retained repeat (obs:34) was not skipped: no
+        // warning claims it was.
+        assert!(
+            !stderr.contains("duplicate summary obs:34"),
+            "stderr was: {stderr}"
+        );
+    }
+
+    #[test]
+    fn discover_on_stored_recheck_failures_count_unresolved() {
+        // A stored record the re-check cannot prove anything
+        // about — unparsable reference, detail answering a
+        // different reference, or a failed read — stays as it
+        // is and counts unresolved, like the bugwarden
+        // re-check: the arm never reads as a clean complete
+        // scan over records it could not verify.
+        let path = tmp_path("stored-recheck-unresolved");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let config = test_config();
+        for reference in ["not-a-ref", "obs:70", "obs:71"] {
+            queue.upsert(ReviewRecord::new(
+                reference,
+                "default",
+                "obs",
+                "old title",
+                "someone",
+                None,
+            ));
+        }
+        let source = FakeSource::new(vec![])
+            .with_show(
+                "obs:70",
+                Ok(fake_pr(
+                    PullRequestRef::Obs(99),
+                    PullRequestStatus::Merged,
+                    "devel:foo/foo",
+                    None,
+                )),
+            )
+            .with_show("obs:71", Err(err(ErrorKind::ServerError, "boom")));
+        let report = discover_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &config,
+            &[],
+            &mut queue,
+            &dry(),
+            &BTreeSet::new(),
+        );
+        assert_eq!(report.unresolved, 3);
+        assert_eq!(report.terminal_marked, 0);
+        for reference in ["not-a-ref", "obs:70", "obs:71"] {
+            let record = queue.find("default", reference).unwrap();
+            assert_eq!(record.status, "open");
+            assert_eq!(record.title, "old title");
+        }
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn discover_on_auth_rejection_counts_unvisited_rechecks() {
+        // The first stored re-check rejects the credential: the
+        // loop breaks so the credential is not presented again,
+        // and the references it never visited count unresolved
+        // with the failed one — the arm never reads complete
+        // over records it did not verify, the same rule the
+        // summary loop applies to its unvisited tail.
+        let _ = crate::error::take_auth_rejection();
+        let path = tmp_path("stored-recheck-auth-break");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let config = test_config();
+        for reference in ["obs:70", "obs:71", "obs:72"] {
+            queue.upsert(ReviewRecord::new(
+                reference,
+                "default",
+                "obs",
+                "old title",
+                "someone",
+                None,
+            ));
+        }
+        let source = FakeSource::new(vec![])
+            .with_show("obs:70", Err(err(ErrorKind::AuthFailed, "unauthorized")))
+            .with_show(
+                "obs:71",
+                Ok(fake_pr(
+                    PullRequestRef::Obs(71),
+                    PullRequestStatus::Open,
+                    "devel:foo/foo",
+                    None,
+                )),
+            )
+            .with_show(
+                "obs:72",
+                Ok(fake_pr(
+                    PullRequestRef::Obs(72),
+                    PullRequestStatus::Open,
+                    "devel:foo/foo",
+                    None,
+                )),
+            );
+        let report = discover_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &config,
+            &[],
+            &mut queue,
+            &dry(),
+            &BTreeSet::new(),
+        );
+        assert_eq!(report.unresolved, 3);
+        assert_eq!(report.terminal_marked, 0);
+        assert_eq!(report.in_scope, 0);
+        // Only the rejected reference was read; the credential
+        // was not presented again for the unvisited two.
+        assert_eq!(source.shown(), vec!["obs:70".to_string()]);
+        for reference in ["obs:70", "obs:71", "obs:72"] {
+            let record = queue.find("default", reference).unwrap();
+            assert_eq!(record.status, "open");
+            assert_eq!(record.title, "old title");
+        }
+        assert!(crate::error::take_auth_rejection().is_some());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
