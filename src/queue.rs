@@ -5929,18 +5929,35 @@ impl Queue {
                                 crate::handover::RevokeOutcome::Revoked
                                 | crate::handover::RevokeOutcome::RevokedWithCompletion,
                             ) => {
-                                let parked = self.park_revoked_for_attestation(
+                                // This branch is live-only: the
+                                // dry-run allow above returns
+                                // before the spawn retirement,
+                                // so the park diagnostic goes
+                                // to stderr like the other park
+                                // branches — a dry-run note
+                                // here would print in neither
+                                // mode.
+                                match self.park_revoked_for_attestation(
                                     &package,
                                     &instance,
                                     now_unix(),
                                     dry_run,
-                                );
-                                if !matches!(parked, Ok(false)) {
-                                    dry_run.note(&format!(
-                                        "would-skip {}: old spawn revoked, awaiting watcher attestation before the newer version refreshes",
-                                        entry.package
-                                    ));
-                                    return Ok(None);
+                                ) {
+                                    Ok(true) => {
+                                        eprintln!(
+                                            "refresh: {}: old spawn revoked, awaiting watcher attestation before the newer version refreshes; parking the refresh",
+                                            entry.package
+                                        );
+                                        return Ok(None);
+                                    }
+                                    Ok(false) => {}
+                                    Err(e) => {
+                                        eprintln!(
+                                            "refresh: {}: old spawn revoked, but the attestation park failed ({e}); parking the refresh",
+                                            entry.package
+                                        );
+                                        return Ok(None);
+                                    }
                                 }
                             }
                             Ok(crate::handover::RevokeOutcome::RevokedWithUnusableCompletion) => {
@@ -5952,7 +5969,25 @@ impl Queue {
                                 // clearing as if the run never
                                 // finished. Triage removing the
                                 // anomaly lets the next refresh
-                                // revoke cleanly.
+                                // revoke cleanly. The triage
+                                // park anchors no attestation
+                                // clock and clears any earlier
+                                // anchor: `revoked_at` is set by
+                                // the first clean revoke after
+                                // triage (the park above), so
+                                // triage time never consumes the
+                                // window and a completion
+                                // landing after the anomaly is
+                                // removed still gets the full
+                                // window to attest. Without the
+                                // clear, an anchor from a clean
+                                // revoke before the completion
+                                // turned unusable would expire
+                                // during triage and the first
+                                // clean revoke after it would
+                                // fall through with no park.
+                                // `park_refresh_for_triage`
+                                // clears the anchor.
                                 let reason = format!(
                                     "handover file {path} revoked with an unusable completion sidecar (not a regular file); escalating for triage, the newer-version refresh is parked until triage clears it"
                                 );
@@ -7845,7 +7880,12 @@ impl Queue {
     /// design, so it escalates inline, like the
     /// declined-filing gate in `add`: a log-only park would
     /// wedge every refresh with no escalation, notification,
-    /// or journal event for triage to act on.
+    /// or journal event for triage to act on. The park clears
+    /// any attestation anchor (`revoked_at`): the clock is
+    /// set by the first clean revoke after triage clears the
+    /// anomaly, so triage time never consumes the window and
+    /// a completion landing after the fix still gets the full
+    /// window to attest.
     fn park_refresh_for_triage(
         &mut self,
         package: &str,
@@ -7853,6 +7893,14 @@ impl Queue {
         reason: &str,
         dry_run: &DryRun,
     ) {
+        if dry_run.live()
+            && let Some(entry) = self
+                .entries
+                .iter_mut()
+                .find(|e| e.matches_identity(package, instance))
+        {
+            entry.revoked_at = None;
+        }
         let already = self.find_for(package, instance).is_some_and(|entry| {
             entry.status == "escalated" && entry.escalation_reason.as_deref() == Some(reason)
         });
@@ -18792,6 +18840,26 @@ mod tests {
     }
 
     #[test]
+    fn refresh_attestation_park_diagnostic_reaches_stderr() {
+        // The park branch is live-only: the dry-run allow in
+        // `add` returns before the spawn retirement, so a
+        // dry-run note there would print in neither mode. Pin
+        // the live diagnostic on the bytes via a child run of
+        // the claimed-handover park test, like the backoff
+        // warning pin.
+        let out = crate::test_support::run_child_test(
+            "queue::tests::escalated_entry_with_claimed_handover_parks_refresh_until_window",
+        );
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            stderr.contains(
+                "refresh: foo: old spawn revoked, awaiting watcher attestation before the newer version refreshes; parking the refresh"
+            ),
+            "stderr was: {stderr}"
+        );
+    }
+
+    #[test]
     fn escalated_entry_with_opencode_spawn_parks_refresh_and_escalates() {
         // An opencode spawn has no handover file to revoke and
         // its container may still be running: clearing the
@@ -18925,6 +18993,16 @@ mod tests {
         )
         .unwrap();
         q.escalate("foo", "worker stuck", &live()).unwrap();
+        // An earlier clean revoke already anchored the clock
+        // and its window has run out: the triage park must
+        // not let that stale anchor consume the window that
+        // follows triage.
+        q.entries
+            .iter_mut()
+            .find(|e| e.package == "foo")
+            .unwrap()
+            .revoked_at =
+            Some((now_unix() - crate::handover::ATTESTATION_WINDOW_SECS - 1).to_string());
         let newer = || {
             QueueEntry::new(
                 "foo",
@@ -18954,17 +19032,33 @@ mod tests {
             entry.escalation_reason
         );
         assert!(sidecar.is_dir());
+        // The triage park anchors no attestation clock and
+        // clears any earlier anchor: the revoke that found
+        // the anomaly starts no window, so triage time never
+        // consumes it.
+        assert_eq!(entry.revoked_at, None);
         // Triage removes the anomaly: the next refresh revokes
         // cleanly and parks for the attestation window, and
-        // past the window the newer version lands.
+        // past the window the newer version lands. The clock
+        // anchors at that first clean revoke, not earlier.
         std::fs::remove_dir(&sidecar).unwrap();
+        let before_clean_revoke = now_unix();
         assert!(
             q.add(newer(), DedupChecks::none(), &live())
                 .unwrap()
                 .is_none()
         );
         let entry = q.entries.iter_mut().find(|e| e.package == "foo").unwrap();
-        assert!(entry.revoked_at.is_some());
+        let anchored: u64 = entry
+            .revoked_at
+            .as_deref()
+            .expect("clean revoke anchors the attestation clock")
+            .parse()
+            .unwrap();
+        assert!(
+            (before_clean_revoke..=now_unix()).contains(&anchored),
+            "attestation clock anchored at {anchored}, clean revoke at {before_clean_revoke}"
+        );
         entry.revoked_at =
             Some((now_unix() - crate::handover::ATTESTATION_WINDOW_SECS - 1).to_string());
         let refreshed = q
@@ -18995,6 +19089,15 @@ mod tests {
         )
         .unwrap();
         q.escalate("foo", "worker stuck", &live()).unwrap();
+        // A stale attestation anchor from an earlier clean
+        // revoke: the triage park clears it, so triage time
+        // cannot consume the window that follows a fix.
+        q.entries
+            .iter_mut()
+            .find(|e| e.package == "foo")
+            .unwrap()
+            .revoked_at =
+            Some((now_unix() - crate::handover::ATTESTATION_WINDOW_SECS - 1).to_string());
         let newer = || {
             QueueEntry::new(
                 "foo",
@@ -19014,6 +19117,7 @@ mod tests {
         assert_eq!(entry.status, "escalated");
         assert_eq!(entry.upstream_version, "2.0");
         assert!(entry.spawn_record.is_some());
+        assert_eq!(entry.revoked_at, None);
         assert!(
             entry
                 .escalation_reason
