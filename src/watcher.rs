@@ -35,8 +35,8 @@ use crate::collectors::upstream::{
     GithubReleasesChecker, GitlabTagsChecker, TagFilter, UpstreamChecker,
 };
 use crate::collectors::{
-    Candidate, Collector, CollectorOutcome, CollectorRead, VersionOutcome, confirmed_candidate,
-    probe, pypi_name, summarize,
+    Candidate, Collector, CollectorOutcome, CollectorRead, VersionOutcome,
+    confirmed_candidate_with_corroboration, probe, pypi_name, summarize,
 };
 use crate::config::{PackageOverride, Track};
 use crate::discovery::{CoverageVerdict, PackageCoverage};
@@ -518,20 +518,22 @@ impl<'a> Watcher<'a> {
             candidates = kept;
             dropped = cut;
         }
-        // A dropped candidate that agrees with the tracked version
+        // A dropped candidate that agrees with a tracked version
         // corroborated it — it was not ignored, so it is never the
         // note. Only a dropped candidate the track actually passed
-        // over is named.
+        // over is named, and the note names the newest one: the
+        // first in priority order may be stale beside a newer
+        // candidate the track also passed over.
         let corroborated = |version: &str| {
             candidates
-                .first()
-                .is_some_and(|tracked| rpmvercmp(&tracked.version, version) == Ordering::Equal)
+                .iter()
+                .any(|tracked| rpmvercmp(&tracked.version, version) == Ordering::Equal)
         };
-        let registry_note = dropped.iter().find(|candidate| {
+        let registry_note = newest_candidate(dropped.iter().filter(|candidate| {
             self.policy
                 .needs_update(&factory_version, &candidate.version)
                 && !corroborated(&candidate.version)
-        })
+        }))
             .map(|candidate| {
                 let registry = track
                     .and_then(|track| track.registry.as_ref())
@@ -624,10 +626,10 @@ impl<'a> Watcher<'a> {
                 })
             {
                 let mut notes: Vec<WatcherNote> = registry_note.into_iter().collect();
-                if let Some(primary) = candidates.first().filter(|candidate| {
+                if let Some(primary) = newest_candidate(candidates.iter().filter(|candidate| {
                     self.policy
                         .needs_update(&factory_version, &candidate.version)
-                }) {
+                })) {
                     notes.push(WatcherNote {
                         package: package.to_string(),
                         override_applied: OverrideKind::Registry,
@@ -655,30 +657,30 @@ impl<'a> Watcher<'a> {
                 .find(|candidate| candidate.collector == registry_name)
                 .cloned();
         }
-        // An upstream confirm that errors fails the confirmation:
-        // the candidate stays unconfirmed (never queued on a garbage
-        // upstream response), and the failure is logged.
-        // The confirmation input is the tracked candidate plus the
-        // dropped ones as corroboration only: they can agree with
-        // the tracked version, never queue in its place. With no
-        // tracked candidate there is nothing to corroborate, so the
-        // list stays empty and nothing confirms. Without a track the
-        // dropped list is empty, so this is the same list.
-        let confirm_candidates: Vec<Candidate> = if candidates.is_empty() {
-            Vec::new()
-        } else {
-            candidates
-                .iter()
-                .cloned()
-                .chain(dropped.iter().cloned())
-                .collect()
-        };
+        // An upstream confirm error with nothing confirming fails
+        // the confirmation: the candidate stays unconfirmed (never
+        // queued on a garbage upstream response), and the failure
+        // is logged.
+        // The confirmation input is the kept candidates as the only
+        // ones that may queue, plus the dropped ones as
+        // corroboration only: they can agree with a kept version,
+        // never queue in its place — not even when two dropped
+        // collectors agree on a newer version among themselves.
+        // With no kept candidate nothing is eligible, so nothing
+        // confirms. Without a track the dropped list is empty, so
+        // every candidate is eligible and corroborates the rest.
+        let corroborators: Vec<Candidate> = candidates
+            .iter()
+            .cloned()
+            .chain(dropped.iter().cloned())
+            .collect();
         let registry_decided = registry_candidate.is_some();
         let candidate = if let Some(candidate) = registry_candidate {
             candidate
         } else {
-            match confirmed_candidate(
-                &confirm_candidates,
+            match confirmed_candidate_with_corroboration(
+                &candidates,
+                &corroborators,
                 upstream_ref,
                 package,
                 tag_filter.as_ref(),
@@ -687,12 +689,15 @@ impl<'a> Watcher<'a> {
                 Ok(None) => {
                     let mut notes = Vec::new();
                     if let Some(filter) = &tag_filter {
-                        // The filter rejected the primary candidate (or
-                        // there was no checker to ask): the candidate is
-                        // newer than Factory, so the track suppressed an
-                        // entry worth naming.
-                        if let Some(primary) = candidates.first()
-                            && self.policy.needs_update(&factory_version, &primary.version)
+                        // The filter rejected every candidate (or
+                        // there was no checker to ask): the newest
+                        // candidate is newer than Factory, so the
+                        // track suppressed an entry worth naming.
+                        if let Some(primary) =
+                            newest_candidate(candidates.iter().filter(|candidate| {
+                                self.policy
+                                    .needs_update(&factory_version, &candidate.version)
+                            }))
                         {
                             notes.push(tag_rejection_note(
                                 package,
@@ -1232,6 +1237,24 @@ fn tag_rejection_note(
     }
 }
 
+/// The newest candidate by `rpmvercmp`, priority order breaking
+/// ties. Notes name this candidate, never merely the first in
+/// priority order: a stale primary beside a newer candidate is not
+/// the suppression worth reporting.
+fn newest_candidate<'a>(
+    candidates: impl IntoIterator<Item = &'a Candidate>,
+) -> Option<&'a Candidate> {
+    let mut newest: Option<&Candidate> = None;
+    for candidate in candidates {
+        if newest.is_none_or(|current| {
+            rpmvercmp(&candidate.version, &current.version) == Ordering::Greater
+        }) {
+            newest = Some(candidate);
+        }
+    }
+    newest
+}
+
 // At most three workers plus the caller. Repology is probed on the
 // caller thread through the shared limiter, and the workers join in
 // priority order, never finish order.
@@ -1495,8 +1518,8 @@ mod tests {
                             assert!(url.ends_with(name));
                             r#"[{"repo":"a","version":"2","status":"newest"},{"repo":"b","version":"2","status":"newest"}]"#
                         } else if url.contains("release-monitoring.org") {
-                            assert!(url.ends_with(name));
-                            &format!(r#"{{"items":[{{"name":"{name}","version":"3"}}]}}"#)
+                            assert!(url.contains(&format!("?name={name}&items_per_page=250")));
+                            &format!(r#"{{"items":[{{"name":"{name}","stable_versions":["3"]}}]}}"#)
                         } else if url == "https://pypi.org/pypi/foo/json" {
                             assert_eq!(name, "python-foo");
                             r#"{"info":{"name":"foo","version":"3"}}"#
@@ -1512,11 +1535,13 @@ mod tests {
             watcher.check_packages(&["python-foo", "bar"], &[])
         });
         assert_eq!(entries.len(), 2);
-        assert!(
-            entries
-                .iter()
-                .all(|e| e.source == "repology" && e.upstream_version == "2")
-        );
+        // python-foo: Anitya and PyPI agree on the newer 3, which
+        // confirms ahead of Repology's older multi-source 2. bar:
+        // Anitya's lone 3 does not confirm, so Repology's 2 queues.
+        assert_eq!(entries[0].source, "anitya");
+        assert_eq!(entries[0].upstream_version, "3");
+        assert_eq!(entries[1].source, "repology");
+        assert_eq!(entries[1].upstream_version, "2");
         assert!(coverage.warnings.is_empty());
         let sources = |i: usize| {
             coverage.packages[i]
@@ -1789,7 +1814,7 @@ mod tests {
                 r#"[{"repo":"a","version":"3.0","status":"newest"},{"repo":"b","version":"3.0","status":"newest"}]"#,
             )
             .with(
-                "https://release-monitoring.org/api/v2/projects/?name=nodejs-foo",
+                "https://release-monitoring.org/api/v2/projects/?name=nodejs-foo&items_per_page=250",
                 r#"{"items": []}"#,
             )
             .with_status("https://registry.npmjs.org/foo", 404, "not found")
@@ -1822,7 +1847,7 @@ mod tests {
                 "not found",
             )
             .with(
-                "https://release-monitoring.org/api/v2/projects/?name=nodejs-foo",
+                "https://release-monitoring.org/api/v2/projects/?name=nodejs-foo&items_per_page=250",
                 r#"{"items": []}"#,
             )
             .with(
@@ -2122,7 +2147,7 @@ mod tests {
                 r#"[{"repo": "fedora_41", "version": "2.0", "status": "newest"}, {"repo": "debian_12", "version": "2.0", "status": "newest"}]"#,
             )
             .with(
-                "https://release-monitoring.org/api/v2/projects/?name=foo",
+                "https://release-monitoring.org/api/v2/projects/?name=foo&items_per_page=250",
                 r#"{"items": []}"#,
             )
             .with(
@@ -2169,7 +2194,7 @@ mod tests {
                 r#"[{"repo": "fedora_41", "version": "2.0", "status": "newest"}, {"repo": "debian_12", "version": "2.0", "status": "newest"}]"#,
             )
             .with(
-                "https://release-monitoring.org/api/v2/projects/?name=libdbus-c%2B%2B",
+                "https://release-monitoring.org/api/v2/projects/?name=libdbus-c%2B%2B&items_per_page=250",
                 r#"{"items": []}"#,
             )
             .with(
@@ -2196,7 +2221,7 @@ mod tests {
                 r#"[{"repo": "fedora_41", "version": "2.0", "status": "newest"}, {"repo": "debian_12", "version": "2.0", "status": "newest"}]"#,
             )
             .with(
-                "https://release-monitoring.org/api/v2/projects/?name=foo",
+                "https://release-monitoring.org/api/v2/projects/?name=foo&items_per_page=250",
                 r#"{"items": []}"#,
             )
             .with(
@@ -2219,7 +2244,7 @@ mod tests {
         let http = FakeHttpClient::new()
             .with("https://repology.org/api/v1/project/foo", "[]")
             .with(
-                "https://release-monitoring.org/api/v2/projects/?name=foo",
+                "https://release-monitoring.org/api/v2/projects/?name=foo&items_per_page=250",
                 r#"{"items": []}"#,
             )
             .with(
@@ -2243,7 +2268,7 @@ mod tests {
                 r#"[{"repo": "fedora_41", "version": "1.0~rc1", "status": "newest"}, {"repo": "debian_12", "version": "1.0~rc1", "status": "newest"}]"#,
             )
             .with(
-                "https://release-monitoring.org/api/v2/projects/?name=foo",
+                "https://release-monitoring.org/api/v2/projects/?name=foo&items_per_page=250",
                 r#"{"items": []}"#,
             )
             .with(
@@ -2270,7 +2295,7 @@ mod tests {
                 r#"[{"repo": "fedora_41", "version": "2.0", "status": "newest"}, {"repo": "debian_12", "version": "2.0", "status": "newest"}]"#,
             )
             .with(
-                "https://release-monitoring.org/api/v2/projects/?name=foo",
+                "https://release-monitoring.org/api/v2/projects/?name=foo&items_per_page=250",
                 r#"{"items": []}"#,
             )
             .with(
@@ -2300,7 +2325,7 @@ mod tests {
                 r#"[{"repo": "fedora_41", "version": "2.0", "status": "newest"}, {"repo": "debian_12", "version": "2.0", "status": "newest"}]"#,
             )
             .with(
-                "https://release-monitoring.org/api/v2/projects/?name=foo",
+                "https://release-monitoring.org/api/v2/projects/?name=foo&items_per_page=250",
                 r#"{"items": []}"#,
             )
             .with(
@@ -2325,7 +2350,7 @@ mod tests {
                 r#"[{"repo": "fedora_41", "version": "2.0", "status": "newest"}, {"repo": "debian_12", "version": "2.0", "status": "newest"}]"#,
             )
             .with(
-                "https://release-monitoring.org/api/v2/projects/?name=foo",
+                "https://release-monitoring.org/api/v2/projects/?name=foo&items_per_page=250",
                 r#"{"items": []}"#,
             )
             .with(
@@ -2381,7 +2406,7 @@ mod tests {
                 r#"[{"repo": "fedora_41", "version": "2.0", "status": "newest"}, {"repo": "debian_12", "version": "2.0", "status": "newest"}]"#,
             )
             .with(
-                "https://release-monitoring.org/api/v2/projects/?name=foo",
+                "https://release-monitoring.org/api/v2/projects/?name=foo&items_per_page=250",
                 r#"{"items": []}"#,
             )
             .with(
@@ -2407,7 +2432,7 @@ mod tests {
                 r#"[{"repo": "fedora_41", "version": "2.0", "status": "newest"}, {"repo": "debian_12", "version": "2.0", "status": "newest"}]"#,
             )
             .with(
-                "https://release-monitoring.org/api/v2/projects/?name=foo",
+                "https://release-monitoring.org/api/v2/projects/?name=foo&items_per_page=250",
                 r#"{"items": []}"#,
             )
             .with(
@@ -2433,8 +2458,8 @@ mod tests {
         let http = FakeHttpClient::new()
             .with("https://repology.org/api/v1/project/foo", "[]")
             .with(
-                "https://release-monitoring.org/api/v2/projects/?name=foo",
-                r#"{"items": [{"name": "foo", "version": "2.0"}]}"#,
+                "https://release-monitoring.org/api/v2/projects/?name=foo&items_per_page=250",
+                r#"{"items": [{"name": "foo", "stable_versions": ["2.0"]}]}"#,
             )
             .with(
                 "https://distrowatch.com/table.php?distribution=opensuse",
@@ -2461,7 +2486,7 @@ mod tests {
                 r#"[{"repo": "fedora_41", "version": "2.0", "status": "newest"}, {"repo": "debian_12", "version": "2.0", "status": "newest"}]"#,
             )
             .with(
-                "https://release-monitoring.org/api/v2/projects/?name=good",
+                "https://release-monitoring.org/api/v2/projects/?name=good&items_per_page=250",
                 r#"{"items": []}"#,
             )
             .with(
@@ -2711,8 +2736,8 @@ mod tests {
         let http = FakeHttpClient::new()
             .with("https://repology.org/api/v1/project/foo", r#"[]"#)
             .with(
-                "https://release-monitoring.org/api/v2/projects/?name=foo",
-                r#"{"items": [{"name": "foo", "version": "2.0"}]}"#,
+                "https://release-monitoring.org/api/v2/projects/?name=foo&items_per_page=250",
+                r#"{"items": [{"name": "foo", "stable_versions": ["2.0"]}]}"#,
             )
             .with(
                 "https://distrowatch.com/table.php?distribution=opensuse",
@@ -2752,7 +2777,7 @@ mod tests {
                 r#"[{"repo": "fedora_41", "version": "2.0", "status": "newest"}]"#,
             )
             .with(
-                "https://release-monitoring.org/api/v2/projects/?name=foo",
+                "https://release-monitoring.org/api/v2/projects/?name=foo&items_per_page=250",
                 r#"{"items": []}"#,
             )
             .with(
@@ -2855,7 +2880,7 @@ mod tests {
                 r#"[{"repo": "fedora_41", "version": "0.12", "status": "newest"}, {"repo": "debian_12", "version": "0.12", "status": "newest"}]"#,
             )
             .with(
-                "https://release-monitoring.org/api/v2/projects/?name=flowgrind",
+                "https://release-monitoring.org/api/v2/projects/?name=flowgrind&items_per_page=250",
                 r#"{"items": []}"#,
             )
             .with(
@@ -2884,7 +2909,7 @@ mod tests {
                 r#"[{"repo": "fedora_41", "version": "0.12", "status": "newest"}, {"repo": "debian_12", "version": "0.12", "status": "newest"}]"#,
             )
             .with(
-                "https://release-monitoring.org/api/v2/projects/?name=flowgrind",
+                "https://release-monitoring.org/api/v2/projects/?name=flowgrind&items_per_page=250",
                 r#"{"items": []}"#,
             )
             .with(
@@ -2948,7 +2973,7 @@ mod tests {
                 r#"[{"repo": "fedora_41", "version": "2.0", "status": "newest"}, {"repo": "debian_12", "version": "2.0", "status": "newest"}]"#,
             )
             .with(
-                "https://release-monitoring.org/api/v2/projects/?name=foo",
+                "https://release-monitoring.org/api/v2/projects/?name=foo&items_per_page=250",
                 r#"{"items": []}"#,
             )
             .with(
@@ -2979,7 +3004,7 @@ mod tests {
                 r#"[{"repo": "fedora_41", "version": "2.0", "status": "newest"}, {"repo": "debian_12", "version": "2.0", "status": "newest"}]"#,
             )
             .with(
-                "https://release-monitoring.org/api/v2/projects/?name=foo",
+                "https://release-monitoring.org/api/v2/projects/?name=foo&items_per_page=250",
                 r#"{"items": []}"#,
             )
             .with(
@@ -3009,7 +3034,7 @@ mod tests {
                 r#"[{"repo": "fedora_41", "version": "2.0", "status": "newest"}, {"repo": "debian_12", "version": "2.0", "status": "newest"}]"#,
             )
             .with(
-                "https://release-monitoring.org/api/v2/projects/?name=foo",
+                "https://release-monitoring.org/api/v2/projects/?name=foo&items_per_page=250",
                 r#"{"items": []}"#,
             )
             .with(
@@ -3040,7 +3065,7 @@ mod tests {
                 r#"[{"repo": "fedora_41", "version": "2.0", "status": "newest"}, {"repo": "debian_12", "version": "2.0", "status": "newest"}]"#,
             )
             .with(
-                "https://release-monitoring.org/api/v2/projects/?name=foo",
+                "https://release-monitoring.org/api/v2/projects/?name=foo&items_per_page=250",
                 r#"{"items": []}"#,
             )
             .with(
@@ -3077,7 +3102,7 @@ mod tests {
                     &repology,
                 )
                 .with(
-                    &format!("https://release-monitoring.org/api/v2/projects/?name={package}"),
+                    &format!("https://release-monitoring.org/api/v2/projects/?name={package}&items_per_page=250"),
                     r#"{"items": []}"#,
                 )
                 .with(
@@ -3254,6 +3279,65 @@ mod tests {
     }
 
     #[test]
+    fn stale_repology_does_not_suppress_agreeing_newer_secondaries() {
+        // Repology is stale at 2.0 with a single `newest` repo, so
+        // it does not confirm on its own; Anitya and PyPI agree on
+        // the newer 2.1, which queues instead of being suppressed
+        // by the primary.
+        let http = sweep_http(&[("python3-requests", "1.9", "2.0")])
+            .with(
+                "https://repology.org/api/v1/project/python3-requests",
+                r#"[{"repo": "fedora_41", "version": "2.0", "status": "newest"}]"#,
+            )
+            .with(
+                "https://release-monitoring.org/api/v2/projects/?name=python3-requests&items_per_page=250",
+                r#"{"items": [{"name": "python3-requests", "stable_versions": ["2.1"]}], "total_items": 1}"#,
+            )
+            .with(
+                "https://pypi.org/pypi/requests/json",
+                r#"{"info": {"name": "requests", "version": "2.1"}}"#,
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live());
+        let (entries, coverage) = watcher.check_packages(&["python3-requests"], &[]);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].upstream_version, "2.1");
+        assert_eq!(entries[0].source, "anitya");
+        assert!(coverage.notes.is_empty());
+    }
+
+    #[test]
+    fn registry_track_dropped_agreement_never_queues() {
+        // The track selects PyPI: Repology and Anitya agreeing on a
+        // newer 2.1 corroborate each other, never the tracked 2.0,
+        // so nothing queues and the note names the passed-over
+        // version.
+        let http = sweep_http(&[("python3-requests", "1.9", "2.1")])
+            .with(
+                "https://release-monitoring.org/api/v2/projects/?name=python3-requests&items_per_page=250",
+                r#"{"items": [{"name": "python3-requests", "stable_versions": ["2.1"]}], "total_items": 1}"#,
+            )
+            .with(
+                "https://pypi.org/pypi/requests/json",
+                r#"{"info": {"name": "requests", "version": "2.0"}}"#,
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live());
+        let overrides = overrides_for(
+            "package_overrides:\n  python3-requests:\n    track:\n      registry: pypi\n",
+        );
+        let (entries, coverage) = watcher.check_packages(&["python3-requests"], &overrides);
+        assert!(entries.is_empty());
+        assert_eq!(coverage.notes.len(), 1);
+        assert_eq!(coverage.notes[0].override_applied, OverrideKind::Track);
+        assert!(
+            coverage.notes[0].reason.contains("2.1"),
+            "note names the ignored candidate: {}",
+            coverage.notes[0].reason
+        );
+    }
+
+    #[test]
     fn registry_track_corroborating_candidate_is_not_noted_as_ignored() {
         // The corroborating Repology candidate confirmed the
         // tracked PyPI version; the pin suppresses the entry, so
@@ -3288,8 +3372,8 @@ mod tests {
                 r#"{"info": {"name": "requests", "version": "2.0"}}"#,
             )
             .with(
-                "https://release-monitoring.org/api/v2/projects/?name=python3-requests",
-                r#"{"items": [{"name": "python3-requests", "version": "2.1", "versions": ["2.1"]}], "items_per_page": 25, "page": 1, "total_items": 1}"#,
+                "https://release-monitoring.org/api/v2/projects/?name=python3-requests&items_per_page=250",
+                r#"{"items": [{"name": "python3-requests", "version": "2.1", "stable_versions": ["2.1"], "versions": ["2.1"]}], "items_per_page": 250, "page": 1, "total_items": 1}"#,
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
         let dry_run = dry();
@@ -3567,7 +3651,7 @@ mod tests {
                 r#"[{"repo": "fedora_41", "version": "3.0", "status": "newest"}, {"repo": "debian_12", "version": "3.0", "status": "newest"}]"#,
             )
             .with(
-                "https://release-monitoring.org/api/v2/projects/?name=python3-requests",
+                "https://release-monitoring.org/api/v2/projects/?name=python3-requests&items_per_page=250",
                 r#"{"items": []}"#,
             )
             .with(
@@ -3611,7 +3695,7 @@ mod tests {
                 r#"[{"repo": "fedora_41", "version": "3.0", "status": "newest"}, {"repo": "debian_12", "version": "3.0", "status": "newest"}]"#,
             )
             .with(
-                "https://release-monitoring.org/api/v2/projects/?name=python3-requests",
+                "https://release-monitoring.org/api/v2/projects/?name=python3-requests&items_per_page=250",
                 r#"{"items": []}"#,
             )
             .with(
@@ -3656,7 +3740,7 @@ mod tests {
                 r#"[{"repo": "fedora_41", "version": "0.12", "status": "newest"}, {"repo": "debian_12", "version": "0.12", "status": "newest"}]"#,
             )
             .with(
-                "https://release-monitoring.org/api/v2/projects/?name=flowgrind",
+                "https://release-monitoring.org/api/v2/projects/?name=flowgrind&items_per_page=250",
                 r#"{"items": []}"#,
             )
             .with(
@@ -3687,7 +3771,7 @@ mod tests {
                 r#"[{"repo": "fedora_41", "version": "0.12", "status": "newest"}, {"repo": "debian_12", "version": "0.12", "status": "newest"}]"#,
             )
             .with(
-                "https://release-monitoring.org/api/v2/projects/?name=flowgrind",
+                "https://release-monitoring.org/api/v2/projects/?name=flowgrind&items_per_page=250",
                 r#"{"items": []}"#,
             )
             .with(
@@ -3720,7 +3804,7 @@ mod tests {
                 r#"[{"repo": "fedora_41", "version": "2.0", "status": "newest"}, {"repo": "debian_12", "version": "2.0", "status": "newest"}]"#,
             )
             .with(
-                "https://release-monitoring.org/api/v2/projects/?name=foo",
+                "https://release-monitoring.org/api/v2/projects/?name=foo&items_per_page=250",
                 r#"{"items": []}"#,
             )
             .with(
@@ -3763,7 +3847,7 @@ mod tests {
                 r#"[{"repo": "fedora_41", "version": "3.0", "status": "newest"}, {"repo": "debian_12", "version": "3.0", "status": "newest"}]"#,
             )
             .with(
-                "https://release-monitoring.org/api/v2/projects/?name=nodejs-foo",
+                "https://release-monitoring.org/api/v2/projects/?name=nodejs-foo&items_per_page=250",
                 r#"{"items": []}"#,
             )
             .with("https://registry.npmjs.org/foo", "{}")
@@ -3801,7 +3885,7 @@ mod tests {
                 r#"[{"repo": "fedora_41", "version": "3.0", "status": "newest"}, {"repo": "debian_12", "version": "3.0", "status": "newest"}]"#,
             )
             .with(
-                "https://release-monitoring.org/api/v2/projects/?name=foo",
+                "https://release-monitoring.org/api/v2/projects/?name=foo&items_per_page=250",
                 r#"{"items": []}"#,
             )
             .with(
@@ -3843,7 +3927,7 @@ mod tests {
                 r#"[{"repo": "fedora_41", "version": "3.0", "status": "newest"}, {"repo": "debian_12", "version": "3.0", "status": "newest"}]"#,
             )
             .with(
-                "https://release-monitoring.org/api/v2/projects/?name=foo",
+                "https://release-monitoring.org/api/v2/projects/?name=foo&items_per_page=250",
                 r#"{"items": []}"#,
             )
             .with(
@@ -3883,7 +3967,7 @@ mod tests {
                 r#"[{"repo": "fedora_41", "version": "2.0", "status": "newest"}, {"repo": "debian_12", "version": "2.0", "status": "newest"}]"#,
             )
             .with(
-                "https://release-monitoring.org/api/v2/projects/?name=foo",
+                "https://release-monitoring.org/api/v2/projects/?name=foo&items_per_page=250",
                 r#"{"items": []}"#,
             )
             .with_status("https://pypi.org/pypi/foo/json", 404, "not found")
@@ -3912,7 +3996,7 @@ mod tests {
                 r#"[{"repo": "fedora_41", "version": "3.0", "status": "newest"}, {"repo": "debian_12", "version": "3.0", "status": "newest"}]"#,
             )
             .with(
-                "https://release-monitoring.org/api/v2/projects/?name=nodejs-foo",
+                "https://release-monitoring.org/api/v2/projects/?name=nodejs-foo&items_per_page=250",
                 r#"{"items": []}"#,
             )
             .with(
@@ -3945,7 +4029,7 @@ mod tests {
                 r#"[{"repo": "fedora_41", "version": "3.0", "status": "newest"}, {"repo": "debian_12", "version": "3.0", "status": "newest"}]"#,
             )
             .with(
-                "https://release-monitoring.org/api/v2/projects/?name=nodejs-foo",
+                "https://release-monitoring.org/api/v2/projects/?name=nodejs-foo&items_per_page=250",
                 r#"{"items": []}"#,
             )
             .with(
@@ -3978,7 +4062,7 @@ mod tests {
                 r#"[{"repo": "fedora_41", "version": "3.0", "status": "newest"}, {"repo": "debian_12", "version": "3.0", "status": "newest"}]"#,
             )
             .with(
-                "https://release-monitoring.org/api/v2/projects/?name=nodejs-foo",
+                "https://release-monitoring.org/api/v2/projects/?name=nodejs-foo&items_per_page=250",
                 r#"{"items": []}"#,
             )
             .with(
@@ -4008,7 +4092,7 @@ mod tests {
                 r#"[{"repo": "fedora_41", "version": "3.0", "status": "newest"}, {"repo": "debian_12", "version": "3.0", "status": "newest"}]"#,
             )
             .with(
-                "https://release-monitoring.org/api/v2/projects/?name=foo",
+                "https://release-monitoring.org/api/v2/projects/?name=foo&items_per_page=250",
                 r#"{"items": []}"#,
             )
             .with(
@@ -4041,7 +4125,7 @@ mod tests {
                 r#"[{"repo": "fedora_41", "version": "0.12", "status": "newest"}, {"repo": "debian_12", "version": "0.12", "status": "newest"}]"#,
             )
             .with(
-                "https://release-monitoring.org/api/v2/projects/?name=flowgrind",
+                "https://release-monitoring.org/api/v2/projects/?name=flowgrind&items_per_page=250",
                 r#"{"items": []}"#,
             )
             .with(
@@ -4082,7 +4166,7 @@ mod tests {
                 r#"[{"repo": "fedora_41", "version": "0.12", "status": "newest"}, {"repo": "debian_12", "version": "0.12", "status": "newest"}]"#,
             )
             .with(
-                "https://release-monitoring.org/api/v2/projects/?name=flowgrind",
+                "https://release-monitoring.org/api/v2/projects/?name=flowgrind&items_per_page=250",
                 r#"{"items": []}"#,
             )
             .with(
@@ -4122,7 +4206,7 @@ mod tests {
                 r#"[{"repo": "fedora_41", "version": "0.12", "status": "newest"}, {"repo": "debian_12", "version": "0.12", "status": "newest"}]"#,
             )
             .with(
-                "https://release-monitoring.org/api/v2/projects/?name=flowgrind",
+                "https://release-monitoring.org/api/v2/projects/?name=flowgrind&items_per_page=250",
                 r#"{"items": []}"#,
             )
             .with(
@@ -4168,7 +4252,7 @@ mod tests {
                 r#"[{"repo": "fedora_41", "version": "2.0", "status": "newest"}]"#,
             )
             .with(
-                "https://release-monitoring.org/api/v2/projects/?name=foo",
+                "https://release-monitoring.org/api/v2/projects/?name=foo&items_per_page=250",
                 r#"{"items": []}"#,
             )
             .with(
@@ -4222,7 +4306,7 @@ mod tests {
                 r#"[{"repo": "fedora_41", "version": "2.0", "status": "newest"}]"#,
             )
             .with(
-                "https://release-monitoring.org/api/v2/projects/?name=foo",
+                "https://release-monitoring.org/api/v2/projects/?name=foo&items_per_page=250",
                 r#"{"items": []}"#,
             )
             .with(
@@ -4269,7 +4353,7 @@ mod tests {
                 r#"[{"repo": "fedora_41", "version": "2.0", "status": "newest"}]"#,
             )
             .with(
-                "https://release-monitoring.org/api/v2/projects/?name=foo",
+                "https://release-monitoring.org/api/v2/projects/?name=foo&items_per_page=250",
                 r#"{"items": []}"#,
             )
             .with(
@@ -4307,7 +4391,7 @@ mod tests {
                 r#"[{"repo": "fedora_41", "version": "3.0", "status": "newest"}, {"repo": "debian_12", "version": "3.0", "status": "newest"}]"#,
             )
             .with(
-                "https://release-monitoring.org/api/v2/projects/?name=python3-requests",
+                "https://release-monitoring.org/api/v2/projects/?name=python3-requests&items_per_page=250",
                 r#"{"items": []}"#,
             )
             .with(
@@ -4350,7 +4434,7 @@ mod tests {
                 r#"[{"repo": "fedora_41", "version": "3.0", "status": "newest"}, {"repo": "debian_12", "version": "3.0", "status": "newest"}]"#,
             )
             .with(
-                "https://release-monitoring.org/api/v2/projects/?name=python3-requests",
+                "https://release-monitoring.org/api/v2/projects/?name=python3-requests&items_per_page=250",
                 r#"{"items": []}"#,
             )
             .with(
@@ -4396,7 +4480,7 @@ mod tests {
                 r#"[{"repo": "fedora_41", "version": "3.0", "status": "newest"}, {"repo": "debian_12", "version": "3.0", "status": "newest"}]"#,
             )
             .with(
-                "https://release-monitoring.org/api/v2/projects/?name=nodejs-foo",
+                "https://release-monitoring.org/api/v2/projects/?name=nodejs-foo&items_per_page=250",
                 r#"{"items": []}"#,
             )
             .with(

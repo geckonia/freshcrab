@@ -13865,7 +13865,7 @@ mod discovery_tests {
                 .with("https://api.opensuse.org/source/openSUSE:Factory", r#"<directory><entry name="foo"/></directory>"#)
                 .with(&sr, submissions)
                 .with("https://api.opensuse.org/source/openSUSE:Factory/foo/_meta", r#"<package name="foo" project="openSUSE:Factory"/>"#)
-                .with("https://release-monitoring.org/api/v2/projects/?name=foo",r#"{"items":[]}"#)
+                .with("https://release-monitoring.org/api/v2/projects/?name=foo&items_per_page=250",r#"{"items":[]}"#)
                 .with("https://distrowatch.com/table.php?distribution=opensuse","<table><tr><td>bar</td><td>1.0</td></tr></table>")
                 .with("https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec", match case {
                     "current" => "Version: 2.0\n",

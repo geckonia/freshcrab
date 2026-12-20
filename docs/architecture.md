@@ -845,7 +845,7 @@ in-progress items, and the reconciliation state for parked items.
 | Priority | Collector | What it gives |
 |---|---|---|
 | 1 (primary) | **Repology** (repology.org) | Newest version across hundreds of distros and upstreams, JSON API (`GET /api/v1/project/<name>`). Statuses: newest, devel, unique, outdated, legacy, rolling, noscheme, incorrect, untrusted, ignored. Rate limit 1 request/second, 500 requests/day (our own margin under the ~1000/day block threshold third-party configs report — the official terms state no daily number), 429 blocks the API for the rest of the day; all enforced by a shared limiter in the client, never by callers. When the API is unavailable, capped, or blocked, the daily database dump answers instead: `repology-database-dump-latest.sql.zst` from dumps.repology.org, streamed and parsed (never restored to PostgreSQL), one download and one scan per day. A 400 (bad request) never falls back: the request itself is refused, so the error propagates. |
-| 2 | **Anitya / release-monitoring.org** | Upstream releases (GitHub, GitLab, PyPI, ...), JSON API (`GET /api/v2/projects/?name=<name>`). |
+| 2 | **Anitya / release-monitoring.org** | Upstream releases (GitHub, GitLab, PyPI, ...), JSON API (`GET /api/v2/projects/?name=<name>&items_per_page=250`). The candidate is the first `stable_versions` entry of the case-insensitively name-matched project; duplicate matching projects that disagree, and a page truncated below `total_items`, read as a lost source. |
 | 3 | **PyPI JSON API** | `https://pypi.org/pypi/<name>/json`, for Python packages only — by the PyPI name from `Source0:` when the spec names one, else by the package-name prefix. The latest stable version (`info.version`, or the highest stable release by PEP 440 order when it is a pre-release, upload date breaking ties between PEP 440-equal versions). |
 | 4 | **npm registry** | `https://registry.npmjs.org/<name>`, for packages whose `Source0:` names an npm tarball. The `dist-tags.latest` version, or the highest stable version by SemVer precedence when latest is a pre-release, publication date breaking equal-precedence ties. |
 | 5 | **crates.io** | The sparse index (`https://index.crates.io/<path>` derived from the name), for packages whose `Source0:` names a crates.io crate. The highest live stable version by SemVer precedence, publication time breaking equal-precedence ties; yanked versions never count. |
@@ -887,6 +887,16 @@ into the production watcher — GitHub releases and GitLab tags, each
 with a release-date veto.
 
 ### Confirmation rule
+
+Candidates are tried newest first (`rpmvercmp`, collector priority
+breaking ties) and the first confirmed candidate queues: a stale
+primary collector does not suppress a newer version the other
+collectors confirm, and an unconfirmed newer candidate does not veto
+a confirmed older one. An upstream check that errors on one candidate
+is deferred while the remaining candidates are tried and surfaces only
+when nothing confirms. A registry track keeps its selected collector
+as the only candidate that may queue; the other collectors only
+corroborate it.
 
 A candidate version is queued only when it is confirmed:
 
