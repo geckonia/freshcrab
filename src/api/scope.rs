@@ -726,8 +726,9 @@ pub(super) fn handle(
     // Scope is loopback-only: no bearer token opens it, and a
     // presented header fails closed rather than being
     // laundered by a loopback proxy hop.
-    if mutation_authorized(remote, request.authorization.as_deref(), None).is_none() {
-        return Response::loopback_only_forbidden();
+    if let Some(refusal) = Response::loopback_only_refusal(remote, request.authorization.as_deref())
+    {
+        return refusal;
     }
     if request.path == "/api/scope" {
         if request.method != "GET" {

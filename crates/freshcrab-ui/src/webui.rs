@@ -544,7 +544,7 @@ fn render_efficiency_metrics(metrics: &EfficiencyMetricsDto) -> String {
 fn render_tool_metrics(tool_metrics: &ToolMetricsDto) -> String {
     let geectl = &tool_metrics.geectl;
     let mut out = String::from(
-        "<div id=\"tool-metrics\"><h2>Tool metrics</h2>\n<div class=\"overflow-auto\" tabindex=\"0\" role=\"region\" aria-label=\"Tool metrics\"><table>\n",
+        "<div id=\"tool-metrics\"><h2>Tool metrics</h2>\n<div class=\"overflow-auto\" tabindex=\"0\" role=\"region\" aria-label=\"Tool metrics\"><table class=\"narrow\">\n",
     );
     for (label, value) in [
         ("geectl HTTP requests", geectl.http_requests),
@@ -1665,7 +1665,7 @@ fn breakdown_table(title: &str, map: &BTreeMap<String, u64>) -> String {
     let mut rows: Vec<(&String, &u64)> = map.iter().collect();
     rows.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
     out.push_str(&format!(
-        "<div class=\"overflow-auto\" tabindex=\"0\" role=\"region\" aria-label=\"{}\"><table><thead><tr><th>Reason</th><th>Count</th></tr></thead>\n<tbody>\n",
+        "<div class=\"overflow-auto\" tabindex=\"0\" role=\"region\" aria-label=\"{}\"><table class=\"narrow\"><thead><tr><th>Reason</th><th>Count</th></tr></thead>\n<tbody>\n",
         escape_html(title)
     ));
     for (name, count) in rows {

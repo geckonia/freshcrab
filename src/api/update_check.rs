@@ -55,10 +55,15 @@ fn post(
     // Update-check is loopback-only: no bearer token opens it,
     // and a presented header fails closed rather than being
     // laundered by a loopback proxy hop.
-    if mutation_authorized(remote, request.authorization.as_deref(), None).is_none()
-        || !request.update_check_v1
+    if let Some(refusal) = Response::loopback_only_refusal(remote, request.authorization.as_deref())
     {
-        return Response::loopback_only_forbidden();
+        return refusal;
+    }
+    // A legacy UI proxy forwards from a loopback peer but
+    // cannot send the protocol header: name the upgrade,
+    // not the topology rule the operator already satisfies.
+    if !request.update_check_v1 {
+        return Response::forbidden_message(true, UPDATE_CHECK_PROTOCOL_MESSAGE);
     }
     if !is_json_content_type(request.content_type.as_deref()) {
         return Response::unsupported_media_type(true);
@@ -202,7 +207,9 @@ mod tests {
                 Some(peer.parse().unwrap()),
             ) {
                 Ok(request) => request,
-                Err(ParseError::Forbidden) => return Response::forbidden(true),
+                Err(ParseError::Forbidden(message)) => {
+                    return Response::forbidden_message(true, message);
+                }
                 Err(e) => panic!("unexpected parse error: {e:?}"),
             };
             post(
@@ -216,22 +223,68 @@ mod tests {
             )
         };
         let local = "127.0.0.1:1234";
-        for headers in [
+        let named = [
+            "protocol header",
+            "protocol header",
+            "protocol header",
+            "protocol header",
+            "cross-origin",
+            "does not accept a credential",
+        ];
+        for (headers, named) in [
             "",
             "Freshcrab-Worker-Control: 1\r\n",
             "Freshcrab-Update-Check: v2\r\n",
             "Freshcrab-Update-Check: v1\r\nfreshcrab-update-check: v1\r\n",
             "Freshcrab-Update-Check: v1\r\nOrigin: https://other.example\r\n",
             "Freshcrab-Update-Check: v1\r\nAuthorization: Bearer 0123456789abcdef0123456789abcdef\r\n",
-        ] {
-            assert_eq!(send_with(BODY, local, headers).status, 403, "{headers:?}");
+        ]
+        .into_iter()
+        .zip(named)
+        {
+            let response = send_with(BODY, local, headers);
+            assert_eq!(response.status, 403, "{headers:?}");
+            assert!(
+                response.body.contains(named),
+                "{headers:?} 403 must name {named:?}, got {}",
+                response.body
+            );
         }
         let send = |body: &str, peer: &str| send_with(body, peer, "Freshcrab-Update-Check: v1\r\n");
         resolved.set("obs/https/other.example");
         assert_eq!(send(BODY, local).status, 409);
         assert!(!std::path::Path::new(path).exists());
         resolved.set(INSTANCE);
-        assert_eq!(send(BODY, "192.0.2.1:1234").status, 403);
+        let remote = send(BODY, "192.0.2.1:1234");
+        assert_eq!(remote.status, 403);
+        assert!(
+            remote.body.contains("host networking"),
+            "remote 403 must name the loopback rule, got {}",
+            remote.body
+        );
+        // A legacy proxy from a remote peer is still the
+        // topology refusal first; a presented credential is
+        // named as such from any peer.
+        let legacy_remote = send_with(BODY, "192.0.2.1:1234", "");
+        assert_eq!(legacy_remote.status, 403);
+        assert!(
+            legacy_remote.body.contains("host networking"),
+            "legacy remote 403 must name the loopback rule, got {}",
+            legacy_remote.body
+        );
+        let credentialed_remote = send_with(
+            BODY,
+            "192.0.2.1:1234",
+            "Freshcrab-Update-Check: v1\r\nAuthorization: Bearer dummy\r\n",
+        );
+        assert_eq!(credentialed_remote.status, 403);
+        assert!(
+            credentialed_remote
+                .body
+                .contains("does not accept a credential"),
+            "credentialed 403 must name the credential, got {}",
+            credentialed_remote.body
+        );
         assert!(queue.lock().unwrap().update_checks.is_empty());
         assert!(published.load().snapshot.is_none());
         assert!(requests.try_recv().is_err());

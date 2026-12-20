@@ -882,9 +882,12 @@ impl std::fmt::Debug for HttpRequest {
 /// line, a bad header, a non-UTF-8 head), oversized (past the
 /// caps), or incomplete (EOF or timeout). Keep the target when
 /// known so the listener can audit refusals and return JSON for `/api/*`.
+/// `Forbidden` is an update-check parse refusal (cross-origin
+/// or a bad protocol header) and carries the named 403 body
+/// both hops answer with, never a bare "forbidden".
 #[derive(Debug, PartialEq, Eq)]
 pub enum ParseError {
-    Forbidden,
+    Forbidden(&'static str),
     Malformed(Option<String>),
     Oversized(Option<String>),
     Incomplete(Option<String>),
@@ -1307,7 +1310,7 @@ fn parse_head(
             authorization = Some(value.trim().to_string());
         } else if update_check && name.eq_ignore_ascii_case("Freshcrab-Update-Check") {
             if update_check_v1 || value.trim_matches([' ', '\t']) != "v1" {
-                return Err(ParseError::Forbidden);
+                return Err(ParseError::Forbidden(UPDATE_CHECK_PROTOCOL_MESSAGE));
             }
             update_check_v1 = true;
         } else if gated {
@@ -1327,7 +1330,7 @@ fn parse_head(
             if slot.replace(value.trim()).is_some() {
                 if update_check {
                     eprintln!("refused cross-origin update check");
-                    return Err(ParseError::Forbidden);
+                    return Err(ParseError::Forbidden(CROSS_ORIGIN_UPDATE_CHECK_MESSAGE));
                 }
                 return Err(ParseError::Malformed(Some(target.to_string())));
             }
@@ -1367,7 +1370,7 @@ fn parse_head(
     if !origin_allowed {
         if update_check {
             eprintln!("refused cross-origin update check");
-            return Err(ParseError::Forbidden);
+            return Err(ParseError::Forbidden(CROSS_ORIGIN_UPDATE_CHECK_MESSAGE));
         }
         return Err(ParseError::Malformed(Some(target.to_string())));
     }
@@ -1553,13 +1556,29 @@ impl Response {
         )
     }
 
+    /// The themed 404 page both 404 constructors answer with
+    /// for page requests: the token sheet, lang, viewport and
+    /// color-scheme like every other page, never bare HTML.
+    fn not_found_page(message: &str) -> String {
+        format!(
+            "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+             <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+             <meta name=\"color-scheme\" content=\"light dark\">\
+             <meta name=\"theme-color\" media=\"(prefers-color-scheme: light)\" content=\"#fff8ee\">\
+             <meta name=\"theme-color\" media=\"(prefers-color-scheme: dark)\" content=\"#141210\">\
+             <title>freshcrab 404 {message}</title><style>{}</style></head>\
+             <body><main><h1>404 {message}</h1><p><a href=\"/\">back to the queue</a></p></main></body></html>",
+            theme::THEME_CSS
+        )
+    }
+
     pub fn not_found(json: bool) -> Self {
         Self::error(
             404,
             "Not Found",
             json,
             &Self::json_error_body("no such item"),
-            "<!DOCTYPE html><html><body><h1>404 no such item</h1><p><a href=\"/\">back to the queue</a></p></body></html>",
+            &Self::not_found_page("no such item"),
         )
     }
 
@@ -1572,7 +1591,7 @@ impl Response {
             "Not Found",
             json,
             &Self::json_error_body("no such route"),
-            "<!DOCTYPE html><html><body><h1>404 no such route</h1><p><a href=\"/\">back to the queue</a></p></body></html>",
+            &Self::not_found_page("no such route"),
         )
     }
 
@@ -1630,13 +1649,39 @@ impl Response {
         )
     }
 
-    /// The loopback-only refusal (scope, update-check,
-    /// worker-control): the peer is not loopback at this hop,
-    /// or presented a credential those routes never accept.
-    /// Names the working topologies so a published container
-    /// port or LAN address is diagnosable from the page.
+    /// The loopback-only refusal for a non-loopback peer
+    /// (scope, update-check, worker-control). Names the
+    /// working topologies so a published container port or
+    /// LAN address is diagnosable from the page.
     pub fn loopback_only_forbidden() -> Self {
         Self::forbidden_message(true, LOOPBACK_ONLY_MESSAGE)
+    }
+
+    /// The loopback-only refusal for a presented credential:
+    /// those routes never accept one, from any peer, and the
+    /// body names that instead of the topology rule the
+    /// already-loopback operator would be misled by.
+    pub fn loopback_only_credential_forbidden() -> Self {
+        Self::forbidden_message(true, LOOPBACK_ONLY_CREDENTIAL_MESSAGE)
+    }
+
+    /// The named loopback-only refusal for this peer and
+    /// presented credential, or None when the request may
+    /// proceed: a presented credential fails closed named as
+    /// such, a non-loopback peer gets the topology body. The
+    /// one decision both hops and every loopback-only handler
+    /// share, so the naming cannot drift per route.
+    pub fn loopback_only_refusal(
+        remote: Option<SocketAddr>,
+        authorization: Option<&str>,
+    ) -> Option<Self> {
+        if authorization.is_some() {
+            Some(Self::loopback_only_credential_forbidden())
+        } else if !is_loopback_peer(remote) {
+            Some(Self::loopback_only_forbidden())
+        } else {
+            None
+        }
     }
 
     /// A 500 for a mutation the server could not store: the
@@ -1802,6 +1847,24 @@ fn token_matches(presented: &str, configured: &str) -> bool {
 /// handlers and the UI proxy edge so both hops explain the
 /// same refusal the same way.
 pub const LOOPBACK_ONLY_MESSAGE: &str = "loopback only: this endpoint requires a loopback connection at both the UI and the daemon; use host networking or an SSH tunnel to the loopback bind instead of a published container port or LAN address";
+
+/// The credential-presented loopback-only 403 body, shared
+/// by the daemon handlers and the UI proxy edge.
+pub const LOOPBACK_ONLY_CREDENTIAL_MESSAGE: &str = "loopback only: this endpoint does not accept a credential; remove the Authorization header and use a loopback connection at both the UI and the daemon (host networking or an SSH tunnel to the loopback bind instead of a published container port or LAN address)";
+
+/// A legacy UI proxy cannot send the update-check protocol
+/// header; name the upgrade instead of the topology rule.
+pub const UPDATE_CHECK_PROTOCOL_MESSAGE: &str =
+    "update-check protocol header missing or invalid: upgrade the UI proxy";
+
+/// A legacy UI proxy cannot send the scope protocol header;
+/// name the upgrade instead of the topology rule.
+pub const SCOPE_PROTOCOL_MESSAGE: &str =
+    "scope protocol header missing or invalid: upgrade the UI proxy";
+
+/// The cross-origin update-check parse refusal, named at
+/// both hops instead of a bare "forbidden".
+pub const CROSS_ORIGIN_UPDATE_CHECK_MESSAGE: &str = "cross-origin update check refused: update-check requires a same-origin request to the loopback UI";
 
 /// Whether an IP is loopback, counting the IPv4-mapped form
 /// a dual-stack bind reports for IPv4 peers
@@ -4221,10 +4284,7 @@ fn handle_connection(
             let mut replaced = false;
             // Legacy proxies forward JSON from unchecked peers but cannot send this header.
             let response = if request.method == "POST" && !scope_protocol {
-                Response::forbidden_message(
-                    true,
-                    "scope protocol header missing: upgrade the UI proxy",
-                )
+                Response::forbidden_message(true, SCOPE_PROTOCOL_MESSAGE)
             } else {
                 scope::handle(
                     &request,
@@ -4264,7 +4324,7 @@ fn handle_connection(
             )
         }
 
-        Err(ParseError::Forbidden) => Some(Response::forbidden(true)),
+        Err(ParseError::Forbidden(message)) => Some(Response::forbidden_message(true, message)),
         Err(ParseError::Oversized(target)) => {
             audit_scope_request(
                 "freshcrab-api",
@@ -12318,6 +12378,20 @@ mod tests {
         assert!(Response::bad_request(true).body.contains("\"error\""));
         assert_eq!(Response::bad_request(false).body, "bad request\n");
         assert!(Response::not_found(false).body.contains("404 no such item"));
+        // Both 404 pages are themed like every other page:
+        // lang, viewport, color-scheme and the token sheet.
+        for page in [Response::not_found(false), Response::not_found_route(false)] {
+            for needle in [
+                "<html lang=\"en\">",
+                "name=\"viewport\"",
+                "name=\"color-scheme\" content=\"light dark\"",
+                super::theme::THEME_CSS,
+                "<main>",
+                "back to the queue",
+            ] {
+                assert!(page.body.contains(needle), "404 page lacks {needle:?}");
+            }
+        }
     }
 
     #[test]

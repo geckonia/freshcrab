@@ -429,7 +429,8 @@ fn update_check_checks_the_browser_peer_before_proxying() {
             "Origin: http://localhost:8080",
             "Origin: https://other.example"
         )),
-        Err(freshcrab::api::ParseError::Forbidden)
+        Err(freshcrab::api::ParseError::Forbidden(message))
+            if message.contains("cross-origin")
     ));
     let mut request = parse(&wire).unwrap();
     assert!(!request.update_check_v1);
@@ -1104,7 +1105,7 @@ fn loopback_only_403_explains_itself_and_mapped_loopback_passes() {
     // the scope page renders as "forbidden Reload…".
     let (daemon, _seen, handle) = canned_daemon(
         vec![("/api/scope", 200, "application/json", "{}".into())],
-        1,
+        3,
     );
     let mut server = UiServer::new(daemon);
     let remote = Some("192.0.2.1:1234".parse().unwrap());
@@ -1128,9 +1129,66 @@ fn loopback_only_403_explains_itself_and_mapped_loopback_passes() {
             "{method} {path} 403 must explain the loopback rule, got {body}"
         );
     }
+    // A presented credential on a loopback-only route is
+    // named as such, not as a topology refusal: the peer is
+    // already loopback, so host-networking advice misleads.
+    for (method, path) in [
+        ("GET", "/api/scope"),
+        ("POST", "/api/scope/preview"),
+        ("POST", "/api/update-check"),
+        ("POST", "/api/item/cancel"),
+    ] {
+        let mut request = get(path);
+        request.method = method.into();
+        request.content_type = Some("application/json".into());
+        request.body = b"{}".to_vec();
+        request.authorization = Some("Bearer dummy".into());
+        let response = server.handle(&request, loopback());
+        assert_eq!(response.status, 403, "{method} {path}");
+        let body = String::from_utf8(response.body).unwrap();
+        assert!(
+            body.contains("does not accept a credential"),
+            "{method} {path} credential 403 must name the credential, got {body}"
+        );
+    }
+    // The mapped-loopback predicate, pinned as a table: only
+    // the mapped 127/8 form is loopback; mapped private or
+    // unspecified peers stay remote.
+    for (ip, expected) in [
+        ("127.0.0.1", true),
+        ("127.0.0.2", true),
+        ("127.255.0.1", true),
+        ("::1", true),
+        ("::ffff:127.0.0.1", true),
+        ("::ffff:127.0.0.2", true),
+        ("::ffff:192.168.1.1", false),
+        ("::ffff:0.0.0.0", false),
+        ("192.168.1.1", false),
+        ("0.0.0.0", false),
+        ("::", false),
+        ("10.0.0.1", false),
+    ] {
+        assert_eq!(
+            freshcrab::api::ip_is_loopback(ip.parse().unwrap()),
+            expected,
+            "{ip}"
+        );
+    }
+    for peer in ["[::ffff:192.168.1.1]:1234", "[::ffff:0.0.0.0]:1234"] {
+        let peer = Some(peer.parse().unwrap());
+        assert_eq!(server.handle(&get("/api/scope"), peer).status, 403);
+    }
     // A dual-stack bind reports IPv4 loopback peers as
-    // ::ffff:127.0.0.1; that is loopback, not a remote peer.
+    // ::ffff:127.0.0.1; that is loopback, not a remote peer,
+    // for reads and for loopback-only mutations alike.
     let mapped = Some("[::ffff:127.0.0.1]:1234".parse().unwrap());
     assert_eq!(server.handle(&get("/api/scope"), mapped).status, 200);
+    let mapped_two = Some("[::ffff:127.0.0.2]:1234".parse().unwrap());
+    assert_eq!(server.handle(&get("/api/scope"), mapped_two).status, 200);
+    let mut preview = get("/api/scope/preview");
+    preview.method = "POST".into();
+    preview.content_type = Some("application/json".into());
+    preview.body = b"{}".to_vec();
+    assert_eq!(server.handle(&preview, mapped).status, 200);
     handle.join().unwrap();
 }
