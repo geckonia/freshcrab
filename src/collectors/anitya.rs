@@ -1,9 +1,12 @@
 //! Anitya / release-monitoring.org collector (second).
 //!
 //! Anitya tracks upstream releases (GitHub, GitLab, PyPI, ...). Endpoint:
-//! `GET /api/v2/projects/?name=<name>` returns a JSON object with an
-//! `items` array; each item has a `version` field holding the latest known
-//! version. No authentication is needed for these read-only queries.
+//! `GET /api/v2/projects/?name=<name>&items_per_page=250` returns a JSON
+//! object with an `items` array and a `total_items` count; each item
+//! carries `stable_versions`, newest first. The candidate is the first
+//! stable version: the item's `version` field may name a prerelease, so
+//! it never decides. No authentication is needed for these read-only
+//! queries.
 
 use crate::collectors::{Candidate, Collector, VersionOutcome, encode_query};
 use crate::http::{HttpClient, HttpError};
@@ -17,30 +20,78 @@ struct AnityaResponse {
     /// not an empty result — `{}` must read Lost, never a clean
     /// miss.
     items: Vec<AnityaProject>,
+    /// The full result count across pages, when the response
+    /// carries it. More items than the page returned means the
+    /// page is truncated: a matching project, or a disagreeing
+    /// duplicate of one, could sit on a later page, so the read
+    /// is Lost rather than a partial decision.
+    #[serde(default)]
+    total_items: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
 struct AnityaProject {
     name: String,
+    /// Stable versions, newest first. Absent or empty means the
+    /// project has no stable release to candidate.
     #[serde(default)]
-    version: Option<String>,
+    stable_versions: Vec<String>,
 }
 
-/// Parse an Anitya `/api/v2/projects/?name=<name>` response. Returns the
-/// latest version of the first project whose name matches `package`
-/// exactly, or None for a genuine miss (no items, or no version on the
-/// matching item). Items naming only other projects are contradictory
-/// evidence and read Lost. A body that fails to parse is an error,
+impl AnityaProject {
+    /// The project's candidate version: its first stable version.
+    /// An empty first entry is a shape change, not a version, and
+    /// reads Lost instead of falling through to the next entry.
+    fn candidate_version(&self) -> Result<Option<String>, HttpError> {
+        match self.stable_versions.first() {
+            None => Ok(None),
+            Some(version) if version.trim().is_empty() => Err(HttpError::Other(
+                "invalid Anitya response: empty stable version".to_string(),
+            )),
+            Some(version) => Ok(Some(version.trim().to_string())),
+        }
+    }
+}
+
+/// Parse an Anitya `/api/v2/projects/?name=<name>` response. Returns
+/// the first stable version of the project whose name matches
+/// `package` case-insensitively, or None for a genuine miss (no
+/// items, or no stable version on the matching project). Items
+/// naming only other projects are contradictory evidence and read
+/// Lost, as do duplicate matching projects that disagree on the
+/// candidate version and a truncated page (`total_items` beyond
+/// the items returned). A body that fails to parse is an error,
 /// never a miss: a 200-with-garbage must read Lost, not NotFound
 /// (see `collect_outcomes`).
 pub fn parse_anitya_response(body: &str, package: &str) -> Result<Option<Candidate>, HttpError> {
     let response: AnityaResponse = serde_json::from_str(body)
         .map_err(|e| HttpError::Other(format!("invalid Anitya response: {e}")))?;
-    let Some(project) = response
+    if let Some(total_items) = response.total_items
+        && total_items != response.items.len()
+    {
+        return Err(HttpError::Other(format!(
+            "invalid Anitya response: total_items {total_items} for {} items",
+            response.items.len()
+        )));
+    }
+    let mut candidate: Option<Option<String>> = None;
+    for project in response
         .items
         .iter()
-        .find(|project| project.name == package)
-    else {
+        .filter(|project| project.name.eq_ignore_ascii_case(package))
+    {
+        let version = project.candidate_version()?;
+        match &candidate {
+            None => candidate = Some(version),
+            Some(existing) if *existing == version => {}
+            Some(_) => {
+                return Err(HttpError::Other(format!(
+                    "invalid Anitya response: duplicate projects named {package} disagree"
+                )));
+            }
+        }
+    }
+    let Some(version) = candidate else {
         if response.items.is_empty() {
             return Ok(None);
         }
@@ -48,15 +99,9 @@ pub fn parse_anitya_response(body: &str, package: &str) -> Result<Option<Candida
             "invalid Anitya response: no project named {package}"
         )));
     };
-    let Some(version) = project.version.clone() else {
-        return Ok(None);
-    };
-    if version.trim().is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(Candidate {
+    Ok(version.map(|version| Candidate {
         collector: "anitya",
-        version: version.trim().to_string(),
+        version,
         multi_source: false,
     }))
 }
@@ -79,12 +124,20 @@ impl<'a> Collector for AnityaCollector<'a> {
     fn latest_version(&self, package: &str) -> Result<VersionOutcome, HttpError> {
         // The name goes into a query value (`?name=`), where `+`
         // decodes as a space — so it uses the query encoder, not the
-        // path encoder (which keeps `+` raw).
-        let url = format!("{ANITYA_API}/projects/?name={}", encode_query(package));
+        // path encoder (which keeps `+` raw). The page size asks
+        // for 250 items, so a name with many same-named projects is
+        // read whole; a result still larger than the page reads
+        // Lost in the parse, never partial.
+        let url = format!(
+            "{ANITYA_API}/projects/?name={}&items_per_page=250",
+            encode_query(package)
+        );
         let body = self.http.get(&url)?;
-        // Anitya tracks releases, it has no stable-release concept:
-        // no items means untracked, which reads `NotFound`. The
-        // parse keeps its `Option` shape.
+        // No stable version means no candidate, which reads
+        // `NotFound` like an untracked project: Anitya is a
+        // corroborating source, never the deciding registry, so
+        // the distinction carries no veto. The parse keeps its
+        // `Option` shape.
         parse_anitya_response(&body, package).map(|outcome| match outcome {
             Some(candidate) => VersionOutcome::Found(candidate),
             None => VersionOutcome::NotFound,
@@ -100,10 +153,9 @@ mod tests {
     fn first_item_version() {
         let body = r#"{
             "items": [
-                {"name": "foo", "version": "2.0", "versions": ["2.0", "1.9"]},
-                {"name": "foo", "version": "1.9", "versions": ["1.9"]}
+                {"name": "foo", "version": "2.0", "stable_versions": ["2.0", "1.9"], "versions": ["2.0", "1.9"]}
             ],
-            "items_per_page": 25, "page": 1, "total_items": 2
+            "items_per_page": 250, "page": 1, "total_items": 1
         }"#;
         let candidate = parse_anitya_response(body, "foo").unwrap().unwrap();
         assert_eq!(candidate.version, "2.0");
@@ -112,8 +164,80 @@ mod tests {
     }
 
     #[test]
+    fn candidate_is_first_stable_version_not_latest() {
+        // `version` may name a prerelease; the candidate is the
+        // first stable version.
+        let body = r#"{"items": [{"name": "foo", "version": "2.1rc1", "stable_versions": ["2.0", "1.9"]}], "total_items": 1}"#;
+        assert_eq!(
+            parse_anitya_response(body, "foo").unwrap().unwrap().version,
+            "2.0"
+        );
+    }
+
+    #[test]
+    fn no_stable_version_is_no_candidate() {
+        for body in [
+            r#"{"items": [{"name": "foo", "version": "2.1rc1", "stable_versions": []}]}"#,
+            r#"{"items": [{"name": "foo", "version": "2.1rc1"}]}"#,
+        ] {
+            assert_eq!(parse_anitya_response(body, "foo").unwrap(), None, "{body}");
+        }
+    }
+
+    #[test]
+    fn name_match_is_case_insensitive() {
+        let body = r#"{"items": [{"name": "Foo", "stable_versions": ["2.0"]}]}"#;
+        assert_eq!(
+            parse_anitya_response(body, "foo").unwrap().unwrap().version,
+            "2.0"
+        );
+    }
+
+    #[test]
+    fn duplicate_matching_projects_must_agree() {
+        let agreeing = r#"{"items": [
+            {"name": "foo", "stable_versions": ["2.0"]},
+            {"name": "Foo", "stable_versions": ["2.0"]}
+        ], "total_items": 2}"#;
+        assert_eq!(
+            parse_anitya_response(agreeing, "foo")
+                .unwrap()
+                .unwrap()
+                .version,
+            "2.0"
+        );
+        for body in [
+            r#"{"items": [
+                {"name": "foo", "stable_versions": ["2.0"]},
+                {"name": "foo", "stable_versions": ["1.9"]}
+            ], "total_items": 2}"#,
+            r#"{"items": [
+                {"name": "foo", "stable_versions": ["2.0"]},
+                {"name": "Foo", "stable_versions": []}
+            ], "total_items": 2}"#,
+        ] {
+            assert!(parse_anitya_response(body, "foo").is_err(), "{body}");
+        }
+    }
+
+    #[test]
+    fn empty_first_stable_version_is_err() {
+        let body = r#"{"items": [{"name": "foo", "stable_versions": ["", "2.0"]}]}"#;
+        assert!(parse_anitya_response(body, "foo").is_err());
+    }
+
+    #[test]
+    fn truncated_page_is_err() {
+        // More items exist than the page returned: a matching or
+        // disagreeing duplicate could be on a later page, so the
+        // read is Lost, never a partial decision.
+        let body = r#"{"items": [{"name": "foo", "stable_versions": ["2.0"]}], "items_per_page": 250, "page": 1, "total_items": 251}"#;
+        assert!(parse_anitya_response(body, "foo").is_err());
+    }
+
+    #[test]
     fn no_items_is_none() {
-        let body = r#"{"items": [], "items_per_page": 25, "page": 1, "total_items": 0}"#;
+        let body = r#"{"items": [], "items_per_page": 250, "page": 1, "total_items": 0}"#;
         assert_eq!(parse_anitya_response(body, "foo").unwrap(), None);
     }
 
@@ -127,7 +251,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_version_is_none() {
+    fn missing_stable_version_is_none() {
         let body = r#"{"items": [{"name": "foo"}]}"#;
         assert_eq!(parse_anitya_response(body, "foo").unwrap(), None);
     }
@@ -143,8 +267,8 @@ mod tests {
         // query value decodes as a space and the query goes wrong.
         use crate::http::FakeHttpClient;
         let http = FakeHttpClient::new().with(
-            "https://release-monitoring.org/api/v2/projects/?name=gcc-c%2B%2B",
-            r#"{"items": [{"name": "gcc-c++", "version": "14.2"}]}"#,
+            "https://release-monitoring.org/api/v2/projects/?name=gcc-c%2B%2B&items_per_page=250",
+            r#"{"items": [{"name": "gcc-c++", "stable_versions": ["14.2"]}]}"#,
         );
         let collector = AnityaCollector::new(&http);
         let candidate = collector
@@ -153,22 +277,28 @@ mod tests {
             .candidate()
             .unwrap();
         assert_eq!(candidate.version, "14.2");
+        assert_eq!(
+            http.gets(),
+            vec![
+                "https://release-monitoring.org/api/v2/projects/?name=gcc-c%2B%2B&items_per_page=250"
+                    .to_string()
+            ]
+        );
     }
 
     #[test]
     fn wrong_project_name_is_err() {
         use crate::http::FakeHttpClient;
         let http = FakeHttpClient::new().with(
-            "https://release-monitoring.org/api/v2/projects/?name=foo",
-            r#"{"items": [{"name": "bar", "version": "9.9"}]}"#,
+            "https://release-monitoring.org/api/v2/projects/?name=foo&items_per_page=250",
+            r#"{"items": [{"name": "bar", "stable_versions": ["9.9"]}]}"#,
         );
         assert!(AnityaCollector::new(&http).latest_version("foo").is_err());
     }
 
     #[test]
     fn matching_project_wins_over_first_item() {
-        let body =
-            r#"{"items": [{"name": "bar", "version": "9.9"}, {"name": "foo", "version": "2.0"}]}"#;
+        let body = r#"{"items": [{"name": "bar", "stable_versions": ["9.9"]}, {"name": "foo", "stable_versions": ["2.0"]}]}"#;
         assert_eq!(
             parse_anitya_response(body, "foo").unwrap().unwrap().version,
             "2.0"

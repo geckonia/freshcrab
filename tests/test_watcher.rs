@@ -23,7 +23,7 @@ fn watcher_for(foo_spec_version: &str, distrowatch_html: &str) -> Watcher<'stati
     let http = FakeHttpClient::new()
         .with("https://repology.org/api/v1/project/foo", repology)
         .with(
-            "https://release-monitoring.org/api/v2/projects/?name=foo",
+            "https://release-monitoring.org/api/v2/projects/?name=foo&items_per_page=250",
             r#"{"items": []}"#,
         )
         .with(
@@ -116,7 +116,7 @@ fn dry_run_watcher_prints_would_queue_and_writes_nothing() {
     let http = FakeHttpClient::new()
         .with("https://repology.org/api/v1/project/foo", repology)
         .with(
-            "https://release-monitoring.org/api/v2/projects/?name=foo",
+            "https://release-monitoring.org/api/v2/projects/?name=foo&items_per_page=250",
             r#"{"items": []}"#,
         )
         .with(
