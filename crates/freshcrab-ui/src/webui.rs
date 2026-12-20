@@ -173,14 +173,7 @@ pub fn route_html(
                 };
                 Response::ok(
                     "text/html; charset=utf-8",
-                    render_item(
-                        snapshot,
-                        &config,
-                        item,
-                        entry_view,
-                        worker_log,
-                        state.mutation_token_configured,
-                    ),
+                    render_item(snapshot, &config, item, entry_view, worker_log),
                 )
             }
             Ok(None) => Response::not_found(false),
@@ -1217,7 +1210,6 @@ pub fn render_item(
     item: Item<'_>,
     entry_view: Option<&EntryViewDto>,
     worker_log: Option<&WorkerLogPageDto>,
-    mutation_token_configured: bool,
 ) -> String {
     let mut out = page_start("item");
     out.push_str(&format!(
@@ -1310,11 +1302,7 @@ pub fn render_item(
                 .and_then(|view| view.decision.as_ref())
                 .filter(|decision| !decision.decision_revision.trim().is_empty())
             {
-                out.push_str(&updater_decision_html(
-                    entry,
-                    decision,
-                    mutation_token_configured,
-                ));
+                out.push_str(&updater_decision_html(entry, decision));
             }
             let json = Response::pretty_json(entry);
             out.push_str("<details><summary>Full record (store-read)</summary>\n<pre tabindex=\"0\" role=\"region\" aria-label=\"Full record\" translate=\"no\">");
@@ -1410,7 +1398,7 @@ pub fn render_item(
             // an unbound direct decide. It exposes no decision
             // actions until re-escalated.
             if freshcrab::api::review_decision_revision(record).is_some() {
-                out.push_str(&review_decision_html(record, mutation_token_configured));
+                out.push_str(&review_decision_html(record));
             }
             let json = Response::pretty_json(record);
             out.push_str("<details><summary>Full record (store-read)</summary>\n<pre tabindex=\"0\" role=\"region\" aria-label=\"Full record\" translate=\"no\">");
@@ -1422,24 +1410,17 @@ pub fn render_item(
     out
 }
 
-/// The auth explanation every decision form carries: loopback
-/// needs nothing, off-loopback needs the daemon token, and
-/// with no token configured the deployment is read-only off
-/// loopback. The token field renders only when a token is
-/// configured; the browser sends it per request and nothing
-/// stores it.
-fn decision_auth_html(mutation_token_configured: bool) -> String {
-    if mutation_token_configured {
-        "<p>Deciding from loopback needs no token. From anywhere else, enter the daemon API token; it is sent with this decision only and never stored.</p>\n<label>API token (off-loopback only) <input type=\"password\" data-token autocomplete=\"off\"></label>\n".to_string()
-    } else {
-        "<p>Decisions require a loopback connection: no API token is configured on the daemon, so this deployment is read-only off loopback.</p>\n".to_string()
-    }
+/// The auth explanation every decision form carries. The
+/// daemon token is server-side and never reaches the
+/// browser; off-loopback deciding needs the dashboard
+/// sign-in, loopback needs nothing when no password is set.
+fn decision_auth_html() -> &'static str {
+    "<p>Recording a decision needs a loopback connection or a signed-in dashboard session. The daemon token stays on the server and is never entered here.</p>\n"
 }
 
 /// The submit script shared by both decision forms: POST the
-/// form fields as JSON to the form's endpoint, with the token
-/// as a bearer <redacted> when one was entered. The token input is
-/// unnamed, so native form serialization never carries it, the
+/// form fields as JSON to the form's endpoint, with the
+/// session CSRF token header when the page carries one. The
 /// form posts (never GETs), and the submit button starts
 /// disabled and is enabled only once this handler is attached
 /// — without the script the form cannot submit at all. A 2xx
@@ -1466,12 +1447,11 @@ var decisionSection = document.currentScript && document.currentScript.closest("
       return;
     }
     var fields = new FormData(form);
-    var tokenInput = form.querySelector("[data-token]");
-    var token = tokenInput ? tokenInput.value : "";
     var body = {};
     fields.forEach(function (value, key) { if (value || key === "instance") body[key] = value; });
     var headers = { "Content-Type": "application/json" };
-    if (token) headers["Authorization"] = "Bearer " + token;
+    var csrf = document.querySelector('meta[name="csrf-token"]');
+    if (csrf) headers["X-CSRF-Token"] = csrf.content;
     result.textContent = "Recording…";
     button.disabled = true;
     fetch(form.dataset.decide, {
@@ -1517,7 +1497,6 @@ var decisionSection = document.currentScript && document.currentScript.closest("
 fn updater_decision_html(
     entry: &freshcrab::queue::QueueEntry,
     decision: &freshcrab_api::DecisionViewDto,
-    mutation_token_configured: bool,
 ) -> String {
     let mut out = String::from(
         "<section aria-labelledby=\"interactive-review-updater\"><h2 id=\"interactive-review-updater\">Interactive review</h2>\n",
@@ -1555,7 +1534,7 @@ fn updater_decision_html(
         out.push_str("</fieldset>\n");
     }
     out.push_str("<label>Decided by <input type=\"text\" name=\"decided_by\" required></label>\n");
-    out.push_str(&decision_auth_html(mutation_token_configured));
+    out.push_str(decision_auth_html());
     out.push_str(
         "<button type=\"submit\" disabled>Record decision</button> <span data-result role=\"status\"></span>\n</form>\n",
     );
@@ -1568,10 +1547,7 @@ fn updater_decision_html(
 /// existing review-decide kinds only — approved, declined,
 /// dismissed — through the same endpoint the CLI records
 /// through. No new decision kinds.
-fn review_decision_html(
-    record: &freshcrab::review_queue::ReviewRecord,
-    mutation_token_configured: bool,
-) -> String {
+fn review_decision_html(record: &freshcrab::review_queue::ReviewRecord) -> String {
     let mut out = String::from(
         "<section aria-labelledby=\"interactive-review-review\"><h2 id=\"interactive-review-review\">Interactive review</h2>\n",
     );
@@ -1607,7 +1583,7 @@ fn review_decision_html(
         ));
     }
     out.push_str("</fieldset>\n");
-    out.push_str(&decision_auth_html(mutation_token_configured));
+    out.push_str(decision_auth_html());
     out.push_str(
         "<button type=\"submit\" disabled>Record decision</button> <span data-result role=\"status\"></span>\n</form>\n",
     );

@@ -1,0 +1,828 @@
+//! Browser password auth for the standalone UI: one operator
+//! username and an argon2id PHC password hash from the
+//! environment, exchanged at `/login` (form or HTTP Basic) for
+//! a server-side session cookie. Sessions and login CSRF
+//! tokens live in memory only; a restart logs everyone out.
+//! Login failures are rate-limited per peer IP and globally
+//! with exponential lockout, checked before the password
+//! verify so a locked bucket costs no argon2 work. A global
+//! lockout therefore refuses even correct sign-ins from
+//! every peer until it expires; live sessions are not
+//! password verifies and keep working.
+
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::time::{Duration, Instant};
+
+use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::{Algorithm, Argon2, Params, Version};
+use base64::Engine as _;
+use subtle::ConstantTimeEq as _;
+
+/// Session cookie name.
+pub const SESSION_COOKIE: &str = "freshcrab_session";
+/// Pre-auth login CSRF cookie name (double-submit with the
+/// form field, plus a server-side issued-token set).
+pub const LOGIN_CSRF_COOKIE: &str = "freshcrab_login_csrf";
+/// Session lifetime: absolute, no sliding renewal.
+pub const SESSION_TTL: Duration = Duration::from_secs(12 * 60 * 60);
+/// Login CSRF token lifetime.
+const LOGIN_CSRF_TTL: Duration = Duration::from_secs(30 * 60);
+/// Live sessions kept; the oldest is evicted past this.
+const MAX_SESSIONS: usize = 64;
+/// Issued login CSRF tokens kept; the oldest is evicted.
+const MAX_LOGIN_CSRF: usize = 256;
+/// Failure window for both rate-limit buckets.
+const FAILURE_WINDOW: Duration = Duration::from_secs(15 * 60);
+/// Per-IP failures in the window that trigger a lockout.
+const PER_IP_THRESHOLD: usize = 5;
+/// Global failures in the window that trigger a lockout.
+const GLOBAL_THRESHOLD: usize = 100;
+/// Per-IP rate-limit entries kept; least recent evicted.
+const MAX_RATE_ENTRIES: usize = 4096;
+/// Default operator username when `FRESHCRAB_UI_USER` is unset.
+pub const DEFAULT_USER: &str = "freshcrab";
+
+/// The configured operator credential: a username and a
+/// validated argon2id PHC password hash. The plaintext
+/// password is never configured or stored.
+#[derive(Clone)]
+pub struct UiAuth {
+    user: String,
+    password_hash: String,
+}
+
+/// Redacted: the password hash never prints.
+impl std::fmt::Debug for UiAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UiAuth")
+            .field("user", &self.user)
+            .field("password_hash", &"<redacted>")
+            .finish()
+    }
+}
+
+impl UiAuth {
+    /// Validate a username and an argon2id PHC hash string.
+    /// Weak or absurd hash parameters refuse: the hash is
+    /// operator-supplied, but every login attempt pays its
+    /// cost, so parameters are bounded both ways.
+    pub fn new(user: &str, password_hash: &str) -> Result<Self, String> {
+        if user.is_empty() || user.len() > 64 || user.chars().any(|c| c.is_control() || c == ':') {
+            return Err(
+                "UI username must be 1-64 characters with no colon or control characters"
+                    .to_string(),
+            );
+        }
+        validate_password_hash(password_hash)?;
+        Ok(Self {
+            user: user.to_string(),
+            password_hash: password_hash.to_string(),
+        })
+    }
+
+    /// The operator credential from the environment:
+    /// `FRESHCRAB_UI_PASSWORD_HASH`, or
+    /// `FRESHCRAB_UI_PASSWORD_HASH_FILE` naming a file whose
+    /// trimmed contents are the hash, plus optional
+    /// `FRESHCRAB_UI_USER`. Both hash sources set, an
+    /// unreadable file, a blank value, a user with no hash, or
+    /// an invalid hash is an error — the UI fails closed at
+    /// startup rather than serving under a credential the
+    /// operator did not intend. Unset means no password auth.
+    pub fn from_env() -> Result<Option<Self>, String> {
+        let user = env_string("FRESHCRAB_UI_USER")?;
+        let direct = env_string("FRESHCRAB_UI_PASSWORD_HASH")?;
+        let file = env_string("FRESHCRAB_UI_PASSWORD_HASH_FILE")?;
+        Self::from_values(user.as_deref(), direct.as_deref(), file.as_deref())
+    }
+
+    fn from_values(
+        user: Option<&str>,
+        direct: Option<&str>,
+        file: Option<&str>,
+    ) -> Result<Option<Self>, String> {
+        let hash = match (direct, file) {
+            (Some(_), Some(_)) => {
+                return Err(
+                    "FRESHCRAB_UI_PASSWORD_HASH and FRESHCRAB_UI_PASSWORD_HASH_FILE are both set"
+                        .to_string(),
+                );
+            }
+            (Some(hash), None) => Some(hash.trim().to_string()),
+            (None, Some(path)) => Some(
+                std::fs::read_to_string(path)
+                    .map_err(|e| format!("cannot read FRESHCRAB_UI_PASSWORD_HASH_FILE: {e}"))?
+                    .trim()
+                    .to_string(),
+            ),
+            (None, None) => None,
+        };
+        match hash {
+            Some(hash) if !hash.is_empty() => {
+                Ok(Some(Self::new(user.unwrap_or(DEFAULT_USER), &hash)?))
+            }
+            Some(_) => Err("UI password hash is blank".to_string()),
+            None if user.is_some() => {
+                Err("FRESHCRAB_UI_USER is set but no UI password hash is configured".to_string())
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn user(&self) -> &str {
+        &self.user
+    }
+}
+
+/// One environment variable as a string: unset is `None`, a
+/// set-but-non-UTF-8 value is an error, never silently unset.
+fn env_string(name: &str) -> Result<Option<String>, String> {
+    match std::env::var(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(format!("{name} is not valid UTF-8")),
+    }
+}
+
+/// Refuse a non-loopback bind with no password configured:
+/// the dashboard would serve the full queue state and the
+/// decision mutations to anyone who can reach it.
+pub fn validate_bind(bind: IpAddr, auth: Option<&UiAuth>) -> Result<(), String> {
+    if !bind.is_loopback() && auth.is_none() {
+        return Err(format!(
+            "refusing to bind {bind}: a non-loopback dashboard requires a UI password \
+             (set FRESHCRAB_UI_PASSWORD_HASH or FRESHCRAB_UI_PASSWORD_HASH_FILE; \
+             generate a hash with `freshcrab-ui --hash-password`)"
+        ));
+    }
+    Ok(())
+}
+
+/// Hash a password for `FRESHCRAB_UI_PASSWORD_HASH`: argon2id
+/// with the crate default parameters and a fresh random salt,
+/// as a PHC string. Passwords under 12 characters refuse.
+pub fn hash_password(password: &[u8]) -> Result<String, String> {
+    if password.len() < 12 {
+        return Err("password must be at least 12 characters".to_string());
+    }
+    if password.iter().any(|byte| byte.is_ascii_control()) {
+        return Err("password must not contain control characters".to_string());
+    }
+    if std::str::from_utf8(password).is_err() {
+        return Err("password must be valid UTF-8".to_string());
+    }
+    let salt = random_salt()?;
+    Argon2::default()
+        .hash_password(password, &salt)
+        .map(|hash| hash.to_string())
+        .map_err(|e| format!("cannot hash password: {e}"))
+}
+
+/// A fresh 16-byte random salt, B64-encoded for the PHC
+/// string. Randomness comes from the OS via getrandom, the
+/// same source as the session tokens.
+fn random_salt() -> Result<SaltString, String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|e| format!("cannot read randomness: {e}"))?;
+    SaltString::encode_b64(&bytes).map_err(|e| format!("cannot encode salt: {e}"))
+}
+
+/// A configured hash must be argon2id PHC with parameters at
+/// or above the OWASP floor the generator emits and below a
+/// denial-of-service ceiling.
+fn validate_password_hash(phc: &str) -> Result<(), String> {
+    let parsed = PasswordHash::new(phc)
+        .map_err(|e| format!("UI password hash is not a valid PHC string: {e}"))?;
+    if parsed.algorithm != Algorithm::Argon2id.ident() {
+        return Err("UI password hash must be argon2id".to_string());
+    }
+    if parsed.version != Some(Version::V0x13.into()) {
+        return Err("UI password hash must be argon2 version 0x13".to_string());
+    }
+    let params = Params::try_from(&parsed)
+        .map_err(|e| format!("UI password hash parameters are invalid: {e}"))?;
+    if params.m_cost() < Params::DEFAULT_M_COST
+        || params.t_cost() < Params::DEFAULT_T_COST
+        || params.p_cost() < 1
+    {
+        return Err(format!(
+            "UI password hash parameters are too weak (need m>={}, t>={}, p>=1; \
+             regenerate with `freshcrab-ui --hash-password`)",
+            Params::DEFAULT_M_COST,
+            Params::DEFAULT_T_COST
+        ));
+    }
+    if params.m_cost() > 1024 * 1024 || params.t_cost() > 10 || params.p_cost() > 16 {
+        return Err("UI password hash parameters are unreasonably large".to_string());
+    }
+    let salt_len = parsed.salt.map_or(0, |salt| salt.len());
+    if salt_len < 22 {
+        return Err("UI password hash salt is too short".to_string());
+    }
+    let output_len = parsed.hash.map_or(0, |hash| hash.len());
+    if output_len < 32 {
+        return Err("UI password hash output is too short".to_string());
+    }
+    Ok(())
+}
+
+/// Constant-time equality over SHA-256 digests, so the
+/// comparison leaks neither length nor prefix.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    use sha2::{Digest as _, Sha256};
+    let a = Sha256::digest(a);
+    let b = Sha256::digest(b);
+    a.ct_eq(&b).into()
+}
+
+/// A fresh 256-bit random token, base64url without padding.
+fn random_token() -> Result<String, String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|e| format!("cannot read randomness: {e}"))?;
+    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
+}
+
+/// Whether a presented token has the shape `random_token`
+/// mints; anything else is refused before any lookup.
+fn token_shape(token: &str) -> bool {
+    token.len() == 43
+        && token
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+/// The value of cookie `name` in a `Cookie` header, parsed
+/// with the cookie crate: `Some(Some(value))` present,
+/// `Some(None)` absent, `None` for a duplicate name or a
+/// malformed pair — an ambiguous credential header fails
+/// closed instead of picking one.
+pub fn cookie_value(header: Option<&str>, name: &str) -> Option<Option<String>> {
+    let Some(header) = header else {
+        return Some(None);
+    };
+    let mut found: Option<String> = None;
+    for pair in header.split(';') {
+        let pair = pair.trim();
+        // Other cookies on the host are not ours to judge: a
+        // malformed neighbour must not break the session.
+        if pair.split('=').next().map(str::trim) != Some(name) {
+            continue;
+        }
+        let cookie = cookie::Cookie::parse(pair.to_string()).ok()?;
+        if cookie.name() == name {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(cookie.value().to_string());
+        }
+    }
+    Some(found)
+}
+
+fn set_cookie(name: &str, value: &str, max_age: Duration, secure: bool) -> String {
+    cookie::Cookie::build((name.to_string(), value.to_string()))
+        .path("/")
+        .http_only(true)
+        .same_site(cookie::SameSite::Strict)
+        .secure(secure)
+        .max_age(cookie::time::Duration::try_from(max_age).unwrap_or(cookie::time::Duration::ZERO))
+        .build()
+        .to_string()
+}
+
+/// The `Set-Cookie` value starting a session: HttpOnly,
+/// SameSite=Strict, `Secure` only when the request arrived
+/// over TLS (the proxy header), so plain-HTTP loopback and
+/// LAN deployments still work.
+pub fn session_cookie(session_id: &str, secure: bool) -> String {
+    set_cookie(SESSION_COOKIE, session_id, SESSION_TTL, secure)
+}
+
+/// The `Set-Cookie` value clearing the session cookie.
+pub fn clear_session_cookie(secure: bool) -> String {
+    set_cookie(SESSION_COOKIE, "", Duration::ZERO, secure)
+}
+
+/// The `Set-Cookie` value carrying the login CSRF token.
+pub fn login_csrf_cookie(token: &str, secure: bool) -> String {
+    set_cookie(LOGIN_CSRF_COOKIE, token, LOGIN_CSRF_TTL, secure)
+}
+
+/// The `Set-Cookie` value clearing the login CSRF cookie.
+pub fn clear_login_csrf_cookie(secure: bool) -> String {
+    set_cookie(LOGIN_CSRF_COOKIE, "", Duration::ZERO, secure)
+}
+
+/// Parse an `Authorization: Basic ...` header into
+/// (username, password). Any other scheme or shape is `None`.
+pub fn parse_basic(authorization: Option<&str>) -> Option<(String, Vec<u8>)> {
+    let value = authorization?;
+    let (scheme, encoded) = value.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("basic") || encoded.contains(' ') {
+        return None;
+    }
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .ok()?;
+    let colon = decoded.iter().position(|byte| *byte == b':')?;
+    let user = String::from_utf8(decoded[..colon].to_vec()).ok()?;
+    Some((user, decoded[colon + 1..].to_vec()))
+}
+
+/// Whether the request arrived over TLS, per the first
+/// `X-Forwarded-Proto` value. A direct client can spoof this
+/// header, but the only effect is a `Secure` cookie its own
+/// browser then withholds over plain HTTP; a proxy deployment
+/// must overwrite the header, as with any forwarded header.
+pub fn forwarded_https(forwarded_proto: Option<&str>) -> bool {
+    forwarded_proto.is_some_and(|value| {
+        value
+            .split(',')
+            .next()
+            .is_some_and(|first| first.trim().eq_ignore_ascii_case("https"))
+    })
+}
+
+/// Why a credential check failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifyError {
+    /// Wrong username or password; the caller answers with
+    /// one generic error either way.
+    Invalid,
+    /// Rate-limited; retry after the given duration. The
+    /// password was not checked.
+    Locked(Duration),
+}
+
+struct Session {
+    csrf_token: String,
+    created: Instant,
+    expires: Instant,
+}
+
+#[derive(Default)]
+struct Bucket {
+    failures: Vec<Instant>,
+    locked_until: Option<Instant>,
+    lock_level: u32,
+    last_failure: Option<Instant>,
+}
+
+impl Bucket {
+    fn locked_for(&self, now: Instant) -> Option<Duration> {
+        self.locked_until
+            .filter(|until| *until > now)
+            .map(|until| until - now)
+    }
+
+    fn record_failure(&mut self, now: Instant, threshold: usize, base_lock: Duration) {
+        // A quiet hour resets the backoff escalation.
+        if self
+            .last_failure
+            .is_some_and(|last| now.duration_since(last) > Duration::from_secs(60 * 60))
+        {
+            self.lock_level = 0;
+        }
+        self.last_failure = Some(now);
+        self.failures
+            .retain(|at| now.duration_since(*at) < FAILURE_WINDOW);
+        self.failures.push(now);
+        if self.failures.len() >= threshold {
+            let multiplier = 1u32.checked_shl(self.lock_level.min(6)).unwrap_or(64);
+            let lock = (base_lock * multiplier).min(Duration::from_secs(60 * 60));
+            self.locked_until = Some(now + lock);
+            self.lock_level = self.lock_level.saturating_add(1);
+            self.failures.clear();
+        }
+    }
+
+    fn record_success(&mut self) {
+        self.failures.clear();
+        self.lock_level = 0;
+        self.locked_until = None;
+    }
+}
+
+/// Per-IP plus global login failure limiting. The peer is
+/// the socket peer; no forwarded-for header is trusted, so
+/// behind a same-host proxy every client shares the proxy's
+/// bucket and the global bucket — guessing stays bounded,
+/// at the cost of a shared lockout. While either bucket is
+/// locked, even a correct password refuses unchecked
+/// (429): the global bucket (100 failures in 15 minutes,
+/// locking 5 minutes and doubling to an hour) can thus
+/// lock the operator out from every peer under a
+/// distributed guessing burst, and a successful sign-in
+/// clears only the peer's own bucket, never the global
+/// one. Live sessions keep working through a lockout.
+#[derive(Default)]
+struct RateLimiter {
+    per_ip: HashMap<IpAddr, Bucket>,
+    global: Bucket,
+}
+
+impl RateLimiter {
+    fn locked_for(&self, peer: Option<SocketAddr>, now: Instant) -> Option<Duration> {
+        let per_ip = peer
+            .and_then(|addr| self.per_ip.get(&addr.ip()))
+            .and_then(|bucket| bucket.locked_for(now));
+        [per_ip, self.global.locked_for(now)]
+            .into_iter()
+            .flatten()
+            .max()
+    }
+
+    fn record_failure(&mut self, peer: Option<SocketAddr>, now: Instant) {
+        self.global
+            .record_failure(now, GLOBAL_THRESHOLD, Duration::from_secs(5 * 60));
+        if let Some(addr) = peer {
+            if !self.per_ip.contains_key(&addr.ip()) && self.per_ip.len() >= MAX_RATE_ENTRIES {
+                // Evict the least recently failing entry; the
+                // global bucket still bounds total guessing.
+                if let Some(oldest) = self
+                    .per_ip
+                    .iter()
+                    .min_by_key(|(_, bucket)| bucket.last_failure)
+                    .map(|(ip, _)| *ip)
+                {
+                    self.per_ip.remove(&oldest);
+                }
+            }
+            self.per_ip.entry(addr.ip()).or_default().record_failure(
+                now,
+                PER_IP_THRESHOLD,
+                Duration::from_secs(60),
+            );
+        }
+    }
+
+    fn record_success(&mut self, peer: Option<SocketAddr>) {
+        if let Some(addr) = peer
+            && let Some(bucket) = self.per_ip.get_mut(&addr.ip())
+        {
+            bucket.record_success();
+        }
+    }
+}
+
+/// Live auth state: the configured credential, sessions,
+/// issued login CSRF tokens, and the rate limiter.
+pub struct AuthState {
+    config: UiAuth,
+    sessions: HashMap<String, Session>,
+    login_csrf: HashMap<String, Instant>,
+    limiter: RateLimiter,
+}
+
+impl AuthState {
+    pub fn new(config: UiAuth) -> Self {
+        Self {
+            config,
+            sessions: HashMap::new(),
+            login_csrf: HashMap::new(),
+            limiter: RateLimiter::default(),
+        }
+    }
+
+    pub fn user(&self) -> &str {
+        self.config.user()
+    }
+
+    /// Check a presented username/password pair. The argon2
+    /// verify runs even when the username is wrong, and the
+    /// caller answers both failures with one generic error,
+    /// so neither timing nor text enumerates the username.
+    /// A locked bucket refuses before any verify.
+    pub fn verify(
+        &mut self,
+        user: &str,
+        password: &[u8],
+        peer: Option<SocketAddr>,
+        now: Instant,
+    ) -> Result<(), VerifyError> {
+        if let Some(retry) = self.limiter.locked_for(peer, now) {
+            return Err(VerifyError::Locked(retry));
+        }
+        let user_ok = constant_time_eq(user.as_bytes(), self.config.user.as_bytes());
+        let parsed = PasswordHash::new(&self.config.password_hash)
+            .expect("the configured hash was validated at startup");
+        let password_ok = Argon2::default().verify_password(password, &parsed).is_ok();
+        if user_ok && password_ok {
+            self.limiter.record_success(peer);
+            Ok(())
+        } else {
+            self.limiter.record_failure(peer, now);
+            Err(VerifyError::Invalid)
+        }
+    }
+
+    /// Count a presented credential that could not even be
+    /// parsed (a bearer token, malformed Basic) against the
+    /// rate limiter, so probing shapes is bounded too.
+    pub fn record_unparsable_credential(
+        &mut self,
+        peer: Option<SocketAddr>,
+        now: Instant,
+    ) -> Option<Duration> {
+        if let Some(retry) = self.limiter.locked_for(peer, now) {
+            return Some(retry);
+        }
+        self.limiter.record_failure(peer, now);
+        None
+    }
+
+    /// Start a session: returns (session id, CSRF token).
+    /// Expired sessions are pruned; past the cap the oldest
+    /// session is evicted.
+    pub fn create_session(&mut self, now: Instant) -> Result<(String, String), String> {
+        self.sessions.retain(|_, session| session.expires > now);
+        while self.sessions.len() >= MAX_SESSIONS {
+            let oldest = self
+                .sessions
+                .iter()
+                .min_by_key(|(_, session)| session.created)
+                .map(|(id, _)| id.clone());
+            match oldest {
+                Some(id) => {
+                    self.sessions.remove(&id);
+                }
+                None => break,
+            }
+        }
+        let id = random_token()?;
+        let csrf_token = random_token()?;
+        self.sessions.insert(
+            id.clone(),
+            Session {
+                csrf_token: csrf_token.clone(),
+                created: now,
+                expires: now + SESSION_TTL,
+            },
+        );
+        Ok((id, csrf_token))
+    }
+
+    /// The CSRF token of a live session, or `None` for an
+    /// unknown, malformed, or expired session id. Expired
+    /// sessions are removed on sight.
+    pub fn session_csrf(&mut self, session_id: &str, now: Instant) -> Option<String> {
+        if !token_shape(session_id) {
+            return None;
+        }
+        match self.sessions.get(session_id) {
+            Some(session) if session.expires > now => Some(session.csrf_token.clone()),
+            Some(_) => {
+                self.sessions.remove(session_id);
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// End a session; unknown ids are a no-op.
+    pub fn invalidate_session(&mut self, session_id: &str) {
+        self.sessions.remove(session_id);
+    }
+
+    /// Issue a login CSRF token, remembered server-side until
+    /// consumed or expired.
+    pub fn issue_login_csrf(&mut self, now: Instant) -> Result<String, String> {
+        self.login_csrf.retain(|_, expires| *expires > now);
+        while self.login_csrf.len() >= MAX_LOGIN_CSRF {
+            let oldest = self
+                .login_csrf
+                .iter()
+                .min_by_key(|(_, expires)| **expires)
+                .map(|(token, _)| token.clone());
+            match oldest {
+                Some(token) => {
+                    self.login_csrf.remove(&token);
+                }
+                None => break,
+            }
+        }
+        let token = random_token()?;
+        self.login_csrf.insert(token.clone(), now + LOGIN_CSRF_TTL);
+        Ok(token)
+    }
+
+    /// Consume a login CSRF token: true only for a token this
+    /// process issued, still live, presented once.
+    pub fn consume_login_csrf(&mut self, token: &str, now: Instant) -> bool {
+        if !token_shape(token) {
+            return false;
+        }
+        match self.login_csrf.remove(token) {
+            Some(expires) => expires > now,
+            None => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_auth() -> UiAuth {
+        let hash = hash_password(b"correct horse battery").unwrap();
+        UiAuth::new("operator", &hash).unwrap()
+    }
+
+    fn peer(ip: &str) -> Option<SocketAddr> {
+        Some(format!("{ip}:12345").parse().unwrap())
+    }
+
+    #[test]
+    fn hash_round_trip_and_weak_hash_refusal() {
+        let hash = hash_password(b"correct horse battery").unwrap();
+        assert!(hash.starts_with("$argon2id$"), "{hash}");
+        assert!(UiAuth::new("operator", &hash).is_ok());
+        assert!(hash_password(b"short").is_err());
+        assert!(UiAuth::new("operator", "plaintext").is_err());
+        assert!(UiAuth::new("bad:user", &hash).is_err());
+        // A hash with weak parameters refuses at startup.
+        let weak_params = Params::new(1024, 1, 1, Some(32)).unwrap();
+        let salt = random_salt().unwrap();
+        let weak = Argon2::new(Algorithm::Argon2id, Version::V0x13, weak_params)
+            .hash_password(b"correct horse battery", &salt)
+            .unwrap()
+            .to_string();
+        assert!(UiAuth::new("operator", &weak).is_err(), "{weak}");
+    }
+
+    #[test]
+    fn env_values_fail_closed() {
+        assert!(UiAuth::from_values(None, None, None).unwrap().is_none());
+        assert!(UiAuth::from_values(Some("op"), None, None).is_err());
+        assert!(UiAuth::from_values(None, Some("  "), None).is_err());
+        assert!(UiAuth::from_values(None, Some("x"), Some("/tmp/x")).is_err());
+        assert!(UiAuth::from_values(None, None, Some("/nonexistent/hash")).is_err());
+        let hash = hash_password(b"correct horse battery").unwrap();
+        let auth = UiAuth::from_values(None, Some(&hash), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(auth.user(), DEFAULT_USER);
+    }
+
+    #[test]
+    fn non_loopback_bind_requires_password() {
+        let auth = test_auth();
+        assert!(validate_bind("127.0.0.1".parse().unwrap(), None).is_ok());
+        assert!(validate_bind("::1".parse().unwrap(), None).is_ok());
+        assert!(validate_bind("0.0.0.0".parse().unwrap(), None).is_err());
+        assert!(validate_bind("192.168.1.10".parse().unwrap(), None).is_err());
+        assert!(validate_bind("0.0.0.0".parse().unwrap(), Some(&auth)).is_ok());
+    }
+
+    #[test]
+    fn verify_accepts_only_the_operator_password() {
+        let mut state = AuthState::new(test_auth());
+        let now = Instant::now();
+        assert!(
+            state
+                .verify("operator", b"correct horse battery", peer("192.0.2.1"), now)
+                .is_ok()
+        );
+        assert_eq!(
+            state.verify("operator", b"wrong password here", peer("192.0.2.1"), now),
+            Err(VerifyError::Invalid)
+        );
+        assert_eq!(
+            state.verify("someone", b"correct horse battery", peer("192.0.2.1"), now),
+            Err(VerifyError::Invalid)
+        );
+    }
+
+    #[test]
+    fn failures_lock_the_peer_with_backoff_not_other_peers() {
+        let mut state = AuthState::new(test_auth());
+        let now = Instant::now();
+        for _ in 0..PER_IP_THRESHOLD {
+            assert_eq!(
+                state.verify("operator", b"wrong password here", peer("192.0.2.1"), now),
+                Err(VerifyError::Invalid)
+            );
+        }
+        // Locked: even the correct password refuses, unchecked.
+        match state.verify("operator", b"correct horse battery", peer("192.0.2.1"), now) {
+            Err(VerifyError::Locked(retry)) => {
+                assert!(retry <= Duration::from_secs(60), "{retry:?}");
+                assert!(retry > Duration::ZERO);
+            }
+            other => panic!("expected lockout, got {other:?}"),
+        }
+        // Another peer is unaffected by the per-IP lock.
+        assert!(
+            state
+                .verify("operator", b"correct horse battery", peer("192.0.2.2"), now)
+                .is_ok()
+        );
+        // After the lock expires the correct password works.
+        let later = now + Duration::from_secs(61);
+        assert!(
+            state
+                .verify(
+                    "operator",
+                    b"correct horse battery",
+                    peer("192.0.2.1"),
+                    later
+                )
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn global_lockout_bounds_distributed_guessing() {
+        let mut limiter = RateLimiter::default();
+        let now = Instant::now();
+        for index in 0..GLOBAL_THRESHOLD {
+            let ip: IpAddr = format!("192.0.2.{}", index % 250 + 1).parse().unwrap();
+            limiter.record_failure(Some(SocketAddr::new(ip, 12345)), now);
+        }
+        assert!(limiter.locked_for(peer("198.51.100.9"), now).is_some());
+    }
+
+    #[test]
+    fn sessions_expire_and_invalidate() {
+        let mut state = AuthState::new(test_auth());
+        let now = Instant::now();
+        let (id, csrf) = state.create_session(now).unwrap();
+        assert_eq!(state.session_csrf(&id, now).as_deref(), Some(csrf.as_str()));
+        assert!(state.session_csrf("forged", now).is_none());
+        assert!(
+            state
+                .session_csrf(&id, now + SESSION_TTL + Duration::from_secs(1))
+                .is_none()
+        );
+        let (id, _) = state.create_session(now).unwrap();
+        state.invalidate_session(&id);
+        assert!(state.session_csrf(&id, now).is_none());
+    }
+
+    #[test]
+    fn login_csrf_tokens_are_single_use() {
+        let mut state = AuthState::new(test_auth());
+        let now = Instant::now();
+        let token = state.issue_login_csrf(now).unwrap();
+        assert!(!state.consume_login_csrf("forged-token-value-that-is-long-enough-1234", now));
+        assert!(state.consume_login_csrf(&token, now));
+        assert!(!state.consume_login_csrf(&token, now));
+        let token = state.issue_login_csrf(now).unwrap();
+        assert!(!state.consume_login_csrf(&token, now + LOGIN_CSRF_TTL + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn cookie_parsing_rejects_duplicates() {
+        assert_eq!(
+            cookie_value(Some("a=1; freshcrab_session=abc"), SESSION_COOKIE)
+                .flatten()
+                .as_deref(),
+            Some("abc")
+        );
+        assert_eq!(cookie_value(None, SESSION_COOKIE), Some(None));
+        assert_eq!(cookie_value(Some("a=1"), SESSION_COOKIE), Some(None));
+        assert_eq!(
+            cookie_value(
+                Some("other=has space; freshcrab_session=abc"),
+                SESSION_COOKIE
+            )
+            .flatten()
+            .as_deref(),
+            Some("abc")
+        );
+        assert!(
+            cookie_value(
+                Some("freshcrab_session=a; freshcrab_session=b"),
+                SESSION_COOKIE
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn basic_parsing() {
+        let encoded = base64::engine::general_purpose::STANDARD.encode("operator:p:a:ss");
+        let (user, password) = parse_basic(Some(&format!("Basic {encoded}"))).unwrap();
+        assert_eq!(user, "operator");
+        assert_eq!(password, b"p:a:ss");
+        assert!(parse_basic(Some("Bearer abc")).is_none());
+        assert!(parse_basic(Some("Basic !!!")).is_none());
+        assert!(parse_basic(None).is_none());
+    }
+
+    #[test]
+    fn cookie_flags() {
+        let plain = session_cookie("abc", false);
+        assert!(plain.contains("HttpOnly"), "{plain}");
+        assert!(plain.contains("SameSite=Strict"), "{plain}");
+        assert!(plain.contains("Path=/"), "{plain}");
+        assert!(!plain.contains("Secure"), "{plain}");
+        let secure = session_cookie("abc", true);
+        assert!(secure.contains("Secure"), "{secure}");
+        assert!(forwarded_https(Some("https")));
+        assert!(forwarded_https(Some("https, http")));
+        assert!(!forwarded_https(Some("http")));
+        assert!(!forwarded_https(None));
+    }
+}
