@@ -554,16 +554,20 @@ fn default_obs_binding(geectl_http: &UreqClient) -> Result<(ObsClient<'_>, Strin
         .map_err(|e| e.to_string())
 }
 
-/// Whether an environment variable name carries credential
-/// material the daemon presents: the geectl variables (OBS and
-/// Gitea, per-alias and `_FILE` forms included), the forge
-/// tokens (plain and per-host), Jira, Bugzilla, Redmine, every
+/// Whether an environment variable name carries non-geectl
+/// credential material the daemon presents: the forge tokens
+/// (plain and per-host), Jira, Bugzilla, Redmine, every
 /// `<PROVIDER>_API_KEY` model-provider key, and the webhook
-/// URLs whose path carries the secret. A credential source
-/// missing here is a rotation the breaker cannot see.
+/// URLs whose path carries the secret. Geectl variables are
+/// not selected by name: only the winning credential's
+/// source variables enter the fingerprint, from its
+/// descriptor (see [`credential_fingerprint`]) — a shadowed
+/// scope's or losing form's variable is not presented, so
+/// rotating it must not re-probe rejected credentials. A
+/// credential source missing here is a rotation the breaker
+/// cannot see.
 fn is_credential_env_name(name: &str) -> bool {
-    name.starts_with("GEECTL_")
-        || is_token_env_name(name, crate::sources::github::TOKEN_ENV)
+    is_token_env_name(name, crate::sources::github::TOKEN_ENV)
         || is_token_env_name(name, crate::sources::gitlab::TOKEN_ENV)
         || name.starts_with("JIRA_")
         || name.starts_with("BUGZILLA_")
@@ -613,10 +617,13 @@ fn credential_selection(config: &Config) -> Vec<u8> {
 }
 
 /// Fingerprint of the credential material the daemon would
-/// present this cycle: every credential-bearing environment
-/// variable, the secret files they name, the geectl config
-/// file (instance credentials resolve from it), and the
-/// freshcrab config's forge/instance selection
+/// present this cycle: for geectl, exactly the winning
+/// credentials from instance enumeration — each descriptor's
+/// effective scope, winning form, and source variables, the
+/// source variables' values, and the winning file's contents
+/// — plus every non-geectl credential-bearing environment
+/// variable, the geectl config file, and the freshcrab
+/// config's forge/instance selection
 /// (`credential_selection`) — never the whole freshcrab
 /// config, whose UI-written scope/priority fields would
 /// re-probe rejected credentials on every write. The config
@@ -632,22 +639,61 @@ fn credential_selection(config: &Config) -> Vec<u8> {
 /// fixed by its specification, never std's `DefaultHasher`,
 /// whose algorithm std does not guarantee across releases.
 fn credential_fingerprint(config: &Config, salt: &[u8; 16]) -> String {
+    // The winning geectl credentials, from the same
+    // enumeration the poll resolves: descriptor identity,
+    // source-variable names, and winning files. An
+    // unscannable instance or a misconfigured arm contributes
+    // its reason, so fixing it flips the fingerprint; an
+    // enumeration failure contributes its error likewise.
+    let mut winning_vars: HashSet<String> = HashSet::new();
+    let mut files: Vec<Option<Vec<u8>>> = Vec::new();
+    match enumerate_instances() {
+        Ok(scan) => {
+            for instance in &scan.instances {
+                for (backend, descriptor) in [
+                    ("obs", &instance.obs_descriptor),
+                    ("gitea", &instance.gitea_descriptor),
+                ] {
+                    if let Some(descriptor) = descriptor {
+                        winning_vars
+                            .extend(descriptor.source_vars().into_iter().map(str::to_string));
+                        files.push(Some(descriptor_fingerprint_bytes(
+                            backend,
+                            &instance.alias,
+                            &instance.url,
+                            descriptor,
+                        )));
+                        if let Some(path) = &descriptor.file_path {
+                            files.push(std::fs::read(path).ok());
+                        }
+                    }
+                }
+                for error in [&instance.obs_error, &instance.gitea_error]
+                    .into_iter()
+                    .flatten()
+                {
+                    files.push(Some(
+                        format!("error:{}:{}:{error}", instance.alias, instance.url).into_bytes(),
+                    ));
+                }
+            }
+            for (alias, reason) in &scan.unscannable {
+                files.push(Some(format!("unscannable:{alias}:{reason}").into_bytes()));
+            }
+        }
+        Err(e) => files.push(Some(format!("enumerate:{e}").into_bytes())),
+    }
     // vars_os: a non-Unicode value must not panic the daemon
     // loop (a crash loop would also reset the breaker).
     let mut vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
-        .filter(|(name, _)| is_credential_env_name(&name.to_string_lossy()))
+        .filter(|(name, _)| {
+            let name = name.to_string_lossy();
+            is_credential_env_name(&name) || winning_vars.contains(name.as_ref())
+        })
         .collect();
     vars.sort();
-    let mut files: Vec<Option<Vec<u8>>> = Vec::new();
-    // Secret files named by *_FILE variables: their contents are
-    // the credential that rotates.
-    for (name, value) in &vars {
-        if name.to_string_lossy().contains("_FILE") {
-            files.push(std::fs::read(value).ok());
-        }
-    }
-    // The geectl config file: instance credentials resolved from
-    // it rotate there, not in the environment.
+    // The geectl config file: instance credentials resolved
+    // from it rotate there, not in the environment.
     files.push(
         geectl::config::config_path()
             .ok()
@@ -655,6 +701,58 @@ fn credential_fingerprint(config: &Config, salt: &[u8; 16]) -> String {
     );
     files.push(Some(credential_selection(config)));
     credential_fingerprint_of(&vars, &files, salt)
+}
+
+/// One winning credential's descriptor as fingerprint input:
+/// backend, instance alias and URL, effective scope, winning
+/// form, and source variables, length-prefixed so field
+/// boundaries are unambiguous. No secret and no username
+/// value: the descriptor carries neither.
+fn descriptor_fingerprint_bytes(
+    backend: &str,
+    alias: &str,
+    url: &str,
+    descriptor: &ResolvedCredential,
+) -> Vec<u8> {
+    fn field(out: &mut Vec<u8>, bytes: &[u8]) {
+        out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        out.extend_from_slice(bytes);
+    }
+    let mut out = Vec::new();
+    field(&mut out, backend.as_bytes());
+    field(&mut out, alias.as_bytes());
+    field(&mut out, url.as_bytes());
+    match &descriptor.effective_scope {
+        geectl::auth::CredentialScope::Plain => field(&mut out, b"plain"),
+        geectl::auth::CredentialScope::Alias(scope_alias) => {
+            field(&mut out, b"alias");
+            field(&mut out, scope_alias.as_bytes());
+        }
+    }
+    field(&mut out, descriptor.winning_form.as_str().as_bytes());
+    field(&mut out, descriptor.source_var.as_bytes());
+    field(
+        &mut out,
+        descriptor.username_var.as_deref().unwrap_or("").as_bytes(),
+    );
+    field(
+        &mut out,
+        descriptor
+            .file_path
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default()
+            .as_bytes(),
+    );
+    field(
+        &mut out,
+        descriptor
+            .key_fingerprint
+            .as_deref()
+            .unwrap_or("")
+            .as_bytes(),
+    );
+    out
 }
 
 /// The pure core of [`credential_fingerprint`]: salted SHA-256
@@ -676,7 +774,7 @@ fn credential_fingerprint_of(
         hasher.update(bytes);
     }
     let mut hasher = Sha256::new();
-    field(&mut hasher, b"freshcrab-auth-breaker-fingerprint-v2");
+    field(&mut hasher, b"freshcrab-auth-breaker-fingerprint-v3");
     field(&mut hasher, salt);
     hasher.update((vars.len() as u64).to_le_bytes());
     for (name, value) in vars {
@@ -8793,10 +8891,12 @@ mod tests {
         // an algorithm or encoding change must be a deliberate
         // edit here, never a silent flip that makes a restored
         // breaker probe rejected credentials as if rotated.
-        // The v2 domain separator is the deliberate break: v1
-        // hashed the whole freshcrab config, so a UI
-        // priority/scope write flipped it; a tripped breaker
-        // probes once on upgrade, like a probe-interval expiry.
+        // The v3 domain separator is the deliberate break: v2
+        // hashed every geectl variable by name, so a shadowed
+        // scope's rotation flipped it; v3 hashes only the
+        // winning credential's descriptor and source
+        // variables. A tripped breaker probes once on upgrade,
+        // like a probe-interval expiry.
         let vars = vec![
             (
                 std::ffi::OsString::from("GEECTL_OBS_USERNAME"),
@@ -8815,7 +8915,7 @@ mod tests {
         let salt: [u8; 16] = std::array::from_fn(|index| index as u8);
         assert_eq!(
             credential_fingerprint_of(&vars, &files, &salt),
-            "a1a735c4b7512732a156d1a96a8c24277a36b47a510c7041828dd194f7b6852a"
+            "d0ca145b1b40457e2ebd583e4ffc44346b724e7c2f02caf0a04a648a9b6e5e53"
         );
         // A different salt is a different fingerprint for the
         // same credentials: the persisted digest differs per
@@ -8874,9 +8974,6 @@ mod tests {
     #[test]
     fn credential_env_name_covers_every_credential_source() {
         for name in [
-            "GEECTL_OBS_USERNAME",
-            "GEECTL_OBS_PASSWORD_FILE",
-            "GEECTL_GITEA_TOKEN",
             "GITHUB_TOKEN",
             "GITHUB_TOKEN_GHE_EXAMPLE_COM",
             "GITLAB_TOKEN",
@@ -8892,9 +8989,56 @@ mod tests {
         ] {
             assert!(is_credential_env_name(name), "{name}");
         }
-        for name in ["PATH", "HOME", "GITHUB_TOKENIZER", "FRESHCRAB_DRY_RUN"] {
+        // Geectl names are selected by descriptor, never by
+        // name: a shadowed scope's variable must not flip the
+        // fingerprint.
+        for name in [
+            "PATH",
+            "HOME",
+            "GITHUB_TOKENIZER",
+            "FRESHCRAB_DRY_RUN",
+            "GEECTL_OBS_USERNAME",
+            "GEECTL_OBS_PASSWORD_FILE",
+            "GEECTL_GITEA_TOKEN",
+        ] {
             assert!(!is_credential_env_name(name), "{name}");
         }
+    }
+
+    #[test]
+    fn descriptor_fingerprint_bytes_track_scope_form_and_source() {
+        // The descriptor identity flips the fingerprint on a
+        // scope, form, or source change, and is stable for the
+        // same descriptor.
+        let basic = test_descriptor(
+            geectl::auth::CredentialForm::ObsBasic,
+            "GEECTL_OBS_PASSWORD",
+            geectl::auth::CredentialScope::Plain,
+        );
+        let bytes =
+            descriptor_fingerprint_bytes("obs", "default", "https://api.opensuse.org", &basic);
+        assert_eq!(
+            bytes,
+            descriptor_fingerprint_bytes("obs", "default", "https://api.opensuse.org", &basic)
+        );
+        let bearer = test_descriptor(
+            geectl::auth::CredentialForm::ObsBearer,
+            "GEECTL_OBS_APIKEY",
+            geectl::auth::CredentialScope::Plain,
+        );
+        assert_ne!(
+            bytes,
+            descriptor_fingerprint_bytes("obs", "default", "https://api.opensuse.org", &bearer)
+        );
+        let alias_basic = test_descriptor(
+            geectl::auth::CredentialForm::ObsBasic,
+            "GEECTL_OBS_PASSWORD_SUSE",
+            geectl::auth::CredentialScope::Alias("suse".to_string()),
+        );
+        assert_ne!(
+            bytes,
+            descriptor_fingerprint_bytes("obs", "suse", "https://api.suse.example", &alias_basic)
+        );
     }
 
     #[test]
