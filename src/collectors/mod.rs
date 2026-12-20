@@ -225,8 +225,47 @@ pub fn collect_outcomes(
 
 type Probe = (&'static str, Result<VersionOutcome, HttpError>);
 
+/// The longest candidate version the collector boundary
+/// accepts, in bytes: a real version is far shorter, and
+/// the cap keeps a garbage answer out of specs, URLs and
+/// queue items downstream.
+const MAX_CANDIDATE_VERSION_BYTES: usize = 256;
+
+/// True for a candidate version sane enough to leave the
+/// collector boundary: non-empty, within the cap, and
+/// carrying no whitespace, control character, macro `%`
+/// or path separator (`/` or `\`). Hyphen, epoch colon,
+/// plus and tilde are version spelling and stay allowed,
+/// as do the other separators rpmvercmp skips. This is
+/// the one check every collector's candidate passes, in
+/// `probe` below and in the discovery probe, so no
+/// collector's own parse has to restate it.
+pub(crate) fn sane_candidate_version(version: &str) -> bool {
+    !version.is_empty()
+        && version.len() <= MAX_CANDIDATE_VERSION_BYTES
+        && !version
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control() || matches!(ch, '%' | '/' | '\\'))
+}
+
 pub(crate) fn probe(collector: &dyn Collector, package: &str) -> Probe {
-    let result = collector.latest_version(package);
+    // The collector boundary: an insane candidate version
+    // is a garbage answer, so it reads as a failed read
+    // (Lost in `summarize`), never as a candidate another
+    // collector could corroborate into the queue. The
+    // version itself is not echoed: it may carry the
+    // control characters that condemned it.
+    let result = collector
+        .latest_version(package)
+        .and_then(|outcome| match outcome {
+            VersionOutcome::Found(candidate) if !sane_candidate_version(&candidate.version) => {
+                Err(HttpError::Other(format!(
+                    "invalid {} response: candidate version is not sane",
+                    collector.name()
+                )))
+            }
+            outcome => Ok(outcome),
+        });
     (collector.name(), result)
 }
 
@@ -1322,6 +1361,86 @@ mod tests {
             } else {
                 Err(HttpError::Other("http status: 500".to_string()))
             }
+        }
+    }
+
+    // A fake collector returning one canned candidate version,
+    // so the collector-boundary sanity check is pinned without
+    // network, whichever collector produced the version.
+    struct CannedCollector {
+        version: String,
+    }
+
+    impl Collector for CannedCollector {
+        fn name(&self) -> &'static str {
+            "canned"
+        }
+
+        fn latest_version(&self, _package: &str) -> Result<VersionOutcome, HttpError> {
+            Ok(VersionOutcome::Found(Candidate {
+                collector: "canned",
+                version: self.version.clone(),
+                multi_source: true,
+            }))
+        }
+    }
+
+    #[test]
+    fn collect_outcomes_rejects_insane_candidate_versions() {
+        // A candidate is written into specs, URLs and queue
+        // items downstream: whitespace, control characters, a
+        // macro `%`, a path separator, an empty version or a
+        // version past the cap is a garbage answer and reads
+        // Lost, never a candidate -- even multi-source.
+        for version in [
+            "",
+            " 1.0",
+            "1.0 ",
+            "1.0 2",
+            "1.0\nVersion: 9.9",
+            "1.0\t",
+            "1.0\u{7}",
+            "1.0\u{7f}",
+            "1.0\u{a0}",
+            "1.0%{version}",
+            "1.0/foo",
+            "1.0\\foo",
+        ] {
+            let collectors: Vec<Box<dyn Collector + '_>> = vec![Box::new(CannedCollector {
+                version: version.to_string(),
+            })];
+            let (candidates, outcomes) = collect_outcomes("foo", &collectors);
+            assert!(candidates.is_empty(), "{version:?} must not candidate");
+            assert!(
+                matches!(outcomes[0].read, CollectorRead::Lost(_)),
+                "{version:?} read as {:?}, not Lost",
+                outcomes[0].read
+            );
+        }
+        let collectors: Vec<Box<dyn Collector + '_>> = vec![Box::new(CannedCollector {
+            version: "1".repeat(257),
+        })];
+        let (candidates, outcomes) = collect_outcomes("foo", &collectors);
+        assert!(candidates.is_empty(), "257-byte version must not candidate");
+        assert!(matches!(outcomes[0].read, CollectorRead::Lost(_)));
+        // Hyphen, epoch colon, plus and tilde are version
+        // spelling, not insanity; the cap itself fits.
+        for version in [
+            "1.0".to_string(),
+            "2:1.0-1".to_string(),
+            "1.0+git1".to_string(),
+            "1.0~rc1".to_string(),
+            "1.0^git1".to_string(),
+            "v2.0".to_string(),
+            "1".repeat(256),
+        ] {
+            let collectors: Vec<Box<dyn Collector + '_>> = vec![Box::new(CannedCollector {
+                version: version.clone(),
+            })];
+            let (candidates, outcomes) = collect_outcomes("foo", &collectors);
+            assert_eq!(candidates.len(), 1, "{version:?} must candidate");
+            assert_eq!(candidates[0].version, version);
+            assert_eq!(outcomes[0].read, CollectorRead::Ok);
         }
     }
 

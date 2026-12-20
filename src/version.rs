@@ -319,6 +319,32 @@ pub(crate) fn spec_section_header(content: &str) -> Option<bool> {
     is_section.then_some(false)
 }
 
+/// True for a conditional-opening directive: `%if` /
+/// `%ifarch` / `%ifnarch` / `%ifos` / `%ifnos`, spaced or
+/// with the expression glued to the keyword
+/// (`%if0%{?fedora}`, `%if(%{defined foo})`). A glued
+/// spelling is the keyword when what follows starts an
+/// expression -- a digit (`%if0%{?fedora}`), `(`, `%`, an
+/// operator -- while a letter or `_` makes a longer macro
+/// invocation (`%iffoo`), never a guard. `%else` /
+/// `%elif` (glued or spaced) open nothing: the branch stays at the depth
+/// the `%if` opened, so they need no handling here.
+fn spec_if_directive(directive: &str) -> bool {
+    if ["%if", "%ifarch", "%ifnarch", "%ifos", "%ifnos"]
+        .iter()
+        .any(|candidate| directive.eq_ignore_ascii_case(candidate))
+    {
+        return true;
+    }
+    match strip_ascii_case_prefix(directive, "%if") {
+        Some(rest) => rest
+            .chars()
+            .next()
+            .is_some_and(|ch| !ch.is_ascii_alphabetic() && ch != '_'),
+        None => false,
+    }
+}
+
 /// The spec preamble: every line before the first section
 /// header, each paired with whether an `%if` guard covers it.
 /// Defines and tags in a section body (`%build`, `%description`,
@@ -335,11 +361,7 @@ pub(crate) fn spec_preamble_lines(spec_text: &str) -> Vec<(&str, bool)> {
         }
         lines.push((line, depth > 0));
         let directive = line.split_ascii_whitespace().next().unwrap_or("");
-        if ["%if", "%ifarch", "%ifnarch", "%ifos", "%ifnos"]
-            .iter()
-            .any(|candidate| directive.eq_ignore_ascii_case(candidate))
-            || strip_ascii_case_prefix(directive, "%if(").is_some()
-        {
+        if spec_if_directive(directive) {
             depth += 1;
         } else if directive.eq_ignore_ascii_case("%endif") {
             depth = depth.saturating_sub(1);
@@ -1436,6 +1458,61 @@ mod tests {
                 .map(|(_, guarded)| *guarded)
                 .collect::<Vec<_>>(),
             vec![false, true, true, false]
+        );
+    }
+
+    #[test]
+    fn glued_if_expression_guards_the_preamble() {
+        // `%if0%{?fedora}` glues the expression to the
+        // keyword: the lines it covers are guarded, exactly
+        // as under the spaced spelling, and `%else` /
+        // a glued `%elif0...` branch stays guarded too.
+        for spec in [
+            "%if0%{?fedora}\nVersion: 2.0\n%else\nVersion: 1.0\n%endif\nRelease: 1\n",
+            "%IF0%{?fedora}\nVersion: 2.0\n%ELIF0%{?suse}\nVersion: 3.0\n%ELSE\nVersion: 1.0\n%ENDIF\nRelease: 1\n",
+            "%if0\nVersion: 2.0\n%endif\nRelease: 1\n",
+            "%if1%{?fedora}\nVersion: 2.0\n%endif\nRelease: 1\n",
+        ] {
+            let lines = spec_preamble_lines(spec);
+            assert!(
+                lines[1..lines.len() - 1]
+                    .iter()
+                    .all(|(_, guarded)| *guarded),
+                "glued guard must cover its branch: {spec:?} -> {lines:?}"
+            );
+            assert!(!lines[lines.len() - 1].1, "release after endif: {spec:?}");
+        }
+        // Nested glued guards need both endifs.
+        let lines = spec_preamble_lines(
+            "%if0%{?a}\n%if 1\nVersion: 2.0\n%endif\nVersion: 3.0\n%endif\nRelease: 1\n",
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .map(|(_, guarded)| *guarded)
+                .collect::<Vec<_>>(),
+            vec![false, true, true, true, true, true, false]
+        );
+        // A longer macro name is an invocation, not a guard.
+        let lines = spec_preamble_lines("%iffoo\nVersion: 1.0\n");
+        assert_eq!(
+            lines
+                .iter()
+                .map(|(_, guarded)| *guarded)
+                .collect::<Vec<_>>(),
+            vec![false, false]
+        );
+        // The version reader refuses a branch pick under a
+        // glued guard, spaced or not.
+        assert_eq!(
+            parse_spec_version("%if0%{?fedora}\nVersion: 2.0\n%else\nVersion: 1.0\n%endif\n"),
+            None
+        );
+        assert_eq!(
+            parse_spec_version(
+                "%define major 1\n%if0%{?fedora}\n%define major 2\n%endif\nVersion: %{major}.0\n"
+            ),
+            None
         );
     }
 
