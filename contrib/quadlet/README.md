@@ -7,7 +7,7 @@ packaging skill's `contrib/container/` skeleton (issue #44).
 | File | What it is |
 |---|---|
 | `freshcrab.container` | the daemon unit: queue store in the state volume, config and review ruleset in the config volume, secrets as the daemon environment |
-| `freshcrab-ui.container` | the dashboard unit: `freshcrab-ui` against the daemon API, no secrets, no volumes |
+| `freshcrab-ui.container` | the dashboard unit: `freshcrab-ui` against the daemon API, no volumes (loopback: no secrets) |
 | `freshcrab-update.service` | rebuilds the image once, restarts both units |
 | `freshcrab-update.timer` | nightly update, enabled deliberately |
 | `Containerfile` | minimal image (builds both release binaries) |
@@ -187,9 +187,11 @@ systemctl --user enable --now freshcrab-update.timer
 The dashboard is at `http://127.0.0.1:8080` on the host: both
 units run on the host network, so the UI binds the host loopback
 and reaches the daemon API at `127.0.0.1:8081`. The UI unit
-holds no secrets and no volumes — forge credentials and state
-stay in the daemon unit. To move the dashboard, edit the UI
-unit's `Exec=` (`--bind`/`--port`/`--daemon-url`); to move the
+holds no secrets and no volumes on loopback — forge credentials
+and state stay in the daemon unit. To move the dashboard, edit
+the UI unit's `Exec=` (`--bind`/`--port`/`--daemon-url`); a
+non-loopback bind also needs `FRESHCRAB_UI_PASSWORD_HASH[_FILE]`
+in the UI unit's environment (see `docs/runbook.md`). To move the
 API, set `api_bind`/`api_port` in the daemon config and point
 `--daemon-url` at it. `ui_bind`/`ui_port` in an existing daemon
 config are accepted and ignored for one release, with one

@@ -1,10 +1,14 @@
 # freshcrab dashboard: the standalone freshcrab-ui process, same
-# image as the daemon unit, no secrets and no state.
+# image as the daemon unit, no volumes and no state.
 #
-# The UI holds no credentials and no volumes: it renders HTML from
-# the daemon API (GET /api/state) and proxies /api/* to it, so a
-# compromise of this unit reaches only what the dashboard already
-# shows. Forge credentials live in the daemon unit alone.
+# On loopback the UI needs no secrets: it renders HTML from
+# the daemon API (GET /api/state) and proxies /api/* to it.
+# Forge credentials live in the daemon unit alone. A
+# non-loopback bind requires the browser password hash in
+# this unit's environment (FRESHCRAB_UI_PASSWORD_HASH or
+# _FILE; generate with `freshcrab-ui --hash-password`), and
+# bridge-network mutations also need FRESHCRAB_API_TOKEN
+# here, matching the daemon unit — see docs/runbook.md.
 [Unit]
 Description=freshcrab dashboard — standalone UI over the daemon API
 Wants=freshcrab.service
@@ -26,12 +30,11 @@ Pull=never
 # host loopback at http://127.0.0.1:8080 and reaches the daemon
 # API at its loopback address, which is what lets mutations
 # pass the loopback-only rule at both hops. Binding off-loopback
-# (--bind 0.0.0.0) exposes the full queue state unauthenticated
-# to whoever can reach it — do it only on a trusted network —
-# and mutations from non-loopback browsers are still refused
-# 403. Moving this unit to a bridge network makes the dashboard
-# read-only for the same reason; there is no token or
-# forwarded-for trust that widens it.
+# (--bind 0.0.0.0) without a UI password refuses to start; with
+# one, sign-in is required from every peer, and plain HTTP
+# exposes the password and session — terminate TLS in a
+# reverse proxy. Scope, update-check and worker control stay
+# loopback-peer-only even signed in.
 Network=host
 Entrypoint=/usr/local/bin/freshcrab-ui
 Exec=--bind 127.0.0.1 --port 8080 --daemon-url http://127.0.0.1:8081
