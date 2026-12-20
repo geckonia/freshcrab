@@ -67,8 +67,19 @@ step in that record, with its decision applied, instead of starting cold.
    `geectl prjconf set <branch project> --from-file <file> --live`.
    The leaf validates the candidate locally before any request (a
    parse error refuses with nothing written), writes nothing when
-   the candidate is unchanged, and refuses when the config changed
-   since it was read. Never write the prjconf with a raw HTTP
+   the candidate is unchanged, and refuses only when the config
+   changes during the set itself, between the leaf's own read and
+   its re-read. It does not compare against your earlier
+   `prjconf show`: an edit landing between that show and the
+   set would be silently overwritten by a stale candidate. Re-run
+   `geectl prjconf show <branch project>` immediately before the
+   set and compare it with the config as you first read it,
+   before the stanza edit — not with the edited candidate, which
+   differs by the stanza itself. If the fresh show differs from
+   that first read, redo the stanza edit from the fresh config
+   instead of setting the stale candidate, and repeat the
+   re-show and compare until it matches, immediately before the
+   set. Never write the prjconf with a raw HTTP
    request and never handle the OBS credentials yourself — geectl
    reads them from the environment:
    ```
