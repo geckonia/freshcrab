@@ -202,7 +202,7 @@ jobs:
       # runs restore nothing, so the published image builds
       # cold.
       - name: Build image
-        uses: geckonia/shared-ci-actions/docker-build@e41a9f2f15b6ff306960dfc45d86b0e3d962cc63 # v3.0.0
+        uses: geckonia/shared-ci-actions/docker-build@31a43b702429ae9c8287bcfa89c20512fbbf42b8 # v3.0.0
         with:
           context: .
           tags: freshcrab:ci
