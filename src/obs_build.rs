@@ -7,9 +7,7 @@ use crate::queue::{Queue, QueueEntry, SpawnRecord};
 use crate::review_queue::{enumerate_instances, instance_clients};
 use crate::sources::{ForgeKind, registry::DownSet};
 use crate::worker::UpdatePlan;
-use geectl::http::HttpClient;
-use geectl::obs::{ObsClient, ResultsQuery};
-use geectl::url::UrlBuilder;
+use geectl::obs::{ObsClient, ResultsQuery, RevisionSpec};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -848,34 +846,22 @@ pub(crate) fn stored<'de, D: serde::Deserializer<'de>>(
     Ok(Some(b))
 }
 
-// geectl's expanded revision listing is private; use its authenticated transport.
-fn expanded_md5(
-    http: &dyn HttpClient,
-    base: &str,
-    client: &ObsClient,
-    target: &Target,
-    revision: &str,
-) -> Option<String> {
-    let url = UrlBuilder::new(base)
-        .ok()?
-        .segment("source")
-        .segment(&target.project)
-        .segment(&target.package)
-        .query("expand", "1")
-        .query("rev", revision)
-        .build();
-    let body = guarded_geectl(|| http.get_with(&url, client.credentials())).ok()?;
-    let doc = roxmltree::Document::parse(&body).ok()?;
-    let directory = doc.root_element();
-    let link = directory.children().find(|n| n.has_tag_name("linkinfo"))?;
-    let md5 = directory.attribute("srcmd5")?;
-    (directory.has_tag_name("directory")
-        && directory.attribute("name") == Some(target.package.as_str())
-        && link.attribute("error").is_none()
-        && link.attribute("lsrcmd5") == Some(revision)
+/// The expanded srcmd5 a linked package's jobs must match,
+/// through geectl's expanded listing at `revision`: the
+/// listing must bind to that exact unexpanded revision
+/// (`link_lsrcmd5`), and its expanded `srcmd5` must be a
+/// digest. Anything else proves nothing and answers `None`.
+fn expanded_md5(client: &ObsClient, target: &Target, revision: &str) -> Option<String> {
+    let rev = RevisionSpec::parse(revision).ok()?;
+    let listing =
+        guarded_geectl(|| client.list_files_expanded(&target.project, &target.package, Some(&rev)))
+            .ok()?;
+    let md5 = listing.srcmd5?;
+    (listing.link_error.is_none()
+        && listing.link_lsrcmd5.as_deref() == Some(revision)
         && md5.len() == 32
         && md5.bytes().all(|b| b.is_ascii_hexdigit()))
-    .then(|| md5.to_owned())
+    .then_some(md5)
 }
 
 struct Inspection<'a> {
@@ -895,7 +881,6 @@ impl<'a> Inspection<'a> {
 }
 
 fn inspect(
-    http: &dyn HttpClient,
     base: &str,
     client: &ObsClient,
     target: &Target,
@@ -916,7 +901,7 @@ fn inspect(
         || source.link_error.is_some()
         || source.entries.iter().any(|e| e.name == "_link");
     let expanded = if linked {
-        expanded_md5(http, base, client, target, revision)
+        expanded_md5(client, target, revision)
     } else {
         Some(revision.to_owned())
     };
@@ -1359,7 +1344,7 @@ pub(crate) fn poll(queue: &Mutex<Queue>, down: &DownSet) -> bool {
                 .find(|i| i.alias == target.instance && server(&i.url) == target.server)?;
             let http = http.as_ref()?;
             let client = instance_clients(http, instance).obs?;
-            inspect(http, &instance.url, &client, target, revision, next_job)
+            inspect(&instance.url, &client, target, revision, next_job)
         },
     )
 }
@@ -1665,7 +1650,6 @@ mod tests {
             .unwrap();
         let read = || {
             inspect(
-                &http,
                 geectl::obs::OBS_API_BASE,
                 &client,
                 &target,
@@ -1707,7 +1691,6 @@ mod tests {
             .unwrap();
         assert!(
             inspect(
-                &http,
                 geectl::obs::OBS_API_BASE,
                 &client,
                 &target,
@@ -1717,7 +1700,6 @@ mod tests {
             .is_none()
         );
         let rows = inspect(
-            &http,
             geectl::obs::OBS_API_BASE,
             &client,
             &target,
@@ -1820,8 +1802,7 @@ mod tests {
                         _ => panic!(),
                     };
                     refresh_with_clock(&q, clock, &down, |_, target, revision, inspection| {
-                        let result =
-                            inspect(&http, base, &client, target, revision, inspection).unwrap();
+                        let result = inspect(base, &client, target, revision, inspection).unwrap();
                         assert_eq!(result[failed].state, "unknown");
                         assert_eq!(result[1 - failed].state, "succeeded");
                         if concurrent {
@@ -1973,7 +1954,7 @@ mod tests {
             };
             let down = DownSet::default();
             refresh_with_clock(&q, clock, &down, |_, target, revision, inspection| {
-                let result = inspect(&http, base, &client, target, revision, inspection).unwrap();
+                let result = inspect(base, &client, target, revision, inspection).unwrap();
                 assert_eq!(result[0].state, code);
                 assert_eq!(result[0].confirmed_at, Some(181));
                 write(&spawn, 185, 'a', Some(rows(&["failed"])));
@@ -2490,7 +2471,7 @@ mod tests {
             };
             let down = DownSet::default();
             refresh_with_clock(&q, clock, &down, |_, target, revision, inspection| {
-                inspect(&http, base, &client, target, revision, inspection)
+                inspect(base, &client, target, revision, inspection)
             });
             if concurrent {
                 let queue = lock_queue(&q);
@@ -2604,7 +2585,6 @@ mod tests {
         let client = crate::test_support::test_obs_client(&http);
         refresh(&q, 120, &DownSet::default(), |_, target, revision| {
             inspect(
-                &http,
                 base,
                 &client,
                 target,
@@ -2655,15 +2635,7 @@ mod tests {
         let client = crate::test_support::test_obs_client(&http);
         let mut inspection = Inspection::new(&|| 120, 0);
         for turn in 0..2 {
-            let rows = inspect(
-                &http,
-                base,
-                &client,
-                &target,
-                &"a".repeat(32),
-                &mut inspection,
-            )
-            .unwrap();
+            let rows = inspect(base, &client, &target, &"a".repeat(32), &mut inspection).unwrap();
             assert_eq!(rows.len(), 5);
             assert!(
                 rows.iter()
@@ -2702,7 +2674,6 @@ mod tests {
         let client = crate::test_support::test_obs_client(&http);
         refresh(&q, 120, &DownSet::default(), |_, target, revision| {
             inspect(
-                &http,
                 base,
                 &client,
                 target,
@@ -2767,7 +2738,7 @@ mod tests {
                     || 120 + turn * 4 * PERIOD,
                     &DownSet::default(),
                     |_, target, revision, inspection| {
-                        inspect(&http, base, &client, target, revision, inspection)
+                        inspect(base, &client, target, revision, inspection)
                     },
                 );
                 let b = reload_build(&q);
@@ -2813,9 +2784,7 @@ mod tests {
                 &q,
                 || now,
                 &DownSet::default(),
-                |_, target, revision, next_job| {
-                    inspect(&http, base, &client, target, revision, next_job)
-                },
+                |_, target, revision, next_job| inspect(base, &client, target, revision, next_job),
             );
             let gets = http.authed_gets();
             assert_eq!(
@@ -2889,7 +2858,6 @@ mod tests {
         let target = spawn.build_target.as_ref().unwrap();
         let report = read_report(&spawn, target, 120).unwrap();
         let rows = inspect(
-            &http,
             geectl::obs::OBS_API_BASE,
             &client,
             target,
@@ -4022,7 +3990,7 @@ mod tests {
                 &q,
                 || 190,
                 &down,
-                |_, target, revision, next| inspect(&http, base, &client, target, revision, next),
+                |_, target, revision, next| inspect(base, &client, target, revision, next),
             );
             assert!(
                 http.authed_gets()
