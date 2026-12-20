@@ -370,6 +370,27 @@ pub struct OcrViewDto {
     pub truncated: bool,
 }
 
+/// A wire value outside the vocabulary its type pins: the
+/// expected spelling(s) and the unknown value as received, so
+/// diagnostics name what actually arrived instead of a bare
+/// refusal. Callers that surface `got` bound and sanitize it
+/// first — it is store/wire-controlled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownWireValue {
+    /// The pinned spelling, or the `|`-joined vocabulary.
+    pub expected: &'static str,
+    /// The unknown value, preserved verbatim.
+    pub got: String,
+}
+
+impl std::fmt::Display for UnknownWireValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "expected {:?}, got {:?}", self.expected, self.got)
+    }
+}
+
+impl std::error::Error for UnknownWireValue {}
+
 /// A constant wire discriminant pinned by its type: it
 /// serializes as the one string its untagged variant carries
 /// and refuses any other value on deserialize, so the
@@ -389,6 +410,20 @@ macro_rules! wire_discriminant {
         impl PartialEq<&str> for $name {
             fn eq(&self, other: &&str) -> bool {
                 self.as_str() == *other
+            }
+        }
+
+        impl std::str::FromStr for $name {
+            type Err = UnknownWireValue;
+
+            fn from_str(value: &str) -> Result<Self, Self::Err> {
+                match value {
+                    $wire => Ok(Self),
+                    other => Err(UnknownWireValue {
+                        expected: $wire,
+                        got: other.to_string(),
+                    }),
+                }
             }
         }
 
@@ -976,6 +1011,31 @@ pub enum ScopeImpactKindDto {
     Potential,
 }
 
+impl ScopeImpactKindDto {
+    /// The wire value this kind carries.
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Known => "known",
+            Self::Potential => "potential",
+        }
+    }
+}
+
+impl std::str::FromStr for ScopeImpactKindDto {
+    type Err = UnknownWireValue;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "known" => Ok(Self::Known),
+            "potential" => Ok(Self::Potential),
+            other => Err(UnknownWireValue {
+                expected: "known|potential",
+                got: other.to_string(),
+            }),
+        }
+    }
+}
+
 /// The Factory-forward queue-impact row: the destination
 /// analysis the other rows lack. `status` and `impact_kind`
 /// are typed discriminants, so neither can drift from this
@@ -1035,7 +1095,7 @@ impl ScopeEntryStatusDto {
 }
 
 impl std::str::FromStr for ScopeEntryStatusDto {
-    type Err = ();
+    type Err = UnknownWireValue;
 
     fn from_str(status: &str) -> Result<Self, Self::Err> {
         match status {
@@ -1045,7 +1105,10 @@ impl std::str::FromStr for ScopeEntryStatusDto {
             "blocked" => Ok(Self::Blocked),
             "escalated" => Ok(Self::Escalated),
             "cancelled" => Ok(Self::Cancelled),
-            _ => Err(()),
+            other => Err(UnknownWireValue {
+                expected: "pending|in_progress|done|blocked|escalated|cancelled",
+                got: other.to_string(),
+            }),
         }
     }
 }

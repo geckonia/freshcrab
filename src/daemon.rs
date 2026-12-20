@@ -2663,6 +2663,19 @@ fn cycle(
     // switch, dry-run, or a tightened cap. Dry-run and
     // report-only cycles mutate nothing live, so they proceed
     // on the last good config until the file loads again.
+    // Precedence: this pause runs BEFORE the budget gate below,
+    // so a failed reload deliberately defers a budget-gate
+    // failure (StopFailed) until the first live cycle after the
+    // config loads again. Nothing acts live while paused, so
+    // the gate has nothing to protect yet; stopping the daemon
+    // here would also defeat pause-until-it-loads — the broken
+    // edit may be the operator fixing the very budget the gate
+    // would refuse, and a stop would then need a restart after
+    // the fix instead of resuming on the next cycle. The kill
+    // switch above defers the gate the same way. Deferral is
+    // not a waiver: that first unpaused live cycle runs the
+    // gate before any poll or filing, so an untrusted budget
+    // still stops the daemon before it can act.
     if live && !config_current {
         eprintln!("config reload failed: live stages paused this cycle, nothing polled or filed");
         return (
@@ -4614,6 +4627,48 @@ mod tests {
         let dry_run = live();
         let watcher = Watcher::new(&fake, factory, None, &dry_run);
         let testing = Testing::new(false);
+        // Precedence: while the config reload is failing, the
+        // reload pause defers this gate failure — the cycle
+        // pauses instead of stopping the daemon, because
+        // nothing acts live and the broken edit may be the
+        // operator fixing the budget. The gate is deferred,
+        // not waived: the next live cycle, once the config
+        // loads again, stops on it below before acting.
+        let (outcome, clean, poll) = cycle(
+            &geectl_http,
+            &http,
+            &obs,
+            &factory,
+            &watcher,
+            &config,
+            &mut queue,
+            &mut observer,
+            queue_path,
+            "review-ruleset.json",
+            &dry_run,
+            &testing,
+            true,
+            &Metrics::new(),
+            &mut AuthBreaker::default(),
+            FP,
+            false,
+            false,
+        );
+        assert!(
+            matches!(outcome, CycleOutcome::Paused),
+            "failed reload must defer the budget-gate failure: {outcome:?}"
+        );
+        assert!(clean);
+        assert!(
+            matches!(
+                poll,
+                Some(PollAttempt::Skipped {
+                    reason: "config reload failed",
+                    ..
+                })
+            ),
+            "{poll:?}"
+        );
         let (outcome, clean, _) = cycle(
             &geectl_http,
             &http,

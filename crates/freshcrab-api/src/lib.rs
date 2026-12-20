@@ -650,6 +650,50 @@ mod tests {
         );
         assert!(serde_json::from_value::<UpdaterKindDto>(serde_json::json!("review")).is_err());
         assert!(serde_json::from_value::<ScopeImpactKindDto>(serde_json::json!("maybe")).is_err());
+        // Every scope status (and each sibling discriminant)
+        // agrees across serde, as_str and FromStr, and an
+        // unknown value is preserved in the diagnostic instead
+        // of collapsing to a bare refusal.
+        macro_rules! pin_discriminant {
+            ($ty:ty, $wire:literal) => {{
+                assert_eq!(<$ty>::default().as_str(), $wire);
+                assert_eq!(
+                    serde_json::to_value(<$ty>::default()).unwrap(),
+                    serde_json::json!($wire)
+                );
+                assert_eq!(
+                    serde_json::from_value::<$ty>(serde_json::json!($wire)).unwrap(),
+                    <$ty>::default()
+                );
+                assert_eq!($wire.parse::<$ty>().unwrap(), <$ty>::default());
+                let unknown = "mystery-status".parse::<$ty>().unwrap_err();
+                assert_eq!(unknown.expected, $wire);
+                assert_eq!(unknown.got, "mystery-status");
+                assert!(unknown.to_string().contains("mystery-status"));
+                let error =
+                    serde_json::from_value::<$ty>(serde_json::json!("mystery-status")).unwrap_err();
+                assert!(error.to_string().contains("mystery-status"), "{error}");
+            }};
+        }
+        pin_discriminant!(FactoryForwardStatusDto, "Factory forward");
+        pin_discriminant!(ReviewRecordStatusDto, "Review record");
+        pin_discriminant!(UpdaterKindDto, "updater");
+        pin_discriminant!(ReviewKindDto, "review");
+        pin_discriminant!(UnavailableStatusDto, "unavailable");
+        for (kind, wire) in [
+            (ScopeImpactKindDto::Known, "known"),
+            (ScopeImpactKindDto::Potential, "potential"),
+        ] {
+            assert_eq!(kind.as_str(), wire);
+            assert_eq!(wire.parse::<ScopeImpactKindDto>().unwrap(), kind);
+            assert_eq!(
+                serde_json::from_value::<ScopeImpactKindDto>(serde_json::json!(wire)).unwrap(),
+                kind
+            );
+        }
+        let unknown = "maybe".parse::<ScopeImpactKindDto>().unwrap_err();
+        assert_eq!(unknown.got, "maybe");
+        assert_eq!(unknown.expected, "known|potential");
         // A forward impact row whose discriminant drifted
         // matches no variant: it must not fall through to the
         // review row and drop the forward fields.
@@ -698,9 +742,14 @@ mod tests {
             (ScopeEntryStatusDto::Cancelled, "cancelled"),
         ] {
             assert_eq!(status.as_str(), wire);
+            assert_eq!(wire.parse::<ScopeEntryStatusDto>().unwrap(), status);
             assert_eq!(
                 serde_json::to_value(status).unwrap(),
                 serde_json::json!(wire)
+            );
+            assert_eq!(
+                serde_json::from_value::<ScopeEntryStatusDto>(serde_json::json!(wire)).unwrap(),
+                status
             );
             let entry = serde_json::json!({
                 "package": "foo", "instance": "default",
@@ -712,6 +761,16 @@ mod tests {
                 ScopeImpactRowDto::Entry(row) if row.status == status
             ));
         }
+        // An unknown entry status is preserved verbatim in
+        // the FromStr diagnostic, so the scope refusal can
+        // name the store value that needs fixing.
+        let unknown = "mystery-status".parse::<ScopeEntryStatusDto>().unwrap_err();
+        assert_eq!(unknown.got, "mystery-status");
+        assert_eq!(
+            unknown.expected,
+            "pending|in_progress|done|blocked|escalated|cancelled"
+        );
+        assert!(unknown.to_string().contains("mystery-status"));
         // The comparison missing arm likewise: exact wire
         // shape, drifted status or extra fields refuse.
         let missing = serde_json::json!({

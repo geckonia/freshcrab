@@ -366,15 +366,14 @@ fn impact(
                 .and_then(|event| event.next.as_deref());
             (&lock.locked_by, &lock.locked_at, run)
         });
-        let status =
-            entry
-                .status
-                .parse::<ScopeEntryStatusDto>()
-                .map_err(|_| UnknownEntryStatus {
-                    package: entry.package.clone(),
-                    instance: entry.instance.clone(),
-                    status: entry.status.clone(),
-                })?;
+        let status = entry
+            .status
+            .parse::<ScopeEntryStatusDto>()
+            .map_err(|unknown| UnknownEntryStatus {
+                package: entry.package.clone(),
+                instance: entry.instance.clone(),
+                status: unknown.got,
+            })?;
         entries.push((
             ScopeImpactRowDto::Entry(ScopeEntryImpactRowDto {
                 package: entry.package.clone(),
