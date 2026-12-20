@@ -179,9 +179,12 @@ password, API key or SSH key, the Gitea token, the daemon/UI
 bearer token and the UI password hash as secret files, and the
 OBS username (not secret, no `_FILE` reader), forge tokens and
 source keys through `daemon.env`. File secrets mount as-is with
-no ownership remap, so the uid-65532 services' secret files
-need the host ownership/ACL and SELinux-label step in the
-compose README before the first start. State lives in
+no ownership remap, and every service drops all capabilities,
+so secret files need the host ownership/ACL and SELinux-label
+step in the compose README before the first start — the
+uid-65532 services' under both runtimes, and the uid-0 core
+services' under rootful docker, where cap_drop: ALL leaves
+no DAC override over an operator-owned 0600 file. State lives in
 named volumes (daemon state, queue store, memory, toolstate,
 bugwarden audit, ruprogress attachments, Caddy certificates);
 config and policy are bind mounts, the daemon config directory

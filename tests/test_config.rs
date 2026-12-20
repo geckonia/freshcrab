@@ -165,12 +165,16 @@ fn compose_secret_readability_is_host_ownership_not_a_remap() {
     // compose delegates to) ignores uid/gid/mode on file secrets
     // outside Swarm and bind-mounts the host file as-is, so a
     // 0600 operator file is unreadable by the bugwarden and
-    // ruprogress-mcp images' uid 65532. The compose file must not
-    // claim a remap; the README carries the working host-side
-    // ownership/ACL setup per runtime, the SELinux label every
-    // secret file needs on an enforcing host (secret mounts have
-    // no relabel option), and a readability probe run as the
-    // service uid.
+    // ruprogress-mcp images' uid 65532 — and, under rootful
+    // docker, by the uid-0 core services too: cap_drop: ALL
+    // leaves uid 0 no DAC override, so ordinary permissions
+    // bind it. The compose file must not claim a remap; the
+    // README carries the working host-side ownership/ACL setup
+    // per runtime and service uid (core files included), the
+    // SELinux label every secret file needs on an enforcing
+    // host (secret mounts have no relabel option), and a
+    // readability probe run as the service uid under the
+    // service's capability set.
     let compose = std::fs::read_to_string("contrib/compose/compose.yaml").unwrap();
     for remap in ["uid: \"65532\"", "gid: \"65532\"", "mode: 0400"] {
         assert!(
@@ -185,6 +189,15 @@ fn compose_secret_readability_is_host_ownership_not_a_remap() {
     for needle in [
         "podman unshare chown 65532:65532",
         "setfacl -m u:65532:r--",
+        // Core secrets under rootful docker: the uid-0 ACL
+        // grant per file, and the probe dropping all
+        // capabilities like the services do (a probe with DAC
+        // override would mask exactly this failure).
+        "setfacl -m u:0:r-- secrets/obs_password.txt",
+        "setfacl -m u:0:r-- secrets/api_token.txt",
+        "setfacl -m u:0:r-- secrets/ui_password_hash.txt",
+        "--cap-drop ALL",
+        "unreadable as uid 0 with cap_drop ALL",
         "container_file_t",
         "--user 65532:65532",
         "head -c 1 /run/secrets/redmine_api_key",
