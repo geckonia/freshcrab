@@ -1335,7 +1335,7 @@ cannot judge maintainership for an unknown caller.
 Open **Updater Scope** (`/scope`) in `freshcrab-ui`. Reading scope, previewing
 and applying changes require loopback connections at both the UI and daemon,
 and a local `Host` (`localhost`, `127.0.0.1` or `[::1]`, with optional port):
-a DNS-rebound site reaching loopback under its own name is refused.
+a DNS-rebound site reaching loopback under its own name is refused. Reaching the UI through a published container port or a LAN address is a non-loopback peer and is refused 403 with that explanation in the response; use host networking or an SSH tunnel to the loopback bind. The same loopback-only rule and message cover update-check and worker cancel/retry.
 **Apply Change writes the config file even in dry-run mode.** Use **Preview
 Change** to inspect the impact without writing. For example, choose
 **Add Exclusion**, enter `vim`, and select **Preview Change**. Check the
