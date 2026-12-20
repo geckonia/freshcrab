@@ -6,8 +6,6 @@
 #   - any `cargo deny check` failure (licenses, advisories, sources),
 #   - any unused dependency (`cargo machete`),
 #   - a stale `Cargo.lock` (not up to date with Cargo.toml),
-#   - a Pico CSS pin that is no longer the npm latest
-#     (scripts/check-pico-version.py),
 #   - a Dockerfile tool pin differing from its registry's latest
 #     release, a fixed-release base digest behind upstream, or a
 #     digest on the rolling Tumbleweed base
@@ -56,8 +54,6 @@ jobs:
       # tag's commit; Dependabot tracks SHA pins and proposes updates.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - uses: geckonia/shared-ci-actions/freshness@e2db4ab61373c63756fc66fa072197470f514301 # v2.0.0
-      - name: Pico CSS pin is the npm latest
-        run: python3 scripts/check-pico-version.py
       # Last: a pin failure must not skip the audit checks above.
       - name: Worker tool pins are current
         run: python3 scripts/check-tool-pins.py

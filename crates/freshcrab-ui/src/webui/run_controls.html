@@ -1,11 +1,10 @@
 <style>
-#worker-control {background:var(--panel,#15252a);color:var(--text,#f1f6f5);padding:12px;border:1px solid var(--line,#304349);border-radius:8px;overflow-wrap:anywhere;font:1rem/1.5 system-ui,sans-serif}
-#worker-control button {font:inherit;font-weight:600;min-height:44px;padding:8px 16px;border:1px solid #63797e;border-radius:8px;background:transparent;color:var(--green,#99d956);cursor:pointer;touch-action:manipulation}
-#worker-control button[data-action="cancel"] {color:var(--red,#ff9b94)}
-#worker-control button:hover {border-color:var(--mint,#73e0d0);background:#20383e}
-#worker-control button:focus-visible {outline:3px solid var(--mint,#73e0d0);outline-offset:3px}
-#worker-control button:active {background:var(--line,#304349)}
-#worker-control button:disabled {color:var(--muted,#b1c6c9);cursor:default}
+#worker-control{margin-block:16px}
+#worker-control button{background:transparent;color:var(--success);border-color:var(--line-strong)}
+#worker-control button[data-action="cancel"]{color:var(--danger)}
+#worker-control button:hover{border-color:var(--link);background:var(--inset);filter:none}
+#worker-control button:active{background:var(--inset)}
+#worker-control button:disabled{color:var(--muted);cursor:default}
 </style>
 <script>
 (() => {

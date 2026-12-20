@@ -576,13 +576,12 @@ fn dashboard_pages_keep_escaped_details_and_empty_states() {
         assert!(html.contains(&"&lt;a&amp;".repeat(150)));
         assert!(html.contains("href=\"#main\""));
         assert!(html.contains("width=device-width"));
-        // Pico CSS comes from the CDN, integrity-pinned, never
-        // vendored inline.
-        assert!(html.contains(
-            "href=\"https://cdn.jsdelivr.net/npm/@picocss/pico@2.1.1/css/pico.jade.min.css\""
-        ));
-        assert!(html.contains("integrity=\"sha384-"));
-        assert!(!html.contains("<style>"));
+        // The vendored token sheet is inlined: no external
+        // stylesheet or font, so pages render offline.
+        assert!(html.contains("<style>"));
+        assert!(html.contains("--accent:"));
+        assert!(!html.contains("cdn.jsdelivr.net"));
+        assert!(!html.contains("<link rel=\"stylesheet\""));
     }
     assert!(item.contains("<summary>Full record (store-read)</summary>"));
     assert!(queue.contains("aria-label=\"Filter by status\""));
@@ -776,7 +775,7 @@ fn dashboard_tabs_are_shareable_and_only_render_the_selected_section() {
         assert!(html.contains(text), "missing {text}");
         assert!(html.contains("Store-read snapshot:"));
         assert!(html.contains("values reflect the last poll"));
-        assert_eq!(html.matches("aria-current=\"page\"").count(), 1);
+        assert_eq!(html.matches("aria-current=\"page\"><strong>").count(), 1);
         assert!(html.contains(&format!("tab={tab}\" aria-current=\"page\"")));
         assert!(html.contains(&format!("<section id=\"{tab}\"")));
         for hook in ["queue-time", "queue-count", "queue-empty", "queue-pages"] {
@@ -1941,10 +1940,7 @@ fn activity_graph_breaks_on_undefined_days() {
     // % rejected to us is undefined on day 1 (no forward
     // decided), so its line breaks into two isolated diamonds.
     assert_eq!(svg.matches("<polyline").count(), 2);
-    assert_eq!(
-        svg.matches("fill=\"var(--pico-contrast)\"><path").count(),
-        2
-    );
+    assert_eq!(svg.matches("fill=\"var(--link)\"><path").count(), 2);
 }
 
 #[test]

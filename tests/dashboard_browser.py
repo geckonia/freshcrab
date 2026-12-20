@@ -328,7 +328,7 @@ def check_reorder(browser, fixtures, width, zoom, control):
     rows = [dict(worker, handle=f"pkg-{i:02}") for i in range(60)]
     data.update(rows=rows, shown=len(rows), total=len(rows))
     tick, _ = load(page, fixtures / "queue.html", "", lambda: data)
-    # Exercise horizontal scrolling even without Pico's container and cell spacing.
+    # Exercise horizontal scrolling with a table wider than the viewport.
     page.add_style_tag(
         content="#queue .overflow-auto { overflow: auto; } #queue table { min-width: 48rem; }"
     )

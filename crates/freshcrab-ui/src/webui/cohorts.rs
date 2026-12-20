@@ -43,9 +43,9 @@ fn chart(days: &[DayActivity], label: &str, rate: fn(&Counts) -> Option<f64>) ->
     );
     for pct in [0, 25, 50, 75, 100] {
         let y = 144.0 - f64::from(pct) * 1.22;
-        write!(svg, r#"<text x="70" y="{}" text-anchor="end">{pct}%</text><line x1="80" x2="472" y1="{y}" y2="{y}" stroke="var(--pico-muted-border-color,#ccc)"/>"#,y+4.0).unwrap();
+        write!(svg, r#"<text x="70" y="{}" text-anchor="end">{pct}%</text><line x1="80" x2="472" y1="{y}" y2="{y}" stroke="var(--line)"/>"#,y+4.0).unwrap();
     }
-    write!(svg, r#"<g fill="var(--pico-primary,#00785a)"><path d="{line}" fill="none" stroke="var(--pico-primary,#00785a)" stroke-width="3"/>{markers}</g><text x="80" y="176">{}</text>"#, escape_html(&first.date)).unwrap();
+    write!(svg, r#"<g fill="var(--success)"><path d="{line}" fill="none" stroke="var(--success)" stroke-width="3"/>{markers}</g><text x="80" y="176">{}</text>"#, escape_html(&first.date)).unwrap();
     if days.len() > 1 {
         write!(
             svg,

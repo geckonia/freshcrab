@@ -3,7 +3,7 @@ use freshcrab::api::builds::{observation, package_url, summary};
 use freshcrab::queue::QueueEntry;
 use std::fmt::Write;
 
-const STALE: &str = "light-dark(#805000, #ffc66d)";
+const STALE: &str = "var(--warning)";
 
 pub(super) fn running(entry: &QueueEntry, now: u64) -> String {
     let Some(s) = summary(entry, now) else {
@@ -25,7 +25,7 @@ pub(super) fn running(entry: &QueueEntry, now: u64) -> String {
         ""
     };
     let color = if c.failed > 0 {
-        "light-dark(#a21d25, #ff9999)"
+        "var(--danger)"
     } else if s.stale {
         STALE
     } else {

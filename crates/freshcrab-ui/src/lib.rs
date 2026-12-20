@@ -956,7 +956,12 @@ pub fn unreachable_page(
         None => "<p>No successful snapshot yet.</p>".to_string(),
     };
     let body = format!(
-        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>freshcrab daemon unreachable</title></head><body><h1>Daemon unreachable</h1><p>The freshcrab daemon API at {} could not be used: {}.</p>{last}</body></html>",
+        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+         <meta name=\"color-scheme\" content=\"light dark\">\
+         <title>freshcrab daemon unreachable</title><style>{}</style></head>\
+         <body><main><h1>Daemon unreachable</h1><p>The freshcrab daemon API at {} could not be used: {}.</p>{last}</main></body></html>",
+        freshcrab::api::theme::THEME_CSS,
         escape_html(&daemon.display()),
         escape_html(&error.to_string())
     );

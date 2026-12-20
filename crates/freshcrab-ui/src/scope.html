@@ -2,42 +2,22 @@
 <html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="theme-color" content="#0e191d">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" media="(prefers-color-scheme: light)" content="#fff8ee">
+<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#141210">
 <title>Updater Scope · freshcrab</title>
 <style>
-:root{color-scheme:dark;--bg:#0e191d;--panel:#15252a;--line:#304349;--muted:#b1c6c9;--green:#99d956;--mint:#73e0d0;--amber:#ffce73;--text:#f1f6f5}
-*{box-sizing:border-box;-webkit-tap-highlight-color:#73e0d033}
-body{margin:0 auto;padding:24px 16px;max-width:60rem;background:var(--bg);color:var(--text);font:1rem/1.5 system-ui,sans-serif;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
-a,strong{color:var(--mint);text-underline-offset:4px}
-a{touch-action:manipulation}
-.skip:not(:focus){position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
+/*__THEME__*/
+/* Scope-page components on the shared tokens. */
+body{max-width:60rem}
 #impact p,#reasons dd{content-visibility:auto}
-h1,h2,main{scroll-margin-top:16px}
-a:hover{color:var(--text)}
-h1,h2{line-height:1.2;text-wrap:balance;margin:16px 0 8px}
-h2{font-size:1.125rem}
-summary{cursor:pointer;touch-action:manipulation;color:var(--mint);padding:10px 0}
-summary:hover{color:var(--text)}
-p{color:var(--muted);margin:8px 0}
-section,fieldset{min-width:0;margin:16px 0;padding:16px;border:1px solid var(--line);border-radius:12px;background:var(--panel)}
-.pair{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,18rem),1fr));gap:8px 16px}
 code{display:block;color:var(--muted)}
-dt{font-weight:650;margin-top:8px}
-dd{margin:0;color:var(--muted);white-space:pre-wrap}
-input,select,button{font:inherit;color:inherit;background:var(--bg);min-height:44px;border:1px solid #63797e;border-radius:8px;padding:8px 12px;touch-action:manipulation}
-input[type=text],select{display:block;width:100%;margin-top:4px}
-button{margin-top:12px;background:var(--green);color:var(--bg);font-weight:650;cursor:pointer}
-button:hover{background:var(--mint)}
-button:active{background:var(--text)}
-button:disabled,fieldset:disabled{opacity:.65;cursor:wait}
-:focus-visible{outline:3px solid var(--mint);outline-offset:3px}
-#warning,#message{color:var(--amber)}
+#warning,#message{color:var(--warning)}
 #controls:disabled button::before,#apply:disabled::before{content:"";display:inline-block;width:.8em;height:.8em;margin-right:.5em;border:2px solid currentColor;border-right-color:transparent;border-radius:50%}
 @media(prefers-reduced-motion:no-preference){
   #controls:disabled button::before,#apply:disabled::before{animation:spin .8s linear infinite}
   @keyframes spin{to{transform:rotate(1turn)}}
 }
-input[type=checkbox]{vertical-align:middle;accent-color:var(--green);width:20px}
 </style>
 <a class="skip" href="#main">Skip to Main Content</a>
 <a href="/">← Update Queue</a>
