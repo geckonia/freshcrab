@@ -147,11 +147,13 @@ pub(crate) fn strip_ascii_case_prefix<'a>(text: &'a str, prefix: &str) -> Option
 
 /// The rest of a keyword line (`%define`, `%bcond_with`, ...):
 /// the keyword matches ASCII-casefolded at the head of the
-/// trimmed line and needs a following space or end of line
-/// (the name readers then find no name), so a glued
-/// spelling (`%defineversion`, `%bcond_withfoo`) is a macro
-/// invocation, not the keyword. `None` when the line does not
-/// carry the keyword.
+/// trimmed line when whitespace or the end of the line follows
+/// it. A bare keyword at the end of the line therefore matches
+/// and yields an empty rest — the keyword is present, it just
+/// carries no following name, so the name readers find none. A
+/// glued spelling (`%defineversion`, `%bcond_withfoo`) is not a
+/// keyword match at all: it is a macro invocation, and yields
+/// `None`, as does a line that does not carry the keyword.
 fn strip_spec_keyword<'a>(line: &'a str, keyword: &str) -> Option<&'a str> {
     let after_keyword = strip_ascii_case_prefix(line.trim_ascii_start(), keyword)?;
     (after_keyword.is_empty() || after_keyword.starts_with(|c: char| c.is_ascii_whitespace()))
@@ -159,7 +161,9 @@ fn strip_spec_keyword<'a>(line: &'a str, keyword: &str) -> Option<&'a str> {
 }
 
 /// The macro name of a keyword line: the first word after the
-/// keyword, or `None` when the line does not carry it.
+/// keyword, or `None` when the line does not carry the keyword
+/// or carries it bare at the end of the line, with no name
+/// following it (see `strip_spec_keyword`).
 fn spec_keyword_name(line: &str, keyword: &str) -> Option<String> {
     strip_spec_keyword(line, keyword)?
         .split_ascii_whitespace()
@@ -213,8 +217,10 @@ fn strip_spec_comment(value: &str) -> &str {
 /// One `%define` / `%global` line: `(name, value, global)`,
 /// the value `None` when the definition carries none, or
 /// `None` when the line is not a definition. The keyword matches
-/// ASCII-casefolded and needs a following space
-/// (`%defineversion` is a macro invocation, not a definition);
+/// ASCII-casefolded with whitespace or the end of the line after
+/// it (`%defineversion` is a macro invocation, not a definition,
+/// and a bare `%define` matches the keyword but names nothing,
+/// so it defines nothing either);
 /// the name is one word and the value is the rest of the line
 /// with a trailing comment stripped. This is the one macro
 /// definition reader: the `Version:` expansion below and the
@@ -238,9 +244,9 @@ fn spec_macro_definition_parts(line: &str) -> Option<(String, Option<String>, bo
 }
 
 /// The macro name of one `%undefine` line, or `None` when the
-/// line is not an undefinition. The keyword matches
-/// ASCII-casefolded and needs a following space, like the
-/// definition reader.
+/// line is not an undefinition. The keyword boundary is the
+/// definition reader's: a bare `%undefine` matches but names
+/// nothing, a glued `%undefineversion` does not match.
 fn spec_macro_undefinition(line: &str) -> Option<String> {
     spec_keyword_name(line, "%undefine")
 }
@@ -375,9 +381,9 @@ impl MacroDuplicatePolicy {
 }
 
 /// One `%bcond_with` / `%bcond_without` line: `(name, with)`,
-/// or `None` when the line is neither. The keyword matches
-/// ASCII-casefolded and needs a following space, like the
-/// definition reader.
+/// or `None` when the line is neither. The keyword boundary is
+/// the definition reader's: a bare `%bcond_with` matches but
+/// names nothing, a glued `%bcond_withfoo` does not match.
 fn spec_bcond(line: &str) -> Option<(String, bool)> {
     // `%bcond_without` first: it carries `%bcond_with` as a
     // prefix.
@@ -388,7 +394,9 @@ fn spec_bcond(line: &str) -> Option<(String, bool)> {
 }
 
 /// One `%bcond_override_default` line's macro name, or
-/// `None` when the line is not one.
+/// `None` when the line is not one. Same keyword boundary as
+/// the other readers: bare matches with no name, glued does
+/// not match.
 fn spec_bcond_override(line: &str) -> Option<String> {
     spec_keyword_name(line, "%bcond_override_default")
 }
@@ -1460,6 +1468,51 @@ mod tests {
         );
         assert_eq!(spec_bcond_override("%bcond_override_defaultdist"), None);
         assert_eq!(spec_bcond("%bcond_with"), None);
+    }
+
+    #[test]
+    fn spec_keyword_bare_end_of_line_matches_but_glued_does_not() {
+        // Every keyword reader shares this boundary. A bare
+        // keyword at the end of the line matches with an empty
+        // rest (present, but no following name); a glued
+        // spelling is a macro invocation and does not match.
+        // The name readers return `None` for both, so the
+        // distinction is pinned here, at the shared layer.
+        for keyword in [
+            "%define",
+            "%global",
+            "%undefine",
+            "%bcond_with",
+            "%bcond_without",
+            "%bcond_override_default",
+        ] {
+            assert_eq!(strip_spec_keyword(keyword, keyword), Some(""), "{keyword}");
+            assert_eq!(
+                strip_spec_keyword(&format!("{keyword} name"), keyword),
+                Some(" name"),
+                "{keyword}"
+            );
+            assert_eq!(
+                strip_spec_keyword(&format!("{keyword}name"), keyword),
+                None,
+                "{keyword}"
+            );
+            assert_eq!(spec_keyword_name(keyword, keyword), None, "{keyword}");
+            assert_eq!(
+                spec_keyword_name(&format!("{keyword}name"), keyword),
+                None,
+                "{keyword}"
+            );
+        }
+        // The named readers agree: neither spelling defines,
+        // undefines, or bconds anything.
+        assert_eq!(spec_macro_definition_parts("%define"), None);
+        assert_eq!(spec_macro_definition_parts("%defineversion"), None);
+        assert_eq!(spec_macro_definition_parts("%global"), None);
+        assert_eq!(spec_macro_undefinition("%undefine"), None);
+        assert_eq!(spec_macro_undefinition("%undefineversion"), None);
+        assert_eq!(spec_bcond("%bcond_without"), None);
+        assert_eq!(spec_bcond_override("%bcond_override_default"), None);
     }
 
     #[test]
