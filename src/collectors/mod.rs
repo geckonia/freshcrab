@@ -23,6 +23,8 @@
 //! Candidates are tried newest first: a stale primary collector does
 //! not suppress a newer version the other collectors confirm, and an
 //! unconfirmed newer candidate does not veto a confirmed older one.
+//! An upstream error on a newer candidate rides back with the
+//! confirmed older one, never silently dropped.
 //!
 //! When `Source0` is served by a package registry (PyPI, npm,
 //! crates.io), that registry decides: its latest stable is the
@@ -240,8 +242,25 @@ pub(crate) fn summarize(
     (out, outcomes)
 }
 
-/// The confirmed candidate, if any. Returns the full candidate (with the
-/// collector that produced it) so the caller can report the source.
+/// The outcome of confirming candidates: the confirmed candidate,
+/// if any, plus the first upstream error deferred while trying
+/// newer candidates. The two travel together so a fallback that
+/// succeeds after an earlier error cannot silently drop that
+/// error — the caller records it (the watcher folds it into
+/// coverage) even when a candidate queues.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Confirmation {
+    /// The confirmed candidate, with the collector that produced
+    /// it, so the caller can report the source.
+    pub candidate: Option<Candidate>,
+    /// The first upstream confirm error, when a candidate's check
+    /// errored. Present whether or not a later (older) candidate
+    /// confirmed; only the first error is kept.
+    pub deferred_error: Option<HttpError>,
+}
+
+/// The confirmed candidate, if any, with any deferred upstream
+/// error (see [`Confirmation`]).
 ///
 /// `candidates` are in priority order (first = highest priority); they
 /// are tried newest first by `rpmvercmp`, priority order breaking
@@ -253,8 +272,9 @@ pub(crate) fn summarize(
 /// that also confirms it. An upstream check that errors is deferred
 /// while the remaining candidates are tried — a lone newer candidate
 /// whose check errors does not veto a confirmed older one — and
-/// returns only when nothing confirms (the caller logs it): a garbage
-/// upstream response never reads as "no release". `tag_filter` is
+/// rides back in [`Confirmation::deferred_error`] whether or not an
+/// older candidate confirms, so the failure stays visible instead
+/// of reading as "no release". `tag_filter` is
 /// the package's tag-stream selector, when it tracks one: with a
 /// filter only the checker path confirms, never the shortcuts
 /// below — the collectors cannot tell a sibling tag stream from
@@ -264,7 +284,7 @@ pub fn confirmed_candidate(
     upstream: Option<&dyn upstream::UpstreamChecker>,
     package: &str,
     tag_filter: Option<&upstream::TagFilter>,
-) -> Result<Option<Candidate>, HttpError> {
+) -> Confirmation {
     confirmed_candidate_with_corroboration(candidates, candidates, upstream, package, tag_filter)
 }
 
@@ -281,7 +301,7 @@ pub(crate) fn confirmed_candidate_with_corroboration(
     upstream: Option<&dyn upstream::UpstreamChecker>,
     package: &str,
     tag_filter: Option<&upstream::TagFilter>,
-) -> Result<Option<Candidate>, HttpError> {
+) -> Confirmation {
     // Newest first; the stable sort keeps priority order among
     // equal versions, so the source reported for an agreed version
     // is the highest-priority collector that produced it.
@@ -289,7 +309,8 @@ pub(crate) fn confirmed_candidate_with_corroboration(
     ordered.sort_by(|a, b| rpmvercmp(&b.version, &a.version));
 
     // The first upstream error, deferred: remaining candidates are
-    // still tried, and it returns only when nothing confirms.
+    // still tried, and it rides back in the Confirmation whether
+    // or not an older candidate confirms.
     let mut deferred_error: Option<HttpError> = None;
 
     for candidate in ordered {
@@ -306,10 +327,18 @@ pub(crate) fn confirmed_candidate_with_corroboration(
         // on the tracked stream.
         if let Some(filter) = tag_filter {
             let Some(checker) = upstream else {
-                return Ok(None);
+                return Confirmation {
+                    candidate: None,
+                    deferred_error,
+                };
             };
             match checker.confirm_tagged(package, version, filter) {
-                Ok(true) => return Ok(Some(candidate.clone())),
+                Ok(true) => {
+                    return Confirmation {
+                        candidate: Some(candidate.clone()),
+                        deferred_error,
+                    };
+                }
                 Ok(false) => {}
                 Err(error) => {
                     if deferred_error.is_none() {
@@ -323,7 +352,10 @@ pub(crate) fn confirmed_candidate_with_corroboration(
         // A multi-source candidate (e.g. Repology `newest` in at
         // least two distinct repos) confirms on its own.
         if candidate.multi_source {
-            return Ok(Some(candidate.clone()));
+            return Confirmation {
+                candidate: Some(candidate.clone()),
+                deferred_error,
+            };
         }
 
         // At least two distinct collectors agree on the same
@@ -335,7 +367,10 @@ pub(crate) fn confirmed_candidate_with_corroboration(
                 && rpmvercmp(&other.version, version) == Ordering::Equal
         });
         if agreeing {
-            return Ok(Some(candidate.clone()));
+            return Confirmation {
+                candidate: Some(candidate.clone()),
+                deferred_error,
+            };
         }
 
         // Direct upstream check: an error is deferred instead of
@@ -344,7 +379,12 @@ pub(crate) fn confirmed_candidate_with_corroboration(
         // release", and a confirmed older candidate still queues.
         if let Some(checker) = upstream {
             match checker.confirm(package, version) {
-                Ok(true) => return Ok(Some(candidate.clone())),
+                Ok(true) => {
+                    return Confirmation {
+                        candidate: Some(candidate.clone()),
+                        deferred_error,
+                    };
+                }
                 Ok(false) => {}
                 Err(error) => {
                     if deferred_error.is_none() {
@@ -355,9 +395,9 @@ pub(crate) fn confirmed_candidate_with_corroboration(
         }
     }
 
-    match deferred_error {
-        Some(error) => Err(error),
-        None => Ok(None),
+    Confirmation {
+        candidate: None,
+        deferred_error,
     }
 }
 
@@ -506,7 +546,7 @@ mod tests {
     fn repology_newest_confirms_on_its_own() {
         let candidates = vec![candidate("repology", "2.0", true)];
         let confirmed = confirmed_candidate(&candidates, None, "foo", None)
-            .unwrap()
+            .candidate
             .unwrap();
         assert_eq!(confirmed.version, "2.0");
         assert_eq!(confirmed.collector, "repology");
@@ -519,7 +559,7 @@ mod tests {
             candidate("distrowatch", "2.0", false),
         ];
         let confirmed = confirmed_candidate(&candidates, None, "foo", None)
-            .unwrap()
+            .candidate
             .unwrap();
         assert_eq!(confirmed.version, "2.0");
         // The primary (highest-priority) collector is the source.
@@ -537,7 +577,7 @@ mod tests {
             candidate("pypi", "2.1", false),
         ];
         let confirmed = confirmed_candidate(&candidates, None, "foo", None)
-            .unwrap()
+            .candidate
             .unwrap();
         assert_eq!(confirmed.version, "2.1");
         assert_eq!(confirmed.collector, "anitya");
@@ -553,7 +593,7 @@ mod tests {
             candidate("pypi", "2.1", false),
         ];
         let confirmed = confirmed_candidate(&candidates, None, "foo", None)
-            .unwrap()
+            .candidate
             .unwrap();
         assert_eq!(confirmed.version, "2.1");
     }
@@ -567,7 +607,7 @@ mod tests {
             candidate("anitya", "2.1", false),
         ];
         let confirmed = confirmed_candidate(&candidates, None, "foo", None)
-            .unwrap()
+            .candidate
             .unwrap();
         assert_eq!(confirmed.version, "2.0");
         assert_eq!(confirmed.collector, "repology");
@@ -586,7 +626,7 @@ mod tests {
             candidate("anitya", "2.1", false),
         ];
         let confirmed = confirmed_candidate(&candidates, Some(&checker), "foo", None)
-            .unwrap()
+            .candidate
             .unwrap();
         assert_eq!(confirmed.version, "2.1");
         assert_eq!(confirmed.collector, "anitya");
@@ -608,7 +648,7 @@ mod tests {
             candidate("anitya", "2.0", false),
         ];
         let confirmed = confirmed_candidate(&candidates, Some(&checker), "rust", Some(&filter))
-            .unwrap()
+            .candidate
             .unwrap();
         assert_eq!(confirmed.version, "2.0");
         assert_eq!(confirmed.collector, "anitya");
@@ -622,7 +662,10 @@ mod tests {
         ];
         assert_eq!(
             confirmed_candidate(&candidates, None, "foo", None),
-            Ok(None)
+            Confirmation {
+                candidate: None,
+                deferred_error: None
+            }
         );
     }
 
@@ -631,7 +674,10 @@ mod tests {
         let candidates = vec![candidate("distrowatch", "2.0", false)];
         assert_eq!(
             confirmed_candidate(&candidates, None, "foo", None),
-            Ok(None)
+            Confirmation {
+                candidate: None,
+                deferred_error: None
+            }
         );
     }
 
@@ -640,7 +686,10 @@ mod tests {
         let candidates: Vec<Candidate> = vec![];
         assert_eq!(
             confirmed_candidate(&candidates, None, "foo", None),
-            Ok(None)
+            Confirmation {
+                candidate: None,
+                deferred_error: None
+            }
         );
     }
 
@@ -658,9 +707,12 @@ mod tests {
         // "no release" — the caller logs it and treats the
         // candidate as unconfirmed.
         let candidates = vec![candidate("distrowatch", "2.0", false)];
-        let err =
-            confirmed_candidate(&candidates, Some(&FailingUpstream), "foo", None).unwrap_err();
-        assert!(matches!(err, HttpError::Other(_)));
+        let confirmation = confirmed_candidate(&candidates, Some(&FailingUpstream), "foo", None);
+        assert_eq!(confirmation.candidate, None);
+        assert!(matches!(
+            confirmation.deferred_error,
+            Some(HttpError::Other(_))
+        ));
     }
 
     /// Errors on 2.1, confirms 2.0, tagged or not.
@@ -689,37 +741,46 @@ mod tests {
     fn upstream_error_on_lone_newer_does_not_veto_confirmed_older() {
         // The lone 2.1 reaches the upstream check and errors; the
         // older multi-source 2.0 confirms without it, so the error
-        // is deferred and dropped, not a veto.
+        // is not a veto — but it rides back as the deferred error
+        // instead of being dropped with the fallback.
         let candidates = vec![
             candidate("repology", "2.0", true),
             candidate("anitya", "2.1", false),
         ];
-        let confirmed = confirmed_candidate(&candidates, Some(&NewerErrorsUpstream), "foo", None)
-            .unwrap()
-            .unwrap();
+        let confirmation =
+            confirmed_candidate(&candidates, Some(&NewerErrorsUpstream), "foo", None);
+        let confirmed = confirmation.candidate.unwrap();
         assert_eq!(confirmed.version, "2.0");
         assert_eq!(confirmed.collector, "repology");
+        assert!(matches!(
+            confirmation.deferred_error,
+            Some(HttpError::Other(_))
+        ));
     }
 
     #[test]
     fn tag_upstream_error_on_newer_does_not_veto_confirmed_older() {
         // Tag track: the 2.1 check errors upstream, 2.0 is on the
-        // tracked stream and confirms.
+        // tracked stream and confirms; the error rides back as
+        // the deferred error, not dropped.
         let filter = upstream::TagFilter::Prefix("rust-v".to_string());
         let candidates = vec![
             candidate("repology", "2.1", true),
             candidate("anitya", "2.0", false),
         ];
-        let confirmed = confirmed_candidate(
+        let confirmation = confirmed_candidate(
             &candidates,
             Some(&NewerErrorsUpstream),
             "rust",
             Some(&filter),
-        )
-        .unwrap()
-        .unwrap();
+        );
+        let confirmed = confirmation.candidate.unwrap();
         assert_eq!(confirmed.version, "2.0");
         assert_eq!(confirmed.collector, "anitya");
+        assert!(matches!(
+            confirmation.deferred_error,
+            Some(HttpError::Other(_))
+        ));
     }
 
     /// Errors on every version, naming it.
@@ -750,20 +811,23 @@ mod tests {
             candidate("repology", "2.0", false),
             candidate("anitya", "2.1", false),
         ];
-        let err =
-            confirmed_candidate(&candidates, Some(&AlwaysErrorsUpstream), "foo", None).unwrap_err();
+        let confirmation =
+            confirmed_candidate(&candidates, Some(&AlwaysErrorsUpstream), "foo", None);
+        assert_eq!(confirmation.candidate, None);
+        let err = confirmation.deferred_error.unwrap();
         assert!(
             matches!(&err, HttpError::Other(message) if message.contains("2.1")),
             "{err:?}"
         );
         let filter = upstream::TagFilter::Prefix("rust-v".to_string());
-        let err = confirmed_candidate(
+        let confirmation = confirmed_candidate(
             &candidates,
             Some(&AlwaysErrorsUpstream),
             "foo",
             Some(&filter),
-        )
-        .unwrap_err();
+        );
+        assert_eq!(confirmation.candidate, None);
+        let err = confirmation.deferred_error.unwrap();
         assert!(
             matches!(&err, HttpError::Other(message) if message.contains("2.1")),
             "{err:?}"
@@ -789,7 +853,10 @@ mod tests {
         ];
         assert_eq!(
             confirmed_candidate(&candidates, Some(&checker), "rust", Some(&filter)),
-            Ok(None)
+            Confirmation {
+                candidate: None,
+                deferred_error: None
+            }
         );
         // The tracked stream does have 2.0: it confirms.
         let http = FakeHttpClient::new().with(
@@ -799,7 +866,7 @@ mod tests {
         let checker = upstream::GithubReleasesChecker::new(&http, "owner/rust");
         assert_eq!(
             confirmed_candidate(&candidates, Some(&checker), "rust", Some(&filter))
-                .unwrap()
+                .candidate
                 .unwrap()
                 .version,
             "2.0"
@@ -814,7 +881,10 @@ mod tests {
         let filter = upstream::TagFilter::Prefix("rust-v".to_string());
         assert_eq!(
             confirmed_candidate(&candidates, None, "rust", Some(&filter)),
-            Ok(None)
+            Confirmation {
+                candidate: None,
+                deferred_error: None
+            }
         );
     }
 
@@ -830,7 +900,7 @@ mod tests {
         let filter = upstream::TagFilter::Regex(regex::Regex::new("^rust-v").unwrap());
         assert_eq!(
             confirmed_candidate(&candidates, Some(&checker), "rust", Some(&filter))
-                .unwrap()
+                .candidate
                 .unwrap()
                 .version,
             "2.0"
@@ -840,7 +910,10 @@ mod tests {
         let filter = upstream::TagFilter::Regex(regex::Regex::new("^rust-v2").unwrap());
         assert_eq!(
             confirmed_candidate(&candidates, Some(&checker), "rust", Some(&filter)),
-            Ok(None)
+            Confirmation {
+                candidate: None,
+                deferred_error: None
+            }
         );
     }
 
