@@ -805,8 +805,7 @@ fn tool_metrics(metrics: &Metrics) -> ToolMetricsDto {
 /// the route: POST bodies reach the mutations, and a body on a
 /// read route is ignored by the GET handler instead of leaving
 /// unread bytes on the connection.
-#[derive(Debug, PartialEq, Eq)]
-
+#[derive(PartialEq, Eq)]
 pub struct HttpRequest {
     pub method: String,
     pub path: String,
@@ -824,6 +823,29 @@ pub struct HttpRequest {
     /// (trimmed). Mutations read it for the bearer-token rule;
     /// the value is never logged.
     pub authorization: Option<String>,
+}
+
+/// Redacted: the authorization value, the query values and
+/// the body never print. Presence of a credential is the only
+/// fact a debug line may carry.
+impl std::fmt::Debug for HttpRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpRequest")
+            .field("method", &self.method)
+            .field("path", &self.path)
+            .field(
+                "query_keys",
+                &self.query.iter().map(|(key, _)| key).collect::<Vec<_>>(),
+            )
+            .field("body_len", &self.body.len())
+            .field("content_type", &self.content_type)
+            .field("update_check_v1", &self.update_check_v1)
+            .field(
+                "authorization",
+                &self.authorization.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 /// Why a request could not be parsed: malformed (a bad request
@@ -1114,6 +1136,17 @@ pub fn is_mutation_path(path: &str) -> bool {
             | "/api/scope/preview"
             | "/api/scope/apply"
             | update_check::PATH
+    ) || is_worker_control(path)
+}
+
+/// The loopback-only mutation paths: update-check, worker
+/// control and scope. A bearer <redacted> never opens them and is
+/// never forwarded to them. The one set both the UI edge check
+/// and its forwarding exclusion read, so the two cannot drift.
+pub fn is_loopback_only_mutation_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/api/scope/preview" | "/api/scope/apply" | update_check::PATH
     ) || is_worker_control(path)
 }
 
@@ -1810,7 +1843,7 @@ fn handle_priority(
     let Some(auth) = mutation_authorized(remote, request.authorization.as_deref(), mutation_token)
     else {
         eprintln!(
-            "freshcrab-api: refused priority mutation from {remote_str} (not loopback, no valid token)"
+            "freshcrab-api: refused priority mutation from {remote_str} (mutation not authorized)"
         );
         return Response::forbidden(true);
     };
@@ -2060,7 +2093,7 @@ fn handle_decide(
     let Some(auth) = mutation_authorized(remote, request.authorization.as_deref(), mutation_token)
     else {
         eprintln!(
-            "freshcrab-api: refused decide mutation from {remote_str} (not loopback, no valid token)"
+            "freshcrab-api: refused decide mutation from {remote_str} (mutation not authorized)"
         );
         return Response::forbidden(true);
     };
@@ -2326,7 +2359,7 @@ fn handle_review_decide(
     let Some(auth) = mutation_authorized(remote, request.authorization.as_deref(), mutation_token)
     else {
         eprintln!(
-            "freshcrab-api: refused review-decide mutation from {remote_str} (not loopback, no valid token)"
+            "freshcrab-api: refused review-decide mutation from {remote_str} (mutation not authorized)"
         );
         return Response::forbidden(true);
     };
@@ -8714,7 +8747,7 @@ mod tests {
         // (the bearer check still decides); the same origin
         // from a loopback peer is a DNS-rebound site and is
         // refused, as is a cross-origin remote post.
-        let raw = b"POST /api/decide HTTP/1.1\r\nHost: 192.168.1.50:8080\r\nOrigin: http://192.168.1.50:8080\r\nSec-Fetch-Site: same-origin\r\nAuthorization: Bearer x\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+        let raw = b"POST /api/decide?token=secret-token-value HTTP/1.1\r\nHost: 192.168.1.50:8080\r\nOrigin: http://192.168.1.50:8080\r\nSec-Fetch-Site: same-origin\r\nAuthorization: Bearer x\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
         let mut reader: &[u8] = raw;
         assert!(
             read_request(
@@ -8762,6 +8795,41 @@ mod tests {
             .is_err()
         );
     }
+
+    #[test]
+    fn loopback_only_mutation_paths_are_the_token_exclusions() {
+        for path in [
+            "/api/update-check",
+            "/api/item/cancel",
+            "/api/item/retry",
+            "/api/scope/preview",
+            "/api/scope/apply",
+        ] {
+            assert!(is_loopback_only_mutation_path(path), "{path}");
+            assert!(is_mutation_path(path), "{path}");
+        }
+        for path in [
+            "/api/priority",
+            "/api/decide",
+            "/api/review-decide",
+            "/api/scope",
+        ] {
+            assert!(!is_loopback_only_mutation_path(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn http_request_debug_redacts_the_authorization_header() {
+        let request = parse_request(
+            b"POST /api/decide HTTP/1.1\r\nAuthorization: Bearer <redacted>\r\nContent-Length: 2\r\n\r\n{}",
+        )
+        .unwrap();
+        let debug = format!("{request:?}");
+        assert!(!debug.contains("secret-token-value"), "{debug}");
+        assert!(!debug.contains("Bearer"), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+    }
+
     #[test]
     fn priority_round_trip_stores_through_the_shared_fn() {
         let (response, text, _dir) = post_priority_on_temp_config(

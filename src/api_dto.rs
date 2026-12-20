@@ -160,6 +160,10 @@ pub struct StateDto {
     /// the UI offers the token field only then, and says why
     /// mutations are read-only on a non-loopback deployment
     /// without one. The token itself never crosses the wire.
+    /// Defaulted for mixed peers at API v4: an older daemon's
+    /// state omits the field and decodes as unconfigured,
+    /// which is that daemon's loopback-only rule.
+    #[serde(default)]
     pub mutation_token_configured: bool,
 }
 
