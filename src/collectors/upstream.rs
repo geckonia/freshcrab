@@ -29,7 +29,7 @@
 
 use crate::http::{HttpClient, HttpError};
 use crate::validate::{is_gitlab_host, is_gitlab_project, is_owner_repo};
-use crate::version::{parse_rfc3339_to_epoch, rpmvercmp};
+use crate::version::{parse_rfc3339_to_epoch, rpmvercmp, strip_version_prefix};
 use serde::Deserialize;
 use std::cmp::Ordering;
 
@@ -154,11 +154,6 @@ fn truncated_error(kind: &str) -> HttpError {
         "upstream {kind} list truncated at {} entries; absence is unproven",
         MAX_UPSTREAM_PAGES as usize * UPSTREAM_PAGE_SIZE
     ))
-}
-
-/// `version` without a leading `v`/`V` tag prefix.
-fn strip_version_prefix(version: &str) -> &str {
-    version.strip_prefix(['v', 'V']).unwrap_or(version)
 }
 
 /// True when `tag` names `version`: a leading `v`/`V` stripped

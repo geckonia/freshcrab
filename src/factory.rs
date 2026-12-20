@@ -120,8 +120,11 @@ mod tests {
 
     #[test]
     fn version_macro_defined_after_tag() {
+        // The slot freezes where the tag stands: a `version`
+        // macro defined only after the tag does not expand
+        // it, as in RPM.
         let spec = "Name: foo\nVersion: %{version}\n%define version 1.3\n";
-        assert_eq!(parse_spec_version(spec), Some("1.3".to_string()));
+        assert_eq!(parse_spec_version(spec), None);
     }
 
     #[test]
@@ -130,9 +133,9 @@ mod tests {
         assert_eq!(parse_spec_version(spec), Some("1.2".to_string()));
         let spec = "%define major 1\n%define minor 2\nVersion: %major.%minor\n";
         assert_eq!(parse_spec_version(spec), Some("1.2".to_string()));
-        // A define after the tag still resolves, and a version
-        // macro defined through another macro expands through it.
-        let spec = "Version: %{version}\n%define version %{major}.0\n%define major 3\n";
+        // A version macro defined through another macro
+        // expands through it, both defined before the tag.
+        let spec = "%define major 3\n%define version %{major}.0\nVersion: %{version}\n";
         assert_eq!(parse_spec_version(spec), Some("3.0".to_string()));
     }
 
@@ -480,6 +483,136 @@ mod tests {
             parse_spec_version("%define dist 1\nVersion: 1.0%{?dist:-1}\n"),
             None
         );
+    }
+
+    #[test]
+    fn version_tag_macro_compat_fail_closed() {
+        // A multibyte preamble line is not a Summary tag and
+        // must not panic the reader.
+        assert_eq!(
+            parse_spec_version("\u{20ac}\u{20ac}\u{20ac}\nVersion: 1.0\n"),
+            Some("1.0".to_string())
+        );
+        assert_eq!(
+            parse_spec_version("summary\u{20ac}: text\nVersion: 1.0\n"),
+            Some("1.0".to_string())
+        );
+        // A guarded tag standing alone leaves the macro
+        // unresolvable: definedness is not known-undefined.
+        assert_eq!(
+            parse_spec_version("%if 0%{?fedora}\nName: foo\n%endif\nVersion: 1.0%{defined name}\n"),
+            None
+        );
+        assert_eq!(
+            parse_spec_version("%if 0%{?fedora}\nName: foo\n%endif\nVersion: 1.0%{?name:.fc}\n"),
+            None
+        );
+        // Numbered source/patch tags seed their macros.
+        assert_eq!(
+            parse_spec_version(
+                "Source1: foo.tar.gz\nPatch3: fix.patch\nVersion: 1.0%{defined SOURCE1}%{defined PATCH3}\n"
+            ),
+            Some("1.011".to_string())
+        );
+        // The Version slot freezes at the tag: a later
+        // redefinition does not re-expand it.
+        assert_eq!(
+            parse_spec_version("%define a 1\nVersion: %{a}.0\n%define a 2\n"),
+            Some("1.0".to_string())
+        );
+        // A `#` glued to a value is part of it, not a
+        // comment: the version fails closed instead of
+        // reading the truncated prefix.
+        assert_eq!(
+            parse_spec_version("%define dist .fc#x\nVersion: 1.0%{dist}\n"),
+            None
+        );
+        assert_eq!(parse_spec_version("Version: 1.0#x\n"), None);
+        // The defined/with builtins accept any ASCII whitespace
+        // run between the builtin and the name.
+        assert_eq!(
+            parse_spec_version("%define dist 1\nVersion: 1.0%{defined  dist}\n"),
+            Some("1.01".to_string())
+        );
+        assert_eq!(
+            parse_spec_version("%define dist 1\nVersion: 1.0%{defined\tdist}\n"),
+            Some("1.01".to_string())
+        );
+    }
+
+    #[test]
+    fn version_bcond_override_default_is_unresolvable() {
+        // The override can flip the default either way, so
+        // `with_<name>` is unresolvable whichever order the
+        // bcond and the override stand in.
+        assert_eq!(
+            parse_spec_version(
+                "%bcond_without foo\n%bcond_override_default foo\nVersion: 1.0%{with foo}\n"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_spec_version(
+                "%bcond_override_default foo\n%bcond_without foo\nVersion: 1.0%{with foo}\n"
+            ),
+            None
+        );
+        // A non-ASCII space is not macro whitespace.
+        assert_eq!(
+            parse_spec_version("%define dist 1\nVersion: 1.0%{defined\u{a0}dist}\n"),
+            None
+        );
+        // A guarded define does not clear the override.
+        assert_eq!(
+            parse_spec_version(
+                "%bcond_override_default foo\n%if 0%{?fedora}\n%define with_foo 1\n%endif\n%bcond_without foo\nVersion: 1.0%{with foo}\n"
+            ),
+            None
+        );
+        // A guarded tag restating the slot still leaves
+        // the macro branch-dependent when it diverged.
+        assert_eq!(
+            parse_spec_version(
+                "Name: foo\n%undefine name\n%if 0%{?fedora}\nName: foo\n%endif\nVersion: 1.0%{defined name}\n"
+            ),
+            None
+        );
+        // Non-ASCII whitespace does not split a token or
+        // start a comment.
+        assert_eq!(parse_spec_version("Version: 1.0\u{a0}junk\n"), None);
+        assert_eq!(
+            parse_spec_version("%define dist .fc\u{a0}#x\nVersion: 1.0%{dist}\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn version_collect_budget_is_collect_wide() {
+        // Every %global snapshot draws on one collect-wide
+        // work budget: thousands of snapshots cannot each
+        // spend a fresh expansion budget.
+        let mut spec = String::from("%define a 1\n");
+        for n in 0..9000 {
+            spec.push_str(&format!("%global g{n} %{{a}}\n"));
+        }
+        spec.push_str("Version: 1.0%{g8999}\n");
+        assert_eq!(parse_spec_version(&spec), None);
+        // Retained snapshot bytes are collect-wide too.
+        let leaf = "1".repeat(8192);
+        let mut spec = format!("%define a {leaf}\n");
+        for n in 0..40 {
+            spec.push_str(&format!("%global g{n} %{{a}}\n"));
+        }
+        spec.push_str("Version: %{g39}\n");
+        assert_eq!(parse_spec_version(&spec), None);
+        // Scanning a large definition for rpm-evaluated
+        // forms charges the collect budget per snapshot:
+        // repeated references cannot rescan it for free.
+        let leaf = "x".repeat(200_000);
+        let spec = format!(
+            "%define a {leaf}%({{y}}\n%global g0 %{{a}}\n%global g1 %{{a}}\n%define c 1\nVersion: 1.0%{{c}}\n"
+        );
+        assert_eq!(parse_spec_version(&spec), None);
     }
 
     #[test]

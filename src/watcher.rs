@@ -45,7 +45,7 @@ use crate::factory::{FactoryClient, parse_spec_version};
 use crate::http::{HttpClient, HttpError};
 use crate::queue::{SourceState, UpdateKind};
 use crate::target::{FactoryPolicy, Target, UpdatePolicy};
-use crate::version::rpmvercmp;
+use crate::version::{rpmvercmp, strip_version_prefix};
 use geectl::error::GeectlError;
 use serde::Serialize;
 use std::cmp::Ordering;
@@ -535,9 +535,12 @@ impl<'a> Watcher<'a> {
         // first in priority order may be stale beside a newer
         // candidate the track also passed over.
         let corroborated = |version: &str| {
-            candidates
-                .iter()
-                .any(|tracked| rpmvercmp(&tracked.version, version) == Ordering::Equal)
+            candidates.iter().any(|tracked| {
+                rpmvercmp(
+                    strip_version_prefix(&tracked.version),
+                    strip_version_prefix(version),
+                ) == Ordering::Equal
+            })
         };
         let registry_note = newest_candidate(dropped.iter().filter(|candidate| {
             self.policy
@@ -777,7 +780,9 @@ impl<'a> Watcher<'a> {
                 }
             }
         };
-        let upstream_version = candidate.version.clone();
+        // Normalized once here too: the registry-decided
+        // path bypasses `confirmed_candidate`.
+        let upstream_version = strip_version_prefix(&candidate.version).to_string();
 
         if self
             .policy
@@ -1313,7 +1318,10 @@ fn newest_candidate<'a>(
     let mut newest: Option<&Candidate> = None;
     for candidate in candidates {
         if newest.is_none_or(|current| {
-            rpmvercmp(&candidate.version, &current.version) == Ordering::Greater
+            rpmvercmp(
+                strip_version_prefix(&candidate.version),
+                strip_version_prefix(&current.version),
+            ) == Ordering::Greater
         }) {
             newest = Some(candidate);
         }

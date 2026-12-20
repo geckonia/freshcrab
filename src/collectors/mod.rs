@@ -33,7 +33,7 @@
 //! (see `crate::collectors::source0` and the watcher).
 
 use crate::http::HttpError;
-use crate::version::rpmvercmp;
+use crate::version::{rpmvercmp, strip_version_prefix};
 use std::cmp::Ordering;
 
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
@@ -316,7 +316,12 @@ pub(crate) fn confirmed_candidate_with_corroboration(
     // equal versions, so the source reported for an agreed version
     // is the highest-priority collector that produced it.
     let mut ordered: Vec<&Candidate> = eligible.iter().collect();
-    ordered.sort_by(|a, b| rpmvercmp(&b.version, &a.version));
+    ordered.sort_by(|a, b| {
+        rpmvercmp(
+            strip_version_prefix(&b.version),
+            strip_version_prefix(&a.version),
+        )
+    });
 
     // The first upstream error, deferred: remaining candidates are
     // still tried, and it rides back in the Confirmation whether
@@ -328,6 +333,13 @@ pub(crate) fn confirmed_candidate_with_corroboration(
     let mut tag_rejected: Option<Candidate> = None;
 
     for candidate in ordered {
+        // Normalize the tag prefix once, at confirmation, so
+        // every downstream comparison reads the version itself:
+        // a leading `v`/`V` is a tag prefix, not part of the
+        // version, so `v2.0` and `2.0` are the same version.
+        let mut normalized = candidate.clone();
+        normalized.version = strip_version_prefix(&normalized.version).to_string();
+        let candidate = &normalized;
         let version = &candidate.version;
 
         // A tag track narrows confirmation to the upstream checker:
@@ -385,7 +397,7 @@ pub(crate) fn confirmed_candidate_with_corroboration(
         // source, not an agreement.
         let agreeing = corroborators.iter().any(|other| {
             other.collector != candidate.collector
-                && rpmvercmp(&other.version, version) == Ordering::Equal
+                && rpmvercmp(strip_version_prefix(&other.version), version) == Ordering::Equal
         });
         if agreeing {
             return Confirmation {
@@ -692,6 +704,24 @@ mod tests {
                 tag_rejected: None,
             }
         );
+    }
+
+    #[test]
+    fn two_collectors_agreeing_on_a_v_prefixed_version_confirms() {
+        // The agreement check strips a leading `v`/`V` from
+        // both sides, like the upstream confirm does.
+        for (primary, other) in [("v2.0", "2.0"), ("2.0", "V2.0")] {
+            let candidates = vec![
+                candidate("anitya", primary, false),
+                candidate("distrowatch", other, false),
+            ];
+            let confirmed = confirmed_candidate(&candidates, None, "foo", None)
+                .candidate
+                .unwrap();
+            // The confirmed version is normalized: downstream
+            // comparisons read `2.0`, never the tag prefix.
+            assert_eq!(confirmed.version, "2.0");
+        }
     }
 
     #[test]

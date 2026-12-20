@@ -575,26 +575,7 @@ pub struct SpecSources {
     pub source0: Option<String>,
 }
 
-/// The first whitespace token of a `Tag:` line, or None. The tag
-/// matches ASCII-casefolded with leading whitespace tolerated (like
-/// the spec version reader); the value follows with or without a
-/// space — `URL:https://...` reads the same as `URL: https://...`.
-/// A trailing `#` comment is never part of the value.
-fn spec_tag_value<'a>(line: &'a str, tag: &str) -> Option<&'a str> {
-    let trimmed = line.trim_start();
-    let lower = trimmed.to_ascii_lowercase();
-    let rest = lower.strip_prefix(&tag.to_ascii_lowercase())?;
-    if rest.is_empty() {
-        return None;
-    }
-    // The token comes from the original line, not the lowered copy:
-    // offsets match because lowercasing preserves byte length.
-    let original_rest = &trimmed[tag.len()..];
-    let token = crate::version::spec_value_token(original_rest);
-    if token.is_empty() { None } else { Some(token) }
-}
-
-/// Read `Name:` / `URL:` / `Source0:` from a spec, macro-expanded.
+/// Read `URL:` / `Source0:` from a spec, macro-expanded.
 /// First unguarded occurrence wins for each tag; `Source:`
 /// counts as `Source0:`. Only the preamble counts: defines
 /// and tags past the first section header are not preamble
@@ -602,54 +583,22 @@ fn spec_tag_value<'a>(line: &'a str, tag: &str) -> Option<&'a str> {
 /// than the unguarded one — or standing alone — makes the
 /// tag unresolvable instead of picking a branch. Guarded
 /// definitions are unresolvable through the shared collector,
-/// so a source built from one stays macro-tainted.
+/// so a source built from one stays macro-tainted. Both
+/// values freeze where their tag stands, expanded against
+/// the definitions in force there, as in RPM: a later
+/// redefinition does not re-expand them. `%{version}` in
+/// the source stays as written; the registry name still
+/// parses from the URL.
 pub fn parse_spec_sources(spec_text: &str) -> SpecSources {
     let lines = crate::version::spec_preamble_lines(spec_text);
-    let (defs, tag_values) = crate::version::collect_spec_macros_and_tags(
+    let (_defs, tag_values) = crate::version::collect_spec_macros_and_tags(
         &lines,
         crate::version::MacroDuplicatePolicy::Ambiguous,
     );
-    // One tag slot: the first unguarded value, plus every
-    // guarded value that could override it.
-    #[derive(Default)]
-    struct TagSlot {
-        value: Option<String>,
-        guarded: Vec<String>,
+    SpecSources {
+        url: tag_values.get("url").cloned(),
+        source0: tag_values.get("SOURCE0").cloned(),
     }
-    impl TagSlot {
-        fn offer(&mut self, value: String, guarded: bool) {
-            if guarded {
-                self.guarded.push(value);
-            } else if self.value.is_none() {
-                self.value = Some(value);
-            }
-        }
-        fn resolve(self) -> Option<String> {
-            let value = self.value?;
-            if self.guarded.iter().any(|guarded| guarded != &value) {
-                return None;
-            }
-            Some(value)
-        }
-    }
-    let mut source0 = TagSlot::default();
-    for (line, guarded) in &lines {
-        if let Some(value) =
-            spec_tag_value(line, "Source0:").or_else(|| spec_tag_value(line, "Source:"))
-        {
-            source0.offer(value.to_string(), *guarded);
-        }
-    }
-    // The `URL:` tag value, frozen where the tag stands;
-    // `%url` in the source follows the macro, which a later
-    // `%define url` may override. `%name` likewise comes
-    // from the collected definitions, where the `Name:` tag
-    // seeded it in order.
-    let url = tag_values.get("url").cloned();
-    let source0 = source0
-        .resolve()
-        .map(|src| crate::version::expand_spec_macros(&src, &defs, true));
-    SpecSources { url, source0 }
 }
 
 /// Resolve the authoritative upstream from `URL:` and `Source0:`:
@@ -1642,15 +1591,14 @@ mod tests {
     }
 
     #[test]
-    fn expand_spec_macros_double_escaped_percent_stays_literal() {
+    fn spec_sources_double_escaped_percent_stays_literal() {
         // `%%%%{name}` is two `%%` escapes plus a literal
         // `{name}`: the collapsed `%%` must not re-expand, so the
-        // result is `%%{name}`, not `foo`.
-        let mut defs = std::collections::HashMap::new();
-        defs.insert("name".to_string(), Some("foo".to_string()));
+        // result is `%%{name}`, not the name tag's value.
+        let spec = "Name: foo\nSource0: https://example.com/%%%%{name}.tar.gz\n";
         assert_eq!(
-            crate::version::expand_spec_macros("%%%%{name}", &defs, true),
-            "%%{name}"
+            parse_spec_sources(spec).source0,
+            Some("https://example.com/%%{name}.tar.gz".to_string())
         );
     }
 
@@ -1747,6 +1695,83 @@ mod tests {
             parse_spec_sources(spec).source0,
             Some("https://example.com/foo-1.0.tar.gz".to_string())
         );
+    }
+
+    #[test]
+    fn spec_sources_tag_macros_whole_line_and_frozen() {
+        // Whole-line tag macros keep the whole line.
+        let spec = "License: Apache-2.0 OR MIT\nPackager: Jane Doe <jane@example.com>\nSource0: https://example.com/%{license}/%{packager}/foo.tar.gz\n";
+        assert_eq!(
+            parse_spec_sources(spec).source0,
+            Some(
+                "https://example.com/Apache-2.0 OR MIT/Jane Doe <jane@example.com>/foo.tar.gz"
+                    .to_string()
+            )
+        );
+        // Numbered source tags seed SOURCE<n> for later use.
+        let spec = "Source1: extra.tar.gz\nSource0: https://example.com/%{SOURCE1}\n";
+        assert_eq!(
+            parse_spec_sources(spec).source0,
+            Some("https://example.com/extra.tar.gz".to_string())
+        );
+        // The Source0 slot freezes at the tag.
+        let spec = "%define flavor stable\nSource0: https://example.com/%{flavor}/foo.tar.gz\n%define flavor beta\n";
+        assert_eq!(
+            parse_spec_sources(spec).source0,
+            Some("https://example.com/stable/foo.tar.gz".to_string())
+        );
+        // Epoch/Release/Version seeds reject values RPM
+        // rejects instead of seeding a plausible macro.
+        for spec in [
+            "Epoch: 1:2\nSource0: https://example.com/%{epoch}/foo.tar.gz\n",
+            "Release: 1-2\nSource0: https://example.com/%{release}/foo.tar.gz\n",
+            "Version: 1-2\n%global v %{version}\nSource0: https://example.com/%{v}/foo.tar.gz\n",
+        ] {
+            // Unresolvable outright, or literal-tainted:
+            // never the plausible seeded value.
+            let source0 = parse_spec_sources(spec).source0;
+            assert!(
+                source0.as_deref().is_none_or(|value| value.contains('%')),
+                "seed must stay unresolvable: {spec} -> {source0:?}"
+            );
+        }
+        // A `#` glued to a source is part of the value.
+        let spec = "Source0: https://example.com/foo.tar.gz#frag\n";
+        assert_eq!(
+            parse_spec_sources(spec).source0,
+            Some("https://example.com/foo.tar.gz#frag".to_string())
+        );
+    }
+
+    #[test]
+    fn spec_sources_first_tag_slot_survives_define_and_duplicate() {
+        // The frozen slot is first-unguarded-wins: a define
+        // of the tag macro and a later duplicate tag do not
+        // overwrite it, and a guarded duplicate naming the
+        // define's value still conflicts with the slot.
+        let spec = "Source0: https://example.com/a.tar.gz\n%define SOURCE0 https://example.com/b.tar.gz\nSource0: https://example.com/c.tar.gz\n";
+        assert_eq!(
+            parse_spec_sources(spec).source0,
+            Some("https://example.com/a.tar.gz".to_string())
+        );
+        let spec = "URL: https://example.com/a\n%undefine url\nURL: https://example.com/b\nSource0: https://example.com/foo.tar.gz\n";
+        assert_eq!(
+            parse_spec_sources(spec).url,
+            Some("https://example.com/a".to_string())
+        );
+        let spec = "Source0: https://example.com/a.tar.gz\n%define SOURCE0 https://example.com/b.tar.gz\n%if 0%{?fedora}\nSource0: https://example.com/b.tar.gz\n%endif\n";
+        assert_eq!(parse_spec_sources(spec).source0, None);
+        // An empty tag takes the slot: a later duplicate
+        // does not silently win.
+        let spec = "Source0:\nSource0: https://example.com/foo.tar.gz\n";
+        assert_eq!(parse_spec_sources(spec).source0, None);
+        // Every guarded tag counts against the slot: an
+        // earlier guarded value is not overwritten by a
+        // later one, and a define does not erase it.
+        let spec = "%if 0%{?fedora}\nSource0: https://example.com/b.tar.gz\n%endif\n%if 0%{?suse}\nSource0: https://example.com/a.tar.gz\n%endif\nSource0: https://example.com/a.tar.gz\n";
+        assert_eq!(parse_spec_sources(spec).source0, None);
+        let spec = "%if 0%{?fedora}\nSource0: https://example.com/b.tar.gz\n%endif\n%define SOURCE0 https://example.com/x.tar.gz\nSource0: https://example.com/a.tar.gz\n";
+        assert_eq!(parse_spec_sources(spec).source0, None);
     }
 
     #[test]
