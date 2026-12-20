@@ -997,7 +997,7 @@ mod tests {
         // The tag-tracked twin of the flowgrind case: the
         // candidate sorts higher but dates older, on the tracked
         // `rust-v*` stream. The untagged lookup cannot see these
-        // tags at all (it strips only a leading `v`/`V`/`V`), so it
+        // tags at all (it strips only a leading `v`/`V`), so it
         // returns no verdict -- the tagged lookup is what makes
         // the veto fire for tag-tracked packages.
         let body = r#"[
