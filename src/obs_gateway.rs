@@ -250,8 +250,10 @@ pub trait ObsGateway {
     /// The acting OBS login on this view's client: the Basic or
     /// Signature username the view authenticates as, for the
     /// branch project and the forward self-check. None when the
-    /// view carries no Basic or Signature credentials (a bearer
-    /// token alone authenticates but provides no username, and an
+    /// selected credentials provide no username (a bearer token
+    /// alone authenticates but provides no username, a configured
+    /// API key in the same credential scope takes precedence over
+    /// username credentials in that scope, and an
     /// anonymous view names none): the caller then has no login
     /// to prove, never another instance's.
     fn acting_login(&self) -> Option<String>;

@@ -2755,16 +2755,15 @@ fn evaluate_forward_for_record(
     // The acting login for the self-check is the candidate's own
     // gateway view only: the check proves the forward landed on
     // the instance it was filed on, as that instance's user. A
-    // view with no Basic or Signature credentials abstains — the
-    // candidate defers an hour — instead of judging under
-    // another
-    // instance's login.
+    // view whose selected credentials provide no username
+    // abstains — the candidate defers an hour — instead of
+    // judging under another instance's login.
     let Some(acting_login) = gateway
         .acting_login()
         .filter(|login| !login.trim().is_empty())
     else {
         let reason = format!(
-            "the forward state for {} could not be judged this cycle: the instance carries no acting login",
+            "the forward state for {} could not be judged this cycle: the instance carries no acting login (a configured API key in the same credential scope takes precedence over username credentials in that scope; remove that scope's API key (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_APIKEY[_FILE]_<ALIAS>) to use Basic or Signature credentials)",
             candidate.package
         );
         set_submitter_retry(queue, candidate, &reason, dry_run)?;
@@ -12087,9 +12086,17 @@ mod tests {
             &dry,
         )
         .unwrap();
+        let ForwardOutcome::Skipped(reason) = outcome else {
+            panic!("a loginless view abstains");
+        };
         assert!(
-            matches!(outcome, ForwardOutcome::Skipped(_)),
-            "a loginless view abstains"
+            reason.contains("configured API key in the same credential scope takes precedence"),
+            "{reason}"
+        );
+        assert!(reason.contains("remove that scope's API key"), "{reason}");
+        assert!(
+            reason.contains("GEECTL_OBS_APIKEY[_FILE]_<ALIAS>"),
+            "{reason}"
         );
     }
 

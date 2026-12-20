@@ -459,7 +459,8 @@ api_port: 8081
 ui_base_url: ""
 
 # The OBS home project the worker branches under (empty = derive it
-# from the OBS username, home:{GEECTL_OBS_USERNAME}): the base for the
+# from the acting OBS login, home:{login}; a same-scope API key
+# provides no login): the base for the
 # per-submission branch subprojects (home:<user>:branches:<package>-<version>),
 # one per submission holding only that one package.
 home_project: ""
@@ -964,10 +965,14 @@ entry stays `pending`. In live mode the worker files the SR
 (`POST /request?cmd=create`) and the entry is marked `done` with the
 request id — once the live executor exists. The live executor is the
 remaining work: live mode refuses to file (the update steps were not
-performed) and the entry escalates instead. Set `home_project` in `config.yaml` (or
-`GEECTL_OBS_USERNAME` in the environment) so the worker can resolve the
-branch project; without it, live filing escalates and dry-run planning
-notes the gap.
+performed) and the entry escalates instead. Set `home_project` in
+`config.yaml`, or remove the API key in the same credential scope
+(`GEECTL_OBS_APIKEY[_FILE]` or `GEECTL_OBS_APIKEY[_FILE]_<ALIAS>`)
+so Basic or Signature username credentials supply the acting login
+the worker derives `home:{username}` from; setting
+`GEECTL_OBS_USERNAME` alone does not derive it while that scope's
+API key is configured. Without a branch project, live filing
+escalates and dry-run planning notes the gap.
 
 Durability: every run starts by resetting entries stranded in
 `in_progress` by a crashed earlier run back to `pending`, and a filed
@@ -1207,8 +1212,12 @@ The sweeps need OBS credentials
 the build results and the request search are authenticated reads,
 and without them the run fails closed. Discovery with no
 `--project` needs a username, so it needs Basic or Signature
-credentials: an API key alone authenticates but provides no
-username, and explicit `--project` is the alternative.
+credentials: an API key authenticates but provides no username
+and takes precedence over username credentials in the same
+credential scope when both are configured, so remove that
+scope's API key (`GEECTL_OBS_APIKEY[_FILE]` or
+`GEECTL_OBS_APIKEY[_FILE]_<ALIAS>`) to use the username
+credentials in that scope; explicit `--project` is the alternative.
 The package list comes from geectl's authenticated read, so a project that
 is not visible to these credentials cannot be swept — the run fails instead of
 reporting an unchecked result.
@@ -1274,8 +1283,8 @@ without OBS credentials is exit 1.
 
 A failed read is UNREADABLE, never ELIGIBLE: a failed meta read,
 an undecidable state (over-limit open requests, a truncated
-declined page), no acting login (the instance carries no Basic
-or Signature credentials, so maintainership cannot be judged),
+declined page), no acting login (the selected OBS credentials
+provide no username, so maintainership cannot be judged),
 or no devel project for the package all read UNREADABLE with exit 5, and the
 forward reads UNKNOWN. WRONG-DEVEL cannot arise here: the
 project comes from Factory's own devel lookup. The check does
@@ -1287,7 +1296,10 @@ The check needs OBS credentials
 `GEECTL_OBS_USERNAME` / `GEECTL_OBS_SSH_KEY`, or
 `GEECTL_OBS_APIKEY`): without any credentials the OBS client
 cannot be built and the run exits 1. An API key authenticates
-but carries no login, so the check reads UNREADABLE — the gate
+but carries no login and takes precedence over username
+credentials in the same credential scope when both are
+configured, so the check reads UNREADABLE until that scope's
+API key is removed — the gate
 cannot judge maintainership for an unknown caller.
 
 ## Change updater scope
@@ -1552,7 +1564,8 @@ with HTTP Basic, a username with an SSH key (`GEECTL_OBS_SSH_KEY`, a key
 file path or an agent-held key fingerprint) authenticates with HTTP
 Signature when no API key or password is set, and an API key
 (`GEECTL_OBS_APIKEY[_FILE]`) authenticates
-with a Bearer <redacted> — a deployment that supplies only an API key runs dedup
+with a Bearer token and takes precedence over username credentials
+in the same credential scope when both are configured — a deployment that supplies only an API key runs dedup
 authenticated, not unauthenticated. Without any credentials the OBS client
 cannot be constructed at all (`MissingCredentials`), so the run fails at
 startup ("cannot build the OBS client") before any package is processed —
