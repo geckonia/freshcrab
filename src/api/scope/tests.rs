@@ -582,6 +582,89 @@ fn override_reasons_are_read_only_and_limited_to_effective_rules() {
 }
 
 #[test]
+fn scope_bodies_reject_unknown_and_duplicate_fields() {
+    // The strict-parse sibling of decide/priority: unknown and
+    // duplicate fields refuse at every level — preview, apply,
+    // the nested proposal, and the edit variant object —
+    // instead of dropping or last-wins.
+    let f = Fixture::new(OVERRIDES);
+    let revision = f.call("", Value::Null, 200)["revision"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let raw = |action: &str, body: String| {
+        let request = HttpRequest {
+            update_check_v1: false,
+            authorization: None,
+            path: format!("/api/scope{action}"),
+            method: "POST".into(),
+            query: vec![],
+            content_type: Some("application/json".into()),
+            body: body.into_bytes(),
+        };
+        let mut replaced = false;
+        let response = handle(
+            &request,
+            &f.path,
+            &f.queue,
+            Some("127.0.0.1:1234".parse().unwrap()),
+            &mut replaced,
+        );
+        assert!(!replaced);
+        response.status
+    };
+    for (action, body) in [
+        (
+            "/preview",
+            format!(r#"{{"revision":"{revision}","edit":{{"add_package":"extra"}},"bogus":1}}"#),
+        ),
+        (
+            "/preview",
+            format!(
+                r#"{{"revision":"{revision}","revision":"{revision}","edit":{{"add_package":"extra"}}}}"#
+            ),
+        ),
+        (
+            "/preview",
+            format!(r#"{{"revision":"{revision}","edit":{{"add_package":"extra","bogus":1}}}}"#),
+        ),
+        (
+            "/preview",
+            format!(
+                r#"{{"revision":"{revision}","edit":{{"add_package":"extra","add_package":"extra"}}}}"#
+            ),
+        ),
+        (
+            "/preview",
+            format!(
+                r#"{{"revision":"{revision}","edit":{{"add_package":"extra","remove_package":"foo"}}}}"#
+            ),
+        ),
+        (
+            "/apply",
+            format!(
+                r#"{{"proposal":{{"revision":"{revision}","edit":{{"add_package":"extra"}}}},"confirmation":"x","confirm_expansion":true,"bogus":1}}"#
+            ),
+        ),
+        (
+            "/apply",
+            format!(
+                r#"{{"proposal":{{"revision":"{revision}","edit":{{"add_package":"extra"}}}},"confirmation":"x","confirmation":"x","confirm_expansion":true}}"#
+            ),
+        ),
+        (
+            "/apply",
+            format!(
+                r#"{{"proposal":{{"revision":"{revision}","revision":"{revision}","edit":{{"add_package":"extra"}}}},"confirmation":"x","confirm_expansion":true}}"#
+            ),
+        ),
+    ] {
+        assert_eq!(raw(action, body.clone()), 400, "{action} {body}");
+    }
+    assert_eq!(fs::read_to_string(&f.path).unwrap(), OVERRIDES);
+}
+
+#[test]
 fn scope_edits_preserve_overrides_and_reject_orphaning_them() {
     let text =
         "packages:\n  - foo\n  - bar\npackage_overrides:\n  foo:\n    skip: waiting for review\n";

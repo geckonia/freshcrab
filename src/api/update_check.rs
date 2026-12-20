@@ -67,11 +67,7 @@ fn post(
     if !is_json_content_type(request.content_type.as_deref()) {
         return Response::unsupported_media_type(true);
     }
-    // Serde also accepts positional arrays; parsing through Value would hide duplicate keys.
-    if !request.body.trim_ascii_start().starts_with(b"{") {
-        return Response::bad_request(true);
-    }
-    let Ok(body) = serde_json::from_slice::<Request>(&request.body) else {
+    let Some(body) = parse_mutation_body::<Request>(&request.body) else {
         return Response::bad_request(true);
     };
     if !request.query.is_empty() || !checks::valid(&body.package) {
@@ -246,6 +242,7 @@ mod tests {
         assert!(!std::path::Path::new(path).exists());
         for bad in [
             r#"{"instance":"obs/https/api.opensuse.org","target":"factory","package":"foo","package":"foo"}"#,
+            r#"{"instance":"obs/https/api.opensuse.org","target":"factory","package":"foo","bogus":1}"#,
             r#"["obs/https/api.opensuse.org","factory","foo"]"#,
         ] {
             assert_eq!(send(bad, local).status, 400, "{bad}");

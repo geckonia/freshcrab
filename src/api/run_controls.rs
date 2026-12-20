@@ -95,11 +95,7 @@ fn validate(request: &HttpRequest, remote: Option<SocketAddr>) -> Result<RunRequ
     if !is_json_content_type(request.content_type.as_deref()) {
         return Err(Response::unsupported_media_type(true));
     }
-    // Struct deserialization also accepts positional arrays; keep duplicate-key checks.
-    if !request.body.trim_ascii_start().starts_with(b"{") {
-        return Err(Response::bad_request(true));
-    }
-    let Ok(body) = serde_json::from_slice::<RunRequest>(&request.body) else {
+    let Some(body) = parse_mutation_body::<RunRequest>(&request.body) else {
         return Err(Response::bad_request(true));
     };
     if body.package.trim().is_empty()

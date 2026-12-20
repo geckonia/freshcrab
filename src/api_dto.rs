@@ -56,18 +56,19 @@
 //! requires exactly one such header on each of those routes,
 //! so a proxy that omits either fails closed.
 //!
-//! DTO deserialization is not validation. The priority and decision handlers
-//! keep their parse rules (required fields present non-empty
-//! strings, the decide approval-evidence pair travels together,
-//! a present-but-null optional is malformed, unknown priority
-//! words refuse, duplicate JSON fields last-wins) and answer
-//! 400 on violation; a DTO that deserializes has only the right
-//! shape. Handlers therefore Value-parse first and apply the
-//! rules — deserializing a request DTO
-//! directly would accept null optionals and empty strings and
-//! reject duplicates, all behaviour changes. Update checks instead
-//! deserialize a strict request that rejects duplicate and unknown
-//! fields with 400. The mutation
+//! DTO deserialization is not validation. Every mutation
+//! handler deserializes a strict request struct
+//! (`deny_unknown_fields`, so an unknown field — a presented
+//! binding name the endpoint does not honor included — and a
+//! duplicate JSON field both refuse instead of dropping or
+//! last-wins; the object-shape guard in the handlers refuses
+//! the positional arrays struct deserialization would accept)
+//! and then applies its own rules (required fields present
+//! non-empty strings, exactly one decide binding, the decide
+//! approval-evidence pair travels together, a present-but-null
+//! optional is malformed, unknown priority words refuse),
+//! answering 400 on violation; a DTO that deserializes has
+//! only the right shape. The mutation
 //! content-type rule travels with the proxy: the UI checks
 //! `application/json` at its edge (415) and forwards the
 //! browser's Content-Type; the daemon enforces it again
@@ -540,12 +541,25 @@ pub struct WorkerLogPageDto {
     pub heartbeat: Option<u64>,
 }
 
+/// Deserialize an optional request field that, when presented,
+/// must be a string: a present-but-null optional is malformed,
+/// never the absent field (a null binding beside a valid one
+/// must not parse as unpresented). Absence still defaults to
+/// `None` through `#[serde(default)]`.
+fn deserialize_present_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    String::deserialize(deserializer).map(Some)
+}
+
 /// `POST /api/priority` request: store a priority override for
 /// one handle. The priority word is validated by the handler
 /// (`Priority::parse`), exactly as today — an unknown word is a
 /// 400, never a guess, so the wire type stays the string the
-/// browser sends.
+/// browser sends. Unknown and duplicate fields refuse.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PriorityRequest {
     pub handle: String,
     pub priority: String,
@@ -572,23 +586,48 @@ pub struct PriorityResponse {
 /// and `decision_revision` (the interactive-review binding,
 /// see `DecisionViewDto`) is present; both or neither is
 /// malformed. The approval-evidence pair travels together;
-/// one without the other is malformed.
+/// one without the other is malformed. Unknown fields —
+/// `fingerprint_hash` included, a binding this endpoint does
+/// not honor — and duplicate fields refuse, as does a
+/// present-but-null optional.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DecideRequest {
     pub package: String,
     /// The entry instance the decision binds to; required
     /// with `decision_revision`, optional with `fingerprint`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The empty string names the default instance.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present_string",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub instance: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present_string",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub fingerprint: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present_string",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub decision_revision: Option<String>,
     pub decision: String,
     pub decided_by: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present_string",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub review_event_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present_string",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub snapshot_hash: Option<String>,
 }
 
@@ -617,16 +656,21 @@ pub struct DecideResponse {
 /// (`approved` / `declined` / `dismissed`) on a review record.
 /// `decision_revision` is the optional interactive-review
 /// binding the form sends; absent keeps the CLI-shaped direct
-/// decide. A presented `fingerprint_hash` is refused (400)
-/// on both decide endpoints: it is not a binding either
-/// honors, and dropping it would silently unbind the
-/// decision.
+/// decide. Unknown fields — `fingerprint_hash` included, a
+/// binding this endpoint does not honor, whose dropping would
+/// silently unbind the decision — and duplicate fields
+/// refuse, as does a present-but-null `decision_revision`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReviewDecideRequest {
     pub instance: String,
     pub reference: String,
     pub decision: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present_string",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub decision_revision: Option<String>,
 }
 

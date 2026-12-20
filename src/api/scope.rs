@@ -587,14 +587,14 @@ fn change(
     }
     let (proposal, confirmation) = if applying {
         let body: Apply =
-            serde_json::from_slice(&request.body).map_err(|_| Response::bad_request(true))?;
+            parse_mutation_body(&request.body).ok_or_else(|| Response::bad_request(true))?;
         (
             body.proposal,
             Some((body.confirmation, body.confirm_expansion)),
         )
     } else {
         (
-            serde_json::from_slice(&request.body).map_err(|_| Response::bad_request(true))?,
+            parse_mutation_body(&request.body).ok_or_else(|| Response::bad_request(true))?,
             None,
         )
     };
