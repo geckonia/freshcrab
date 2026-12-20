@@ -401,6 +401,8 @@ fn validator_live_proof() {
         url: OBS_URL.to_string(),
         obs_credentials: Some(creds),
         gitea_credentials: None,
+        obs_descriptor: None,
+        gitea_descriptor: None,
         obs_error: None,
         devel_gitea_credentials: None,
         gitea_error: None,

@@ -3239,6 +3239,8 @@ mod tests {
                         password: "secret".to_string(),
                     }),
                     gitea_credentials: None,
+                    obs_descriptor: None,
+                    gitea_descriptor: None,
                     obs_error: None,
                     devel_gitea_credentials: None,
                     gitea_error: None,
@@ -3251,6 +3253,8 @@ mod tests {
                     gitea_credentials: Some(Credentials::Bearer {
                         token: "token".to_string(),
                     }),
+                    obs_descriptor: None,
+                    gitea_descriptor: None,
                     obs_error: None,
                     devel_gitea_credentials: None,
                     gitea_error: None,
@@ -3310,6 +3314,8 @@ mod tests {
             gitea_credentials: Some(Credentials::Bearer {
                 token: "alias-token".to_string(),
             }),
+            obs_descriptor: None,
+            gitea_descriptor: None,
             obs_error: None,
             devel_gitea_credentials: Some(Credentials::Bearer {
                 token: "alias-token".to_string(),
@@ -3346,6 +3352,8 @@ mod tests {
                     password: "secret".to_string(),
                 }),
                 gitea_credentials: None,
+                obs_descriptor: None,
+                gitea_descriptor: None,
                 obs_error: None,
                 devel_gitea_credentials: None,
                 gitea_error: None,
@@ -3390,6 +3398,8 @@ mod tests {
                     gitea_credentials: Some(Credentials::Bearer {
                         token: "token".to_string(),
                     }),
+                    obs_descriptor: None,
+                    gitea_descriptor: None,
                     obs_error: None,
                     devel_gitea_credentials: None,
                     gitea_error: None,
@@ -3402,6 +3412,8 @@ mod tests {
                     gitea_credentials: Some(Credentials::Bearer {
                         token: "token".to_string(),
                     }),
+                    obs_descriptor: None,
+                    gitea_descriptor: None,
                     obs_error: None,
                     devel_gitea_credentials: None,
                     gitea_error: None,

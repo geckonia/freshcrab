@@ -65,6 +65,7 @@ use crate::sources::registry::{DownSet, ForgePoll, PollOutcome, build_registry};
 use crate::sources::{ForgeKind, HostTokens, PollScope, SourceItem, env_token, tokens_for_hosts};
 use crate::testing::Testing;
 use crate::watcher::Watcher;
+use geectl::auth::ResolvedCredential;
 use geectl::gitea::GiteaClient;
 use geectl::http::UreqClient;
 use geectl::obs::ObsClient;
@@ -955,7 +956,7 @@ fn item_is_open(item: &SourceItem) -> bool {
 /// `docs/review-queue.md` (Scope retirement).
 /// The ingest saves the queue, so the records survive a pipeline
 /// that fails before its own save.
-// The label maps and the configured-alias set push this one past
+// The label maps and the descriptor map push this one past
 // clippy's argument count.
 #[allow(clippy::too_many_arguments)]
 pub fn ingest_poll_items(
@@ -966,7 +967,7 @@ pub fn ingest_poll_items(
     config: &Config,
     complete_polls: &[(ForgeKind, String)],
     dry_run: &DryRun,
-    configured_aliases: &HashSet<(ForgeKind, String)>,
+    descriptors: &HashMap<(ForgeKind, String), ResolvedCredential>,
 ) -> Result<IngestReport, ReviewQueueError> {
     ingest_poll_items_with_vars(
         review,
@@ -976,30 +977,30 @@ pub fn ingest_poll_items(
         config,
         complete_polls,
         dry_run,
-        configured_aliases,
+        descriptors,
         &crate::sources::env_token_set,
     )
 }
 
 /// The injectable half of `ingest_poll_items`: `vars` reports
 /// whether a variable supplies a credential value (non-blank after
-/// trimming), so tests pin the credential reference with a canned
-/// map instead of the process environment. `configured_aliases` is
-/// the set of (forge, host) pairs literally configured in geectl's
-/// `[instances]` table: a `default` in it reads its `..._DEFAULT`
-/// variables in geectl, while a synthesized default never does.
+/// trimming), so tests pin the GitHub/GitLab credential reference
+/// with a canned map instead of the process environment.
+/// `descriptors` is the resolved-credential descriptor per
+/// (forge, host) from instance enumeration, so an OBS/Gitea
+/// record names the variable geectl's resolution actually read.
 /// Keyed per (forge, host), not per alias: two scan instances can
-/// share the alias `default` with different flags — across forges,
-/// and on one forge at different URLs — and a bare alias set would
-/// let one instance's item read another's flag. `label_to_host`
-/// resolves the handle label to the host the item was polled from,
-/// keyed per (forge, label): a label the forges share — the
-/// `default` alias — resolves to the host on the item's own forge,
-/// first-wins the same way `client_for` resolves the label to its
-/// client on that forge.
+/// share the alias `default` with different descriptors — across
+/// forges, and on one forge at different URLs — and a bare alias
+/// map would let one instance's item read another's descriptor.
+/// `label_to_host` resolves the handle label to the host the item
+/// was polled from, keyed per (forge, label): a label the forges
+/// share — the `default` alias — resolves to the host on the
+/// item's own forge, first-wins the same way `client_for`
+/// resolves the label to its client on that forge.
 // The function takes its inputs flat; the injected variable lookup
-// and the configured-alias set push this one past clippy's
-// argument count.
+// and the descriptor map push this one past clippy's argument
+// count.
 #[allow(clippy::too_many_arguments)]
 fn ingest_poll_items_with_vars(
     review: &mut ReviewQueue,
@@ -1009,7 +1010,7 @@ fn ingest_poll_items_with_vars(
     config: &Config,
     complete_polls: &[(ForgeKind, String)],
     dry_run: &DryRun,
-    configured_aliases: &HashSet<(ForgeKind, String)>,
+    descriptors: &HashMap<(ForgeKind, String), ResolvedCredential>,
     vars: &dyn Fn(&str) -> bool,
 ) -> Result<IngestReport, ReviewQueueError> {
     let mut report = IngestReport::default();
@@ -1066,25 +1067,22 @@ fn ingest_poll_items_with_vars(
             &item.author,
             binding,
         );
-        // The credential reference names the variables that
-        // supplied the credentials: for a `default` alias that is
-        // literally configured, geectl reads its `..._DEFAULT`
-        // variables, so only then do they apply.
-        // Keyed per (forge, host): the alias alone cannot tell two
-        // `default` instances on one forge apart — a configured
-        // `default` at one URL and a synthesized one at another
-        // share the alias, so the flag comes from the host the
-        // handle label resolves to. `label_to_host` resolves per
-        // forge, first-wins the same way `client_for` does on that
-        // forge, so an alias- or forge-labeled item resolves to the
-        // instance that client would serve.
-        // An unknown label counts as unconfigured: never name
-        // `..._DEFAULT` variables on a guess.
-        let alias_configured = label_to_host
+        // The credential reference names the variable that
+        // supplied the credentials, from the descriptor of the
+        // instance the item was polled from. Keyed per (forge,
+        // host): the alias alone cannot tell two `default`
+        // instances on one forge apart, so the descriptor comes
+        // from the host the handle label resolves to.
+        // `label_to_host` resolves per forge, first-wins the same
+        // way `client_for` does on that forge, so an alias- or
+        // forge-labeled item resolves to the instance that
+        // client would serve. An unknown label names nothing:
+        // never a descriptor on a guess.
+        let descriptor = label_to_host
             .get(&(item.forge, label.clone()))
-            .is_some_and(|host| configured_aliases.contains(&(item.forge, host.clone())));
+            .and_then(|host| descriptors.get(&(item.forge, host.clone())));
         record.credential_ref =
-            credential_ref_for(item.forge.as_str(), &instance, alias_configured, vars);
+            credential_ref_for(item.forge.as_str(), &instance, descriptor, vars);
         // The Bugzilla status rides on the record beside the queue
         // status: a triage queue that cannot show whether a bug is
         // UNCONFIRMED or IN_PROGRESS cannot triage. Only bugs
@@ -1880,28 +1878,26 @@ fn poll_and_ingest_with_tokens(
         down,
         ..PollSummary::default()
     };
-    // The (forge, host) pairs literally configured in `[instances]`,
-    // so the ingest names a configured `default`'s `..._DEFAULT`
-    // variables instead of the plain scope. Keyed per (forge, host),
-    // not per alias: two scan instances can share the alias
-    // `default` with different flags — across forges, and on one
-    // forge at different URLs (a configured `default` at one URL
-    // and a synthesized one at another) — and a bare alias set
-    // would let one instance's item read another's flag. An
-    // instance counts for a forge when credentials resolved for it
-    // there: that is what makes it scannable on that backend.
-    let configured_aliases: HashSet<(ForgeKind, String)> = scan
+    // The resolved-credential descriptor per (forge, host), so
+    // the ingest names the variable geectl's resolution read for
+    // the instance each item was polled from. Keyed per (forge,
+    // host), not per alias: two scan instances can share the
+    // alias `default` with different descriptors — across
+    // forges, and on one forge at different URLs — and a bare
+    // alias map would let one instance's item read another's
+    // descriptor. An instance counts for a forge when a
+    // descriptor resolved for it there.
+    let descriptors: HashMap<(ForgeKind, String), ResolvedCredential> = scan
         .instances
         .iter()
-        .filter(|instance| instance.alias_configured)
         .flat_map(|instance| {
             let host = crate::url::url_host(&instance.url).to_string();
             let mut pairs = Vec::with_capacity(2);
-            if instance.obs_credentials.is_some() {
-                pairs.push((ForgeKind::Obs, host.clone()));
+            if let Some(descriptor) = &instance.obs_descriptor {
+                pairs.push(((ForgeKind::Obs, host.clone()), descriptor.clone()));
             }
-            if instance.gitea_credentials.is_some() {
-                pairs.push((ForgeKind::Gitea, host.clone()));
+            if let Some(descriptor) = &instance.gitea_descriptor {
+                pairs.push(((ForgeKind::Gitea, host.clone()), descriptor.clone()));
             }
             pairs
         })
@@ -1915,7 +1911,7 @@ fn poll_and_ingest_with_tokens(
         config,
         &complete_polls,
         dry_run,
-        &configured_aliases,
+        &descriptors,
     )
     .map_err(|e| PollError::Other(e.0))?;
     summary.upserted = ingest.upserted;
@@ -3858,6 +3854,8 @@ mod tests {
             url: "https://api.opensuse.org".to_string(),
             obs_credentials: None,
             gitea_credentials: None,
+            obs_descriptor: None,
+            gitea_descriptor: None,
             obs_error: None,
             devel_gitea_credentials: None,
             gitea_error: None,
@@ -3874,6 +3872,8 @@ mod tests {
             url: "https://obs.example.com:8443".to_string(),
             obs_credentials: None,
             gitea_credentials: None,
+            obs_descriptor: None,
+            gitea_descriptor: None,
             obs_error: None,
             devel_gitea_credentials: None,
             gitea_error: None,
@@ -3899,6 +3899,8 @@ mod tests {
             url: "https://forge.example.com".to_string(),
             obs_credentials: None,
             gitea_credentials: None,
+            obs_descriptor: None,
+            gitea_descriptor: None,
             obs_error: None,
             devel_gitea_credentials: None,
             gitea_error: None,
@@ -3916,6 +3918,8 @@ mod tests {
             url: "http://forge.example.com".to_string(),
             obs_credentials: None,
             gitea_credentials: None,
+            obs_descriptor: None,
+            gitea_descriptor: None,
             obs_error: None,
             devel_gitea_credentials: None,
             gitea_error: None,
@@ -3954,6 +3958,8 @@ mod tests {
             url: "https://api.opensuse.org".to_string(),
             obs_credentials: None,
             gitea_credentials: None,
+            obs_descriptor: None,
+            gitea_descriptor: None,
             obs_error: None,
             devel_gitea_credentials: None,
             gitea_error: None,
@@ -4769,7 +4775,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert_eq!(report.upserted, 3);
@@ -4804,7 +4810,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert_eq!(report.upserted, 0);
@@ -4832,7 +4838,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert_eq!(report.upserted, 1);
@@ -4860,7 +4866,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert!(review.set_classification(
@@ -4886,7 +4892,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert_eq!(report.updated, 1);
@@ -4921,7 +4927,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert!(
@@ -4944,7 +4950,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert_eq!(report.updated, 1);
@@ -4987,7 +4993,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert_eq!(report.upserted, 1);
@@ -5028,7 +5034,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert_eq!(report.upserted, 1);
@@ -5061,7 +5067,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert_eq!(report.upserted, 1);
@@ -5093,7 +5099,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert_eq!(report.upserted, 1);
@@ -5129,7 +5135,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert!(review.set_classification(
@@ -5158,7 +5164,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert_eq!(report.updated, 1);
@@ -5208,7 +5214,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         github.head = String::new();
@@ -5222,7 +5228,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert_eq!(report.updated, 1);
@@ -5268,7 +5274,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert!(
@@ -5287,7 +5293,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert_eq!(report.updated, 1);
@@ -5334,7 +5340,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         github.review_state = String::new();
@@ -5349,7 +5355,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert_eq!(report.updated, 1);
@@ -5397,7 +5403,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         github.head = "bbb2222".to_string();
@@ -5412,7 +5418,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert_eq!(report.updated, 1);
@@ -5458,7 +5464,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert!(
@@ -5478,7 +5484,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert_eq!(report.updated, 1);
@@ -5522,7 +5528,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         github.head = "aaa1111".to_string();
@@ -5537,7 +5543,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert_eq!(report.updated, 1);
@@ -5580,7 +5586,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert!(
@@ -5600,7 +5606,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert_eq!(report.updated, 1);
@@ -5645,7 +5651,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         github.head = "bbb2222".to_string();
@@ -5660,7 +5666,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert_eq!(report.updated, 1);
@@ -5713,7 +5719,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert_eq!(report.upserted, 1);
@@ -5772,7 +5778,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert_eq!(report.upserted, 1);
@@ -5821,7 +5827,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert!(review.set_classification(
@@ -5859,7 +5865,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert_eq!(report.updated, 1);
@@ -5908,7 +5914,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         github.head = String::new();
@@ -5922,7 +5928,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert_eq!(report.updated, 1);
@@ -5968,7 +5974,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert!(
@@ -5987,7 +5993,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert_eq!(report.updated, 1);
@@ -6034,7 +6040,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         github.head = "bbb2222".to_string();
@@ -6049,7 +6055,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert_eq!(report.updated, 1);
@@ -6096,7 +6102,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         github.head = "bbb2222".to_string();
@@ -6111,7 +6117,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert_eq!(report.updated, 1);
@@ -6155,7 +6161,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert!(
@@ -6175,7 +6181,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert_eq!(report.updated, 1);
@@ -6219,7 +6225,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         github.head = "aaa1111".to_string();
@@ -6234,7 +6240,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert_eq!(report.updated, 1);
@@ -6277,7 +6283,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert!(
@@ -6297,7 +6303,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert_eq!(report.updated, 1);
@@ -6334,7 +6340,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert!(
@@ -6352,7 +6358,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert_eq!(report.updated, 1);
@@ -6416,7 +6422,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert_eq!(report.upserted, 0);
@@ -6442,7 +6448,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         let stored = review.record("default", "obs:1400001").unwrap();
@@ -6456,11 +6462,29 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         let stored = review.record("default", "obs:1400001").unwrap();
         assert_eq!(stored.status, "open");
+    }
+
+    /// A descriptor as enumeration would carry it for one
+    /// instance: the form and source variable named, plain or
+    /// alias scope as given.
+    fn test_descriptor(
+        form: geectl::auth::CredentialForm,
+        source_var: &str,
+        scope: geectl::auth::CredentialScope,
+    ) -> ResolvedCredential {
+        ResolvedCredential {
+            effective_scope: scope,
+            winning_form: form,
+            source_var: source_var.to_string(),
+            username_var: None,
+            file_path: None,
+            key_fingerprint: None,
+        }
     }
 
     #[test]
@@ -6480,8 +6504,6 @@ mod tests {
         gitlab.target = "group/project".to_string();
         gitlab.status = "opened".to_string();
         let obs = submission(obs_handle("api.opensuse.org", 1400001), ForgeKind::Obs);
-        // The labels carry the production shape: a GitHub/GitLab
-        // host maps to itself, an OBS host to its geectl alias.
         let labels = HashMap::from([
             (
                 (ForgeKind::GitHub, "ghe.example.com".to_string()),
@@ -6496,26 +6518,21 @@ mod tests {
                 "default".to_string(),
             ),
         ]);
-        let hosts = HashMap::from([
-            (
-                (ForgeKind::GitHub, "ghe.example.com".to_string()),
-                "ghe.example.com".to_string(),
+        let hosts = labels
+            .iter()
+            .map(|((forge, label), _)| ((*forge, label.clone()), label.clone()))
+            .collect::<HashMap<_, _>>();
+        let descriptors = HashMap::from([(
+            (ForgeKind::Obs, "api.opensuse.org".to_string()),
+            test_descriptor(
+                geectl::auth::CredentialForm::ObsBearer,
+                "GEECTL_OBS_APIKEY",
+                geectl::auth::CredentialScope::Plain,
             ),
-            (
-                (ForgeKind::GitLab, "gitlab.example.com".to_string()),
-                "gitlab.example.com".to_string(),
-            ),
-            (
-                (ForgeKind::Obs, "api.opensuse.org".to_string()),
-                "api.opensuse.org".to_string(),
-            ),
-        ]);
+        )]);
         let set = [
-            "GITHUB_TOKEN",
-            "GITLAB_TOKEN",
             "GITHUB_TOKEN_GHE_EXAMPLE_COM",
             "GITLAB_TOKEN_GITLAB_EXAMPLE_COM",
-            "GEECTL_OBS_APIKEY",
         ];
         let is_set = |name: &str| set.contains(&name);
         let report = ingest_poll_items_with_vars(
@@ -6526,7 +6543,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &descriptors,
             &is_set,
         )
         .unwrap();
@@ -6555,60 +6572,15 @@ mod tests {
     }
 
     #[test]
-    fn ingest_poll_items_with_vars_names_a_configured_default_alias_variables() {
-        // The ingest keys the OBS item on the `default` alias, and
-        // that alias is literally configured in `[instances]`, so
-        // geectl reads its `..._DEFAULT` variables and the
-        // reference names the one that supplied the credentials.
-        let dir = crate::test_support::test_tempdir().unwrap();
-        let mut queue = tmp_queue(dir.path());
-        let mut review = ReviewQueue::new(&mut queue);
-        let obs = submission(obs_handle("api.opensuse.org", 1400001), ForgeKind::Obs);
-        let labels = HashMap::from([(
-            (ForgeKind::Obs, "api.opensuse.org".to_string()),
-            "default".to_string(),
-        )]);
-        let hosts = HashMap::from([(
-            (ForgeKind::Obs, "api.opensuse.org".to_string()),
-            "api.opensuse.org".to_string(),
-        )]);
-        let configured: HashSet<(ForgeKind, String)> =
-            HashSet::from([(ForgeKind::Obs, "api.opensuse.org".to_string())]);
-        let set = ["GEECTL_OBS_APIKEY_DEFAULT"];
-        let is_set = |name: &str| set.contains(&name);
-        let report = ingest_poll_items_with_vars(
-            &mut review,
-            &[obs],
-            &labels,
-            &hosts,
-            &Config::default(),
-            &[],
-            &live(),
-            &configured,
-            &is_set,
-        )
-        .unwrap();
-        assert_eq!(report.upserted, 1);
-        assert_eq!(
-            review
-                .record("default", "obs:1400001")
-                .unwrap()
-                .credential_ref,
-            "obs:default:GEECTL_OBS_APIKEY_DEFAULT"
-        );
-    }
-
-    #[test]
-    fn ingest_poll_items_with_vars_keys_configured_default_per_forge() {
-        // The divergent case: `[instances]` configures `default`
-        // for OBS only, so the OBS default reads its
-        // `..._DEFAULT` variables while the synthesized Gitea
-        // default never does — even though both instances share
-        // the alias `default`. The ingest keys the configured
-        // flag per (forge, host), so a Gitea item labeled
-        // `default` names the plain token, never the
-        // `GEECTL_GITEA_TOKEN_DEFAULT` the environment happens
-        // to carry.
+    fn ingest_poll_items_keys_the_descriptor_per_forge_and_host() {
+        // Two instances share the alias `default`: a configured
+        // OBS `default` whose descriptor names its `_DEFAULT`
+        // variables, and a synthesized Gitea default whose
+        // descriptor names the plain token. The ingest keys the
+        // descriptor per (forge, host), so each record names
+        // the variable its own resolution read — and a second
+        // Gitea host with its own descriptor names its own
+        // alias variable, never the first host's.
         let dir = crate::test_support::test_tempdir().unwrap();
         let mut queue = tmp_queue(dir.path());
         let mut review = ReviewQueue::new(&mut queue);
@@ -6617,6 +6589,10 @@ mod tests {
             gitea_handle("src.opensuse.org", "openSUSE", "foo", 7),
             ForgeKind::Gitea,
         );
+        let gitea_other = submission(
+            gitea_handle("gitea.example.com", "openSUSE", "foo", 8),
+            ForgeKind::Gitea,
+        );
         let labels = HashMap::from([
             (
                 (ForgeKind::Obs, "api.opensuse.org".to_string()),
@@ -6626,38 +6602,55 @@ mod tests {
                 (ForgeKind::Gitea, "src.opensuse.org".to_string()),
                 "default".to_string(),
             ),
+            (
+                (ForgeKind::Gitea, "gitea.example.com".to_string()),
+                "default".to_string(),
+            ),
         ]);
-        let hosts = HashMap::from([
+        let hosts = labels
+            .iter()
+            .map(|((forge, label), _)| ((*forge, label.clone()), label.clone()))
+            .collect::<HashMap<_, _>>();
+        let descriptors = HashMap::from([
             (
                 (ForgeKind::Obs, "api.opensuse.org".to_string()),
-                "api.opensuse.org".to_string(),
+                test_descriptor(
+                    geectl::auth::CredentialForm::ObsBearer,
+                    "GEECTL_OBS_APIKEY_DEFAULT",
+                    geectl::auth::CredentialScope::Alias("default".to_string()),
+                ),
             ),
             (
                 (ForgeKind::Gitea, "src.opensuse.org".to_string()),
-                "src.opensuse.org".to_string(),
+                test_descriptor(
+                    geectl::auth::CredentialForm::GiteaBearer,
+                    "GEECTL_GITEA_TOKEN",
+                    geectl::auth::CredentialScope::Plain,
+                ),
+            ),
+            (
+                (ForgeKind::Gitea, "gitea.example.com".to_string()),
+                test_descriptor(
+                    geectl::auth::CredentialForm::GiteaBearer,
+                    "GEECTL_GITEA_TOKEN_DEFAULT",
+                    geectl::auth::CredentialScope::Alias("default".to_string()),
+                ),
             ),
         ]);
-        let configured: HashSet<(ForgeKind, String)> =
-            HashSet::from([(ForgeKind::Obs, "api.opensuse.org".to_string())]);
-        let set = [
-            "GEECTL_OBS_APIKEY_DEFAULT",
-            "GEECTL_GITEA_TOKEN_DEFAULT",
-            "GEECTL_GITEA_TOKEN",
-        ];
-        let is_set = |name: &str| set.contains(&name);
+        let is_set = |_: &str| false;
         let report = ingest_poll_items_with_vars(
             &mut review,
-            &[obs, gitea],
+            &[obs, gitea, gitea_other],
             &labels,
             &hosts,
             &Config::default(),
             &[],
             &live(),
-            &configured,
+            &descriptors,
             &is_set,
         )
         .unwrap();
-        assert_eq!(report.upserted, 2);
+        assert_eq!(report.upserted, 3);
         assert_eq!(
             review
                 .record("default", "obs:1400001")
@@ -6672,115 +6665,21 @@ mod tests {
                 .credential_ref,
             "gitea:default:GEECTL_GITEA_TOKEN"
         );
-    }
-
-    #[test]
-    fn ingest_poll_items_with_vars_keys_configured_default_per_host() {
-        // The residual same-forge case: `[instances]` configures
-        // `default` for Gitea at one URL while the effective
-        // `gitea_url` synthesizes a second `default` at another —
-        // same forge, same alias, different flags. The ingest keys
-        // the configured flag per (forge, host), so the
-        // synthesized-host item names the plain token, never the
-        // `GEECTL_GITEA_TOKEN_DEFAULT` the environment happens to
-        // carry — while an item labeled with the bare alias
-        // resolves first-wins to the configured host, the same
-        // resolution `client_for` applies to the label.
-        let dir = crate::test_support::test_tempdir().unwrap();
-        let mut queue = tmp_queue(dir.path());
-        let mut review = ReviewQueue::new(&mut queue);
-        let configured_host = submission(
-            gitea_handle("gitea.example.com", "openSUSE", "foo", 7),
-            ForgeKind::Gitea,
-        );
-        let synthesized_host = submission(
-            gitea_handle("src.opensuse.org", "openSUSE", "foo", 8),
-            ForgeKind::Gitea,
-        );
-        let alias_labeled = submission(
-            gitea_handle("gitea", "openSUSE", "foo", 9),
-            ForgeKind::Gitea,
-        );
-        let labels = HashMap::from([
-            (
-                (ForgeKind::Gitea, "gitea.example.com".to_string()),
-                "default".to_string(),
-            ),
-            (
-                (ForgeKind::Gitea, "src.opensuse.org".to_string()),
-                "default".to_string(),
-            ),
-            (
-                (ForgeKind::Gitea, "gitea".to_string()),
-                "default".to_string(),
-            ),
-        ]);
-        let hosts = HashMap::from([
-            (
-                (ForgeKind::Gitea, "gitea.example.com".to_string()),
-                "gitea.example.com".to_string(),
-            ),
-            (
-                (ForgeKind::Gitea, "src.opensuse.org".to_string()),
-                "src.opensuse.org".to_string(),
-            ),
-            (
-                (ForgeKind::Gitea, "gitea".to_string()),
-                "gitea.example.com".to_string(),
-            ),
-        ]);
-        let configured: HashSet<(ForgeKind, String)> =
-            HashSet::from([(ForgeKind::Gitea, "gitea.example.com".to_string())]);
-        let set = ["GEECTL_GITEA_TOKEN_DEFAULT", "GEECTL_GITEA_TOKEN"];
-        let is_set = |name: &str| set.contains(&name);
-        let report = ingest_poll_items_with_vars(
-            &mut review,
-            &[configured_host, synthesized_host, alias_labeled],
-            &labels,
-            &hosts,
-            &Config::default(),
-            &[],
-            &live(),
-            &configured,
-            &is_set,
-        )
-        .unwrap();
-        assert_eq!(report.upserted, 3);
-        assert_eq!(
-            review
-                .record("default", "gitea:openSUSE/foo#7")
-                .unwrap()
-                .credential_ref,
-            "gitea:default:GEECTL_GITEA_TOKEN_DEFAULT"
-        );
         assert_eq!(
             review
                 .record("default", "gitea:openSUSE/foo#8")
                 .unwrap()
                 .credential_ref,
-            "gitea:default:GEECTL_GITEA_TOKEN"
-        );
-        assert_eq!(
-            review
-                .record("default", "gitea:openSUSE/foo#9")
-                .unwrap()
-                .credential_ref,
             "gitea:default:GEECTL_GITEA_TOKEN_DEFAULT"
         );
     }
 
     #[test]
-    fn ingest_poll_items_with_vars_resolves_shared_alias_label_per_forge() {
-        // The cross-forge case: `[instances]`
-        // configures `default` for OBS and for Gitea at different
-        // URLs, and both items arrive under the shared alias label.
-        // A single forge-agnostic label map would resolve `default`
-        // to one host for both forges, so the second forge's item
-        // would check the wrong (forge, host) pair and miss its
-        // `..._DEFAULT` variables. The ingest keys the label map
-        // per (forge, label), so each item resolves to the host on
-        // its own forge — the same resolution `client_for` applies
-        // per forge.
+    fn ingest_poll_items_resolves_shared_alias_label_per_forge() {
+        // Both items arrive under the shared alias label
+        // `default`; the label map resolves per forge, so each
+        // item reads the descriptor of the host on its own
+        // forge.
         let dir = crate::test_support::test_tempdir().unwrap();
         let mut queue = tmp_queue(dir.path());
         let mut review = ReviewQueue::new(&mut queue);
@@ -6809,12 +6708,25 @@ mod tests {
                 "gitea.example.com".to_string(),
             ),
         ]);
-        let configured: HashSet<(ForgeKind, String)> = HashSet::from([
-            (ForgeKind::Obs, "api.opensuse.org".to_string()),
-            (ForgeKind::Gitea, "gitea.example.com".to_string()),
+        let descriptors = HashMap::from([
+            (
+                (ForgeKind::Obs, "api.opensuse.org".to_string()),
+                test_descriptor(
+                    geectl::auth::CredentialForm::ObsBearer,
+                    "GEECTL_OBS_APIKEY_DEFAULT",
+                    geectl::auth::CredentialScope::Alias("default".to_string()),
+                ),
+            ),
+            (
+                (ForgeKind::Gitea, "gitea.example.com".to_string()),
+                test_descriptor(
+                    geectl::auth::CredentialForm::GiteaBearer,
+                    "GEECTL_GITEA_TOKEN_DEFAULT",
+                    geectl::auth::CredentialScope::Alias("default".to_string()),
+                ),
+            ),
         ]);
-        let set = ["GEECTL_OBS_APIKEY_DEFAULT", "GEECTL_GITEA_TOKEN_DEFAULT"];
-        let is_set = |name: &str| set.contains(&name);
+        let is_set = |_: &str| false;
         let report = ingest_poll_items_with_vars(
             &mut review,
             &[obs, gitea],
@@ -6823,7 +6735,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &configured,
+            &descriptors,
             &is_set,
         )
         .unwrap();
@@ -6891,7 +6803,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
             &is_set,
         )
         .unwrap();
@@ -6938,7 +6850,7 @@ mod tests {
             &Config::default(),
             &complete,
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert_eq!(report.upserted, 2);
@@ -6953,7 +6865,7 @@ mod tests {
             &Config::default(),
             &complete,
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert_eq!(report.marked_terminal, 2);
@@ -6995,7 +6907,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert_eq!(report.upserted, 2);
@@ -7007,7 +6919,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert_eq!(report.marked_terminal, 0);
@@ -7028,7 +6940,7 @@ mod tests {
             &Config::default(),
             &complete,
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert_eq!(report.marked_terminal, 1);
@@ -7062,7 +6974,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert_eq!(report.upserted, 1);
@@ -7075,7 +6987,7 @@ mod tests {
             &Config::default(),
             &complete,
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert_eq!(report.marked_terminal, 1);
@@ -7105,7 +7017,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert_eq!(report.upserted, 1);
@@ -7117,7 +7029,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert_eq!(report.marked_terminal, 0);
@@ -7147,7 +7059,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert_eq!(report.upserted, 1);
@@ -7161,7 +7073,7 @@ mod tests {
             &config,
             &complete,
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert_eq!(report.skipped_out_of_scope, 1);
@@ -7198,7 +7110,7 @@ mod tests {
             &Config::default(),
             &complete,
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert_eq!(report.upserted, 1);
@@ -7217,7 +7129,7 @@ mod tests {
             &Config::default(),
             &complete,
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert_eq!(report.upserted, 1);
@@ -7260,7 +7172,7 @@ mod tests {
             &Config::default(),
             &complete,
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert_eq!(report.upserted, 1);
@@ -7277,7 +7189,7 @@ mod tests {
             &config,
             &complete,
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert_eq!(report.upserted, 0);
@@ -7333,7 +7245,7 @@ mod tests {
             &Config::default(),
             &complete,
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert_eq!(report.upserted, 1);
@@ -7352,7 +7264,7 @@ mod tests {
             &config,
             &complete,
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert_eq!(report.skipped_out_of_scope, 1);
@@ -7377,7 +7289,7 @@ mod tests {
             &Config::default(),
             &complete,
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert_eq!(report.marked_terminal, 1);
@@ -7401,7 +7313,7 @@ mod tests {
             &Config::default(),
             &complete,
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert_eq!(report.updated, 1);
@@ -7440,7 +7352,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert_eq!(report.upserted, 2);
@@ -7469,7 +7381,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert_eq!(report.upserted, 0);
@@ -7503,7 +7415,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert_eq!(report.upserted, 1);
@@ -7540,7 +7452,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert_eq!(report.upserted, 2);
@@ -7570,7 +7482,7 @@ mod tests {
             &Config::default(),
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert_eq!(report.upserted, 0);
@@ -7975,7 +7887,7 @@ mod tests {
             &config,
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert_eq!(report.upserted, 1);
@@ -8016,7 +7928,7 @@ mod tests {
             &config,
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert_eq!(report.upserted, 1);
@@ -8060,7 +7972,7 @@ mod tests {
             &config,
             &[],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert_eq!(report.upserted, 1);
@@ -8086,7 +7998,7 @@ mod tests {
             &config,
             &[(ForgeKind::Redmine, "redmine".to_string())],
             &live(),
-            &HashSet::new(),
+            &HashMap::new(),
         )
         .unwrap();
         assert_eq!(report.marked_terminal, 1);
