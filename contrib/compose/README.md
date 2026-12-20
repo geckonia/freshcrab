@@ -87,7 +87,10 @@ atomically (guard lock beside it), so the override persists in
 that host file across restarts. The directory and file must be
 owned by the uid the container runs as — rootless podman maps
 that to the operator, a rootful docker daemon needs root
-ownership — because the replacement refuses an owner change.
+ownership — because the replacement refuses an owner change
+and `cap_drop: ALL` (below) leaves uid 0 no DAC override to
+write through foreign ownership. An ACL is not a substitute
+here: the replacement refuses extended ACLs on the file.
 Everything else config-shaped (the review ruleset, `geectl/`,
 the bugwarden policy) stays read-only.
 
@@ -223,12 +226,54 @@ modifies the existing entry to this type, so the pair is safe
 to re-run and the recorded entry always matches. Skip this on
 a host without SELinux.
 
-The daemon, the UI and caddy run as uid 0: a rootful docker
-daemon's root reads the operator's `0600` files, and rootless
-podman maps container root to the operator, so the core secret
-files stay operator-owned at `0600` either way. Bugwarden and
-ruprogress-mcp run as uid 65532 (their images' `nonroot` user),
-so their two secret files need one extra step, per runtime:
+The daemon, the UI and caddy run as uid 0, and every service
+drops all capabilities (`cap_drop: ALL` in `compose.yaml`).
+Rootless podman maps container root to the operator, so the
+core secret files stay operator-owned at `0600` and readable.
+Rootful docker maps container root to host root, but with no
+capabilities uid 0 has no DAC override: ordinary file
+permissions bind it exactly as any other uid, and an
+operator-owned `0600` secret is unreadable to it. Grant uid 0
+read with an ACL, keeping operator ownership and edit access
+(no sudo needed):
+
+```sh
+setfacl -m u:0:r-- secrets/obs_password.txt
+setfacl -m u:0:r-- secrets/gitea_token.txt
+setfacl -m u:0:r-- secrets/api_token.txt
+setfacl -m u:0:r-- secrets/ui_password_hash.txt
+# plus secrets/obs_apikey.txt / secrets/obs_ssh_key when the
+# API-key / SSH-key form is the one in use
+```
+
+(`sudo chown 0:0` at mode `0600` works too, at the rotation
+cost of the podman form below.) On rotation, `chmod 600` the
+recreated file before reapplying the ACL, and never after —
+that rewrites the ACL mask and silently revokes the grant. A
+docker daemon with user-namespace remapping (or rootless
+docker) maps uid 0 to a host subuid instead of host root;
+there the ACL must name the mapped host uid, and the probe
+below is what tells you it is right.
+
+The same rule covers every other host file a uid-0 service
+reads through a bind mount under rootful docker: the
+`geectl/` directory must stay traversable and
+`geectl/config.toml` readable by uid 0 (the `0755`/`0644`
+they are created with, or ACLs `u:0:--x` on the directory
+and `u:0:r--` on the file — neither holds a secret, so do
+not tighten them to `0700`/`0600`), and the `Caddyfile` and
+`review_ruleset.json` stay world-readable (`0644`, as
+shipped) or take the same `u:0:r--` ACL. Named volumes need
+no step for the core services: rootful docker creates them
+root-owned and rootless podman operator-mapped, writable by
+uid 0 either way. The env files (`.env`, `daemon.env`,
+`bugwarden.env`) are read by compose on the host and never
+by a container, so operator ownership at `0600` is right
+under both runtimes with no ACL.
+
+Bugwarden and ruprogress-mcp run as uid 65532 (their images'
+`nonroot` user), so their two secret files need one extra
+step, per runtime:
 
 Rootless podman maps container uid 65532 to a host subuid, not
 to host uid 65532. Hand the files to that mapping with
@@ -266,32 +311,55 @@ uid 65532 to a host subuid like rootless podman does; there the
 ACL must name the mapped host uid instead of 65532, and the
 probe below is what tells you it is right.
 
-Verify readability as the service uid before the first start.
-The probe bind-mounts the file with no relabel option, exactly
-like the secret mount, so it catches ownership, ACL and label
-mistakes; it opens the file and reads one byte to
-/dev/null, so it never prints a value. The open matters:
-`test -r` checks mode bits only and would report an
-ACL-granted file unreadable:
+Verify readability as the service uid, under the service's
+capability set, before the first start. The probe drops all
+capabilities and sets `no-new-privileges` exactly as
+`compose.yaml` does — without `--cap-drop ALL` a rootful
+docker probe runs with DAC override and reports an
+operator-owned `0600` core secret readable that the service
+itself cannot open. Secret probes bind-mount with no relabel
+option, exactly like the secret mount, so they catch
+ownership, ACL and label mistakes; the plain bind-mount
+probes carry `:z` like their compose mounts. Each probe
+opens the file and reads one byte to /dev/null, so it never
+prints a value. The open matters: `test -r` checks mode
+bits only and would report an ACL-granted file unreadable:
 
 ```sh
-# uid-65532 profiles (podman shown; docker takes the same flags):
-podman run --rm --network none --user 65532:65532 \
+# Core secret files, as the uid-0 daemon/UI read them
+# (podman shown; docker takes the same flags). Add
+# obs_apikey / obs_ssh_key when that form is in use:
+for f in obs_password gitea_token api_token ui_password_hash; do
+  podman run --rm --network none --cap-drop ALL \
+    --security-opt no-new-privileges:true \
+    -v "$PWD/secrets/$f.txt:/run/secrets/$f:ro" \
+    docker.io/library/alpine:3.22 head -c 1 "/run/secrets/$f" >/dev/null \
+    || echo "unreadable as uid 0 with cap_drop ALL: secrets/$f.txt"
+done
+# uid-65532 profiles, only the ones enabled:
+podman run --rm --network none --cap-drop ALL \
+  --security-opt no-new-privileges:true --user 65532:65532 \
   -v "$PWD/secrets/redmine_api_key.txt:/run/secrets/redmine_api_key:ro" \
   docker.io/library/alpine:3.22 head -c 1 /run/secrets/redmine_api_key >/dev/null
-podman run --rm --network none --user 65532:65532 \
+podman run --rm --network none --cap-drop ALL \
+  --security-opt no-new-privileges:true --user 65532:65532 \
   -v "$PWD/secrets/bugzilla_api_key.txt:/run/secrets/bugzilla_api_key:ro" \
   docker.io/library/alpine:3.22 head -c 1 /run/secrets/bugzilla_api_key >/dev/null
-# Core files, as the uid-0 daemon/UI read them (catches the label):
-podman run --rm --network none \
-  -v "$PWD/secrets/obs_password.txt:/run/secrets/obs_password:ro" \
-  docker.io/library/alpine:3.22 head -c 1 /run/secrets/obs_password >/dev/null
+# The uid-0 bind mounts (geectl only when config.toml exists;
+# Caddyfile only with the caddy profile):
+podman run --rm --network none --cap-drop ALL \
+  --security-opt no-new-privileges:true \
+  -v "$PWD/geectl:/etc/freshcrab/geectl:ro,z" \
+  docker.io/library/alpine:3.22 head -c 1 /etc/freshcrab/geectl/config.toml >/dev/null
+podman run --rm --network none --cap-drop ALL \
+  --security-opt no-new-privileges:true \
+  -v "$PWD/Caddyfile:/etc/caddy/Caddyfile:ro,z" \
+  docker.io/library/alpine:3.22 head -c 1 /etc/caddy/Caddyfile >/dev/null
 ```
 
 A silent exit 0 is readable; the open failing is the same
 permission error the service would hit at startup, found
-before it. Repeat the core probe for each core secret file
-created.
+before it.
 
 The two uid-65532 named volumes — bugwarden's audit volume and
 the ruprogress attachment store — must be writable by uid
@@ -386,8 +454,10 @@ podman compose --profile core --profile caddy up -d
 ```
 
 Caddy terminates TLS with an automatically obtained certificate
-and proxies to the UI, overwriting `X-Forwarded-Proto` so the
-session cookie gets its `Secure` flag. Sign-in still applies;
+and proxies to the UI, overwriting `X-Forwarded-Proto: https`
+so the session cookie gets its `Secure` flag and the browser
+`Origin` scheme pin admits the `https` origin (a plain-HTTP
+page on the same host refuses). Sign-in still applies;
 TLS protects the password and cookie in transit, it does not
 replace authentication. The loopback UI port stays published
 for local access; remove it in an override file if the proxy

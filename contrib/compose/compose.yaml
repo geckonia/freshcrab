@@ -30,13 +30,16 @@
 # included: it is not secret and has no `_FILE` reader, so it is
 # the plain GEECTL_OBS_USERNAME in ./daemon.env. A file secret is
 # a bind mount of the host file as-is: uid/gid/mode on the mount
-# are ignored outside Swarm, so readability is host ownership
-# (the bugwarden and ruprogress-mcp images run as uid 65532) plus,
-# on an SELinux-enforcing host, a container_file_t label — secret
-# mounts carry no relabel option. README.md in this directory has
-# the per-runtime ownership/ACL setup and the readability probe,
-# and the full setup, migration, upgrade, backup and restore
-# steps.
+# are ignored outside Swarm, so readability is host ownership or
+# an ACL for the service uid — bugwarden and ruprogress-mcp run
+# as uid 65532, and the uid-0 core services drop all
+# capabilities below, so under rootful docker they have no DAC
+# override over an operator-owned 0600 file either. On an
+# SELinux-enforcing host a container_file_t label is needed too;
+# secret mounts carry no relabel option. README.md in this
+# directory has the per-runtime ownership/ACL setup and the
+# readability probe under the actual capability set, and the
+# full setup, migration, upgrade, backup and restore steps.
 #
 # Image tags are pinned in .env (copy .env.example); there is no
 # `latest` anywhere in this file. Only the core pin is required
@@ -51,6 +54,10 @@ name: freshcrab
 x-freshcrab-image: &freshcrab-image
   image: ghcr.io/geckonia/freshcrab:${FRESHCRAB_VERSION:?set FRESHCRAB_VERSION in .env (see .env.example)}
 
+# cap_drop: ALL is load-bearing for file permissions, not only
+# hardening: uid 0 without DAC_OVERRIDE is bound by ordinary
+# ownership/mode/ACL on every bind-mounted file, core secrets
+# included (README.md, secret ownership).
 x-hardening: &hardening
   read_only: true
   cap_drop:
@@ -125,7 +132,10 @@ services:
       # because the replacement refuses an owner change.
       - ./config:/etc/freshcrab/config:z
       # Optional geectl instance aliases (geectl/config.toml);
-      # create the directory even when unused.
+      # create the directory even when unused. Keep the
+      # directory traversable and the file readable by uid 0
+      # (0755/0644, or the ACLs README.md names under rootful
+      # docker): cap_drop: ALL leaves no DAC override.
       - ./geectl:/etc/freshcrab/geectl:ro,z
       # The ruleset ships in the repo, not the image. The path is
       # relative to this directory; copy the file beside
@@ -136,8 +146,10 @@ services:
       # GEECTL_OBS_SSH_KEY below. The key file must exist first;
       # a missing bind source is created as a directory by docker
       # and refused outright by podman. The :z relabels it for
-      # SELinux like every other bind mount here; the daemon runs
-      # as uid 0, so operator ownership at mode 0600 is readable.
+      # SELinux like every other bind mount here. Readability is
+      # the core-secret rule (README.md): rootless podman maps
+      # uid 0 to the operator, rootful docker needs the u:0 ACL
+      # because cap_drop: ALL removes DAC override.
       # - ./secrets/obs_ssh_key:/run/secrets/obs_ssh_key:ro,z
     tmpfs:
       - /tmp
