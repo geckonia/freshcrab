@@ -66,15 +66,22 @@ def run(tmp, workflow=WORKFLOW, dockerfile=DOCKERFILE):
 
 
 def expect(name, result, code, needle=None):
+    # A negative fixture asserts its diagnostic, not a bare path
+    # substring: a required path (Dockerfile) or the workflow
+    # filename also occurs in other failures' messages (and in
+    # the error path itself), so neither proves this failure.
+    # needle may be a tuple; every part must appear.
     if result.returncode != code:
         print(f"{name}: expected exit {code}, got {result.returncode}\n"
               f"stdout: {result.stdout}\nstderr: {result.stderr}",
               file=sys.stderr)
         sys.exit(1)
-    if needle and needle not in result.stderr:
-        print(f"{name}: stderr lacks {needle!r}:\n{result.stderr}",
-              file=sys.stderr)
-        sys.exit(1)
+    needles = (needle,) if isinstance(needle, str) else needle or ()
+    for part in needles:
+        if part not in result.stderr:
+            print(f"{name}: stderr lacks {part!r}:\n{result.stderr}",
+                  file=sys.stderr)
+            sys.exit(1)
 
 
 def main():
@@ -83,23 +90,25 @@ def main():
         # --from copy is not a build-context input.
         expect("aligned", run(tmp), 0)
         # An input in only one list is the drift this check exists
-        # for: the other event would skip the image build.
-        expect("gate-only entry", run(
+        # for: the other event would skip the image build. The
+        # drifted path is not independently required, so only the
+        # parity diagnostic can fail these fixtures.
+        expect("pull_request-only entry", run(
             tmp, workflow=WORKFLOW.replace(
                 "              - 'worker/brief.md'\n", "")),
-            1, "worker/brief.md")
-        expect("trigger-only entry", run(
+            1, "only in pull_request: ['worker/brief.md']")
+        expect("image-filter-only entry", run(
             tmp, workflow=WORKFLOW.replace(
-                "    paths:\n      - Dockerfile\n",
-                "    paths:\n", 1)),
-            1, "Dockerfile")
+                "      - 'worker/brief.md'\n", "", 1)),
+            1, "only in image filter: ['worker/brief.md']")
         # A Dockerfile COPY source outside both lists (the
         # muse-ocr template omission) fails even when the two
         # lists agree with each other.
         expect("uncovered copy source", run(
             tmp, dockerfile=DOCKERFILE +
             "COPY worker/other.md ./worker/other.md\n"),
-            1, "worker/other.md")
+            1, ("COPY/ADD sources not covered by the image path "
+                "lists", "['worker/other.md']"))
         # Dropping the workflow itself from both lists fails: a
         # build-job change must retrigger the build.
         expect("workflow not listed", run(
@@ -110,33 +119,68 @@ def main():
                 "              - 'worker/brief.md'\n"
                 "              - '.github/workflows/docker-image.yml'\n",
                 "              - 'worker/brief.md'\n", 1)),
-            1, "docker-image.yml")
+            1, ": .github/workflows/docker-image.yml missing from "
+               "the image path lists")
         # ADD is a build-context input like COPY.
         expect("uncovered add source", run(
             tmp, dockerfile=DOCKERFILE + "ADD worker/other.tar /opt/\n"),
-            1, "worker/other.tar")
+            1, ("COPY/ADD sources not covered by the image path "
+                "lists", "['worker/other.tar']"))
         # Negation and single-star patterns match differently in
         # the trigger and the filter; they fail closed.
         expect("negation pattern", run(
             tmp, workflow=WORKFLOW.replace(
                 "'crates/**'", "'!crates/**'")),
-            1, "cannot evaluate")
+            1, ("image path patterns this check cannot evaluate",
+                "['!crates/**']"))
         expect("single-star pattern", run(
             tmp, workflow=WORKFLOW.replace(
                 "'crates/**'", "'crates/*'")),
-            1, "cannot evaluate")
-        # A blank line inside both lists must not hide tail drift.
+            1, ("image path patterns this check cannot evaluate",
+                "['crates/*']"))
+        # A blank line inside a list must not hide the entries
+        # after it: the tail entry still counts for parity.
         expect("blank line tail drift", run(
             tmp, workflow=WORKFLOW.replace(
                 "      - 'worker/brief.md'\n",
-                "      - 'worker/brief.md'\n\n", 1).replace(
-                "              - '.github/workflows/docker-image.yml'\n",
-                "", 1)),
-            1, "docker-image.yml")
-        # A second paths header shadows the trigger list.
+                "\n      - 'worker/brief.md'\n", 1).replace(
+                "              - 'worker/brief.md'\n", "", 1)),
+            1, "only in pull_request: ['worker/brief.md']")
+        # Missing, duplicate and empty headers are distinct
+        # failures with distinct diagnostics, for both lists.
+        expect("missing paths header", run(
+            tmp, workflow=WORKFLOW.replace("    paths:\n", "", 1)),
+            1, "no pull_request paths list found")
         expect("duplicate paths header", run(
             tmp, workflow="    paths:\n      - README.md\n" + WORKFLOW),
-            1, "paths list")
+            1, "duplicate pull_request paths list header")
+        expect("empty paths list", run(
+            tmp, workflow="on:\n  pull_request:\n    paths:\n"
+            "jobs:\n" + WORKFLOW.split("jobs:\n", 1)[1]),
+            1, "pull_request paths list is empty")
+        expect("duplicate image header", run(
+            tmp, workflow=WORKFLOW +
+            "            image:\n              - 'README.md'\n"),
+            1, "duplicate paths-filter image list header")
+        expect("empty image list", run(
+            tmp, workflow=WORKFLOW.split("            image:\n")[0] +
+            "            image:\n"),
+            1, "paths-filter image list is empty")
+        # A duplicated entry inside one list is its own failure,
+        # reported before parity compares the lists.
+        expect("duplicate trigger entry", run(
+            tmp, workflow=WORKFLOW.replace(
+                "      - Cargo.toml\n",
+                "      - Cargo.toml\n      - Cargo.toml\n", 1)),
+            1, "duplicate entries in an image path list")
+        # Parity compares sets, so a duplicated gate entry is
+        # invisible to it; the duplicate check must catch it too.
+        expect("duplicate gate entry", run(
+            tmp, workflow=WORKFLOW.replace(
+                "              - 'Cargo.toml'\n",
+                "              - 'Cargo.toml'\n"
+                "              - 'Cargo.toml'\n", 1)),
+            1, "duplicate entries in an image path list")
         # Trailing comments are YAML-valid and pass.
         expect("trailing comments", run(
             tmp, workflow=WORKFLOW.replace(
@@ -149,12 +193,26 @@ def main():
             tmp, workflow=WORKFLOW.replace(
                 "      - .dockerignore\n", "", 1).replace(
                 "              - '.dockerignore'\n", "", 1)),
-            1, ".dockerignore")
+            1, ": .dockerignore missing from the image path lists")
+        # The other required entries fail the same isolated way
+        # when dropped from both lists.
+        expect("dockerfile not listed", run(
+            tmp, workflow=WORKFLOW.replace(
+                "      - Dockerfile\n", "", 1).replace(
+                "              - 'Dockerfile'\n", "", 1)),
+            1, ": Dockerfile missing from the image path lists")
+        expect("dockerfile dockerignore not listed", run(
+            tmp, workflow=WORKFLOW.replace(
+                "      - Dockerfile.dockerignore\n", "", 1).replace(
+                "              - 'Dockerfile.dockerignore'\n", "", 1)),
+            1, ": Dockerfile.dockerignore missing from the image "
+               "path lists")
         # An exact directory pattern matches no file under it in
         # either list, so it does not cover a directory COPY.
         expect("exact directory pattern", run(
             tmp, workflow=WORKFLOW.replace("'crates/**'", "crates")),
-            1, "crates")
+            1, ("COPY/ADD sources not covered by the image path "
+                "lists", "['crates']"))
         # Glob shapes the trigger and the filter read differently
         # fail closed.
         for name, pattern in [("question glob", "worker/brief.m?"),
@@ -162,7 +220,8 @@ def main():
             expect(name, run(
                 tmp, workflow=WORKFLOW.replace(
                     "'worker/brief.md'", f"'{pattern}'")),
-                1, "cannot evaluate")
+                1, ("image path patterns this check cannot "
+                    "evaluate", f"['{pattern}']"))
         # A trailing comment after a quoted item is YAML-valid.
         expect("quoted trailing comment", run(
             tmp, workflow=WORKFLOW.replace(
@@ -179,19 +238,22 @@ def main():
         expect("dot-dot copy source", run(
             tmp, dockerfile=DOCKERFILE +
             "COPY crates/../worker/other.md ./other.md\n"),
-            1, "cannot evaluate")
+            1, ("COPY/ADD sources this check cannot evaluate",
+                "['crates/../worker/other.md']"))
         expect("dot-dot pattern", run(
             tmp, workflow=WORKFLOW.replace(
                 "'crates/**'", "'crates/../worker/**'")),
-            1, "cannot evaluate")
+            1, ("image path patterns this check cannot evaluate",
+                "['crates/../worker/**']"))
         expect("variable copy source", run(
             tmp, dockerfile=DOCKERFILE +
             "COPY crates/${SUB}/other.md ./other.md\n"),
-            1, "cannot evaluate")
+            1, ("COPY/ADD sources this check cannot evaluate",
+                "['crates/${SUB}/other.md']"))
         # A missing gate list is drift, not an empty list.
         expect("no gate list", run(
             tmp, workflow=WORKFLOW.split("jobs:")[0]),
-            1, "image list")
+            1, "no paths-filter image list found")
     print("check-image-paths tests passed")
 
 

@@ -32,19 +32,23 @@ def unquote(value):
 
 
 def list_after(lines, header):
-    """Return the `- item` list under the one line matching header.
+    """Return (items, problem) for the `- item` list under header.
 
     Exactly one header must match: a second one would shadow or
     split the list this check exists to compare. Blank and
     comment lines inside the list are skipped; the list ends at
-    the first other line. Returns None when the header is absent,
-    duplicated, or its list is empty: a missing list is drift,
-    not an empty one.
+    the first other line. On failure items is None and problem
+    names the shape -- "missing", "duplicate", or "empty" -- so
+    the diagnostic distinguishes a header that is absent from
+    one that is shadowed or carries no entries: each is drift,
+    but they are fixed differently.
     """
     headers = [index for index, line in enumerate(lines)
                if re.match(header, line)]
-    if len(headers) != 1:
-        return None
+    if not headers:
+        return None, "missing"
+    if len(headers) > 1:
+        return None, "duplicate"
     items = []
     indent = None
     for following in lines[headers[0] + 1:]:
@@ -56,7 +60,9 @@ def list_after(lines, header):
             items.append(unquote(strip_comment(match.group(2))))
             continue
         break
-    return items or None
+    if not items:
+        return None, "empty"
+    return items, None
 
 
 def strip_comment(value):
@@ -149,12 +155,20 @@ def main():
         return fail(f"could not read input: {error}")
 
     lines = workflow.splitlines()
-    trigger = list_after(lines, r"^    paths:\s*(#.*)?$")
-    gate = list_after(lines, r"^            image:\s*(#.*)?$")
+    trigger, problem = list_after(lines, r"^    paths:\s*(#.*)?$")
     if trigger is None:
-        return fail(f"{workflow_path}: no pull_request paths list found")
+        return fail(f"{workflow_path}: " + {
+            "missing": "no pull_request paths list found",
+            "duplicate": "duplicate pull_request paths list header",
+            "empty": "pull_request paths list is empty",
+        }[problem])
+    gate, problem = list_after(lines, r"^            image:\s*(#.*)?$")
     if gate is None:
-        return fail(f"{workflow_path}: no paths-filter image list found")
+        return fail(f"{workflow_path}: " + {
+            "missing": "no paths-filter image list found",
+            "duplicate": "duplicate paths-filter image list header",
+            "empty": "paths-filter image list is empty",
+        }[problem])
     if len(trigger) != len(set(trigger)) or len(gate) != len(set(gate)):
         return fail(f"{workflow_path}: duplicate entries in an image "
                     "path list")
