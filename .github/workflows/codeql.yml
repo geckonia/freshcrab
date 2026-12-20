@@ -1,14 +1,15 @@
 # CodeQL code scanning.
 #
-# Runs on every PR, on push to main, and weekly. Findings appear in the
-# repo's Security tab, and the workflow fails the PR when it finds
-# issues (default behaviour — not suppressed).
+# Runs on every PR, on push to main, and weekly. Findings appear
+# in the Security tab and fail the PR through the CodeQL check.
+# The rust scan skips a documentation-only PR behind its gate
+# job, which carries the required check name; a mixed or
+# unclassified diff scans. The actions scan runs on every
+# event, so code scanning still reports on a documentation-only
+# PR. Push and weekly runs scan both languages.
 #
-# Rust and GitHub Actions are both analysed. CodeQL does not
-# support `autobuild` for Rust, so both languages are extracted
-# without a build (`build-mode: none`). The shared codeql action
-# runs the `security-and-quality` query suite; no rule is disabled
-# or weakened.
+# Shared shape: geckonia/shared-ci-actions templates/codeql.yml.
+# The query suite is unchanged by this adoption.
 
 name: CodeQL
 
@@ -17,41 +18,93 @@ on:
   push:
     branches: [main]
   schedule:
-    # Weekly, Mondays 05:00 UTC.
     - cron: "0 5 * * 1"
 
 permissions:
   contents: read
 
-# A newer run cancels the previous run of the same workflow on the
-# same ref, but only for pull requests.
+# A newer PR run cancels the superseded run on the same ref.
+# Push and scheduled runs get a per-run group, so they never
+# cancel or queue behind another run.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: >-
+    ${{ github.workflow }}-${{ github.ref }}-${{
+    github.event_name == 'pull_request' && 'pr' || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  analyze:
-    name: Analyze
+  changes:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: filter
+        uses: geckonia/shared-ci-actions/paths-filter@f1d7e4f87a1317df5e3b0c37891723f3b2bb1f8f # v3.0.0
+
+  scan-rust:
+    name: CodeQL scan (rust, none)
+    needs: changes
+    if: >-
+      !cancelled() && (github.event_name != 'pull_request' ||
+      needs.changes.outputs.code != 'false')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       security-events: write
       contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - language: rust
-            build-mode: none
-          - language: actions
-            build-mode: none
     steps:
-      # Pinned to the v4 tag's commit so the actions stay fixed;
-      # Dependabot tracks SHA pins and proposes updates.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: geckonia/shared-ci-actions/codeql@e2db4ab61373c63756fc66fa072197470f514301 # v2.0.0
+      - uses: geckonia/shared-ci-actions/codeql@f1d7e4f87a1317df5e3b0c37891723f3b2bb1f8f # v3.0.0
         with:
-          language: ${{ matrix.language }}
-          build-mode: ${{ matrix.build-mode }}
+          language: rust
+          build-mode: none
+          queries: security-and-quality
+
+  scan-actions:
+    name: CodeQL scan (actions, none)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      security-events: write
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: geckonia/shared-ci-actions/codeql@f1d7e4f87a1317df5e3b0c37891723f3b2bb1f8f # v3.0.0
+        with:
+          language: actions
+          build-mode: none
+          queries: security-and-quality
+
+  # The required status checks. A skipped scan passes its gate;
+  # a failed or cancelled scan fails it.
+  gate-rust:
+    name: Analyze (rust, none)
+    needs: scan-rust
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: geckonia/shared-ci-actions/gate@f1d7e4f87a1317df5e3b0c37891723f3b2bb1f8f # v3.0.0
+        with:
+          results: ${{ needs.scan-rust.result }}
+
+  gate-actions:
+    name: Analyze (actions, none)
+    needs: scan-actions
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: geckonia/shared-ci-actions/gate@f1d7e4f87a1317df5e3b0c37891723f3b2bb1f8f # v3.0.0
+        with:
+          results: ${{ needs.scan-actions.result }}
