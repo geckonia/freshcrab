@@ -441,6 +441,19 @@ impl Bucket {
     }
 }
 
+/// The bucket key for a peer: an IPv4-mapped IPv6 address
+/// (`::ffff:192.0.2.1`, the form a dual-stack bind reports
+/// for an IPv4 peer) canonicalizes to the IPv4 address, so
+/// one client never holds two rate-limit or session buckets
+/// by arriving in the other form. Every peer-keyed bucket
+/// reads the peer through here.
+pub fn canonical_peer_ip(peer: Option<SocketAddr>) -> Option<IpAddr> {
+    peer.map(|addr| match addr.ip() {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        ip => ip,
+    })
+}
+
 /// Per-IP plus global login failure limiting. The peer is
 /// the socket peer; no forwarded-for header is trusted, so
 /// behind a same-host proxy every client shares the proxy's
@@ -461,8 +474,8 @@ struct RateLimiter {
 
 impl RateLimiter {
     fn locked_for(&self, peer: Option<SocketAddr>, now: Instant) -> Option<Duration> {
-        let per_ip = peer
-            .and_then(|addr| self.per_ip.get(&addr.ip()))
+        let per_ip = canonical_peer_ip(peer)
+            .and_then(|ip| self.per_ip.get(&ip))
             .and_then(|bucket| bucket.locked_for(now));
         [per_ip, self.global.locked_for(now)]
             .into_iter()
@@ -473,8 +486,8 @@ impl RateLimiter {
     fn record_failure(&mut self, peer: Option<SocketAddr>, now: Instant) {
         self.global
             .record_failure(now, GLOBAL_THRESHOLD, Duration::from_secs(5 * 60));
-        if let Some(addr) = peer {
-            if !self.per_ip.contains_key(&addr.ip()) && self.per_ip.len() >= MAX_RATE_ENTRIES {
+        if let Some(ip) = canonical_peer_ip(peer) {
+            if !self.per_ip.contains_key(&ip) && self.per_ip.len() >= MAX_RATE_ENTRIES {
                 // Evict the least recently failing entry; the
                 // global bucket still bounds total guessing.
                 if let Some(oldest) = self
@@ -486,7 +499,7 @@ impl RateLimiter {
                     self.per_ip.remove(&oldest);
                 }
             }
-            self.per_ip.entry(addr.ip()).or_default().record_failure(
+            self.per_ip.entry(ip).or_default().record_failure(
                 now,
                 PER_IP_THRESHOLD,
                 Duration::from_secs(60),
@@ -495,8 +508,8 @@ impl RateLimiter {
     }
 
     fn record_success(&mut self, peer: Option<SocketAddr>) {
-        if let Some(addr) = peer
-            && let Some(bucket) = self.per_ip.get_mut(&addr.ip())
+        if let Some(ip) = canonical_peer_ip(peer)
+            && let Some(bucket) = self.per_ip.get_mut(&ip)
         {
             bucket.record_success();
         }
@@ -585,7 +598,7 @@ impl AuthState {
         now: Instant,
     ) -> Result<(String, String), String> {
         self.sessions.retain(|_, session| session.expires > now);
-        let peer_ip = peer.map(|addr| addr.ip());
+        let peer_ip = canonical_peer_ip(peer);
         while self
             .sessions
             .values()
@@ -954,6 +967,67 @@ mod tests {
                 .is_some()
         );
         assert!(state.session_csrf(&other, now).is_some());
+    }
+
+    #[test]
+    fn ipv4_mapped_peers_share_the_ipv4_buckets() {
+        // A dual-stack bind reports an IPv4 peer in mapped
+        // form (`::ffff:192.0.2.1`); the same client must not
+        // get a second rate-limit or session bucket by
+        // arriving in the other form.
+        let mapped: Option<SocketAddr> = Some("[::ffff:192.0.2.1]:12345".parse().unwrap());
+        let plain = peer("192.0.2.1");
+        let now = Instant::now();
+        let mut state = AuthState::new(test_auth());
+        for index in 0..PER_IP_THRESHOLD {
+            let from = if index % 2 == 0 { mapped } else { plain };
+            assert_eq!(
+                state.verify("operator", b"wrong password here", from, now),
+                Err(VerifyError::Invalid)
+            );
+        }
+        for from in [mapped, plain] {
+            assert!(
+                matches!(
+                    state.verify("operator", b"correct horse battery", from, now),
+                    Err(VerifyError::Locked(_))
+                ),
+                "mapped and plain forms do not share the lockout: {from:?}"
+            );
+        }
+        // A success in one form clears the shared bucket: a
+        // fresh failure in the other form counts from zero.
+        let later = now + Duration::from_secs(61);
+        assert!(
+            state
+                .verify("operator", b"correct horse battery", mapped, later)
+                .is_ok()
+        );
+        for _ in 0..PER_IP_THRESHOLD - 1 {
+            assert_eq!(
+                state.verify("operator", b"wrong password here", plain, later),
+                Err(VerifyError::Invalid)
+            );
+        }
+        assert!(
+            state
+                .verify("operator", b"correct horse battery", plain, later)
+                .is_ok()
+        );
+        // Sessions: the per-peer cap counts both forms as
+        // one peer, evicting the oldest across forms.
+        let mut state = AuthState::new(test_auth());
+        let mut ids = Vec::new();
+        for index in 0..=MAX_SESSIONS_PER_PEER {
+            let from = if index % 2 == 0 { mapped } else { plain };
+            ids.push(state.create_session(from, now).unwrap().0);
+        }
+        assert!(state.session_csrf(&ids[0], now).is_none());
+        assert!(
+            state
+                .session_csrf(&ids[MAX_SESSIONS_PER_PEER], now)
+                .is_some()
+        );
     }
 
     #[test]
