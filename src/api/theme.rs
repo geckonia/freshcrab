@@ -588,6 +588,28 @@ mod tests {
             "dd { grid-column: 2;",
             "descriptions must be placed in the second grid column",
         );
+        // The term track is bounded and both columns wrap:
+        // an unbroken package name in the scope reasons
+        // must not push descriptions out of a narrow
+        // viewport, and an unbroken description wraps too.
+        assert_rule(
+            "dl { display: grid; gap: 4px 16px; grid-template-columns: minmax(0, min(16rem, 40%)) minmax(0, 1fr);",
+            "term column must be bounded, description column shrinkable",
+        );
+        assert_rule(
+            "dt { grid-column: 1; font-weight: 650; min-width: 0; overflow-wrap: anywhere; }",
+            "terms must wrap inside the bounded column",
+        );
+        assert_rule(
+            "dd { grid-column: 2; margin: 0; color: var(--muted); white-space: pre-wrap; min-width: 0; overflow-wrap: anywhere; }",
+            "descriptions must wrap inside their column",
+        );
+        // The generic input padding must not shrink the
+        // fixed-size checkbox/radio controls.
+        assert_rule(
+            "input[type=\"checkbox\"], input[type=\"radio\"] { width: 20px; height: 20px; min-height: 0; padding: 0;",
+            "checkbox/radio controls carry no generic input padding",
+        );
         // The Dashboard and summary link rules outrank a bare
         // [aria-current] selector, so the current-link rule
         // names those contexts (and the plain spend-period

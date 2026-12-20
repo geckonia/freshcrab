@@ -1063,7 +1063,13 @@ fn handle_connection(stream: &mut TcpStream, server: &mut UiServer) {
             );
             RawResponse::from_response(&Response::bad_request(is_api_target(target.as_deref())))
         }
-        Err(ParseError::Forbidden(message)) => {
+        Err(ParseError::Forbidden(message, target)) => {
+            freshcrab::api::audit_scope_request(
+                "freshcrab-ui",
+                target.as_deref(),
+                stream.peer_addr().ok(),
+                403,
+            );
             RawResponse::from_response(&Response::forbidden_message(true, message))
         }
     };

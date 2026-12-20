@@ -83,15 +83,17 @@ pub(super) fn handle(
 }
 
 fn validate(request: &HttpRequest, remote: Option<SocketAddr>) -> Result<RunRequest, Response> {
-    if request.method != "POST" {
-        return Err(Response::method_not_allowed_post(true));
-    }
     // Worker-control is loopback-only: no bearer token opens
     // it, and a presented header fails closed rather than
-    // being laundered by a loopback proxy hop.
+    // being laundered by a loopback proxy hop. Topology and
+    // credential refusals outrank the method advice, as on
+    // the scope and update-check routes.
     if let Some(refusal) = Response::loopback_only_refusal(remote, request.authorization.as_deref())
     {
         return Err(refusal);
+    }
+    if request.method != "POST" {
+        return Err(Response::method_not_allowed_post(true));
     }
     if !is_json_content_type(request.content_type.as_deref()) {
         return Err(Response::unsupported_media_type(true));

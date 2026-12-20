@@ -129,6 +129,68 @@ fn legacy_proxy_cannot_authorize_worker_controls() {
 }
 
 #[test]
+fn loopback_only_parse_refusals_name_topology_or_credential_first() {
+    // Combined failures at parse time, on every
+    // loopback-only POST route: a duplicate protocol or
+    // origin header, or a foreign origin, names the
+    // topology/credential refusal when the peer or the
+    // presented credential already refuses the request.
+    // The loopback, credential-free request keeps the
+    // original 400-class refusal.
+    let loopback: Option<SocketAddr> = Some("127.0.0.1:1234".parse().unwrap());
+    let remote: Option<SocketAddr> = Some("192.0.2.1:1234".parse().unwrap());
+    for (route, offending) in [
+        (
+            "/api/scope/preview",
+            "X-Freshcrab-Scope: 1\r\nX-Freshcrab-Scope: 1\r\n",
+        ),
+        (
+            "/api/scope/apply",
+            "X-Freshcrab-Scope: 1\r\nOrigin: https://other.example\r\n",
+        ),
+        (
+            run_controls::CANCEL,
+            "Origin: http://localhost\r\nOrigin: http://localhost\r\n",
+        ),
+        (run_controls::RETRY, "Origin: https://other.example\r\n"),
+    ] {
+        for (peer, authorization, named) in [
+            (remote, "", "host networking"),
+            (None, "", "host networking"),
+            (
+                loopback,
+                "Authorization: Bearer x\r\n",
+                "does not accept a credential",
+            ),
+            (loopback, "", ""),
+        ] {
+            let wire = format!(
+                "POST {route} HTTP/1.1\r\nHost: localhost\r\n{offending}{authorization}\r\n"
+            );
+            let result = read_request(
+                &mut wire.as_bytes(),
+                Instant::now() + Duration::from_secs(5),
+                peer,
+            );
+            if named.is_empty() {
+                assert!(
+                    matches!(result, Err(ParseError::Malformed(_))),
+                    "{route} {offending:?} loopback alone stays malformed: {result:?}"
+                );
+            } else {
+                assert!(
+                    matches!(
+                        &result,
+                        Err(ParseError::Forbidden(message, _)) if message.contains(named)
+                    ),
+                    "{route} {offending:?} from {peer:?} must name {named:?}: {result:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn worker_control_parse_refusals_are_audited_once_per_connection() {
     let output = crate::test_support::run_child_test(
         "api::tests::worker_controls::legacy_proxy_cannot_authorize_worker_controls",
