@@ -24,6 +24,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The allow-licenses list below mirrors deny.toml; fail the
+      # job before the review runs if the two have drifted apart.
+      - name: Check the licence allowlist mirrors deny.toml
+        run: python3 scripts/check-license-allowlist.py
       - uses: geckonia/shared-ci-actions/dependency-review@e2db4ab61373c63756fc66fa072197470f514301 # v2.0.0
         with:
           fail-on-severity: high
@@ -31,8 +35,10 @@ jobs:
           # The project is Apache-2.0; only licences that can be
           # linked into it are allowed. The allow-list mirrors the
           # [licenses] allow list in deny.toml, the compile-time
-          # floor; this guards the PR-time graph.
-          allow-licenses: 0BSD, Apache-2.0, Apache-2.0 WITH LLVM-exception, BSD-3-Clause, bzip2-1.0.6, CDLA-Permissive-2.0, ISC, MIT, Unicode-3.0, Unlicense, Zlib
+          # floor; this guards the PR-time graph. The mirror is
+          # enforced by scripts/check-license-allowlist.py above:
+          # change both lists together or that step fails.
+          allow-licenses: 0BSD, Apache-2.0, Apache-2.0 WITH LLVM-exception, BSD-2-Clause, BSD-3-Clause, bzip2-1.0.6, CDLA-Permissive-2.0, ISC, MIT, Unicode-3.0, Unlicense, Zlib
           # rust-cache is a CI-only action; its licence (LGPL-3.0-only
           # — plain LGPL-3.0 text, no "or later" grant, verified
           # against the repo's LICENSE) does not affect the Apache-2.0

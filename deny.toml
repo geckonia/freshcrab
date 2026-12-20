@@ -11,6 +11,10 @@
 # the tree is MIT / Apache-2.0, plus the small permissive set used by
 # transitive crates (unicode data, ring/webpki, etc.). Anything not in
 # `allow` — copyleft, proprietary, or unlicensed — is denied.
+#
+# The dependency-review workflow allow-licenses list mirrors the
+# allow list below; scripts/check-license-allowlist.py fails CI
+# when either side changes without the other.
 
 [licenses]
 allow = [
