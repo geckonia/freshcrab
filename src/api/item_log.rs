@@ -20,29 +20,51 @@ struct Page<'a> {
     heartbeat: Option<u64>,
 }
 
-impl Page<'_> {
-    /// The one conversion to the wire shape, shared by the
-    /// polling handler and the initial page.
-    fn into_dto(self) -> WorkerLogPageDto {
-        WorkerLogPageDto {
-            run_id: self.run_id.to_string(),
-            source: self.source.to_string(),
-            events: self
-                .events
-                .iter()
-                .map(|event| WorkerLogEventDto {
-                    seq: event.seq,
-                    time: event.time,
-                    step: event.step.to_string(),
-                    severity: event.severity.to_string(),
-                    message: event.message.to_string(),
+/// The one wire shape for a worker-log page, whichever route
+/// serves it. The destructure is exhaustive: a new page field
+/// breaks this conversion until the DTO carries it.
+impl From<Page<'_>> for WorkerLogPageDto {
+    fn from(page: Page<'_>) -> Self {
+        let Page {
+            run_id,
+            source,
+            events,
+            next,
+            gap,
+            terminal,
+            more,
+            heartbeat,
+        } = page;
+        Self {
+            run_id: run_id.to_string(),
+            source: source.to_string(),
+            events: events
+                .into_iter()
+                .map(|event| {
+                    // Exhaustive destructure, like the page
+                    // above: a new event field breaks this
+                    // conversion until the DTO carries it.
+                    let Event {
+                        seq,
+                        time,
+                        step,
+                        severity,
+                        message,
+                    } = event;
+                    WorkerLogEventDto {
+                        seq: *seq,
+                        time: *time,
+                        step: step.to_string(),
+                        severity: severity.to_string(),
+                        message: message.to_string(),
+                    }
                 })
                 .collect(),
-            next: self.next,
-            gap: self.gap,
-            terminal: self.terminal,
-            more: self.more,
-            heartbeat: self.heartbeat,
+            next,
+            gap,
+            terminal,
+            more,
+            heartbeat,
         }
     }
 }
@@ -178,7 +200,7 @@ pub(crate) fn handle(snapshot: &QueueSnapshot, request: &super::HttpRequest) -> 
         after,
         limit.min(LIMIT),
     ) {
-        Some(p) if p.run_id == id => Response::json(&p.into_dto()),
+        Some(p) if p.run_id == id => Response::json(&WorkerLogPageDto::from(p)),
         _ => Response::error(
             409,
             "Conflict",
@@ -233,5 +255,5 @@ pub fn initial_page(entry: &crate::queue::QueueEntry) -> Option<WorkerLogPageDto
         0,
         LIMIT,
     )
-    .map(Page::into_dto)
+    .map(WorkerLogPageDto::from)
 }
