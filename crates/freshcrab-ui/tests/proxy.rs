@@ -1094,3 +1094,43 @@ fn proxy_rejects_incomplete_or_malformed_daemon_responses() {
         handle.join().unwrap();
     }
 }
+
+#[test]
+fn loopback_only_403_explains_itself_and_mapped_loopback_passes() {
+    // A browser reaching the UI through a published container
+    // port or a LAN address is a non-loopback peer: scope (and
+    // its loopback-only siblings) refuse, but the body must say
+    // why and how to reach it instead of a bare "forbidden"
+    // the scope page renders as "forbidden Reload…".
+    let (daemon, _seen, handle) = canned_daemon(
+        vec![("/api/scope", 200, "application/json", "{}".into())],
+        1,
+    );
+    let mut server = UiServer::new(daemon);
+    let remote = Some("192.0.2.1:1234".parse().unwrap());
+    for (method, path) in [
+        ("GET", "/api/scope"),
+        ("POST", "/api/scope/preview"),
+        ("POST", "/api/scope/apply"),
+        ("POST", "/api/update-check"),
+        ("POST", "/api/item/cancel"),
+        ("POST", "/api/item/retry"),
+    ] {
+        let mut request = get(path);
+        request.method = method.into();
+        request.content_type = Some("application/json".into());
+        request.body = b"{}".to_vec();
+        let response = server.handle(&request, remote);
+        assert_eq!(response.status, 403, "{method} {path}");
+        let body = String::from_utf8(response.body).unwrap();
+        assert!(
+            body.contains("loopback") && body.contains("host networking"),
+            "{method} {path} 403 must explain the loopback rule, got {body}"
+        );
+    }
+    // A dual-stack bind reports IPv4 loopback peers as
+    // ::ffff:127.0.0.1; that is loopback, not a remote peer.
+    let mapped = Some("[::ffff:127.0.0.1]:1234".parse().unwrap());
+    assert_eq!(server.handle(&get("/api/scope"), mapped).status, 200);
+    handle.join().unwrap();
+}

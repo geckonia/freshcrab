@@ -1086,7 +1086,7 @@ fn parse_request(mut bytes: &[u8]) -> Result<HttpRequest, ParseError> {
 fn local_host(host: Option<&str>) -> bool {
     let Some(host) = host else { return false };
     host.parse::<SocketAddr>()
-        .is_ok_and(|addr| addr.ip().is_loopback())
+        .is_ok_and(|addr| ip_is_loopback(addr.ip()))
         || matches!(host, "localhost" | "127.0.0.1" | "[::1]")
         || host
             .strip_prefix("localhost:")
@@ -1113,7 +1113,7 @@ fn read_origin_allowed(
     site: Option<&str>,
     peer: Option<SocketAddr>,
 ) -> bool {
-    if peer.is_some_and(|addr| !addr.ip().is_loopback()) {
+    if peer.is_some_and(|addr| !ip_is_loopback(addr.ip())) {
         return true;
     }
     if origin.is_some() {
@@ -1325,7 +1325,7 @@ fn parse_head(
         // origin rule, so a DNS-rebound site cannot ride the
         // no-token loopback path.
         local_origin(host, origin, site)
-            || (peer.is_some_and(|addr| !addr.ip().is_loopback())
+            || (peer.is_some_and(|addr| !ip_is_loopback(addr.ip()))
                 && site.is_none_or(|value| value == "same-origin")
                 && origin.is_some_and(|origin| {
                     host.is_some_and(|host| origin.strip_prefix("http://") == Some(host))
@@ -1582,13 +1582,30 @@ impl Response {
 
     /// A 403 for a mutation refused by the auth rule.
     pub fn forbidden(json: bool) -> Self {
+        Self::forbidden_message(json, "forbidden")
+    }
+
+    /// A 403 whose body names the refusal, for refusals the
+    /// operator can act on (the loopback-only rule above all:
+    /// a bare "forbidden" on the scope page reads as a bug,
+    /// not as a deployment-topology refusal).
+    pub fn forbidden_message(json: bool, message: &str) -> Self {
         Self::error(
             403,
             "Forbidden",
             json,
-            &Self::json_error_body("forbidden"),
-            "forbidden",
+            &Self::json_error_body(message),
+            message,
         )
+    }
+
+    /// The loopback-only refusal (scope, update-check,
+    /// worker-control): the peer is not loopback at this hop,
+    /// or presented a credential those routes never accept.
+    /// Names the working topologies so a published container
+    /// port or LAN address is diagnosable from the page.
+    pub fn loopback_only_forbidden() -> Self {
+        Self::forbidden_message(true, LOOPBACK_ONLY_MESSAGE)
     }
 
     /// A 500 for a mutation the server could not store: the
@@ -1750,6 +1767,33 @@ fn token_matches(presented: &str, configured: &str) -> bool {
         == 0
 }
 
+/// The loopback-only 403 body, shared by the daemon
+/// handlers and the UI proxy edge so both hops explain the
+/// same refusal the same way.
+pub const LOOPBACK_ONLY_MESSAGE: &str = "loopback only: this endpoint requires a loopback connection at both the UI and the daemon; use host networking or an SSH tunnel to the loopback bind instead of a published container port or LAN address";
+
+/// Whether an IP is loopback, counting the IPv4-mapped form
+/// a dual-stack bind reports for IPv4 peers
+/// (`::ffff:127.0.0.1`): `IpAddr::is_loopback` is false for
+/// the mapped form, which would refuse a genuinely local
+/// browser as a remote peer.
+pub fn ip_is_loopback(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(addr) => addr.is_loopback(),
+        IpAddr::V6(addr) => {
+            addr.is_loopback()
+                || addr
+                    .to_ipv4_mapped()
+                    .is_some_and(|mapped| mapped.is_loopback())
+        }
+    }
+}
+
+/// Whether a peer address is a loopback peer (unknown is not).
+pub fn is_loopback_peer(remote: Option<SocketAddr>) -> bool {
+    remote.is_some_and(|addr| ip_is_loopback(addr.ip()))
+}
+
 /// Whether a mutation request is authorized. A presented
 /// `Authorization` header must validate against the configured
 /// mutation token even on a loopback peer: the UI forwards a
@@ -1768,9 +1812,7 @@ pub fn mutation_authorized(
         let configured = configured_token?;
         return token_matches(presented, configured).then_some(MutationAuth::Token);
     }
-    remote
-        .is_some_and(|addr| addr.ip().is_loopback())
-        .then_some(MutationAuth::Loopback)
+    is_loopback_peer(remote).then_some(MutationAuth::Loopback)
 }
 
 /// Whether a mutation may pass the UI edge: a loopback peer,
@@ -1779,7 +1821,7 @@ pub fn mutation_authorized(
 /// itself; it forwards it transiently only when the daemon
 /// advertises token validation, and the daemon decides.
 pub fn mutation_edge_authorized(remote: Option<SocketAddr>, authorization: Option<&str>) -> bool {
-    remote.is_some_and(|addr| addr.ip().is_loopback()) || bearer_token(authorization).is_some()
+    is_loopback_peer(remote) || bearer_token(authorization).is_some()
 }
 
 /// Parse one mutation body as its strict request struct — the
@@ -4017,7 +4059,7 @@ pub(crate) fn spawn_api_server(
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
     let addr = SocketAddr::new(ip, port);
     let listener = TcpListener::bind(addr)?;
-    if !ip.is_loopback() {
+    if !ip_is_loopback(ip) {
         eprintln!(
             "freshcrab-api: WARNING: listening on {addr}, which is not loopback — there is no authentication, so anyone who can reach it can read the queue"
         );
@@ -4129,7 +4171,10 @@ fn handle_connection(
             let mut replaced = false;
             // Legacy proxies forward JSON from unchecked peers but cannot send this header.
             let response = if request.method == "POST" && !scope_protocol {
-                Response::forbidden(true)
+                Response::forbidden_message(
+                    true,
+                    "scope protocol header missing: upgrade the UI proxy",
+                )
             } else {
                 scope::handle(
                     &request,

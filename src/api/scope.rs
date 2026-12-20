@@ -685,7 +685,7 @@ pub(super) fn handle(
     // presented header fails closed rather than being
     // laundered by a loopback proxy hop.
     if mutation_authorized(remote, request.authorization.as_deref(), None).is_none() {
-        return Response::forbidden(true);
+        return Response::loopback_only_forbidden();
     }
     if request.path == "/api/scope" {
         if request.method != "GET" {

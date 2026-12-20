@@ -803,7 +803,7 @@ impl UiServer {
         // it into the check instead of stripping it.
         if scope && mutation_authorized(remote, request.authorization.as_deref(), None).is_none() {
             freshcrab::api::audit_scope_request("freshcrab-ui", Some(&request.path), remote, 403);
-            return RawResponse::from_response(&Response::forbidden(true));
+            return RawResponse::from_response(&Response::loopback_only_forbidden());
         }
         let mutation = request.method == "POST" && freshcrab::api::is_mutation_path(&request.path);
         if mutation {
@@ -818,7 +818,7 @@ impl UiServer {
             // loopback peer.
             let loopback_only = freshcrab::api::is_loopback_only_mutation_path(&request.path);
             let edge_authorized = if loopback_only {
-                remote.is_some_and(|addr| addr.ip().is_loopback())
+                freshcrab::api::is_loopback_peer(remote)
             } else {
                 mutation_edge_authorized(remote, request.authorization.as_deref())
             };
@@ -832,14 +832,18 @@ impl UiServer {
                     "freshcrab-ui: refused mutation {} from {remote_str} (credential presented on a loopback-only route)",
                     sanitize_for_log(&request.path)
                 );
-                return RawResponse::from_response(&Response::forbidden(true));
+                return RawResponse::from_response(&Response::loopback_only_forbidden());
             }
             if !edge_authorized {
                 eprintln!(
                     "freshcrab-ui: refused mutation {} from {remote_str} (mutation not authorized)",
                     sanitize_for_log(&request.path)
                 );
-                return RawResponse::from_response(&Response::forbidden(true));
+                return RawResponse::from_response(&if loopback_only {
+                    Response::loopback_only_forbidden()
+                } else {
+                    Response::forbidden(true)
+                });
             }
             if !is_json_content_type(request.content_type.as_deref()) {
                 if scope {
@@ -985,7 +989,7 @@ pub fn serve(daemon: DaemonUrl, bind: &str, port: u16) -> std::io::Result<()> {
     // The bound address, not the requested one: --port 0 binds
     // an ephemeral port, and the log must name the real one.
     let addr = listener.local_addr()?;
-    if !ip.is_loopback() {
+    if !freshcrab::api::ip_is_loopback(ip) {
         eprintln!(
             "freshcrab-ui: WARNING: listening on {addr}, which is not loopback — the dashboard has no authentication, so anyone who can reach it can read the queue, and mutations from non-loopback peers need the daemon bearer token"
         );
