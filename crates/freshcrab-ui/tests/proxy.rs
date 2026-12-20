@@ -7,6 +7,9 @@ use freshcrab::api::{
 };
 use freshcrab::config::Config;
 use freshcrab::observer::BudgetSnapshot;
+use freshcrab::queue::{QueueEntry, UpdateKind};
+use freshcrab::review_queue::ReviewRecord;
+use freshcrab::target::Target;
 use freshcrab_ui::{DaemonUrl, UiServer};
 use std::collections::HashSet;
 use std::io::{Read, Write};
@@ -22,7 +25,20 @@ fn state_response(api_version: u32, activity: bool) -> String {
 }
 
 fn state_response_with_token(api_version: u32, activity: bool, token_configured: bool) -> String {
-    let dashboard = DashboardSnapshot {
+    state_response_with_records(
+        api_version,
+        activity,
+        token_configured,
+        Vec::new(),
+        Vec::new(),
+    )
+}
+
+fn dashboard_with_records(
+    entries: Vec<QueueEntry>,
+    reviews: Vec<ReviewRecord>,
+) -> DashboardSnapshot {
+    DashboardSnapshot {
         snapshot: Arc::new(QueueSnapshot {
             check_instance: Some("obs/https/api.opensuse.org".into()),
             update_checks: vec![freshcrab_api::UpdateCheckDto {
@@ -32,8 +48,8 @@ fn state_response_with_token(api_version: u32, activity: bool, token_configured:
                 label: "Pending · waiting for the planner".into(),
             }],
             outcomes: Default::default(),
-            entries: Vec::new(),
-            reviews: Vec::new(),
+            entries,
+            reviews,
             last_cycle_dispatch: None,
             srs_filed_today: 0,
             reserved_sr_slots: 0,
@@ -59,7 +75,17 @@ fn state_response_with_token(api_version: u32, activity: bool, token_configured:
         poll: None,
         tool_metrics: freshcrab::api_dto::ToolMetricsDto::default(),
         efficiency_metrics: freshcrab::api_dto::EfficiencyMetricsDto::default(),
-    };
+    }
+}
+
+fn state_response_with_records(
+    api_version: u32,
+    activity: bool,
+    token_configured: bool,
+    entries: Vec<QueueEntry>,
+    reviews: Vec<ReviewRecord>,
+) -> String {
+    let dashboard = dashboard_with_records(entries, reviews);
     let mut dto = state_dto(
         &dashboard,
         &Config::default(),
@@ -738,6 +764,122 @@ fn mutation_edge_refuses_presented_token_when_daemon_does_not_advertise_validati
     assert_eq!(response.status, 403);
     handle.join().unwrap();
     assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+/// Measure the incremental cost the token-capability check
+/// pays for loading full daemon state before each presented-
+/// token decision: daemon-side DTO construction and
+/// serialization, the wire size, and the UI-side version probe
+/// plus full DTO parsing, against parsing only the capability
+/// fields from the same body. This is the evidence for whether
+/// a narrower capability endpoint is worth its mixed-version
+/// surface; timings are printed, never asserted.
+#[test]
+#[ignore = "release timing of full-state capability load"]
+fn perf_decision_capability_state_load() {
+    #[derive(serde::Deserialize)]
+    struct Capability {
+        api_version: u32,
+        #[serde(default)]
+        mutation_token_configured: bool,
+    }
+
+    // The shape `fetch_state` probes before the full parse.
+    #[derive(serde::Deserialize)]
+    struct Probe {
+        api_version: u32,
+        #[serde(default)]
+        daemon_version: Option<String>,
+    }
+
+    for records in [100_usize, 1_000, 5_000] {
+        let entries = (0..records)
+            .map(|i| {
+                let mut entry = QueueEntry::new(
+                    &format!("package-{i}"),
+                    "1.0",
+                    "1.1",
+                    "test",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                );
+                entry.escalation_reason = Some("needs a human decision".to_string());
+                entry
+            })
+            .collect();
+        let reviews = (0..records)
+            .map(|i| {
+                let mut record = ReviewRecord::new(
+                    &format!("obs:{i}"),
+                    "default",
+                    "obs",
+                    "Update package to 1.1",
+                    "alice",
+                    None,
+                );
+                record.escalation_reason = Some("needs a human decision".to_string());
+                record
+            })
+            .collect();
+        let dashboard = dashboard_with_records(entries, reviews);
+        let body = serde_json::to_string(&state_dto(
+            &dashboard,
+            &Config::default(),
+            None,
+            &mut ScanCache::default(),
+            None,
+            true,
+        ))
+        .unwrap();
+        let state: freshcrab_api::StateDto = serde_json::from_str(&body).unwrap();
+        let capability: Capability = serde_json::from_str(&body).unwrap();
+        assert_eq!(capability.api_version, freshcrab_api::API_VERSION);
+        assert!(capability.mutation_token_configured);
+        assert_eq!(state.snapshot.entries.len(), records);
+        assert_eq!(state.snapshot.reviews.len(), records);
+
+        let iterations = match records {
+            100 => 200,
+            1_000 => 50,
+            _ => 10,
+        };
+        let started = std::time::Instant::now();
+        for _ in 0..iterations {
+            let dto = state_dto(
+                &dashboard,
+                &Config::default(),
+                None,
+                &mut ScanCache::default(),
+                None,
+                true,
+            );
+            std::hint::black_box(serde_json::to_string(&dto).unwrap().len());
+        }
+        let daemon_us = started.elapsed().as_secs_f64() * 1_000_000.0 / iterations as f64;
+
+        let started = std::time::Instant::now();
+        for _ in 0..iterations {
+            let probe: Probe = serde_json::from_slice(body.as_bytes()).unwrap();
+            std::hint::black_box((probe.api_version, probe.daemon_version));
+            let parsed: freshcrab_api::StateDto = serde_json::from_slice(body.as_bytes()).unwrap();
+            std::hint::black_box(parsed.mutation_token_configured);
+        }
+        let ui_us = started.elapsed().as_secs_f64() * 1_000_000.0 / iterations as f64;
+
+        let started = std::time::Instant::now();
+        for _ in 0..iterations {
+            let parsed: Capability = serde_json::from_slice(body.as_bytes()).unwrap();
+            std::hint::black_box(parsed.mutation_token_configured);
+        }
+        let capability_parse_us = started.elapsed().as_secs_f64() * 1_000_000.0 / iterations as f64;
+
+        println!(
+            "decision capability state load records_each={records} bytes={} \
+             daemon_build_serialize_us={daemon_us:.1} ui_probe_full_parse_us={ui_us:.1} \
+             capability_parse_us={capability_parse_us:.1}",
+            body.len()
+        );
+    }
 }
 
 #[test]
