@@ -702,9 +702,15 @@ fn is_range_not_satisfiable(error: &HttpError) -> bool {
 /// its terminator — disk corruption, a rollover splice) — as
 /// opposed to a structural failure, where the dump is well-formed
 /// but not what the parser expects and re-downloading the same
-/// dump cannot help. The messages are constructed by `scan_file` /
-/// `scan_dump` in this module, so the classification lives next
-/// to them.
+/// dump cannot help. The bound errors are structural by policy:
+/// a line, the decompressed stream, the project count, or the
+/// tail past its bound is deterministic for the generation on
+/// disk, so the generation is retained and the failure
+/// remembered (see `ScanCache`) instead of invalidating the
+/// dump and re-downloading the same generation on every
+/// lookup; the next generation is scanned afresh. The messages
+/// are constructed by `scan_file` / `scan_dump` in this module,
+/// so the classification lives next to them.
 fn is_corrupt_dump_error(error: &HttpError) -> bool {
     match error {
         HttpError::Other(msg) => {
@@ -727,7 +733,9 @@ fn is_corrupt_dump_error(error: &HttpError) -> bool {
 /// writes), and the publication under this mutex dedups the map.
 /// Later lookups read the map. A structural scan failure (no COPY
 /// block, a header without a required column, a row with the
-/// wrong field count) is deterministic for the dump on disk —
+/// wrong field count, or a bound error — line, decompressed
+/// stream, project count, or tail past its bound) is
+/// deterministic for the dump on disk —
 /// re-downloading the same dump cannot fix it — so it is
 /// remembered keyed by the dump's date and identity instead of
 /// rescanning the same file for every fallback package. A
@@ -820,8 +828,10 @@ impl<'a> RepologyDump<'a> {
                     // the next lookup re-downloads instead of
                     // re-scanning the same broken file for the rest
                     // of the day. A structural failure (no COPY
-                    // block, a bad header or row) cannot be fixed by
-                    // re-downloading the same dump, so that file stays.
+                    // block, a bad header or row, or a bound error)
+                    // cannot be fixed by re-downloading the same
+                    // dump, so that file stays and the failure is
+                    // remembered below.
                     if let (Some(dir), Some(scanned)) = (&self.state_dir, scanned) {
                         invalidate_dump_with_hook(dir, scanned, on_invalidate);
                     }
@@ -1358,6 +1368,56 @@ mod tests {
         assert!(dump.lookup("tmux").is_err());
         assert_eq!(http.gets().len(), 0);
         assert!(dir.path().join(DUMP_FILE).exists());
+    }
+
+    #[test]
+    fn bound_scan_errors_are_structural_and_retain_the_generation() {
+        // The cache policy, stated: every bound error is
+        // structural, not corrupt — deterministic for the
+        // generation on disk, so the dump is retained and the
+        // failure remembered instead of invalidating and
+        // re-downloading the same generation per lookup. The
+        // corrupt control stays corrupt.
+        for message in [
+            format!("repology dump line exceeds the {MAX_DUMP_LINE_BYTES}-byte bound"),
+            "repology dump decompressed stream exceeds the 64-byte bound".to_string(),
+            "repology dump project count exceeds the 1-project bound".to_string(),
+            "repology dump exceeds the 64-byte bound".to_string(),
+        ] {
+            assert!(
+                !is_corrupt_dump_error(&HttpError::Other(message.clone())),
+                "{message}"
+            );
+        }
+        assert!(is_corrupt_dump_error(&HttpError::Other(
+            "repology dump read failed: boom".to_string()
+        )));
+        // Behaviourally: a dump whose line is past the bound
+        // stays on disk, both lookups answer the bound error,
+        // and no re-download is attempted.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let sql = format!("{HEADER}\n{}\n\\.\n", "x".repeat(2 * 1024 * 1024));
+        let body = compress(&sql);
+        std::fs::write(dir.path().join(DUMP_FILE), &body).unwrap();
+        let meta = serde_json::json!({
+            "date": dump_generation_date_now(),
+            "size": body.len(),
+        });
+        std::fs::write(
+            dir.path().join(DUMP_META_FILE),
+            serde_json::to_string(&meta).unwrap(),
+        )
+        .unwrap();
+        let url = format!("{DUMP_BASE_URL}/{DUMP_LATEST_FILE}");
+        let http = FakeHttpClient::new().with_bytes(&url, 200, compress(&fixture_sql()));
+        let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf()));
+        let first = dump.lookup("tmux").unwrap_err();
+        assert!(first.to_string().contains("exceeds"), "{first}");
+        let second = dump.lookup("other").unwrap_err();
+        assert_eq!(second.to_string(), first.to_string());
+        assert_eq!(http.gets().len(), 0);
+        assert!(dir.path().join(DUMP_FILE).exists());
+        assert!(dir.path().join(DUMP_META_FILE).exists());
     }
 
     #[test]
