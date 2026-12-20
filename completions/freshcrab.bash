@@ -235,7 +235,7 @@ _freshcrab() {
             return 0
             ;;
         freshcrab__subcmd__decide)
-            opts="-h --fingerprint --decision --decided-by --review-event-id --snapshot-hash --packages --packages-file --maintainer --help"
+            opts="-h --fingerprint --decision --decided-by --instance --review-event-id --snapshot-hash --packages --packages-file --maintainer --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -250,6 +250,10 @@ _freshcrab() {
                     return 0
                     ;;
                 --decided-by)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --instance)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;

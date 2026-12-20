@@ -8230,20 +8230,61 @@ impl Queue {
     /// functions. `record_handoff_decision` calls it only
     /// after its no-entry forward fallback: a decision for a
     /// package with no entry may answer a held forward, so the
-    /// prelude errors only when nothing answers.
+    /// prelude errors only when nothing answers. An omitted
+    /// instance selects the package's one entry; several
+    /// entries on different instances refuse as ambiguous,
+    /// never guessed — naming the instance (the empty string
+    /// for the default instance) selects one. The missing
+    /// diagnostic keeps the three selectors distinct: omitted,
+    /// explicit empty, and named.
     fn decidable_entry(
         &mut self,
         package: &str,
         instance: Option<&str>,
         kind: &str,
     ) -> Result<usize, QueueError> {
-        let at = self
-            .entries
-            .iter()
-            .position(|e| {
-                e.package == package && instance.is_none_or(|instance| e.instance == instance)
-            })
-            .ok_or_else(|| Self::no_entry_error(package, instance.unwrap_or_default()))?;
+        let at = match instance {
+            Some(instance) => self
+                .entries
+                .iter()
+                .position(|e| e.matches_identity(package, instance))
+                .ok_or_else(|| {
+                    QueueError(format!(
+                        "no queue entry for package {package:?} (instance {instance:?})"
+                    ))
+                })?,
+            None => {
+                let mut matches = self
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| e.package == package);
+                let Some((at, _)) = matches.next() else {
+                    return Err(QueueError(format!(
+                        "no queue entry for package {package:?}"
+                    )));
+                };
+                if matches.next().is_some() {
+                    let mut instances: Vec<&str> = self
+                        .entries
+                        .iter()
+                        .filter(|e| e.package == package)
+                        .map(|e| e.instance.as_str())
+                        .collect();
+                    instances.sort_unstable();
+                    instances.dedup();
+                    let named = instances
+                        .iter()
+                        .map(|instance| format!("{instance:?}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return Err(QueueError(format!(
+                        "cannot record {kind} decision for {package}: the package exists on several instances ({named}); name the instance"
+                    )));
+                }
+                at
+            }
+        };
         if self.entries[at].kind == UpdateKind::Hotfix {
             return Err(Self::refuse_hotfix_decision(package, kind));
         }
@@ -15634,6 +15675,97 @@ mod tests {
                 .unwrap()
         );
         assert!(q.reviews()[0].testing_review_approved());
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn record_handoff_decision_for_selects_the_named_instance() {
+        // Two escalated entries for one package on different
+        // instances: a package-only decision is ambiguous and
+        // records on neither; naming the instance selects that
+        // entry, and explicitly naming the default instance
+        // (the empty string) selects the default entry. The
+        // missing-entry diagnostic distinguishes an explicit
+        // empty instance from an omitted selector.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        let mut other = q.entries[0].clone();
+        other.instance = "other".to_string();
+        q.entries.push(other);
+        for (instance, unknown) in [("", "default question?"), ("other", "other question?")] {
+            let record = HandoffRecord::new(
+                HandoffKind::Llm,
+                "build",
+                HandoffProgress::default(),
+                vec![],
+                unknown,
+                "",
+                1,
+                "dispatcher",
+                None,
+            );
+            q.escalate_with_handoff_for("foo", instance, "needs judgment", Some(record), &live())
+                .unwrap();
+        }
+        let decision =
+            |fingerprint: &str| HandoffDecision::new(fingerprint, "retry", "tom", None, None);
+        let err = q
+            .record_handoff_decision_for("foo", None, decision("build:other question?"), &live())
+            .unwrap_err();
+        assert!(err.0.contains("several instances"), "{err:?}");
+        assert!(err.0.contains("\"other\""), "{err:?}");
+        assert!(
+            q.entries
+                .iter()
+                .all(|entry| entry.status == "escalated" && entry.handoff_decision.is_none()),
+            "ambiguous decision recorded somewhere: {:?}",
+            q.entries
+        );
+        // Selection by instance lands only there.
+        assert!(
+            q.record_handoff_decision_for(
+                "foo",
+                Some("other"),
+                decision("build:other question?"),
+                &live(),
+            )
+            .unwrap()
+        );
+        assert_eq!(q.find_for("foo", "other").unwrap().status, "pending");
+        assert_eq!(q.find_for("foo", "").unwrap().status, "escalated");
+        // Explicitly selecting the default instance.
+        assert!(
+            q.record_handoff_decision_for(
+                "foo",
+                Some(""),
+                decision("build:default question?"),
+                &live(),
+            )
+            .unwrap()
+        );
+        assert_eq!(q.find_for("foo", "").unwrap().status, "pending");
+        // Missing-entry diagnostics: omitted vs explicit empty
+        // vs named instance are three distinct spellings.
+        let omitted = q
+            .record_handoff_decision_for("missing", None, decision("build:?"), &live())
+            .unwrap_err();
+        let explicit_empty = q
+            .record_handoff_decision_for("missing", Some(""), decision("build:?"), &live())
+            .unwrap_err();
+        let named = q
+            .record_handoff_decision_for("missing", Some("other"), decision("build:?"), &live())
+            .unwrap_err();
+        assert_eq!(omitted.0, "no queue entry for package \"missing\"");
+        assert_eq!(
+            explicit_empty.0,
+            "no queue entry for package \"missing\" (instance \"\")"
+        );
+        assert_eq!(
+            named.0,
+            "no queue entry for package \"missing\" (instance \"other\")"
+        );
         drop(q);
         let _ = fs::remove_file(&path);
     }

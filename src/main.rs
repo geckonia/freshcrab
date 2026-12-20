@@ -46,14 +46,17 @@ use geectl::obs_name::valid_obs_name;
 use std::process::ExitCode;
 
 /// The `decide` subcommand's args (package, fingerprint, decision,
-/// decider, review-event id, snapshot hash), carried from detection
-/// — before the hygiene branch moves `cli.command` — to the decide
-/// arm below, after the config load and dry-run resolve.
+/// decider, instance, review-event id, snapshot hash), carried
+/// from detection — before the hygiene branch moves `cli.command`
+/// — to the decide arm below, after the config load and dry-run
+/// resolve. The instance keeps omitted distinct from the explicit
+/// empty string (the default instance).
 type DecideArgs = (
     String,
     String,
     String,
     String,
+    Option<String>,
     Option<String>,
     Option<String>,
 );
@@ -525,6 +528,7 @@ fn main() -> ExitCode {
         fingerprint,
         decision,
         decided_by,
+        instance,
         review_event_id,
         snapshot_hash,
     }) = &cli.command
@@ -548,6 +552,7 @@ fn main() -> ExitCode {
             fingerprint.clone(),
             decision.clone(),
             decided_by.clone(),
+            instance.clone(),
             review_event_id.clone(),
             snapshot_hash.clone(),
         ));
@@ -1422,8 +1427,15 @@ fn main() -> ExitCode {
     // one without the other is a loud error, never a half-recorded
     // triple. `--review-decide` with `decide` is refused: the two
     // decision paths record on different queues.
-    if let Some((package, fingerprint, decision, decided_by, review_event_id, snapshot_hash)) =
-        decide_args
+    if let Some((
+        package,
+        fingerprint,
+        decision,
+        decided_by,
+        instance,
+        review_event_id,
+        snapshot_hash,
+    )) = decide_args
     {
         if let Some(code) = refuse_unused_flag(
             &matches,
@@ -1457,8 +1469,9 @@ fn main() -> ExitCode {
                 Notifier::from_env_with_ui_base(config.ui_base_url.clone()),
                 |queue| {
                     queue
-                        .record_graduation_decision(
+                        .record_graduation_decision_for(
                             &package,
+                            instance.as_deref(),
                             record.clone(),
                             config.testing_graduate_after,
                             &dry_run,
@@ -1492,10 +1505,17 @@ fn main() -> ExitCode {
             &dry_run,
             Notifier::from_env_with_ui_base(config.ui_base_url.clone()),
             |queue| {
-                let unparked = queue.record_handoff_decision(&package, record.clone(), &dry_run)?;
-                let entry_approved = queue
-                    .find(&package)
-                    .is_some_and(|entry| entry.testing_review_approved());
+                let unparked = queue.record_handoff_decision_for(
+                    &package,
+                    instance.as_deref(),
+                    record.clone(),
+                    &dry_run,
+                )?;
+                let entry_approved = match instance.as_deref() {
+                    Some(instance) => queue.find_for(&package, instance),
+                    None => queue.find(&package),
+                }
+                .is_some_and(|entry| entry.testing_review_approved());
                 let forward_approved = queue.reviews().iter().any(|record| {
                     // Only the forward this decide just
                     // recorded: an approved forward answering
@@ -1506,6 +1526,9 @@ fn main() -> ExitCode {
                     // and the recorder can never disagree
                     // about what a decision answers.
                     record.status != "terminal"
+                        && instance
+                            .as_deref()
+                            .is_none_or(|instance| record.instance == instance)
                         && record.testing_review_approved()
                         && record.answers_forward_decision(&package, &fingerprint)
                 });
