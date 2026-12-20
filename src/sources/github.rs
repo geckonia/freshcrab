@@ -32,7 +32,7 @@ use crate::sources::{
     ForgeDescription, ForgeKind, ForgeSource, ItemKind, MAX_POLL_PAGES, PageShares, PollLedger,
     PollPage, PollScope, RowDedup, RowVerdict, SourceCheck, SourceError, SourceHealth, SourceItem,
     SourceReview, best_effort_identity, github_handle, is_own_item, parse_failure_description,
-    parse_list_rows, reject_non_bare_host,
+    parse_list_rows, reject_non_bare_host, row_admission,
 };
 use crate::validate::no_whitespace;
 use geectl::pull_request::OpinionState;
@@ -1232,6 +1232,25 @@ impl<'a> GitHubSource<'a> {
                 ledger.note_skipped_row(skipped_row);
                 let exhausted = raw_rows < page_size as usize;
                 for pull in pulls {
+                    // Admission backstop: the list asks for open
+                    // pulls, but the answer is not trusted. A
+                    // closed row is filtered; an empty or unknown
+                    // state is never rewritten to open, and a
+                    // zero number names no pull — both are
+                    // unkeyable and report truncated. Before the
+                    // dedup and the count, so a dropped row
+                    // neither poisons a later valid copy nor
+                    // consumes a foreign-limit slot.
+                    if !ledger.admit(row_admission(
+                        pull.number > 0,
+                        match pull.state.as_str() {
+                            "open" => Some(true),
+                            "closed" => Some(false),
+                            _ => None,
+                        },
+                    )) {
+                        continue;
+                    }
                     // A repeated row (the offset windows shifted
                     // mid-poll, or a repo listed twice) reports
                     // truncated: the raw count no longer proves
@@ -1266,11 +1285,7 @@ impl<'a> GitHubSource<'a> {
                             .as_ref()
                             .map(|user| user.login.clone())
                             .unwrap_or_default(),
-                        state: if pull.state.is_empty() {
-                            "open".to_string()
-                        } else {
-                            pull.state
-                        },
+                        state: pull.state,
                         assignees: pull
                             .assignees
                             .into_iter()
@@ -2086,6 +2101,30 @@ mod tests {
         assert_eq!(source.identity_login().as_deref(), Some("octocat"));
         assert!(http.gets().is_empty());
         assert!(http.bearer_gets().contains(&user_url()));
+    }
+
+    #[test]
+    fn poll_admission_drops_closed_empty_state_and_zero_number_rows() {
+        // The list query asks for open pulls, but the answer is
+        // not trusted: a closed row is filtered, while an empty
+        // state (never rewritten to open) and a zero number are
+        // unkeyable, so the poll reports truncated instead of
+        // claiming a complete list it cannot enumerate.
+        let body = r#"[
+            {"number": 12, "title": "open", "state": "open", "user": {"login": "alice"}, "assignees": [], "requested_reviewers": [], "requested_teams": []},
+            {"number": 13, "title": "closed", "state": "closed", "user": {"login": "alice"}, "assignees": [], "requested_reviewers": [], "requested_teams": []},
+            {"number": 14, "title": "stateless", "user": {"login": "alice"}, "assignees": [], "requested_reviewers": [], "requested_teams": []},
+            {"number": 0, "title": "zero", "state": "open", "user": {"login": "alice"}, "assignees": [], "requested_reviewers": [], "requested_teams": []}
+        ]"#;
+        let http = FakeHttpClient::new().with(&user_url(), user_json()).with(
+            &pulls_url("geckonia", "freshcrab", GITHUB_MAX_PER_PAGE),
+            body,
+        );
+        let source = new_source(&http, &["geckonia/freshcrab".to_string()]);
+        let page = source.poll_listing(&PollScope::default()).unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].status, "open");
+        assert!(page.truncated);
     }
 
     #[test]

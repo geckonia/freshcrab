@@ -952,6 +952,22 @@ impl PollLedger {
         unkeyable
     }
 
+    /// Apply the shared row-admission verdict (see
+    /// [`row_admission`]): true keeps the row; a filtered row
+    /// drops silently, an unkeyable row drops and reports
+    /// truncated. Dropped before counting either way, so a
+    /// dropped row never consumes a limit slot.
+    pub(crate) fn admit(&mut self, admission: RowAdmission) -> bool {
+        match admission {
+            RowAdmission::Admit => true,
+            RowAdmission::DropFiltered => false,
+            RowAdmission::DropUnkeyable => {
+                self.truncated = true;
+                false
+            }
+        }
+    }
+
     /// Note a row the list parser skipped as malformed: the
     /// incomplete list reports truncated, never complete.
     pub(crate) fn note_skipped_row(&mut self, skipped: bool) {
@@ -1042,6 +1058,47 @@ impl PollLedger {
             items,
             truncated: self.truncated,
         }
+    }
+}
+
+/// The admission verdict for one listed row: the shared
+/// backstop every REST poll applies to an answer it asked the
+/// server to filter. The query is never trusted — a row the
+/// server returned outside the asked-for set is judged here,
+/// the same way on every forge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RowAdmission {
+    /// The row is keyable and inside the asked-for set: keep it.
+    Admit,
+    /// The row is keyable but provably outside the asked-for
+    /// set (a closed pull, another project's issue): drop it
+    /// silently. The list stays complete — the row's absence
+    /// is the correct answer, so a sweep may retire it.
+    DropFiltered,
+    /// The row cannot be keyed (a zero id, no target) or its
+    /// state cannot be read (empty or unknown spelling, never
+    /// rewritten to the open spelling): drop it and report
+    /// truncated, because the poll cannot enumerate identities
+    /// completely and a complete poll would sweep rows it
+    /// never proved absent.
+    DropUnkeyable,
+}
+
+/// Judge one listed row: `keyable` says the row carries a
+/// positive id and a target; `admitted` says whether it is
+/// inside the asked-for set — `Some(true)` inside,
+/// `Some(false)` provably outside, `None` when the row does
+/// not say (an empty or unknown state spelling). One rule for
+/// every forge, so the filtered/unkeyable split cannot drift
+/// per source.
+pub(crate) fn row_admission(keyable: bool, admitted: Option<bool>) -> RowAdmission {
+    if !keyable {
+        return RowAdmission::DropUnkeyable;
+    }
+    match admitted {
+        Some(true) => RowAdmission::Admit,
+        Some(false) => RowAdmission::DropFiltered,
+        None => RowAdmission::DropUnkeyable,
     }
 }
 

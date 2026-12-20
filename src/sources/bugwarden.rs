@@ -34,7 +34,7 @@ use crate::http::{HttpClient, HttpError};
 use crate::sources::{
     ForgeDescription, ForgeKind, ForgeSource, ItemKind, MAX_POLL_PAGES, PollLedger, PollPage,
     PollScope, RowDedup, RowVerdict, SourceError, SourceHealth, SourceItem, bugzilla_handle,
-    parse_failure_description,
+    parse_failure_description, row_admission,
 };
 use serde::Deserialize;
 
@@ -376,7 +376,7 @@ impl ForgeSource for BugwardenSource<'_> {
                 // a named scope that cannot admit an empty target
                 // still blocks the sweep. Mirrors the GitLab poll's
                 // unkeyable-row handling.
-                if ledger.drop_unkeyable(target.is_empty()) {
+                if !ledger.admit(row_admission(bug.id > 0 && !target.is_empty(), Some(true))) {
                     continue;
                 }
                 // A repeated row (the offset windows shifted
@@ -486,6 +486,24 @@ mod tests {
         assert_eq!(items[0].status, "CONFIRMED");
         assert_eq!(items[0].target, "openSUSE Tumbleweed/foo");
         assert_eq!(items[1].handle, "bugzilla:bugzilla.opensuse.org:914908");
+    }
+
+    #[test]
+    fn poll_admission_drops_zero_id_bug_as_unkeyable() {
+        // A bug id is positive: id 0 names no bug, so the row
+        // cannot be keyed and the poll reports truncated
+        // instead of claiming a complete list.
+        let search = "foo";
+        let body = r#"{"bugs": [
+            {"id": 0, "summary": "zero", "status": "CONFIRMED", "creator": "alice@example.com", "assigned_to": "alice@example.com", "product": "p", "component": "c"},
+            {"id": 7, "summary": "real", "status": "CONFIRMED", "creator": "alice@example.com", "assigned_to": "alice@example.com", "product": "p", "component": "c"}
+        ]}"#;
+        let http =
+            FakeHttpClient::new().with(&search_url(search, &assignees(), POLL_LIMIT + 1), body);
+        let source = BugwardenSource::new(&http, search, &assignees(), None);
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert!(page.truncated);
     }
 
     #[test]
@@ -652,7 +670,7 @@ mod tests {
     }
 
     fn many_bugs_json(count: u64) -> String {
-        let bugs: Vec<String> = (0..count)
+        let bugs: Vec<String> = (1..=count)
             .map(|id| {
                 format!(
                     r#"{{"id": {id}, "summary": "bug {id}", "status": "CONFIRMED", "creator": "a", "assigned_to": "alice@example.com", "product": "p", "component": "c"}}"#

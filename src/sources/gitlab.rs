@@ -30,6 +30,7 @@ use crate::sources::{
     ForgeDescription, ForgeKind, ForgeSource, ItemKind, MAX_POLL_PAGES, PollLedger, PollPage,
     PollScope, RowDedup, RowVerdict, SourceError, SourceHealth, SourceItem, best_effort_identity,
     gitlab_handle, is_own_item, parse_failure_description, parse_list_rows, reject_non_bare_host,
+    row_admission,
 };
 use serde::Deserialize;
 use std::cell::RefCell;
@@ -325,7 +326,7 @@ impl ForgeSource for GitLabSource<'_> {
                 // the row is dropped before counting toward the
                 // limit, so an unkeyable row never consumes a slot
                 // a keyable row needs.
-                if ledger.drop_unkeyable(target.is_empty()) {
+                if ledger.drop_unkeyable(target.is_empty() || mr.iid == 0 || mr.project_id == 0) {
                     continue;
                 }
                 // A repeated row (the offset windows shifted
@@ -344,6 +345,24 @@ impl ForgeSource for GitLabSource<'_> {
                 if !scope.admits(&target) {
                     continue;
                 }
+                // Admission backstop: the list asks for opened
+                // merge requests, but the answer is not trusted.
+                // A closed or merged row is filtered; an empty,
+                // locked, or unknown state is never rewritten to
+                // opened — it is unkeyable and reports truncated,
+                // so a transient lock cannot sweep the record.
+                // After the dedup observe, like the scope filter,
+                // and before counting or marking kept.
+                if !ledger.admit(row_admission(
+                    true,
+                    match mr.state.as_str() {
+                        "opened" => Some(true),
+                        "closed" | "merged" => Some(false),
+                        _ => None,
+                    },
+                )) {
+                    continue;
+                }
                 ledger.count_row(is_own_item(
                     ForgeKind::GitLab,
                     identity.as_deref(),
@@ -358,11 +377,7 @@ impl ForgeSource for GitLabSource<'_> {
                         mr.title,
                         mr.author.username,
                         ItemKind::Submission,
-                        if mr.state.is_empty() {
-                            "opened".to_string()
-                        } else {
-                            mr.state
-                        },
+                        mr.state,
                         target,
                     )
                     .with_assignees(
@@ -481,6 +496,32 @@ mod tests {
         assert_eq!(source.identity_username().as_deref(), Some("octocat"));
         assert!(http.gets().is_empty());
         assert!(http.bearer_gets().contains(&user_url()));
+    }
+
+    #[test]
+    fn poll_admission_drops_non_opened_empty_state_and_zero_id_rows() {
+        // The list query asks for opened merge requests, but the
+        // answer is not trusted: closed/merged rows are filtered,
+        // while an empty or locked state (never rewritten to
+        // opened) and a zero iid/project_id are unkeyable, so the
+        // poll reports truncated.
+        let body = r#"[
+            {"iid": 7, "project_id": 42, "title": "open", "state": "opened", "author": {"username": "alice"}, "assignees": [], "reviewers": [], "references": {"full": "group/project!7"}},
+            {"iid": 8, "project_id": 42, "title": "closed", "state": "closed", "author": {"username": "alice"}, "assignees": [], "reviewers": [], "references": {"full": "group/project!8"}},
+            {"iid": 9, "project_id": 42, "title": "merged", "state": "merged", "author": {"username": "alice"}, "assignees": [], "reviewers": [], "references": {"full": "group/project!9"}},
+            {"iid": 10, "project_id": 42, "title": "stateless", "author": {"username": "alice"}, "assignees": [], "reviewers": [], "references": {"full": "group/project!10"}},
+            {"iid": 11, "project_id": 42, "title": "locked", "state": "locked", "author": {"username": "alice"}, "assignees": [], "reviewers": [], "references": {"full": "group/project!11"}},
+            {"iid": 0, "project_id": 42, "title": "zero iid", "state": "opened", "author": {"username": "alice"}, "assignees": [], "reviewers": [], "references": {"full": "group/project!0"}},
+            {"iid": 12, "project_id": 0, "title": "zero project", "state": "opened", "author": {"username": "alice"}, "assignees": [], "reviewers": [], "references": {"full": "group/project!12"}}
+        ]"#;
+        let http = FakeHttpClient::new()
+            .with(&user_url(), user_json())
+            .with(&mrs_url(GITLAB_MAX_PER_PAGE), body);
+        let source = new_source(&http);
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].status, "opened");
+        assert!(page.truncated);
     }
 
     #[test]
