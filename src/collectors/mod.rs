@@ -369,13 +369,17 @@ pub fn is_semver_prerelease_version(version: &str) -> bool {
     // as before, so `01`, `1.` and `.1` still fail closed at
     // the parser instead of being laundered into stable.
     let segment_count = core.bytes().filter(|b| *b == b'.').count() + 1;
-    let numeric_core = !core.is_empty()
+    // Only a short core can pad, so a full (or longer) core skips
+    // the digit/empty-segment scan entirely and goes to the
+    // parser as written.
+    let numeric_core = segment_count <= 2
+        && !core.is_empty()
         && core.bytes().all(|b| b.is_ascii_digit() || b == b'.')
         && !core.starts_with('.')
         && !core.ends_with('.')
         && !core.contains("..");
     let padded;
-    let candidate = if numeric_core && segment_count <= 2 {
+    let candidate = if numeric_core {
         padded = if segment_count == 1 {
             format!("{core}.0.0{suffix}")
         } else {
@@ -639,8 +643,15 @@ mod tests {
         assert!(!is_semver_prerelease_version("2.0.0+build.rc1"));
         assert!(is_semver_prerelease_version("2.0.0-beta.1+build"));
         assert!(!is_semver_prerelease_version("2.0.0"));
+        assert!(!is_semver_prerelease_version("1"));
         assert!(!is_semver_prerelease_version("1.0"));
         assert!(is_semver_prerelease_version(""));
+        // Malformed cores are never padded into stable: short
+        // cores with empty segments or leading zeros, and full
+        // cores the parser rejects, all fail closed.
+        for version in ["01", "1.", ".1", "1..0", "01.0.0", "1.0.0.0", "1..0.0"] {
+            assert!(is_semver_prerelease_version(version), "{version:?}");
+        }
     }
 
     #[test]
