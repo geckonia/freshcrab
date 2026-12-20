@@ -192,9 +192,10 @@ pub struct PackageCheck {
     pub entry: Option<QueueEntry>,
     pub outcomes: Vec<CollectorOutcome>,
     pub probed: bool,
-    /// The upstream confirm error, when the confirm step errored:
-    /// the candidate stays unconfirmed, and the sweep records the
-    /// failure in coverage instead of reading Complete.
+    /// The upstream confirm error, when a candidate's confirm
+    /// step errored: present even when an older candidate
+    /// confirmed and queued, and the sweep records the failure
+    /// in coverage instead of reading Complete.
     pub confirm_error: Option<String>,
     /// The override notes for this package: a note per override
     /// application that suppressed an entry (a pin, a track
@@ -660,7 +661,10 @@ impl<'a> Watcher<'a> {
         // An upstream confirm error with nothing confirming fails
         // the confirmation: the candidate stays unconfirmed (never
         // queued on a garbage upstream response), and the failure
-        // is logged.
+        // is logged. When an older candidate confirms after the
+        // error, the error still rides back in `confirm_error`:
+        // the fallback queues, but the possibly-missed newer
+        // release stays visible in coverage.
         // The confirmation input is the kept candidates as the only
         // ones that may queue, plus the dropped ones as
         // corroboration only: they can agree with a kept version,
@@ -675,20 +679,39 @@ impl<'a> Watcher<'a> {
             .chain(dropped.iter().cloned())
             .collect();
         let registry_decided = registry_candidate.is_some();
-        let candidate = if let Some(candidate) = registry_candidate {
-            candidate
+        let (candidate, confirm_error) = if let Some(candidate) = registry_candidate {
+            (candidate, None)
         } else {
-            match confirmed_candidate_with_corroboration(
+            let confirmation = confirmed_candidate_with_corroboration(
                 &candidates,
                 &corroborators,
                 upstream_ref,
                 package,
                 tag_filter.as_ref(),
-            ) {
-                Ok(Some(candidate)) => candidate,
-                Ok(None) => {
+            );
+            let confirm_error = confirmation.deferred_error.map(|error| {
+                match &confirmation.candidate {
+                    Some(candidate) => eprintln!(
+                        "warning: upstream confirm failed for {package}: {error}; falling back to confirmed {}",
+                        candidate.version
+                    ),
+                    None => eprintln!(
+                        "warning: upstream confirm failed for {package}: {error}; treating as unconfirmed"
+                    ),
+                }
+                error.to_string()
+            });
+            match confirmation.candidate {
+                Some(candidate) => (candidate, confirm_error),
+                None => {
                     let mut notes = Vec::new();
-                    if let Some(filter) = &tag_filter {
+                    // A confirm error means the stream's contents
+                    // are unknown: no tag-rejection note may claim
+                    // the version absent. The error itself
+                    // surfaces in coverage.
+                    if confirm_error.is_none()
+                        && let Some(filter) = &tag_filter
+                    {
                         // The filter rejected every candidate (or
                         // there was no checker to ask): the newest
                         // candidate is newer than Factory, so the
@@ -717,25 +740,7 @@ impl<'a> Watcher<'a> {
                         entry: None,
                         outcomes,
                         probed: true,
-                        confirm_error: None,
-                        notes,
-                        authoritative_lost: false,
-                        authoritative_no_stable: false,
-                    });
-                }
-                Err(e) => {
-                    eprintln!(
-                        "warning: upstream confirm failed for {package}: {e}; treating as unconfirmed"
-                    );
-                    let notes: Vec<WatcherNote> = registry_note.into_iter().collect();
-                    for note in &notes {
-                        dry_note(note);
-                    }
-                    return Ok(PackageCheck {
-                        entry: None,
-                        outcomes,
-                        probed: true,
-                        confirm_error: Some(e.to_string()),
+                        confirm_error,
                         notes,
                         authoritative_lost: false,
                         authoritative_no_stable: false,
@@ -787,7 +792,7 @@ impl<'a> Watcher<'a> {
                             entry: None,
                             outcomes,
                             probed: true,
-                            confirm_error: None,
+                            confirm_error: confirm_error.clone(),
                             notes,
                             authoritative_lost: false,
                             authoritative_no_stable: false,
@@ -827,7 +832,7 @@ impl<'a> Watcher<'a> {
                     entry: None,
                     outcomes,
                     probed: true,
-                    confirm_error: None,
+                    confirm_error: confirm_error.clone(),
                     notes,
                     authoritative_lost: false,
                     authoritative_no_stable: false,
@@ -850,7 +855,7 @@ impl<'a> Watcher<'a> {
                 entry: Some(entry),
                 outcomes,
                 probed: true,
-                confirm_error: None,
+                confirm_error,
                 notes: Vec::new(),
                 authoritative_lost: false,
                 authoritative_no_stable: false,
@@ -864,7 +869,7 @@ impl<'a> Watcher<'a> {
                 entry: None,
                 outcomes,
                 probed: true,
-                confirm_error: None,
+                confirm_error,
                 notes,
                 authoritative_lost: false,
                 authoritative_no_stable: false,
@@ -2768,6 +2773,52 @@ mod tests {
     }
 
     #[test]
+    fn confirm_error_on_newer_stays_visible_when_older_queues() {
+        // The lone Anitya 2.1 reaches the upstream check and
+        // errors; the older multi-source Repology 2.0 still
+        // queues, but the error is not dropped with the fallback:
+        // coverage stays Partial and names the failure, so a
+        // possibly-missed newer release never reads Complete.
+        let http = FakeHttpClient::new()
+            .with(
+                "https://repology.org/api/v1/project/foo",
+                r#"[{"repo": "fedora_41", "version": "2.0", "status": "newest"}, {"repo": "debian_12", "version": "2.0", "status": "newest"}]"#,
+            )
+            .with(
+                "https://release-monitoring.org/api/v2/projects/?name=foo&items_per_page=250",
+                r#"{"items": [{"name": "foo", "stable_versions": ["2.1"]}]}"#,
+            )
+            .with(
+                "https://distrowatch.com/table.php?distribution=opensuse",
+                "<table><tr><td>bar</td><td>1.0</td></tr></table>",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+                "Name: foo\nVersion: 1.9\n",
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let obs = Box::leak(Box::new(crate::test_support::test_obs_client(http)));
+        let watcher = Watcher::new(
+            http,
+            FactoryClient::new(obs),
+            Some(Box::new(FailingUpstream)),
+            live(),
+        );
+        let (entries, coverage) = watcher.check_packages(&["foo"], &[]);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].upstream_version, "2.0");
+        assert!(matches!(coverage.verdict, CoverageVerdict::Partial { .. }));
+        assert!(
+            coverage
+                .warnings
+                .iter()
+                .any(|w| w.contains("upstream confirm failed for foo")),
+            "{:?}",
+            coverage.warnings
+        );
+    }
+
+    #[test]
     fn probed_package_counts_as_checked() {
         // The positive side of the flag: a package whose collectors
         // ran is probed even when no candidate confirms.
@@ -3157,6 +3208,50 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].upstream_version, "2.0");
         assert!(coverage.notes.is_empty());
+    }
+
+    #[test]
+    fn tag_confirm_error_is_not_a_tag_rejection_note() {
+        // The tag checker errors: absence from the stream is
+        // unknown, so no note may claim "no release on the stream"
+        // — the confirm error surfaces in coverage instead.
+        struct FailingTaggedUpstream;
+        impl crate::collectors::upstream::UpstreamChecker for FailingTaggedUpstream {
+            fn confirm(&self, _package: &str, _version: &str) -> Result<bool, HttpError> {
+                Err(HttpError::Other("garbage upstream body".to_string()))
+            }
+            fn confirm_tagged(
+                &self,
+                package: &str,
+                version: &str,
+                _filter: &crate::collectors::upstream::TagFilter,
+            ) -> Result<bool, HttpError> {
+                self.confirm(package, version)
+            }
+        }
+        let http = sweep_http(&[("rust", "1.9", "2.0")]);
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let obs = Box::leak(Box::new(crate::test_support::test_obs_client(http)));
+        let watcher = Watcher::new(
+            http,
+            FactoryClient::new(obs),
+            Some(Box::new(FailingTaggedUpstream)),
+            live(),
+        );
+        let overrides =
+            overrides_for("package_overrides:\n  rust:\n    track:\n      tag_prefix: rust-v\n");
+        let (entries, coverage) = watcher.check_packages(&["rust"], &overrides);
+        assert!(entries.is_empty());
+        assert!(coverage.notes.is_empty(), "{:?}", coverage.notes);
+        assert!(matches!(coverage.verdict, CoverageVerdict::Partial { .. }));
+        assert!(
+            coverage
+                .warnings
+                .iter()
+                .any(|w| w.contains("upstream confirm failed for rust")),
+            "{:?}",
+            coverage.warnings
+        );
     }
 
     #[test]

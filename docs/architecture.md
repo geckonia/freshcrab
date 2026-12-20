@@ -893,10 +893,11 @@ breaking ties) and the first confirmed candidate queues: a stale
 primary collector does not suppress a newer version the other
 collectors confirm, and an unconfirmed newer candidate does not veto
 a confirmed older one. An upstream check that errors on one candidate
-is deferred while the remaining candidates are tried and surfaces only
-when nothing confirms. A registry track keeps its selected collector
-as the only candidate that may queue; the other collectors only
-corroborate it.
+is deferred while the remaining candidates are tried and surfaces in
+coverage whether or not an older candidate confirms — the fallback
+queues, but the failure is never silently dropped. A registry track
+keeps its selected collector as the only candidate that may queue; the
+other collectors only corroborate it.
 
 A candidate version is queued only when it is confirmed:
 

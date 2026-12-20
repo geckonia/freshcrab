@@ -32,10 +32,12 @@ struct AnityaResponse {
 #[derive(Debug, Deserialize)]
 struct AnityaProject {
     name: String,
-    /// Stable versions, newest first. Absent or empty means the
-    /// project has no stable release to candidate.
+    /// Stable versions, newest first. Absent, empty, or an
+    /// explicit null means the project has no stable release to
+    /// candidate: null is the empty list, not a shape change, so
+    /// one project's null never poisons a multi-project response.
     #[serde(default)]
-    stable_versions: Vec<String>,
+    stable_versions: Option<Vec<String>>,
 }
 
 impl AnityaProject {
@@ -43,7 +45,7 @@ impl AnityaProject {
     /// An empty first entry is a shape change, not a version, and
     /// reads Lost instead of falling through to the next entry.
     fn candidate_version(&self) -> Result<Option<String>, HttpError> {
-        match self.stable_versions.first() {
+        match self.stable_versions.as_deref().and_then(<[String]>::first) {
             None => Ok(None),
             Some(version) if version.trim().is_empty() => Err(HttpError::Other(
                 "invalid Anitya response: empty stable version".to_string(),
@@ -182,6 +184,42 @@ mod tests {
         ] {
             assert_eq!(parse_anitya_response(body, "foo").unwrap(), None, "{body}");
         }
+    }
+
+    #[test]
+    fn null_stable_versions_reads_as_no_stable() {
+        // An explicit null is the empty list, not a shape change:
+        // it must not poison a multi-project response. A matching
+        // project with null has no candidate, a null on another
+        // project does not hide the matching one, and duplicates
+        // treat null like [] (agreeing with it, disagreeing with a
+        // version).
+        let matching_null = r#"{"items": [
+            {"name": "bar", "stable_versions": ["9.9"]},
+            {"name": "foo", "version": "2.1rc1", "stable_versions": null}
+        ], "total_items": 2}"#;
+        assert_eq!(parse_anitya_response(matching_null, "foo").unwrap(), None);
+        let other_null = r#"{"items": [
+            {"name": "bar", "stable_versions": null},
+            {"name": "foo", "stable_versions": ["2.0"]}
+        ], "total_items": 2}"#;
+        assert_eq!(
+            parse_anitya_response(other_null, "foo")
+                .unwrap()
+                .unwrap()
+                .version,
+            "2.0"
+        );
+        let agreeing_null = r#"{"items": [
+            {"name": "foo", "stable_versions": null},
+            {"name": "Foo", "stable_versions": []}
+        ], "total_items": 2}"#;
+        assert_eq!(parse_anitya_response(agreeing_null, "foo").unwrap(), None);
+        let disagreeing_null = r#"{"items": [
+            {"name": "foo", "stable_versions": null},
+            {"name": "foo", "stable_versions": ["2.0"]}
+        ], "total_items": 2}"#;
+        assert!(parse_anitya_response(disagreeing_null, "foo").is_err());
     }
 
     #[test]
