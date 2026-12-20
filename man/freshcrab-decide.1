@@ -4,7 +4,7 @@
 .SH NAME
 freshcrab\-decide \- record a human decision on an escalated update\-queue item and unpark it: the entry returns to pending with the decision attached, and the next dispatch resumes from the unknown step
 .SH SYNOPSIS
-\fBfreshcrab decide\fR [\fB\-\-packages\fR] [\fB\-\-packages\-file\fR] [\fB\-\-maintainer\fR] [\fB\-\-review\-event\-id\fR] [\fB\-\-snapshot\-hash\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-fingerprint\fR> <\fB\-\-decision\fR> <\fB\-\-decided\-by\fR> <\fIpackage\fR> 
+\fBfreshcrab decide\fR [\fB\-\-packages\fR] [\fB\-\-packages\-file\fR] [\fB\-\-instance\fR] [\fB\-\-maintainer\fR] [\fB\-\-review\-event\-id\fR] [\fB\-\-snapshot\-hash\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-fingerprint\fR> <\fB\-\-decision\fR> <\fB\-\-decided\-by\fR> <\fIpackage\fR> 
 .SH DESCRIPTION
 record a human decision on an escalated update\-queue item and unpark it: the entry returns to pending with the decision attached, and the next dispatch resumes from the unknown step
 .SH OPTIONS
@@ -23,6 +23,9 @@ who decided
 .TP
 \fB\-\-packages\-file\fR \fI<path>\fR
 check only the packages listed in the file (one per line, `#` comments, blank lines skipped). Combines with \-\-packages; conflicts with \-\-maintainer. Global: available after a subcommand too
+.TP
+\fB\-\-instance\fR \fI<instance>\fR
+the instance whose entry the decision answers; required when the package exists on several instances, and the empty string selects the default instance
 .TP
 \fB\-\-maintainer\fR \fI<login>\fR
 check only the packages LOGIN maintains on OBS (membership search, role maintainer). Conflicts with \-\-packages and \-\-packages\-file. Global: available after a subcommand too

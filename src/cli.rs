@@ -193,6 +193,10 @@ pub enum Commands {
         #[arg(long, value_name = "who")]
         decided_by: String,
 
+        /// the instance whose entry the decision answers; required when the package exists on several instances, and the empty string selects the default instance
+        #[arg(long, value_name = "instance")]
+        instance: Option<String>,
+
         /// the server-side review-event id (review items: part of the approval-evidence triple with --snapshot-hash)
         #[arg(long, value_name = "id")]
         review_event_id: Option<String>,
@@ -1081,6 +1085,7 @@ mod tests {
                 fingerprint,
                 decision,
                 decided_by,
+                instance,
                 review_event_id,
                 snapshot_hash,
             }) => {
@@ -1088,10 +1093,40 @@ mod tests {
                 assert_eq!(fingerprint, "build:why?");
                 assert_eq!(decision, "mechanical: retry");
                 assert_eq!(decided_by, "tom");
+                assert_eq!(instance, None);
                 assert_eq!(review_event_id, None);
                 assert_eq!(snapshot_hash, None);
             }
             _ => panic!("expected the decide subcommand"),
+        }
+    }
+
+    #[test]
+    fn decide_subcommand_instance_keeps_omitted_distinct_from_empty() {
+        // --instance "" explicitly selects the default instance;
+        // omitting it leaves the package-only selector.
+        for (args, expected) in [
+            (vec![], None),
+            (vec!["--instance", ""], Some(String::new())),
+            (vec!["--instance", "other"], Some("other".to_string())),
+        ] {
+            let mut argv = vec![
+                "freshcrab",
+                "decide",
+                "foo",
+                "--fingerprint",
+                "build:why?",
+                "--decision",
+                "go",
+                "--decided-by",
+                "tom",
+            ];
+            argv.extend(args);
+            let cli = Cli::try_parse_from(argv).unwrap();
+            match cli.command {
+                Some(Commands::Decide { instance, .. }) => assert_eq!(instance, expected),
+                _ => panic!("expected the decide subcommand"),
+            }
         }
     }
 
