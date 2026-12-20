@@ -295,10 +295,7 @@ fn legacy_proxy_cannot_preview_or_apply_even_with_valid_json() {
             &mut ScanCache::default(),
         );
         let response = std::io::read_to_string(client).unwrap();
-        assert!(
-            response.starts_with(&format!("HTTP/1.1 {status} ")),
-            "{response}"
-        );
+        assert!(response.starts_with(&format!("HTTP/1.1 {status} ")),);
     };
     for (action, body) in [
         ("", &apply),
@@ -372,10 +369,7 @@ fn legacy_proxy_cannot_preview_or_apply_even_with_valid_json() {
             &mut ScanCache::default(),
         );
         let response = std::io::read_to_string(client).unwrap();
-        assert!(
-            response.starts_with(&format!("HTTP/1.1 {status} ")),
-            "{response}"
-        );
+        assert!(response.starts_with(&format!("HTTP/1.1 {status} ")),);
     }
 }
 
