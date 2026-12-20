@@ -151,28 +151,114 @@ fn total_size(headers: &HeaderMap, ranged: bool) -> Option<u64> {
         .and_then(|value| value.trim().parse::<u64>().ok())
 }
 
-/// The served identity of a streamed download: the `ETag` when the
-/// server sends one, else `Last-Modified`, else the final URI after
-/// redirects when it differs from the requested URL (the dump's
-/// `latest` file redirects to a dated file, so the URI changes at
-/// the rollover too). The dump downloader records this with its
-/// partial file and restarts from zero when it changes, instead of
-/// splicing two different dumps together.
-fn stream_identity(response: &ureq::http::Response<ureq::Body>, url: &str) -> Option<String> {
+/// The served identity of a streamed download. A validator
+/// (`ETag`, else `Last-Modified`) names the content: the same
+/// validator under a new clock generation is still the previous
+/// generation's dump. The final URI after redirects only names
+/// the location: a changed URI proves a changed dump (the
+/// `latest` file redirects to a dated file), but the same URI
+/// proves nothing — new content can be served from it — so a
+/// URI identity never holds a generation back. The dump
+/// downloader records this with its partial file and restarts
+/// from zero when it changes, instead of splicing two
+/// different dumps together.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamIdentity {
+    Validator(String),
+    Uri(String),
+}
+
+impl StreamIdentity {
+    pub fn validator(value: impl Into<String>) -> Self {
+        StreamIdentity::Validator(value.into())
+    }
+
+    pub fn uri(value: impl Into<String>) -> Self {
+        StreamIdentity::Uri(value.into())
+    }
+
+    /// True when equality with a recorded identity proves the
+    /// content is unchanged: a validator does, a URI does not.
+    pub fn proves_unchanged(&self) -> bool {
+        matches!(self, StreamIdentity::Validator(_))
+    }
+}
+
+/// The stored shape of a [`StreamIdentity`]: a tagged object.
+/// A plain string is the shape written before the kind was
+/// recorded; it reads as a validator, which is safe either
+/// way — a legacy URI then differs in kind from the URI the
+/// server states now, so it promotes instead of holding the
+/// generation, and a legacy validator still matches.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+enum StreamIdentityRepr {
+    Legacy(String),
+    Tagged {
+        kind: StreamIdentityKind,
+        value: String,
+    },
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum StreamIdentityKind {
+    Validator,
+    Uri,
+}
+
+impl serde::Serialize for StreamIdentity {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let (kind, value) = match self {
+            StreamIdentity::Validator(value) => (StreamIdentityKind::Validator, value),
+            StreamIdentity::Uri(value) => (StreamIdentityKind::Uri, value),
+        };
+        StreamIdentityRepr::Tagged {
+            kind,
+            value: value.clone(),
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for StreamIdentity {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(match StreamIdentityRepr::deserialize(deserializer)? {
+            StreamIdentityRepr::Legacy(value) => StreamIdentity::Validator(value),
+            StreamIdentityRepr::Tagged {
+                kind: StreamIdentityKind::Validator,
+                value,
+            } => StreamIdentity::Validator(value),
+            StreamIdentityRepr::Tagged {
+                kind: StreamIdentityKind::Uri,
+                value,
+            } => StreamIdentity::Uri(value),
+        })
+    }
+}
+
+fn stream_identity(
+    response: &ureq::http::Response<ureq::Body>,
+    url: &str,
+) -> Option<StreamIdentity> {
     let headers = response.headers();
     headers
         .get("etag")
         .and_then(|value| value.to_str().ok())
-        .map(str::to_string)
+        .map(StreamIdentity::validator)
         .or_else(|| {
             headers
                 .get("last-modified")
                 .and_then(|value| value.to_str().ok())
-                .map(str::to_string)
+                .map(StreamIdentity::validator)
         })
         .or_else(|| {
             let uri = response.get_uri().to_string();
-            if uri != url { Some(uri) } else { None }
+            if uri != url {
+                Some(StreamIdentity::uri(uri))
+            } else {
+                None
+            }
         })
 }
 
@@ -601,12 +687,11 @@ pub fn bearer_auth_header(token: &str) -> String {
 /// A streamed GET: the body reader, the status, the total size
 /// when the server states it (`Content-Range` on a 206,
 /// `Content-Length` on a 200), and the served identity when the
-/// server states one (`ETag`, else `Last-Modified`, else the final
-/// URI after redirects). The dump download reads ~2.6 GB through
-/// this shape instead of loading the body into a String; the
-/// identity lets a resume tell today's dump from yesterday's
-/// after the 04:00 UTC rollover.
-pub type StreamedGet = (Box<dyn Read>, u16, Option<u64>, Option<String>);
+/// server states one (see [`StreamIdentity`]). The dump
+/// download reads ~2.6 GB through this shape instead of loading
+/// the body into a String; the identity lets a resume tell
+/// today's dump from yesterday's after the 04:00 UTC rollover.
+pub type StreamedGet = (Box<dyn Read>, u16, Option<u64>, Option<StreamIdentity>);
 
 /// A synchronous HTTP client. Returns response bodies as strings.
 ///
@@ -1176,7 +1261,7 @@ pub struct FakeHttpClient {
     /// `Last-Modified` / final URI): the dump downloader records
     /// the identity with its partial file and restarts when it
     /// changes.
-    stream_identities: HashMap<String, String>,
+    stream_identities: HashMap<String, StreamIdentity>,
     post_responses: HashMap<String, (u16, String)>,
     put_responses: HashMap<String, (u16, String)>,
     delete_responses: HashMap<String, (u16, String)>,
@@ -1241,13 +1326,24 @@ impl FakeHttpClient {
         self
     }
 
-    /// Serve an identity with a streamed response for `get_stream`
-    /// to `url`: the dump downloader records it with the partial
-    /// file, so a test can serve a different dump under a different
-    /// identity and pin the rollover restart.
+    /// Serve a validator identity with a streamed response for
+    /// `get_stream` to `url`: the dump downloader records it
+    /// with the partial file, so a test can serve a different
+    /// dump under a different identity and pin the rollover
+    /// restart.
     pub fn with_stream_identity(mut self, url: &str, identity: &str) -> Self {
         self.stream_identities
-            .insert(url.to_string(), identity.to_string());
+            .insert(url.to_string(), StreamIdentity::validator(identity));
+        self
+    }
+
+    /// Serve a URI identity (a redirect target with no
+    /// validator) with a streamed response for `get_stream` to
+    /// `url`: it proves a changed dump when it changes, never
+    /// an unchanged one.
+    pub fn with_stream_uri_identity(mut self, url: &str, identity: &str) -> Self {
+        self.stream_identities
+            .insert(url.to_string(), StreamIdentity::uri(identity));
         self
     }
 
@@ -2458,28 +2554,47 @@ mod tests {
         // The real client's header plumbing: a 206 carries the
         // total in Content-Range and the identity in ETag; a 200
         // carries the total in Content-Length and the identity
-        // falls back to Last-Modified. The dump downloader trusts
-        // both, so they are pinned against a live local server,
-        // not just through the Fake.
+        // falls back to Last-Modified; with neither validator, a
+        // redirect's final URI is the identity, and it is a URI
+        // identity, not a validator. The dump downloader trusts
+        // all three, so they are pinned against a live local
+        // server, not just through the Fake.
         use std::io::Read;
         scripted_gets(
             &[
                 "206 Partial Content\r\nContent-Range: bytes 10-19/100\r\nETag: \"dump-a\"\r\n\r\n0123456789",
                 "200 OK\r\nContent-Length: 5\r\nLast-Modified: Wed, 16 Dec 2026 04:10:20 GMT\r\n\r\nhello",
+                "302 Found\r\nLocation: /dated\r\nContent-Length: 0\r\n\r\n",
+                "200 OK\r\nContent-Length: 5\r\n\r\nhello",
             ],
             |client, url| {
                 let (mut reader, status, total, identity) =
                     client.get_stream(url, Some(10)).unwrap();
                 assert_eq!(status, 206);
                 assert_eq!(total, Some(100));
-                assert_eq!(identity.as_deref(), Some("\"dump-a\""));
+                assert_eq!(identity, Some(StreamIdentity::validator("\"dump-a\"")));
                 let mut body = String::new();
                 reader.read_to_string(&mut body).unwrap();
                 assert_eq!(body, "0123456789");
                 let (mut reader, status, total, identity) = client.get_stream(url, None).unwrap();
                 assert_eq!(status, 200);
                 assert_eq!(total, Some(5));
-                assert_eq!(identity.as_deref(), Some("Wed, 16 Dec 2026 04:10:20 GMT"));
+                assert_eq!(
+                    identity,
+                    Some(StreamIdentity::validator("Wed, 16 Dec 2026 04:10:20 GMT"))
+                );
+                let mut body = String::new();
+                reader.read_to_string(&mut body).unwrap();
+                assert_eq!(body, "hello");
+                let (mut reader, status, _total, identity) = client.get_stream(url, None).unwrap();
+                assert_eq!(status, 200);
+                assert_eq!(
+                    identity,
+                    Some(StreamIdentity::uri(format!(
+                        "{}/dated",
+                        url.trim_end_matches("/pkg")
+                    )))
+                );
                 let mut body = String::new();
                 reader.read_to_string(&mut body).unwrap();
                 assert_eq!(body, "hello");
