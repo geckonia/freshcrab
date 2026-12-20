@@ -205,6 +205,7 @@ impl From<QueueError> for ReviewQueueError {
 /// distinction survives the hop the same way. Any other failure is
 /// a network error, with the original message kept. The mapping
 /// keys on the variant, never on the error text.
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn http_to_geectl(e: &HttpError) -> geectl::error::GeectlError {
     use geectl::error::{ErrorKind, GeectlError};
     match e {

@@ -40,6 +40,11 @@ gen = ["dep:clap_complete", "dep:clap_mangen"]
 # only by freshcrab-ui dev-dependencies; no shipped binary
 # enables it.
 test-clock = []
+# Test doubles (src/test_support.rs, http::FakeHttpClient):
+# enabled only by dev-dependencies (this package and
+# freshcrab-ui); no shipped binary enables it, so the fakes
+# are absent from the production library.
+test-support = []
 
 [dependencies]
 # Scratch checkout dirs for the stage-7b follow-up write
@@ -148,6 +153,12 @@ pep440_rs = "0.7"
 # (src/collectors/mod.rs): the semver crate is Cargo's own
 # grammar. No transitive dependencies.
 semver = "1"
+
+[dev-dependencies]
+# Self-reference so integration tests (and the gen bin tests)
+# build the library with the test doubles; dev-dependencies
+# never reach a shipped binary.
+freshcrab = { path = ".", features = ["test-support"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Darwin ACLs require acl_get_fd_np, not a Linux POSIX xattr probe.

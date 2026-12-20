@@ -1,7 +1,9 @@
 //! Shared test support: the queue/store construction helpers and
 //! the fake OBS gateway every suite builds by hand otherwise.
-//! Deliberately not `#[cfg(test)]`, like `FakeHttpClient`:
-//! integration tests build on these too.
+//! Gated behind `#[cfg(any(test, feature = "test-support"))]`
+//! (like `FakeHttpClient`): unit tests see it directly, and
+//! integration/UI tests enable the feature through
+//! dev-dependencies, so no shipped binary carries it.
 
 use crate::dry_run::DryRun;
 use crate::forward::ReviewerRole;

@@ -33,4 +33,4 @@ pedantic = { level = "allow", priority = -1 }
 
 [dev-dependencies]
 arc-swap = "1"
-freshcrab = { path = "../..", features = ["test-clock"] }
+freshcrab = { path = "../..", features = ["test-clock", "test-support"] }

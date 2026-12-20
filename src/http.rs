@@ -7,7 +7,9 @@
 //! User-Agent that links to the project repository, as Repology requires
 //! for bulk clients.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+#[cfg(any(test, feature = "test-support"))]
+use std::collections::HashSet;
 use std::fmt;
 use std::io::Read;
 use std::sync::Mutex;
@@ -1163,6 +1165,7 @@ impl HttpClient for UreqClient {
 /// assert a send took the `post_json` path (`Content-Type:
 /// application/json` on the real client) instead of the XML `post`
 /// path.
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Default)]
 pub struct FakeHttpClient {
     responses: HashMap<String, (u16, String)>,
@@ -1213,6 +1216,7 @@ pub struct FakeHttpClient {
     deletes: Mutex<Vec<String>>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl FakeHttpClient {
     pub fn new() -> Self {
         Self::default()
@@ -1503,6 +1507,7 @@ impl FakeHttpClient {
 /// instead of rounding: production's header read fails the whole
 /// read on invalid UTF-8, so rounding would model a body the
 /// server never sends.
+#[cfg(any(test, feature = "test-support"))]
 fn truncate_to_range(
     body: &str,
     headers: &[(&str, &str)],
@@ -1538,6 +1543,7 @@ fn truncate_to_range(
 /// presented as HTTP credentials: Signature credentials carry
 /// a username beside the key and authenticate; the key alone
 /// does not.
+#[cfg(any(test, feature = "test-support"))]
 fn ssh_key_http_refusal() -> geectl::error::GeectlError {
     geectl::error::GeectlError::new(
         geectl::error::ErrorKind::MissingCredentials,
@@ -1548,6 +1554,7 @@ fn ssh_key_http_refusal() -> geectl::error::GeectlError {
 /// Whether geectl credentials authenticate an HTTP request:
 /// Basic, Bearer, and Signature do, None does not, and a
 /// bare SSH key is refused, matching geectl's transport.
+#[cfg(any(test, feature = "test-support"))]
 fn geectl_credentialed(
     credentials: &geectl::auth::Credentials,
 ) -> Result<bool, geectl::error::GeectlError> {
@@ -1569,6 +1576,7 @@ fn geectl_credentialed(
 /// `map_ureq_webhook_error`), so
 /// a test that cans a 429 exercises the same variant production
 /// reads.
+#[cfg(any(test, feature = "test-support"))]
 fn canned(
     responses: &HashMap<String, (u16, String)>,
     url: &str,
@@ -1599,6 +1607,7 @@ fn canned(
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl HttpClient for FakeHttpClient {
     fn post_json(&self, url: &str, body: &str) -> Result<String, HttpError> {
         // The JSON path is recorded apart from `post`: a send that
@@ -1725,6 +1734,7 @@ impl HttpClient for FakeHttpClient {
 /// `tests/test_sr.rs` could not build a geectl client over the fake.
 /// Production leaves this impl unused — the binary builds a geectl
 /// `UreqClient` for the OBS client.
+#[cfg(any(test, feature = "test-support"))]
 impl geectl::http::HttpClient for FakeHttpClient {
     fn get(&self, url: &str) -> Result<String, geectl::error::GeectlError> {
         <Self as HttpClient>::get(self, url).map_err(|e| crate::error::http_to_geectl(&e))

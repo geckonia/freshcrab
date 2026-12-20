@@ -547,6 +547,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "clap_mangen",
+ "freshcrab",
  "fs2",
  "geectl",
  "gix-url",
