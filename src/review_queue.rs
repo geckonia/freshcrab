@@ -6333,12 +6333,18 @@ fn is_credential_misconfiguration(err: &GeectlError) -> bool {
     err.kind() != ErrorKind::CredentialsNotForwarded
 }
 
+/// One backend's paired credential resolution for a URL:
+/// credentials with their descriptor, `None` when nothing is
+/// configured for it.
+pub type PairedResolver<'a> =
+    &'a dyn Fn(&str) -> Result<Option<(Credentials, ResolvedCredential)>, GeectlError>;
+
 pub fn enumerate_instances_with(
     file_config: &geectl_config::Config,
     obs_default: &str,
     gitea_default: &str,
-    resolve_obs: &dyn Fn(&str) -> Result<Option<(Credentials, ResolvedCredential)>, GeectlError>,
-    resolve_gitea: &dyn Fn(&str) -> Result<Option<(Credentials, ResolvedCredential)>, GeectlError>,
+    resolve_obs: PairedResolver<'_>,
+    resolve_gitea: PairedResolver<'_>,
 ) -> InstanceScan {
     // Candidates: every named alias, then the two effective
     // defaults. Aliases come first so a named alias wins the

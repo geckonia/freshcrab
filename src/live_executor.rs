@@ -877,11 +877,15 @@ fn worker_descriptor(
 /// reads a GitHub, GitLab, Gitea, Bugzilla, Redmine, or Jira
 /// token or a notification webhook (forge polling runs in the
 /// daemon).
+/// The env selection split by origin: passthrough names and
+/// materialized name/value pairs.
+type EnvSelection = (Vec<String>, Vec<(String, String)>);
+
 fn credential_env_selection(
     model: &str,
     descriptor: Option<&geectl::auth::ResolvedCredential>,
     env: &WorkerEnv,
-) -> Result<(Vec<String>, Vec<(String, String)>), String> {
+) -> Result<EnvSelection, String> {
     let mut names: Vec<String> = descriptor
         .map(|descriptor| {
             descriptor
