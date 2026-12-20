@@ -73,6 +73,14 @@ jobs:
         run: python3 scripts/check-license-allowlist-test.py
       - name: Check the licence allowlist mirrors deny.toml
         run: python3 scripts/check-license-allowlist.py
+      # The image path lists are Python-checked for the same
+      # reason: the pull_request trigger and the main-push gate
+      # in docker-image.yml must name the same image inputs, and
+      # every Dockerfile COPY source must be covered by them.
+      - name: Run the image path parity check tests
+        run: python3 scripts/check-image-paths-test.py
+      - name: Check the image path lists stay aligned
+        run: python3 scripts/check-image-paths.py
       - uses: geckonia/shared-ci-actions/rust-checks@e2db4ab61373c63756fc66fa072197470f514301 # v2.0.0
         with:
           toolchain: stable
