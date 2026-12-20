@@ -57,7 +57,7 @@ jobs:
           fi
       # The shared pat-check action probes the PAT (liveness, push
       # permission, pull-requests:write) without creating anything.
-      - uses: geckonia/shared-ci-actions/pat-check@0860d3aa1de7183e2bda79be973095c05d026814 # main
+      - uses: geckonia/shared-ci-actions/pat-check@55efb4b971f8605a0f4c5ace31e8047db73d1eaa # main
         with:
           token: ${{ secrets.SKILL_TAG_BUMP_PAT }}
           token-name: SKILL_TAG_BUMP_PAT
