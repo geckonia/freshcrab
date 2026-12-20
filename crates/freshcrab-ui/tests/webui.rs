@@ -1309,13 +1309,13 @@ fn budget_panel_shows_the_config_warning() {
     );
     let html = freshcrab_ui::webui::render_budget_panel(&panel);
     assert!(
-        html.contains("warning: config unreadable: no such file (showing defaults)"),
+        html.contains("warning: config unreadable: no such file (showing last good config)"),
         "got: {html}"
     );
     let json = serde_json::to_value(budget_response(&panel, &[])).unwrap();
     assert_eq!(
         json["config_warning"],
-        "config unreadable: no such file (showing defaults)"
+        "config unreadable: no such file (showing last good config)"
     );
 }
 
@@ -1487,7 +1487,7 @@ fn dashboard_suppresses_orphaned_section_on_unreadable_config() {
 }
 
 #[test]
-fn dashboard_shows_kill_switch_unknown_on_unreadable_config() {
+fn dashboard_shows_last_good_config_banner_on_unreadable_config() {
     let snapshot = canned_snapshot();
     let config = canned_config();
     assert!(!config.kill_switch);
@@ -1507,7 +1507,13 @@ fn dashboard_shows_kill_switch_unknown_on_unreadable_config() {
         &freshcrab::api_dto::ToolMetricsDto::default(),
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
     );
-    assert!(html.contains("Kill switch state unknown"), "got: {html}");
+    // The banner names the last good config and the live
+    // pause, not an unknown kill-switch state on defaults.
+    assert!(
+        html.contains("Config unreadable")
+            && html.contains("showing last good config, live stages paused"),
+        "got: {html}"
+    );
     // Config fine and switch off: no note at all.
     let panel = canned_panel(&snapshot, &config);
     let html = freshcrab_ui::webui::render_dashboard(

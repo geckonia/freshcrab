@@ -466,18 +466,21 @@ pub struct BudgetDto {
 /// decide/priority responses and banners name. The UI holds no
 /// config file after the split.
 /// Freshness is the daemon's per-request reload discipline
-/// moved daemon-side: a failed reload serves defaults (never
-/// last-good) and carries the error in `config_error`, which
-/// also suppresses the orphaned section even when instances
-/// are present — the present set is partial then.
+/// moved daemon-side: a failed reload keeps serving the last
+/// good config (never the defaults, which would silently drop
+/// the kill switch and the caps) and carries the error in
+/// `config_error`, which also suppresses the orphaned section
+/// even when instances are present — the present set is
+/// partial then.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConfigViewDto {
     pub kill_switch: bool,
     /// The config-load error when the last reload failed and
-    /// defaults are being served; `None` when the config loaded.
-    /// The UI derives the panel warning and the kill-switch
-    /// "state unknown" banner from this — without it a broken
-    /// config would silently read as kill switch off.
+    /// the last good config is being served; `None` when the
+    /// config loaded. The UI derives the panel warning and the
+    /// kill-switch banner from this — without it a broken
+    /// config would silently read as the last good state with
+    /// live stages running.
     pub config_error: Option<String>,
     /// Maximum submit requests filed per day; `None` is
     /// unlimited.

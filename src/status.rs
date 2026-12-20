@@ -209,6 +209,21 @@ impl StatusData {
     pub(crate) fn config_warning(&self) -> Option<String> {
         Self::config_warning_for(self.config_error.as_deref())
     }
+
+    /// The config warning for a surface that keeps serving the
+    /// last good config on a failed reload (the daemon API): the
+    /// same line as `config_warning_for`, naming the last good
+    /// config instead of the defaults, so the warning never
+    /// claims values are defaults when they are the operator's
+    /// last loaded ones.
+    pub(crate) fn config_warning_last_good_for(config_error: Option<&str>) -> Option<String> {
+        config_error.map(|e| {
+            format!(
+                "config unreadable: {} (showing last good config)",
+                strip_newlines(e)
+            )
+        })
+    }
 }
 
 /// Render the live status view over all configured instances.

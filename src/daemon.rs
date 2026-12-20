@@ -2627,6 +2627,7 @@ fn cycle(
     breaker: &mut AuthBreaker,
     fingerprint: &str,
     requested: bool,
+    config_current: bool,
 ) -> (CycleOutcome, bool, Option<PollAttempt>) {
     // The observer caps reload every cycle: a tightened cap
     // applies from this cycle's budget gate, not from the next
@@ -2655,6 +2656,24 @@ fn cycle(
     // (like a paused one), it never acts; a gate that cannot be
     // trusted stops the daemon, like exhaustion.
     let live = dry_run.live() && !config.report_only;
+    // A failed config reload pauses the live stages, like the
+    // kill switch: the last good config stays loaded for the
+    // read-only surfaces, but acting on it live would defeat the
+    // edit that failed to load — it may have been the kill
+    // switch, dry-run, or a tightened cap. Dry-run and
+    // report-only cycles mutate nothing live, so they proceed
+    // on the last good config until the file loads again.
+    if live && !config_current {
+        eprintln!("config reload failed: live stages paused this cycle, nothing polled or filed");
+        return (
+            CycleOutcome::Paused,
+            queue_clean,
+            (!requested).then_some(PollAttempt::Skipped {
+                at: now,
+                reason: "config reload failed",
+            }),
+        );
+    }
     if let Err(e) = observer.require_finite_for_live(live).and_then(|_| {
         if live {
             observer.ensure_live_ledger(dry_run)
@@ -3085,7 +3104,8 @@ fn start_api_listener(
 /// Run the daemon: reclaim stale locks, check the budget is
 /// finite for a live run, then loop forever (until the monthly
 /// budget is spent). The config is reloaded each cycle; a reload
-/// failure keeps the last good config for that cycle. The queue is
+/// failure keeps the last good config loaded and pauses the live
+/// stages for that cycle (see `cycle`). The queue is
 /// reloaded each cycle too, when the previous cycle saved cleanly
 /// (see `maybe_reload_queue`), and the dry-run mode is re-resolved
 /// from the reloaded config unless the CLI or env overrode it at
@@ -3272,7 +3292,7 @@ pub fn run_daemon(
             Err(e) => {
                 config_current = false;
                 eprintln!(
-                    "cannot reload the config ({e}): keeping the last good config for this cycle"
+                    "cannot reload the config ({e}): keeping the last good config, live stages paused until it loads"
                 );
             }
         }
@@ -3383,6 +3403,7 @@ pub fn run_daemon(
                 &mut auth_breaker,
                 &fingerprint,
                 requested,
+                config_current,
             );
             queue.on_progress = None;
             // Publish the cycle-end state before releasing the
@@ -4053,6 +4074,7 @@ mod tests {
             &mut breaker,
             FP,
             false,
+            true,
         );
         assert!(
             matches!(outcome, CycleOutcome::Continue | CycleOutcome::Paused),
@@ -4106,6 +4128,7 @@ mod tests {
             &mut breaker,
             FP,
             false,
+            true,
         );
         assert!(matches!(outcome, CycleOutcome::Continue), "{outcome:?}");
         assert!(clean);
@@ -4171,6 +4194,7 @@ mod tests {
                 &mut breaker,
                 FP,
                 true,
+                true,
             );
             assert!(matches!(outcome, CycleOutcome::Continue) && poll.is_none());
             assert!(breaker.is_tripped());
@@ -4229,6 +4253,7 @@ mod tests {
             &metrics,
             &mut AuthBreaker::default(),
             FP,
+            true,
             true,
         );
         assert!(matches!(outcome, CycleOutcome::Continue) && clean && poll.is_none());
@@ -4291,6 +4316,7 @@ mod tests {
                 &Metrics::new(),
                 &mut AuthBreaker::default(),
                 FP,
+                true,
                 true,
             );
             assert!(matches!(
@@ -4421,6 +4447,7 @@ mod tests {
                 &mut breaker,
                 FP,
                 requested,
+                true,
             );
             assert_eq!(breaker.is_tripped(), tripped);
             assert!(
@@ -4471,6 +4498,103 @@ mod tests {
     }
 
     #[test]
+    fn cycle_pauses_live_stages_when_the_config_reload_failed() {
+        // A broken config edit must not keep acting live on the
+        // last good config: the edit may have been the kill
+        // switch or dry-run. The live cycle pauses like the kill
+        // switch — nothing polled or filed — while a dry-run
+        // cycle, which mutates nothing live, proceeds.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let queue_path = dir.path().join("queue.json");
+        let queue_path = queue_path.to_str().unwrap();
+        let mut queue = Queue::open(queue_path).unwrap();
+        let mut observer = observer_in(dir.path(), 300_000, 3_000_000_000);
+        let mut config = load_config_text("report_only: false\n").unwrap();
+        config.observer = settings(300_000, 3_000_000_000);
+        let geectl_http = geectl::http::UreqClient::new(geectl::http::Timeout::default()).unwrap();
+        let http = crate::http::UreqClient::new();
+        let fake = FakeHttpClient::new();
+        let obs = obs_with_creds(&fake);
+        let factory = FactoryClient::new(&obs);
+        let dry = live();
+        let watcher = Watcher::new(&fake, factory, None, &dry);
+        let (outcome, clean, poll) = cycle(
+            &geectl_http,
+            &http,
+            &obs,
+            &factory,
+            &watcher,
+            &config,
+            &mut queue,
+            &mut observer,
+            queue_path,
+            "review-ruleset.json",
+            &dry,
+            &Testing::new(false),
+            true,
+            &Metrics::new(),
+            &mut AuthBreaker::default(),
+            FP,
+            false,
+            false,
+        );
+        assert!(matches!(outcome, CycleOutcome::Paused), "{outcome:?}");
+        assert!(clean);
+        assert!(
+            matches!(
+                poll,
+                Some(PollAttempt::Skipped {
+                    reason: "config reload failed",
+                    ..
+                })
+            ),
+            "{poll:?}"
+        );
+        assert!(
+            fake.gets().is_empty() && fake.authed_gets().is_empty() && fake.posted().is_empty()
+        );
+        // The same broken reload under dry-run proceeds: the
+        // cycle is not paused (the poll fails on the empty fake,
+        // which is the cycle continuing, not pausing).
+        let preview = DryRun::new(true);
+        let watcher = Watcher::new(&fake, factory, None, &preview);
+        let (outcome, _, poll) = cycle(
+            &geectl_http,
+            &http,
+            &obs,
+            &factory,
+            &watcher,
+            &config,
+            &mut queue,
+            &mut observer,
+            queue_path,
+            "review-ruleset.json",
+            &preview,
+            &Testing::new(false),
+            true,
+            &Metrics::new(),
+            &mut AuthBreaker::default(),
+            FP,
+            false,
+            false,
+        );
+        assert!(
+            !matches!(outcome, CycleOutcome::Paused),
+            "dry-run must not pause on a broken reload: {outcome:?}"
+        );
+        assert!(
+            !matches!(
+                poll,
+                Some(PollAttempt::Skipped {
+                    reason: "config reload failed",
+                    ..
+                })
+            ),
+            "{poll:?}"
+        );
+    }
+
+    #[test]
     fn cycle_stops_when_the_budget_gate_cannot_be_trusted() {
         // A live cycle with an unlimited budget: the gate cannot
         // be trusted, so the cycle stops the daemon instead of
@@ -4508,6 +4632,7 @@ mod tests {
             &mut AuthBreaker::default(),
             FP,
             false,
+            true,
         );
         assert!(
             matches!(outcome, CycleOutcome::StopFailed(ref reason) if reason.contains("budget gate failed")),
@@ -4558,6 +4683,7 @@ mod tests {
             &mut AuthBreaker::default(),
             FP,
             false,
+            true,
         );
         assert!(
             matches!(outcome, CycleOutcome::StopFailed(ref reason) if reason.contains("budget check failed")),
