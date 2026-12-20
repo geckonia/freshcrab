@@ -10,6 +10,10 @@
 # freshcrab runs Wednesday 02:29 UTC in the organisation
 # stagger (one repository a night, Sunday free), so scheduled
 # mutants runs never stack across repositories.
+# Scheduled and manual runs share one concurrency group
+# with queue: max, so a dispatch queues behind a pending
+# weekly run instead of replacing it; cancel-in-progress:
+# false alone protects only the running run.
 # setup-rust owns the cargo cache, so mutants sets cache false:
 # one cache per job, saves on main only.
 # The report job maintains one tracking issue on scheduled runs.
@@ -27,6 +31,7 @@ permissions:
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
+  queue: max
 
 jobs:
   mutants:
