@@ -70,7 +70,7 @@ fn index_path(package: &str) -> Option<String> {
 /// is present-but-no-stable, never a miss (see `VersionOutcome`).
 /// The parse fails closed: an empty body, a line that is not an
 /// index entry, a name that does not match the requested crate,
-/// a duplicate or unparseable version, or an unparseable
+/// a duplicate or unparsable version, or an unparsable
 /// `pubtime` is an error, never a miss or a partial list — a
 /// 200-with-garbage must read Lost, not NotFound (see
 /// `collect_outcomes`). A missing `pubtime` only loses the
@@ -338,7 +338,7 @@ mod tests {
         // Every shape failure reads Lost, never a miss or a
         // partial list: garbage, an empty body, the old crate API
         // shape, a missing `yanked` flag, a duplicate version, an
-        // unparseable version and an unparseable `pubtime`.
+        // unparsable version and an unparsable `pubtime`.
         for body in [
             "not json",
             "",

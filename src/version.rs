@@ -76,6 +76,20 @@ pub fn is_newer(candidate: &str, current: &str) -> bool {
     compare_evr(candidate, current) == Ordering::Greater
 }
 
+/// `version` without a leading `v`/`V` tag prefix: a
+/// candidate read as `v2.0` names the same release as
+/// `2.0`, whichever side carries the prefix. Only a
+/// prefix before a digit strips, so `version1` keeps
+/// its spelling.
+pub(crate) fn strip_version_prefix(version: &str) -> &str {
+    let bytes = version.as_bytes();
+    if bytes.len() > 1 && matches!(bytes[0], b'v' | b'V') && bytes[1].is_ascii_digit() {
+        &version[1..]
+    } else {
+        version
+    }
+}
+
 /// The `Version:` field of one spec line, when the line sets it.
 /// The tag matches ASCII-casefolded. A trailing comment is not
 /// part of the version: the value is the first whitespace token
@@ -97,20 +111,23 @@ pub fn spec_release_line(line: &str) -> Option<String> {
     spec_tag_line(line, "release:")
 }
 
-/// The first token of a spec tag value: whitespace and a
-/// trailing `#` comment end it, except inside a `%{...}`
-/// macro, whose body may carry spaces (`%{defined dist}`).
-/// This is the one token reader every spec tag value uses.
-pub(crate) fn spec_value_token(rest: &str) -> &str {
-    let rest = rest.trim_start();
+/// The first token of a spec tag value: whitespace ends
+/// it, except inside a `%{...}` macro, whose body may
+/// carry spaces (`%{defined dist}`). A `#` glued to the
+/// token is part of it (`1.0#x`, a URL fragment), never a
+/// comment truncation; a whitespace-separated `#`
+/// comment ends the token through the whitespace. This
+/// is the one token reader every spec tag value uses.
+fn spec_value_token(rest: &str) -> &str {
+    let rest = rest.trim_ascii_start();
     let mut nesting = 0usize;
     let mut previous = '\0';
     for (offset, ch) in rest.char_indices() {
         match ch {
             '{' if previous == '%' => nesting += 1,
             '}' => nesting = nesting.saturating_sub(1),
-            '#' if nesting == 0 => return &rest[..offset],
-            ch if nesting == 0 && ch.is_whitespace() => return &rest[..offset],
+            '#' if nesting == 0 && offset == 0 => return &rest[..offset],
+            ch if nesting == 0 && ch.is_ascii_whitespace() => return &rest[..offset],
             _ => {}
         }
         previous = ch;
@@ -122,7 +139,7 @@ pub(crate) fn spec_value_token(rest: &str) -> &str {
 /// ASCII-casefolded, a trailing comment is not part of the
 /// value, and the value is the first token after the tag.
 fn spec_tag_line(line: &str, tag: &str) -> Option<String> {
-    let trimmed = line.trim_start();
+    let trimmed = line.trim_ascii_start();
     // `to_ascii_lowercase` preserves byte length, so offsets in
     // the lowercased line are offsets in the original.
     let lower = trimmed.to_ascii_lowercase();
@@ -141,6 +158,29 @@ pub fn is_version_macro_reference(value: &str) -> bool {
     value.eq_ignore_ascii_case("%{version}") || value.eq_ignore_ascii_case("%version")
 }
 
+/// `value` with a trailing `#` comment stripped: a `#`
+/// at the start or after whitespace, outside a `%{...}`
+/// macro, starts the comment. A `#` glued to the value
+/// (`%define dist .fc#x`) is part of it, so the value
+/// fails closed downstream instead of truncating to a
+/// plausible prefix.
+fn strip_spec_comment(value: &str) -> &str {
+    let mut nesting = 0usize;
+    let mut previous = '\0';
+    for (offset, ch) in value.char_indices() {
+        match ch {
+            '{' if previous == '%' => nesting += 1,
+            '}' => nesting = nesting.saturating_sub(1),
+            '#' if nesting == 0 && (offset == 0 || previous.is_ascii_whitespace()) => {
+                return &value[..offset];
+            }
+            _ => {}
+        }
+        previous = ch;
+    }
+    value
+}
+
 /// One `%define` / `%global` line: `(name, value, global)`,
 /// the value `None` when the definition carries none, or
 /// `None` when the line is not a definition. The keyword matches
@@ -151,22 +191,22 @@ pub fn is_version_macro_reference(value: &str) -> bool {
 /// definition reader: the `Version:` expansion below and the
 /// Source0 resolution both read definitions through it.
 fn spec_macro_definition_parts(line: &str) -> Option<(String, Option<String>, bool)> {
-    let trimmed = line.trim_start();
+    let trimmed = line.trim_ascii_start();
     let lower = trimmed.to_ascii_lowercase();
     let (after_keyword, global) = match lower.strip_prefix("%define") {
         Some(rest) => (rest, false),
         None => (lower.strip_prefix("%global")?, true),
     };
-    if !after_keyword.is_empty() && !after_keyword.starts_with(char::is_whitespace) {
+    if !after_keyword.is_empty() && !after_keyword.starts_with(|c: char| c.is_ascii_whitespace()) {
         return None;
     }
     // Offsets in the lowercased line are offsets in the original.
     let after_keyword = &trimmed[trimmed.len() - after_keyword.len()..];
-    let mut parts = after_keyword.split_whitespace();
+    let mut parts = after_keyword.split_ascii_whitespace();
     let name = parts.next()?;
-    let rest = after_keyword.trim_start();
-    let rest = rest[name.len()..].trim_start();
-    let value = rest.split('#').next().unwrap_or("").trim();
+    let rest = after_keyword.trim_ascii_start();
+    let rest = rest[name.len()..].trim_ascii_start();
+    let value = strip_spec_comment(rest).trim_ascii();
     let value = if value.is_empty() {
         None
     } else {
@@ -180,14 +220,17 @@ fn spec_macro_definition_parts(line: &str) -> Option<(String, Option<String>, bo
 /// ASCII-casefolded and needs a following space, like the
 /// definition reader.
 fn spec_macro_undefinition(line: &str) -> Option<String> {
-    let trimmed = line.trim_start();
+    let trimmed = line.trim_ascii_start();
     let lower = trimmed.to_ascii_lowercase();
     let after_keyword = lower.strip_prefix("%undefine")?;
-    if !after_keyword.is_empty() && !after_keyword.starts_with(char::is_whitespace) {
+    if !after_keyword.is_empty() && !after_keyword.starts_with(|c: char| c.is_ascii_whitespace()) {
         return None;
     }
     let after_keyword = &trimmed[trimmed.len() - after_keyword.len()..];
-    after_keyword.split_whitespace().next().map(str::to_string)
+    after_keyword
+        .split_ascii_whitespace()
+        .next()
+        .map(str::to_string)
 }
 
 /// True for a `%define` / `%global` / `%undefine` whose macro
@@ -222,12 +265,12 @@ pub fn spec_version_macro_value(line: &str) -> Option<String> {
 /// header, and the review-queue diff classifier resets its
 /// `%changelog` tracking on it.
 pub(crate) fn spec_section_header(content: &str) -> Option<bool> {
-    let trimmed = content.trim();
+    let trimmed = content.trim_ascii();
     if !trimmed.starts_with('%') || trimmed.starts_with("%{") {
         return None;
     }
     let name = trimmed[1..]
-        .split_whitespace()
+        .split_ascii_whitespace()
         .next()
         .unwrap_or("")
         .to_ascii_lowercase();
@@ -279,8 +322,8 @@ pub(crate) fn spec_preamble_lines(spec_text: &str) -> Vec<(&str, bool)> {
             break;
         }
         lines.push((line, depth > 0));
-        let trimmed = line.trim_start().to_ascii_lowercase();
-        let directive = trimmed.split_whitespace().next().unwrap_or("");
+        let trimmed = line.trim_ascii_start().to_ascii_lowercase();
+        let directive = trimmed.split_ascii_whitespace().next().unwrap_or("");
         match directive {
             "%if" | "%ifarch" | "%ifnarch" | "%ifos" | "%ifnos" => depth += 1,
             "%endif" => depth = depth.saturating_sub(1),
@@ -291,7 +334,7 @@ pub(crate) fn spec_preamble_lines(spec_text: &str) -> Vec<(&str, bool)> {
     lines
 }
 
-/// How `collect_spec_macros` resolves a macro defined more
+/// How the collect resolves a macro defined more
 /// than once without a guard: the `Version:` reader takes the
 /// last definition, as RPM does; the Source0 reader treats
 /// differing duplicates as ambiguous, so a source built from
@@ -307,7 +350,7 @@ pub(crate) enum MacroDuplicatePolicy {
 /// ASCII-casefolded and needs a following space, like the
 /// definition reader.
 fn spec_bcond(line: &str) -> Option<(String, bool)> {
-    let trimmed = line.trim_start();
+    let trimmed = line.trim_ascii_start();
     let lower = trimmed.to_ascii_lowercase();
     // `%bcond_without` first: it carries `%bcond_with` as a
     // prefix.
@@ -315,12 +358,12 @@ fn spec_bcond(line: &str) -> Option<(String, bool)> {
         Some(rest) => (rest, false),
         None => (lower.strip_prefix("%bcond_with")?, true),
     };
-    if !after_keyword.is_empty() && !after_keyword.starts_with(char::is_whitespace) {
+    if !after_keyword.is_empty() && !after_keyword.starts_with(|c: char| c.is_ascii_whitespace()) {
         return None;
     }
     let after_keyword = &trimmed[trimmed.len() - after_keyword.len()..];
     after_keyword
-        .split_whitespace()
+        .split_ascii_whitespace()
         .next()
         .map(|name| (name.to_string(), with))
 }
@@ -328,55 +371,81 @@ fn spec_bcond(line: &str) -> Option<(String, bool)> {
 /// One `%bcond_override_default` line's macro name, or
 /// `None` when the line is not one.
 fn spec_bcond_override(line: &str) -> Option<String> {
-    let trimmed = line.trim_start();
+    let trimmed = line.trim_ascii_start();
     let lower = trimmed.to_ascii_lowercase();
     let after_keyword = lower.strip_prefix("%bcond_override_default")?;
-    if !after_keyword.is_empty() && !after_keyword.starts_with(char::is_whitespace) {
+    if !after_keyword.is_empty() && !after_keyword.starts_with(|c: char| c.is_ascii_whitespace()) {
         return None;
     }
     let after_keyword = &trimmed[trimmed.len() - after_keyword.len()..];
-    after_keyword.split_whitespace().next().map(str::to_string)
+    after_keyword
+        .split_ascii_whitespace()
+        .next()
+        .map(str::to_string)
 }
 
 /// The macro a preamble tag line defines, with its value:
 /// the preamble tags define their macros (`%name`,
 /// `%version`, `%epoch`, `%summary`, `%SOURCE0`, ...) where
-/// they stand. The value is the first token, except
-/// `Summary:`, whose macro is the whole line.
-fn spec_tag_macro(line: &str) -> Option<(&'static str, String)> {
+/// they stand. The value is the first token, except the
+/// whole-line tags (`Summary:`, `License:`, `Group:`,
+/// `Vendor:`, `Distribution:`, `Packager:`), whose macro
+/// is the whole line. Numbered `Source<n>:` / `Patch<n>:`
+/// tags seed `SOURCE<n>` / `PATCH<n>`; the bare tags are
+/// number 0. The value is `None` for a tag standing
+/// empty, so the empty tag still takes its slot instead
+/// of a later duplicate silently winning.
+fn spec_tag_macro(line: &str) -> Option<(String, Option<String>)> {
+    let trimmed = line.trim_ascii_start();
+    // `to_ascii_lowercase` preserves byte length, so offsets in
+    // the lowercased line are offsets in the original; slicing
+    // the original at a tag length is a char boundary because
+    // the lowercased prefix matched ASCII.
+    let lower = trimmed.to_ascii_lowercase();
+    for (tag, macro_name) in [
+        ("summary:", "summary"),
+        ("license:", "license"),
+        ("group:", "group"),
+        ("vendor:", "vendor"),
+        ("distribution:", "distribution"),
+        ("packager:", "packager"),
+    ] {
+        if lower.strip_prefix(tag).is_some() {
+            let value = strip_spec_comment(&trimmed[tag.len()..]).trim_ascii();
+            return Some((
+                macro_name.to_string(),
+                (!value.is_empty()).then(|| value.to_string()),
+            ));
+        }
+    }
     for (tag, macro_name) in [
         ("name:", "name"),
         ("version:", "version"),
         ("release:", "release"),
         ("epoch:", "epoch"),
         ("url:", "url"),
-        ("license:", "license"),
-        ("group:", "group"),
-        ("vendor:", "vendor"),
-        ("distribution:", "distribution"),
-        ("packager:", "packager"),
         ("buildarch:", "buildarch"),
-        ("source0:", "SOURCE0"),
-        ("source:", "SOURCE0"),
-        ("patch0:", "PATCH0"),
-        ("patch:", "PATCH0"),
     ] {
-        if let Some(value) = spec_tag_line(line, tag) {
-            return Some((macro_name, value));
+        if lower.strip_prefix(tag).is_some() {
+            return Some((macro_name.to_string(), spec_tag_line(line, tag)));
         }
     }
-    let trimmed = line.trim_start();
-    // The same ASCII-casefolded `strip_prefix` the other tag
-    // readers use: slicing at the tag length first would
-    // panic on a non-ASCII character straddling that byte.
-    // `to_ascii_lowercase` preserves byte length, so the
-    // remainder's length locates the value in the original.
-    let lower = trimmed.to_ascii_lowercase();
-    if let Some(rest) = lower.strip_prefix("summary:") {
-        let value = trimmed[trimmed.len() - rest.len()..].trim();
-        if !value.is_empty() {
-            return Some(("summary", value.to_string()));
+    for (prefix, macro_prefix) in [("source", "SOURCE"), ("patch", "PATCH")] {
+        let Some(rest) = lower.strip_prefix(prefix) else {
+            continue;
+        };
+        let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        if !rest[digits..].starts_with(':') {
+            continue;
         }
+        let number = rest[..digits].trim_start_matches('0');
+        let number = if number.is_empty() { "0" } else { number };
+        let tag_len = prefix.len() + digits + 1;
+        let value = spec_value_token(&trimmed[tag_len..]);
+        return Some((
+            format!("{macro_prefix}{number}"),
+            (!value.is_empty()).then(|| value.to_string()),
+        ));
     }
     None
 }
@@ -393,8 +462,45 @@ enum CollectState {
     Ambiguous,
 }
 
+/// True for a tag seed value RPM would accept for that
+/// tag: an epoch is digits, a version/release carries
+/// only alphanumerics and `. _ + ~ ^`. A seed outside
+/// that (`Epoch: 1:2`, `Release: 1-2`) is unresolvable
+/// instead of a macro expanding into other slots as a
+/// plausible value RPM would reject.
+fn valid_tag_seed(macro_name: &str, value: &str) -> bool {
+    match macro_name {
+        "epoch" => !value.is_empty() && value.chars().all(|c| c.is_ascii_digit()),
+        "version" | "release" => {
+            !value.is_empty()
+                && value
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '~' | '^'))
+        }
+        _ => true,
+    }
+}
+
+/// The collect-wide expansion budget: work and retained
+/// snapshot/seed bytes spent so far in one
+/// collect pass.
+#[derive(Default)]
+struct CollectBudget {
+    expansions: usize,
+    retained_bytes: usize,
+}
+
+/// The most macro expansions one collect spends across
+/// every `%global` snapshot and tag seed together.
+const MAX_COLLECT_MACRO_EXPANSIONS: usize = MAX_MACRO_EXPANSIONS;
+
+/// The most expanded bytes one collect retains across
+/// every snapshot and seed together: a few large
+/// snapshots fit, a preamble of them does not.
+const MAX_COLLECT_RETAINED_BYTES: usize = 4 * MAX_EXPANDED_SPEC_VALUE_BYTES;
+
 /// Collect the preamble's `%define` / `%global` definitions
-/// into the map `expand_spec_macros` reads. An empty
+/// into the map the expander reads. An empty
 /// definition defines the macro as empty, clearing any
 /// earlier value; `%undefine` removes it. A guarded
 /// definition or undefinition makes the macro unresolvable
@@ -406,15 +512,8 @@ enum CollectState {
 /// resolves again. The preamble tags seed their macros in
 /// order, and `%bcond_with` / `%bcond_without` follow RPM's
 /// `with_<name>` model.
-pub(crate) fn collect_spec_macros(
-    lines: &[(&str, bool)],
-    policy: MacroDuplicatePolicy,
-) -> std::collections::HashMap<String, Option<String>> {
-    collect_spec_macros_and_tags(lines, policy).0
-}
-
-/// `collect_spec_macros` plus the frozen tag values: the
-/// first unguarded tag's expanded value per tag macro,
+/// The collected definitions plus the frozen tag values:
+/// the first unguarded tag's expanded value per tag macro,
 /// removed when a guarded tag conflicts with it. The tag
 /// value stays the tag's even when a later `%define`
 /// overrides the macro.
@@ -512,20 +611,36 @@ pub(crate) fn collect_spec_macros_and_tags(
     let mut defs: std::collections::HashMap<String, State> = std::collections::HashMap::new();
     let mut snapshot: std::collections::HashMap<String, Option<String>> =
         std::collections::HashMap::new();
-    // Tag macros already seeded unguarded (first tag wins,
-    // as the tag readers read them) and the values guarded
-    // tags seeded, so a later tag can tell a restatement
-    // from a conflict. A define/undefine of the macro clears
-    // both: the macro is the define's from there.
-    let mut seeded_tags: std::collections::HashSet<&'static str> = std::collections::HashSet::new();
-    let mut guarded_tags: std::collections::HashMap<&'static str, Option<String>> =
+    // Tag macros already seeded unguarded: a define or
+    // undefine of the macro clears the seed, the macro is
+    // the define's from there. The frozen slot is
+    // separate: the first unguarded tag takes it for
+    // good, whatever defines or duplicate tags follow,
+    // and every guarded tag value counts against it —
+    // `None` here is a poisoned slot, where guarded tags
+    // disagreed with each other, so no unguarded value
+    // can match them all. A define never erases a
+    // guarded tag that may already have taken the slot.
+    let mut seeded_tags: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut guarded_slot_tags: std::collections::HashMap<String, Option<Option<String>>> =
         std::collections::HashMap::new();
+    let mut slot_tags: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // `%bcond_override_default` names whose `with_<name>`
+    // stays unresolvable through a later bcond.
+    let mut overridden_bconds: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // One budget for the whole collect: every `%global`
+    // snapshot and tag seed draws on it, so neither the
+    // expansion work nor the retained snapshot bytes scale
+    // with the preamble line count.
+    let mut budget = CollectBudget::default();
     let mut tag_values: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
     for (line, guarded) in lines {
         if let Some(name) = spec_macro_undefinition(line) {
-            seeded_tags.retain(|macro_name| *macro_name != name);
-            guarded_tags.retain(|macro_name, _| *macro_name != name);
+            seeded_tags.remove(&name);
+            if !*guarded && let Some(bcond) = name.strip_prefix("with_") {
+                overridden_bconds.remove(bcond);
+            }
             // The `version` macro also answers to its canonical
             // lowercase name, whichever case named it.
             if policy == MacroDuplicatePolicy::LastWins && name.eq_ignore_ascii_case("version") {
@@ -540,8 +655,10 @@ pub(crate) fn collect_spec_macros_and_tags(
                 defs.remove(&name);
                 sync(&mut snapshot, &name, None);
             }
-            seeded_tags.retain(|macro_name| *macro_name != name);
-            guarded_tags.retain(|macro_name, _| *macro_name != name);
+            seeded_tags.remove(&name);
+            if !*guarded && let Some(bcond) = name.strip_prefix("with_") {
+                overridden_bconds.remove(bcond);
+            }
             let value = value.unwrap_or_default();
             // RPM timing: a `%global` body expands when it is
             // defined, a `%define` body when it is used. An
@@ -563,6 +680,7 @@ pub(crate) fn collect_spec_macros_and_tags(
                     &value,
                     &snapshot,
                     policy == MacroDuplicatePolicy::Ambiguous,
+                    &mut budget,
                 ) {
                     Some(expanded) => (expanded, false),
                     None => (value, true),
@@ -582,6 +700,17 @@ pub(crate) fn collect_spec_macros_and_tags(
             }
             apply_define(&mut defs, &mut snapshot, name, &value, guarded, policy);
         } else if let Some((name, with)) = spec_bcond(line) {
+            if overridden_bconds.contains(&name) {
+                // An override already flipped this default
+                // to a value this reader does not evaluate:
+                // the bcond does not resolve it back.
+                let key = format!("with_{name}");
+                if !matches!(defs.get(&key), Some(State::Ambiguous)) {
+                    defs.insert(key.clone(), State::Guarded);
+                    sync(&mut snapshot, &key, Some(&State::Guarded));
+                }
+                continue;
+            }
             // RPM's model: `%bcond_without foo` defines
             // `with_foo` unless `_without_foo` is defined,
             // `%bcond_with foo` defines `with_foo` only when
@@ -620,15 +749,14 @@ pub(crate) fn collect_spec_macros_and_tags(
         } else if let Some(name) = spec_bcond_override(line) {
             // `%bcond_override_default` can flip the default
             // this reader does not evaluate: `with_<name>`
-            // becomes unresolvable instead of guessed.
-            apply_define(
-                &mut defs,
-                &mut snapshot,
-                format!("with_{name}"),
-                "1",
-                true,
-                policy,
-            );
+            // becomes unresolvable instead of guessed, even
+            // when it already reads as the default value.
+            overridden_bconds.insert(name.clone());
+            let key = format!("with_{name}");
+            if !matches!(defs.get(&key), Some(State::Ambiguous)) {
+                defs.insert(key.clone(), State::Guarded);
+                sync(&mut snapshot, &key, Some(&State::Guarded));
+            }
         } else if let Some((macro_name, token)) = spec_tag_macro(line) {
             // The preamble tags define their macros where
             // they stand, so a `%global` after them snapshots
@@ -636,49 +764,77 @@ pub(crate) fn collect_spec_macros_and_tags(
             // tag. The token expands against the definitions
             // in force here; a guarded tag, or a token this
             // reader cannot resolve, seeds an unresolvable
-            // macro. The first unguarded tag wins; a guarded
-            // tag conflicting with the unguarded one makes
-            // the macro unresolvable in either order.
-            let expanded = expand_spec_macros_checked(
-                &token,
-                &snapshot,
-                policy == MacroDuplicatePolicy::Ambiguous,
-            )
-            .filter(|value| {
-                !matches!(macro_name, "version" | "release" | "epoch") || !value.contains('#')
+            // macro. The first unguarded tag wins the frozen
+            // slot; a guarded tag conflicting with the
+            // unguarded one makes the macro unresolvable in
+            // either order.
+            if !*guarded && slot_tags.contains(&macro_name) {
+                continue;
+            }
+            let expanded = token.and_then(|token| {
+                expand_spec_macros_checked(
+                    &token,
+                    &snapshot,
+                    policy == MacroDuplicatePolicy::Ambiguous,
+                    &mut budget,
+                )
+                .filter(|value| valid_tag_seed(&macro_name, value))
             });
             if *guarded {
-                let conflict = match (&expanded, defs.get(macro_name)) {
-                    (Some(value), Some(State::Value(existing))) => existing != value,
-                    (Some(_), None) => false,
-                    _ => true,
+                // Two conflicts, checked separately. The
+                // slot: a guarded tag naming a different
+                // value than the frozen slot may have taken
+                // it, so the slot is unresolvable. The
+                // macro: a guarded tag standing alone, or
+                // restating the slot after the macro
+                // diverged, leaves definedness
+                // branch-dependent. Only restating both the
+                // slot and the value already in force is no
+                // conflict.
+                let slot_conflict = match (&expanded, tag_values.get(&macro_name)) {
+                    (Some(value), Some(slot)) => slot != value,
+                    (Some(_), None) => slot_tags.contains(&macro_name),
+                    (None, _) => slot_tags.contains(&macro_name),
                 };
-                guarded_tags.insert(macro_name, expanded);
-                if conflict {
-                    tag_values.remove(macro_name);
+                let macro_conflict = !matches!(
+                    (&expanded, defs.get(&macro_name)),
+                    (Some(value), Some(State::Value(existing))) if existing == value
+                );
+                match guarded_slot_tags.get(&macro_name) {
+                    None => {
+                        guarded_slot_tags.insert(macro_name.clone(), Some(expanded));
+                    }
+                    Some(Some(previous)) if *previous != expanded => {
+                        guarded_slot_tags.insert(macro_name.clone(), None);
+                    }
+                    _ => {}
                 }
-                if conflict && !matches!(defs.get(macro_name), Some(State::Ambiguous)) {
-                    defs.insert(macro_name.to_string(), State::Guarded);
-                    sync(&mut snapshot, macro_name, Some(&State::Guarded));
+                if slot_conflict {
+                    tag_values.remove(&macro_name);
                 }
-            } else if seeded_tags.contains(macro_name) {
-                // First unguarded tag wins.
+                if macro_conflict && !matches!(defs.get(&macro_name), Some(State::Ambiguous)) {
+                    defs.insert(macro_name.clone(), State::Guarded);
+                    sync(&mut snapshot, &macro_name, Some(&State::Guarded));
+                }
             } else {
-                seeded_tags.insert(macro_name);
-                let guarded_conflict = guarded_tags
-                    .get(macro_name)
-                    .is_some_and(|guarded_value| guarded_value != &expanded);
+                slot_tags.insert(macro_name.clone());
+                seeded_tags.insert(macro_name.clone());
+                let guarded_conflict = match guarded_slot_tags.get(&macro_name) {
+                    Some(Some(guarded_value)) => guarded_value != &expanded,
+                    Some(None) => true,
+                    None => false,
+                };
                 match expanded {
                     Some(value) if !guarded_conflict => {
-                        tag_values.insert(macro_name.to_string(), value.clone());
+                        tag_values.insert(macro_name.clone(), value.clone());
                         let state = State::Value(value);
-                        sync(&mut snapshot, macro_name, Some(&state));
-                        defs.insert(macro_name.to_string(), state);
+                        sync(&mut snapshot, &macro_name, Some(&state));
+                        defs.insert(macro_name, state);
                     }
                     _ => {
-                        if !matches!(defs.get(macro_name), Some(State::Ambiguous)) {
-                            defs.insert(macro_name.to_string(), State::Guarded);
-                            sync(&mut snapshot, macro_name, Some(&State::Guarded));
+                        if !matches!(defs.get(&macro_name), Some(State::Ambiguous)) {
+                            defs.insert(macro_name.clone(), State::Guarded);
+                            sync(&mut snapshot, &macro_name, Some(&State::Guarded));
                         }
                     }
                 }
@@ -687,6 +843,18 @@ pub(crate) fn collect_spec_macros_and_tags(
     }
     (snapshot, tag_values)
 }
+
+/// The most bytes one macro-expanded spec value may carry.
+/// The values expanded here are a `Version:`, a `Name:`, a
+/// `URL:`, and a `Source0:` — all far under this in a real
+/// spec; the budget exists so repeated macro references
+/// cannot multiply the allocation.
+const MAX_EXPANDED_SPEC_VALUE_BYTES: usize = 64 * 1024;
+
+/// The deepest macro nesting expansion follows. A cycle or
+/// a chain past this leaves the use literal, so the caller
+/// fails closed instead of recursing without bound.
+const MAX_MACRO_EXPANSION_DEPTH: usize = 32;
 
 /// Expand the spec's own `%define` / `%global` macros in
 /// `value`: `%{name}` and `%name` from the definitions,
@@ -710,56 +878,16 @@ pub(crate) fn collect_spec_macros_and_tags(
 /// `preserve_version`, `%{version}` is left as written: the
 /// Source0 reader reads the tag scheme from it, while the
 /// `Version:` reader expands it like any other macro. The
-/// output is bounded (`MAX_EXPANDED_SPEC_VALUE_BYTES`):
-/// repeated macro references multiply, so a value that
-/// would grow past the budget stays unresolved — the input
-/// is returned as written, macro and all, and the caller
-/// fails closed on it instead of allocating the product.
-pub(crate) fn expand_spec_macros(
-    value: &str,
-    defs: &std::collections::HashMap<String, Option<String>>,
-    preserve_version: bool,
-) -> String {
-    expand_spec_macros_bounded(value, defs, preserve_version, MAX_EXPANDED_SPEC_VALUE_BYTES)
-}
-
-/// The most bytes one macro-expanded spec value may carry.
-/// The values expanded here are a `Version:`, a `Name:`, a
-/// `URL:`, and a `Source0:` — all far under this in a real
-/// spec; the budget exists so repeated macro references
-/// cannot multiply the allocation.
-const MAX_EXPANDED_SPEC_VALUE_BYTES: usize = 64 * 1024;
-
-/// The deepest macro nesting expansion follows. A cycle or
-/// a chain past this leaves the use literal, so the caller
-/// fails closed instead of recursing without bound.
-const MAX_MACRO_EXPANSION_DEPTH: usize = 32;
-
-/// `expand_spec_macros` with its output budget stated: every
-/// append is checked against `max_bytes` before the buffer
-/// grows, and an expansion that would exceed it returns the
-/// input unresolved instead of the partial expansion.
-fn expand_spec_macros_bounded(
-    value: &str,
-    defs: &std::collections::HashMap<String, Option<String>>,
-    preserve_version: bool,
-    max_bytes: usize,
-) -> String {
-    let mut expander = Expander::new(defs, preserve_version, max_bytes);
-    let mut out: Vec<u8> = Vec::with_capacity(value.len().min(max_bytes));
-    if expander.expand(value, 0, &mut out) {
-        String::from_utf8(out)
-            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
-    } else {
-        value.to_string()
-    }
-}
-
-/// `expand_spec_macros` for a `%global` snapshot: `None`
-/// when the expansion captured a value this reader cannot
-/// know — a guarded or ambiguous macro, one rpm evaluates,
-/// an unexpandable form, or an over-budget expansion — so
-/// the snapshot is unresolvable instead of a literal
+/// output is bounded (`MAX_EXPANDED_SPEC_VALUE_BYTES`)
+/// and the work and retained bytes draw on the
+/// collect-wide `budget`: repeated macro references
+/// multiply, so a value that would grow past the budget
+/// stays unresolved and the caller fails closed on it
+/// instead of allocating the product. `None` when the
+/// expansion captured a value this reader cannot know —
+/// a guarded or ambiguous macro, one rpm evaluates, an
+/// unexpandable form, or an over-budget expansion — so
+/// the snapshot/seed is unresolvable instead of a literal
 /// leftover a later redefinition could launder. A macro
 /// not yet defined stays literal and is not unresolvable:
 /// it expands at use, as RPM's snapshot does.
@@ -767,13 +895,43 @@ fn expand_spec_macros_checked(
     value: &str,
     defs: &std::collections::HashMap<String, Option<String>>,
     preserve_version: bool,
+    budget: &mut CollectBudget,
 ) -> Option<String> {
-    let mut expander = Expander::new(defs, preserve_version, MAX_EXPANDED_SPEC_VALUE_BYTES);
-    let mut out: Vec<u8> = Vec::with_capacity(value.len().min(MAX_EXPANDED_SPEC_VALUE_BYTES));
-    if expander.expand(value, 0, &mut out) && !expander.unresolved {
+    let max_expansions = MAX_COLLECT_MACRO_EXPANSIONS.saturating_sub(budget.expansions);
+    let max_bytes = MAX_EXPANDED_SPEC_VALUE_BYTES
+        .min(MAX_COLLECT_RETAINED_BYTES.saturating_sub(budget.retained_bytes));
+    let mut expander = Expander::new(defs, preserve_version, max_bytes, max_expansions);
+    let mut out: Vec<u8> = Vec::with_capacity(value.len().min(max_bytes));
+    let expanded = expander.expand(value, 0, &mut out) && !expander.unresolved;
+    // The work is spent either way; the bytes are retained
+    // only on success.
+    budget.expansions = budget.expansions.saturating_add(expander.expansions);
+    if expanded {
+        budget.retained_bytes = budget.retained_bytes.saturating_add(out.len());
         String::from_utf8(out).ok()
     } else {
         None
+    }
+}
+
+/// The expansion with its output budget stated, for tests: every
+/// append is checked against `max_bytes` before the buffer
+/// grows, and an expansion that would exceed it returns the
+/// input unresolved instead of the partial expansion.
+#[cfg(test)]
+fn expand_spec_macros_bounded(
+    value: &str,
+    defs: &std::collections::HashMap<String, Option<String>>,
+    preserve_version: bool,
+    max_bytes: usize,
+) -> String {
+    let mut expander = Expander::new(defs, preserve_version, max_bytes, MAX_MACRO_EXPANSIONS);
+    let mut out: Vec<u8> = Vec::with_capacity(value.len().min(max_bytes));
+    if expander.expand(value, 0, &mut out) {
+        String::from_utf8(out)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+    } else {
+        value.to_string()
     }
 }
 
@@ -792,6 +950,7 @@ struct Expander<'a> {
     defs: &'a std::collections::HashMap<String, Option<String>>,
     preserve_version: bool,
     max_bytes: usize,
+    max_expansions: usize,
     expansions: usize,
     unresolved: bool,
     rpm_evaluated: std::collections::HashMap<String, bool>,
@@ -802,11 +961,13 @@ impl<'a> Expander<'a> {
         defs: &'a std::collections::HashMap<String, Option<String>>,
         preserve_version: bool,
         max_bytes: usize,
+        max_expansions: usize,
     ) -> Self {
         Expander {
             defs,
             preserve_version,
             max_bytes,
+            max_expansions,
             expansions: 0,
             unresolved: false,
             rpm_evaluated: std::collections::HashMap::new(),
@@ -826,30 +987,37 @@ impl<'a> Expander<'a> {
     }
 
     /// Whether rpm evaluates `name`'s definition
-    /// (`%(...)`, `%{lua`), checked once per macro: the
-    /// check scans the whole definition, so repeating it
-    /// per reference is quadratic in references ×
-    /// definition length, and neither budget bounds that
-    /// scanning — a rpm-evaluated use expands nothing and
-    /// charges one use. The definitions do not change
-    /// during an expansion.
-    fn def_is_rpm_evaluated(&mut self, name: &str) -> bool {
+    /// (`%(...)`, `%{lua`), checked once per macro per
+    /// expansion: the check scans the whole definition,
+    /// so the scan charges the work budget by definition
+    /// length — a fresh expander per snapshot or seed
+    /// cannot rescan a large definition for free, and
+    /// the collect-wide budget bounds the total. `None`
+    /// when the charge runs the budget out. The
+    /// definitions do not change during an expansion.
+    fn def_is_rpm_evaluated(&mut self, name: &str) -> Option<bool> {
         if let Some(&evaluated) = self.rpm_evaluated.get(name) {
-            return evaluated;
+            return Some(evaluated);
         }
-        let evaluated = match self.defs.get(name) {
-            Some(Some(def)) => def.contains("%(") || def.contains("%{lua"),
-            _ => false,
+        let (evaluated, scanned) = match self.defs.get(name) {
+            Some(Some(def)) => (def.contains("%(") || def.contains("%{lua"), def.len()),
+            _ => (false, 0),
         };
         self.rpm_evaluated.insert(name.to_string(), evaluated);
-        evaluated
+        // Two `contains` scans of the definition.
+        self.expansions += scanned / 32;
+        if self.expansions > self.max_expansions {
+            self.unresolved = true;
+            return None;
+        }
+        Some(evaluated)
     }
 
     /// Count one macro use against the work budget; false
     /// when it runs out.
     fn count_expansion(&mut self) -> bool {
         self.expansions += 1;
-        if self.expansions > MAX_MACRO_EXPANSIONS {
+        if self.expansions > self.max_expansions {
             self.unresolved = true;
             return false;
         }
@@ -867,7 +1035,7 @@ impl<'a> Expander<'a> {
         // body or a huge literal is work even when it
         // expands nothing.
         self.expansions += input.len() / 64;
-        if self.expansions > MAX_MACRO_EXPANSIONS {
+        if self.expansions > self.max_expansions {
             self.unresolved = true;
             return false;
         }
@@ -960,7 +1128,7 @@ impl<'a> Expander<'a> {
         let defs = self.defs;
         match defs.get(name) {
             Some(Some(def)) if depth < MAX_MACRO_EXPANSION_DEPTH => {
-                if self.def_is_rpm_evaluated(name) {
+                if self.def_is_rpm_evaluated(name) != Some(false) {
                     self.unresolved = true;
                     self.append(out, literal.as_bytes())
                 } else {
@@ -998,11 +1166,20 @@ impl<'a> Expander<'a> {
         // negation. A guarded or ambiguous definition is
         // neither known-defined nor known-absent, so the use
         // stays literal. `%{nil}` counts as defined.
-        let builtin_form = inner.split_once(' ').and_then(|(builtin, name)| {
-            (matches!(builtin, "defined" | "undefined" | "with" | "without")
-                && valid_macro_name(name))
-            .then_some((builtin, name))
-        });
+        let mut builtin_parts = inner.split_ascii_whitespace();
+        let builtin_form = match (
+            builtin_parts.next(),
+            builtin_parts.next(),
+            builtin_parts.next(),
+        ) {
+            (Some(builtin), Some(name), None)
+                if matches!(builtin, "defined" | "undefined" | "with" | "without")
+                    && valid_macro_name(name) =>
+            {
+                Some((builtin, name))
+            }
+            _ => None,
+        };
         if let Some((builtin, name)) = builtin_form {
             let key = match builtin {
                 "with" | "without" => format!("with_{name}"),
@@ -1078,7 +1255,7 @@ impl<'a> Expander<'a> {
             }
             (Definition::Defined(_), true, _) => true,
             (Definition::Defined(def), false, None) if depth < MAX_MACRO_EXPANSION_DEPTH => {
-                if self.def_is_rpm_evaluated(name) {
+                if self.def_is_rpm_evaluated(name) != Some(false) {
                     self.unresolved = true;
                     self.append(out, literal.as_bytes())
                 } else {
@@ -1142,20 +1319,22 @@ fn valid_macro_name(name: &str) -> bool {
 /// Returns None if absent or unresolvable. The tag matches
 /// ASCII-casefolded through `spec_version_line`; the value
 /// expands through the preamble's own `%define` / `%global`
-/// definitions (the shared `collect_spec_macros` /
-/// `expand_spec_macros` machinery the Source0 reader uses),
-/// so a composite `Version: %{major}.%{minor}` reads as the
-/// version it names. Definitions and tags past the first
-/// section header are not preamble facts and never count; a
-/// guarded (`%if`) definition or tag that could change the
-/// reading makes it unresolvable instead of picking a branch.
-/// The last unguarded definition of a macro wins, as in RPM.
-/// A value still carrying a `%` after expansion — an undefined
-/// macro, a cycle, a macro rpm evaluates — is no version: it
-/// yields None, never the literal through rpmvercmp.
+/// definitions in force where the tag stands (the shared
+/// `collect_spec_macros_and_tags` machinery the Source0
+/// reader uses), so a composite `Version: %{major}.%{minor}`
+/// reads as the version it names and a later redefinition
+/// does not re-expand it, as in RPM. Definitions and tags
+/// past the first section header are not preamble facts and
+/// never count; a guarded (`%if`) definition or tag that
+/// could change the reading makes it unresolvable instead
+/// of picking a branch. The last unguarded definition of a
+/// macro before the tag wins, as in RPM. A value still
+/// carrying a `%` after expansion — an undefined macro, a
+/// cycle, a macro rpm evaluates — is no version: it yields
+/// None, never the literal through rpmvercmp.
 pub fn parse_spec_version(spec_text: &str) -> Option<String> {
     let lines = spec_preamble_lines(spec_text);
-    let defs = collect_spec_macros(&lines, MacroDuplicatePolicy::LastWins);
+    let (_defs, tag_values) = collect_spec_macros_and_tags(&lines, MacroDuplicatePolicy::LastWins);
     let mut raw: Option<String> = None;
     let mut guarded: Vec<String> = Vec::new();
     for (line, is_guarded) in &lines {
@@ -1176,7 +1355,9 @@ pub fn parse_spec_version(spec_text: &str) -> Option<String> {
     if guarded.iter().any(|value| value != &raw) {
         return None;
     }
-    let expanded = expand_spec_macros(&raw, &defs, false);
+    // The frozen tag value: expanded where the tag stands,
+    // never against the final definitions.
+    let expanded = tag_values.get("version")?.clone();
     // RPM's version charset: alphanumerics and `. _ + ~ ^`.
     // Anything else (`-`, `:`, `#`, a leftover `%`, ...)
     // is not a version, however it was spelled.
@@ -1525,22 +1706,22 @@ mod tests {
         let mut defs = std::collections::HashMap::new();
         defs.insert("a".to_string(), Some("1".to_string()));
         assert_eq!(
-            expand_spec_macros("%{unclosed %a", &defs, false),
+            expand_spec_macros_bounded("%{unclosed %a", &defs, false, 1024),
             "%{unclosed 1"
         );
         assert_eq!(
-            expand_spec_macros("%{unclosed %%{a}", &defs, false),
+            expand_spec_macros_bounded("%{unclosed %%{a}", &defs, false, 1024),
             "%{unclosed %{a}"
         );
         assert_eq!(
-            expand_spec_macros("%{a} %{unclosed %{a", &defs, false),
+            expand_spec_macros_bounded("%{a} %{unclosed %{a", &defs, false, 1024),
             "1 %{unclosed %{a"
         );
         // A later opener can match when an earlier one does
         // not: the unclosed opener stays literal and the
         // closed one still expands.
         assert_eq!(
-            expand_spec_macros("%{unclosed %{a}", &defs, false),
+            expand_spec_macros_bounded("%{unclosed %{a}", &defs, false, 1024),
             "%{unclosed 1"
         );
     }
@@ -1612,8 +1793,11 @@ mod tests {
         // value preserved.
         assert_eq!(
             spec_tag_macro("Summary: Café Tool"),
-            Some(("summary", "Café Tool".to_string()))
+            Some(("summary".to_string(), Some("Café Tool".to_string())))
         );
-        assert_eq!(spec_tag_macro("summary:"), None);
+        assert_eq!(
+            spec_tag_macro("summary:"),
+            Some(("summary".to_string(), None))
+        );
     }
 }
