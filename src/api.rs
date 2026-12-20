@@ -516,10 +516,11 @@ impl ReloadGate {
 }
 
 /// The per-request config reload cache: a reload gate plus the
-/// last config-load error. A failed reload falls back to the
-/// defaults, like the status path, and records the error for the
-/// panel warning — a broken config never silently keeps serving
-/// stale values.
+/// last config-load error. A failed reload keeps the last good
+/// config and records the error for the panel warning — a broken
+/// edit must not silently drop the kill switch or the caps to
+/// their defaults, and the recorded error keeps the staleness
+/// visible instead of silent.
 #[derive(Default)]
 pub(crate) struct ConfigCache {
     gate: ReloadGate,
@@ -551,11 +552,10 @@ impl ConfigCache {
                 let message = e.to_string();
                 if self.gate.note_failure(&message) {
                     eprintln!(
-                        "freshcrab-api: config reload failed: {}, falling back to defaults",
+                        "freshcrab-api: config reload failed: {}, keeping the last good config",
                         sanitize_for_log(&message)
                     );
                 }
-                *config = Config::default();
                 self.config_error = Some(message);
             }
         }
@@ -3923,8 +3923,9 @@ impl BudgetPanel {
     /// month / today / reservations / pacing, the caps from
     /// `action_cap_rows` against the config's per-kind and total
     /// day caps, the SR count from the snapshot, the last-cycle
-    /// dispatch from the snapshot, and the shared config-fallback
-    /// warning when the config did not load. Both stamps are kept:
+    /// dispatch from the snapshot, and the config warning when the
+    /// config did not load (the panel then shows the last good
+    /// config's caps). Both stamps are kept:
     /// `snapshot_at` is the budget take's stamp,
     /// `queue_snapshot_at` the queue snapshot's.
     pub fn from_snapshots(
@@ -3947,7 +3948,7 @@ impl BudgetPanel {
             daily_sr_cap_reached: dashboard.snapshot.no_sr_slot_left(config.daily_sr_cap),
             last_cycle: dashboard.snapshot.last_cycle_dispatch.clone(),
             degraded: dashboard.budget.degraded.clone(),
-            config_warning: StatusData::config_warning_for(config_error),
+            config_warning: StatusData::config_warning_last_good_for(config_error),
             snapshot_at: dashboard.budget.at,
             queue_snapshot_at: dashboard.snapshot.snapshot_at,
         }
@@ -4736,7 +4737,7 @@ pub fn audit_scope_request(
 }
 
 /// One connection: read the request, snapshot the queue, reload
-/// the config when the file changed (defaults on failure),
+/// the config when the file changed (last good on failure),
 /// route, respond. One timer boundary for every parsed request:
 /// routing produces the response inside the timer and the
 /// socket write happens after it drops — early returns and the
@@ -13207,14 +13208,16 @@ mod tests {
             cache.gate.mtime,
             std::fs::metadata(&path).unwrap().modified().ok()
         );
-        // A changed file reloads; a missing file falls back to
-        // the defaults, like the status path, and records the error.
+        // A changed file reloads; a missing file keeps the last
+        // good config (never the defaults: a broken edit must not
+        // silently drop the kill switch or the caps) and records
+        // the error.
         write_config(9002, 20);
         cache.reload_if_stale(path.to_str().unwrap(), &mut config);
         assert_eq!(config.api_port, 9002);
         std::fs::remove_file(&path).unwrap();
         cache.reload_if_stale(path.to_str().unwrap(), &mut config);
-        assert_eq!(config.api_port, crate::config::DEFAULT_API_PORT);
+        assert_eq!(config.api_port, 9002);
         assert!(cache.gate.last_error.is_some());
         assert!(cache.config_error().is_some());
         // A restored file reloads again and clears the error.
