@@ -1,5 +1,5 @@
 //! Read-only OBS views shared by JSON routes and the standalone dashboard.
-use super::{QueueEntry, Serialize};
+use super::QueueEntry;
 pub use crate::obs_build::{Counts, Observation, Row};
 
 pub fn observation(entry: &QueueEntry) -> Option<&Observation> {
@@ -12,7 +12,10 @@ pub fn package_url(entry: &QueueEntry) -> Option<&str> {
         .filter(|_| Observation::public_link_allowed(entry.spawn_record.as_ref()))
 }
 
-#[derive(Debug, Clone, Serialize)]
+/// The internal build summary. It does not serialize: the
+/// one wire shape is `ObsBuildSummaryDto`, reached through
+/// the `From` conversion below.
+#[derive(Debug, Clone)]
 pub struct Summary {
     run_id: String,
     instance: String,
@@ -28,11 +31,10 @@ pub struct Summary {
     omitted: usize,
 }
 
-impl Summary {
-    /// The wire form of this summary. The destructure is
-    /// exhaustive: a new summary field breaks this conversion
-    /// until the DTO carries it.
-    pub fn into_dto(self) -> crate::api_dto::ObsBuildSummaryDto {
+impl From<Summary> for crate::api_dto::ObsBuildSummaryDto {
+    /// The destructure is exhaustive: a new summary field
+    /// breaks this conversion until the DTO carries it.
+    fn from(summary: Summary) -> Self {
         let Summary {
             run_id,
             instance,
@@ -46,8 +48,8 @@ impl Summary {
             stale,
             incomplete,
             omitted,
-        } = self;
-        crate::api_dto::ObsBuildSummaryDto {
+        } = summary;
+        Self {
             run_id,
             instance,
             project,

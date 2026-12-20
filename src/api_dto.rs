@@ -198,26 +198,46 @@ pub struct StageStatsDto {
 }
 
 impl From<&crate::metrics::MetricsSnapshot> for EfficiencyMetricsDto {
+    /// The destructures are exhaustive: a new snapshot or
+    /// stage field breaks this conversion until the DTO
+    /// carries it. `last_cycle` is the one deliberate
+    /// omission — internal bookkeeping, not served.
     fn from(snapshot: &crate::metrics::MetricsSnapshot) -> Self {
+        let crate::metrics::MetricsSnapshot {
+            cycle,
+            started_unix,
+            cycle_started_unix,
+            stages,
+        } = snapshot;
         Self {
-            cycle: snapshot.cycle,
-            started_unix: snapshot.started_unix,
-            cycle_started_unix: snapshot.cycle_started_unix,
-            stages: snapshot
-                .stages
+            cycle: *cycle,
+            started_unix: *started_unix,
+            cycle_started_unix: *cycle_started_unix,
+            stages: stages
                 .iter()
                 .map(|(stage, stats)| {
+                    let avg_ms = stats.avg_ms();
+                    let crate::metrics::StageStats {
+                        count,
+                        total_ms,
+                        max_ms,
+                        min_ms,
+                        last_ms,
+                        last_unix,
+                        cycle_max_ms,
+                        last_cycle: _,
+                    } = stats;
                     (
                         stage.clone(),
                         StageStatsDto {
-                            count: stats.count,
-                            total_ms: stats.total_ms,
-                            avg_ms: stats.avg_ms(),
-                            max_ms: stats.max_ms,
-                            min_ms: stats.min_ms,
-                            last_ms: stats.last_ms,
-                            last_unix: stats.last_unix,
-                            cycle_max_ms: stats.cycle_max_ms,
+                            count: *count,
+                            total_ms: *total_ms,
+                            avg_ms,
+                            max_ms: *max_ms,
+                            min_ms: *min_ms,
+                            last_ms: *last_ms,
+                            last_unix: *last_unix,
+                            cycle_max_ms: *cycle_max_ms,
                         },
                     )
                 })

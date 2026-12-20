@@ -88,19 +88,40 @@ impl Projection<'_> {
     pub(super) fn wire_rows(&self) -> Vec<AttributionRowDto> {
         self.rows
             .iter()
-            .map(|row| AttributionRowDto {
-                package: row.package.clone(),
-                step: row.step.clone(),
-                model: row.model.clone(),
-                backend: row.backend.clone(),
-                input: row.input,
-                output: row.output,
-                cache_read: row.cache_read,
-                cache_write: row.cache_write,
-                cost_micros: row.cost_micros,
-                overflow: self.meta.rows_paged && row.overflow_status() == Some(true),
-                overflow_unknown: self.meta.rows_paged
-                    && (row.overflow_unknown || row.overflow_status().is_none()),
+            .map(|row| {
+                let overflow_status = row.overflow_status();
+                // Exhaustive destructure: a new attribution
+                // field breaks this conversion until the DTO
+                // carries it. `overflow` itself is the one
+                // deliberate omission — the wire carries the
+                // derived `overflow_status` verdict instead.
+                let TokenAttribution {
+                    package,
+                    step,
+                    model,
+                    backend,
+                    input,
+                    output,
+                    cache_read,
+                    cache_write,
+                    cost_micros,
+                    overflow: _,
+                    overflow_unknown,
+                } = *row;
+                AttributionRowDto {
+                    package: package.clone(),
+                    step: step.clone(),
+                    model: model.clone(),
+                    backend: backend.clone(),
+                    input: *input,
+                    output: *output,
+                    cache_read: *cache_read,
+                    cache_write: *cache_write,
+                    cost_micros: *cost_micros,
+                    overflow: self.meta.rows_paged && overflow_status == Some(true),
+                    overflow_unknown: self.meta.rows_paged
+                        && (*overflow_unknown || overflow_status.is_none()),
+                }
             })
             .collect()
     }

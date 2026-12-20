@@ -1876,7 +1876,7 @@ fn preview_surfaces_contributor_review_records_leaving_scope() {
 
 #[test]
 fn scope_bodies_deserialize_into_their_dtos() {
-    use crate::api_dto::{ScopeImpactRowDto, ScopePreviewDto, ScopeViewDto};
+    use crate::api_dto::{ScopeEditDto, ScopeImpactRowDto, ScopePreviewDto, ScopeViewDto};
     fn keys(value: &Value) -> Vec<&str> {
         let mut keys: Vec<&str> = value
             .as_object()
@@ -1886,6 +1886,29 @@ fn scope_bodies_deserialize_into_their_dtos() {
             .collect();
         keys.sort_unstable();
         keys
+    }
+    // Every edit variant's external key, pinned as a literal:
+    // a rename on the DTO cannot pass by round-tripping.
+    for (edit, key) in [
+        (ScopeEditDto::AddPackage("foo".into()), "add_package"),
+        (ScopeEditDto::RemovePackage("foo".into()), "remove_package"),
+        (ScopeEditDto::AddExclusion("foo".into()), "add_exclusion"),
+        (
+            ScopeEditDto::RemoveExclusion("foo".into()),
+            "remove_exclusion",
+        ),
+        (ScopeEditDto::WatchAllPackages(true), "watch_all_packages"),
+    ] {
+        let value = serde_json::to_value(&edit).unwrap();
+        assert_eq!(keys(&value), [key], "{value}");
+    }
+    // Override rows carry exactly package + reasons.
+    let f = Fixture::new(OVERRIDES);
+    let current = f.call("", Value::Null, 200);
+    let rows = current["override_reasons"].as_array().unwrap();
+    assert!(!rows.is_empty(), "{current}");
+    for row in rows {
+        assert_eq!(keys(row), ["package", "reasons"], "{row}");
     }
     // Entry and contributor-review impact rows in one preview.
     let f = Fixture::new("packages:\n  - foo\n  - bar\n");
@@ -1920,6 +1943,23 @@ fn scope_bodies_deserialize_into_their_dtos() {
         ]
     );
     let (apply, preview) = f.propose(json!({"remove_package": "foo"}));
+    // Nested shapes pinned as literals, not via the DTOs.
+    for side in ["before", "after"] {
+        assert_eq!(
+            keys(&preview[side]),
+            [
+                "exclusions",
+                "mode",
+                "override_reasons",
+                "packages",
+                "revision",
+                "watch_all_packages"
+            ],
+            "{preview}"
+        );
+    }
+    assert_eq!(keys(&preview["edit"]), ["remove_package"], "{preview}");
+    assert_eq!(preview["edit"]["remove_package"], "foo");
     let dto: ScopePreviewDto = serde_json::from_value(preview.clone()).unwrap();
     assert!(dto.confirmation.is_some());
     assert_eq!(dto.before, view);
@@ -1961,7 +2001,17 @@ fn scope_bodies_deserialize_into_their_dtos() {
     let saved = f.call("/apply", apply, 200);
     let saved_dto: ScopeViewDto = serde_json::from_value(saved.clone()).unwrap();
     assert_eq!(saved_dto, dto.after);
-    assert_eq!(keys(&saved), keys(&current));
+    assert_eq!(
+        keys(&saved),
+        [
+            "exclusions",
+            "mode",
+            "override_reasons",
+            "packages",
+            "revision",
+            "watch_all_packages"
+        ]
+    );
 
     // The Factory-forward impact row: every field scope.html reads.
     let f = Fixture::new("packages:\n  - devel:tools/bar\n");

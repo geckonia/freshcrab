@@ -1,5 +1,5 @@
 //! Store-only OCR detail. Classify the original entry, never the clipped display copy.
-use super::{Config, QueueEntry, Serialize, escape_html};
+use super::{Config, QueueEntry, escape_html};
 use crate::live_executor::LOG_FILE;
 use crate::queue::{OCR_REVIEW_STEP, VerdictProof};
 use crate::worker::{
@@ -142,7 +142,6 @@ pub(crate) fn safe_record(entry: &QueueEntry, config: &Config) -> QueueEntry {
     record
 }
 
-#[derive(Serialize)]
 pub struct View {
     pub verdict: &'static str,
     pub binding: &'static str,

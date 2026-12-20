@@ -85,10 +85,10 @@ use crate::api_dto::{
     API_VERSION, AlwaysNull, BudgetDto, BudgetPacingDto, BudgetResponseDto, ComparisonViewDto,
     ConfigViewDto, DailySrCapDto, DecideRequest, DecideResponse, DecisionViewDto,
     EfficiencyMetricsDto, EntryViewDto, ErrorDto, GeectlMetricsDto, InstancesDto, ItemResponseDto,
-    OcrViewDto, PackageCoverageDto, PackageTotalDto, PackageTotalsDto, PriorityRequest,
-    PriorityResponse, QueueResponseDto, QueueRowDto, ReviewActionCapDto, ReviewActionTotalDto,
-    ReviewDecideRequest, ReviewDecideResponse, SnapshotDto, StateDto, TokensMicrosCapDto,
-    TokensMicrosDto, ToolMetricsDto,
+    ObsBuildSummaryDto, OcrViewDto, PackageCoverageDto, PackageTotalDto, PackageTotalsDto,
+    PriorityRequest, PriorityResponse, QueueResponseDto, QueueRowDto, ReviewActionCapDto,
+    ReviewActionTotalDto, ReviewDecideRequest, ReviewDecideResponse, SnapshotDto, StateDto,
+    TokensMicrosCapDto, TokensMicrosDto, ToolMetricsDto,
 };
 mod update_check;
 pub use crate::api_dto::{ActivityStats, DayActivity};
@@ -207,11 +207,26 @@ impl QueueSnapshot {
             update_checks: queue
                 .update_checks
                 .iter()
-                .map(|check| crate::api_dto::UpdateCheckDto {
-                    id: check.id,
-                    package: check.package.clone(),
-                    instance: check.instance.clone(),
-                    label: check.outcome.label().to_owned(),
+                .map(|check| {
+                    // Exhaustive destructure: a new check field
+                    // breaks this conversion until the DTO
+                    // carries it. `requested_at`/`completed_at`
+                    // are the deliberate omissions — cooldown
+                    // bookkeeping, not wire data.
+                    let crate::queue::checks::Check {
+                        id,
+                        instance,
+                        package,
+                        requested_at: _,
+                        completed_at: _,
+                        outcome,
+                    } = check;
+                    crate::api_dto::UpdateCheckDto {
+                        id: *id,
+                        package: package.clone(),
+                        instance: instance.clone(),
+                        label: outcome.label().to_owned(),
+                    }
                 })
                 .collect(),
             last_cycle_dispatch: queue.last_cycle_dispatch().cloned(),
@@ -791,14 +806,23 @@ pub struct DashboardSnapshot {
 /// converted to the wire shape, plus the rpmcrab sum the
 /// metrics store retained from collected completions.
 fn tool_metrics(metrics: &Metrics) -> ToolMetricsDto {
-    let snapshot = geectl::metrics::snapshot();
+    // Exhaustive destructure: a new geectl counter breaks
+    // this conversion until the DTO carries it, instead of
+    // dropping silently on a geectl upgrade.
+    let geectl::metrics::CountersSnapshot {
+        http_requests,
+        http_retries,
+        http_errors,
+        cache_hits,
+        cache_misses,
+    } = geectl::metrics::snapshot();
     ToolMetricsDto {
         geectl: GeectlMetricsDto {
-            http_requests: snapshot.http_requests,
-            http_retries: snapshot.http_retries,
-            http_errors: snapshot.http_errors,
-            cache_hits: snapshot.cache_hits,
-            cache_misses: snapshot.cache_misses,
+            http_requests,
+            http_retries,
+            http_errors,
+            cache_hits,
+            cache_misses,
         },
         rpmcrab: metrics.rpmcrab_metrics(),
     }
@@ -2811,19 +2835,19 @@ impl ListQuery {
 }
 
 /// One row of the dashboard list (§2.3): an updater entry or a
-/// review record, normalized to the same columns. The same struct
-/// feeds the HTML table and the `/api/queue` JSON, so the two
-/// views cannot disagree. The rendered age is not a field: it is
+/// review record, normalized to the same columns. It feeds the
+/// HTML table directly and the `/api/queue` JSON through its
+/// DTO conversion, so the two views cannot disagree; the row
+/// itself does not serialize. The rendered age is not a field: it is
 /// a render-time derivation from `updated_at`, formatted by the
 /// HTML loop for visible rows only — building it per row would
 /// allocate for rows filtering and pagination then drop, and for
 /// JSON, which never carries it.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct QueueRow {
     /// The handle: a package name for an updater entry, a review
     /// ref for a review record.
     pub handle: String,
-    #[serde(skip)]
     pub entry_index: Option<usize>,
     /// The title: the package for an entry, the record title.
     pub title: String,
@@ -3421,11 +3445,22 @@ pub fn budget_response(panel: &BudgetPanel, query: &[(String, String)]) -> Budge
         review_action_caps: panel
             .caps
             .iter()
-            .map(|row| ReviewActionCapDto {
-                kind: row.kind.to_string(),
-                used: row.used,
-                day_cap: row.day_cap,
-                cap_reached: row.cap_reached,
+            .map(|row| {
+                // Exhaustive destructure, like the package
+                // totals above: a new cap-row field breaks
+                // this conversion until the DTO carries it.
+                let ActionCapRow {
+                    kind,
+                    used,
+                    day_cap,
+                    cap_reached,
+                } = row;
+                ReviewActionCapDto {
+                    kind: kind.to_string(),
+                    used: *used,
+                    day_cap: *day_cap,
+                    cap_reached: *cap_reached,
+                }
             })
             .collect(),
         review_action_total: ReviewActionTotalDto {
@@ -3450,51 +3485,53 @@ pub fn budget_response(panel: &BudgetPanel, query: &[(String, String)]) -> Budge
 /// `/api/queue` cannot drift apart silently. `entry_index` is
 /// the one deliberate omission — a snapshot position, not
 /// wire data.
-fn queue_row_dto(row: QueueRow) -> QueueRowDto {
-    let QueueRow {
-        handle,
-        entry_index: _,
-        title,
-        author,
-        instance,
-        queue,
-        is_record,
-        state,
-        phase,
-        stale,
-        ask,
-        kind,
-        priority,
-        priority_overridden,
-        updated_at,
-        cooldown_expired,
-        lock_holder,
-        lock_step,
-        cooldown_remaining_secs,
-        grace_remaining_secs,
-        obs_build,
-    } = row;
-    QueueRowDto {
-        handle,
-        title,
-        author,
-        instance,
-        queue: queue.to_string(),
-        is_record,
-        state,
-        phase,
-        stale,
-        ask,
-        kind,
-        priority,
-        priority_overridden,
-        updated_at,
-        cooldown_expired,
-        lock_holder,
-        lock_step,
-        cooldown_remaining_secs,
-        grace_remaining_secs,
-        obs_build: obs_build.map(|summary| summary.into_dto()),
+impl From<QueueRow> for QueueRowDto {
+    fn from(row: QueueRow) -> Self {
+        let QueueRow {
+            handle,
+            entry_index: _,
+            title,
+            author,
+            instance,
+            queue,
+            is_record,
+            state,
+            phase,
+            stale,
+            ask,
+            kind,
+            priority,
+            priority_overridden,
+            updated_at,
+            cooldown_expired,
+            lock_holder,
+            lock_step,
+            cooldown_remaining_secs,
+            grace_remaining_secs,
+            obs_build,
+        } = row;
+        QueueRowDto {
+            handle,
+            title,
+            author,
+            instance,
+            queue: queue.to_string(),
+            is_record,
+            state,
+            phase,
+            stale,
+            ask,
+            kind,
+            priority,
+            priority_overridden,
+            updated_at,
+            cooldown_expired,
+            lock_holder,
+            lock_step,
+            cooldown_remaining_secs,
+            grace_remaining_secs,
+            obs_build: obs_build.map(|summary| (*summary).into()),
+        }
     }
 }
 
@@ -4327,14 +4364,26 @@ pub(crate) fn served_entry(entry: &QueueEntry, config: &Config) -> QueueEntry {
 }
 
 /// The OCR view as its DTO: the classification strings owned.
-fn ocr_view_dto(view: ocr::View) -> OcrViewDto {
-    OcrViewDto {
-        verdict: view.verdict.to_string(),
-        binding: view.binding.to_string(),
-        grader: view.grader,
-        tree: view.tree,
-        findings: view.findings,
-        truncated: view.truncated,
+/// The destructure is exhaustive: a new `ocr::View` field
+/// breaks this conversion until the DTO carries it.
+impl From<ocr::View> for OcrViewDto {
+    fn from(view: ocr::View) -> Self {
+        let ocr::View {
+            verdict,
+            binding,
+            grader,
+            tree,
+            findings,
+            truncated,
+        } = view;
+        Self {
+            verdict: verdict.to_string(),
+            binding: binding.to_string(),
+            grader,
+            tree,
+            findings,
+            truncated,
+        }
     }
 }
 
@@ -4386,7 +4435,7 @@ fn entry_view(
         package: entry.package.clone(),
         instance: entry.instance.clone(),
         decision,
-        ocr: ocr_view_dto(view),
+        ocr: OcrViewDto::from(view),
         comparison,
     }
 }
@@ -4651,7 +4700,7 @@ pub fn route_api(
                 total,
                 shown: page_rows.len(),
                 page,
-                rows: page_rows.into_iter().map(queue_row_dto).collect(),
+                rows: page_rows.into_iter().map(QueueRowDto::from).collect(),
                 cycle: dashboard.cycle.clone(),
                 poll: dashboard.poll.clone(),
             })
@@ -4665,10 +4714,10 @@ pub fn route_api(
                 Ok(Some(Item::Updater(entry))) => Response::json(&ItemResponseDto::Updater {
                     snapshot_at: snapshot.snapshot_at,
                     served_at,
-                    obs_build: builds::summary(entry, served_at).map(|summary| summary.into_dto()),
+                    obs_build: builds::summary(entry, served_at).map(ObsBuildSummaryDto::from),
                     kind: "updater".to_string(),
                     item: Box::new(served_entry(entry, config)),
-                    ocr: ocr_view_dto(ocr::View::new(entry)),
+                    ocr: OcrViewDto::from(ocr::View::new(entry)),
                     comparison: comparison_view_dto(entry),
                 }),
                 Ok(Some(Item::Reviewer(record))) => Response::json(&ItemResponseDto::Review {
@@ -4829,10 +4878,10 @@ mod tests {
         entry.spawn_record = Some(spawn.clone());
         assert!(builds::summary(&entry, 120).is_some());
         assert!(builds::package_url(&entry).is_none());
-        let future = serde_json::to_value(builds::summary(&entry, 119)).unwrap();
-        assert_eq!(future["age_secs"], 0);
-        assert_eq!(future["stale"], true);
-        assert_eq!(future["incomplete"], true);
+        let future = builds::summary(&entry, 119).unwrap();
+        assert_eq!(future.age_secs, 0);
+        assert!(future.stale);
+        assert!(future.incomplete);
         for key in ["run_id", "instance", "project", "package", "missing"] {
             let mut bad = spawn.clone();
             match key {
@@ -4954,10 +5003,9 @@ mod tests {
         b.revision = "a".repeat(32);
         b.url = Some("https://build.opensuse.org/package/show/other/renamed".into());
         assert!(builds::package_url(&snapshot.entries[0]).is_none());
-        let summary =
-            serde_json::to_value(builds::summary(&snapshot.entries[0], observed_at)).unwrap();
-        assert_eq!(summary["incomplete"], true);
-        assert_eq!(summary["stale"], true);
+        let summary = builds::summary(&snapshot.entries[0], observed_at).unwrap();
+        assert!(summary.incomplete);
+        assert!(summary.stale);
     }
 
     fn canned_snapshot() -> QueueSnapshot {
@@ -6426,7 +6474,8 @@ mod tests {
         assert_eq!(rows[0].handle, "pkg-249");
         assert_eq!(age_text(&rows[0].updated_at, 1059), "59s ago");
         assert_eq!(age_text(&rows[0].updated_at, 1061), "1m ago");
-        let json = serde_json::to_value(&rows[0]).unwrap();
+        let json =
+            serde_json::to_value(QueueRowDto::from(rows.into_iter().next().unwrap())).unwrap();
         assert!(json.get("age").is_none(), "row JSON: {json}");
         assert_eq!(json["updated_at"], "1000");
     }
@@ -6614,6 +6663,23 @@ mod tests {
         };
         crate::worker_log::publish_test("run-a", sample);
         let first = body(&snapshot, "&limit=9999");
+        assert_exact_keys(
+            &first,
+            &[
+                "run_id",
+                "source",
+                "events",
+                "next",
+                "gap",
+                "terminal",
+                "more",
+                "heartbeat",
+            ],
+        );
+        assert_exact_keys(
+            &first["events"][0],
+            &["seq", "time", "step", "severity", "message"],
+        );
         assert_eq!(first["events"].as_array().unwrap().len(), 200);
         assert_eq!(first["gap"], true);
         assert_eq!(first["next"], 204);

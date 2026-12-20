@@ -634,6 +634,7 @@ fn change(
             None,
         )
     };
+    let ScopePreviewRequest { revision, edit } = proposal;
     // Queue saves take the mutex before the writer guard. Keep both through rename.
     let queue = lock_queue_or_503(queue, "scope")?;
     let _queue_guard = applying
@@ -645,12 +646,12 @@ fn change(
         .transpose()
         .map_err(|_| unavailable())?;
     let text = read(path)?;
-    if fingerprint(text.as_bytes()) != proposal.revision {
+    if fingerprint(text.as_bytes()) != revision {
         return Err(stale());
     }
     let before = load_config_text(&text).map_err(|_| unavailable())?;
     let (updated, after, expands) =
-        edited(&text, &before, &proposal.edit).ok_or_else(|| Response::bad_request(true))?;
+        edited(&text, &before, &edit).ok_or_else(|| Response::bad_request(true))?;
     let disk = crate::queue::StatusQueue::open(queue.path()).map_err(|_| unavailable())?;
     let mut old = ForwardScope::new(&before, &after);
     let mut new = ForwardScope::new(&after, &before);
@@ -661,7 +662,7 @@ fn change(
     let mut preview = ScopePreviewDto {
         before: view(&before, &text),
         after: view(&after, &updated),
-        edit: proposal.edit.clone(),
+        edit,
         expands,
         impact: rows,
         shared_candidates: shared.iter().map(|name| name.to_string()).collect(),
@@ -683,7 +684,7 @@ fn change(
         *replaced = true;
         eprintln!(
             "freshcrab-api: scope {} -> {:?}: {}",
-            proposal.revision,
+            revision,
             preview.after.revision,
             serde_json::to_string(&preview.edit).expect("scope edit serializes")
         );
