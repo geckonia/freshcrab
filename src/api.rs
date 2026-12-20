@@ -3673,7 +3673,11 @@ pub fn audit_scope_request(
 
 /// One connection: read the request, snapshot the queue, reload
 /// the config when the file changed (defaults on failure),
-/// route, respond.
+/// route, respond. One timer boundary for every parsed request:
+/// routing produces the response inside the timer and the
+/// socket write happens after it drops — early returns and the
+/// normal route alike, so `api_request` never includes
+/// `respond`.
 fn handle_connection(
     stream: &mut TcpStream,
     state: &ApiState,
@@ -3691,6 +3695,7 @@ fn handle_connection(
         peer,
     ) {
         Ok((request, scope_protocol)) if scope::handles(&request.path) => {
+            let _request_timer = state.metrics.timer_quiet(crate::metrics::STAGE_API_REQUEST);
             let remote = peer;
             let mut replaced = false;
             // Legacy proxies forward JSON from unchecked peers but cannot send this header.
@@ -3717,83 +3722,25 @@ fn handle_connection(
                 *config_cache = ConfigCache::default();
                 config_cache.reload_if_stale(&state.config_path, config);
             }
-            response
+            Some(response)
         }
         Ok((request, _)) => {
             // Per-request stage timing: parsed request to routed
             // response, recorded quietly — the aggregates on the
             // cycle tab carry it, not a log line per request.
             let _request_timer = state.metrics.timer_quiet(crate::metrics::STAGE_API_REQUEST);
-            if request.path == "/api/item/log" {
-                if stream.set_nonblocking(true).is_err() {
-                    return;
-                }
-                let snapshot = state
-                    .read_published()
-                    .map(|p| p.snapshot)
-                    .or_else(|| snapshot_for_at(&state.queue, &mut fallback.queue, now_unix()));
-                let response = match snapshot {
-                    Some(snapshot) => item_log::handle(&snapshot, &request),
-                    None => Response::service_unavailable(
-                        true,
-                        "no queue snapshot yet, try again after the first cycle",
-                    ),
-                };
-                respond(stream, &response);
-                return;
-            }
-            if request.path == "/api/state" && request.method != "GET" {
-                respond(stream, &Response::method_not_allowed(true));
-                return;
-            }
-            if request.path == "/api/state" && state.read_published().is_none() {
-                // No per-request take for the state DTO: before
-                // the first publish there is no state to serve.
-                respond(
-                    stream,
-                    &Response::service_unavailable(
-                        true,
-                        "no queue snapshot yet, try again after the first cycle",
-                    ),
-                );
-                return;
-            }
-            let dashboard = match state.read_published() {
-                Some(published) => DashboardSnapshot {
-                    snapshot: published.snapshot,
-                    budget: published.budget,
-                    cycle: published.cycle,
-                    poll: published.poll,
-                    tool_metrics: published.tool_metrics,
-                    efficiency_metrics: published.efficiency_metrics,
-                },
-                None => match fallback.take(state, now_unix()) {
-                    Ok(dashboard) => dashboard,
-                    Err(message) => {
-                        respond(stream, &Response::service_unavailable(true, message));
-                        return;
-                    }
-                },
-            };
-            config_cache.reload_if_stale(&state.config_path, config);
-            let panel =
-                BudgetPanel::from_snapshots(&dashboard, config, config_cache.config_error());
-            route_api(
-                &request,
-                &dashboard,
-                &panel,
+            route_connection(
+                stream,
+                state,
+                fallback,
                 config,
-                config_cache.config_error(),
+                config_cache,
                 scan_cache,
-                &state.config_path,
-                &state.queue,
-                &state.published,
-                state.dry_run_override,
-                stream.peer_addr().ok(),
+                &request,
             )
         }
 
-        Err(ParseError::Forbidden) => Response::forbidden(true),
+        Err(ParseError::Forbidden) => Some(Response::forbidden(true)),
         Err(ParseError::Oversized(target)) => {
             audit_scope_request(
                 "freshcrab-api",
@@ -3801,7 +3748,11 @@ fn handle_connection(
                 stream.peer_addr().ok(),
                 413,
             );
-            refused_request(stream, target.as_deref(), Response::payload_too_large(true))
+            Some(refused_request(
+                stream,
+                target.as_deref(),
+                Response::payload_too_large(true),
+            ))
         }
         Err(ParseError::Malformed(target) | ParseError::Incomplete(target)) => {
             audit_scope_request(
@@ -3810,10 +3761,90 @@ fn handle_connection(
                 stream.peer_addr().ok(),
                 400,
             );
-            refused_request(stream, target.as_deref(), Response::bad_request(true))
+            Some(refused_request(
+                stream,
+                target.as_deref(),
+                Response::bad_request(true),
+            ))
         }
     };
-    respond(stream, &response);
+    if let Some(response) = response {
+        respond(stream, &response);
+    }
+}
+
+/// Route one parsed request to its response, without writing
+/// it: the caller owns the socket write, outside the request
+/// timer. `None` drops the connection with no response (the
+/// log stream could not be made nonblocking). One published
+/// read per request, reused by every branch: the availability
+/// check and the dashboard take are the same read, so the
+/// published metrics map is cloned once, not once per check.
+fn route_connection(
+    stream: &TcpStream,
+    state: &ApiState,
+    fallback: &mut FallbackCache,
+    config: &mut Config,
+    config_cache: &mut ConfigCache,
+    scan_cache: &mut ScanCache,
+    request: &HttpRequest,
+) -> Option<Response> {
+    let published = state.read_published();
+    if request.path == "/api/item/log" {
+        if stream.set_nonblocking(true).is_err() {
+            return None;
+        }
+        let snapshot = published
+            .map(|p| p.snapshot)
+            .or_else(|| snapshot_for_at(&state.queue, &mut fallback.queue, now_unix()));
+        return Some(match snapshot {
+            Some(snapshot) => item_log::handle(&snapshot, request),
+            None => Response::service_unavailable(
+                true,
+                "no queue snapshot yet, try again after the first cycle",
+            ),
+        });
+    }
+    if request.path == "/api/state" && request.method != "GET" {
+        return Some(Response::method_not_allowed(true));
+    }
+    if request.path == "/api/state" && published.is_none() {
+        // No per-request take for the state DTO: before the
+        // first publish there is no state to serve.
+        return Some(Response::service_unavailable(
+            true,
+            "no queue snapshot yet, try again after the first cycle",
+        ));
+    }
+    let dashboard = match published {
+        Some(published) => DashboardSnapshot {
+            snapshot: published.snapshot,
+            budget: published.budget,
+            cycle: published.cycle,
+            poll: published.poll,
+            tool_metrics: published.tool_metrics,
+            efficiency_metrics: published.efficiency_metrics,
+        },
+        None => match fallback.take(state, now_unix()) {
+            Ok(dashboard) => dashboard,
+            Err(message) => return Some(Response::service_unavailable(true, message)),
+        },
+    };
+    config_cache.reload_if_stale(&state.config_path, config);
+    let panel = BudgetPanel::from_snapshots(&dashboard, config, config_cache.config_error());
+    Some(route_api(
+        request,
+        &dashboard,
+        &panel,
+        config,
+        config_cache.config_error(),
+        scan_cache,
+        &state.config_path,
+        &state.queue,
+        &state.published,
+        state.dry_run_override,
+        stream.peer_addr().ok(),
+    ))
 }
 
 fn refused_request(stream: &TcpStream, target: Option<&str>, response: Response) -> Response {
@@ -4826,11 +4857,18 @@ mod tests {
         assert_eq!(body["stages"]["api_request"]["count"], 1);
         let response = request(b"POST /api/metrics HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
         assert!(response.starts_with("HTTP/1.1 405"), "response: {response}");
-        // Both requests recorded the quiet stage on top of the
+        // Early returns record on the same boundary as the
+        // normal route: the state method refusal and the log
+        // route both count, with the socket write outside the
+        // timer for every path.
+        let response = request(b"POST /api/state HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
+        assert!(response.starts_with("HTTP/1.1 405"), "response: {response}");
+        let _ = request(b"GET /api/item/log HTTP/1.1\r\n\r\n");
+        // Every request recorded the quiet stage on top of the
         // seeded observation, and it never wins slowest-step
         // despite dwarfing the genuine step.
         let snapshot = state.metrics.snapshot();
-        assert_eq!(snapshot.stages[crate::metrics::STAGE_API_REQUEST].count, 3);
+        assert_eq!(snapshot.stages[crate::metrics::STAGE_API_REQUEST].count, 5);
         assert_eq!(
             snapshot.slowest_step(),
             Some((crate::metrics::STAGE_COLLECT.to_string(), 5))
