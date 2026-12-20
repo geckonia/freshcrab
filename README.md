@@ -106,7 +106,7 @@ blank-value semantics are in `docs/runbook.md` (Credentials).
 shares the host's loopback with the container, which is what makes the
 loopback-bound daemon API (`127.0.0.1:8081`) reachable from the host.
 The dashboard is the standalone `freshcrab-ui` process in the same
-image (no secrets, no volumes), serving `http://127.0.0.1:8080` and
+image (no volumes; loopback needs no secrets), serving `http://127.0.0.1:8080` and
 proxying `/api/*` to the daemon; run it beside the daemon container
 with `--entrypoint freshcrab-ui` on the host network, or use the
 shipped Quadlet units (`freshcrab.container` +
