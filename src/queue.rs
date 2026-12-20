@@ -5051,24 +5051,6 @@ impl Queue {
             .find(|e| e.matches_identity(package, instance))
     }
 
-    /// Return the entry a decide selector resolved to, or None:
-    /// a named instance selects that (package, instance) entry;
-    /// an omitted instance selects the package's one entry and
-    /// resolves to None when several instances carry it, never
-    /// guessing the first — the same resolution
-    /// `decidable_entry` records on, read back for the outcome
-    /// label after a successful decide.
-    pub fn find_decided(&self, package: &str, instance: Option<&str>) -> Option<&QueueEntry> {
-        match instance {
-            Some(instance) => self.find_for(package, instance),
-            None => {
-                let mut matches = self.entries.iter().filter(|e| e.package == package);
-                let entry = matches.next()?;
-                matches.next().is_none().then_some(entry)
-            }
-        }
-    }
-
     /// True when a task for `package` is already pending or running.
     /// Checks every entry, not just the first: once a non-pending
     /// entry (blocked / done) exists for a package, `find` would return

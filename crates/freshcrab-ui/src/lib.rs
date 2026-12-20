@@ -798,7 +798,10 @@ impl UiServer {
             request.path.as_str(),
             "/api/scope" | "/api/scope/preview" | "/api/scope/apply"
         );
-        if scope && mutation_authorized(remote, None, None).is_none() {
+        // Scope is loopback-only for reads too, and a presented
+        // credential fails closed there like the daemon: pass
+        // it into the check instead of stripping it.
+        if scope && mutation_authorized(remote, request.authorization.as_deref(), None).is_none() {
             freshcrab::api::audit_scope_request("freshcrab-ui", Some(&request.path), remote, 403);
             return RawResponse::from_response(&Response::forbidden(true));
         }

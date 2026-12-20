@@ -2311,14 +2311,10 @@ fn handle_decide(
         return Response::not_found(true);
     }
     let rollback = (!dry_run.enabled()).then(|| locked.decision_rollback());
-    // The CLI decide sequence, verbatim: a graduation fingerprint
-    // takes the graduation branch, anything else the handoff
-    // branch — including the forward fallback inside the
-    // recorder and the approved-entry / approved-forward reads
-    // for the report.
-    // Route by binding kind, never by the resolved string: a
-    // hash-bound decide answers the viewed handoff even when
-    // its step and unknown spell the graduation fingerprint.
+    // The CLI decide sequence, verbatim: a graduation
+    // fingerprint takes the graduation branch, anything else
+    // the handoff branch — including the forward fallback
+    // inside the recorder, whose outcome names the target.
     let hash_bound = matches!(body.binding, DecideBinding::FingerprintHash(_));
     let outcome = if !hash_bound && fingerprint == testing_graduation_fingerprint_for(&body.package)
     {
