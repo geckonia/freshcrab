@@ -500,6 +500,10 @@ def check_tabs(browser, fixtures):
             for outcome, reason in (
                 ("failed", "forge poll failed"),
                 ("skipped", "kill switch on"),
+                # No reason: the client fallback matches the
+                # server-rendered line.
+                ("failed", None),
+                ("skipped", None),
             ):
                 data["poll"] = {
                     "latest": {
@@ -512,7 +516,8 @@ def check_tabs(browser, fixtures):
                 advance()
                 text = poll.inner_text()
                 assert f"Latest poll {outcome}" in text, text
-                assert reason in text, text
+                fallback = "forge poll failed" if outcome == "failed" else "skipped"
+                assert (reason or fallback) in text, text
                 assert "Last successful poll at" in text, text
                 assert "17 items from 1 forge" in text, text
                 assert "Retrying" not in page.locator("#refresh-status").inner_text()

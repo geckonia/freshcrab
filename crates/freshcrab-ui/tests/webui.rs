@@ -1642,6 +1642,12 @@ fn dashboard_shows_cycle_and_poll_status() {
         &freshcrab::api_dto::ToolMetricsDto::default(),
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
     );
+    // The client refresh matches the server fallback for a
+    // failed/skipped poll without a reason.
+    assert!(
+        html.contains("forge poll failed") && !html.contains("reason ?? poll.latest.outcome"),
+        "client poll fallback must match the server: {html}"
+    );
     let html = html.split("<script>").next().unwrap();
     assert!(html.contains("Cycle in progress since"), "got: {html}");
     assert!(html.contains("last cycle finished at"), "got: {html}");
@@ -2922,6 +2928,9 @@ fn assert_decision_form(html: &str, endpoint: &str) {
         !html.contains("if (response.ok) { window.location.reload(); return; }"),
         "{html}"
     );
+    // A stale question is distinguished from other refusals.
+    assert!(html.contains("stale decision"), "{html}");
+    assert!(html.contains("changed since this page loaded"), "{html}");
 }
 
 #[test]

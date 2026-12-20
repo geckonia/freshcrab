@@ -1465,6 +1465,14 @@ document.querySelectorAll("form[data-decide]").forEach(function (form) {
           result.textContent = "The daemon answered without confirming the decision was recorded; reload the page to check.";
           return;
         }
+        if (data && data.error === "stale decision") {
+          result.textContent = "Stale question: this escalation changed since this page loaded; the decision was not recorded. Reload the page to see the current question.";
+          return;
+        }
+        if (response.status === 404) {
+          result.textContent = "This item no longer exists; the decision was not recorded. Reload the page.";
+          return;
+        }
         result.textContent = "Refused (" + response.status + "): the decision was not recorded. Reload the page and check the escalation is still current.";
       });
     }).catch(function () {

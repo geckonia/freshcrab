@@ -1504,6 +1504,23 @@ impl Response {
         )
     }
 
+    /// A 400 for a hash-bound decision whose viewed question no
+    /// longer resolves (entry gone, no longer escalated, Hotfix,
+    /// or re-escalated with a new unknown): distinct from a
+    /// plain refusal, so the UI can say the question is stale
+    /// instead of implying the decision itself was rejected. A
+    /// direct fingerprint decide for a missing entry is 404
+    /// instead — there is no viewed question to be stale.
+    pub fn stale_decision(json: bool) -> Self {
+        Self::error(
+            400,
+            "Bad Request",
+            json,
+            &Self::json_error_body("stale decision"),
+            "stale decision",
+        )
+    }
+
     pub fn not_found(json: bool) -> Self {
         Self::error(
             404,
@@ -1966,6 +1983,20 @@ fn fingerprint_hash_matches(presented: &str, fingerprint: &str) -> bool {
         == 0
 }
 
+/// The one binding a decide body carries: exactly one, by
+/// construction from parsing through resolution. The hash form
+/// resolves to the raw fingerprint under the queue lock; the
+/// resolved value travels beside the binding, never replaces
+/// it, so the response can echo the binding the caller
+/// presented and never the raw fingerprint a hash resolved to.
+enum DecideBinding {
+    /// The CLI form: the raw handoff fingerprint.
+    Fingerprint(String),
+    /// The interactive-review form: the SHA-256 hex of the
+    /// viewed handoff fingerprint.
+    FingerprintHash(String),
+}
+
 /// The parsed decide body (see `parse_decide_body`).
 struct DecideBody {
     package: String,
@@ -1973,10 +2004,7 @@ struct DecideBody {
     /// the hash binding (the form names the viewed entry);
     /// optional with the raw fingerprint (the CLI form).
     instance: Option<String>,
-    /// Exactly one of the two bindings is present; the hash
-    /// form resolves to `fingerprint` under the queue lock.
-    fingerprint: Option<String>,
-    fingerprint_hash: Option<String>,
+    binding: DecideBinding,
     decision: String,
     decided_by: String,
     review_event_id: Option<String>,
@@ -2007,9 +2035,11 @@ fn parse_decide_body(body: &[u8]) -> Option<DecideBody> {
         None => None,
         Some(_) => Some(required_body_field(object, "fingerprint_hash")?),
     };
-    if fingerprint.is_some() == fingerprint_hash.is_some() {
-        return None;
-    }
+    let binding = match (fingerprint, fingerprint_hash) {
+        (Some(fingerprint), None) => DecideBinding::Fingerprint(fingerprint),
+        (None, Some(hash)) => DecideBinding::FingerprintHash(hash),
+        _ => return None,
+    };
     // The instance may be the empty string (the default
     // instance), so it parses as an optional string, not a
     // required non-empty field. A hash-bound decide must name
@@ -2019,7 +2049,7 @@ fn parse_decide_body(body: &[u8]) -> Option<DecideBody> {
         None => None,
         Some(value) => Some(value.as_str()?.to_string()),
     };
-    if fingerprint_hash.is_some() && instance.is_none() {
+    if matches!(binding, DecideBinding::FingerprintHash(_)) && instance.is_none() {
         return None;
     }
     let decision = required_body_field(object, "decision")?;
@@ -2038,8 +2068,7 @@ fn parse_decide_body(body: &[u8]) -> Option<DecideBody> {
     Some(DecideBody {
         package,
         instance,
-        fingerprint,
-        fingerprint_hash,
+        binding,
         decision,
         decided_by,
         review_event_id,
@@ -2070,7 +2099,11 @@ fn parse_decide_body(body: &[u8]) -> Option<DecideBody> {
 /// whether it was recorded and the next-cycle bound. When the
 /// daemon holds the queue lock for a cycle, the decide answers
 /// 503, retry after the cycle, instead of blocking on it. A
-/// package with nothing to decide on is 404; a decision the
+/// direct fingerprint decide for a package with nothing to
+/// decide on is 404; a hash-bound decide whose viewed entry
+/// no longer resolves is 400 `stale decision` (the question
+/// changed since it was viewed, not a missing package). A
+/// decision the
 /// recorders refuse (Hotfix, fingerprint mismatch, already
 /// graduated, not
 /// eligible) is 400 with the reason on stderr, never in the
@@ -2103,7 +2136,7 @@ fn handle_decide(
         );
         return Response::unsupported_media_type(true);
     }
-    let Some(mut body) = parse_decide_body(&request.body) else {
+    let Some(body) = parse_decide_body(&request.body) else {
         return Response::bad_request(true);
     };
     // The effective dry-run is the daemon loop's formula
@@ -2127,34 +2160,35 @@ fn handle_decide(
     // A hash-bound decide resolves against the current
     // handoff under the lock: the digest must bind the exact
     // escalation the reviewer saw, so a stale page (the entry
-    // re-escalated with a new unknown) is a 400, never a
-    // decision recorded against a question nobody read. The
-    // raw fingerprint stays daemon-side from here on.
-    if let Some(hash) = &body.fingerprint_hash {
-        // The binding names one viewed entry: same package and
-        // instance, currently escalated, and decidable (Hotfix
-        // entries take no decision). Anything else is a stale
-        // or foreign page, never another instance's question.
-        let instance = body.instance.as_deref().unwrap_or_default();
-        let resolved = locked.entries().iter().find_map(|entry| {
-            (entry.package == body.package
-                && entry.instance == instance
-                && entry.status == "escalated"
-                && entry.kind != UpdateKind::Hotfix)
-                .then_some(entry.handoff.as_ref())
-                .flatten()
-                .filter(|handoff| fingerprint_hash_matches(hash, &handoff.fingerprint))
-                .map(|handoff| handoff.fingerprint.clone())
-        });
-        match resolved {
-            Some(fingerprint) => body.fingerprint = Some(fingerprint),
-            None => return Response::bad_request(true),
+    // gone, no longer escalated, or re-escalated with a new
+    // unknown) is a 400 stale decision, never a decision
+    // recorded against a question nobody read. The raw
+    // fingerprint stays daemon-side from here on.
+    let fingerprint = match &body.binding {
+        DecideBinding::Fingerprint(fingerprint) => fingerprint.clone(),
+        DecideBinding::FingerprintHash(hash) => {
+            // The binding names one viewed entry: same package
+            // and instance, currently escalated, and decidable
+            // (Hotfix entries take no decision). Anything else
+            // is a stale or foreign page, never another
+            // instance's question.
+            let instance = body.instance.as_deref().unwrap_or_default();
+            let resolved = locked.entries().iter().find_map(|entry| {
+                (entry.package == body.package
+                    && entry.instance == instance
+                    && entry.status == "escalated"
+                    && entry.kind != UpdateKind::Hotfix)
+                    .then_some(entry.handoff.as_ref())
+                    .flatten()
+                    .filter(|handoff| fingerprint_hash_matches(hash, &handoff.fingerprint))
+                    .map(|handoff| handoff.fingerprint.clone())
+            });
+            match resolved {
+                Some(fingerprint) => fingerprint,
+                None => return Response::stale_decision(true),
+            }
         }
-    }
-    let fingerprint = body
-        .fingerprint
-        .clone()
-        .expect("exactly one binding, hash resolved above");
+    };
     let record = HandoffDecision::new(
         &fingerprint,
         &body.decision,
@@ -2303,10 +2337,13 @@ fn handle_decide(
     });
     // Echo the binding the caller presented, never the raw
     // fingerprint a hash-bound decide resolved to.
-    if let Some(hash) = &body.fingerprint_hash {
-        response["fingerprint_hash"] = serde_json::json!(hash);
-    } else {
-        response["fingerprint"] = serde_json::json!(fingerprint);
+    match &body.binding {
+        DecideBinding::FingerprintHash(hash) => {
+            response["fingerprint_hash"] = serde_json::json!(hash);
+        }
+        DecideBinding::Fingerprint(_) => {
+            response["fingerprint"] = serde_json::json!(fingerprint);
+        }
     }
     Response::json(&response)
 }
@@ -8515,6 +8552,56 @@ mod tests {
         let entry = locked.find("esc-pkg").unwrap();
         assert_eq!(entry.status, "escalated");
         assert!(entry.handoff_decision.is_none());
+    }
+
+    #[test]
+    fn decide_missing_entry_status_differs_by_binding() {
+        // Missing entry: a direct fingerprint decide is 404
+        // (nothing to decide on); a hash-bound decide is 400
+        // stale (the viewed question no longer resolves). A
+        // direct fingerprint mismatch on an existing entry is a
+        // plain 400 refusal, not stale.
+        let (queue, _dir, _path) = decide_test_queue();
+        let hash = fingerprint_hash("build:why?");
+        for (body, status, error) in [
+            (
+                r#"{"package":"missing","fingerprint":"build:why?","decision":"retry","decided_by":"tom"}"#
+                    .to_string(),
+                404,
+                "no such item",
+            ),
+            (
+                format!(
+                    r#"{{"package":"missing","instance":"","fingerprint_hash":"{hash}","decision":"retry","decided_by":"tom"}}"#
+                ),
+                400,
+                "stale decision",
+            ),
+            (
+                format!(
+                    r#"{{"package":"esc-pkg","instance":"other","fingerprint_hash":"{hash}","decision":"retry","decided_by":"tom"}}"#
+                ),
+                400,
+                "stale decision",
+            ),
+            (
+                r#"{"package":"esc-pkg","fingerprint":"build:other?","decision":"retry","decided_by":"tom"}"#
+                    .to_string(),
+                400,
+                "bad request",
+            ),
+        ] {
+            let response = route_decide_test(
+                &post_decide("/api/decide", &body),
+                &queue,
+                &live_config(),
+                None,
+                Some(loopback_addr()),
+            );
+            assert_eq!(response.status, status, "{body}: {}", response.body);
+            let parsed: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+            assert_eq!(parsed["error"], error, "{body}");
+        }
     }
 
     #[test]

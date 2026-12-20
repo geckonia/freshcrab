@@ -200,7 +200,7 @@
               ? `Last poll succeeded at ${utc(poll.latest.at)}. ` +
                 counters(poll.last_success, "Last poll")
               : `Latest poll ${poll.latest.outcome} at ${utc(poll.latest.at)}: ` +
-                `${poll.latest.reason ?? poll.latest.outcome}. ` +
+                `${poll.latest.reason ?? (poll.latest.outcome === "failed" ? "forge poll failed" : "skipped")}. ` +
                 (poll.last_success
                     ? counters(poll.last_success,
                           `Last successful poll at ${utc(poll.last_success.at)}`)

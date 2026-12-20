@@ -1210,13 +1210,20 @@ live in the daemon alone, so the dashboard unit is secret-less.
   gated by dry-run or `report_only`: it edits config, not queue
   state. Each adjustment is logged to stderr (handle, old → new
   effective priority, remote address).
-- The decisions: `POST /api/decide {package, fingerprint,
-  decision, decided_by, review_event_id?, snapshot_hash?}` and
+- The decisions: `POST /api/decide {package, instance?,
+  fingerprint | fingerprint_hash, decision, decided_by,
+  review_event_id?, snapshot_hash?}` (exactly one binding;
+  the hash form is the interactive-review binding and must
+  name the viewed instance, the empty string for the default
+  instance) and
   `POST /api/review-decide {instance, reference, decision}`
   record a human decision through the exact CLI sequence — the
-  same queue recorders `freshcrab decide` and `--review-decide`
+  same queue recorders `freshcrab decide [--instance …]` and
+  `--review-decide`
   use, the same save afterwards — no new decision kinds, no
-  second path. After a successful save the handler refreshes
+  second path. An omitted instance selects the package's one
+  entry; several entries on different instances refuse as
+  ambiguous until the instance is named. After a successful save the handler refreshes
   the published queue snapshot — an RCU swap that always lands —
   so the next GET reads the decision back instead of the
   pre-decision publication.
@@ -1224,8 +1231,13 @@ live in the daemon alone, so the dashboard unit is secret-less.
   `testing-review-approved`, `forward-approved`, `recorded`,
   `graduated`, `graduation-recorded`, or the `would-` forms in
   dry-run) plus whether it was recorded and the next-cycle bound.
-  A package with no entry and no answering forward record is
-  404; a decision the recorders refuse is 400. A decide that
+  A direct fingerprint decide for a package with no entry and
+  no answering forward record is 404; a hash-bound decide
+  whose viewed entry no longer resolves (gone, no longer
+  escalated, or re-escalated with a new unknown) is 400
+  `stale decision`, so the form can say the question changed
+  instead of implying the decision was rejected; a decision
+  the recorders refuse is a plain 400. A decide that
   arrives while a cycle holds the queue lock is 503, retry after
   the cycle, instead of blocking on it. In dry-run the decision
   validates and reports would-do like the CLI instead of writing;
