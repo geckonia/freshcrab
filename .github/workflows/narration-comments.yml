@@ -27,7 +27,7 @@ jobs:
       # reads added comment lines in the diff and every comment in
       # the tree. Generated man pages and shell completions are
       # listed in .narration-allowlist.
-      - uses: geckonia/shared-ci-actions/narration-check@e508f76fe0cef4f561fbcf41616808a2924e00bb # main
+      - uses: geckonia/shared-ci-actions/narration-check@0860d3aa1de7183e2bda79be973095c05d026814 # main
         with:
           scan: both
           allowlist-file: .narration-allowlist
