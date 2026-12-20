@@ -228,7 +228,16 @@ impl View {
             r#"<article aria-labelledby="ocr-title">
 <h2 id="ocr-title">OCR Findings</h2>"#,
         );
-        write!(out, "<p><strong>{}</strong> · {}</p>", verdict, binding).unwrap();
+        // Escaped like every other rendered field: the DTO
+        // path carries these strings across a process
+        // boundary, so they are data, never markup.
+        write!(
+            out,
+            "<p><strong>{}</strong> · {}</p>",
+            escape_html(verdict),
+            escape_html(binding)
+        )
+        .unwrap();
         if let Some(grader) = &self.grader {
             write!(out, "<p>Reviewed tree: <code translate=\"no\">{}</code><br>Grader: <code translate=\"no\">{}</code></p>",
                 wrappable(self.tree.as_deref().unwrap_or("Unknown")), wrappable(grader)).unwrap();
@@ -315,5 +324,31 @@ impl View {
             truncated: dto.truncated,
         };
         view.render_with(out, &dto.verdict, &dto.binding);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_dto_escapes_verdict_and_binding() {
+        // The DTO strings cross a process boundary: a daemon
+        // answer (or a spoofed one) must not inject markup
+        // into the item page through the verdict line.
+        let dto = crate::api_dto::OcrViewDto {
+            verdict: "<script>alert(1)</script>".to_string(),
+            binding: "\"><img src=x onerror=alert(2)>".to_string(),
+            grader: None,
+            tree: None,
+            findings: Vec::new(),
+            truncated: false,
+        };
+        let mut out = String::new();
+        View::render_dto(&mut out, &dto);
+        assert!(!out.contains("<script>"), "{out}");
+        assert!(!out.contains("<img"), "{out}");
+        assert!(out.contains("&lt;script&gt;"), "{out}");
+        assert!(out.contains("&quot;&gt;&lt;img"), "{out}");
     }
 }
