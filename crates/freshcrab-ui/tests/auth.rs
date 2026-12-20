@@ -6,7 +6,7 @@
 //! request proves the guard passed by reaching the
 //! daemon-unreachable 503, never by rendering state.
 
-use freshcrab::api::{HttpRequest, read_request, read_request_browser_auth};
+use freshcrab::api::{HttpRequest, read_request, read_request_ui};
 use freshcrab_ui::auth::{DEFAULT_USER, UiAuth, hash_password, validate_bind};
 use freshcrab_ui::{DaemonUrl, RawResponse, UiServer};
 use std::net::SocketAddr;
@@ -834,18 +834,15 @@ fn parser_browser_auth_origin_and_headers() {
     // allowed with it; scope stays local either way.
     let wire = "GET / HTTP/1.1\r\nHost: dashboard.example\r\nOrigin: https://dashboard.example\r\nSec-Fetch-Site: same-origin\r\nCookie: freshcrab_session=abc\r\nX-CSRF-Token: xyz\r\nX-Forwarded-Proto: https\r\n\r\n";
     assert!(read_request(&mut wire.as_bytes(), deadline, loopback()).is_err());
-    let parsed =
-        read_request_browser_auth(&mut wire.as_bytes(), deadline, loopback(), true).unwrap();
+    let parsed = read_request_ui(&mut wire.as_bytes(), deadline, loopback(), true).unwrap();
     assert_eq!(parsed.cookie.as_deref(), Some("freshcrab_session=abc"));
     assert_eq!(parsed.csrf_token.as_deref(), Some("xyz"));
     assert_eq!(parsed.forwarded_proto.as_deref(), Some("https"));
     let scope_wire = "POST /api/scope/apply HTTP/1.1\r\nHost: dashboard.example\r\nOrigin: https://dashboard.example\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
-    assert!(
-        read_request_browser_auth(&mut scope_wire.as_bytes(), deadline, loopback(), true).is_err()
-    );
+    assert!(read_request_ui(&mut scope_wire.as_bytes(), deadline, loopback(), true).is_err());
     // Cross-site origin refuses even with browser auth.
     let cross = "POST /api/decide HTTP/1.1\r\nHost: dashboard.example\r\nOrigin: https://evil.example\r\nSec-Fetch-Site: cross-site\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
-    assert!(read_request_browser_auth(&mut cross.as_bytes(), deadline, loopback(), true).is_err());
+    assert!(read_request_ui(&mut cross.as_bytes(), deadline, loopback(), true).is_err());
     // Duplicate browser-auth headers are malformed under
     // browser auth, never picked between. Without browser
     // auth (the daemon parse, and the UI with no password)
@@ -861,15 +858,11 @@ fn parser_browser_auth_origin_and_headers() {
             "GET /api/queue HTTP/1.1\r\nHost: localhost\r\n{header}: {first}\r\n{header}: {second}\r\n\r\n"
         );
         assert!(
-            read_request_browser_auth(&mut duplicate.as_bytes(), deadline, loopback(), true)
-                .is_err(),
+            read_request_ui(&mut duplicate.as_bytes(), deadline, loopback(), true).is_err(),
             "duplicate {header} parsed under browser auth"
         );
-        let parsed =
-            read_request_browser_auth(&mut duplicate.as_bytes(), deadline, loopback(), false)
-                .unwrap_or_else(|e| {
-                    panic!("duplicate {header} refused without browser auth: {e:?}")
-                });
+        let parsed = read_request_ui(&mut duplicate.as_bytes(), deadline, loopback(), false)
+            .unwrap_or_else(|e| panic!("duplicate {header} refused without browser auth: {e:?}"));
         assert_eq!(parsed.cookie, None, "duplicate {header}");
         assert_eq!(parsed.csrf_token, None, "duplicate {header}");
         assert_eq!(parsed.forwarded_proto, None, "duplicate {header}");
@@ -877,7 +870,7 @@ fn parser_browser_auth_origin_and_headers() {
         // captured, without browser auth.
         let single =
             format!("GET /api/queue HTTP/1.1\r\nHost: localhost\r\n{header}: {first}\r\n\r\n");
-        let parsed = read_request_browser_auth(&mut single.as_bytes(), deadline, loopback(), false)
+        let parsed = read_request_ui(&mut single.as_bytes(), deadline, loopback(), false)
             .unwrap_or_else(|e| panic!("single {header} refused without browser auth: {e:?}"));
         assert_eq!(parsed.cookie, None, "single {header}");
         assert_eq!(parsed.csrf_token, None, "single {header}");
@@ -885,12 +878,8 @@ fn parser_browser_auth_origin_and_headers() {
     }
     // Case-insensitive duplicates count too under browser auth.
     let duplicate = "GET / HTTP/1.1\r\nHost: localhost\r\nCookie: a=1\r\ncookie: b=2\r\n\r\n";
-    assert!(
-        read_request_browser_auth(&mut duplicate.as_bytes(), deadline, loopback(), true).is_err()
-    );
-    assert!(
-        read_request_browser_auth(&mut duplicate.as_bytes(), deadline, loopback(), false).is_ok()
-    );
+    assert!(read_request_ui(&mut duplicate.as_bytes(), deadline, loopback(), true).is_err());
+    assert!(read_request_ui(&mut duplicate.as_bytes(), deadline, loopback(), false).is_ok());
     // The plain no-browser-auth entry point agrees.
     let parsed = read_request(&mut duplicate.as_bytes(), deadline, loopback()).unwrap();
     assert_eq!(parsed.cookie, None);
@@ -1141,7 +1130,7 @@ fn parser_auth_posts_refuse_cross_site() {
                 "POST {path} HTTP/1.1\r\nHost: dashboard.example\r\n{headers}\r\nContent-Length: 0\r\n\r\n"
             );
             assert!(
-                read_request_browser_auth(&mut wire.as_bytes(), deadline, remote(), true).is_err(),
+                read_request_ui(&mut wire.as_bytes(), deadline, remote(), true).is_err(),
                 "POST {path} with {headers:?} parsed"
             );
         }
@@ -1158,7 +1147,7 @@ fn parser_auth_posts_refuse_cross_site() {
             );
             let wire = wire.replace("\r\n\r\nContent-Length", "\r\nContent-Length");
             assert!(
-                read_request_browser_auth(&mut wire.as_bytes(), deadline, remote(), true).is_ok(),
+                read_request_ui(&mut wire.as_bytes(), deadline, remote(), true).is_ok(),
                 "POST {path} with {headers:?} refused"
             );
         }
@@ -1212,7 +1201,7 @@ fn parser_authorization_refuses_cross_site_on_every_route() {
             let wire = make_wire(method, path, Some(&authorization), headers);
             for peer in [remote(), loopback()] {
                 assert!(
-                    read_request_browser_auth(&mut wire.as_bytes(), deadline, peer, true).is_err(),
+                    read_request_ui(&mut wire.as_bytes(), deadline, peer, true).is_err(),
                     "{method} {path} with Authorization and {headers:?} parsed for {peer:?}"
                 );
             }
@@ -1229,7 +1218,7 @@ fn parser_authorization_refuses_cross_site_on_every_route() {
             let wire = make_wire(method, path, Some(&authorization), headers);
             for peer in [remote(), loopback()] {
                 assert!(
-                    read_request_browser_auth(&mut wire.as_bytes(), deadline, peer, true).is_ok(),
+                    read_request_ui(&mut wire.as_bytes(), deadline, peer, true).is_ok(),
                     "{method} {path} with Authorization and {headers:?} refused for {peer:?}"
                 );
             }
@@ -1246,7 +1235,7 @@ fn parser_authorization_refuses_cross_site_on_every_route() {
             "Origin: https://evil.example\r\nSec-Fetch-Site: cross-site",
         );
         assert!(
-            read_request_browser_auth(&mut wire.as_bytes(), deadline, remote(), true).is_err(),
+            read_request_ui(&mut wire.as_bytes(), deadline, remote(), true).is_err(),
             "GET /api/queue with Authorization {authorization:?} cross-site parsed"
         );
     }
@@ -1258,7 +1247,7 @@ fn parser_authorization_refuses_cross_site_on_every_route() {
     ] {
         let wire = make_wire("POST", "/login/x", Some(&authorization), headers);
         assert!(
-            read_request_browser_auth(&mut wire.as_bytes(), deadline, remote(), true).is_err(),
+            read_request_ui(&mut wire.as_bytes(), deadline, remote(), true).is_err(),
             "POST /login/x with Authorization and {headers:?} parsed"
         );
     }
@@ -1274,11 +1263,13 @@ fn parser_authorization_refuses_cross_site_on_every_route() {
             "Origin: http://evil.example\r\nSec-Fetch-Site: cross-site",
         );
         assert!(
-            read_request_browser_auth(&mut wire.as_bytes(), deadline, remote(), true).is_ok(),
+            read_request_ui(&mut wire.as_bytes(), deadline, remote(), true).is_ok(),
             "{method} {path} without Authorization cross-site refused"
         );
-        // Browser auth disabled (the daemon parse) is
-        // unchanged: the LAN read behaviour stands.
+        // The daemon parse is unchanged: the LAN read
+        // behaviour stands there, public Host included. The
+        // no-password UI edge is not the daemon: it refuses
+        // the public Host outright (pinned below).
         let wire = make_wire(
             method,
             path,
@@ -1286,10 +1277,108 @@ fn parser_authorization_refuses_cross_site_on_every_route() {
             "Origin: https://evil.example\r\nSec-Fetch-Site: cross-site",
         );
         assert!(
-            read_request_browser_auth(&mut wire.as_bytes(), deadline, remote(), false).is_ok(),
-            "{method} {path} with Authorization cross-site refused without browser auth"
+            read_request(&mut wire.as_bytes(), deadline, remote()).is_ok(),
+            "{method} {path} with Authorization cross-site refused at the daemon"
         );
     }
+}
+
+#[test]
+fn parser_no_password_ui_refuses_public_host_headerless() {
+    // No password configured: the dashboard is loopback-only
+    // in effect, so a same-host reverse proxy must not turn
+    // a public client into a loopback peer. A headerless
+    // request (no Origin, no Sec-Fetch-Site — the curl shape
+    // a proxy forwards) under a public Host refuses at the
+    // UI edge on every route, reads and mutations alike;
+    // without this the loopback peer alone authorized the
+    // mutation and the server-side daemon token rode along.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    for (method, path) in [
+        ("GET", "/"),
+        ("GET", "/item?kind=updater&package=curl"),
+        ("GET", "/scope"),
+        ("GET", "/api/state"),
+        ("GET", "/api/queue"),
+        ("GET", "/api/scope"),
+        ("POST", "/api/priority"),
+        ("POST", "/api/decide"),
+        ("POST", "/api/review-decide"),
+        ("POST", "/api/update-check"),
+        ("POST", "/api/item/cancel"),
+        ("POST", "/api/item/retry"),
+        ("POST", "/api/scope/preview"),
+        ("POST", "/api/scope/apply"),
+        ("POST", "/login"),
+        ("DELETE", "/api/queue"),
+        ("GET", "/unknown"),
+    ] {
+        for host in [
+            "dashboard.example",
+            "dashboard.example:443",
+            "192.168.1.10:8765",
+        ] {
+            let wire = format!(
+                "{method} {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
+            );
+            assert!(
+                read_request_ui(&mut wire.as_bytes(), deadline, loopback(), false).is_err(),
+                "{method} {path} headerless under Host {host} parsed without a password"
+            );
+        }
+        // A missing Host names no local authority either.
+        let wire = format!(
+            "{method} {path} HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
+        );
+        assert!(
+            read_request_ui(&mut wire.as_bytes(), deadline, loopback(), false).is_err(),
+            "{method} {path} with no Host parsed without a password"
+        );
+    }
+    // Local Hosts keep the loopback dashboard working.
+    for host in [
+        "localhost:8765",
+        "127.0.0.1:8765",
+        "[::1]:8765",
+        "LOCALHOST",
+    ] {
+        for (method, path) in [("GET", "/"), ("POST", "/api/decide")] {
+            let wire = format!(
+                "{method} {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
+            );
+            assert!(
+                read_request_ui(&mut wire.as_bytes(), deadline, loopback(), false).is_ok(),
+                "{method} {path} under local Host {host} refused without a password"
+            );
+        }
+    }
+    // With a password the same public-Host headerless shape
+    // parses and the sign-in guard decides: the credential
+    // is host-bound, so the proxy shape is the deployment.
+    for (method, path) in [("GET", "/"), ("POST", "/api/decide")] {
+        let wire = format!(
+            "{method} {path} HTTP/1.1\r\nHost: dashboard.example\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
+        );
+        assert!(
+            read_request_ui(&mut wire.as_bytes(), deadline, loopback(), true).is_ok(),
+            "{method} {path} headerless under a public Host refused with a password"
+        );
+    }
+    // The daemon hop is not the UI edge: the UI proxy and the
+    // CLI reach the daemon headerless under the daemon's own
+    // Host (a container service name, say), the mutation
+    // carrying the server-side bearer token. That parse is
+    // unchanged, or every proxied mutation would refuse.
+    let wire = "POST /api/decide HTTP/1.1\r\nHost: daemon:8081\r\nAuthorization: Bearer <redacted>\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+    assert!(
+        read_request(&mut wire.as_bytes(), deadline, loopback()).is_ok(),
+        "daemon token hop refused"
+    );
+    let wire = "GET /api/state HTTP/1.1\r\nHost: daemon:8081\r\n\r\n";
+    assert!(
+        read_request(&mut wire.as_bytes(), deadline, loopback()).is_ok(),
+        "daemon state fetch refused"
+    );
 }
 
 #[test]
@@ -1306,7 +1395,7 @@ fn parser_public_host_reverse_proxy_limits() {
     // the guard.
     let deadline = Instant::now() + Duration::from_secs(5);
     let parse = |wire: &str, browser_auth: bool| {
-        read_request_browser_auth(&mut wire.as_bytes(), deadline, loopback(), browser_auth)
+        read_request_ui(&mut wire.as_bytes(), deadline, loopback(), browser_auth)
     };
     let browser = |method: &str, path: &str| {
         format!(
@@ -1402,7 +1491,7 @@ fn parser_browser_auth_loopback_only_refusal_naming() {
     // (the public-Host/origin/protocol cause), and a
     // non-loopback peer gets the topology message. The
     // credential arm is only the daemon parse and the
-    // no-password UI (`browser_auth=false`), unchanged.
+    // no-password UI, unchanged.
     let deadline = Instant::now() + Duration::from_secs(5);
     let authorization = basic_header("operator", PASSWORD);
     let routes = [
@@ -1421,7 +1510,7 @@ fn parser_browser_auth_loopback_only_refusal_naming() {
         // Browser auth, loopback peer (the public-Host proxy
         // shape): refused, but never with the credential
         // message.
-        let result = read_request_browser_auth(&mut wire.as_bytes(), deadline, loopback(), true);
+        let result = read_request_ui(&mut wire.as_bytes(), deadline, loopback(), true);
         match result {
             Err(freshcrab::api::ParseError::Forbidden(message, _)) => assert!(
                 !message.contains("does not accept a credential")
@@ -1433,7 +1522,7 @@ fn parser_browser_auth_loopback_only_refusal_naming() {
         }
         // Browser auth, remote peer: the topology message
         // names the cause, not the sign-in credential.
-        let result = read_request_browser_auth(&mut wire.as_bytes(), deadline, remote(), true);
+        let result = read_request_ui(&mut wire.as_bytes(), deadline, remote(), true);
         assert!(
             matches!(
                 result,
@@ -1447,7 +1536,7 @@ fn parser_browser_auth_loopback_only_refusal_naming() {
         // the credential naming is unchanged, loopback or
         // remote.
         for peer in [loopback(), remote()] {
-            let result = read_request_browser_auth(&mut wire.as_bytes(), deadline, peer, false);
+            let result = read_request_ui(&mut wire.as_bytes(), deadline, peer, false);
             assert!(
                 matches!(
                     result,
