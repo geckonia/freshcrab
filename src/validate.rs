@@ -43,12 +43,65 @@ pub fn is_email_like(value: &str) -> bool {
 /// with no alphanumeric character names nothing), so a value that
 /// passes here is one the checker accepts — config load and the
 /// checker never disagree. (The GitHub repos rule.)
+/// GitHub top-level routes that are not owners: `github.com/orgs/foo`
+/// is an organization page and `github.com/topics/rust` a topic
+/// page, never the repositories `orgs/foo` or `topics/rust`. The
+/// owner half of an `owner/repo` pair must not name one, in any
+/// case — GitHub owners are case-insensitive.
+const GITHUB_RESERVED_OWNERS: &[&str] = &[
+    "about",
+    "account",
+    "admin",
+    "api",
+    "apps",
+    "blog",
+    "business",
+    "collections",
+    "contact",
+    "dashboard",
+    "developer",
+    "enterprise",
+    "explore",
+    "features",
+    "gist",
+    "gists",
+    "help",
+    "home",
+    "issues",
+    "join",
+    "login",
+    "logout",
+    "marketplace",
+    "new",
+    "notifications",
+    "organizations",
+    "orgs",
+    "pricing",
+    "pull",
+    "pulls",
+    "search",
+    "security",
+    "settings",
+    "site",
+    "sponsors",
+    "support",
+    "topics",
+    "trending",
+    "users",
+];
+
 pub fn is_owner_repo(value: &str) -> bool {
     let Some((owner, repo)) =
         crate::ident::split_repository(crate::sources::ForgeKind::GitHub, value)
     else {
         return false;
     };
+    if GITHUB_RESERVED_OWNERS
+        .iter()
+        .any(|reserved| owner.eq_ignore_ascii_case(reserved))
+    {
+        return false;
+    }
     [owner, repo].iter().all(|segment| {
         segment.chars().any(|ch| ch.is_ascii_alphanumeric())
             && segment
@@ -168,6 +221,16 @@ mod tests {
         assert!(!is_owner_repo("owner:foo/repo"));
         assert!(!is_owner_repo("-/repo"));
         assert!(!is_owner_repo("owner/-"));
+    }
+
+    #[test]
+    fn is_owner_repo_rejects_github_reserved_owners() {
+        // Top-level GitHub routes are not owners, in any case;
+        // the checker and config load share this grammar.
+        for value in ["orgs/foo", "topics/rust", "Orgs/foo", "explore/foo"] {
+            assert!(!is_owner_repo(value), "{value}");
+        }
+        assert!(is_owner_repo("owner/topics"));
     }
 
     #[test]
