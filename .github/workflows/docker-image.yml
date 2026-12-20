@@ -14,7 +14,8 @@
 # buildx with the scoped GitHub Actions layer cache, loaded
 # into the local daemon so the tag path can save it for the
 # publish job. Pull request runs restore the cache without
-# writing it.
+# writing it. Tag runs restore nothing: the tag build is
+# the published image, so it builds cold.
 #
 # A tag push publishes only after the `validate` job passes the same
 # checks release.yml's check-version runs: the tag (minus `v`) must
@@ -197,13 +198,16 @@ jobs:
       # step below retags it with the validated version tag.
       # Nothing is pushed here: the publish job alone holds
       # packages: write. Pull requests restore the cache
-      # without writing a generation main cannot read.
+      # without writing a generation main cannot read; tag
+      # runs restore nothing, so the published image builds
+      # cold.
       - name: Build image
-        uses: geckonia/shared-ci-actions/docker-build@50368889481ba1cbb9c70c4ba1773c7340cbdf5e # v3.0.0
+        uses: geckonia/shared-ci-actions/docker-build@e41a9f2f15b6ff306960dfc45d86b0e3d962cc63 # v3.0.0
         with:
           context: .
           tags: freshcrab:ci
           cache-scope: freshcrab
+          cache-restore: ${{ !startsWith(github.ref, 'refs/tags/') }}
           cache-save-if-main: "true"
           load: "true"
           push: "false"
