@@ -42,6 +42,7 @@ pub mod jira;
 pub mod redmine;
 pub mod registry;
 
+use geectl::pull_request::{PullRequestRef, PullRequestStatus, PullRequestSummary};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::hash::Hash;
@@ -1082,6 +1083,23 @@ pub(crate) enum RowAdmission {
     /// completely and a complete poll would sweep rows it
     /// never proved absent.
     DropUnkeyable,
+}
+
+/// True when a pull-request summary is an open row on
+/// `forge`'s own arm: the arm search asked for open rows on
+/// its own backend, so a summary from the other arm or
+/// carrying a non-open status is malformed for the poll, leg,
+/// or scan that listed it and never ingests under this forge.
+/// The one admission predicate for a summary — the registry
+/// poll, the discovery leg, and the review-queue scan all
+/// read it, never a re-spelling.
+pub(crate) fn summary_is_open_on_arm(summary: &PullRequestSummary, forge: ForgeKind) -> bool {
+    summary.status == PullRequestStatus::Open
+        && matches!(
+            (forge, &summary.reference),
+            (ForgeKind::Obs, PullRequestRef::Obs(_))
+                | (ForgeKind::Gitea, PullRequestRef::Gitea { .. })
+        )
 }
 
 /// Judge one listed row: `keyable` says the row carries a

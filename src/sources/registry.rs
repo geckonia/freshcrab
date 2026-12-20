@@ -44,7 +44,7 @@ use crate::sources::redmine::RedmineSource;
 use crate::sources::{
     ForgeDescription, ForgeKind, ForgeSource, HostTokens, InertSource, ItemKind, PollPage,
     PollScope, RowDedup, RowVerdict, SourceError, SourceHealth, SourceItem, gitea_handle,
-    obs_handle,
+    obs_handle, summary_is_open_on_arm,
 };
 use crate::target::MaintenanceRoute;
 use geectl::error::ErrorKind;
@@ -145,32 +145,18 @@ fn check_search_result(
     Ok(())
 }
 
-/// True when a summary is an open row on `forge`'s own arm:
-/// the validation half of [`summary_to_item`], cloning
-/// nothing, so a caller can reject a row (wrong arm, non-open,
-/// out of scope) before any field is cloned into an item.
-fn summary_is_open_on_arm(summary: &PullRequestSummary, forge: ForgeKind) -> bool {
-    summary.status == PullRequestStatus::Open
-        && matches!(
-            (forge, &summary.reference),
-            (ForgeKind::Obs, PullRequestRef::Obs(_))
-                | (ForgeKind::Gitea, PullRequestRef::Gitea { .. })
-        )
-}
-
-/// Map one pull-request summary to a queue item: `None` when
-/// the summary is not an open row of this arm — the arm search
-/// asked for open rows on its own backend, so a summary from
-/// the other arm or carrying a non-open status is malformed
-/// for this poll and never ingests under this forge.
+/// Map one retained summary to a queue item. The caller has
+/// already admitted the summary with
+/// `summary_is_open_on_arm` and the scope filter, so this
+/// only builds the handle and item — it does not revalidate
+/// the status or the arm. `None` only for a reference the
+/// predicate would have rejected, which no retained summary
+/// carries.
 fn summary_to_item(
     summary: &PullRequestSummary,
     forge: ForgeKind,
     instance: &str,
 ) -> Option<SourceItem> {
-    if !summary_is_open_on_arm(summary, forge) {
-        return None;
-    }
     let handle = match (forge, &summary.reference) {
         (ForgeKind::Obs, PullRequestRef::Obs(id)) => obs_handle(instance, *id),
         (

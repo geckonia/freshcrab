@@ -99,11 +99,12 @@ const INDETERMINATE_CATEGORY_KEY: &str = "indeterminate";
 const DONE_CATEGORY_KEY: &str = "done";
 
 /// True when a Jira status category key names an open issue.
-/// Shared with the daemon's `item_is_open`, never re-spelled
-/// there: the predicate answers for any row it is handed,
-/// fail-closed — `done`, and anything else, is not open. The
-/// poll's admission backstop reads the same keys but keeps
-/// `done` (filtered) apart from an unknown key (unkeyable).
+/// Shared with the daemon's `item_is_open` and the poll's
+/// admission backstop, never re-spelled in either: the
+/// predicate answers for any row it is handed, fail-closed —
+/// `done`, and anything else, is not open. The admission
+/// backstop reads this predicate and keeps `done` (filtered)
+/// apart from an unknown key (unkeyable).
 /// The JQL spells the category by name
 /// (`statusCategory != Done`); the response carries the key.
 pub(crate) fn is_open_category_key(key: &str) -> bool {
@@ -538,10 +539,12 @@ impl ForgeSource for JiraSource<'_> {
                 // either way.
                 if !ledger.admit(row_admission(
                     true,
-                    match fields.status.status_category.key.as_str() {
-                        NEW_CATEGORY_KEY | INDETERMINATE_CATEGORY_KEY => Some(true),
-                        DONE_CATEGORY_KEY => Some(false),
-                        _ => None,
+                    if is_open_category_key(&fields.status.status_category.key) {
+                        Some(true)
+                    } else if fields.status.status_category.key == DONE_CATEGORY_KEY {
+                        Some(false)
+                    } else {
+                        None
                     },
                 )) {
                     continue;

@@ -34,7 +34,7 @@ use crate::collectors::VersionOutcome;
 use crate::ident::{package_of_target, split_repository};
 use crate::review_queue::PullRequestSource;
 use crate::sources::github::GitHubSource;
-use crate::sources::{ForgeKind, RowDedup, RowVerdict, SourceItem};
+use crate::sources::{ForgeKind, RowDedup, RowVerdict, SourceItem, summary_is_open_on_arm};
 use geectl::error::GeectlError;
 use geectl::obs::{NamedRole, ObsClient, Request, RevisionSpec};
 use geectl::pull_request::{
@@ -341,19 +341,15 @@ impl DiscoveryRow for PullRequestSummary {
     }
 
     fn leg_row_state(&self, forge: ForgeKind) -> LegRowState {
-        let arm_matches = matches!(
-            (forge, &self.reference),
-            (ForgeKind::Obs, PullRequestRef::Obs(_))
-                | (ForgeKind::Gitea, PullRequestRef::Gitea { .. })
-        );
         // The OBS/Gitea searches ask for open rows only, so a
         // non-open summary is a malformed answer, never fresh
         // closure state: it truncates the leg, the same
         // semantics the registry poll and the review-queue scan
-        // give the identical row. A Known leg here would let a
-        // complete poll retire unseen unknowns on an
-        // enumeration the malformed row disproves.
-        if arm_matches && self.status == PullRequestStatus::Open {
+        // give the identical row through the shared
+        // `summary_is_open_on_arm` predicate. A Known leg here
+        // would let a complete poll retire unseen unknowns on
+        // an enumeration the malformed row disproves.
+        if summary_is_open_on_arm(self, forge) {
             LegRowState::Open
         } else {
             LegRowState::Malformed
