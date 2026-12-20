@@ -1984,9 +1984,9 @@ mod tests {
 
     #[test]
     fn spec_tag_macro_non_ascii_comment_does_not_panic() {
-        // The `é` straddles byte 8, where the `summary:` prefix
-        // check used to slice: a preamble comment is not a tag
-        // line, and reading it must not panic.
+        // The `é` straddles byte 8, the `summary:` prefix
+        // length: a preamble comment is not a tag line, and
+        // reading it must not panic.
         assert_eq!(spec_tag_macro("# abcdeé comment"), None);
         // The summary seed still reads, case and non-ASCII
         // value preserved.
