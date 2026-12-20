@@ -297,8 +297,34 @@ pub(crate) trait DiscoveryRow {
     /// The row's queue handle: the summary reference on the
     /// OBS/Gitea legs, the handle on the GitHub/GitLab legs — the
     /// same spelling `UnknownItem::handle` carries, so the seen
-    /// set and the unknown items key on one namespace.
+    /// set and the unknown items key on one namespace. The handle
+    /// is the row identity the leg dedupes on.
     fn handle(&self) -> String;
+    /// The row's verdict for this leg, before the cap: a row from
+    /// another arm or with an unrecognized status is malformed
+    /// for the leg, a definitively closed row is closed where
+    /// the listing carries fresh state, and only an open row of
+    /// this arm classifies.
+    fn leg_row_state(&self, forge: ForgeKind) -> LegRowState;
+}
+
+/// What one listed row is for the leg that listed it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LegRowState {
+    /// Open, on this leg's arm: classify it.
+    Open,
+    /// Definitively not open: drop it before the cap. The
+    /// closure is the fresh list state, so the drop proves the
+    /// row gone the way the GitHub/GitLab classifiers' non-open
+    /// skip does. Only the GitHub/GitLab review rows read this
+    /// way; their listings carry the fresh state.
+    Closed,
+    /// Wrong arm, a status spelling the leg cannot read, or a
+    /// non-open summary on an open-only search: the row is
+    /// malformed for this leg, so it drops before the cap and
+    /// truncates the leg — the list no longer proves complete
+    /// enumeration of this arm.
+    Malformed,
 }
 
 impl DiscoveryRow for PullRequestSummary {
@@ -313,6 +339,26 @@ impl DiscoveryRow for PullRequestSummary {
     fn handle(&self) -> String {
         self.reference.to_string()
     }
+
+    fn leg_row_state(&self, forge: ForgeKind) -> LegRowState {
+        let arm_matches = matches!(
+            (forge, &self.reference),
+            (ForgeKind::Obs, PullRequestRef::Obs(_))
+                | (ForgeKind::Gitea, PullRequestRef::Gitea { .. })
+        );
+        // The OBS/Gitea searches ask for open rows only, so a
+        // non-open summary is a malformed answer, never fresh
+        // closure state: it truncates the leg, the same
+        // semantics the registry poll and the review-queue scan
+        // give the identical row. A Known leg here would let a
+        // complete poll retire unseen unknowns on an
+        // enumeration the malformed row disproves.
+        if arm_matches && self.status == PullRequestStatus::Open {
+            LegRowState::Open
+        } else {
+            LegRowState::Malformed
+        }
+    }
 }
 
 impl DiscoveryRow for ReviewRow {
@@ -326,6 +372,18 @@ impl DiscoveryRow for ReviewRow {
 
     fn handle(&self) -> String {
         self.handle.clone()
+    }
+
+    fn leg_row_state(&self, forge: ForgeKind) -> LegRowState {
+        if !self.handle.starts_with(forge.handle_prefix()) {
+            return LegRowState::Malformed;
+        }
+        match self.status.as_str() {
+            "open" | "opened" => LegRowState::Open,
+            "closed" | "merged" | "declined" | "withdrawn" | "superseded" | "deleted"
+            | "locked" => LegRowState::Closed,
+            _ => LegRowState::Malformed,
+        }
     }
 }
 
@@ -879,9 +937,14 @@ fn in_scope(forge: ForgeKind, repository: &str, packages: Option<&BTreeSet<Strin
 /// "nothing pending": without an identity its own items cannot
 /// be dropped, so its buckets cannot be trusted. (`LegOutcome`
 /// defaults to `Known`, so the outcome is returned and the
-/// caller assigns it to the leg's field.) Own items are dropped before
-/// the row cap, so the cap covers foreign rows, not the author's
-/// own. Scoped (`packages` Some): the scope decision is made on
+/// caller assigns it to the leg's field.) Own items, duplicate
+/// identities, wrong-arm/malformed rows, and closed rows are
+/// dropped before the row cap, so the cap covers unique foreign
+/// open rows; a duplicate or malformed row truncates the leg,
+/// because the raw list no longer proves complete enumeration.
+/// An auth rejection stopping classification mid-list reads
+/// UNKNOWN: the rows past the break are unseen, so the leg
+/// proves nothing about them. Scoped (`packages` Some): the scope decision is made on
 /// the fetched detail target in the classifier, not on the summary
 /// — the list entry may predate a retarget, so only fresh data can
 /// drop a row. Scope is still a pre-filter hint for the cap: rows
@@ -941,10 +1004,69 @@ pub(crate) fn discover_leg<R: DiscoveryRow>(
         ));
         return LegOutcome::Unknown(reason);
     };
-    let mut rows: Vec<R> = rows
-        .into_iter()
-        .filter(|row| !forge.logins_equal(row.author(), user))
-        .collect();
+    // Identity, arm, status, and own-item drops all run before
+    // the cap, so a repeated, wrong-arm, closed, or own row
+    // never consumes a cap slot a unique foreign open row
+    // needs, and no identity classifies (or buckets) twice. A
+    // repeat truncates the leg — the raw list no longer proves
+    // complete enumeration, the same rule the source polls'
+    // `RowDedup` carries — and drops only when a copy is
+    // already kept: a copy the arm/status/own filters dropped
+    // never poisons a valid later copy. A wrong-arm or
+    // unreadable-status row is malformed for this leg and
+    // truncates it the same way, as is a non-open summary on
+    // the open-only OBS/Gitea searches; a definitively closed
+    // GitHub/GitLab review row drops without truncating, its
+    // closure being the fresh list state.
+    let mut raw_handles: BTreeSet<String> = BTreeSet::new();
+    let mut kept_handles: BTreeSet<String> = BTreeSet::new();
+    let mut duplicate = false;
+    let mut malformed = false;
+    let mut kept_rows: Vec<R> = Vec::new();
+    for row in rows {
+        // The dedup key folds case on the forges whose logins
+        // fold: a case-variant handle is the same identity, the
+        // way the GitHub poll's dedup key folds owner/repo.
+        let handle = match forge {
+            ForgeKind::GitHub | ForgeKind::Gitea | ForgeKind::GitLab => row.handle().to_lowercase(),
+            _ => row.handle(),
+        };
+        if !raw_handles.insert(handle.clone()) {
+            duplicate = true;
+            if kept_handles.contains(&handle) {
+                continue;
+            }
+        }
+        match row.leg_row_state(forge) {
+            LegRowState::Open => {}
+            LegRowState::Closed => continue,
+            LegRowState::Malformed => {
+                malformed = true;
+                continue;
+            }
+        }
+        if forge.logins_equal(row.author(), user) {
+            continue;
+        }
+        kept_handles.insert(handle);
+        kept_rows.push(row);
+    }
+    if duplicate || malformed {
+        let what = match (duplicate, malformed) {
+            (true, true) => "duplicate and malformed rows",
+            (true, false) => "duplicate rows",
+            _ => "malformed rows",
+        };
+        match host {
+            Some(host) => discovery.warnings.push(format!(
+                "WARNING: {leg} reviewer-discovery leg truncated on {}: {what} dropped before the cap: enumeration unproven",
+                crate::notify::strip_newlines(host)
+            )),
+            None => discovery.warnings.push(format!(
+                "WARNING: {leg} reviewer-discovery leg truncated: {what} dropped before the cap: enumeration unproven"
+            )),
+        }
+    }
     // Scope is a pre-filter hint for the cap, not a drop:
     // rows whose summary target is in scope sort first
     // (stable, so list order is kept within each group),
@@ -953,11 +1075,15 @@ pub(crate) fn discover_leg<R: DiscoveryRow>(
     // confirmation stays in the classifier: a row sorted
     // last on a stale summary target still classifies on
     // its fresh detail target when the cap covers it.
+    let mut rows = kept_rows;
     rows.sort_by_key(|row| !in_scope(forge, row.target_repository(), packages));
-    let (kept, truncated) = cap_leg(rows, row_limit, leg, host, packages, forge, discovery);
+    let (kept, capped) = cap_leg(rows, row_limit, leg, host, packages, forge, discovery);
+    let truncated = capped || duplicate || malformed;
     let shown = kept.len();
+    let mut auth_stopped = false;
     for row in kept {
         if crate::error::auth_rejection_noted() {
+            auth_stopped = true;
             break;
         }
         // The seen set holds every kept row's handle, before
@@ -971,7 +1097,17 @@ pub(crate) fn discover_leg<R: DiscoveryRow>(
         discovery.seen_handles.insert(row.handle());
         classify(user, &row, discovery);
     }
-    if truncated {
+    if auth_stopped {
+        // The break leaves listed rows unseen and unclassified:
+        // the leg is UNKNOWN, never Known or merely Truncated —
+        // a Known leg would let a complete poll retire listed
+        // unknowns the break never observed.
+        let reason = crate::error::auth_guard_error().to_string();
+        discovery.warnings.push(format!(
+            "WARNING: {name} reviewer-discovery leg UNKNOWN: {reason}"
+        ));
+        LegOutcome::Unknown(reason)
+    } else if truncated {
         LegOutcome::Truncated { shown }
     } else {
         LegOutcome::Known
@@ -1471,6 +1607,36 @@ fn user_maintains_package(
     }
 }
 
+/// Verify a fetched detail against the summary that listed it:
+/// true only when the detail is the listed item and still open.
+/// A detail answering a different reference proves nothing
+/// about the listed row — its asks and target are another
+/// item's — so the row reads UNKNOWN, never bucketed on the
+/// wrong item. A detail no longer open drops the row with no
+/// bucket and no unknown, mirroring the GitHub/GitLab
+/// classifiers' non-open skip on the fresh state: the summary
+/// listed it open, the detail is fresher, and its closure is
+/// proven. The reference check runs first: a mismatched
+/// detail's status says nothing about the listed row.
+fn detail_is_listed_open(
+    summary: &PullRequestSummary,
+    pull_request: &geectl::pull_request::PullRequest,
+    discovery: &mut ReviewerDiscovery,
+) -> bool {
+    if pull_request.reference != summary.reference {
+        discovery.unknown_items.push(UnknownItem {
+            handle: summary.reference.to_string(),
+            target: summary.target.repository.clone(),
+            reason: format!(
+                "detail reference mismatch: listed {}, detail {}",
+                summary.reference, pull_request.reference
+            ),
+        });
+        return false;
+    }
+    pull_request.status == PullRequestStatus::Open
+}
+
 /// Classify one OBS summary into bucket A or B.
 #[allow(clippy::too_many_arguments)]
 fn classify_obs(
@@ -1497,6 +1663,9 @@ fn classify_obs(
     ) else {
         return;
     };
+    if !detail_is_listed_open(summary, &pull_request, discovery) {
+        return;
+    }
     // Scope is decided on the fetched detail target, not the
     // summary: the list entry may predate a retarget, so a
     // summary target outside the queue proves nothing. A detail
@@ -1561,6 +1730,14 @@ fn classify_obs(
     let mut unknown: Option<String> = None;
     for review in &pull_request.reviews {
         if crate::error::auth_rejection_noted() {
+            // Unevaluated asks remain: UNKNOWN, never a silent
+            // drop a complete poll would retire.
+            unknown.get_or_insert_with(|| {
+                format!(
+                    "review ask not evaluated: {}",
+                    crate::error::auth_guard_error()
+                )
+            });
             break;
         }
         if review.state != OpinionState::Asked {
@@ -1645,6 +1822,12 @@ fn review_asked_of_user(
     let mut unknown: Option<String> = None;
     for part in review.reviewer.split(", ") {
         if crate::error::auth_rejection_noted() {
+            unknown.get_or_insert_with(|| {
+                format!(
+                    "review ask not evaluated: {}",
+                    crate::error::auth_guard_error()
+                )
+            });
             break;
         }
         // by_user: the part names the login exactly.
@@ -1758,6 +1941,9 @@ fn classify_gitea(
     ) else {
         return;
     };
+    if !detail_is_listed_open(summary, &pull_request, discovery) {
+        return;
+    }
     // Scope is decided on the fetched detail target, not the
     // summary — see `classify_obs`: only fresh data can drop a
     // row, and the bucketed summary carries the detail target so
@@ -1775,6 +1961,12 @@ fn classify_gitea(
     let mut unknown: Option<String> = None;
     for review in &pull_request.reviews {
         if crate::error::auth_rejection_noted() {
+            unknown.get_or_insert_with(|| {
+                format!(
+                    "review ask not evaluated: {}",
+                    crate::error::auth_guard_error()
+                )
+            });
             break;
         }
         if review.state != OpinionState::Asked {
@@ -1905,6 +2097,12 @@ pub(crate) fn classify_github(
     let mut unknown: Option<String> = None;
     for team in &row.asked_teams {
         if crate::error::auth_rejection_noted() {
+            unknown.get_or_insert_with(|| {
+                format!(
+                    "team membership read failed: {}",
+                    crate::error::auth_guard_error()
+                )
+            });
             break;
         }
         let Some(org) = org else {
@@ -6935,10 +7133,9 @@ mod tests {
         // logins fold case, so "OCTOCAT" is the acting user
         // "octocat", not a foreign row against the cap.
         let mut discovery = ReviewerDiscovery::default();
-        let rows = vec![
-            github_row("OCTOCAT", &["octocat"], &[], &[]),
-            github_row("bob", &["octocat"], &[], &[]),
-        ];
+        let mut own = github_row("OCTOCAT", &["octocat"], &[], &[]);
+        own.handle = "github:github.com:geckonia/freshcrab#11".to_string();
+        let rows = vec![own, github_row("bob", &["octocat"], &[], &[])];
         let outcome = discover_leg(
             || Ok::<Vec<ReviewRow>, String>(rows),
             "github",
@@ -7015,8 +7212,441 @@ mod tests {
             },
         );
         assert_eq!(classified, 1, "classified past an auth rejection");
-        assert!(matches!(leg, LegOutcome::Known));
+        // The break leaves listed rows unseen, so the leg is
+        // UNKNOWN, never Known: a Known leg would let a complete
+        // poll retire listed unknowns it never observed.
+        assert!(
+            matches!(&leg, LegOutcome::Unknown(reason) if reason.contains("credentials already rejected")),
+            "{leg:?}"
+        );
+        assert_eq!(discovery.seen_handles.len(), 1);
+        assert!(discovery.seen_handles.contains("obs:1"));
+        assert!(
+            discovery
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("UNKNOWN"))
+        );
         let _ = crate::error::take_auth_rejection();
+    }
+
+    #[test]
+    fn auth_break_does_not_retire_an_unseen_listed_unknown() {
+        // A listed unknown on a row the auth break never reached
+        // survives the poll: the leg reads UNKNOWN, so the poll
+        // is incomplete and retirement does not run.
+        let path = tmp_path("auth-break-retirement");
+        let mut store = Queue::open(&path).unwrap();
+        let (added, _) = store.merge_unknown_items(
+            "default",
+            &[UnknownItem {
+                handle: "obs:3".to_string(),
+                target: "devel:baz/baz".to_string(),
+                reason: "target repository is not project/package".to_string(),
+            }],
+            &BTreeSet::new(),
+            true,
+            "2026-12-20T09:00:00Z",
+            &live(),
+        );
+        assert_eq!(added, 1);
+        let _ = crate::error::take_auth_rejection();
+        let rows = vec![
+            review_row("obs:1", "alice", "devel:foo/foo", "open", &[], &[], &[]),
+            review_row("obs:2", "alice", "devel:bar/bar", "open", &[], &[], &[]),
+            review_row("obs:3", "alice", "devel:baz/baz", "open", &[], &[], &[]),
+        ];
+        let mut discovery = ReviewerDiscovery::default();
+        discovery.obs_leg = discover_leg(
+            || Ok::<Vec<ReviewRow>, String>(rows),
+            "obs",
+            "OBS",
+            None,
+            Some("bob"),
+            0,
+            None,
+            ForgeKind::Obs,
+            &mut discovery,
+            &mut |_user, _row, _discovery| {
+                crate::error::note_auth_rejection("rejected".to_string());
+            },
+        );
+        let _ = crate::error::take_auth_rejection();
+        assert!(matches!(discovery.obs_leg, LegOutcome::Unknown(_)));
+        assert!(!discovery.seen_handles.contains("obs:3"));
+        let poll_complete = discovery.obs_leg.is_known()
+            && discovery.gitea_leg.is_known()
+            && discovery.github_leg.is_known()
+            && discovery.gitlab_leg.is_known();
+        assert!(!poll_complete);
+        let (_, removed) = store.merge_unknown_items(
+            "default",
+            &discovery.unknown_items,
+            &discovery.seen_handles,
+            poll_complete,
+            "2026-12-20T09:30:00Z",
+            &live(),
+        );
+        assert_eq!(removed, 0);
+        assert_eq!(store.unknown_items().len(), 1);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn discover_leg_dedupes_identity_before_the_cap() {
+        // A repeated row neither double-buckets nor consumes a
+        // cap slot a unique row needs; the repeat still
+        // truncates, because the raw list no longer proves
+        // complete enumeration.
+        let mut discovery = ReviewerDiscovery::default();
+        let rows = vec![
+            review_row(
+                "github:github.com:geckonia/freshcrab#12",
+                "alice",
+                "geckonia/freshcrab",
+                "open",
+                &["octocat"],
+                &[],
+                &[],
+            ),
+            review_row(
+                "github:github.com:Geckonia/Freshcrab#12",
+                "alice",
+                "geckonia/freshcrab",
+                "open",
+                &["octocat"],
+                &[],
+                &[],
+            ),
+            review_row(
+                "github:github.com:geckonia/freshcrab#13",
+                "bob",
+                "geckonia/freshcrab",
+                "open",
+                &["octocat"],
+                &[],
+                &[],
+            ),
+        ];
+        let outcome = discover_leg(
+            || Ok::<Vec<ReviewRow>, String>(rows),
+            "github",
+            "GitHub",
+            None,
+            Some("octocat"),
+            2,
+            None,
+            ForgeKind::GitHub,
+            &mut discovery,
+            &mut |_user, row: &ReviewRow, leg_discovery| {
+                leg_discovery.bucket_github.push(row.clone());
+            },
+        );
+        assert_eq!(outcome, LegOutcome::Truncated { shown: 2 });
+        assert_eq!(discovery.bucket_github.len(), 2);
+        assert_eq!(discovery.seen_handles.len(), 2);
+        assert!(
+            discovery
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("duplicate"))
+        );
+    }
+
+    #[test]
+    fn discover_leg_drops_wrong_arm_and_closed_rows_before_the_cap() {
+        // A row from another arm is malformed for this leg: it
+        // drops before the cap and truncates. A closed row drops
+        // before the cap without truncating: its closure is the
+        // fresh list state, like the GitHub/GitLab classifiers.
+        let mut discovery = ReviewerDiscovery::default();
+        let rows = vec![
+            review_row(
+                "gitlab:gitlab.example.com:42!7",
+                "alice",
+                "group/project",
+                "opened",
+                &["octocat"],
+                &[],
+                &[],
+            ),
+            review_row(
+                "github:github.com:geckonia/freshcrab#12",
+                "alice",
+                "geckonia/freshcrab",
+                "closed",
+                &["octocat"],
+                &[],
+                &[],
+            ),
+            review_row(
+                "github:github.com:geckonia/freshcrab#13",
+                "bob",
+                "geckonia/freshcrab",
+                "open",
+                &["octocat"],
+                &[],
+                &[],
+            ),
+        ];
+        let outcome = discover_leg(
+            || Ok::<Vec<ReviewRow>, String>(rows),
+            "github",
+            "GitHub",
+            None,
+            Some("octocat"),
+            1,
+            None,
+            ForgeKind::GitHub,
+            &mut discovery,
+            &mut |_user, row: &ReviewRow, leg_discovery| {
+                leg_discovery.bucket_github.push(row.clone());
+            },
+        );
+        assert_eq!(outcome, LegOutcome::Truncated { shown: 1 });
+        assert_eq!(discovery.bucket_github.len(), 1);
+        assert_eq!(discovery.bucket_github[0].author, "bob");
+        assert_eq!(discovery.seen_handles.len(), 1);
+    }
+
+    #[test]
+    fn discover_leg_non_open_summary_truncates_without_consuming_the_cap() {
+        // The OBS/Gitea searches ask for open rows only: a
+        // non-open summary is a malformed answer, not fresh
+        // closure state, so it drops before the cap and
+        // truncates the leg — a Known leg would let a complete
+        // poll retire unseen unknowns on an enumeration the
+        // malformed row disproves. The same row truncates in
+        // the registry poll and counts unresolved in the
+        // review-queue scan.
+        let mut discovery = ReviewerDiscovery::default();
+        let rows = vec![
+            summary(PullRequestRef::Obs(1), "alice", PullRequestStatus::Declined),
+            summary(PullRequestRef::Obs(2), "bob", PullRequestStatus::Open),
+        ];
+        let outcome = discover_leg(
+            || Ok::<Vec<PullRequestSummary>, String>(rows),
+            "obs",
+            "OBS",
+            None,
+            Some("carol"),
+            1,
+            None,
+            ForgeKind::Obs,
+            &mut discovery,
+            &mut |_user, row: &PullRequestSummary, leg_discovery| {
+                leg_discovery.bucket_b.push(row.clone());
+            },
+        );
+        assert_eq!(outcome, LegOutcome::Truncated { shown: 1 });
+        assert_eq!(discovery.bucket_b.len(), 1);
+        assert_eq!(discovery.bucket_b[0].reference, PullRequestRef::Obs(2));
+        assert!(
+            discovery
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("malformed"))
+        );
+        // The Gitea leg reads the same way.
+        let mut discovery = ReviewerDiscovery::default();
+        let rows = vec![summary(
+            PullRequestRef::Gitea {
+                owner: "alice".to_string(),
+                repo: "foo".to_string(),
+                number: 1,
+            },
+            "alice",
+            PullRequestStatus::Closed,
+        )];
+        let outcome = discover_leg(
+            || Ok::<Vec<PullRequestSummary>, String>(rows),
+            "gitea",
+            "Gitea",
+            None,
+            Some("carol"),
+            0,
+            None,
+            ForgeKind::Gitea,
+            &mut discovery,
+            &mut |_user, row: &PullRequestSummary, leg_discovery| {
+                leg_discovery.bucket_c.push(row.clone());
+            },
+        );
+        assert_eq!(outcome, LegOutcome::Truncated { shown: 0 });
+        assert!(discovery.bucket_c.is_empty());
+    }
+
+    #[test]
+    fn classify_obs_closed_detail_does_not_bucket() {
+        // The summary listed open; the fresh detail is declined
+        // with a pending ask of the user. The detail state wins:
+        // no bucket, no unknown.
+        let mut detail = pull_request(
+            PullRequestRef::Obs(1),
+            "alice",
+            vec![opinion("user carol", None, None)],
+            None,
+        );
+        detail.status = PullRequestStatus::Declined;
+        let source = FakeSource::new(vec![])
+            .with_search(
+                PullRequestBackend::Obs,
+                Ok(vec![summary(
+                    PullRequestRef::Obs(1),
+                    "alice",
+                    PullRequestStatus::Open,
+                )]),
+            )
+            .with_search(PullRequestBackend::Gitea, Ok(vec![]))
+            .with_show("obs:1", Ok(detail));
+        let mut lookups = 0usize;
+        let discovery = reviewer_discovery_split(
+            &source,
+            &source,
+            &source,
+            Some("carol"),
+            Some("carol"),
+            0,
+            10,
+            &mut lookups,
+            None,
+        );
+        assert!(discovery.bucket_a.is_empty());
+        assert!(discovery.bucket_b.is_empty());
+        assert!(discovery.unknown_items.is_empty());
+        assert!(discovery.seen_handles.contains("obs:1"));
+    }
+
+    #[test]
+    fn classify_gitea_closed_detail_does_not_bucket() {
+        let reference = PullRequestRef::Gitea {
+            owner: "alice".to_string(),
+            repo: "foo".to_string(),
+            number: 1,
+        };
+        let mut detail = pull_request(
+            reference.clone(),
+            "alice",
+            vec![opinion("carol", None, None)],
+            None,
+        );
+        detail.status = PullRequestStatus::Closed;
+        let source = FakeSource::new(vec![])
+            .with_search(PullRequestBackend::Obs, Ok(vec![]))
+            .with_search(
+                PullRequestBackend::Gitea,
+                Ok(vec![summary(reference, "alice", PullRequestStatus::Open)]),
+            )
+            .with_show("gitea:alice/foo#1", Ok(detail));
+        let mut lookups = 0usize;
+        let discovery = reviewer_discovery_split(
+            &source,
+            &source,
+            &source,
+            Some("carol"),
+            Some("carol"),
+            0,
+            10,
+            &mut lookups,
+            None,
+        );
+        assert!(discovery.bucket_c.is_empty());
+        assert!(discovery.unknown_items.is_empty());
+    }
+
+    #[test]
+    fn classify_obs_mismatched_detail_reference_is_unknown() {
+        // The detail read answered a different request: its asks
+        // prove nothing about the listed row, so the row reads
+        // UNKNOWN instead of bucketing on the wrong item.
+        let detail = pull_request(
+            PullRequestRef::Obs(99),
+            "alice",
+            vec![opinion("user carol", None, None)],
+            None,
+        );
+        let source = FakeSource::new(vec![])
+            .with_search(
+                PullRequestBackend::Obs,
+                Ok(vec![summary(
+                    PullRequestRef::Obs(1),
+                    "alice",
+                    PullRequestStatus::Open,
+                )]),
+            )
+            .with_search(PullRequestBackend::Gitea, Ok(vec![]))
+            .with_show("obs:1", Ok(detail));
+        let mut lookups = 0usize;
+        let discovery = reviewer_discovery_split(
+            &source,
+            &source,
+            &source,
+            Some("carol"),
+            Some("carol"),
+            0,
+            10,
+            &mut lookups,
+            None,
+        );
+        assert!(discovery.bucket_a.is_empty());
+        assert!(discovery.bucket_b.is_empty());
+        assert_eq!(discovery.unknown_items.len(), 1);
+        assert_eq!(discovery.unknown_items[0].handle, "obs:1");
+        assert!(
+            discovery.unknown_items[0]
+                .reason
+                .contains("detail reference mismatch"),
+            "{}",
+            discovery.unknown_items[0].reason
+        );
+        assert!(!discovery.unknown_items[0].is_stable());
+    }
+
+    #[test]
+    fn classify_gitea_mismatched_detail_reference_is_unknown() {
+        let reference = PullRequestRef::Gitea {
+            owner: "alice".to_string(),
+            repo: "foo".to_string(),
+            number: 1,
+        };
+        let detail = pull_request(
+            PullRequestRef::Gitea {
+                owner: "alice".to_string(),
+                repo: "foo".to_string(),
+                number: 99,
+            },
+            "alice",
+            vec![opinion("carol", None, None)],
+            None,
+        );
+        let source = FakeSource::new(vec![])
+            .with_search(PullRequestBackend::Obs, Ok(vec![]))
+            .with_search(
+                PullRequestBackend::Gitea,
+                Ok(vec![summary(reference, "alice", PullRequestStatus::Open)]),
+            )
+            .with_show("gitea:alice/foo#1", Ok(detail));
+        let mut lookups = 0usize;
+        let discovery = reviewer_discovery_split(
+            &source,
+            &source,
+            &source,
+            Some("carol"),
+            Some("carol"),
+            0,
+            10,
+            &mut lookups,
+            None,
+        );
+        assert!(discovery.bucket_c.is_empty());
+        assert_eq!(discovery.unknown_items.len(), 1);
+        assert_eq!(discovery.unknown_items[0].handle, "gitea:alice/foo#1");
+        assert!(
+            discovery.unknown_items[0]
+                .reason
+                .contains("detail reference mismatch")
+        );
     }
 
     #[test]

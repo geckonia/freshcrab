@@ -5144,7 +5144,18 @@ fn poll_direct_forge_hosts<S: ForgeSource>(
     let mut polls = Vec::new();
     for source in sources {
         if crate::error::auth_rejection_noted() {
-            break;
+            // The host is not polled, but its leg still reads
+            // UNKNOWN from the listing error: dropping the host
+            // would leave its leg absent, and an absent leg
+            // reads Known in the completeness judgment.
+            polls.push((
+                host(source).to_string(),
+                PolledForgeRows {
+                    rows: Err(crate::error::auth_guard_error().to_string()),
+                    truncated: false,
+                },
+            ));
+            continue;
         }
         polls.push((
             host(source).to_string(),
@@ -5202,7 +5213,24 @@ fn run_direct_forge_legs<S, H, I, C>(
 {
     for (host, polled) in polls {
         if crate::error::auth_rejection_noted() {
-            break;
+            // The host's rows are never classified: its leg reads
+            // UNKNOWN in the per-host map (and on the primary
+            // field), never absent-and-therefore-Known, so a
+            // complete-poll retirement cannot run over a host
+            // the break never reached.
+            let reason = crate::error::auth_guard_error().to_string();
+            discovery.warnings.push(format!(
+                "WARNING: {display} reviewer-discovery leg UNKNOWN on {}: {reason}",
+                strip_newlines(host)
+            ));
+            let leg = LegOutcome::Unknown(reason);
+            if Some(host) == primary.as_ref() {
+                discovery.set_leg_for(forge, leg.clone());
+                discovery.set_bucket_rows_for(forge, Vec::new());
+            }
+            legs.insert(strip_newlines(host), stored_leg(&leg));
+            buckets.insert(strip_newlines(host), Vec::new());
+            continue;
         }
         let Some(source) = sources.iter().find(|source| host_of(source) == host) else {
             continue;
@@ -5414,7 +5442,18 @@ fn run_reviewer_discovery_with(
         });
     for (alias, members) in &groups {
         if crate::error::auth_rejection_noted() {
-            break;
+            // The instance is never scanned: record it UNKNOWN
+            // explicitly, like the no-identity skip below —
+            // dropping it would leave the previous run's buckets
+            // standing as if they were current, and no
+            // unknown-items merge runs for it, so nothing
+            // retires on the unscanned poll.
+            identities.insert(alias.clone(), (None, None));
+            instances.push(unknown_discovery_instance(
+                alias,
+                &crate::error::auth_guard_error().to_string(),
+            ));
+            continue;
         }
         // One client per arm, and one acting login per arm: the
         // OBS leg drops the OBS identity's own items, the Gitea
@@ -20945,6 +20984,71 @@ pub(crate) mod tests {
             }),
             ..Config::default()
         }
+    }
+
+    #[test]
+    fn direct_forge_legs_after_an_auth_rejection_read_unknown() {
+        // An auth rejection while classifying the first host
+        // stops the remaining hosts: their legs read UNKNOWN in
+        // the per-host map (and on the primary field), never
+        // absent-and-therefore-Known, so a complete-poll
+        // retirement cannot run over hosts never classified.
+        let _ = crate::error::take_auth_rejection();
+        let row = |host: &str| ReviewRow {
+            handle: format!("github:{host}:geckonia/freshcrab#12"),
+            author: "alice".to_string(),
+            target: "geckonia/freshcrab".to_string(),
+            reference: "github:geckonia/freshcrab#12".to_string(),
+            status: "open".to_string(),
+            asked_direct: vec!["octocat".to_string()],
+            asked_teams: Vec::new(),
+            assignees: Vec::new(),
+        };
+        let sources = vec!["a.example.com".to_string(), "b.example.com".to_string()];
+        let polls = vec![
+            (
+                "a.example.com".to_string(),
+                PolledForgeRows {
+                    rows: Ok(vec![row("a.example.com")]),
+                    truncated: false,
+                },
+            ),
+            (
+                "b.example.com".to_string(),
+                PolledForgeRows {
+                    rows: Ok(vec![row("b.example.com")]),
+                    truncated: false,
+                },
+            ),
+        ];
+        let mut discovery = ReviewerDiscovery::default();
+        let mut legs: BTreeMap<String, LegOutcome> = BTreeMap::new();
+        let mut buckets: BTreeMap<String, Vec<ReviewerDiscoveryBucketItem>> = BTreeMap::new();
+        run_direct_forge_legs(
+            ForgeKind::GitHub,
+            "GitHub",
+            &polls,
+            &sources,
+            &Some("b.example.com".to_string()),
+            0,
+            &BTreeSet::new(),
+            &mut discovery,
+            &mut legs,
+            &mut buckets,
+            |source: &String| source.as_str(),
+            |_source: &String| Some("octocat".to_string()),
+            |_source: &String, _user, _row, _leg_discovery| {
+                crate::error::note_auth_rejection("rejected".to_string());
+            },
+        );
+        let _ = crate::error::take_auth_rejection();
+        assert_eq!(legs.len(), 2, "{legs:?}");
+        assert!(
+            matches!(legs.get("b.example.com"), Some(LegOutcome::Unknown(_))),
+            "{legs:?}"
+        );
+        assert!(matches!(discovery.github_leg, LegOutcome::Unknown(_)));
+        assert!(buckets.contains_key("b.example.com"));
     }
 
     #[test]
