@@ -879,9 +879,10 @@ pub struct HttpRequest {
     pub csrf_token: Option<String>,
     /// The `X-Forwarded-Proto` header value, if one was sent
     /// (trimmed), captured only under browser password auth
-    /// like `cookie`. The UI reads it only to decide the
-    /// session cookie `Secure` flag behind a TLS-terminating
-    /// proxy.
+    /// like `cookie`. It pins the browser Origin scheme at
+    /// parse time (see `forwarded_scheme`) and the UI reads
+    /// it to decide the session cookie `Secure` flag behind
+    /// a TLS-terminating proxy.
     pub forwarded_proto: Option<String>,
 }
 
@@ -1267,15 +1268,41 @@ fn local_origin(host: Option<&str>, origin: Option<&str>, site: Option<&str>) ->
     local_host(host) && host.is_some_and(|host| origin_matches_host(origin, host, &["http"]))
 }
 
+/// The one scheme a browser `Origin` may name under browser
+/// password auth: the first `X-Forwarded-Proto` value when a
+/// proxy attests it, plain `http` when the header is absent
+/// (the UI listener terminates no TLS, so a direct request
+/// arrived over http). A present value naming neither scheme
+/// is `None` and pins nothing — every Origin then refuses.
+/// The proxy must overwrite the header, never append a
+/// client-supplied one; a direct client spoofing it only
+/// chooses which scheme its own Origin must name, and a
+/// cross-site browser request cannot set the header at all
+/// without a CORS preflight this server never answers.
+pub fn forwarded_scheme(forwarded_proto: Option<&str>) -> Option<&'static str> {
+    match forwarded_proto {
+        None => Some("http"),
+        Some(value) => match value.split(',').next().map(str::trim) {
+            Some(first) if first.eq_ignore_ascii_case("https") => Some("https"),
+            Some(first) if first.eq_ignore_ascii_case("http") => Some("http"),
+            _ => None,
+        },
+    }
+}
+
 /// Same-origin browser request under any Host: the `Origin`,
 /// when present, names this Host over http or https, and a
 /// supplied `Sec-Fetch-Site` is `same-origin` or `none`
-/// (top-level navigation). A headerless client passes; the
-/// auth guard still decides. With browser password auth the
-/// session/Basic credential is bound to the dashboard host,
-/// so this allowance (the TLS reverse-proxy shape, loopback
-/// peer under a public Host) cannot be ridden by a
-/// DNS-rebound site, which carries no such credential.
+/// (top-level navigation). Which of the two schemes is this
+/// deployment's is pinned separately in `parse_head`
+/// (`forwarded_scheme`), on every route, so the other
+/// scheme for the same authority never passes here either.
+/// A headerless client passes; the auth guard still decides.
+/// With browser password auth the session/Basic credential
+/// is bound to the dashboard host, so this allowance (the
+/// TLS reverse-proxy shape, loopback peer under a public
+/// Host) cannot be ridden by a DNS-rebound site, which
+/// carries no such credential.
 fn same_origin(host: Option<&str>, origin: Option<&str>, site: Option<&str>) -> bool {
     if site.is_some_and(|value| !matches!(value, "same-origin" | "none")) {
         return false;
@@ -1554,6 +1581,21 @@ fn parse_head(
             }
         }
     }
+    // Scheme pin, every browser-auth route before any origin
+    // branch: an Origin naming the other scheme for this
+    // authority — a plain-HTTP page on the dashboard host
+    // riding a TLS deployment, or an https claim a direct
+    // plain-HTTP listener cannot have received — refuses
+    // here, whichever branch below would have allowed it.
+    // Headerless clients carry no Origin to pin.
+    let scheme_allowed = !browser_auth
+        || origin.is_none_or(|origin| {
+            forwarded_scheme(forwarded_proto.as_deref()).is_some_and(|scheme| {
+                origin
+                    .split_once("://")
+                    .is_some_and(|(origin_scheme, _)| origin_scheme.eq_ignore_ascii_case(scheme))
+            })
+        });
     let origin_allowed = if scope_read {
         // Scope reads require a local Host even with no Origin:
         // a DNS-rebound site reaches loopback under its own name.
@@ -1618,7 +1660,7 @@ fn parse_head(
     // precedence below still names the actionable cause.
     let authorization_allowed =
         !browser_auth || authorization.is_none() || same_origin(host, origin, site);
-    if (!origin_allowed || !authorization_allowed) && deferred.is_none() {
+    if (!scheme_allowed || !origin_allowed || !authorization_allowed) && deferred.is_none() {
         deferred = Some(if update_check {
             ParseError::Forbidden(CROSS_ORIGIN_UPDATE_CHECK_MESSAGE, Some(target.to_string()))
         } else {
@@ -7925,10 +7967,10 @@ mod tests {
         // Browser-auth same-origin shape (login POST, reads):
         // https default port too, either side.
         for head in [
-            "POST /login HTTP/1.1\r\nHost: Example.COM:443\r\nOrigin: https://example.com\r\n\r\n",
-            "POST /login HTTP/1.1\r\nHost: example.com\r\nOrigin: HTTPS://EXAMPLE.com:443\r\n\r\n",
+            "POST /login HTTP/1.1\r\nHost: Example.COM:443\r\nOrigin: https://example.com\r\nX-Forwarded-Proto: https\r\n\r\n",
+            "POST /login HTTP/1.1\r\nHost: example.com\r\nOrigin: HTTPS://EXAMPLE.com:443\r\nX-Forwarded-Proto: https\r\n\r\n",
             "POST /logout HTTP/1.1\r\nHost: example.com:80\r\nOrigin: http://EXAMPLE.COM\r\n\r\n",
-            "GET / HTTP/1.1\r\nHost: EXAMPLE.com\r\nOrigin: https://example.com:443\r\nSec-Fetch-Site: same-origin\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: EXAMPLE.com\r\nOrigin: https://example.com:443\r\nSec-Fetch-Site: same-origin\r\nX-Forwarded-Proto: https\r\n\r\n",
         ] {
             assert!(
                 parse_head(head.as_bytes(), false, None, true).is_ok(),
@@ -7957,6 +7999,65 @@ mod tests {
         ] {
             assert!(
                 parse_head(head.as_bytes(), false, None, true).is_err(),
+                "{head}"
+            );
+        }
+    }
+
+    #[test]
+    fn origin_scheme_is_pinned_to_the_forwarded_proto() {
+        // The browser check pins one scheme: the first
+        // X-Forwarded-Proto value when a proxy attests it,
+        // plain http for a direct request (the UI listener
+        // terminates no TLS). The other scheme for the same
+        // authority refuses on every browser-auth route, so
+        // a plain-HTTP page on the dashboard host cannot ride
+        // a TLS deployment (or the reverse), whichever origin
+        // branch the route takes.
+        let remote: Option<SocketAddr> = Some("192.168.1.50:12345".parse().unwrap());
+        for head in [
+            // TLS proxy shape: https Origin, attested https.
+            "POST /login HTTP/1.1\r\nHost: example.com\r\nOrigin: https://example.com\r\nX-Forwarded-Proto: https\r\n\r\n",
+            "POST /login HTTP/1.1\r\nHost: example.com\r\nOrigin: https://example.com\r\nX-Forwarded-Proto: HTTPS\r\n\r\n",
+            // First value wins, as for the Secure cookie flag.
+            "POST /login HTTP/1.1\r\nHost: example.com\r\nOrigin: https://example.com\r\nX-Forwarded-Proto: https, http\r\n\r\n",
+            // Direct plain HTTP, with and without attestation.
+            "POST /login HTTP/1.1\r\nHost: example.com:8080\r\nOrigin: http://example.com:8080\r\n\r\n",
+            "POST /login HTTP/1.1\r\nHost: example.com:8080\r\nOrigin: http://example.com:8080\r\nX-Forwarded-Proto: http\r\n\r\n",
+            // Headerless clients carry no Origin to pin; the
+            // credential check still decides.
+            "POST /login HTTP/1.1\r\nHost: example.com\r\nX-Forwarded-Proto: https\r\n\r\n",
+            "POST /login HTTP/1.1\r\nHost: example.com\r\nX-Forwarded-Proto: bogus\r\n\r\n",
+        ] {
+            assert!(
+                parse_head(head.as_bytes(), false, remote, true).is_ok(),
+                "{head}"
+            );
+        }
+        for head in [
+            // Downgrade: http Origin under a TLS attestation,
+            // on the auth, mutation, read and Authorization
+            // branches alike.
+            "POST /login HTTP/1.1\r\nHost: example.com\r\nOrigin: http://example.com\r\nX-Forwarded-Proto: https\r\n\r\n",
+            "POST /api/decide HTTP/1.1\r\nHost: example.com\r\nOrigin: http://example.com\r\nSec-Fetch-Site: same-origin\r\nX-Forwarded-Proto: https\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: example.com\r\nOrigin: http://example.com\r\nSec-Fetch-Site: same-origin\r\nX-Forwarded-Proto: https\r\n\r\n",
+            "GET /unknown HTTP/1.1\r\nHost: example.com\r\nAuthorization: Basic eA==\r\nOrigin: http://example.com\r\nX-Forwarded-Proto: https\r\n\r\n",
+            // The loopback-Host branch is pinned too.
+            "POST /api/scope/preview HTTP/1.1\r\nHost: localhost:8765\r\nOrigin: http://localhost:8765\r\nX-Forwarded-Proto: https\r\n\r\n",
+            // Upgrade claim: https Origin with no attestation
+            // (a proxy that does not overwrite the header is
+            // not a TLS deployment this gate can see), or an
+            // http attestation.
+            "POST /login HTTP/1.1\r\nHost: example.com\r\nOrigin: https://example.com\r\n\r\n",
+            "POST /login HTTP/1.1\r\nHost: example.com\r\nOrigin: https://example.com\r\nX-Forwarded-Proto: http\r\n\r\n",
+            "POST /login HTTP/1.1\r\nHost: example.com\r\nOrigin: http://example.com\r\nX-Forwarded-Proto: https, http\r\n\r\n",
+            // A malformed attestation pins no scheme: any
+            // Origin refuses.
+            "POST /login HTTP/1.1\r\nHost: example.com\r\nOrigin: http://example.com\r\nX-Forwarded-Proto: bogus\r\n\r\n",
+            "POST /login HTTP/1.1\r\nHost: example.com\r\nOrigin: https://example.com\r\nX-Forwarded-Proto: \r\n\r\n",
+        ] {
+            assert!(
+                parse_head(head.as_bytes(), false, remote, true).is_err(),
                 "{head}"
             );
         }

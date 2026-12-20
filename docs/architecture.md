@@ -1356,8 +1356,14 @@ deployment, the daemon bearer token server-side (see Auth).
   token must validate even over the loopback hop. `POST /api/update-check`, worker-control
   cancel/retry and scope stay loopback-peer-only at both
   hops, signed in or not, and never carry the token onward.
-  No forwarded-for header is trusted anywhere;
-  `X-Forwarded-Proto` only sets the cookie `Secure` flag.
+  No forwarded-for header is trusted anywhere.
+  `X-Forwarded-Proto` is the one forwarded header read: its
+  first value pins the scheme a browser `Origin` may name
+  (absent pins plain `http`, the direct listener's scheme; a
+  malformed value refuses every `Origin`), and `https` sets
+  the cookie `Secure` flag — the proxy must overwrite it, so
+  a plain-HTTP page on the dashboard host cannot ride the
+  TLS shape, nor an unattested `https` claim the plain one.
   Anything else is refused with 401/403 and logged; audit
   logs name the auth method, never a credential. The state
   DTO carries only whether a token is configured.
@@ -1367,7 +1373,8 @@ deployment, the daemon bearer token server-side (see Auth).
   loopback peer must name this loopback UI (so a DNS-rebound
   site cannot ride the no-password loopback path); with
   password auth a same-origin request under any Host passes
-  (the TLS reverse-proxy shape), because the session/Basic
+  (the TLS reverse-proxy shape, scheme pinned as above),
+  because the session/Basic
   credential is bound to the dashboard host and a rebound
   site carries none. Scope, update-check and worker control
   keep the local-Host rules either way, so through a

@@ -365,17 +365,17 @@ pub fn parse_basic(authorization: Option<&str>) -> Option<(String, Vec<u8>)> {
 }
 
 /// Whether the request arrived over TLS, per the first
-/// `X-Forwarded-Proto` value. A direct client can spoof this
-/// header, but the only effect is a `Secure` cookie its own
-/// browser then withholds over plain HTTP; a proxy deployment
-/// must overwrite the header, as with any forwarded header.
+/// `X-Forwarded-Proto` value — the same reading the parser
+/// pins the browser Origin scheme to
+/// (`freshcrab::api::forwarded_scheme`), so the cookie flag
+/// and the origin gate never disagree about the scheme. A
+/// direct client can spoof this header, but the effects are
+/// a `Secure` cookie its own browser then withholds over
+/// plain HTTP and an Origin scheme its own requests must
+/// then name; a proxy deployment must overwrite the header,
+/// as with any forwarded header.
 pub fn forwarded_https(forwarded_proto: Option<&str>) -> bool {
-    forwarded_proto.is_some_and(|value| {
-        value
-            .split(',')
-            .next()
-            .is_some_and(|first| first.trim().eq_ignore_ascii_case("https"))
-    })
+    freshcrab::api::forwarded_scheme(forwarded_proto) == Some("https")
 }
 
 /// Why a credential check failed.
