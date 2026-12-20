@@ -209,8 +209,14 @@ proxy and have it set (overwrite) `X-Forwarded-Proto: https`,
 or the password and session cookie cross the network in
 clear and browser `Origin`s refuse against the plain-`http`
 pin.
-On loopback with no password configured the dashboard is
-unchanged: no sign-in, loopback-peer rules as before.
+On loopback with no password configured there is no
+sign-in and the loopback-peer rules apply as before, and
+every route additionally requires a local `Host`
+(`localhost`, a loopback address): a same-host reverse
+proxy forwarding a public client — headerless requests
+included — is refused at the UI edge instead of arriving
+as a trusted loopback peer. A public-Host proxy deployment
+needs the password.
 Through a public-Host reverse proxy (loopback peer, public
 `Host`) the browser shape still cannot use scope,
 update-check or worker controls, signed in or not: those

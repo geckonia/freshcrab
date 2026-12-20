@@ -34,9 +34,11 @@
 //! peer until it expires, while live sessions keep
 //! working. Without a password the dashboard is
 //! loopback-only in effect: a
-//! non-loopback bind refuses to start, reads and mutations
-//! keep the loopback-peer rules, and a presented
-//! `Authorization` header fails closed.
+//! non-loopback bind refuses to start, every route requires
+//! a local `Host` at this edge (a same-host reverse proxy
+//! must not turn a public headerless client into a loopback
+//! peer), reads and mutations keep the loopback-peer rules,
+//! and a presented `Authorization` header fails closed.
 //!
 //! The daemon bearer token is held server-side
 //! (`FRESHCRAB_API_TOKEN[_FILE]`, the names the daemon reads)
@@ -76,7 +78,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use freshcrab::api::{
     CONNECTION_TIMEOUT_SECS, DeadlineReader, HttpRequest, ParseError, Response, encode_query_value,
-    escape_html, is_api_target, is_json_content_type, parse_query, read_request_browser_auth,
+    escape_html, is_api_target, is_json_content_type, parse_query, read_request_ui,
     sanitize_for_log,
 };
 
@@ -1818,7 +1820,7 @@ pub fn serve(
 fn handle_connection(stream: &mut TcpStream, server: &mut UiServer) {
     let deadline = Instant::now() + Duration::from_secs(CONNECTION_TIMEOUT_SECS);
     let peer = stream.peer_addr().ok();
-    let response = match read_request_browser_auth(
+    let response = match read_request_ui(
         &mut DeadlineReader::new(stream, deadline),
         deadline,
         peer,

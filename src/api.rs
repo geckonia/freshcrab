@@ -1027,29 +1027,70 @@ pub fn read_request<R: Read>(
     deadline: Instant,
     peer: Option<SocketAddr>,
 ) -> Result<HttpRequest, ParseError> {
-    read_request_browser_auth(reader, deadline, peer, false)
+    read_request_boundary(reader, deadline, peer, RequestBoundary::Daemon)
 }
 
-/// `read_request` for a UI with browser password auth enabled:
-/// a same-origin browser request is origin-allowed even when
-/// the peer is loopback under a non-local `Host` (a TLS
-/// reverse proxy on the same host), because the session cookie
-/// and Basic credentials are bound to the dashboard host — a
-/// DNS-rebound site carries neither. Loopback-only routes
-/// (scope, update-check, worker control) keep the local rules.
-pub fn read_request_browser_auth<R: Read>(
+/// `read_request` at the UI edge. With browser password auth
+/// enabled a same-origin browser request is origin-allowed
+/// even when the peer is loopback under a non-local `Host`
+/// (a TLS reverse proxy on the same host), because the
+/// session cookie and Basic credentials are bound to the
+/// dashboard host — a DNS-rebound site carries neither.
+/// Without a password there is no credential to bind, so
+/// every route requires a local `Host`: a same-host reverse
+/// proxy forwarding a public client headerless (no `Origin`,
+/// no `Sec-Fetch-Site`) must not turn it into a loopback
+/// peer the mutation guard and the server-side daemon token
+/// then authorize. Loopback-only routes (scope,
+/// update-check, worker control) keep the local rules either
+/// way. The daemon parse (`read_request`) is a different
+/// boundary: the UI proxy hop and the CLI reach it headerless
+/// under the daemon's own `Host`, token mutations included.
+pub fn read_request_ui<R: Read>(
     reader: &mut R,
     deadline: Instant,
     peer: Option<SocketAddr>,
     browser_auth: bool,
 ) -> Result<HttpRequest, ParseError> {
-    let result =
-        read_request_at(reader, deadline, false, peer, browser_auth).map(|(request, _)| request);
-    if let Err(
-        ParseError::Malformed(Some(target))
-        | ParseError::Oversized(Some(target))
-        | ParseError::Forbidden(_, Some(target)),
-    ) = &result
+    let boundary = if browser_auth {
+        RequestBoundary::UiBrowserAuth
+    } else {
+        RequestBoundary::UiNoPassword
+    };
+    read_request_boundary(reader, deadline, peer, boundary)
+}
+
+/// Which listener a request arrived at: the origin and Host
+/// rules differ per boundary, and no boolean pair names the
+/// three without an invalid fourth combination.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RequestBoundary {
+    Daemon,
+    UiNoPassword,
+    UiBrowserAuth,
+}
+
+impl RequestBoundary {
+    fn browser_auth(self) -> bool {
+        self == Self::UiBrowserAuth
+    }
+}
+
+fn read_request_boundary<R: Read>(
+    reader: &mut R,
+    deadline: Instant,
+    peer: Option<SocketAddr>,
+    boundary: RequestBoundary,
+) -> Result<HttpRequest, ParseError> {
+    let result = read_request_at(reader, deadline, boundary, peer).map(|(request, _)| request);
+    // The refused-mutation audit line is the UI edge's: the
+    // daemon names its own refusals in its handlers.
+    if boundary != RequestBoundary::Daemon
+        && let Err(
+            ParseError::Malformed(Some(target))
+            | ParseError::Oversized(Some(target))
+            | ParseError::Forbidden(_, Some(target)),
+        ) = &result
         && let Some(path) = target
             .split('?')
             .next()
@@ -1083,9 +1124,8 @@ fn partial_scope_target(head: &[u8]) -> Option<String> {
 fn read_request_at<R: Read>(
     reader: &mut R,
     deadline: Instant,
-    daemon: bool,
+    boundary: RequestBoundary,
     peer: Option<SocketAddr>,
-    browser_auth: bool,
 ) -> Result<(HttpRequest, bool), ParseError> {
     let mut head: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -1121,7 +1161,7 @@ fn read_request_at<R: Read>(
         cookie,
         csrf_token,
         forwarded_proto,
-    } = parse_head(&head[..head_end], daemon, peer, browser_auth)?;
+    } = parse_head(&head[..head_end], boundary, peer)?;
 
     if content_length > MAX_BODY_BYTES {
         return Err(ParseError::Oversized(Some(target.clone())));
@@ -1182,6 +1222,20 @@ fn parse_request(mut bytes: &[u8]) -> Result<HttpRequest, ParseError> {
         &mut bytes,
         Instant::now() + Duration::from_secs(60),
         Some("127.0.0.1:12345".parse().unwrap()),
+    )
+}
+
+/// The no-password UI edge parse, for the browser shapes
+/// that arrive there: worker-control and update-check
+/// protocol headers are added by the UI proxy after this
+/// parse, so only the daemon boundary requires them.
+#[cfg(test)]
+fn parse_request_ui(mut bytes: &[u8]) -> Result<HttpRequest, ParseError> {
+    read_request_ui(
+        &mut bytes,
+        Instant::now() + Duration::from_secs(60),
+        Some("127.0.0.1:12345".parse().unwrap()),
+        false,
     )
 }
 
@@ -1373,8 +1427,8 @@ pub fn is_loopback_only_route(path: &str) -> bool {
 /// presented credential, or None when no loopback-only
 /// refusal names the cause. A presented credential is
 /// named only where it is not a legitimate sign-in: the
-/// daemon parse and the no-password UI
-/// (`browser_auth=false`) never accept one on these
+/// daemon parse and the no-password UI never accept one
+/// on these
 /// routes. Under browser password auth the header is the
 /// Basic sign-in, so it is never named as a credential
 /// to remove — a non-loopback peer gets the topology
@@ -1424,10 +1478,11 @@ pub fn loopback_only_refusal_message(
 /// or header there.
 fn parse_head(
     bytes: &[u8],
-    daemon: bool,
+    boundary: RequestBoundary,
     peer: Option<SocketAddr>,
-    browser_auth: bool,
 ) -> Result<RequestHead, ParseError> {
+    let daemon = boundary == RequestBoundary::Daemon;
+    let browser_auth = boundary.browser_auth();
     if bytes.len() > MAX_REQUEST_BYTES {
         return Err(ParseError::Oversized(partial_scope_target(bytes)));
     }
@@ -1508,11 +1563,13 @@ fn parse_head(
     // routes and its parse is unchanged.
     let auth_post =
         browser_auth && method == "POST" && matches!(path, "/login" | "/login/basic" | "/logout");
-    // With browser auth enabled every route captures
-    // Host/Origin/Sec-Fetch-Site: the Authorization gate
-    // below applies to reads and unknown routes too, not
-    // only the routes the origin gate already names.
-    let gated = mutation || loopback_only_route || read || auth_post || browser_auth;
+    // At the UI edge every route captures
+    // Host/Origin/Sec-Fetch-Site: with browser auth the
+    // Authorization gate below applies to reads and unknown
+    // routes too, and without a password the local-Host rule
+    // does, not only the routes the origin gate names.
+    let gated =
+        mutation || loopback_only_route || read || auth_post || boundary != RequestBoundary::Daemon;
     let mut protocol = None;
     // A loopback-only refusal that must wait until the
     // whole head is read: the topology/credential refusal
@@ -1709,7 +1766,17 @@ fn parse_head(
     // precedence below still names the actionable cause.
     let authorization_allowed =
         !browser_auth || authorization.is_none() || same_origin(host, origin, site);
-    if (!scheme_allowed || !origin_allowed || !authorization_allowed) && deferred.is_none() {
+    // No password at the UI edge: a local Host on every
+    // route, headerless requests included. The peer alone
+    // cannot tell a local client from a same-host reverse
+    // proxy forwarding a public one, and there is no
+    // host-bound credential to decide instead. The daemon
+    // boundary keeps the headerless shape: its Host is the
+    // daemon's own name on the UI proxy hop.
+    let host_allowed = boundary != RequestBoundary::UiNoPassword || local_host(host);
+    if (!scheme_allowed || !origin_allowed || !authorization_allowed || !host_allowed)
+        && deferred.is_none()
+    {
         deferred = Some(if update_check {
             ParseError::Forbidden(CROSS_ORIGIN_UPDATE_CHECK_MESSAGE, Some(target.to_string()))
         } else {
@@ -4657,9 +4724,8 @@ fn handle_connection(
     let response = match read_request_at(
         &mut DeadlineReader::new(stream, deadline),
         deadline,
-        true,
+        RequestBoundary::Daemon,
         peer,
-        false,
     ) {
         Ok((request, scope_protocol)) if scope::handles(&request.path) => {
             let _request_timer = state.metrics.timer_quiet(crate::metrics::STAGE_API_REQUEST);
@@ -7977,7 +8043,7 @@ mod tests {
                     "POST {path} HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\n\r\n"
                 );
                 assert_eq!(
-                    parse_request(wire.as_bytes()).is_ok(),
+                    parse_request_ui(wire.as_bytes()).is_ok(),
                     allowed,
                     "{path} {host}"
                 );
@@ -7998,7 +8064,7 @@ mod tests {
             "POST /api/scope/preview HTTP/1.1\r\nHost: localhost\r\nOrigin: http://LOCALHOST:80\r\n\r\n",
         ] {
             assert!(
-                parse_head(head.as_bytes(), false, None, false).is_ok(),
+                parse_head(head.as_bytes(), RequestBoundary::Daemon, None).is_ok(),
                 "{head}"
             );
         }
@@ -8011,7 +8077,7 @@ mod tests {
             "GET / HTTP/1.1\r\nHost: EXAMPLE.com\r\nOrigin: https://example.com:443\r\nSec-Fetch-Site: same-origin\r\nX-Forwarded-Proto: https\r\n\r\n",
         ] {
             assert!(
-                parse_head(head.as_bytes(), false, None, true).is_ok(),
+                parse_head(head.as_bytes(), RequestBoundary::UiBrowserAuth, None).is_ok(),
                 "{head}"
             );
         }
@@ -8020,7 +8086,7 @@ mod tests {
         let remote: Option<SocketAddr> = Some("192.168.1.50:12345".parse().unwrap());
         let head = "POST /api/decide HTTP/1.1\r\nHost: EXAMPLE.com:80\r\nOrigin: http://example.com\r\nSec-Fetch-Site: same-origin\r\n\r\n";
         assert!(
-            parse_head(head.as_bytes(), false, remote, false).is_ok(),
+            parse_head(head.as_bytes(), RequestBoundary::Daemon, remote).is_ok(),
             "{head}"
         );
         // Normalization widens nothing else: a default port
@@ -8036,7 +8102,7 @@ mod tests {
             "POST /api/decide HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost:8765\r\n\r\n",
         ] {
             assert!(
-                parse_head(head.as_bytes(), false, None, true).is_err(),
+                parse_head(head.as_bytes(), RequestBoundary::UiBrowserAuth, None).is_err(),
                 "{head}"
             );
         }
@@ -8068,7 +8134,7 @@ mod tests {
             "POST /login HTTP/1.1\r\nHost: example.com\r\nX-Forwarded-Proto: bogus\r\n\r\n",
         ] {
             assert!(
-                parse_head(head.as_bytes(), false, remote, true).is_ok(),
+                parse_head(head.as_bytes(), RequestBoundary::UiBrowserAuth, remote).is_ok(),
                 "{head}"
             );
         }
@@ -8095,7 +8161,7 @@ mod tests {
             "POST /login HTTP/1.1\r\nHost: example.com\r\nOrigin: https://example.com\r\nX-Forwarded-Proto: \r\n\r\n",
         ] {
             assert!(
-                parse_head(head.as_bytes(), false, remote, true).is_err(),
+                parse_head(head.as_bytes(), RequestBoundary::UiBrowserAuth, remote).is_err(),
                 "{head}"
             );
         }
@@ -8189,7 +8255,7 @@ mod tests {
     fn worker_controls_refuse_cross_origin_browser_posts() {
         for action in ["cancel", "retry"] {
             let request = |headers: &str| {
-                parse_request(
+                parse_request_ui(
                     format!(
                 "POST /api/item/{action}?x=1 HTTP/1.1\r\nHost: localhost:8765\r\n{headers}\r\n\r\n"
             )
@@ -12259,7 +12325,7 @@ mod tests {
             "GET /api/scope HTTP/1.1\r\nHost: localhost\r\nHost: evil.example\r\n\r\n",
         ] {
             assert!(
-                parse_head(head.as_bytes(), false, None, false).is_err(),
+                parse_head(head.as_bytes(), RequestBoundary::Daemon, None).is_err(),
                 "{head}"
             );
         }
@@ -12269,7 +12335,7 @@ mod tests {
             "GET /scope HTTP/1.1\r\nHost: [::1]:8080\r\nSec-Fetch-Site: none\r\n\r\n",
         ] {
             assert!(
-                parse_head(head.as_bytes(), false, None, false).is_ok(),
+                parse_head(head.as_bytes(), RequestBoundary::Daemon, None).is_ok(),
                 "{head}"
             );
         }
