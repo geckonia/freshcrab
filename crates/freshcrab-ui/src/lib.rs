@@ -12,24 +12,28 @@
 //! Browser auth is opt-in on loopback and required off it:
 //! with an operator password configured
 //! (`FRESHCRAB_UI_PASSWORD_HASH[_FILE]`, argon2id PHC) every
-//! route except `/login` requires a session cookie (login
-//! form or HTTP Basic exchanged at `/login`) or a per-request
-//! Basic header, from any peer including loopback — a
-//! same-host reverse proxy must not bypass the password.
-//! Session mutations carry a CSRF token header; on
-//! guarded routes a live session takes precedence over
-//! any `Authorization` header riding along (cached Basic
-//! is ambient and may be stale), so the header is neither
-//! verified nor counted while the session lives, and the
-//! session CSRF rules still decide. The sign-in POSTs are
-//! the exception: they verify the credential they present
-//! (form password or Basic exchange) even beside a live
-//! session, rotating it. Login failures are rate-limited
-//! per peer
-//! and globally; a global lockout refuses even correct
-//! sign-ins from every peer until it expires, while live
-//! sessions keep working. Without a password the dashboard
-//! is loopback-only in effect: a
+//! route requires a session cookie (login form, or HTTP
+//! Basic exchanged by POST at `/login/basic`) or a
+//! per-request Basic header, from any peer including
+//! loopback — a same-host reverse proxy must not bypass the
+//! password. The exceptions are the sign-in routes
+//! themselves (`/login`, `/login/basic`, which never mint a
+//! session on GET) and `POST /logout`, which answers
+//! unauthenticated as a no-op that clears nothing. Session
+//! mutations carry a CSRF token header; on guarded routes
+//! a live session takes precedence over any `Authorization`
+//! header riding along (cached Basic is ambient and may be
+//! stale), so the header is neither verified nor counted
+//! while the session lives, and the session CSRF rules
+//! still decide. The sign-in POSTs are the exception: they
+//! verify the credential they present (form password or
+//! Basic exchange) even beside a live session, rotating
+//! it. Login failures are rate-limited per peer and
+//! globally; a
+//! global lockout refuses even correct sign-ins from every
+//! peer until it expires, while live sessions keep
+//! working. Without a password the dashboard is
+//! loopback-only in effect: a
 //! non-loopback bind refuses to start, reads and mutations
 //! keep the loopback-peer rules, and a presented
 //! `Authorization` header fails closed.
@@ -60,7 +64,7 @@ pub mod webui;
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use freshcrab::api::{
     CONNECTION_TIMEOUT_SECS, DeadlineReader, HttpRequest, ParseError, Response, encode_query_value,
@@ -744,8 +748,9 @@ impl UiServer {
     }
 
     /// Handle one parsed request: the auth guard runs first
-    /// (only `/login` is reachable unauthenticated, and only
-    /// when a password is configured), then HTML routes
+    /// (only the sign-in routes and logout are reachable
+    /// unauthenticated, and only when a password is
+    /// configured), then HTML routes
     /// render from a fresh state fetch (stale cache or
     /// unreachable page on failure) and `/api/*` proxies to
     /// the daemon after enforcing mutation authorization at
@@ -899,12 +904,17 @@ impl UiServer {
         Err(unauthenticated(request))
     }
 
-    /// `/login` and `/login/basic`: the only unauthenticated
-    /// routes, and only when a password is configured (else
-    /// 404, the loopback dashboard has no login). A valid
-    /// Basic header or form submission is exchanged for a
-    /// session cookie; `/login/basic` answers the Basic
-    /// challenge for browsers that prefer the native prompt.
+    /// `/login` and `/login/basic`: the unauthenticated
+    /// sign-in routes, and only when a password is
+    /// configured (else 404, the loopback dashboard has no
+    /// login). A form submission or a POSTed Basic header is
+    /// exchanged for a session cookie. GET never exchanges:
+    /// cached browser Basic credentials are ambient, so a
+    /// cross-site subresource riding them must not mint a
+    /// session (or burn an argon2 verify) — GET serves the
+    /// form or the Basic prompt page, and the exchange is
+    /// the POST both forms submit. The parser additionally
+    /// refuses cross-site POSTs to these routes.
     fn login(
         &mut self,
         request: &HttpRequest,
@@ -921,9 +931,6 @@ impl UiServer {
                 if self.session_caller(request, now).is_some() {
                     return RawResponse::redirect("/");
                 }
-                if request.authorization.is_some() {
-                    return self.basic_exchange(request, remote, now, secure, false);
-                }
                 let next = safe_next(query_value(request, "next"));
                 self.login_form(&next, None, secure, remote)
             }
@@ -931,8 +938,9 @@ impl UiServer {
                 if self.session_caller(request, now).is_some() {
                     return RawResponse::redirect("/");
                 }
-                self.basic_exchange(request, remote, now, secure, true)
+                basic_login_page()
             }
+            ("/login/basic", "POST") => self.basic_exchange(request, remote, now, secure),
             ("/login", "POST") => self.login_submit(request, remote, now, secure),
             _ => RawResponse::from_response(&Response::method_not_allowed(false)),
         }
@@ -945,17 +953,16 @@ impl UiServer {
             .map(|csrf_token| Caller::Session { csrf_token })
     }
 
-    /// Exchange a Basic header for a session. With
-    /// `challenge`, a missing or invalid header answers 401
-    /// with `WWW-Authenticate`; without it, the login form
-    /// answers with the generic error.
+    /// Exchange a POSTed Basic header for a session. A
+    /// missing or invalid header answers 401 with
+    /// `WWW-Authenticate`; the browser prompts and retries
+    /// the POST with the credential.
     fn basic_exchange(
         &mut self,
         request: &HttpRequest,
         remote: Option<SocketAddr>,
         now: Instant,
         secure: bool,
-        challenge: bool,
     ) -> RawResponse {
         let auth = self.auth.as_mut().expect("login checked auth");
         let verified = match auth::parse_basic(request.authorization.as_deref()) {
@@ -970,12 +977,9 @@ impl UiServer {
             },
         };
         match verified {
-            Ok(()) => self.start_session(request, now, secure, "/"),
+            Ok(()) => self.start_session(request, remote, now, secure, "/"),
             Err(VerifyError::Locked(retry)) => locked(request, retry),
-            Err(VerifyError::Invalid) if challenge => basic_challenge(),
-            Err(VerifyError::Invalid) => self
-                .login_form("/", Some("Invalid username or password."), secure, remote)
-                .with_status(401, "Unauthorized"),
+            Err(VerifyError::Invalid) => basic_challenge(),
         }
     }
 
@@ -990,14 +994,15 @@ impl UiServer {
             return RawResponse::from_response(&Response::bad_request(false));
         };
         let next = safe_next(fields.next.as_deref());
-        // CSRF: the form field, the cookie, and a server-side
-        // issued single-use token must all agree.
+        // CSRF: the form field and the cookie must agree,
+        // and the token must carry this process's signature
+        // inside its lifetime (stateless double-submit).
         let cookie_token =
             auth::cookie_value(request.cookie.as_deref(), auth::LOGIN_CSRF_COOKIE).flatten();
         let auth = self.auth.as_mut().expect("login checked auth");
         let csrf_ok = cookie_token.as_deref().is_some_and(|cookie| {
             auth::constant_time_eq(cookie.as_bytes(), fields.csrf_token.as_bytes())
-        }) && auth.consume_login_csrf(&fields.csrf_token, now);
+        }) && auth.verify_login_csrf(&fields.csrf_token, SystemTime::now());
         if !csrf_ok {
             // Not a credential failure: the form token is
             // stale (30-minute lifetime, or a restart since
@@ -1015,7 +1020,7 @@ impl UiServer {
                 .with_status(403, "Forbidden");
         }
         match auth.verify(&fields.username, fields.password.as_bytes(), remote, now) {
-            Ok(()) => self.start_session(request, now, secure, &next),
+            Ok(()) => self.start_session(request, remote, now, secure, &next),
             Err(VerifyError::Locked(retry)) => locked(request, retry),
             Err(VerifyError::Invalid) => self
                 .login_form(&next, Some("Invalid username or password."), secure, remote)
@@ -1029,6 +1034,7 @@ impl UiServer {
     fn start_session(
         &mut self,
         request: &HttpRequest,
+        remote: Option<SocketAddr>,
         now: Instant,
         secure: bool,
         next: &str,
@@ -1038,7 +1044,7 @@ impl UiServer {
         {
             auth.invalidate_session(&old);
         }
-        match auth.create_session(now) {
+        match auth.create_session(remote, now) {
             Ok((session_id, _csrf)) => RawResponse::redirect(next)
                 .with_header("Set-Cookie", auth::session_cookie(&session_id, secure))
                 .with_header("Set-Cookie", auth::clear_login_csrf_cookie(secure)),
@@ -1060,7 +1066,7 @@ impl UiServer {
         remote: Option<SocketAddr>,
     ) -> RawResponse {
         let auth = self.auth.as_mut().expect("login checked auth");
-        let csrf_token = match auth.issue_login_csrf(Instant::now()) {
+        let csrf_token = match auth.issue_login_csrf(SystemTime::now()) {
             Ok(token) => token,
             Err(e) => {
                 eprintln!("freshcrab-ui: cannot issue login CSRF token: {e}");
@@ -1101,14 +1107,20 @@ impl UiServer {
     }
 
     /// `POST /logout`: invalidate the session server-side and
-    /// clear the cookie. A live session requires its CSRF
-    /// token (form field or header); without a session the
-    /// redirect is a harmless no-op. `GET` is 405 so a
-    /// cross-site image cannot log the operator out.
+    /// clear the cookie, but only on proof of intent: a
+    /// live session with its CSRF token (form field or
+    /// header), or a valid Basic header with no live
+    /// session. Anything else — no cookie, an unknown
+    /// session, the cross-site form POST whose
+    /// SameSite=Strict cookie was withheld — is a no-op
+    /// redirect that clears nothing, so it cannot log the
+    /// operator out. `GET` is 405 so a cross-site image
+    /// cannot either. The parser additionally refuses
+    /// cross-site POSTs here.
     fn logout(
         &mut self,
         request: &HttpRequest,
-        _remote: Option<SocketAddr>,
+        remote: Option<SocketAddr>,
         now: Instant,
     ) -> RawResponse {
         if self.auth.is_none() {
@@ -1120,9 +1132,9 @@ impl UiServer {
         let secure = auth::forwarded_https(request.forwarded_proto.as_deref());
         let session_id =
             auth::cookie_value(request.cookie.as_deref(), auth::SESSION_COOKIE).flatten();
-        if let Some(session_id) = session_id {
+        if let Some(session_id) = &session_id {
             let auth = self.auth.as_mut().expect("logout checked auth");
-            if let Some(csrf_token) = auth.session_csrf(&session_id, now) {
+            if let Some(csrf_token) = auth.session_csrf(session_id, now) {
                 let presented = request
                     .csrf_token
                     .clone()
@@ -1133,11 +1145,33 @@ impl UiServer {
                 if !csrf_ok {
                     return RawResponse::from_response(&Response::forbidden(false));
                 }
-                auth.invalidate_session(&session_id);
+                auth.invalidate_session(session_id);
+                return RawResponse::redirect("/login")
+                    .with_header("Set-Cookie", auth::clear_session_cookie(secure));
             }
         }
+        if request.authorization.is_some() {
+            let auth = self.auth.as_mut().expect("logout checked auth");
+            let verified = match auth::parse_basic(request.authorization.as_deref()) {
+                Some((user, password)) => auth.verify(&user, &password, remote, now),
+                None => match auth.record_unparsable_credential(remote, now) {
+                    Some(retry) => Err(VerifyError::Locked(retry)),
+                    None => Err(VerifyError::Invalid),
+                },
+            };
+            return match verified {
+                Ok(()) => {
+                    if let Some(session_id) = &session_id {
+                        auth.invalidate_session(session_id);
+                    }
+                    RawResponse::redirect("/login")
+                        .with_header("Set-Cookie", auth::clear_session_cookie(secure))
+                }
+                Err(VerifyError::Locked(retry)) => locked(request, retry),
+                Err(VerifyError::Invalid) => unauthenticated(request),
+            };
+        }
         RawResponse::redirect("/login")
-            .with_header("Set-Cookie", auth::clear_session_cookie(secure))
     }
 
     /// Add the CSRF meta tag and logout form to an HTML page
@@ -1306,8 +1340,10 @@ impl UiServer {
                 .unwrap_or_else(|| "unknown".to_string());
             // Session mutations require the session CSRF
             // token; the cookie is ambient, so a cross-site
-            // form must not ride it. Basic is an explicit
-            // header a cross-site form cannot set, and the
+            // form must not ride it. Basic needs no CSRF
+            // token: the parser's origin gate refuses
+            // cross-site mutation POSTs, so cached Basic
+            // credentials cannot be ridden either. The
             // no-password loopback path keeps its origin and
             // JSON gates.
             if let Caller::Session { csrf_token } = caller {
@@ -1608,7 +1644,23 @@ fn locked(request: &HttpRequest, retry: Duration) -> RawResponse {
     }
 }
 
-/// The Basic challenge for `/login/basic`.
+/// The `GET /login/basic` page: a form whose POST starts
+/// the Basic exchange. GET itself never exchanges, so the
+/// native prompt is one explicit submit away.
+fn basic_login_page() -> RawResponse {
+    let head = sign_in_head();
+    let body = format!(
+        "{head}\
+             <body><main><h1>freshcrab</h1>\n\
+             <form method=\"post\" action=\"/login/basic\">\n\
+             <button type=\"submit\">Sign in with the browser Basic prompt</button>\n</form>\n\
+             <p><a href=\"/login\">Use the sign-in form</a></p>\n\
+             </main></body></html>\n"
+    );
+    RawResponse::html(200, "OK", body)
+}
+
+/// The Basic challenge for `POST /login/basic`.
 fn basic_challenge() -> RawResponse {
     RawResponse {
         status: 401,

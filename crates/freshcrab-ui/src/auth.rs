@@ -1,37 +1,45 @@
 //! Browser password auth for the standalone UI: one operator
 //! username and an argon2id PHC password hash from the
-//! environment, exchanged at `/login` (form or HTTP Basic) for
-//! a server-side session cookie. Sessions and login CSRF
-//! tokens live in memory only; a restart logs everyone out.
-//! Login failures are rate-limited per peer IP and globally
-//! with exponential lockout, checked before the password
-//! verify so a locked bucket costs no argon2 work. A global
+//! environment, exchanged at `/login` (form) or
+//! `/login/basic` (HTTP Basic, POST only) for a server-side
+//! session cookie. Sessions live in memory only; a restart
+//! logs everyone out. Login CSRF tokens are stateless signed
+//! double-submit tokens, so issuing them keeps no server
+//! state an unauthenticated burst could evict. Login
+//! failures are rate-limited per peer IP and globally with
+//! exponential lockout, checked before the password verify
+//! so a locked bucket costs no argon2 work. A global
 //! lockout therefore refuses even correct sign-ins from
 //! every peer until it expires; live sessions are not
 //! password verifies and keep working.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::Engine as _;
+use hmac::{Hmac, KeyInit as _, Mac as _};
+use sha2::Sha256;
 use subtle::ConstantTimeEq as _;
 
 /// Session cookie name.
 pub const SESSION_COOKIE: &str = "freshcrab_session";
-/// Pre-auth login CSRF cookie name (double-submit with the
-/// form field, plus a server-side issued-token set).
+/// Pre-auth login CSRF cookie name (signed double-submit
+/// with the form field; no server-side token state).
 pub const LOGIN_CSRF_COOKIE: &str = "freshcrab_login_csrf";
 /// Session lifetime: absolute, no sliding renewal.
 pub const SESSION_TTL: Duration = Duration::from_secs(12 * 60 * 60);
 /// Login CSRF token lifetime.
 const LOGIN_CSRF_TTL: Duration = Duration::from_secs(30 * 60);
-/// Live sessions kept; the oldest is evicted past this.
+/// Live sessions kept in total. Past this, minting refuses
+/// instead of evicting another peer's session.
 const MAX_SESSIONS: usize = 64;
-/// Issued login CSRF tokens kept; the oldest is evicted.
-const MAX_LOGIN_CSRF: usize = 256;
+/// Live sessions kept per peer IP; past this the peer's own
+/// oldest session is evicted. An unknown peer shares one
+/// bucket.
+const MAX_SESSIONS_PER_PEER: usize = 16;
 /// Failure window for both rate-limit buckets.
 const FAILURE_WINDOW: Duration = Duration::from_secs(15 * 60);
 /// Per-IP failures in the window that trigger a lockout.
@@ -230,7 +238,7 @@ fn validate_password_hash(phc: &str) -> Result<(), String> {
 /// Constant-time equality over SHA-256 digests, so the
 /// comparison leaks neither length nor prefix.
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    use sha2::{Digest as _, Sha256};
+    use sha2::Digest as _;
     let a = Sha256::digest(a);
     let b = Sha256::digest(b);
     a.ct_eq(&b).into()
@@ -357,8 +365,11 @@ pub enum VerifyError {
 
 struct Session {
     csrf_token: String,
-    created: Instant,
     expires: Instant,
+    peer: Option<IpAddr>,
+    /// Mint order, so per-peer eviction is oldest-first even
+    /// for sessions created in the same instant.
+    seq: u64,
 }
 
 #[derive(Default)]
@@ -467,11 +478,14 @@ impl RateLimiter {
 }
 
 /// Live auth state: the configured credential, sessions,
-/// issued login CSRF tokens, and the rate limiter.
+/// the login CSRF signing key, and the rate limiter.
 pub struct AuthState {
     config: UiAuth,
     sessions: HashMap<String, Session>,
-    login_csrf: HashMap<String, Instant>,
+    /// HMAC key for login CSRF tokens, generated on first
+    /// issuance; a restart invalidates outstanding forms.
+    login_csrf_key: Option<[u8; 32]>,
+    next_session_seq: u64,
     limiter: RateLimiter,
 }
 
@@ -480,7 +494,8 @@ impl AuthState {
         Self {
             config,
             sessions: HashMap::new(),
-            login_csrf: HashMap::new(),
+            login_csrf_key: None,
+            next_session_seq: 0,
             limiter: RateLimiter::default(),
         }
     }
@@ -532,16 +547,31 @@ impl AuthState {
         None
     }
 
-    /// Start a session: returns (session id, CSRF token).
-    /// Expired sessions are pruned; past the cap the oldest
-    /// session is evicted.
-    pub fn create_session(&mut self, now: Instant) -> Result<(String, String), String> {
+    /// Start a session for `peer`: returns (session id, CSRF
+    /// token). Expired sessions are pruned. Past the
+    /// per-peer cap the peer's own oldest session is
+    /// evicted; past the global cap minting refuses rather
+    /// than evicting another peer's session, so a burst of
+    /// logins cannot log the operator out.
+    pub fn create_session(
+        &mut self,
+        peer: Option<SocketAddr>,
+        now: Instant,
+    ) -> Result<(String, String), String> {
         self.sessions.retain(|_, session| session.expires > now);
-        while self.sessions.len() >= MAX_SESSIONS {
+        let peer_ip = peer.map(|addr| addr.ip());
+        while self
+            .sessions
+            .values()
+            .filter(|session| session.peer == peer_ip)
+            .count()
+            >= MAX_SESSIONS_PER_PEER
+        {
             let oldest = self
                 .sessions
                 .iter()
-                .min_by_key(|(_, session)| session.created)
+                .filter(|(_, session)| session.peer == peer_ip)
+                .min_by_key(|(_, session)| session.seq)
                 .map(|(id, _)| id.clone());
             match oldest {
                 Some(id) => {
@@ -550,14 +580,20 @@ impl AuthState {
                 None => break,
             }
         }
+        if self.sessions.len() >= MAX_SESSIONS {
+            return Err("too many live sessions".to_string());
+        }
         let id = random_token()?;
         let csrf_token = random_token()?;
+        let seq = self.next_session_seq;
+        self.next_session_seq = self.next_session_seq.wrapping_add(1);
         self.sessions.insert(
             id.clone(),
             Session {
                 csrf_token: csrf_token.clone(),
-                created: now,
                 expires: now + SESSION_TTL,
+                peer: peer_ip,
+                seq,
             },
         );
         Ok((id, csrf_token))
@@ -585,39 +621,81 @@ impl AuthState {
         self.sessions.remove(session_id);
     }
 
-    /// Issue a login CSRF token, remembered server-side until
-    /// consumed or expired.
-    pub fn issue_login_csrf(&mut self, now: Instant) -> Result<String, String> {
-        self.login_csrf.retain(|_, expires| *expires > now);
-        while self.login_csrf.len() >= MAX_LOGIN_CSRF {
-            let oldest = self
-                .login_csrf
-                .iter()
-                .min_by_key(|(_, expires)| **expires)
-                .map(|(token, _)| token.clone());
-            match oldest {
-                Some(token) => {
-                    self.login_csrf.remove(&token);
-                }
-                None => break,
+    /// Issue a login CSRF token: `nonce.expiry.mac`, signed
+    /// with a per-process HMAC key and carrying no server
+    /// state, so an unauthenticated burst of login-page
+    /// loads cannot evict a pending form's token.
+    pub fn issue_login_csrf(&mut self, now: SystemTime) -> Result<String, String> {
+        let key = match self.login_csrf_key {
+            Some(key) => key,
+            None => {
+                let mut key = [0u8; 32];
+                getrandom::fill(&mut key).map_err(|e| format!("cannot read randomness: {e}"))?;
+                self.login_csrf_key = Some(key);
+                key
             }
-        }
-        let token = random_token()?;
-        self.login_csrf.insert(token.clone(), now + LOGIN_CSRF_TTL);
-        Ok(token)
+        };
+        let expiry = now
+            .duration_since(UNIX_EPOCH)
+            .map_err(|e| format!("system clock before the epoch: {e}"))?
+            .as_secs()
+            + LOGIN_CSRF_TTL.as_secs();
+        let payload = format!("{}.{expiry}", random_token()?);
+        let mac = login_csrf_mac(&key, &payload);
+        Ok(format!(
+            "{payload}.{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(mac)
+        ))
     }
 
-    /// Consume a login CSRF token: true only for a token this
-    /// process issued, still live, presented once.
-    pub fn consume_login_csrf(&mut self, token: &str, now: Instant) -> bool {
-        if !token_shape(token) {
+    /// Verify a login CSRF token: true only for a token this
+    /// process signed, still inside its lifetime. The token
+    /// is not single-use — the double-submit cookie match
+    /// plus the password check are the login CSRF defence,
+    /// and replaying a form still needs both.
+    pub fn verify_login_csrf(&self, token: &str, now: SystemTime) -> bool {
+        let Some(key) = self.login_csrf_key else {
+            return false;
+        };
+        let Some((payload, mac)) = token.rsplit_once('.') else {
+            return false;
+        };
+        let Some((nonce, expiry)) = payload.split_once('.') else {
+            return false;
+        };
+        if !token_shape(nonce) || expiry.is_empty() || !expiry.bytes().all(|b| b.is_ascii_digit()) {
             return false;
         }
-        match self.login_csrf.remove(token) {
-            Some(expires) => expires > now,
-            None => false,
+        let Ok(expiry) = expiry.parse::<u64>() else {
+            return false;
+        };
+        let Ok(now) = now.duration_since(UNIX_EPOCH).map(|d| d.as_secs()) else {
+            return false;
+        };
+        if expiry <= now || expiry > now + LOGIN_CSRF_TTL.as_secs() {
+            return false;
         }
+        let Ok(mac) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(mac) else {
+            return false;
+        };
+        let mut verifier = login_csrf_hmac(&key);
+        verifier.update(payload.as_bytes());
+        verifier.verify_slice(&mac).is_ok()
     }
+}
+
+/// The login CSRF HMAC, domain-separated from any other use
+/// of the key.
+fn login_csrf_hmac(key: &[u8; 32]) -> Hmac<Sha256> {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("a 32-byte HMAC key is valid");
+    mac.update(b"freshcrab-login-csrf-v1\0");
+    mac
+}
+
+fn login_csrf_mac(key: &[u8; 32], payload: &str) -> Vec<u8> {
+    let mut mac = login_csrf_hmac(key);
+    mac.update(payload.as_bytes());
+    mac.finalize().into_bytes().to_vec()
 }
 
 #[cfg(test)]
@@ -747,7 +825,7 @@ mod tests {
     fn sessions_expire_and_invalidate() {
         let mut state = AuthState::new(test_auth());
         let now = Instant::now();
-        let (id, csrf) = state.create_session(now).unwrap();
+        let (id, csrf) = state.create_session(peer("192.0.2.1"), now).unwrap();
         assert_eq!(state.session_csrf(&id, now).as_deref(), Some(csrf.as_str()));
         assert!(state.session_csrf("forged", now).is_none());
         assert!(
@@ -755,21 +833,72 @@ mod tests {
                 .session_csrf(&id, now + SESSION_TTL + Duration::from_secs(1))
                 .is_none()
         );
-        let (id, _) = state.create_session(now).unwrap();
+        let (id, _) = state.create_session(peer("192.0.2.1"), now).unwrap();
         state.invalidate_session(&id);
         assert!(state.session_csrf(&id, now).is_none());
     }
 
     #[test]
-    fn login_csrf_tokens_are_single_use() {
+    fn login_csrf_tokens_are_signed_and_stateless() {
         let mut state = AuthState::new(test_auth());
+        let now = SystemTime::now();
+        // Nothing verifies before the first issuance.
+        assert!(!state.verify_login_csrf("forged", now));
+        let token = state.issue_login_csrf(now).unwrap();
+        assert!(state.verify_login_csrf(&token, now));
+        // Not single-use: verifies until expiry.
+        assert!(state.verify_login_csrf(&token, now));
+        // An issuance burst cannot evict the pending token:
+        // there is no server-side token state to evict from.
+        for _ in 0..600 {
+            state.issue_login_csrf(now).unwrap();
+        }
+        assert!(state.verify_login_csrf(&token, now));
+        // Tampering with nonce, expiry, or MAC refuses.
+        let mut parts: Vec<&str> = token.split('.').collect();
+        assert_eq!(parts.len(), 3, "{token}");
+        let forged_mac = format!("{}.{}.{}", parts[0], parts[1], random_token().unwrap());
+        assert!(!state.verify_login_csrf(&forged_mac, now));
+        let expiry: u64 = parts[1].parse().unwrap();
+        let forged_expiry = format!("{}.{}.{}", parts[0], expiry + 60, parts[2]);
+        assert!(!state.verify_login_csrf(&forged_expiry, now));
+        parts[0] = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        assert!(!state.verify_login_csrf(&parts.join("."), now));
+        // Expired, and a token signed by another process
+        // (another key), refuse.
+        assert!(!state.verify_login_csrf(&token, now + LOGIN_CSRF_TTL + Duration::from_secs(1)));
+        let mut other = AuthState::new(test_auth());
+        other.issue_login_csrf(now).unwrap();
+        assert!(!other.verify_login_csrf(&token, now));
+    }
+
+    #[test]
+    fn session_caps_never_evict_other_peers() {
         let now = Instant::now();
-        let token = state.issue_login_csrf(now).unwrap();
-        assert!(!state.consume_login_csrf("forged-token-value-that-is-long-enough-1234", now));
-        assert!(state.consume_login_csrf(&token, now));
-        assert!(!state.consume_login_csrf(&token, now));
-        let token = state.issue_login_csrf(now).unwrap();
-        assert!(!state.consume_login_csrf(&token, now + LOGIN_CSRF_TTL + Duration::from_secs(1)));
+        // Global cap: minting refuses, existing sessions live.
+        let mut state = AuthState::new(test_auth());
+        let (operator, _) = state.create_session(peer("192.0.2.1"), now).unwrap();
+        for index in 2..=MAX_SESSIONS {
+            state
+                .create_session(peer(&format!("192.0.2.{index}")), now)
+                .unwrap();
+        }
+        assert!(state.create_session(peer("198.51.100.1"), now).is_err());
+        assert!(state.session_csrf(&operator, now).is_some());
+        // Per-peer cap: only the peer's own oldest evicts.
+        let mut state = AuthState::new(test_auth());
+        let (other, _) = state.create_session(peer("192.0.2.99"), now).unwrap();
+        let mut ids = Vec::new();
+        for _ in 0..=MAX_SESSIONS_PER_PEER {
+            ids.push(state.create_session(peer("192.0.2.1"), now).unwrap().0);
+        }
+        assert!(state.session_csrf(&ids[0], now).is_none());
+        assert!(
+            state
+                .session_csrf(&ids[MAX_SESSIONS_PER_PEER], now)
+                .is_some()
+        );
+        assert!(state.session_csrf(&other, now).is_some());
     }
 
     #[test]

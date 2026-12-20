@@ -27,10 +27,11 @@ clap = { version = "4", features = ["derive"] }
 # hash generation, cookie parse/build, constant-time compare,
 # OS randomness for session/CSRF tokens, base64 for Basic
 # credentials and token encoding, SHA-256 for the digest
-# compare. All already in the workspace lock via freshcrab
-# and geectl; the direct dependencies pin them.
+# compare, HMAC-SHA256 for the stateless signed login CSRF
+# token.
 argon2 = "0.5"
 base64 = "0.23"
+hmac = "0.13"
 cookie = "0.18"
 getrandom = "0.4"
 sha2 = "0.11"

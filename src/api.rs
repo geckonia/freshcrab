@@ -31,7 +31,12 @@
 //! still faces the peer/token rule. Browser reads from a loopback peer face the same
 //! origin rule, so a DNS-rebound site cannot read state through
 //! the victim's browser; reads from a non-loopback peer keep the
-//! documented unauthenticated LAN/bridge behaviour. The
+//! documented unauthenticated LAN/bridge behaviour. With
+//! browser password auth enabled, POSTs to the UI sign-in and
+//! logout routes face the same-origin rule too: the Basic
+//! exchange and logout carry no CSRF token, so the origin
+//! gate is what stops a cross-site form riding cached Basic
+//! credentials or clearing the session cookie. The
 //! `freshcrab-ui` process renders HTML from `/api/state` and
 //! proxies `/api/*` here, adding `Freshcrab-Update-Check: v1`
 //! after validating update-check callers and the worker-control
@@ -1354,7 +1359,15 @@ fn parse_head(
     let scope_path = scope::handles(path);
     let update_check_path = path == update_check::PATH;
     let loopback_only_route = scope_read || scope_path || update_check_path || worker_control;
-    let gated = mutation || loopback_only_route || read;
+    // UI sign-in/logout POSTs under browser password auth:
+    // state-changing (session mint, cookie clear) with no
+    // CSRF token on the Basic exchange or logout, so they
+    // take the same-origin gate below. Only the UI parser
+    // enables browser_auth; the daemon never serves these
+    // routes and its parse is unchanged.
+    let auth_post =
+        browser_auth && method == "POST" && matches!(path, "/login" | "/login/basic" | "/logout");
+    let gated = mutation || loopback_only_route || read || auth_post;
     let mut protocol = None;
     // A loopback-only refusal that must wait until the
     // whole head is read: the topology/credential refusal
@@ -1499,6 +1512,13 @@ fn parse_head(
                     host.is_some_and(|host| origin.strip_prefix("http://") == Some(host))
                 }))
             || (browser_auth && same_origin(host, origin, site))
+    } else if auth_post {
+        // Same-origin browser POSTs and headerless clients
+        // (curl exchanging Basic) pass; a cross-site or
+        // same-site form POST, whose Origin/Sec-Fetch-Site
+        // names another site, refuses. The credential and
+        // CSRF checks in the UI handler still decide.
+        same_origin(host, origin, site)
     } else if read {
         read_origin_allowed(host, origin, site, peer)
             || (browser_auth && same_origin(host, origin, site))

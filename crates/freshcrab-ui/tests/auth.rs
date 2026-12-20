@@ -160,6 +160,27 @@ fn basic_header(user: &str, password: &str) -> String {
     )
 }
 
+fn peer(ip: &str) -> Option<SocketAddr> {
+    Some(format!("{ip}:12345").parse().unwrap())
+}
+
+/// Exchange valid Basic at POST /login/basic and return the
+/// session cookie pair.
+fn mint_session(server: &mut UiServer, peer: Option<SocketAddr>) -> String {
+    let mut req = request("POST", "/login/basic");
+    req.authorization = Some(basic_header("operator", PASSWORD));
+    let response = server.handle(&req, peer);
+    assert_eq!(response.status, 303, "{}", body(&response));
+    set_cookies(&response)
+        .into_iter()
+        .find(|cookie| cookie.starts_with("freshcrab_session="))
+        .expect("Basic exchange sets the session cookie")
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string()
+}
+
 #[test]
 fn guard_covers_every_route() {
     let mut server = auth_server();
@@ -341,9 +362,11 @@ fn wrong_password_generic_error_and_login_csrf() {
             .any(|cookie| cookie.starts_with("freshcrab_login_csrf=")),
         "expired-form response sets no fresh login CSRF cookie"
     );
-    // A consumed login CSRF token cannot replay.
+    // The login CSRF token is a stateless signed
+    // double-submit: it verifies until expiry, so the same
+    // form can be submitted again; a tampered token refuses.
     let (csrf, cookie) = login_form(&mut server, remote());
-    for expected in [303, 403] {
+    for expected in [303, 303] {
         let mut post = request("POST", "/login");
         post.content_type = Some("application/x-www-form-urlencoded".to_string());
         post.cookie = Some(cookie.clone());
@@ -354,6 +377,31 @@ fn wrong_password_generic_error_and_login_csrf() {
         .into_bytes();
         assert_eq!(server.handle(&post, remote()).status, expected);
     }
+    // A tampered token refuses even when cookie and field
+    // agree with each other: the signature does not verify.
+    let mut tampered = csrf.clone();
+    let last = tampered.pop().unwrap();
+    tampered.push(if last == 'A' { 'B' } else { 'A' });
+    let mut post = request("POST", "/login");
+    post.content_type = Some("application/x-www-form-urlencoded".to_string());
+    post.cookie = Some(format!("freshcrab_login_csrf={tampered}"));
+    post.body = format!(
+        "username=operator&password={}&csrf_token={tampered}&next=%2F",
+        freshcrab::api::encode_query_value(PASSWORD)
+    )
+    .into_bytes();
+    let response = server.handle(&post, remote());
+    assert_eq!(response.status, 403);
+    assert!(
+        body(&response).contains("This sign-in form has expired or is invalid."),
+        "{}",
+        body(&response)
+    );
+    assert!(
+        !body(&response).contains("Invalid username or password."),
+        "{}",
+        body(&response)
+    );
 }
 
 #[test]
@@ -420,8 +468,41 @@ fn session_mutations_require_csrf_and_loopback_only_stays_loopback() {
 #[test]
 fn basic_auth_exchange_and_per_request() {
     let mut server = auth_server();
-    // Challenge route: no credential -> 401 + WWW-Authenticate.
+    // GET never exchanges Basic for a session: cached browser
+    // Basic credentials are ambient, so a cross-site
+    // subresource must not mint (or burn an argon2 verify).
+    // GET /login/basic serves the prompt page whose form
+    // POSTs the exchange; GET /login serves the form.
+    for path in ["/login/basic", "/login"] {
+        let mut req = request("GET", path);
+        req.authorization = Some(basic_header("operator", PASSWORD));
+        let response = server.handle(&req, remote());
+        assert_eq!(response.status, 200, "{path}");
+        assert!(
+            set_cookies(&response)
+                .iter()
+                .all(|cookie| !cookie.starts_with("freshcrab_session=")),
+            "{path} minted a session on GET"
+        );
+    }
     let response = server.handle(&request("GET", "/login/basic"), remote());
+    assert_eq!(response.status, 200);
+    assert!(
+        body(&response).contains("method=\"post\" action=\"/login/basic\""),
+        "{}",
+        body(&response)
+    );
+    // The Basic prompt page carries the same theme sheet
+    // as the sign-in form.
+    assert!(
+        body(&response).contains(freshcrab::api::theme::THEME_CSS),
+        "{}",
+        body(&response)
+    );
+    assert_eq!(body(&response).matches("theme-color").count(), 2);
+    // POST exchange without a credential answers the Basic
+    // challenge; the browser retries the POST with Basic.
+    let response = server.handle(&request("POST", "/login/basic"), remote());
     assert_eq!(response.status, 401);
     assert!(
         header(&response, "www-authenticate")
@@ -429,20 +510,33 @@ fn basic_auth_exchange_and_per_request() {
         "{:?}",
         response.headers
     );
-    // Valid Basic at /login/basic and /login exchanges for a
-    // session cookie.
-    for path in ["/login/basic", "/login"] {
-        let mut req = request("GET", path);
-        req.authorization = Some(basic_header("operator", PASSWORD));
-        let response = server.handle(&req, remote());
-        assert_eq!(response.status, 303, "{path}");
-        assert!(
-            set_cookies(&response)
-                .iter()
-                .any(|cookie| cookie.starts_with("freshcrab_session=")),
-            "{path} set no session cookie"
-        );
-    }
+    // Valid Basic POSTed to /login/basic exchanges for a
+    // session cookie; POST /login is the form route and a
+    // Basic header there mints nothing.
+    let session = mint_session(&mut server, remote());
+    assert!(session.starts_with("freshcrab_session="));
+    let mut req = request("POST", "/login");
+    req.authorization = Some(basic_header("operator", PASSWORD));
+    let response = server.handle(&req, remote());
+    assert_eq!(response.status, 400);
+    assert!(
+        set_cookies(&response)
+            .iter()
+            .all(|cookie| !cookie.starts_with("freshcrab_session=")),
+        "POST /login with Basic minted a session"
+    );
+    // Invalid Basic at the exchange re-challenges, no session.
+    let mut req = request("POST", "/login/basic");
+    req.authorization = Some(basic_header("operator", "wrong password here"));
+    let response = server.handle(&req, remote());
+    assert_eq!(response.status, 401);
+    assert!(header(&response, "www-authenticate").is_some());
+    assert!(
+        set_cookies(&response)
+            .iter()
+            .all(|cookie| !cookie.starts_with("freshcrab_session=")),
+        "invalid Basic minted a session"
+    );
     // Per-request Basic authorizes reads and mutations
     // without a session or CSRF header.
     let mut read = request("GET", "/api/queue");
@@ -761,4 +855,179 @@ fn session_takes_precedence_over_authorization() {
     let mut page = request("GET", "/api/queue");
     page.cookie = Some(session);
     assert_eq!(server.handle(&page, remote()).status, 503);
+}
+
+#[test]
+fn logout_without_csrf_session_or_basic_clears_nothing() {
+    let mut server = auth_server();
+    let (session, _csrf) = login(&mut server, remote());
+    // Cross-site-shaped POST: SameSite=Strict withholds the
+    // session cookie, so no cookie and no credential arrive.
+    // The answer must not clear the browser cookie.
+    let response = server.handle(&request("POST", "/logout"), remote());
+    assert_eq!(response.status, 303);
+    assert_eq!(header(&response, "location"), Some("/login"));
+    assert!(
+        set_cookies(&response).is_empty(),
+        "no-session logout set cookies: {:?}",
+        set_cookies(&response)
+    );
+    // An unknown session cookie clears nothing either.
+    let mut req = request("POST", "/logout");
+    req.cookie = Some("freshcrab_session=forged".to_string());
+    let response = server.handle(&req, remote());
+    assert_eq!(response.status, 303);
+    assert!(set_cookies(&response).is_empty());
+    // The real session is untouched.
+    let mut page = request("GET", "/");
+    page.cookie = Some(session.clone());
+    assert_eq!(server.handle(&page, remote()).status, 503);
+    // A live session with valid Basic but no CSRF token
+    // still refuses: ambient credentials do not log out.
+    let mut req = request("POST", "/logout");
+    req.cookie = Some(session.clone());
+    req.authorization = Some(basic_header("operator", PASSWORD));
+    let response = server.handle(&req, remote());
+    assert_eq!(response.status, 403);
+    assert!(set_cookies(&response).is_empty());
+    let mut page = request("GET", "/");
+    page.cookie = Some(session);
+    assert_eq!(server.handle(&page, remote()).status, 503);
+    // Invalid Basic clears nothing.
+    let mut req = request("POST", "/logout");
+    req.authorization = Some(basic_header("operator", "wrong password here"));
+    let response = server.handle(&req, remote());
+    assert_eq!(response.status, 401);
+    assert!(set_cookies(&response).is_empty());
+    // Valid Basic with no session cookie is an explicit
+    // credential: the cookie clears.
+    let mut req = request("POST", "/logout");
+    req.authorization = Some(basic_header("operator", PASSWORD));
+    let response = server.handle(&req, remote());
+    assert_eq!(response.status, 303);
+    let cleared = set_cookies(&response)
+        .into_iter()
+        .find(|cookie| cookie.starts_with("freshcrab_session="))
+        .expect("Basic logout clears the session cookie")
+        .to_string();
+    assert!(cleared.contains("Max-Age=0"), "{cleared}");
+}
+
+#[test]
+fn login_csrf_issuance_cannot_evict_pending_form() {
+    let mut server = auth_server();
+    let (csrf, cookie) = login_form(&mut server, remote());
+    // A burst of login-page loads from other peers must not
+    // invalidate the operator's in-flight form token.
+    for index in 0..300 {
+        let response = server.handle(
+            &request("GET", "/login"),
+            peer(&format!("198.51.100.{}", index % 250 + 1)),
+        );
+        assert_eq!(response.status, 200);
+    }
+    let mut post = request("POST", "/login");
+    post.content_type = Some("application/x-www-form-urlencoded".to_string());
+    post.cookie = Some(cookie);
+    post.body = format!(
+        "username=operator&password={}&csrf_token={csrf}&next=%2F",
+        freshcrab::api::encode_query_value(PASSWORD)
+    )
+    .into_bytes();
+    assert_eq!(server.handle(&post, remote()).status, 303);
+}
+
+#[test]
+fn session_global_cap_refuses_instead_of_evicting_others() {
+    let mut server = auth_server();
+    let operator = mint_session(&mut server, peer("192.0.2.1"));
+    for index in 2..=64 {
+        mint_session(&mut server, peer(&format!("192.0.2.{index}")));
+    }
+    // The cap is full: a new peer is refused rather than
+    // evicting an existing session.
+    let mut req = request("POST", "/login/basic");
+    req.authorization = Some(basic_header("operator", PASSWORD));
+    let response = server.handle(&req, peer("198.51.100.1"));
+    assert_eq!(response.status, 503, "{}", body(&response));
+    assert!(
+        set_cookies(&response)
+            .iter()
+            .all(|cookie| !cookie.starts_with("freshcrab_session=")),
+        "refused mint set a session cookie"
+    );
+    // The operator session survives.
+    let mut page = request("GET", "/");
+    page.cookie = Some(operator.clone());
+    assert_eq!(server.handle(&page, remote()).status, 503);
+    // Re-login carrying the old session rotates in place
+    // even at the cap: the old session is invalidated first.
+    let mut req = request("POST", "/login/basic");
+    req.authorization = Some(basic_header("operator", PASSWORD));
+    req.cookie = Some(operator.clone());
+    let response = server.handle(&req, peer("192.0.2.1"));
+    assert_eq!(response.status, 303, "{}", body(&response));
+    let mut page = request("GET", "/");
+    page.cookie = Some(operator);
+    assert_eq!(server.handle(&page, remote()).status, 303);
+}
+
+#[test]
+fn session_per_peer_cap_evicts_only_own_oldest() {
+    let mut server = auth_server();
+    let other = mint_session(&mut server, peer("192.0.2.99"));
+    let mut sessions = Vec::new();
+    for _ in 0..17 {
+        sessions.push(mint_session(&mut server, peer("192.0.2.1")));
+    }
+    // Past the per-peer cap the peer's own oldest session is
+    // evicted; another peer's session is untouched.
+    let mut page = request("GET", "/");
+    page.cookie = Some(sessions[0].clone());
+    assert_eq!(server.handle(&page, remote()).status, 303);
+    page.cookie = Some(sessions[16].clone());
+    assert_eq!(server.handle(&page, remote()).status, 503);
+    page.cookie = Some(other);
+    assert_eq!(server.handle(&page, remote()).status, 503);
+}
+
+#[test]
+fn parser_auth_posts_refuse_cross_site() {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    for path in ["/login", "/login/basic", "/logout"] {
+        // Cross-site and same-site browser POSTs refuse at
+        // the parser when browser auth is enabled: the Basic
+        // exchange and logout carry no CSRF token of their
+        // own, so the origin gate is their CSRF defence.
+        for headers in [
+            "Origin: https://evil.example\r\nSec-Fetch-Site: cross-site",
+            "Origin: https://sub.dashboard.example\r\nSec-Fetch-Site: same-site",
+            "Sec-Fetch-Site: cross-site",
+            "Origin: https://evil.example",
+        ] {
+            let wire = format!(
+                "POST {path} HTTP/1.1\r\nHost: dashboard.example\r\n{headers}\r\nContent-Length: 0\r\n\r\n"
+            );
+            assert!(
+                read_request_browser_auth(&mut wire.as_bytes(), deadline, remote(), true).is_err(),
+                "POST {path} with {headers:?} parsed"
+            );
+        }
+        // Same-origin browser POSTs and headerless clients
+        // (curl with Basic) pass.
+        for headers in [
+            "Origin: https://dashboard.example\r\nSec-Fetch-Site: same-origin",
+            "Sec-Fetch-Site: none",
+            "",
+        ] {
+            let wire = format!(
+                "POST {path} HTTP/1.1\r\nHost: dashboard.example\r\n{headers}\r\nContent-Length: 0\r\n\r\n"
+            );
+            let wire = wire.replace("\r\n\r\nContent-Length", "\r\nContent-Length");
+            assert!(
+                read_request_browser_auth(&mut wire.as_bytes(), deadline, remote(), true).is_ok(),
+                "POST {path} with {headers:?} refused"
+            );
+        }
+    }
 }
