@@ -76,25 +76,43 @@ const DUMP_PART_META_FILE: &str = "repology-dump.sql.zst.part.json";
 /// different dumps together.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct PartMeta {
-    identity: Option<String>,
+    identity: String,
 }
 
-fn read_part_meta(path: &Path) -> Option<PartMeta> {
+fn read_part_meta(path: &Path) -> Option<String> {
     let body = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str(&body).ok()
+    let meta: PartMeta = serde_json::from_str(&body).ok()?;
+    Some(meta.identity)
 }
 
-/// Record the served identity beside the partial file, atomically:
-/// a torn or silently failed write leaves a resume with no (or a
-/// stale) identity to compare, and a resume after the rollover
-/// splices two dumps. The error propagates so the download fails
-/// instead of proceeding unrecorded.
-fn write_part_meta(path: &Path, identity: &Option<String>) -> Result<(), HttpError> {
+/// Drop the recorded identity beside the partial file. An absent
+/// sidecar is already dropped; any other removal failure is an
+/// error for callers that must not proceed with a stale identity
+/// still recorded (lifecycle cleanup discards it).
+fn remove_part_meta(path: &Path) -> Result<(), HttpError> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(HttpError::Other(format!(
+            "repology dump part meta remove failed: {e}"
+        ))),
+    }
+}
+
+/// Record the served identity beside the partial file: a present
+/// identity is written atomically, and no identity served means
+/// no signal, so any stale sidecar is dropped instead of being
+/// compared against later. A torn or silently failed write (or
+/// removal) leaves a resume with no (or a stale) identity to
+/// compare, and a resume after the rollover splices two dumps.
+/// The error propagates so the download fails instead of
+/// proceeding unrecorded.
+fn write_part_meta(path: &Path, identity: Option<&str>) -> Result<(), HttpError> {
     let Some(identity) = identity else {
-        return Ok(());
+        return remove_part_meta(path);
     };
     let meta = PartMeta {
-        identity: Some(identity.clone()),
+        identity: identity.to_string(),
     };
     let body = serde_json::to_string(&meta)
         .map_err(|e| HttpError::Other(format!("repology dump part meta encode failed: {e}")))?;
@@ -729,7 +747,7 @@ impl<'a> RepologyDump<'a> {
             .map(|dir| dir.join(DUMP_PART_META_FILE))
             .unwrap_or_else(|| PathBuf::from(DUMP_PART_META_FILE));
         let mut offset = std::fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
-        let recorded_identity = read_part_meta(&part_meta_path).and_then(|m| m.identity);
+        let recorded_identity = read_part_meta(&part_meta_path);
         let range = if offset > 0 { Some(offset) } else { None };
         let (mut reader, mut status, mut total, mut identity) =
             match self.http.get_stream(&url, range) {
@@ -737,7 +755,7 @@ impl<'a> RepologyDump<'a> {
                 Err(error) => {
                     if offset > 0 && is_range_not_satisfiable(&error) {
                         let _ = std::fs::remove_file(&part_path);
-                        let _ = std::fs::remove_file(&part_meta_path);
+                        let _ = remove_part_meta(&part_meta_path);
                     }
                     return Err(error);
                 }
@@ -749,7 +767,7 @@ impl<'a> RepologyDump<'a> {
             // a partial prefix would corrupt the file, so restart
             // from zero instead.
             let _ = std::fs::remove_file(&part_path);
-            let _ = std::fs::remove_file(&part_meta_path);
+            let _ = remove_part_meta(&part_meta_path);
             offset = 0;
             (reader, status, total, identity) = self.http.get_stream(&url, None)?;
         }
@@ -759,15 +777,8 @@ impl<'a> RepologyDump<'a> {
             )));
         }
         // Record the served identity with the partial file, so a
-        // later resume can tell whether the dump rolled over. No
-        // identity served means no signal: drop any stale sidecar
-        // instead of comparing against it later.
-        match &identity {
-            Some(_) => write_part_meta(&part_meta_path, &identity)?,
-            None => {
-                let _ = std::fs::remove_file(&part_meta_path);
-            }
-        }
+        // later resume can tell whether the dump rolled over.
+        write_part_meta(&part_meta_path, identity.as_deref())?;
         let copied = {
             let mut file = if offset == 0 {
                 std::fs::File::create(&part_path)
@@ -791,14 +802,14 @@ impl<'a> RepologyDump<'a> {
             // A corrupt partial never wedges the fallback: drop
             // it and fail, so the next call starts clean.
             let _ = std::fs::remove_file(&part_path);
-            let _ = std::fs::remove_file(&part_meta_path);
+            let _ = remove_part_meta(&part_meta_path);
             return Err(HttpError::Other(format!(
                 "repology dump download size mismatch: got {final_size} bytes, expected {total}"
             )));
         }
         std::fs::rename(&part_path, file_path)
             .map_err(|e| HttpError::Other(format!("repology dump rename failed: {e}")))?;
-        let _ = std::fs::remove_file(&part_meta_path);
+        let _ = remove_part_meta(&part_meta_path);
         let meta = DumpMeta {
             date: today.to_string(),
             size: final_size,
@@ -1146,7 +1157,7 @@ mod tests {
         std::fs::write(
             dir.path().join(DUMP_PART_META_FILE),
             serde_json::to_string(&PartMeta {
-                identity: Some("dump-a".to_string()),
+                identity: "dump-a".to_string(),
             })
             .unwrap(),
         )
@@ -1175,7 +1186,7 @@ mod tests {
         std::fs::write(
             dir.path().join(DUMP_PART_META_FILE),
             serde_json::to_string(&PartMeta {
-                identity: Some("dump-a".to_string()),
+                identity: "dump-a".to_string(),
             })
             .unwrap(),
         )
@@ -1212,7 +1223,7 @@ mod tests {
         std::fs::write(
             dir.path().join(DUMP_PART_META_FILE),
             serde_json::to_string(&PartMeta {
-                identity: Some("dump-a".to_string()),
+                identity: "dump-a".to_string(),
             })
             .unwrap(),
         )
@@ -1528,6 +1539,25 @@ mod tests {
     }
 
     #[test]
+    fn part_meta_without_identity_removes_stale_sidecar() {
+        // No identity served means no signal: recording that must
+        // drop a stale sidecar, not silently leave it for a later
+        // resume to compare against.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join(DUMP_PART_META_FILE);
+        write_part_meta(&path, Some("etag-1")).unwrap();
+        assert!(path.exists());
+        write_part_meta(&path, None).unwrap();
+        assert!(!path.exists());
+        // Absent sidecar is already the recorded state.
+        write_part_meta(&path, None).unwrap();
+        // A removal that cannot happen surfaces instead of
+        // leaving the stale identity in place silently.
+        std::fs::create_dir(&path).unwrap();
+        assert!(write_part_meta(&path, None).is_err());
+    }
+
+    #[test]
     fn part_meta_write_failure_is_an_error() {
         // The recorded identity is what stops a resume splicing
         // two dumps: a failed sidecar write must surface, never
@@ -1536,13 +1566,10 @@ mod tests {
         let blocker = dir.path().join("blocker");
         std::fs::write(&blocker, b"x").unwrap();
         let path = blocker.join(DUMP_PART_META_FILE);
-        assert!(write_part_meta(&path, &Some("etag-1".to_string())).is_err());
+        assert!(write_part_meta(&path, Some("etag-1")).is_err());
         // And a writable sidecar round-trips.
         let path = dir.path().join(DUMP_PART_META_FILE);
-        write_part_meta(&path, &Some("etag-1".to_string())).unwrap();
-        assert_eq!(
-            read_part_meta(&path).and_then(|meta| meta.identity),
-            Some("etag-1".to_string())
-        );
+        write_part_meta(&path, Some("etag-1")).unwrap();
+        assert_eq!(read_part_meta(&path), Some("etag-1".to_string()));
     }
 }
