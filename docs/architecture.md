@@ -1227,7 +1227,11 @@ deployment, the daemon bearer token server-side (see Auth).
   `config::set_priority_override` the `prioritize` CLI uses
   (validate + atomic write, read-back confirmed), and answers
   `{handle, priority, effective}` plus the next-cycle bound. A
-  handle matching no current item warns, never refuses. It is not
+  handle matching no current item warns, never refuses. The
+  item page's priority form posts here for updater entries
+  (package handle) and review records (reference handle)
+  through the shared mutation script and its session CSRF
+  header. It is not
   gated by dry-run or `report_only`: it edits config, not queue
   state. Each adjustment is logged to stderr (handle, old → new
   effective priority, remote address).
