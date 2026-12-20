@@ -1,0 +1,100 @@
+# freshcrab daemon configuration for the compose deployment.
+# Its directory is bind-mounted writable at /etc/freshcrab/config
+# so a signed-in priority change can replace this file atomically
+# (the guard lock sits beside it); the override persists in this
+# file across restarts. This is the repo's config.yaml with the
+# bridge-network API bind added; docs/runbook.md is the full
+# reference. Credentials never go in this file — they are compose
+# secrets and daemon.env.
+
+# Distributions to watch. Only `factory` is implemented; do not
+# add a Leap target (see docs/leap-and-cve.md).
+targets:
+  - factory
+
+# Packages to monitor. Empty = only the packages the acting OBS
+# user maintains (unless watch_all_packages is true).
+packages:
+
+# Packages that are never auto-updated (hand-maintained or special).
+exclusions:
+  - gcc
+  - qemu
+  - kernel
+  - glibc
+  - systemd
+  - rpm
+  - python3
+  - perl
+
+concurrency: 4
+daily_sr_cap: 20
+
+# Kill switch: when true, the pipeline pauses entirely.
+kill_switch: false
+
+# Report-only and dry-run are the safe defaults: queue and
+# report what would be updated, file nothing. Going live is a
+# deliberate edit here (report_only: false, dry_run: false) plus
+# a finite observer budget below; the daemon refuses a live run
+# without one. Live workers additionally need a runtime: the
+# opencode backend spawns them with podman, which this image and
+# deployment do not provide (see README.md, Live workers), so a
+# live compose deployment uses a handover backend (muse or
+# external) whose watcher runs outside.
+report_only: true
+dry_run: true
+
+# The OBS home project the worker branches into. Empty derives
+# it from the acting OBS login (home:{username}); an API-key
+# credential provides no login, so set this when the deployment
+# authenticates with GEECTL_OBS_APIKEY.
+home_project: ""
+
+# Daemon API listener. 0.0.0.0 is a bridge-network necessity,
+# not a widening of trust: the port is published nowhere, so
+# only containers on the private compose network (the UI) can
+# reach it. Reads are unauthenticated and mutations need the
+# FRESHCRAB_API_TOKEN bearer, so never publish this port.
+api_bind: 0.0.0.0
+api_port: 8081
+
+# Poll cadence for the planner cycle.
+planner:
+  poll_interval_seconds: 600
+
+# The Bugzilla search the bugwarden source polls and the
+# assignee emails it selects for. Empty assignees poll nothing.
+bugzilla_search: product:openSUSE Tumbleweed
+# bugzilla_assignees:
+#   - someone@example.com
+
+# The Redmine user ids the Redmine source polls for (quoted
+# decimal strings). Empty leaves the source unconfigured; the
+# API key comes from REDMINE_API_KEY in daemon.env.
+# redmine_assignees:
+#   - '1234'
+# redmine_base_url: https://progress.opensuse.org
+
+# The GitHub repos the GitHub source polls (owner/repo).
+# github_repos:
+#   - geckonia/freshcrab
+
+# Review-queue stages, each off by default and enabled in order
+# only on an explicit go-ahead (see docs/runbook.md).
+review_comment_stage: false
+review_request_changes_stage: false
+review_accept_stage: false
+review_follow_up_stage: false
+
+# The observer budget. A live run needs a finite budget
+# (token_cap and/or money_cap_micros) and refuses to start
+# without one; unlimited is valid only for report-only/dry-run.
+# observer:
+#   token_cap: 1000000
+#   money_cap_micros: 5000000
+#   prices:
+#     - test-model=1.00:2.00
+#   action_unit_model: test-model
+#   action_unit_estimate_input_tokens: 1000
+#   action_unit_estimate_output_tokens: 500

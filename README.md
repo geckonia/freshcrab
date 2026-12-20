@@ -147,6 +147,77 @@ unchecked dedup. The credentials are read from the `GEECTL_OBS_USERNAME` /
 when that is set instead (the key takes precedence); filing a submit
 request needs them too.
 
+## Deployment
+
+Two reference deployments ship in `contrib/`; there is no helm
+chart and no custom orchestrator.
+
+**Compose** (`contrib/compose/`) is the full stack for podman
+compose or docker compose. Profiles keep the daemon and the
+dashboard always together and make the rest opt-in:
+
+| Profile | Services | Published ports |
+|---|---|---|
+| `core` | `freshcrab` daemon + `freshcrab-ui` dashboard | UI on `127.0.0.1:8080` only |
+| `bugwarden` | Bugzilla MCP server (human/agent writes) | none |
+| `ruprogress` | Redmine MCP server (human/agent writes) | none |
+| `caddy` | TLS reverse proxy for the UI | `80`, `443` |
+
+The networks are segmented, one intended peer each — daemon
+with UI, UI with caddy, each MCP server alone on its own network
+for its clients to join — and the daemon API, bugwarden and
+ruprogress-mcp publish nothing. The UI reaches the daemon by
+container name, waiting for its healthcheck before starting. The
+daemon polls Bugzilla and Redmine directly — the MCP servers are
+the write path beside it, never a daemon dependency. Image tags
+are pinned release versions in `.env` (there is no `latest`; only
+the core pin is required to render, an optional profile enabled
+without its pin fails instead of floating); secrets
+enter as compose secret files and env files under
+`contrib/compose/`, never baked into an image — the OBS
+password, API key or SSH key, the Gitea token, the daemon/UI
+bearer token and the UI password hash as secret files, and the
+OBS username (not secret, no `_FILE` reader), forge tokens and
+source keys through `daemon.env`. File secrets mount as-is with
+no ownership remap, so the uid-65532 services' secret files
+need the host ownership/ACL and SELinux-label step in the
+compose README before the first start. State lives in
+named volumes (daemon state, queue store, memory, toolstate,
+bugwarden audit, ruprogress attachments, Caddy certificates);
+config and policy are bind mounts, the daemon config directory
+writable so signed-in priority overrides persist in
+`config/config.yaml` across restarts, the rest read-only. Live
+opencode workers cannot spawn in this deployment — the image
+ships no Podman and no runtime endpoint is provided — so a live
+compose deployment uses a handover backend (`muse` or
+`external`); report-only and dry-run are unaffected. The UI
+requires a
+release with UI password auth and refuses to start on an older
+image rather than serving unauthenticated on the bridge.
+`contrib/compose/README.md` is the step-by-step setup.
+
+**Quadlet** (`contrib/quadlet/`) is the rootless systemd
+deployment: daemon and dashboard units on the host network,
+secrets as podman secrets, nightly image rebuild timer. Its
+README covers install, secrets and volumes.
+
+Upgrade is explicit because tags are pinned: back up, edit the
+pin in `.env`, `podman compose pull`, `podman compose up -d`,
+check `podman compose ps` health. Daemon and UI share one image
+and pin, so they move together; rollback is the previous pin,
+with the pre-upgrade backup as the way back if the queue store
+format changed. Backup is the named volumes plus the operator
+files (`.env`, `config/config.yaml`, `daemon.env`, `secrets/`,
+`geectl/`, and for the bugwarden profile `bugwarden.env`,
+`bugwarden-policy.toml` and `bugwarden-audit.toml`), taken with
+every writing service stopped (all profiles) so the queue and
+ledger, the bugwarden audit JSONL, the ruprogress attachments
+and the caddy state are quiescent; restore untars each archive
+into its volume on a stopped stack, restores secret file modes,
+and starts the stack again, re-enabling the optional profiles
+that were running. The exact commands are in
+`contrib/compose/README.md` (Upgrade, Backup and restore).
+
 ## Tools in the container
 
 geectl, rpmcrab, spec-cleaner and open-code-review are
@@ -330,6 +401,10 @@ tests/
                        files nothing; live POSTs the XML and returns the
                        request id; no credentials fails closed
   fixtures/            canned Repology / Anitya / PyPI / Distrowatch / spec
+contrib/
+  compose/             compose reference deployment: daemon + UI core
+                       profile, optional bugwarden/ruprogress/caddy
+  quadlet/             rootless systemd units for daemon + dashboard
 docs/
   architecture.md      system design: planner, queues, observer, updater
                        pipeline, gate rules

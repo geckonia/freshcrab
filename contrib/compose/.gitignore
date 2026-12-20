@@ -1,0 +1,15 @@
+# Operator files: pins are fine to share, credentials are not.
+.env
+daemon.env
+bugwarden.env
+secrets/*
+!secrets/.gitkeep
+bugwarden-policy.toml
+bugwarden-audit.toml
+geectl/
+# State archives the documented backup writes beside the operator
+# files, and the guard lock and tmp file a priority write creates
+# beside the daemon config.
+backup/
+config/*.guard.lock
+config/*.tmp

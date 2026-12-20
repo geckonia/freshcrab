@@ -1,0 +1,423 @@
+# freshcrab reference deployment (podman compose / docker compose).
+#
+# Profiles:
+#   core        freshcrab daemon + freshcrab-ui, always together.
+#               `.env` sets COMPOSE_PROFILES=core, so a plain
+#               `compose up -d` starts exactly this pair.
+#   bugwarden   optional Bugzilla MCP server (human/agent writes;
+#               the daemon polls Bugzilla directly and never calls it).
+#   ruprogress  optional Redmine MCP server (same: the daemon polls
+#               Redmine directly and never calls it).
+#   caddy       optional TLS reverse proxy in front of the UI.
+#
+# Networks: segmented private bridges, one intended peer each.
+# The daemon and the UI share `freshcrab`; the UI and caddy share
+# `dashboard`; bugwarden and ruprogress-mcp each sit alone on
+# their own network, which their MCP clients join. No service can
+# reach another outside its pair: the daemon API reads are
+# unauthenticated and ruprogress-mcp in legacy mode serves every
+# client that can reach it under one shared Redmine key, so reach
+# is the control. Only the UI port is published, on host loopback
+# by default; the daemon API, bugwarden and ruprogress-mcp
+# publish nothing. The bridges are not `internal:` — the daemon,
+# bugwarden and ruprogress-mcp need outbound access to OBS, the
+# collectors, Bugzilla and Redmine.
+#
+# Secrets are never baked into an image and never written in this
+# file: compose secrets (files under ./secrets/, mode 0600) for the
+# credentials with a `_FILE` reader, env files (./daemon.env,
+# ./bugwarden.env, mode 0600) for the rest — the OBS username
+# included: it is not secret and has no `_FILE` reader, so it is
+# the plain GEECTL_OBS_USERNAME in ./daemon.env. A file secret is
+# a bind mount of the host file as-is: uid/gid/mode on the mount
+# are ignored outside Swarm, so readability is host ownership
+# (the bugwarden and ruprogress-mcp images run as uid 65532) plus,
+# on an SELinux-enforcing host, a container_file_t label — secret
+# mounts carry no relabel option. README.md in this directory has
+# the per-runtime ownership/ACL setup and the readability probe,
+# and the full setup, migration, upgrade, backup and restore
+# steps.
+#
+# Image tags are pinned in .env (copy .env.example); there is no
+# `latest` anywhere in this file. Only the core pin is required
+# to render the file: compose interpolates the whole file before
+# profile filtering, so a required variable in an optional
+# profile would break a core-only start. An optional profile
+# enabled without its pin fails at pull or build time on the
+# placeholder tag instead of floating.
+
+name: freshcrab
+
+x-freshcrab-image: &freshcrab-image
+  image: ghcr.io/geckonia/freshcrab:${FRESHCRAB_VERSION:?set FRESHCRAB_VERSION in .env (see .env.example)}
+
+x-hardening: &hardening
+  read_only: true
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  restart: unless-stopped
+
+services:
+  freshcrab:
+    <<: [*freshcrab-image, *hardening]
+    profiles: [core]
+    # The image ENTRYPOINT is `freshcrab`; these are its arguments.
+    # The queue store is named in its own volume: the queue lock,
+    # budget ledger, auth-breaker state and caches sit beside it.
+    command:
+      - --queue
+      - /var/lib/freshcrab/queue/queue.json
+      - --review-ruleset
+      - /etc/freshcrab/review_ruleset.json
+      - daemon
+      - --config
+      - /etc/freshcrab/config/config.yaml
+    environment:
+      # Credential files, delivered as compose secrets below. The
+      # OBS password and the Gitea token are read from files so the
+      # values never appear in `compose config` output or argv.
+      # The OBS username pairing with the password (or the SSH
+      # key) is not secret and geectl reads it only as the plain
+      # GEECTL_OBS_USERNAME variable, so it lives in ./daemon.env
+      # below — there is no GEECTL_OBS_USERNAME_FILE reader, and
+      # a password without a username refuses to start.
+      # API-key and SSH-key alternatives are commented out further
+      # down: enable exactly the form the deployment uses.
+      GEECTL_OBS_PASSWORD_FILE: /run/secrets/obs_password
+      # GEECTL_OBS_APIKEY_FILE: /run/secrets/obs_apikey
+      # GEECTL_OBS_SSH_KEY: /run/secrets/obs_ssh_key
+      GEECTL_GITEA_TOKEN_FILE: /run/secrets/gitea_token
+      # Daemon/UI bearer token (32-512 printable ASCII, no
+      # whitespace). The same secret is mounted into the UI, which
+      # holds it server-side; it never reaches the browser.
+      FRESHCRAB_API_TOKEN_FILE: /run/secrets/api_token
+      # Instance aliases come from the geectl config file; it rides
+      # the config mount (./geectl/config.toml, optional).
+      XDG_CONFIG_HOME: /etc/freshcrab
+    # The OBS username, forge tokens, source keys and webhook
+    # URLs have no `_FILE` reader; they enter through this env
+    # file (see daemon.env.example). A missing file is not an
+    # error here: the daemon itself refuses to start without
+    # OBS credentials.
+    env_file:
+      - path: ./daemon.env
+        required: false
+    secrets:
+      - obs_password
+      - gitea_token
+      - api_token
+      # - obs_apikey   # GEECTL_OBS_APIKEY_FILE alternative
+    volumes:
+      - freshcrab-state:/var/lib/freshcrab
+      - freshcrab-queue:/var/lib/freshcrab/queue
+      - freshcrab-memory:/var/lib/freshcrab/memory
+      - freshcrab-toolstate:/var/lib/freshcrab/toolstate
+      # The config directory is writable, the one writable bind:
+      # a signed-in priority change (POST /api/priority) replaces
+      # config.yaml atomically and takes a guard lock beside it,
+      # which a read-only single-file mount refuses. The override
+      # persists in ./config/config.yaml on the host across
+      # restarts. The directory and file must be owned by the uid
+      # the container runs as (rootless podman maps it to the
+      # operator; a rootful docker daemon needs root ownership),
+      # because the replacement refuses an owner change.
+      - ./config:/etc/freshcrab/config:z
+      # Optional geectl instance aliases (geectl/config.toml);
+      # create the directory even when unused.
+      - ./geectl:/etc/freshcrab/geectl:ro,z
+      # The ruleset ships in the repo, not the image. The path is
+      # relative to this directory; copy the file beside
+      # compose.yaml when relocating the deployment and point the
+      # mount at ./review_ruleset.json instead.
+      - ../../review_ruleset.json:/etc/freshcrab/review_ruleset.json:ro,z
+      # OBS SSH-key alternative (Signature auth): uncomment with
+      # GEECTL_OBS_SSH_KEY below. The key file must exist first;
+      # a missing bind source is created as a directory by docker
+      # and refused outright by podman. The :z relabels it for
+      # SELinux like every other bind mount here; the daemon runs
+      # as uid 0, so operator ownership at mode 0600 is readable.
+      # - ./secrets/obs_ssh_key:/run/secrets/obs_ssh_key:ro,z
+    tmpfs:
+      - /tmp
+      - /var/cache/freshcrab
+    networks: [freshcrab]
+    # No published port: the API (api_bind/api_port in
+    # config/config.yaml, 0.0.0.0:8081 inside the bridge) is
+    # reachable from the UI container only — it is the one other
+    # service on the `freshcrab` network. Reads are
+    # unauthenticated and mutations need the bearer token, so the
+    # API must never be published.
+    healthcheck:
+      # The image ships bash and python3 but no curl/wget.
+      # /api/state answers 503 until the first snapshot is
+      # published; either answer proves the API listener is up.
+      test:
+        - CMD
+        - python3
+        - -c
+        - >-
+          import http.client,sys;
+          c=http.client.HTTPConnection('127.0.0.1',8081,timeout=3);
+          c.request('GET','/api/state');
+          sys.exit(0 if c.getresponse().status in (200,503) else 1)
+      interval: 15s
+      timeout: 5s
+      start_period: 30s
+      retries: 5
+
+  freshcrab-ui:
+    <<: [*freshcrab-image, *hardening]
+    profiles: [core]
+    # Fail closed on an image without UI password auth: a
+    # non-loopback bind there would serve the dashboard
+    # unauthenticated. The check is the --hash-password flag the
+    # auth build adds; an older image refuses to start instead.
+    entrypoint:
+      - /bin/bash
+      - -ec
+      - >-
+        freshcrab-ui --help | grep -q -- --hash-password ||
+        { echo "freshcrab-ui: image has no UI password auth;
+        set FRESHCRAB_VERSION to a release that includes it" >&2;
+        exit 78; };
+        exec freshcrab-ui --bind 0.0.0.0 --port 8080
+        --daemon-url http://freshcrab:8081
+    environment:
+      # Argon2id hash from `freshcrab-ui --hash-password`; the
+      # plaintext password is configured nowhere. Required: the
+      # UI binds 0.0.0.0 inside the bridge and refuses to start
+      # without a password hash.
+      FRESHCRAB_UI_PASSWORD_HASH_FILE: /run/secrets/ui_password_hash
+      # Same bearer token as the daemon, held server-side and
+      # forwarded only on signed-in mutations.
+      FRESHCRAB_API_TOKEN_FILE: /run/secrets/api_token
+      # FRESHCRAB_UI_USER: freshcrab   # default username
+    secrets:
+      - ui_password_hash
+      - api_token
+    # The one published port, host loopback only. Remote access
+    # goes through the caddy profile (TLS) or an SSH tunnel, never
+    # by widening this bind to plain HTTP on a network.
+    ports:
+      - "127.0.0.1:${FRESHCRAB_UI_PORT:-8080}:8080"
+    # The UI is the one bridge between segments: `freshcrab` to
+    # reach the daemon, `dashboard` for caddy to reach it. It
+    # forwards nothing between them.
+    networks: [freshcrab, dashboard]
+    depends_on:
+      freshcrab:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - >-
+          import http.client,sys;
+          c=http.client.HTTPConnection('127.0.0.1',8080,timeout=3);
+          c.request('GET','/login');
+          sys.exit(0 if c.getresponse().status == 200 else 1)
+      interval: 15s
+      timeout: 5s
+      start_period: 15s
+      retries: 5
+
+  bugwarden:
+    profiles: [bugwarden]
+    # No bugwarden image is published yet (the 0.9.0 container
+    # publish failed; the image arrives with a later release), so
+    # the pinned tag is built from the matching git tag until
+    # then. Once the image exists, `compose pull` fetches the
+    # same tag and the build block can go.
+    image: ghcr.io/geckonia/bugwarden:${BUGWARDEN_VERSION:-missing-bugwarden-version}
+    build:
+      context: https://github.com/geckonia/bugwarden.git#${BUGWARDEN_VERSION:-missing-bugwarden-version}
+    <<: *hardening
+    init: true
+    environment:
+      BUGZILLA_SERVER: ${BUGZILLA_SERVER:-https://bugzilla.opensuse.org}
+      # Server-held Bugzilla key, read once at startup from the
+      # secret mount. Drop this and the secret to have each MCP
+      # client send its own key in the ApiKey header instead.
+      BUGZILLA_API_KEY_FILE: /run/secrets/bugzilla_api_key
+      # Audit stream (operator-only JSONL) in the named volume.
+      # The config file names the path inside the volume; see
+      # README.md for the one-time volume ownership step.
+      BUGWARDEN_AUDIT_CONFIG: /etc/bugwarden/audit.toml
+      # Host-header allowlist for MCP clients reaching this
+      # container by name; unset serves any Host header.
+      # MCP_ALLOWED_HOSTS: bugwarden:8000
+    # BUGWARDEN_HTTP_TOKEN (and optionally
+    # BUGWARDEN_HTTP_READ_TOKEN) are environment-only by design;
+    # they enter through this env file, never argv. Without a
+    # token the server refuses to start.
+    env_file:
+      - path: ./bugwarden.env
+        required: false
+    secrets:
+      # The image runs as uid 65532 and the secret mount does not
+      # remap ownership: the host file itself must be readable by
+      # that uid (README.md, secret ownership). No uid/gid/mode
+      # here — compose ignores them outside Swarm.
+      - bugzilla_api_key
+    volumes:
+      # Guard policy, read once at startup, mounted read-only so
+      # nothing may reach it afterwards. Both files are read by
+      # uid 65532 and hold no secret: keep them world-readable
+      # (mode 0644) or give them the secret files' ACL/chown
+      # treatment. Mandatory: the image
+      # presets BUGWARDEN_POLICY, so a missing mount is a startup
+      # error, never an allow-all fallback. Start from
+      # examples/policy.toml in the bugwarden repo; it is not
+      # baked into the image and must not be mistaken for a
+      # default.
+      - ./bugwarden-policy.toml:/etc/bugwarden/policy.toml:ro,z
+      - ./bugwarden-audit.toml:/etc/bugwarden/audit.toml:ro,z
+      - bugwarden-audit:/var/log/bugwarden
+    # Alone on its network: no daemon, UI or ruprogress reach,
+    # and nothing else can reach it but a client that joins.
+    networks: [bugwarden]
+    # No published port and no healthcheck: the distroless image
+    # has no binary to run one with. MCP clients join the
+    # `freshcrab_bugwarden` network (or publish
+    # 127.0.0.1:8000:8000 in an override file) and authenticate
+    # with the bearer token.
+
+  ruprogress-mcp:
+    profiles: [ruprogress]
+    image: ghcr.io/geckonia/ruprogress-mcp:${RUPROGRESS_VERSION:-missing-ruprogress-version}
+    <<: *hardening
+    environment:
+      REDMINE_URL: ${REDMINE_URL:-https://progress.opensuse.org}
+      # The same Redmine key the daemon source reads, delivered
+      # as a secret file; setting REDMINE_API_KEY as well is an
+      # error.
+      REDMINE_API_KEY_FILE: /run/secrets/redmine_api_key
+      # The image binds 0.0.0.0 inside the bridge; PUBLIC_HOST is
+      # the Host allowlist entry MCP clients use to reach it.
+      PUBLIC_HOST: ${RUPROGRESS_PUBLIC_HOST:-ruprogress-mcp}
+      # Legacy auth mode attestation for the non-loopback bind
+      # under one shared API key: every client that can reach the
+      # service is served unauthenticated. The control on reach
+      # is the network below — this service sits alone on it, so
+      # only an MCP client that deliberately joins can reach it;
+      # the daemon, UI, caddy and bugwarden cannot.
+      REDMINE_MCP_ALLOW_UNAUTHENTICATED_NETWORK: "true"
+    secrets:
+      # Same uid-65532 host-ownership rule as bugwarden above:
+      # the mount remaps nothing.
+      - redmine_api_key
+    volumes:
+      - ruprogress-attachments:/var/lib/ruprogress-mcp/attachments
+    networks: [ruprogress]
+    # No published port; MCP clients join the
+    # `freshcrab_ruprogress` network (or publish
+    # 127.0.0.1:8000:8000 in an override). Joining that network
+    # is the access grant in legacy mode: treat it like the
+    # Redmine key itself.
+    healthcheck:
+      test: [CMD, /usr/local/bin/ruprogress-mcp, --healthcheck]
+      interval: 30s
+      timeout: 3s
+      start_period: 5s
+      retries: 3
+
+  caddy:
+    profiles: [caddy]
+    image: docker.io/library/caddy:${CADDY_VERSION:-missing-caddy-version}
+    <<: *hardening
+    # The one capability re-added after cap_drop: ALL. The image
+    # runs as root, the binary carries a file capability, and it
+    # binds 80/443 inside the container: with an empty bounding
+    # set exec itself is refused, and on a runtime whose
+    # ip_unprivileged_port_start is 1024 the low-port bind needs
+    # the capability too. Publishing those ports on a rootless
+    # host is a separate host sysctl limit (README.md, TLS).
+    cap_add:
+      - NET_BIND_SERVICE
+    # The domain is validated here, at start, not by compose
+    # interpolation: a required variable would break every
+    # core-only render for operators who never enable this
+    # profile. Enabling caddy without a domain refuses to start.
+    command:
+      - /bin/sh
+      - -ec
+      - >-
+        test -n "$$FRESHCRAB_DOMAIN" ||
+        { echo "caddy: set FRESHCRAB_DOMAIN in .env to enable the
+        caddy profile" >&2; exit 78; };
+        exec caddy run --config /etc/caddy/Caddyfile
+        --adapter caddyfile
+    environment:
+      # Public DNS name for the dashboard; Caddy obtains and
+      # renews the TLS certificate for it automatically. Empty
+      # while the profile is off is fine.
+      FRESHCRAB_DOMAIN: ${FRESHCRAB_DOMAIN:-}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro,z
+      - caddy-data:/data
+      - caddy-config:/config
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    # Only the UI is reachable from here; the daemon API is on
+    # the `freshcrab` network, which caddy never joins.
+    networks: [dashboard]
+    depends_on:
+      freshcrab-ui:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, wget, -q, -O, /dev/null, http://127.0.0.1:2019/config/]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+
+networks:
+  # Daemon + UI.
+  freshcrab:
+    driver: bridge
+  # UI + caddy.
+  dashboard:
+    driver: bridge
+  # Bugwarden alone; its MCP clients join freshcrab_bugwarden.
+  bugwarden:
+    driver: bridge
+  # Ruprogress-mcp alone; its MCP clients join
+  # freshcrab_ruprogress.
+  ruprogress:
+    driver: bridge
+
+volumes:
+  freshcrab-state:
+  freshcrab-queue:
+  freshcrab-memory:
+  freshcrab-toolstate:
+  bugwarden-audit:
+  ruprogress-attachments:
+  caddy-data:
+  caddy-config:
+
+# Secret files live beside this file under ./secrets/ (mode 0600,
+# git-ignored). Create every file the enabled profiles name
+# before the first start, with the ownership and SELinux label
+# README.md specifies per service uid; a secret a disabled
+# profile names is not read.
+secrets:
+  obs_password:
+    file: ./secrets/obs_password.txt
+  # obs_apikey:
+  #   file: ./secrets/obs_apikey.txt
+  gitea_token:
+    file: ./secrets/gitea_token.txt
+  api_token:
+    file: ./secrets/api_token.txt
+  ui_password_hash:
+    file: ./secrets/ui_password_hash.txt
+  bugzilla_api_key:
+    file: ./secrets/bugzilla_api_key.txt
+  redmine_api_key:
+    file: ./secrets/redmine_api_key.txt
