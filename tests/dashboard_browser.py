@@ -153,6 +153,10 @@ def check(browser, fixtures):
     del missing["rows"][0]["instance"]
     wrong_type = fixture("start")
     wrong_type["rows"][0]["lock_holder"] = 42
+    nested = fixture("start")
+    nested["poll"]["last_success"]["items"] = -1
+    unknown_outcome = fixture("start")
+    unknown_outcome["poll"]["latest"]["outcome"] = "bogus"
     for bad in [
         "fail",
         {"rows": []},
@@ -162,7 +166,8 @@ def check(browser, fixtures):
         dict(start, page=0),
         dict(start, snapshot_at=-1),
         dict(start, cycle=dict(start["cycle"], started_at="bad")),
-        dict(start, poll=dict(start["poll"], items=-1)),
+        nested,
+        unknown_outcome,
     ]:
         tick(bad)
         assert "Retrying" in status.inner_text()
@@ -438,6 +443,8 @@ def check_tabs(browser, fixtures):
             for hook in ("cycle", "cycle-state", "poll-state"):
                 assert page.locator(f'[id="{hook}"]').count() == 1
             poll = page.locator("#cycle > #poll-state > p")
+            assert poll.count() == 1
+            assert "Last poll: 17 items from 1 forge" in poll.inner_text()
             dispatch = page.locator("#cycle > #poll-state ~ *")
             original = dispatch.all_text_contents()
             assert len(original) >= 2 and "Last cycle dispatch" in original[0]
@@ -482,6 +489,49 @@ def check_tabs(browser, fixtures):
             assert unknown.locator("time").text_content() == "badTZ"
             assert item.locator("time").get_attribute("datetime").endswith("Z")
             data["rows"].reverse()
+        if tab == "cycle":
+            # A successful refresh, then failed and skipped polls:
+            # the retained counters stay, labelled with the
+            # success's own time. Absent last_success renders the
+            # outcome alone, and a later success restores counters.
+            retained = json.loads(json.dumps(data["poll"]))
+            assert retained["latest"]["outcome"] == "succeeded"
+            assert "Last poll: 17 items from 1 forge" in poll.inner_text()
+            for outcome, reason in (
+                ("failed", "forge poll failed"),
+                ("skipped", "kill switch on"),
+            ):
+                data["poll"] = {
+                    "latest": {
+                        "outcome": outcome,
+                        "at": retained["last_success"]["at"] + 900,
+                        "reason": reason,
+                    },
+                    "last_success": retained["last_success"],
+                }
+                advance()
+                text = poll.inner_text()
+                assert f"Latest poll {outcome}" in text, text
+                assert reason in text, text
+                assert "Last successful poll at" in text, text
+                assert "17 items from 1 forge" in text, text
+                assert "Retrying" not in page.locator("#refresh-status").inner_text()
+            data["poll"] = {
+                "latest": {
+                    "outcome": "failed",
+                    "at": retained["last_success"]["at"] + 1800,
+                    "reason": "forge poll failed",
+                },
+                "last_success": None,
+            }
+            advance()
+            text = poll.inner_text()
+            assert "Latest poll failed" in text, text
+            assert "No successful poll recorded yet." in text, text
+            assert "17 items" not in text, text
+            data["poll"] = retained
+            advance()
+            assert "Last poll: 17 items from 1 forge" in poll.inner_text()
         page.close()
 
 

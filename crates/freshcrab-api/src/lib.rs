@@ -307,12 +307,34 @@ mod tests {
         });
         let json = serde_json::to_value(&poll).expect("serialize");
         assert!(json.get("down").is_none());
+        // Nested too: the retained counters carry no down set.
+        assert!(json["last_success"].get("down").is_none());
         assert_eq!(json["latest"]["outcome"], "failed");
         assert_eq!(json["latest"]["at"], 1_700_000_600);
         assert_eq!(json["last_success"]["at"], 1_700_000_000);
         assert_eq!(json["last_success"]["items"], 1);
         let back: PollState = serde_json::from_value(json).expect("deserialize");
         assert_eq!(back, poll);
+    }
+
+    #[test]
+    fn poll_state_skipped_without_success_and_unknown_outcome() {
+        // A skipped attempt before any success: no retained
+        // counters, the reason carried as-is.
+        let poll = PollState::from_attempt(PollAttempt::Skipped {
+            at: 1_700_000_000,
+            reason: "kill switch on",
+        });
+        let json = serde_json::to_value(&poll).expect("serialize");
+        assert_eq!(json["latest"]["outcome"], "skipped");
+        assert_eq!(json["latest"]["reason"], "kill switch on");
+        assert!(json["last_success"].is_null());
+        assert_eq!(round_trip(&poll), poll);
+        // An unknown outcome is refused, never read as skipped:
+        // the shared wire type is exhaustive on deserialize.
+        let mut bogus = json.clone();
+        bogus["latest"]["outcome"] = serde_json::json!("bogus");
+        assert!(serde_json::from_value::<PollState>(bogus).is_err());
     }
 
     #[test]
