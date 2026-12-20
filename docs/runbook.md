@@ -264,7 +264,10 @@ override, [updater scope](#change-updater-scope) and human decisions (`POST /api
 CLI), authorized by dashboard sign-in when a password is
 configured, loopback included, or by a loopback peer when
 none is (the daemon token itself stays server-side);
-updater scope stays loopback-peer-only at both hops. In dry-run
+updater scope stays loopback-peer-only at both hops. The
+item page carries the priority form for updater entries and
+review records alike, posting to `POST /api/priority` with
+the session CSRF header like the decision forms. In dry-run
 the decisions validate and report would-do instead of
 writing. Escalated items carry an interactive-review form
 on their item page — the escalation reason and time, the
