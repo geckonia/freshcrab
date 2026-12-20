@@ -20,7 +20,8 @@ use crate::atomic::{
 };
 use crate::config::{AgentBackend, AgentSettings};
 use crate::dry_run::DryRun;
-use crate::live_executor::{MAX_COMPLETION_FILE_BYTES, WorkdirReadError, read_workdir_file};
+pub use crate::live_executor::WorkdirReadError;
+use crate::live_executor::{MAX_COMPLETION_FILE_BYTES, read_workdir_file};
 use crate::obs_gateway::ObsGateway;
 use crate::queue::{
     HandoffDecision, HandoffProgress, HandoffRecord, Queue, SpawnRecord, UpdateKind, now_unix,

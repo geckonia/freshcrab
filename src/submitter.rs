@@ -247,6 +247,7 @@ impl SubmitterReport {
 /// and so does a failed queue save: either way the caller fails
 /// loudly (non-zero exit) instead of folding a partial report
 /// into an Ok.
+#[cfg(test)]
 pub fn run_submitter(
     queue: &mut Queue,
     gateway: &dyn ObsGateway,

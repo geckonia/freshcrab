@@ -16,7 +16,7 @@
 
 pub mod api;
 pub mod api_dto;
-pub mod atomic;
+pub(crate) mod atomic;
 pub mod cleanup;
 pub mod cli;
 pub mod collectors;
@@ -32,7 +32,7 @@ pub mod feed;
 pub mod filing_diff;
 pub mod forward;
 pub mod forward_check;
-pub mod gates;
+pub(crate) mod gates;
 pub mod handover;
 pub mod http;
 pub mod hygiene;
@@ -47,10 +47,10 @@ mod outcomes;
 pub mod pipeline;
 pub mod queue;
 pub mod review_queue;
-pub mod scope;
+pub(crate) mod scope;
 pub mod sources;
 pub mod status;
-pub mod submitter;
+pub(crate) mod submitter;
 pub mod target;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;

@@ -82,6 +82,7 @@ pub fn repository_carries_no_evidence(code: &str) -> bool {
 /// Whether repo/arch of a build in `project` counts under the default
 /// scope: a Tumbleweed/Factory or Leap 16 repo on x86_64 or aarch64.
 /// See [`Scope::judged`] for the widened form.
+#[cfg(test)]
 pub fn judged(project: &str, repo: &str, arch: &str) -> bool {
     Scope::default().judged(project, repo, arch)
 }
@@ -116,11 +117,13 @@ impl Default for Scope {
 
 impl Scope {
     /// The default scope: Leap on, no widening.
+    #[cfg(test)]
     pub fn new() -> Self {
         Self::default()
     }
 
     /// Set whether the Leap 16 arm counts.
+    #[cfg(test)]
     pub fn with_leap(mut self, leap: bool) -> Self {
         self.leap = leap;
         self
@@ -128,6 +131,7 @@ impl Scope {
 
     /// Add an extra repo pattern, matched by search against the repo
     /// name. Fails on an invalid pattern.
+    #[cfg(test)]
     pub fn with_extra_repos(mut self, pattern: &str) -> Result<Self, regex::Error> {
         self.extra_repos = Some(Regex::new(pattern)?);
         Ok(self)
@@ -135,6 +139,7 @@ impl Scope {
 
     /// Add an extra arch pattern, matched by search against the arch
     /// name. Fails on an invalid pattern.
+    #[cfg(test)]
     pub fn with_extra_arches(mut self, pattern: &str) -> Result<Self, regex::Error> {
         self.extra_arches = Some(Regex::new(pattern)?);
         Ok(self)

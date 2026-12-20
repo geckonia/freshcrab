@@ -58,7 +58,8 @@ use crate::dry_run::DryRun;
 use crate::gates::{
     CheckOutcome, GateCheck, GateRecord, GateVerdict, evaluate_gate, validate_changelog_snapshots,
 };
-use crate::live_executor::{CompletionFile, VERDICT_FILE, WorkdirReadError, read_workdir_file};
+pub use crate::live_executor::CompletionFile;
+use crate::live_executor::{VERDICT_FILE, WorkdirReadError, read_workdir_file};
 use crate::metrics::{Metrics, STAGE_SPAWN};
 use crate::obs_gateway::{ObsGateway, is_missing_gitea_arm};
 use crate::queue::{
