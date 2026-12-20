@@ -145,9 +145,9 @@ daemon. Both bind loopback by default, so a published port
 cannot reach either: the forward lands on the container's own
 address, where nothing listens. Run both containers on the host
 network instead, and the dashboard is at `http://127.0.0.1:8080`
-on the host, host-local only. The UI container needs no secrets,
-no config, and no volumes — forge credentials stay in the daemon
-container alone:
+on the host, host-local only. On loopback the UI container needs
+no secrets, no config, and no volumes — forge credentials stay in
+the daemon container alone:
 
 ```sh
 podman run --rm --network host -v "$PWD/config.yaml:/app/config.yaml:ro" freshcrab
@@ -157,45 +157,85 @@ podman run --rm --network host --entrypoint freshcrab-ui freshcrab \
 
 On a bridge network instead, set `api_bind: 0.0.0.0` in the
 daemon config, run the UI with `--bind 0.0.0.0` and a
-`--daemon-url` naming the daemon container, and publish only the
-dashboard port (`-p 127.0.0.1:8080:8080`). On a bridge
-neither mutation hop sees loopback (the browser arrives via
-the bridge gateway, the UI via its container address), so
-mutations there need the daemon's bearer token: set
-`FRESHCRAB_API_TOKEN` (32-512 ASCII printable characters, no whitespace) or
-`FRESHCRAB_API_TOKEN_FILE` (a file whose trimmed contents are
-the token) in the daemon's environment — never in the UI
-container, which holds no credential and only forwards the
-browser's `Authorization: Bearer <token>` header on mutation
-requests for the daemon to validate. A presented token must
-validate even when the UI reaches the daemon over loopback:
-a wrong token is refused, and with no token configured any
-presented token is refused. Upgrade the daemon before the
-UI: a presented token is forwarded only when the daemon
-advertises token validation, so a new UI against an older
-daemon refuses presented-token mutations at the edge instead
-of letting the older daemon trust the loopback hop. Without
-a configured token that
-deployment is read-only and priority/decide/review-decide
-answer 403 off loopback.
-`POST /api/update-check` stays loopback-only either way.
-Reads are unauthenticated: publish the dashboard port on
-loopback or a trusted network only. Daemon down, the UI
+`--daemon-url` naming the daemon container, and publish only
+the dashboard port (`-p 127.0.0.1:8080:8080`). A
+non-loopback dashboard bind requires a UI password and
+refuses to start without one: generate an argon2id hash with
+`printf %s "$PASSWORD" | freshcrab-ui --hash-password`
+(pipe the password in, never pass it on a command line) and
+set `FRESHCRAB_UI_PASSWORD_HASH` (or
+`FRESHCRAB_UI_PASSWORD_HASH_FILE`, a file whose trimmed
+contents are the hash) in the UI environment;
+`FRESHCRAB_UI_USER` overrides the default username
+`freshcrab`. The browser signs in at `/login` (form, or HTTP
+Basic exchanged at `/login` / `/login/basic`) for a session
+cookie (HttpOnly, SameSite=Strict, 12 hours; `Secure` when
+the request carries `X-Forwarded-Proto: https`); per-request
+Basic also works for scripts. On guarded routes a live
+session takes precedence over any `Authorization`
+header riding along (cached browser Basic may be
+stale): the header is ignored while the session lives
+and the session CSRF rules still decide mutations. The
+sign-in POSTs are the exception: they verify the
+credential they present (form password or Basic
+exchange) even beside a live session, rotating it. The
+sign-in form itself expires after 30 minutes (a UI restart invalidates it
+too); submitting a stale form says the form has expired,
+with a fresh form to retry from, rather than reporting
+invalid credentials. Login failures are rate-limited per
+peer (5 in 15 minutes, locking 1 minute and doubling to
+an hour) and globally (100 in 15 minutes, locking
+5 minutes and doubling to an hour), checked before the
+password: while a bucket is locked even a correct
+sign-in answers `429` with `Retry-After`, so a
+distributed guessing burst can lock correct sign-ins out
+from every peer until the global lock expires — live
+sessions keep working, and a successful sign-in clears
+only that peer's bucket, never the global one. With a
+password configured every route but `/login` requires
+sign-in from any peer, loopback included, so a same-host
+reverse proxy cannot bypass it — terminate TLS in that
+proxy and have it set (overwrite) `X-Forwarded-Proto`, or
+the password and session cookie cross the network in clear.
+On loopback with no password configured the dashboard is
+unchanged: no sign-in, loopback-peer rules as before.
+
+On a bridge neither mutation hop sees loopback (the browser
+arrives via the bridge gateway, the UI via its container
+address), so mutations there also need the daemon bearer
+token: set `FRESHCRAB_API_TOKEN` (32-512 ASCII printable
+characters, no whitespace) or `FRESHCRAB_API_TOKEN_FILE` (a
+file whose trimmed contents are the token) in BOTH the
+daemon and the UI environment. The UI holds it server-side
+and forwards it only on signed-in priority/decide/
+review-decide mutations; it is never sent to the browser,
+and a browser-presented bearer token is refused on
+guarded routes (ignored only beside a live session
+there, which already authorizes the request), and
+never forwarded. A token
+set in the UI but not the daemon (or an older daemon
+that does not advertise token validation)
+fails mutations closed at the UI edge. Without a token that
+deployment's mutations answer 403 unless the daemon sees
+the UI as a loopback peer. `POST /api/update-check`,
+worker-control cancel/retry and scope stay loopback-peer-
+only at both hops, signed in or not. Daemon down, the UI
 serves its last snapshot under a stale banner (or a 503
-unreachable page when it never fetched one) and proxied `/api/*`
-answers 503 JSON. `ui_bind`/`ui_port` in an existing daemon
-config are accepted and ignored for one release, with one
-startup warning naming them — remove them; the dashboard
-bind is the UI's `--bind`/`--port` now. A bind failure on
-`api_port` is fatal to the daemon when the API is enabled.
+unreachable page when it never fetched one) and proxied
+`/api/*` answers 503 JSON. `ui_bind`/`ui_port` in an
+existing daemon config are accepted and ignored for one
+release, with one startup warning naming them — remove
+them; the dashboard bind is the UI's `--bind`/`--port` now.
+A bind failure on `api_port` is fatal to the daemon when
+the API is enabled.
 
 The dashboard is a read-first view of the queue
 (docs/architecture.md); the writes it offers are the priority
 override, [updater scope](#change-updater-scope) and human decisions (`POST /api/decide` and `POST
 /api/review-decide`, the same decisions as the `freshcrab decide`
-CLI), authorized by a loopback peer or the daemon bearer
-token at both hops; updater scope stays loopback-only at
-both hops and a bearer token does not open it. In dry-run
+CLI), authorized by a loopback peer or a signed-in dashboard
+session (the daemon token itself stays server-side);
+updater scope stays loopback-peer-only at both hops. In dry-run
 the decisions validate and report would-do instead of
 writing. Escalated items carry an interactive-review form
 on their item page — the escalation reason and time, the
@@ -1711,13 +1751,17 @@ review-queue landing, the escalation, the cooldown expiry, and
 the hotfix arrival. Without either URL the run sends no
 notifications.
 
-The API mutation token is a daemon credential like the
-others: `FRESHCRAB_API_TOKEN` or `FRESHCRAB_API_TOKEN_FILE`
-in the daemon environment only (see the bridge deployment
-above). A malformed token refuses daemon startup; the token
-is never configured or stored in the UI process (it only
-forwards the browser header transiently), and never reaches
-worker containers, responses, or logs. Unset means mutations are loopback-only.
+The API mutation token is a credential like the others:
+`FRESHCRAB_API_TOKEN` or `FRESHCRAB_API_TOKEN_FILE` in the
+daemon environment, and in the UI environment too when the
+dashboard must mutate across a bridge network (see above).
+A malformed token refuses startup in either process; the
+token never reaches the browser, worker containers,
+responses, or logs. Unset means mutations rely on a
+loopback peer at the daemon. The UI password hash
+(`FRESHCRAB_UI_PASSWORD_HASH[_FILE]`, argon2id PHC) is a UI
+credential only; the plaintext password is never configured
+anywhere.
 
 ## Run the tests
 
