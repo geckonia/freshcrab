@@ -1025,7 +1025,10 @@ impl UiServer {
             // issuance) or forged. Say so, with a fresh form
             // to retry from, instead of blaming the password;
             // the password is not checked either way.
-            eprintln!("freshcrab-ui: refused login (CSRF token mismatch)");
+            eprintln!(
+                "{}",
+                auth::auth_audit_line(remote, "login refused (CSRF token mismatch)")
+            );
             return self
                 .login_form(
                     &next,
@@ -1062,11 +1065,17 @@ impl UiServer {
             auth.invalidate_session(&old);
         }
         match auth.create_session(remote, now) {
-            Ok((session_id, _csrf)) => RawResponse::redirect(next)
-                .with_header("Set-Cookie", auth::session_cookie(&session_id, secure))
-                .with_header("Set-Cookie", auth::clear_login_csrf_cookie(secure)),
+            Ok((session_id, _csrf)) => {
+                eprintln!("{}", auth::auth_audit_line(remote, "login success"));
+                RawResponse::redirect(next)
+                    .with_header("Set-Cookie", auth::session_cookie(&session_id, secure))
+                    .with_header("Set-Cookie", auth::clear_login_csrf_cookie(secure))
+            }
             Err(e) => {
-                eprintln!("freshcrab-ui: cannot create session: {e}");
+                eprintln!(
+                    "{}: {e}",
+                    auth::auth_audit_line(remote, "login success, session refused")
+                );
                 RawResponse::from_response(&Response::service_unavailable(
                     false,
                     "cannot create session",
@@ -1169,6 +1178,7 @@ impl UiServer {
                 for session_id in &session_ids {
                     auth.invalidate_session(session_id);
                 }
+                eprintln!("{}", auth::auth_audit_line(remote, "logout"));
                 return RawResponse::redirect("/login")
                     .with_header("Set-Cookie", auth::clear_session_cookie(secure));
             }
@@ -1197,6 +1207,7 @@ impl UiServer {
                     for session_id in &session_ids {
                         auth.invalidate_session(session_id);
                     }
+                    eprintln!("{}", auth::auth_audit_line(remote, "logout"));
                     RawResponse::redirect("/login")
                         .with_header("Set-Cookie", auth::clear_session_cookie(secure))
                 }
