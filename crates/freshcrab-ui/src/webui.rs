@@ -1564,9 +1564,12 @@ fn review_decision_html(
     }
     out.push_str("<form method=\"post\" data-decide=\"/api/review-decide\">\n");
     out.push_str(&format!(
-        "<input type=\"hidden\" name=\"instance\" value=\"{}\">\n<input type=\"hidden\" name=\"reference\" value=\"{}\">\n",
+        "<input type=\"hidden\" name=\"instance\" value=\"{}\">\n<input type=\"hidden\" name=\"reference\" value=\"{}\">\n<input type=\"hidden\" name=\"fingerprint_hash\" value=\"{}\">\n",
         escape_html(&record.instance),
         escape_html(&record.reference),
+        escape_html(
+            &freshcrab::api::review_decision_binding_hash(record).unwrap_or_default()
+        ),
     ));
     out.push_str("<fieldset><legend>Decision</legend>\n");
     for (value, label) in [

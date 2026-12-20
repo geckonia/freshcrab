@@ -819,6 +819,18 @@ impl UiServer {
             } else {
                 mutation_edge_authorized(remote, request.authorization.as_deref())
             };
+            // A presented credential on a loopback-only route
+            // fails closed at this edge too, matching the
+            // daemon handlers: stripping it and succeeding
+            // would launder any presented value through the
+            // loopback hop.
+            if loopback_only && request.authorization.is_some() {
+                eprintln!(
+                    "freshcrab-ui: refused mutation {} from {remote_str} (credential presented on a loopback-only route)",
+                    sanitize_for_log(&request.path)
+                );
+                return RawResponse::from_response(&Response::forbidden(true));
+            }
             if !edge_authorized {
                 eprintln!(
                     "freshcrab-ui: refused mutation {} from {remote_str} (mutation not authorized)",

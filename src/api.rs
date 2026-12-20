@@ -1665,23 +1665,27 @@ impl MutationAuth {
 pub fn bearer_token(authorization: Option<&str>) -> Option<&str> {
     let value = authorization?;
     let (scheme, token) = value.split_once(' ')?;
-    if !scheme.eq_ignore_ascii_case("bearer")
-        || token.is_empty()
-        || token.chars().count() > 512
-        || token.chars().any(|c| c.is_whitespace() || c.is_control())
-    {
+    if !scheme.eq_ignore_ascii_case("bearer") || !token_shape(token, 512) {
         return None;
     }
     Some(token)
 }
 
-/// Whether a configured mutation token is acceptable: at least
-/// 32 characters, no whitespace or control characters. A weak
-/// or malformed configured token fails startup, never silently
+/// The one token shape: ASCII printable, no whitespace. A
+/// browser header value is a ByteString, so a non-ASCII token
+/// the daemon accepted could never be presented through the
+/// interactive-review form; the charset refuses it at startup
+/// instead of trapping the deployment.
+fn token_shape(token: &str, max: usize) -> bool {
+    !token.is_empty() && token.len() <= max && token.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
+/// Whether a configured mutation token is acceptable: 32-512
+/// ASCII printable characters, no whitespace. A weak or
+/// malformed configured token fails startup, never silently
 /// authorizes.
 pub fn valid_mutation_token(token: &str) -> bool {
-    (32..=512).contains(&token.chars().count())
-        && !token.chars().any(|c| c.is_whitespace() || c.is_control())
+    token.len() >= 32 && token_shape(token, 512)
 }
 
 /// The mutation token from the environment:
@@ -1724,7 +1728,10 @@ fn mutation_token_from(direct: Option<&str>, file: Option<&str>) -> Result<Optio
     };
     match token {
         Some(token) if valid_mutation_token(&token) => Ok(Some(token)),
-        Some(_) => Err("mutation token must be 32-512 characters with no whitespace".to_string()),
+        Some(_) => Err(
+            "mutation token must be 32-512 ASCII printable characters with no whitespace"
+                .to_string(),
+        ),
         None => Ok(None),
     }
 }
@@ -2020,6 +2027,56 @@ fn decision_binding_matches(presented: &str, entry: &QueueEntry) -> bool {
         == 0
 }
 
+/// The SHA-256 hex digest binding an interactive-review
+/// decision to one escalated review record's displayed
+/// question: identity, title, author, escalation reason,
+/// question, fingerprint and time. `None` when the record is
+/// not escalated — no decision actions bind. A stale page
+/// whose record re-escalated with a changed reason, or moved
+/// out of escalated, resolves to no binding and refuses as a
+/// stale question instead of terminalizing the new state.
+pub fn review_decision_binding_hash(record: &ReviewRecord) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    if record.status != "escalated" {
+        return None;
+    }
+    let identity = serde_json::json!([
+        record.instance,
+        record.reference,
+        record.instance_url,
+        record.title,
+        record.author,
+        record.status,
+        record.escalation_reason,
+        record.escalation_question,
+        record.escalation_fingerprint,
+        record.escalated_at,
+    ]);
+    Some(
+        Sha256::digest(identity.to_string().as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+    )
+}
+
+/// Whether a presented binding hash binds this record's
+/// displayed question: digest comparison, so a wrong hash
+/// leaks no prefix timing.
+fn review_decision_binding_matches(presented: &str, record: &ReviewRecord) -> bool {
+    use sha2::{Digest, Sha256};
+    let Some(expected_hash) = review_decision_binding_hash(record) else {
+        return false;
+    };
+    let presented = Sha256::digest(presented.as_bytes());
+    let expected = Sha256::digest(expected_hash.as_bytes());
+    presented
+        .iter()
+        .zip(expected.iter())
+        .fold(0u8, |diff, (a, b)| diff | (a ^ b))
+        == 0
+}
+
 /// The one binding a decide body carries: exactly one, by
 /// construction from parsing through resolution. The hash form
 /// resolves to the raw fingerprint under the queue lock; the
@@ -2114,12 +2171,14 @@ fn parse_decide_body(body: &[u8]) -> Option<DecideBody> {
 }
 
 /// The decisions interface (§2.11): `POST /api/decide
-/// {package, fingerprint, decision, decided_by,
-/// review_event_id?, snapshot_hash?}` records a human decision
-/// through the exact CLI `decide` sequence — the same
-/// `HandoffDecision`, the same graduation branch
-/// (`record_graduation_decision`) and handoff branch
-/// (`record_handoff_decision`) on the daemon's live queue, the
+/// {package, instance?, fingerprint | fingerprint_hash,
+/// decision, decided_by, review_event_id?, snapshot_hash?}`
+/// records a human decision through the exact CLI `decide`
+/// sequence — the same `HandoffDecision`, the same graduation
+/// branch (`record_graduation_decision_for`, raw-fingerprint
+/// binding only) and handoff branch
+/// (`record_handoff_decision_outcome_for`) on the daemon's
+/// live queue, the
 /// same save after a successful act — no new decision kinds, no
 /// second path. A successful save refreshes the published
 /// snapshot, so the next GET reads the decision back instead of
@@ -2257,7 +2316,12 @@ fn handle_decide(
     // branch — including the forward fallback inside the
     // recorder and the approved-entry / approved-forward reads
     // for the report.
-    let outcome = if fingerprint == testing_graduation_fingerprint_for(&body.package) {
+    // Route by binding kind, never by the resolved string: a
+    // hash-bound decide answers the viewed handoff even when
+    // its step and unknown spell the graduation fingerprint.
+    let hash_bound = matches!(body.binding, DecideBinding::FingerprintHash(_));
+    let outcome = if !hash_bound && fingerprint == testing_graduation_fingerprint_for(&body.package)
+    {
         match locked.record_graduation_decision_for(
             &body.package,
             body.instance.as_deref(),
@@ -2288,31 +2352,17 @@ fn handle_decide(
             }
         }
     } else {
-        match locked.record_handoff_decision_for(
+        match locked.record_handoff_decision_outcome_for(
             &body.package,
             body.instance.as_deref(),
             record,
             &dry_run,
         ) {
-            Ok(unparked) => {
+            Ok(outcome) => {
                 if dry_run.enabled() {
                     "would-record"
-                } else if unparked {
-                    "unparked"
-                } else if locked
-                    .find_decided(&body.package, body.instance.as_deref())
-                    .is_some_and(|entry| entry.testing_review_approved())
-                {
-                    "testing-review-approved"
-                } else if locked.reviews().iter().any(|record| {
-                    record.status != "terminal"
-                        && record.matches_instance_selector(body.instance.as_deref())
-                        && record.testing_review_approved()
-                        && record.answers_forward_decision(&body.package, &fingerprint)
-                }) {
-                    "forward-approved"
                 } else {
-                    "recorded"
+                    outcome.label()
                 }
             }
             Err(e) => {
@@ -2381,21 +2431,29 @@ fn handle_decide(
 }
 
 /// Parse the review-decide body: `{"instance", "reference",
-/// "decision"}` with all three present non-empty strings.
-/// Anything else — malformed JSON, missing or mistyped fields —
-/// is a 400, never a guess.
-fn parse_review_decide_body(body: &[u8]) -> Option<(String, String, String)> {
+/// "decision", "fingerprint_hash"?}` with the first three
+/// present non-empty strings. The hash is the
+/// interactive-review binding; absent keeps the CLI-shaped
+/// direct decide. Anything else — malformed JSON, missing or
+/// mistyped fields — is a 400, never a guess.
+fn parse_review_decide_body(body: &[u8]) -> Option<(String, String, String, Option<String>)> {
     let value: serde_json::Value = serde_json::from_slice(body).ok()?;
     let object = value.as_object()?;
+    let hash = match object.get("fingerprint_hash") {
+        None => None,
+        Some(_) => Some(required_body_field(object, "fingerprint_hash")?),
+    };
     Some((
         required_body_field(object, "instance")?,
         required_body_field(object, "reference")?,
         required_body_field(object, "decision")?,
+        hash,
     ))
 }
 
 /// The decisions interface (§2.11) for review records: `POST
-/// /api/review-decide {instance, reference, decision}` records
+/// /api/review-decide {instance, reference, decision,
+/// fingerprint_hash?}` records
 /// a human decision through the exact `--review-decide`
 /// sequence — the same `ReviewQueue::record_human_decision` the
 /// CLI uses, the same save after a successful record, and the
@@ -2438,7 +2496,9 @@ fn handle_review_decide(
         );
         return Response::unsupported_media_type(true);
     }
-    let Some((instance, reference, decision)) = parse_review_decide_body(&request.body) else {
+    let Some((instance, reference, decision, binding_hash)) =
+        parse_review_decide_body(&request.body)
+    else {
         return Response::bad_request(true);
     };
     let dry_run = DryRun::new(effective_dry_run(dry_run_override, config.dry_run));
@@ -2455,6 +2515,20 @@ fn handle_review_decide(
         Ok(locked) => locked,
         Err(response) => return response,
     };
+    // A hash-bound review decide resolves against the current
+    // record under the lock, like the updater form: the digest
+    // must bind the exact escalation the reviewer saw, so a
+    // stale page (record gone, no longer escalated, or
+    // re-escalated with a changed reason) is a 400 stale
+    // decision, never a terminal decision on a new question.
+    if let Some(hash) = &binding_hash {
+        let binds = locked
+            .find_review(&instance, &reference)
+            .is_some_and(|record| review_decision_binding_matches(hash, record));
+        if !binds {
+            return Response::stale_decision(true);
+        }
+    }
     if dry_run.enabled() {
         // Validate without mutating (see the doc comment): the
         // decision vocabulary is the recorder's, and the record
@@ -7108,7 +7182,23 @@ mod tests {
         let path = dir.path().join("queue.json");
         let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
         queue.reviews_mut().push(held_forward_record());
+        // An entry for the same package already carries a
+        // recorded testing approval: the outcome must name the
+        // forward this decide recorded on, not that post-state.
+        let mut entry = test_entry("foo", UpdateKind::Routine);
+        entry.testing = true;
+        entry.pending_filing = Some(test_filing());
+        let entry_fingerprint = entry.testing_review_fingerprint().unwrap();
+        entry.handoff_decision = Some(HandoffDecision::new(
+            &entry_fingerprint,
+            "approve",
+            "tom",
+            None,
+            None,
+        ));
+        assert!(entry.testing_review_approved());
         let dry_run = DryRun::new(false);
+        queue.add(entry, DedupChecks::none(), &dry_run).unwrap();
         queue.save(&dry_run).unwrap();
         let queue = Mutex::new(queue);
         let fingerprint = {
@@ -7375,6 +7465,95 @@ mod tests {
         assert_eq!(body["recorded"], false);
         let locked = lock_queue(&queue);
         assert!(!locked.find("grad-pkg").unwrap().testing_graduated);
+    }
+
+    #[test]
+    fn review_decide_by_hash_rejects_a_replaced_question() {
+        let (queue, _dir, _path) = decide_test_queue();
+        let viewed_hash = {
+            let mut locked = queue.lock().unwrap();
+            let record = locked.find_review_mut("default", "obs:9").unwrap();
+            record.status = "escalated".to_string();
+            record.escalation_reason = Some("first reason".to_string());
+            record.escalated_at = Some("100".to_string());
+            record.escalation_fingerprint = Some("fp-1".to_string());
+            review_decision_binding_hash(record).unwrap()
+        };
+        // The record re-escalates with a changed reason before
+        // the viewed form submits.
+        {
+            let mut locked = queue.lock().unwrap();
+            let record = locked.find_review_mut("default", "obs:9").unwrap();
+            record.escalation_reason = Some("a different reason".to_string());
+            record.escalated_at = Some("200".to_string());
+            record.escalation_fingerprint = Some("fp-2".to_string());
+        }
+        let body = format!(
+            r#"{{"instance":"default","reference":"obs:9","decision":"approved","fingerprint_hash":"{viewed_hash}"}}"#
+        );
+        let response = route_decide_test(
+            &post_decide("/api/review-decide", &body),
+            &queue,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 400, "{}", response.body);
+        let parsed: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(parsed["error"], "stale decision");
+        let locked = queue.lock().unwrap();
+        let record = locked.find_review("default", "obs:9").unwrap();
+        assert_eq!(record.status, "escalated");
+        assert!(record.human_decision.is_none());
+    }
+
+    #[test]
+    fn decide_by_hash_never_routes_to_graduation() {
+        // An escalated handoff whose step and unknown spell the
+        // graduation fingerprint: the hash form answers the
+        // viewed handoff, never the graduation question.
+        let (queue, _dir, _path) = decide_test_queue();
+        let hash = {
+            let mut locked = queue.lock().unwrap();
+            let mut entry = test_entry("collide-pkg", UpdateKind::Routine);
+            entry.instance = "grad".to_string();
+            entry.status = "escalated".to_string();
+            entry.testing = true;
+            entry.testing_graduation_streak = 9;
+            entry.handoff = Some(HandoffRecord::new(
+                HandoffKind::Human,
+                "testing-graduation",
+                HandoffProgress::default(),
+                vec![],
+                "collide-pkg",
+                "",
+                1,
+                "worker-1",
+                None,
+            ));
+            locked
+                .add(entry, DedupChecks::none(), &DryRun::new(false))
+                .unwrap();
+            decision_binding_hash(locked.find_for("collide-pkg", "grad").unwrap()).unwrap()
+        };
+        let body = format!(
+            r#"{{"package":"collide-pkg","instance":"grad","fingerprint_hash":"{hash}","decision":"approve","decided_by":"tom"}}"#
+        );
+        let response = route_decide_test(
+            &post_decide("/api/decide", &body),
+            &queue,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 200, "{}", response.body);
+        let parsed: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(parsed["outcome"], "unparked");
+        let locked = queue.lock().unwrap();
+        let entry = locked.find_for("collide-pkg", "grad").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert!(!entry.testing_graduated);
+        assert!(entry.handoff_decision.is_some());
     }
 
     #[test]
@@ -8980,12 +9159,13 @@ mod tests {
         // Configured-token validation fails closed.
         assert!(valid_mutation_token(token));
         assert!(!valid_mutation_token("short"));
-        // Length counts characters, not bytes: 16 two-byte
-        // characters are 32 bytes but below the minimum, and
-        // 32 of them are a valid token a bearer header carries.
-        assert!(!valid_mutation_token(&"\u{e9}".repeat(16)));
-        assert!(valid_mutation_token(&"\u{e9}".repeat(32)));
-        assert!(bearer_token(Some(&format!("Bearer {}", "\u{e9}".repeat(512)))).is_some());
+        // ASCII printable only: a browser header value is a
+        // ByteString, so a non-ASCII token could never be
+        // presented through the form.
+        assert!(!valid_mutation_token(&"\u{e9}".repeat(32)));
+        assert!(bearer_token(Some(&format!("Bearer {}", "\u{e9}".repeat(32)))).is_none());
+        assert!(valid_mutation_token(&"a".repeat(512)));
+        assert!(!valid_mutation_token(&"a".repeat(513)));
         assert!(!valid_mutation_token("0123456789abcdef 0123456789abcdef"));
         assert_eq!(mutation_token_from(None, None).unwrap(), None);
         assert_eq!(

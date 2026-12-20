@@ -162,7 +162,7 @@ dashboard port (`-p 127.0.0.1:8080:8080`). On a bridge
 neither mutation hop sees loopback (the browser arrives via
 the bridge gateway, the UI via its container address), so
 mutations there need the daemon's bearer token: set
-`FRESHCRAB_API_TOKEN` (32+ characters, no whitespace) or
+`FRESHCRAB_API_TOKEN` (32-512 ASCII printable characters, no whitespace) or
 `FRESHCRAB_API_TOKEN_FILE` (a file whose trimmed contents are
 the token) in the daemon's environment — never in the UI
 container, which holds no credential and only forwards the
