@@ -42,8 +42,9 @@ pub mod jira;
 pub mod redmine;
 pub mod registry;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::hash::Hash;
 use std::str::FromStr;
 
 /// The forges the daemon polls.
@@ -428,6 +429,110 @@ pub struct SourceItem {
     pub check_sha: String,
 }
 
+impl SourceItem {
+    /// An item with the fields every poll carries; the rest
+    /// (instance URL, assignees, asks, head, review/check state)
+    /// start empty — unread, not absent — and the poll that read
+    /// them sets them through the `with_*` builders. One
+    /// construction shape for every source, so a new field's
+    /// default lands here instead of in five restated literals.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        handle: String,
+        forge: ForgeKind,
+        instance: String,
+        title: String,
+        author: String,
+        kind: ItemKind,
+        status: String,
+        target: String,
+    ) -> Self {
+        SourceItem {
+            handle,
+            forge,
+            instance,
+            instance_url: String::new(),
+            title,
+            author,
+            kind,
+            status,
+            target,
+            assignees: Vec::new(),
+            asked_reviewers: Vec::new(),
+            asked_teams: Vec::new(),
+            head: String::new(),
+            review_state: String::new(),
+            reviews: Vec::new(),
+            review_sha: String::new(),
+            check_state: String::new(),
+            checks: Vec::new(),
+            check_sha: String::new(),
+        }
+    }
+
+    /// The forge instance base URL the item was polled from
+    /// (Jira and Redmine carry one; the rest leave it empty).
+    pub(crate) fn with_instance_url(mut self, instance_url: String) -> Self {
+        self.instance_url = instance_url;
+        self
+    }
+
+    /// The logins assigned to the item, when the poll carries them.
+    pub(crate) fn with_assignees(mut self, assignees: Vec<String>) -> Self {
+        self.assignees = assignees;
+        self
+    }
+
+    /// The logins asked to review the item, when the poll
+    /// carries them.
+    pub(crate) fn with_asked_reviewers(mut self, asked_reviewers: Vec<String>) -> Self {
+        self.asked_reviewers = asked_reviewers;
+        self
+    }
+
+    /// The teams asked to review the item, when the poll
+    /// carries them.
+    pub(crate) fn with_asked_teams(mut self, asked_teams: Vec<String>) -> Self {
+        self.asked_teams = asked_teams;
+        self
+    }
+
+    /// The head commit SHA the listing reported.
+    pub(crate) fn with_head(mut self, head: String) -> Self {
+        self.head = head;
+        self
+    }
+
+    /// The collapsed review state read against `review_sha`:
+    /// the three fields move together, so a state never lands
+    /// without the head it was read at.
+    pub(crate) fn with_reviews(
+        mut self,
+        review_state: String,
+        reviews: Vec<SourceReview>,
+        review_sha: String,
+    ) -> Self {
+        self.review_state = review_state;
+        self.reviews = reviews;
+        self.review_sha = review_sha;
+        self
+    }
+
+    /// The collapsed check state read against `check_sha`:
+    /// the three fields move together, like the review state.
+    pub(crate) fn with_checks(
+        mut self,
+        check_state: String,
+        checks: Vec<SourceCheck>,
+        check_sha: String,
+    ) -> Self {
+        self.check_state = check_state;
+        self.checks = checks;
+        self.check_sha = check_sha;
+        self
+    }
+}
+
 /// A poll failure. A down forge is a skip (the registry records it
 /// and keeps polling the other forges); a malformed forge response
 /// is a wrong response carrying only a fixed description — the
@@ -775,6 +880,313 @@ pub struct PollPage {
     /// than the limit asked for, or a listed item cannot be
     /// keyed, so the poll cannot enumerate identities completely.
     pub truncated: bool,
+}
+
+/// The limit/truncation accounting one poll carries: the
+/// effective limit, the foreign count against it, and whether
+/// the list is known incomplete. Every REST poll restated this
+/// trio; the rules are one rule — dedup before counting, a
+/// duplicate or an unkeyable row truncates, exactly the limit
+/// is complete and one past it truncates — so they live here
+/// and each source keeps only its fetch shape and its
+/// scope/assignee/status backstops.
+pub(crate) struct PollLedger {
+    limit: u32,
+    foreign: usize,
+    /// True once the list is known incomplete: more items than
+    /// the limit, a duplicate or unkeyable row, a skipped row,
+    /// or the page cap. A truncated poll never reads complete.
+    pub(crate) truncated: bool,
+}
+
+impl PollLedger {
+    /// A ledger for `scope`: the limit is the scope's
+    /// effective limit, resolved once.
+    pub(crate) fn new(scope: &PollScope) -> Self {
+        PollLedger {
+            limit: scope.effective_limit(),
+            foreign: 0,
+            truncated: false,
+        }
+    }
+
+    /// The fixed page size for a limit-plus-one probe, capped
+    /// at the forge's per-page maximum (`u32::MAX` for a forge
+    /// with no cap): asking for one more than the limit is
+    /// what tells a full window from a truncated one.
+    pub(crate) fn probe_page_size(&self, cap: u32) -> u32 {
+        self.limit.saturating_add(1).min(cap)
+    }
+
+    /// The page size for a poll that asks only for the slots
+    /// still open plus the probe item, capped at the forge's
+    /// per-page maximum: a page past the limit stops the sweep
+    /// instead of fetching rows the poll cannot use.
+    pub(crate) fn remaining_page_size(&self, kept: usize, cap: u32) -> u32 {
+        self.limit
+            .saturating_sub(u32::try_from(kept).unwrap_or(u32::MAX))
+            .saturating_add(1)
+            .min(cap)
+    }
+
+    /// Note an unkeyable row: it cannot be keyed or scoped, so
+    /// the poll cannot enumerate identities completely — it
+    /// reports truncated, and the row is dropped before
+    /// counting, so it never consumes a limit slot a keyable
+    /// row needs. Returns true when the caller must drop the
+    /// row. Checked before the scope filter, so a named scope
+    /// that cannot admit the row still blocks the sweep.
+    pub(crate) fn drop_unkeyable(&mut self, unkeyable: bool) -> bool {
+        if unkeyable {
+            self.truncated = true;
+        }
+        unkeyable
+    }
+
+    /// Note a row the list parser skipped as malformed: the
+    /// incomplete list reports truncated, never complete.
+    pub(crate) fn note_skipped_row(&mut self, skipped: bool) {
+        if skipped {
+            self.truncated = true;
+        }
+    }
+
+    /// Note truncation from a source-specific completeness
+    /// signal (the page cap, a total that moved, a repo that
+    /// cannot be read): the list is a prefix, never complete.
+    pub(crate) fn note_truncated(&mut self) {
+        self.truncated = true;
+    }
+
+    /// Count one kept row against the limit: only foreign rows
+    /// count — the acting user's own items ride along past
+    /// the limit, because the discovery leg drops them before
+    /// its cap. Without an identity every row is foreign
+    /// (see [`is_own_item`]).
+    pub(crate) fn count_row(&mut self, own: bool) {
+        if !own {
+            self.foreign += 1;
+        }
+    }
+
+    /// True when more foreign rows arrived than the limit
+    /// takes: the poll truncates. Exactly the limit is a
+    /// complete list, never a silent truncation.
+    pub(crate) fn foreign_over_limit(&mut self) -> bool {
+        if self.foreign > self.limit as usize {
+            self.truncated = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// True when more kept rows arrived than the limit takes
+    /// (the assignee-only polls, where every kept row counts):
+    /// the poll truncates, like the foreign count above.
+    pub(crate) fn kept_over_limit(&mut self, kept: usize) -> bool {
+        if kept > self.limit as usize {
+            self.truncated = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// True when the kept rows fill the limit exactly: with
+    /// more known to exist, the caller truncates instead of
+    /// fetching a page that cannot add a slot.
+    pub(crate) fn kept_at_limit(&self, kept: usize) -> bool {
+        kept >= self.limit as usize
+    }
+
+    /// Keep the acting user's own rows and the first `limit`
+    /// foreign rows, in list order: the limit bounds foreign
+    /// items only.
+    pub(crate) fn retain_foreign<T>(&self, items: &mut Vec<T>, own: impl Fn(&T) -> bool) {
+        let mut foreign_kept = 0usize;
+        items.retain(|item| {
+            if own(item) {
+                true
+            } else {
+                foreign_kept += 1;
+                foreign_kept <= self.limit as usize
+            }
+        });
+    }
+
+    /// Finish an assignee-only poll: keep the first `limit`
+    /// items (the probe row past it only proved truncation).
+    pub(crate) fn finish_capped(self, mut items: Vec<SourceItem>) -> PollPage {
+        items.truncate(self.limit as usize);
+        PollPage {
+            items,
+            truncated: self.truncated,
+        }
+    }
+
+    /// Finish a foreign-limit poll after [`retain_foreign`]
+    /// (Self::retain_foreign): own items ride along past the
+    /// limit, so nothing truncates here.
+    pub(crate) fn finish(self, items: Vec<SourceItem>) -> PollPage {
+        PollPage {
+            items,
+            truncated: self.truncated,
+        }
+    }
+}
+
+/// What a repeated row means for the poll.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RowVerdict {
+    /// Keep processing the row: it is fresh, or a repeat of a
+    /// copy the filters dropped — a dropped copy never poisons
+    /// a valid later copy.
+    Proceed,
+    /// Drop the row before counting: a copy is already kept,
+    /// so it neither duplicates the item nor consumes a
+    /// limit slot.
+    DropKeptRepeat,
+}
+
+/// The duplicate-row rule one poll carries, keyed by the
+/// forge's row identity: a repeated row (the list shifted
+/// mid-poll) reports truncated — the raw count no longer
+/// proves complete enumeration, and a complete poll would
+/// sweep the rows never seen — and a copy already kept is
+/// dropped before counting. The raw and kept sets are
+/// separate because a copy the scope/assignee/status filters
+/// drop must not poison a valid later copy.
+pub(crate) struct RowDedup<K> {
+    raw: HashSet<K>,
+    kept: HashSet<K>,
+}
+
+impl<K: Eq + Hash> RowDedup<K> {
+    pub(crate) fn new() -> Self {
+        RowDedup {
+            raw: HashSet::new(),
+            kept: HashSet::new(),
+        }
+    }
+
+    /// Observe one raw row before the filters: a repeat
+    /// truncates, and drops only when a copy is already kept.
+    pub(crate) fn observe(&mut self, key: &K, truncated: &mut bool) -> RowVerdict
+    where
+        K: Clone,
+    {
+        if !self.raw.insert(key.clone()) {
+            *truncated = true;
+            if self.kept.contains(key) {
+                return RowVerdict::DropKeptRepeat;
+            }
+        }
+        RowVerdict::Proceed
+    }
+
+    /// Observe one row from a source that keeps every fresh
+    /// row (no filter runs after the dedup): a repeat is
+    /// always a copy already kept, so one set suffices.
+    pub(crate) fn observe_kept_row(&mut self, key: K, truncated: &mut bool) -> RowVerdict {
+        if self.kept.insert(key) {
+            RowVerdict::Proceed
+        } else {
+            *truncated = true;
+            RowVerdict::DropKeptRepeat
+        }
+    }
+
+    /// Observe one raw row within one leg of a multi-leg poll
+    /// (Redmine's assignee legs): a repeat within the leg
+    /// truncates, but never drops by itself — the kept set is
+    /// poll-wide, and a repeat across legs is the legs
+    /// overlapping, not a shifted window.
+    pub(crate) fn observe_raw(&mut self, key: K, truncated: &mut bool) {
+        if !self.raw.insert(key) {
+            *truncated = true;
+        }
+    }
+
+    /// True when a copy of `key` is already kept.
+    pub(crate) fn is_kept(&self, key: &K) -> bool {
+        self.kept.contains(key)
+    }
+
+    /// Mark `key` kept: only rows that pass every filter are
+    /// marked, so a dropped row never poisons a later copy.
+    pub(crate) fn mark_kept(&mut self, key: K) {
+        self.kept.insert(key);
+    }
+}
+
+/// The fair share of a shared page budget across the legs of
+/// one poll (GitHub's repos, Redmine's assignee legs): the
+/// first `budget % legs` legs get one page over the floor,
+/// the rest get the floor, and a leg may spend the unused
+/// share of the legs before it but never the share reserved
+/// for the legs after it — a busy first leg cannot starve
+/// the tail. The shares sum exactly to the budget.
+pub(crate) struct PageShares {
+    base: u32,
+    extra: u32,
+}
+
+impl PageShares {
+    /// Shares of `budget` over `legs` legs. The division runs
+    /// even with zero legs, so the divisor clamps to one.
+    pub(crate) fn new(budget: u32, legs: u32) -> Self {
+        let legs = legs.max(1);
+        PageShares {
+            base: budget / legs,
+            extra: budget % legs,
+        }
+    }
+
+    /// The pages leg `index` (0-based) may still spend: its
+    /// allocation through itself less the pages spent so far.
+    pub(crate) fn allowance(&self, index: u32, spent: u32) -> u32 {
+        let through = index.saturating_add(1);
+        through
+            .saturating_mul(self.base)
+            .saturating_add(through.min(self.extra))
+            .saturating_sub(spent)
+    }
+}
+
+/// The acting identity, read best-effort: a transient failure
+/// polls without an identity (every item counts foreign, and
+/// the discovery leg reads UNKNOWN from the missing identity)
+/// instead of failing the poll. A rejected token fails the
+/// poll here: listing would present the same rejected token
+/// again, and a list that happened to accept it would read as
+/// credentials fine while the identity read keeps rejecting
+/// every cycle.
+pub(crate) fn best_effort_identity(
+    forge: &str,
+    result: Result<String, SourceError>,
+) -> Result<Option<String>, SourceError> {
+    match result {
+        Ok(login) => Ok(Some(login)),
+        Err(error) if matches!(error, SourceError::AuthRejected(_)) => {
+            crate::error::note_auth_rejection(error.to_string());
+            Err(error)
+        }
+        Err(error) => {
+            eprintln!(
+                "{forge}: acting identity read failed ({error}): polling without an identity; own items count against the limit and the discovery leg reads UNKNOWN"
+            );
+            Ok(None)
+        }
+    }
+}
+
+/// True when `author` is the acting user on `forge`, by the
+/// forge's login case rule. Without an identity nothing is
+/// own: every item counts foreign, the limit may truncate,
+/// and the next cycle re-polls — never a silent loss.
+pub(crate) fn is_own_item(forge: ForgeKind, identity: Option<&str>, author: &str) -> bool {
+    identity.is_some_and(|id| forge.logins_equal(id, author))
 }
 
 /// A pollable forge source: poll for new items, describe the forge,
@@ -1167,5 +1579,153 @@ mod tests {
             Some(&Some("tok-ghe".to_string()))
         );
         assert_eq!(tokens.get("other.example.com"), Some(&None));
+    }
+    #[test]
+    fn source_item_new_defaults_the_unread_fields_empty() {
+        let item = SourceItem::new(
+            "jira:example:KEY-1".to_string(),
+            ForgeKind::Jira,
+            "example".to_string(),
+            "title".to_string(),
+            "reporter".to_string(),
+            ItemKind::Bug,
+            "new".to_string(),
+            "KEY".to_string(),
+        )
+        .with_instance_url("https://jira.example".to_string());
+        assert_eq!(item.instance_url, "https://jira.example");
+        assert!(item.assignees.is_empty());
+        assert!(item.asked_reviewers.is_empty());
+        assert!(item.asked_teams.is_empty());
+        assert_eq!(item.head, "");
+        assert_eq!(item.review_state, "");
+        assert!(item.reviews.is_empty());
+        assert_eq!(item.review_sha, "");
+        assert_eq!(item.check_state, "");
+        assert!(item.checks.is_empty());
+        assert_eq!(item.check_sha, "");
+    }
+
+    #[test]
+    fn row_dedup_repeat_truncates_and_drops_only_a_kept_copy() {
+        let mut dedup: RowDedup<u64> = RowDedup::new();
+        let mut truncated = false;
+        // Fresh row, dropped by a filter (never marked kept):
+        // the repeat truncates but still proceeds, so a valid
+        // later copy is not poisoned.
+        assert_eq!(dedup.observe(&7, &mut truncated), RowVerdict::Proceed);
+        assert!(!truncated);
+        assert_eq!(dedup.observe(&7, &mut truncated), RowVerdict::Proceed);
+        assert!(truncated);
+        // Once kept, a repeat drops before counting.
+        dedup.mark_kept(7);
+        assert_eq!(
+            dedup.observe(&7, &mut truncated),
+            RowVerdict::DropKeptRepeat
+        );
+        assert!(dedup.is_kept(&7));
+        assert!(!dedup.is_kept(&8));
+    }
+
+    #[test]
+    fn row_dedup_kept_row_repeat_always_drops() {
+        let mut dedup: RowDedup<u64> = RowDedup::new();
+        let mut truncated = false;
+        assert_eq!(
+            dedup.observe_kept_row(7, &mut truncated),
+            RowVerdict::Proceed
+        );
+        assert!(!truncated);
+        assert_eq!(
+            dedup.observe_kept_row(7, &mut truncated),
+            RowVerdict::DropKeptRepeat
+        );
+        assert!(truncated);
+    }
+
+    #[test]
+    fn poll_ledger_counts_foreign_only_and_truncates_past_the_limit() {
+        let scope = PollScope {
+            repositories: vec![],
+            limit: Some(2),
+            admit_none: false,
+        };
+        let mut ledger = PollLedger::new(&scope);
+        assert_eq!(ledger.probe_page_size(u32::MAX), 3);
+        assert_eq!(ledger.probe_page_size(2), 2);
+        assert_eq!(ledger.remaining_page_size(1, POLL_LIMIT), 2);
+        assert_eq!(ledger.remaining_page_size(5, POLL_LIMIT), 1);
+        // Own rows never count; exactly the limit is complete.
+        ledger.count_row(true);
+        ledger.count_row(false);
+        ledger.count_row(false);
+        assert!(!ledger.foreign_over_limit());
+        assert!(!ledger.truncated);
+        // One past the limit truncates.
+        ledger.count_row(false);
+        assert!(ledger.foreign_over_limit());
+        assert!(ledger.truncated);
+        // Retain keeps own rows plus the first limit foreign.
+        let mut rows = vec!["own", "f1", "f2", "f3"];
+        ledger.retain_foreign(&mut rows, |row| *row == "own");
+        assert_eq!(rows, vec!["own", "f1", "f2"]);
+    }
+
+    #[test]
+    fn poll_ledger_unkeyable_and_kept_over_limit_truncate() {
+        let scope = PollScope {
+            repositories: vec![],
+            limit: Some(1),
+            admit_none: false,
+        };
+        let mut ledger = PollLedger::new(&scope);
+        assert!(!ledger.drop_unkeyable(false));
+        assert!(!ledger.truncated);
+        assert!(ledger.drop_unkeyable(true));
+        assert!(ledger.truncated);
+        assert!(!ledger.kept_at_limit(0));
+        assert!(ledger.kept_at_limit(1));
+        assert!(!ledger.kept_over_limit(1));
+        assert!(ledger.kept_over_limit(2));
+    }
+
+    #[test]
+    fn page_shares_are_fair_and_never_spend_the_tail_share() {
+        // Budget 10 over 3 legs: shares 4, 3, 3.
+        let shares = PageShares::new(MAX_POLL_PAGES, 3);
+        assert_eq!(shares.allowance(0, 0), 4);
+        // Leg 0 spent 1: leg 1 may spend its share plus the
+        // unused share before it (7 allocated through leg 1).
+        assert_eq!(shares.allowance(1, 1), 6);
+        assert_eq!(shares.allowance(2, 7), 3);
+        // Zero legs clamps the divisor instead of dividing by 0.
+        assert_eq!(PageShares::new(MAX_POLL_PAGES, 0).allowance(0, 0), 10);
+        // More legs than the budget: floor 0, first legs get 1.
+        let shares = PageShares::new(MAX_POLL_PAGES, 12);
+        assert_eq!(shares.allowance(0, 0), 1);
+        assert_eq!(shares.allowance(11, 10), 0);
+    }
+
+    #[test]
+    fn best_effort_identity_polls_without_identity_but_not_on_rejection() {
+        assert_eq!(
+            best_effort_identity("github", Ok("someone".to_string())).unwrap(),
+            Some("someone".to_string())
+        );
+        assert_eq!(
+            best_effort_identity("github", Err(SourceError::Down("unreachable".to_string())))
+                .unwrap(),
+            None
+        );
+        assert!(matches!(
+            best_effort_identity(
+                "github",
+                Err(SourceError::AuthRejected("rejected".to_string()))
+            ),
+            Err(SourceError::AuthRejected(_))
+        ));
+        assert!(is_own_item(ForgeKind::GitHub, Some("SomeOne"), "someone"));
+        assert!(!is_own_item(ForgeKind::GitHub, None, "someone"));
+        assert!(!is_own_item(ForgeKind::Obs, Some("SomeOne"), "someone"));
     }
 }

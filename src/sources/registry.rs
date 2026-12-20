@@ -158,27 +158,16 @@ fn summary_to_item(
             number,
         } => gitea_handle(instance, owner, repo, *number),
     };
-    Ok(SourceItem {
+    Ok(SourceItem::new(
         handle,
         forge,
-        instance: instance.to_string(),
-        instance_url: String::new(),
-        title: summary.title.clone(),
-        author: summary.author.clone(),
-        kind: ItemKind::Submission,
-        status: summary.status.as_str().to_string(),
-        target: summary.target.repository.clone(),
-        assignees: Vec::new(),
-        asked_reviewers: Vec::new(),
-        asked_teams: Vec::new(),
-        head: String::new(),
-        review_state: String::new(),
-        reviews: Vec::new(),
-        review_sha: String::new(),
-        check_state: String::new(),
-        checks: Vec::new(),
-        check_sha: String::new(),
-    })
+        instance.to_string(),
+        summary.title.clone(),
+        summary.author.clone(),
+        ItemKind::Submission,
+        summary.status.as_str().to_string(),
+        summary.target.repository.clone(),
+    ))
 }
 
 /// The OBS source: open submit requests via geectl's library.

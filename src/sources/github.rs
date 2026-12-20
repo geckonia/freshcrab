@@ -29,9 +29,10 @@ use crate::error::map_keyed_error;
 use crate::http::{HttpClient, HttpError};
 use crate::ident::split_repository;
 use crate::sources::{
-    ForgeDescription, ForgeKind, ForgeSource, ItemKind, MAX_POLL_PAGES, PollPage, PollScope,
-    SourceCheck, SourceError, SourceHealth, SourceItem, SourceReview, github_handle,
-    parse_failure_description, parse_list_rows, reject_non_bare_host,
+    ForgeDescription, ForgeKind, ForgeSource, ItemKind, MAX_POLL_PAGES, PageShares, PollLedger,
+    PollPage, PollScope, RowDedup, RowVerdict, SourceCheck, SourceError, SourceHealth, SourceItem,
+    SourceReview, best_effort_identity, github_handle, is_own_item, parse_failure_description,
+    parse_list_rows, reject_non_bare_host,
 };
 use crate::validate::no_whitespace;
 use geectl::pull_request::OpinionState;
@@ -309,8 +310,8 @@ fn split_repo_entry(repo: &str) -> Option<(&str, &str)> {
 /// is a request made, a malformed entry is a loop step spent, and
 /// neither may run past the cap for free. Returns true when the
 /// budget is spent and the repo loop must stop.
-fn count_skip(pages: &mut u32, truncated: &mut bool) -> bool {
-    *truncated = true;
+fn count_skip(pages: &mut u32, ledger: &mut PollLedger) -> bool {
+    ledger.note_truncated();
     *pages = pages.saturating_add(1);
     *pages >= MAX_POLL_PAGES
 }
@@ -642,11 +643,7 @@ impl<'a> GitHubSource<'a> {
             if page > 1 {
                 url.push_str(&format!("&page={page}"));
             }
-            if *pages >= GITHUB_MAX_ENRICHMENT_PAGES {
-                return Err(SourceError::Down(
-                    GITHUB_ENRICHMENT_BUDGET_MESSAGE.to_string(),
-                ));
-            }
+            check_enrichment_page_budget(pages)?;
             let result = self.http.get_bearer(&url, token);
             *pages = pages.saturating_add(1);
             let body = result.map_err(|error| {
@@ -850,11 +847,7 @@ impl<'a> GitHubSource<'a> {
             if page > 1 {
                 url.push_str(&format!("&page={page}"));
             }
-            if *pages >= GITHUB_MAX_ENRICHMENT_PAGES {
-                return Err(SourceError::Down(
-                    GITHUB_ENRICHMENT_BUDGET_MESSAGE.to_string(),
-                ));
-            }
+            check_enrichment_page_budget(pages)?;
             let result = self.http.get_bearer(&url, token);
             *pages = pages.saturating_add(1);
             let body = result.map_err(|error| {
@@ -1108,19 +1101,7 @@ impl<'a> GitHubSource<'a> {
         // read: the poll counts only foreign items against the
         // limit, so the acting user's own items never starve the
         // discovery leg of foreign rows.
-        let identity = match self.fetch_identity(token) {
-            Ok(login) => Some(login),
-            Err(error) if matches!(error, SourceError::AuthRejected(_)) => {
-                crate::error::note_auth_rejection(error.to_string());
-                return Err(error);
-            }
-            Err(error) => {
-                eprintln!(
-                    "github: acting identity read failed ({error}): polling without an identity; own items count against the limit and the discovery leg reads UNKNOWN"
-                );
-                None
-            }
-        };
+        let identity = best_effort_identity("github", self.fetch_identity(token))?;
         // The poll asks for one more than the limit per page and
         // reports truncated when more foreign in-scope items
         // arrive than the limit takes, so a count of exactly the
@@ -1155,8 +1136,8 @@ impl<'a> GitHubSource<'a> {
         // shared budget: a 404 is a request made, and a malformed
         // entry is a loop step spent, so neither runs past the
         // cap for free.
-        let limit = scope.effective_limit();
-        let page_size = limit.saturating_add(1).min(GITHUB_MAX_PER_PAGE);
+        let mut ledger = PollLedger::new(scope);
+        let page_size = ledger.probe_page_size(GITHUB_MAX_PER_PAGE);
         // The shares are computed over the in-scope repos only: an
         // out-of-scope repo is never read, so it must not reserve a
         // share of the page budget — with trailing out-of-scope
@@ -1180,15 +1161,11 @@ impl<'a> GitHubSource<'a> {
         // the divisor is clamped to one rather than dividing by
         // zero; the loop's continues only keep `allocated_through`
         // uncomputed on that path.
-        let repo_count = repo_count.max(1);
-        let base_share = MAX_POLL_PAGES / repo_count;
-        let extra_pages = MAX_POLL_PAGES % repo_count;
+        let shares = PageShares::new(MAX_POLL_PAGES, repo_count);
         let mut pending: Vec<PendingPull> = Vec::new();
-        // Every unique pull is kept, so one seen set suffices:
-        // a repeat is always a copy already kept.
-        let mut seen: HashSet<(String, String, u64)> = HashSet::new();
-        let mut foreign: usize = 0;
-        let mut truncated = false;
+        // Every unique pull is kept, so a repeat is always a
+        // copy already kept (see `RowDedup::observe_kept_row`).
+        let mut dedup: RowDedup<(String, String, u64)> = RowDedup::new();
         let mut pages: u32 = 0;
         let mut scoped_index: u32 = 0;
         'repos: for repo in self.repos.iter() {
@@ -1196,7 +1173,7 @@ impl<'a> GitHubSource<'a> {
                 eprintln!(
                     "github: skipping malformed github_repos entry {repo:?}: expected owner/repo"
                 );
-                if count_skip(&mut pages, &mut truncated) {
+                if count_skip(&mut pages, &mut ledger) {
                     break 'repos;
                 }
                 continue;
@@ -1221,15 +1198,13 @@ impl<'a> GitHubSource<'a> {
             // so far: a repo may spend the unused share of the
             // in-scope repos before it, but never the share
             // reserved for the in-scope repos after it.
-            let allocated_through =
-                (scoped_index + 1) * base_share + (scoped_index + 1).min(extra_pages);
-            let per_repo_pages = allocated_through.saturating_sub(pages);
+            let per_repo_pages = shares.allowance(scoped_index, pages);
             scoped_index += 1;
             let mut page: u32 = 1;
             let mut repo_pages: u32 = 0;
             loop {
                 if pages >= MAX_POLL_PAGES {
-                    truncated = true;
+                    ledger.note_truncated();
                     break 'repos;
                 }
                 if repo_pages >= per_repo_pages {
@@ -1238,7 +1213,7 @@ impl<'a> GitHubSource<'a> {
                     // pages this poll, and this repo resumes next
                     // cycle. The list is a prefix, so it reports
                     // truncated.
-                    truncated = true;
+                    ledger.note_truncated();
                     break;
                 }
                 let (pulls, skipped_row, raw_rows) =
@@ -1246,7 +1221,7 @@ impl<'a> GitHubSource<'a> {
                         Some(pulls) => pulls,
                         None => {
                             eprintln!("github: skipping repo {target}: not found");
-                            if count_skip(&mut pages, &mut truncated) {
+                            if count_skip(&mut pages, &mut ledger) {
                                 break 'repos;
                             }
                             break;
@@ -1254,9 +1229,7 @@ impl<'a> GitHubSource<'a> {
                     };
                 pages += 1;
                 repo_pages += 1;
-                if skipped_row {
-                    truncated = true;
-                }
+                ledger.note_skipped_row(skipped_row);
                 let exhausted = raw_rows < page_size as usize;
                 for pull in pulls {
                     // A repeated row (the offset windows shifted
@@ -1268,20 +1241,14 @@ impl<'a> GitHubSource<'a> {
                     // it neither duplicates the item nor inflates
                     // the foreign count.
                     let seen_key = (seen_owner.clone(), seen_name.clone(), pull.number);
-                    if !seen.insert(seen_key) {
-                        truncated = true;
+                    if dedup.observe_kept_row(seen_key, &mut ledger.truncated)
+                        == RowVerdict::DropKeptRepeat
+                    {
                         continue;
                     }
-                    // Without an identity every item counts foreign:
-                    // the limit may truncate, and the next cycle
-                    // re-polls — never a silent loss.
-                    if !identity.as_deref().is_some_and(|id| {
-                        pull.user.as_ref().is_some_and(|user| {
-                            ForgeKind::GitHub.logins_equal(id, user.login.as_str())
-                        })
-                    }) {
-                        foreign += 1;
-                    }
+                    ledger.count_row(pull.user.as_ref().is_some_and(|user| {
+                        is_own_item(ForgeKind::GitHub, identity.as_deref(), user.login.as_str())
+                    }));
                     // The listing carries the head and the asks;
                     // the detail reads wait until listing and
                     // filtering finish (see below): a row the
@@ -1333,8 +1300,7 @@ impl<'a> GitHubSource<'a> {
                             .unwrap_or_default(),
                     });
                 }
-                if foreign > limit as usize {
-                    truncated = true;
+                if ledger.foreign_over_limit() {
                     break 'repos;
                 }
                 if exhausted {
@@ -1347,17 +1313,8 @@ impl<'a> GitHubSource<'a> {
         // own items ride along past it (they are dropped by the
         // discovery leg before its cap, and the queue keys them
         // like any item).
-        let mut foreign_kept = 0usize;
-        pending.retain(|item| {
-            if identity
-                .as_deref()
-                .is_some_and(|id| ForgeKind::GitHub.logins_equal(id, item.author.as_str()))
-            {
-                true
-            } else {
-                foreign_kept += 1;
-                foreign_kept <= limit as usize
-            }
+        ledger.retain_foreign(&mut pending, |item| {
+            is_own_item(ForgeKind::GitHub, identity.as_deref(), item.author.as_str())
         });
         // A listing-only poll reads no detail: both guards below
         // fail fast on `!enrich`, so every kept item carries the
@@ -1453,128 +1410,91 @@ impl<'a> GitHubSource<'a> {
             // current or stale, the determination happened against
             // it — so the item carries that head as the SHA the
             // state belongs to. A failed read carries no SHA: the
-            // record keeps its last-known state at ingest.
-            // Whether the page budget ran out before this item's
-            // reviews read: a skip on a spent budget cuts the
-            // item's detail short (see `budget_cut_short`).
-            let reviews_budget_spent = enrichment_pages >= GITHUB_MAX_ENRICHMENT_PAGES;
-            let (review_state, reviews, review_sha) = if !enrich
-                || pending.head.is_empty()
-                || enrichment_stopped
-                || reviews_denied.contains(&repo_key)
-                || reviews_budget_spent
-            {
-                if reviews_budget_spent {
-                    budget_cut_short = true;
-                }
-                (String::new(), Vec::new(), String::new())
-            } else {
-                processed = true;
-                match self.fetch_reviews(
-                    token,
-                    &pending.owner,
-                    &pending.name,
-                    pending.number,
-                    &mut enrichment_pages,
-                ) {
-                    Ok(reviews) => {
-                        enrichment_failures = 0;
-                        let (review_state, reviews) = Self::collapse_reviews(
+            // record keeps its last-known state at ingest. The
+            // two detail reads share one shape (`enrich_detail`):
+            // a skip on a spent budget cuts the item's detail
+            // short (see `budget_cut_short`).
+            let reviews = enrich_detail(
+                !enrich
+                    || pending.head.is_empty()
+                    || enrichment_stopped
+                    || reviews_denied.contains(&repo_key),
+                enrichment_pages >= GITHUB_MAX_ENRICHMENT_PAGES,
+                &pending.head,
+                "reviews",
+                "review",
+                &pending,
+                &repo_key,
+                &mut enrichment_failures,
+                &mut enrichment_stopped,
+                &mut reviews_denied,
+                || {
+                    self.fetch_reviews(
+                        token,
+                        &pending.owner,
+                        &pending.name,
+                        pending.number,
+                        &mut enrichment_pages,
+                    )
+                    .map(|reviews| {
+                        Self::collapse_reviews(
                             &reviews,
                             &pending.asked_reviewers,
                             &pending.asked_teams,
                             &pending.head,
-                        );
-                        (review_state, reviews, pending.head.clone())
-                    }
-                    Err(error) => {
-                        eprintln!(
-                            "github: reviews read failed for {}/{}#{} ({error}): leaving the review state unread",
-                            pending.owner, pending.name, pending.number
-                        );
-                        note_enrichment_error(
-                            &error,
-                            &mut enrichment_failures,
-                            &mut enrichment_stopped,
-                            &repo_key,
-                            &mut reviews_denied,
-                        );
-                        if is_github_enrichment_budget_exhausted(&error) {
-                            budget_cut_short = true;
-                        }
-                        (String::new(), Vec::new(), String::new())
-                    }
-                }
-            };
-            // Whether the page budget ran out before this item's
-            // check read: the reviews read used the last page,
-            // so the checks were never read (see
-            // `budget_cut_short`).
-            let checks_budget_spent = enrichment_pages >= GITHUB_MAX_ENRICHMENT_PAGES;
-            let (check_state, checks, check_sha) = if !enrich
-                || pending.head.is_empty()
-                || enrichment_stopped
-                || checks_denied.contains(&repo_key)
-                || checks_budget_spent
-            {
-                if checks_budget_spent {
-                    budget_cut_short = true;
-                }
-                (String::new(), Vec::new(), String::new())
-            } else {
-                processed = true;
-                match self.fetch_check_runs(
-                    token,
-                    &pending.owner,
-                    &pending.name,
-                    &pending.head,
-                    &mut enrichment_pages,
-                ) {
-                    Ok(runs) => {
-                        enrichment_failures = 0;
-                        let (check_state, checks) = Self::collapse_check_runs(&runs);
-                        (check_state, checks, pending.head.clone())
-                    }
-                    Err(error) => {
-                        eprintln!(
-                            "github: check-runs read failed for {}/{}#{} ({error}): leaving the check state unread",
-                            pending.owner, pending.name, pending.number
-                        );
-                        note_enrichment_error(
-                            &error,
-                            &mut enrichment_failures,
-                            &mut enrichment_stopped,
-                            &repo_key,
-                            &mut checks_denied,
-                        );
-                        if is_github_enrichment_budget_exhausted(&error) {
-                            budget_cut_short = true;
-                        }
-                        (String::new(), Vec::new(), String::new())
-                    }
-                }
-            };
-            slots[index] = Some(SourceItem {
-                handle: github_handle(&self.host, &pending.owner, &pending.name, pending.number),
-                forge: ForgeKind::GitHub,
-                instance: self.host.clone(),
-                instance_url: String::new(),
-                title: pending.title,
-                author: pending.author,
-                kind: ItemKind::Submission,
-                status: pending.state,
-                target: pending.target,
-                assignees: pending.assignees,
-                asked_reviewers: pending.asked_reviewers,
-                asked_teams: pending.asked_teams,
-                head: pending.head,
-                review_state,
-                reviews,
-                review_sha,
-                check_state,
-                checks,
-                check_sha,
-            });
+                        )
+                    })
+                },
+            );
+            processed |= reviews.processed;
+            budget_cut_short |= reviews.budget_cut_short;
+            let (review_state, reviews, review_sha) = (reviews.state, reviews.entries, reviews.sha);
+            let checks = enrich_detail(
+                !enrich
+                    || pending.head.is_empty()
+                    || enrichment_stopped
+                    || checks_denied.contains(&repo_key),
+                enrichment_pages >= GITHUB_MAX_ENRICHMENT_PAGES,
+                &pending.head,
+                "check-runs",
+                "check",
+                &pending,
+                &repo_key,
+                &mut enrichment_failures,
+                &mut enrichment_stopped,
+                &mut checks_denied,
+                || {
+                    self.fetch_check_runs(
+                        token,
+                        &pending.owner,
+                        &pending.name,
+                        &pending.head,
+                        &mut enrichment_pages,
+                    )
+                    .map(|runs| Self::collapse_check_runs(&runs))
+                },
+            );
+            processed |= checks.processed;
+            budget_cut_short |= checks.budget_cut_short;
+            let (check_state, checks, check_sha) = (checks.state, checks.entries, checks.sha);
+            slots[index] = Some(
+                SourceItem::new(
+                    github_handle(&self.host, &pending.owner, &pending.name, pending.number),
+                    ForgeKind::GitHub,
+                    self.host.clone(),
+                    pending.title,
+                    pending.author,
+                    ItemKind::Submission,
+                    pending.state,
+                    pending.target,
+                )
+                .with_assignees(pending.assignees)
+                .with_asked_reviewers(pending.asked_reviewers)
+                .with_asked_teams(pending.asked_teams)
+                .with_head(pending.head)
+                .with_reviews(review_state, reviews, review_sha)
+                .with_checks(check_state, checks, check_sha),
+            );
             if processed && !budget_cut_short {
                 enriched_items += 1;
             }
@@ -1591,7 +1511,7 @@ impl<'a> GitHubSource<'a> {
         if count > 0 {
             *self.enrichment_start.borrow_mut() = (start + enriched_items as usize) % count;
         }
-        Ok(PollPage { items, truncated })
+        Ok(ledger.finish(items))
     }
 }
 
@@ -1609,6 +1529,95 @@ fn is_github_rate_limit(error: &SourceError) -> bool {
 /// spent, so further attempts only run past the bound.
 fn is_github_enrichment_budget_exhausted(error: &SourceError) -> bool {
     matches!(error, SourceError::Down(message) if message == GITHUB_ENRICHMENT_BUDGET_MESSAGE)
+}
+
+/// One detail read's outcome: the collapsed state and entries
+/// read at `sha`, or all-empty when the read was skipped or
+/// failed — the state stays unread, never invented.
+struct DetailRead<T> {
+    state: String,
+    entries: Vec<T>,
+    sha: String,
+    /// A read was attempted: the rotation start advances only
+    /// over items a read was attempted for.
+    processed: bool,
+    /// The spent page budget cut this read short: the item
+    /// does not move the rotation start.
+    budget_cut_short: bool,
+}
+
+/// Run one enrichment detail read (reviews or check-runs —
+/// the two reads restated this shape): skipped when the poll
+/// does not enrich, the head is empty, enrichment stopped, or
+/// the endpoint is denied on this repo, and when the page
+/// budget is spent — a skip on a spent budget cuts the item
+/// short even when another skip reason also holds. A failed
+/// read leaves the state unread and notes the failure against
+/// the shared budgets; a success resets the consecutive
+/// failure count and carries the head as the state's SHA.
+#[allow(clippy::too_many_arguments)]
+fn enrich_detail<T>(
+    skip: bool,
+    budget_spent: bool,
+    head: &str,
+    read_label: &str,
+    state_label: &str,
+    pending: &PendingPull,
+    repo_key: &str,
+    failures: &mut u32,
+    stopped: &mut bool,
+    endpoint_denied: &mut HashSet<String>,
+    fetch: impl FnOnce() -> Result<(String, Vec<T>), SourceError>,
+) -> DetailRead<T> {
+    if skip || budget_spent {
+        return DetailRead {
+            state: String::new(),
+            entries: Vec::new(),
+            sha: String::new(),
+            processed: false,
+            budget_cut_short: budget_spent,
+        };
+    }
+    match fetch() {
+        Ok((state, entries)) => {
+            *failures = 0;
+            DetailRead {
+                state,
+                entries,
+                sha: head.to_string(),
+                processed: true,
+                budget_cut_short: false,
+            }
+        }
+        Err(error) => {
+            eprintln!(
+                "github: {read_label} read failed for {}/{}#{} ({error}): leaving the {state_label} state unread",
+                pending.owner, pending.name, pending.number
+            );
+            let budget_cut_short = is_github_enrichment_budget_exhausted(&error);
+            note_enrichment_error(&error, failures, stopped, repo_key, endpoint_denied);
+            DetailRead {
+                state: String::new(),
+                entries: Vec::new(),
+                sha: String::new(),
+                processed: true,
+                budget_cut_short,
+            }
+        }
+    }
+}
+
+/// Refuse a detail page past the shared enrichment page
+/// budget: the read reports spent instead of fetching, so a
+/// poll that pages deep on one item cannot starve the rest.
+/// The caller charges the page it attempts, failed or not.
+fn check_enrichment_page_budget(pages: &u32) -> Result<(), SourceError> {
+    if *pages >= GITHUB_MAX_ENRICHMENT_PAGES {
+        return Err(SourceError::Down(
+            GITHUB_ENRICHMENT_BUDGET_MESSAGE.to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// Note a failed detail read against the enrichment budgets: a
