@@ -1368,8 +1368,11 @@ deployment, the daemon bearer token server-side (see Auth).
   the cookie `Secure` flag — the proxy must overwrite it, so
   a plain-HTTP page on the dashboard host cannot ride the
   TLS shape, nor an unattested `https` claim the plain one.
-  Anything else is refused with 401/403 and logged; audit
-  logs name the auth method, never a credential. The state
+  Anything else is refused with 401/403 and logged; auth
+  audit lines name the canonical peer (an IPv4-mapped peer
+  counts and logs as its IPv4 address) and the outcome —
+  credential failure, lockout, login success, logout —
+  never a username or credential. The state
   DTO carries only whether a token is configured.
   For every mutation, both hops reject a supplied
   `Sec-Fetch-Site` other than `same-origin` and a browser

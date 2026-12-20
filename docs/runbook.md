@@ -199,7 +199,9 @@ sign-in answers `429` with `Retry-After`, so a
 distributed guessing burst can lock correct sign-ins out
 from every peer until the global lock expires — live
 sessions keep working, and a successful sign-in clears
-only that peer's bucket, never the global one. With a
+only that peer's bucket, never the global one. Credential
+failures, lockouts, login successes and logouts audit-log
+the peer and outcome, never the username or password. With a
 password configured every route but the
 sign-in routes themselves (`/login`, `/login/basic`, and
 the no-op unauthenticated `POST /logout`) requires sign-in
