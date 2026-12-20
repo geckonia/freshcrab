@@ -90,28 +90,73 @@ const MAX_DUMP_LINE_BYTES: usize = 1024 * 1024;
 /// past it is not the dump and must not fill the disk.
 const MAX_DUMP_DOWNLOAD_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 
-/// The most decompressed bytes drained after the packages
-/// block: the restored dump is >10 GB, so this bounds a corrupt
-/// tail without refusing a real one.
-const MAX_DUMP_TAIL_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+/// The most decompressed bytes one scan may read, pre-header
+/// lines, packages block, and tail together: the restored
+/// dump is >10 GB, so this bounds a corrupt or hostile stream
+/// (a zstd bomb inside the compressed download cap) without
+/// refusing a real one.
+const MAX_DUMP_DECOMPRESSED_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+
+/// The most distinct projects one scan may aggregate. The
+/// dump carries on the order of a hundred thousand projects;
+/// the bound keeps a hostile stream's per-project map from
+/// growing with its decompressed size.
+const MAX_DUMP_PROJECTS: usize = 2_000_000;
+
+/// Why a bounded copy failed: the source carried more than
+/// the bound, or the copy itself hit an IO error. The two
+/// are kept apart because they mean different things to the
+/// download: an oversized body never resumes, while a
+/// transient read failure leaves a partial file the next
+/// attempt resumes from.
+#[derive(Debug)]
+enum CopyBoundedError {
+    Exceeded { limit: u64 },
+    Io(HttpError),
+}
+
+impl From<CopyBoundedError> for HttpError {
+    fn from(error: CopyBoundedError) -> Self {
+        match error {
+            CopyBoundedError::Exceeded { limit } => {
+                HttpError::Other(format!("repology dump exceeds the {limit}-byte bound"))
+            }
+            CopyBoundedError::Io(error) => error,
+        }
+    }
+}
 
 /// Copy at most `limit` bytes; a source carrying more fails
 /// closed instead of copying without bound. One byte past the
 /// limit is read to prove the excess, never the whole source.
+/// The probe saturates: a limit of `u64::MAX` (a server-stated
+/// total with no cap) needs no excess byte and must not
+/// overflow.
 fn copy_bounded<R: std::io::Read, W: std::io::Write>(
     reader: &mut R,
     writer: &mut W,
     limit: u64,
-) -> Result<u64, HttpError> {
+) -> Result<u64, CopyBoundedError> {
     use std::io::Read as _;
-    let copied = std::io::copy(&mut reader.take(limit + 1), writer)
-        .map_err(|e| HttpError::Other(format!("repology dump read failed: {e}")))?;
+    let copied = std::io::copy(&mut reader.take(limit.saturating_add(1)), writer).map_err(|e| {
+        CopyBoundedError::Io(HttpError::Other(format!("repology dump read failed: {e}")))
+    })?;
     if copied > limit {
-        return Err(HttpError::Other(format!(
-            "repology dump exceeds the {limit}-byte bound"
-        )));
+        return Err(CopyBoundedError::Exceeded { limit });
     }
     Ok(copied)
+}
+
+/// The most bytes one download attempt may copy: bounded by
+/// the served total when known and by the download cap
+/// either way, so a stated total past the cap (up to
+/// `u64::MAX`) cannot fill the disk.
+fn download_limit(total: Option<u64>, offset: u64) -> u64 {
+    let cap = MAX_DUMP_DOWNLOAD_BYTES.saturating_sub(offset);
+    match total {
+        Some(total) => total.saturating_sub(offset).min(cap),
+        None => cap,
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -383,7 +428,13 @@ impl ProjectAgg {
                         self.newest_repos.insert(repo.to_string());
                     }
                     Ordering::Equal => {
-                        self.newest_repos.insert(repo.to_string());
+                        // Only two distinct repos are ever
+                        // needed to prove multi-source; storing
+                        // more lets a hostile stream grow the
+                        // set with distinct repo strings.
+                        if self.newest_repos.len() < 2 {
+                            self.newest_repos.insert(repo.to_string());
+                        }
                     }
                     Ordering::Less => {}
                 },
@@ -424,10 +475,25 @@ impl ProjectAgg {
 /// block is aggregated; the scan stops aggregating at its end, but
 /// the decoder is consumed to EOF before the map is published, so
 /// a corrupt tail fails the scan instead of passing silently.
-fn scan_dump<R: std::io::BufRead>(mut read: R) -> Result<HashMap<String, Candidate>, HttpError> {
+fn scan_dump<R: std::io::BufRead>(read: R) -> Result<HashMap<String, Candidate>, HttpError> {
+    scan_dump_bounded(read, MAX_DUMP_DECOMPRESSED_BYTES, MAX_DUMP_PROJECTS)
+}
+
+/// `scan_dump` with its bounds stated: the whole decompressed
+/// stream — pre-header lines, the packages block, and the
+/// tail drain after the terminator — counts against
+/// `max_decompressed_bytes`, and the aggregation map holds at
+/// most `max_projects` projects. A stream past either bound
+/// fails closed instead of expanding without limit in memory.
+fn scan_dump_bounded<R: std::io::BufRead>(
+    mut read: R,
+    max_decompressed_bytes: u64,
+    max_projects: usize,
+) -> Result<HashMap<String, Candidate>, HttpError> {
     let mut columns: Option<Columns> = None;
     let mut terminated = false;
     let mut aggs: HashMap<String, ProjectAgg> = HashMap::new();
+    let mut decompressed: u64 = 0;
     // Lines are read with `read_line`, not `lines()`: the iterator
     // takes the reader by value, and the drain to EOF below needs
     // the reader still owned here.
@@ -444,6 +510,12 @@ fn scan_dump<R: std::io::BufRead>(mut read: R) -> Result<HashMap<String, Candida
         if line.len() > MAX_DUMP_LINE_BYTES {
             return Err(HttpError::Other(format!(
                 "repology dump line exceeds the {MAX_DUMP_LINE_BYTES}-byte bound"
+            )));
+        }
+        decompressed = decompressed.saturating_add(read_bytes as u64);
+        if decompressed > max_decompressed_bytes {
+            return Err(HttpError::Other(format!(
+                "repology dump decompressed stream exceeds the {max_decompressed_bytes}-byte bound"
             )));
         }
         if read_bytes == 0 {
@@ -471,6 +543,11 @@ fn scan_dump<R: std::io::BufRead>(mut read: R) -> Result<HashMap<String, Candida
         if let Some(row) = parse_copy_row(&line, cols)?
             && !row.shadow
         {
+            if !aggs.contains_key(&row.effname) && aggs.len() >= max_projects {
+                return Err(HttpError::Other(format!(
+                    "repology dump project count exceeds the {max_projects}-project bound"
+                )));
+            }
             aggs.entry(row.effname.clone()).or_default().add(
                 &row.repo,
                 &row.version,
@@ -494,7 +571,13 @@ fn scan_dump<R: std::io::BufRead>(mut read: R) -> Result<HashMap<String, Candida
     // Consume the decoder to EOF before publishing: the scan stops
     // at the terminator, so a corrupt zstd tail after it would
     // otherwise never be decoded and a partial table accepted.
-    copy_bounded(&mut read, &mut std::io::sink(), MAX_DUMP_TAIL_BYTES)?;
+    // The tail counts against the same decompressed bound.
+    copy_bounded(
+        &mut read,
+        &mut std::io::sink(),
+        max_decompressed_bytes.saturating_sub(decompressed),
+    )
+    .map_err(HttpError::from)?;
     Ok(aggs
         .into_iter()
         .filter_map(|(effname, agg)| agg.candidate().map(|c| (effname, c)))
@@ -589,8 +672,7 @@ fn invalidate_dump_with_hook(dir: &Path, scanned: DumpIdentity, on_invalidate: &
 }
 
 /// The cached dump for the generation, when the meta date
-/// matches and the
-/// file size matches the recorded size. No lock is taken here: a
+/// matches and the file size matches the recorded size. No lock is taken here: a
 /// hit means the file is complete (the meta is written after the
 /// rename), so serving it needs no synchronization; the caller
 /// rechecks under the lock when a download may happen.
@@ -770,8 +852,8 @@ impl<'a> RepologyDump<'a> {
     }
 
     /// Return the dump file for the generation, downloading
-    /// it when the
-    /// cached copy is missing, stale, or the wrong size. A fresh
+    /// it when the cached copy is missing, stale, or the
+    /// wrong size. A fresh
     /// cached dump is served without taking the lock; anything
     /// else takes an exclusive flock on a lock file beside the
     /// dump and rechecks freshness under it, so concurrent cold
@@ -808,8 +890,9 @@ impl<'a> RepologyDump<'a> {
     /// Download the dump, resuming a partial `.part` file when the
     /// server honours ranges. One download attempt per call; a
     /// failure leaves the partial file for the next call, except a
-    /// 416, which deletes it — the dump rolled over and the offset
-    /// can never resume. The served identity is recorded with the
+    /// 416 (the dump rolled over and the offset can never
+    /// resume) and an oversized body (not the dump), which
+    /// delete it. The served identity is recorded with the
     /// partial file, and a resume under a different identity
     /// restarts from zero: the dump rolls over at 04:00 UTC, and
     /// resuming yesterday's prefix into today's dump splices two
@@ -874,20 +957,27 @@ impl<'a> RepologyDump<'a> {
             let mut writer = std::io::BufWriter::with_capacity(128 * 1024, &mut file);
             let mut reader = std::io::BufReader::with_capacity(128 * 1024, reader);
             // Bounded by the served total when known, and by
-            // the download cap when not: a body past either is
-            // not the dump and must not fill the disk.
-            let limit = total
-                .map(|total| total.saturating_sub(offset))
-                .unwrap_or_else(|| MAX_DUMP_DOWNLOAD_BYTES.saturating_sub(offset));
+            // the download cap either way: a body past either
+            // is not the dump and must not fill the disk.
+            let limit = download_limit(total, offset);
             let copied = match copy_bounded(&mut reader, &mut writer, limit) {
                 Ok(copied) => copied,
-                Err(error) => {
+                Err(CopyBoundedError::Exceeded { limit }) => {
                     // An oversized body never resumes: drop the
                     // partial file and its identity.
                     drop(writer);
                     drop(file);
                     let _ = std::fs::remove_file(&part_path);
                     let _ = remove_part_meta(&part_meta_path);
+                    return Err(HttpError::from(CopyBoundedError::Exceeded { limit }));
+                }
+                Err(CopyBoundedError::Io(error)) => {
+                    // A transient read or write failure is not
+                    // an oversized body: flush what arrived and
+                    // keep the partial file and its identity,
+                    // so the next attempt resumes instead of
+                    // restarting the download from zero.
+                    let _ = writer.flush();
                     return Err(error);
                 }
             };
@@ -900,10 +990,12 @@ impl<'a> RepologyDump<'a> {
         if let Some(total) = total
             && final_size != total
         {
-            // A corrupt partial never wedges the fallback: drop
-            // it and fail, so the next call starts clean.
-            let _ = std::fs::remove_file(&part_path);
-            let _ = remove_part_meta(&part_meta_path);
+            // The copy was bounded by the stated total, so a
+            // mismatch is a body that ended short of it: a
+            // partial download, kept with its identity so the
+            // next attempt resumes from it. A rollover in the
+            // meantime is caught by the identity comparison,
+            // and a shrunk dump by the 416 path.
             return Err(HttpError::Other(format!(
                 "repology dump download size mismatch: got {final_size} bytes, expected {total}"
             )));
@@ -1046,13 +1138,51 @@ mod tests {
     fn bounded_copy_refuses_past_the_limit() {
         let mut out: Vec<u8> = Vec::new();
         let err = copy_bounded(&mut std::io::Cursor::new(vec![b'x'; 10]), &mut out, 4).unwrap_err();
-        assert!(err.to_string().contains("exceeds"), "{err}");
+        assert!(
+            matches!(err, CopyBoundedError::Exceeded { limit: 4 }),
+            "{err:?}"
+        );
         assert!(out.len() <= 5);
         let mut out: Vec<u8> = Vec::new();
         assert_eq!(
             copy_bounded(&mut std::io::Cursor::new(vec![b'x'; 4]), &mut out, 4).unwrap(),
             4
         );
+    }
+
+    #[test]
+    fn bounded_copy_at_u64_max_does_not_overflow() {
+        // A server-stated total of u64::MAX must not overflow
+        // the excess probe: the copy is bounded by the download
+        // cap in the caller, and the probe saturates here.
+        let mut out: Vec<u8> = Vec::new();
+        assert_eq!(
+            copy_bounded(&mut std::io::Cursor::new(vec![b'x'; 4]), &mut out, u64::MAX).unwrap(),
+            4
+        );
+        assert_eq!(download_limit(Some(u64::MAX), 0), MAX_DUMP_DOWNLOAD_BYTES);
+        assert_eq!(download_limit(Some(10), 4), 6);
+        assert_eq!(download_limit(None, 4), MAX_DUMP_DOWNLOAD_BYTES - 4);
+    }
+
+    #[test]
+    fn scan_rejects_decompressed_past_the_bound() {
+        // The whole decompressed stream is bounded, not only
+        // the tail after the terminator: pre-header lines and
+        // the packages block count against the same cap, and
+        // the per-project map has its own entry bound.
+        let sql = format!("-- pre-header padding\n{}", fixture_sql());
+        let err = scan_dump_bounded(std::io::Cursor::new(sql), 64, 100).unwrap_err();
+        assert!(err.to_string().contains("exceeds"), "{err}");
+        let err = scan_dump_bounded(std::io::Cursor::new(fixture_sql()), u64::MAX, 1).unwrap_err();
+        assert!(err.to_string().contains("exceeds"), "{err}");
+        // The tail drain counts against the same total: a cap
+        // the packages block fits under but the tail pushes
+        // past still fails.
+        let sql = format!("{}\n{}", fixture_sql(), "x".repeat(4096));
+        let cap = fixture_sql().len() as u64 + 16;
+        let err = scan_dump_bounded(std::io::Cursor::new(sql), cap, 100).unwrap_err();
+        assert!(err.to_string().contains("exceeds"), "{err}");
     }
 
     #[test]
@@ -1425,6 +1555,208 @@ mod tests {
             compressed.len() as u64
         );
         assert!(!dir.path().join("repology-dump.sql.zst.part").exists());
+    }
+
+    /// A reader that yields its bytes, then fails instead of
+    /// ending cleanly: a transient network failure mid-body.
+    struct FailAfterReader {
+        data: std::io::Cursor<Vec<u8>>,
+    }
+
+    impl std::io::Read for FailAfterReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let read = self.data.read(buf)?;
+            if read == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "connection reset",
+                ));
+            }
+            Ok(read)
+        }
+    }
+
+    /// A client whose first stream fails mid-body and whose
+    /// later streams honour the range: the partial file from
+    /// the failed attempt is what the retry resumes from.
+    struct FlakyStreamClient {
+        body: Vec<u8>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl HttpClient for FlakyStreamClient {
+        fn get(&self, _url: &str) -> Result<String, HttpError> {
+            Err(HttpError::Other("unused".to_string()))
+        }
+
+        fn post(
+            &self,
+            _url: &str,
+            _body: &str,
+            _auth: Option<(&str, &str)>,
+        ) -> Result<String, HttpError> {
+            Err(HttpError::Other("unused".to_string()))
+        }
+
+        fn get_stream(
+            &self,
+            _url: &str,
+            range_from: Option<u64>,
+        ) -> Result<crate::http::StreamedGet, HttpError> {
+            let total = self.body.len() as u64;
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if call == 0 {
+                let half = self.body.len() / 2;
+                return Ok((
+                    Box::new(FailAfterReader {
+                        data: std::io::Cursor::new(self.body[..half].to_vec()),
+                    }),
+                    200,
+                    Some(total),
+                    Some("dump-a".to_string()),
+                ));
+            }
+            let offset = range_from.unwrap_or(0) as usize;
+            Ok((
+                Box::new(std::io::Cursor::new(self.body[offset..].to_vec())),
+                if offset > 0 { 206 } else { 200 },
+                Some(total),
+                Some("dump-a".to_string()),
+            ))
+        }
+    }
+
+    #[test]
+    fn download_keeps_part_after_a_transient_read_error() {
+        // A read failure mid-download is not an oversized body:
+        // the partial file and its identity stay, and the next
+        // lookup resumes from them instead of restarting the
+        // ~2.6 GB download from zero.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let compressed = compress(&fixture_sql());
+        let http = FlakyStreamClient {
+            body: compressed.clone(),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf()));
+        assert!(dump.lookup("tmux").is_err());
+        let part = dir.path().join(DUMP_PART_FILE);
+        assert_eq!(
+            std::fs::metadata(&part).unwrap().len(),
+            (compressed.len() / 2) as u64
+        );
+        assert_eq!(
+            read_part_meta(&dir.path().join(DUMP_PART_META_FILE)).as_deref(),
+            Some("dump-a")
+        );
+        assert_eq!(dump.lookup("tmux").unwrap().unwrap().version, "3.8a");
+        assert_eq!(
+            std::fs::read(dir.path().join(DUMP_FILE)).unwrap(),
+            compressed
+        );
+    }
+
+    #[test]
+    fn download_keeps_part_after_a_truncated_body() {
+        // A body that ends cleanly short of the stated total is
+        // a partial download, not a corrupt one: it resumes.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let compressed = compress(&fixture_sql());
+        // The stated total is the full dump; the served body
+        // ends cleanly at half of it.
+        let half = compressed.len() / 2;
+        struct TruncatingClient {
+            body: Vec<u8>,
+            total: u64,
+            calls: std::sync::atomic::AtomicUsize,
+        }
+        impl HttpClient for TruncatingClient {
+            fn get(&self, _url: &str) -> Result<String, HttpError> {
+                Err(HttpError::Other("unused".to_string()))
+            }
+            fn post(
+                &self,
+                _url: &str,
+                _body: &str,
+                _auth: Option<(&str, &str)>,
+            ) -> Result<String, HttpError> {
+                Err(HttpError::Other("unused".to_string()))
+            }
+            fn get_stream(
+                &self,
+                _url: &str,
+                range_from: Option<u64>,
+            ) -> Result<crate::http::StreamedGet, HttpError> {
+                let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if call == 0 {
+                    return Ok((
+                        Box::new(std::io::Cursor::new(self.body.clone())),
+                        200,
+                        Some(self.total),
+                        Some("dump-a".to_string()),
+                    ));
+                }
+                let offset = range_from.unwrap_or(0) as usize;
+                Ok((
+                    Box::new(std::io::Cursor::new(Vec::new())),
+                    if offset > 0 { 206 } else { 200 },
+                    Some(self.total),
+                    Some("dump-a".to_string()),
+                ))
+            }
+        }
+        let http = TruncatingClient {
+            body: compressed[..half].to_vec(),
+            total: compressed.len() as u64,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf()));
+        assert!(dump.lookup("tmux").is_err());
+        assert_eq!(
+            std::fs::metadata(dir.path().join(DUMP_PART_FILE))
+                .unwrap()
+                .len(),
+            half as u64
+        );
+        assert!(dir.path().join(DUMP_PART_META_FILE).exists());
+    }
+
+    #[test]
+    fn download_drops_part_after_an_oversized_body() {
+        // The control: a body past the stated total never
+        // resumes, so the partial file and its identity go.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        struct OversizedClient;
+        impl HttpClient for OversizedClient {
+            fn get(&self, _url: &str) -> Result<String, HttpError> {
+                Err(HttpError::Other("unused".to_string()))
+            }
+            fn post(
+                &self,
+                _url: &str,
+                _body: &str,
+                _auth: Option<(&str, &str)>,
+            ) -> Result<String, HttpError> {
+                Err(HttpError::Other("unused".to_string()))
+            }
+            fn get_stream(
+                &self,
+                _url: &str,
+                _range_from: Option<u64>,
+            ) -> Result<crate::http::StreamedGet, HttpError> {
+                Ok((
+                    Box::new(std::io::Cursor::new(vec![0u8; 64])),
+                    200,
+                    Some(16),
+                    Some("dump-a".to_string()),
+                ))
+            }
+        }
+        let http = OversizedClient;
+        let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf()));
+        assert!(dump.lookup("tmux").is_err());
+        assert!(!dir.path().join(DUMP_PART_FILE).exists());
+        assert!(!dir.path().join(DUMP_PART_META_FILE).exists());
     }
 
     #[test]
