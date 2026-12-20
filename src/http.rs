@@ -283,16 +283,6 @@ fn map_body_read_error(e: ureq::Error) -> HttpError {
 /// error page stall the poll.
 const RATE_LIMIT_BODY_CAP: u64 = 65536;
 
-/// Whether a 403 response carries a rate-limit signal (see
-/// `rate_limit_header_signal` and `rate_limit_body_signal`).
-/// GitHub answers a secondary rate limit — and an exhausted
-/// primary quota — with 403, not 429, so the status alone
-/// cannot tell a throttled token from a rejected one. The body
-/// is read capped; the check keys on the signal, never on the
-/// error text beyond the fixed "rate limit" phrase in the
-/// error's own message: incidental help text elsewhere in the
-/// body must not read as a throttle, so only a confirmed
-/// throttle stops enrichment globally.
 /// The error's own `message` from a JSON error body, which may
 /// be cut short by the read cap: the strict parse first, so a
 /// well-formed body reads exactly its top-level message; on a
@@ -315,18 +305,6 @@ fn error_body_message(body: &str) -> Option<String> {
     }
 }
 
-/// The `message` string value out of a JSON prefix whose tail
-/// was cut: only a top-level `message` — a direct member of the
-/// outermost object — is ever read, so a nested message cannot
-/// stand in for the error's own message. The scan tracks
-/// object/array depth outside strings, honouring backslash
-/// escapes so an escaped quote cannot end a string early and a
-/// brace inside a string cannot move the depth. A missing
-/// closing quote means the cap cut the string: the partial
-/// content is the message as far as it arrived. A key whose
-/// value is not a string is not a message — the scan moves on
-/// to the next key.
-///
 /// Read a JSON string starting at the opening quote at
 /// `chars[start]`: the content with JSON escapes decoded, the
 /// index just past the closing quote, and whether the string
@@ -447,6 +425,18 @@ fn read_unicode_escape(chars: &[char], start: usize) -> Option<(char, usize)> {
     Some((char::from_u32(unit).unwrap_or('\u{FFFD}'), start + 4))
 }
 
+/// The `message` string value out of a JSON prefix whose tail
+/// was cut: only a top-level `message` — a direct member of the
+/// outermost object — is ever read, so a nested message cannot
+/// stand in for the error's own message. The scan tracks
+/// object/array depth outside strings, honouring backslash
+/// escapes so an escaped quote cannot end a string early and a
+/// brace inside a string cannot move the depth. A missing
+/// closing quote means the cap cut the string: the partial
+/// content is the message as far as it arrived. Duplicate
+/// top-level keys keep the last value, like the strict parse,
+/// and a last duplicate whose value is not a string clears
+/// any earlier one.
 fn error_message_from_prefix(body: &str) -> Option<String> {
     let chars: Vec<char> = body.chars().collect();
     let mut i = 0;
@@ -545,10 +535,14 @@ fn rate_limit_body_signal(body: &str) -> bool {
     error_body_message(body).is_some_and(|message| message.to_lowercase().contains("rate limit"))
 }
 
-/// Whether a credentialed 403 is a rate limit: the header
-/// signal, or a body whose error message names the limit.
-/// One rule for the real client and the fake, so a canned 403
-/// reads the way production reads the same answer.
+/// Whether a credentialed 403 is a rate limit under
+/// freshcrab's own mapping: the header signal, or a body
+/// whose error message names the limit. One rule for the
+/// real client and the fake's freshcrab domain, so a canned
+/// 403 reads the way production reads the same answer. The
+/// fake's geectl domain never reads it: geectl's transport
+/// maps a 403 as an auth failure, so the rule must not leak
+/// there.
 fn credentialed_403_is_rate_limited<'a>(
     headers: impl Iterator<Item = (&'a str, &'a str)>,
     body: &str,
@@ -556,6 +550,16 @@ fn credentialed_403_is_rate_limited<'a>(
     rate_limit_header_signal(headers) || rate_limit_body_signal(body)
 }
 
+/// Whether a 403 response carries a rate-limit signal (see
+/// `rate_limit_header_signal` and `rate_limit_body_signal`).
+/// GitHub answers a secondary rate limit — and an exhausted
+/// primary quota — with 403, not 429, so the status alone
+/// cannot tell a throttled token from a rejected one. The body
+/// is read capped; the check keys on the signal, never on the
+/// error text beyond the fixed "rate limit" phrase in the
+/// error's own message: incidental help text elsewhere in the
+/// body must not read as a throttle, so only a confirmed
+/// throttle stops enrichment globally.
 fn response_is_rate_limited(resp: &mut ureq::http::Response<ureq::Body>) -> bool {
     let header_signal = rate_limit_header_signal(
         resp.headers()
@@ -1528,8 +1532,17 @@ impl FakeHttpClient {
 
     /// Record a POST and serve its canned response:
     /// `credentialed` decides the status mapping, so a canned
-    /// 401/403 on a credentialed POST is an auth failure.
-    fn post_canned(&self, url: &str, body: &str, credentialed: bool) -> Result<String, HttpError> {
+    /// 401/403 on a credentialed POST is an auth failure, and
+    /// `freshcrab_403_rule` decides whether a credentialed
+    /// 403 may read as a corroborated throttle — freshcrab's
+    /// own POSTs yes, the geectl domain's never.
+    fn post_canned(
+        &self,
+        url: &str,
+        body: &str,
+        credentialed: bool,
+        freshcrab_403_rule: bool,
+    ) -> Result<String, HttpError> {
         self.posted_auth.lock().unwrap().push(credentialed);
         self.posted
             .lock()
@@ -1541,6 +1554,7 @@ impl FakeHttpClient {
             url,
             "no canned POST response",
             credentialed,
+            freshcrab_403_rule,
         )
     }
 
@@ -1634,11 +1648,12 @@ impl FakeHttpClient {
 
     /// Serve one credentialed canned GET: record the URL in
     /// `authed_gets` and map the canned status as an
-    /// authenticated call (a 401 is an auth rejection). The
-    /// shared core of the Basic `get_auth` and the Signature
-    /// arm of the geectl `get_with`, neither of which records
-    /// the credential itself.
-    fn get_authed_canned(&self, url: &str) -> Result<String, HttpError> {
+    /// authenticated call (a 401 is an auth rejection).
+    /// `freshcrab_403_rule` decides whether a 403 may read as
+    /// a corroborated throttle: freshcrab's `get_auth` yes,
+    /// the geectl domain's Basic/Signature arms never. Neither
+    /// records the credential itself.
+    fn get_authed_canned(&self, url: &str, freshcrab_403_rule: bool) -> Result<String, HttpError> {
         self.stall_if_stalled(url);
         self.authed_gets.lock().unwrap().push(url.to_string());
         self.check_header_required(url, None)?;
@@ -1649,6 +1664,33 @@ impl FakeHttpClient {
             url,
             "no canned response",
             true,
+            freshcrab_403_rule,
+        )
+    }
+
+    /// Serve one bearer canned GET: record the URL in
+    /// `bearer_gets` (never the token) and map the canned
+    /// status as a credentialed call. `freshcrab_403_rule`
+    /// decides whether a 403 may read as a corroborated
+    /// throttle: freshcrab's `get_bearer` yes, the geectl
+    /// domain's Bearer arm never.
+    fn get_bearer_canned(
+        &self,
+        url: &str,
+        token: &str,
+        freshcrab_403_rule: bool,
+    ) -> Result<String, HttpError> {
+        self.stall_if_stalled(url);
+        self.bearer_gets.lock().unwrap().push(url.to_string());
+        self.check_header_required(url, None)?;
+        self.check_bearer_required(url, Some(token), true)?;
+        canned(
+            &self.responses,
+            Some(&self.response_headers),
+            url,
+            "no canned response",
+            true,
+            freshcrab_403_rule,
         )
     }
 
@@ -1750,12 +1792,14 @@ fn geectl_credentialed(
 /// Turn a canned (status, body) pair into the `HttpClient` result:
 /// 2xx is the body, 404 is a not-found, 429 is a rate limit, and any
 /// other status is a plain failure — except on a credentialed call
-/// (`auth` true), where 401/403 is an auth rejection. A missing
-/// canned response is a plain failure. The status mapping mirrors
-/// the real client's (`map_ureq_error` / `map_ureq_auth_error` /
-/// `map_ureq_webhook_error`), so
-/// a test that cans a 429 exercises the same variant production
-/// reads.
+/// (`auth` true), where a 401 is an auth rejection and a 403 is a
+/// forbidden, or a rate limit when `freshcrab_403_rule` applies
+/// freshcrab's corroborated-throttle rule. The geectl domain
+/// passes the rule off: geectl's transport reads a 403 as an
+/// auth failure, and freshcrab's rule must not leak there. A
+/// missing canned response is a plain failure. The status
+/// mapping mirrors the real client's, so a test that cans a 429
+/// exercises the same variant production reads.
 #[cfg(any(test, feature = "test-support"))]
 fn canned(
     responses: &HashMap<String, (u16, String)>,
@@ -1763,6 +1807,7 @@ fn canned(
     url: &str,
     missing: &str,
     auth: bool,
+    freshcrab_403_rule: bool,
 ) -> Result<String, HttpError> {
     let Some((status, body)) = responses.get(url) else {
         return Err(HttpError::Other(format!("{missing} for {url}")));
@@ -1784,12 +1829,14 @@ fn canned(
                 .and_then(|headers| headers.get(url))
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            if credentialed_403_is_rate_limited(
-                canned_headers
-                    .iter()
-                    .map(|(name, value)| (name.as_str(), value.as_str())),
-                body,
-            ) {
+            if freshcrab_403_rule
+                && credentialed_403_is_rate_limited(
+                    canned_headers
+                        .iter()
+                        .map(|(name, value)| (name.as_str(), value.as_str())),
+                    body,
+                )
+            {
                 Err(HttpError::RateLimited(format!(
                     "http status: {status} (rate limited) for {url}"
                 )))
@@ -1885,6 +1932,7 @@ impl HttpClient for FakeHttpClient {
             url,
             "no canned response",
             false,
+            true,
         )
     }
 
@@ -1898,6 +1946,7 @@ impl HttpClient for FakeHttpClient {
             Some(&self.response_headers),
             url,
             "no canned response",
+            true,
             true,
         )
     }
@@ -1953,7 +2002,7 @@ impl HttpClient for FakeHttpClient {
 
     fn get_auth(&self, url: &str, username: &str, password: &str) -> Result<String, HttpError> {
         let _ = (username, password);
-        self.get_authed_canned(url)
+        self.get_authed_canned(url, true)
     }
 
     fn get_bearer(&self, url: &str, token: &str) -> Result<String, HttpError> {
@@ -1961,20 +2010,11 @@ impl HttpClient for FakeHttpClient {
         // credential, and a recorded token would leak into test
         // output on a failure. The canned status mapping is the
         // credentialed one, like `get_auth`: a 401 is an auth
-        // rejection, a 403 a forbidden. A URL with a required token rejects any other
+        // rejection, a 403 a forbidden or a corroborated
+        // throttle. A URL with a required token rejects any other
         // token first: the required token is a fixture the test
         // supplied, not a presented token recorded here.
-        self.stall_if_stalled(url);
-        self.bearer_gets.lock().unwrap().push(url.to_string());
-        self.check_header_required(url, None)?;
-        self.check_bearer_required(url, Some(token), true)?;
-        canned(
-            &self.responses,
-            Some(&self.response_headers),
-            url,
-            "no canned response",
-            true,
-        )
+        self.get_bearer_canned(url, token, true)
     }
 
     fn get_header(&self, url: &str, name: &str, value: &str) -> Result<String, HttpError> {
@@ -1994,11 +2034,12 @@ impl HttpClient for FakeHttpClient {
             url,
             "no canned response",
             true,
+            true,
         )
     }
 
     fn post(&self, url: &str, body: &str, auth: Option<(&str, &str)>) -> Result<String, HttpError> {
-        self.post_canned(url, body, auth.is_some())
+        self.post_canned(url, body, auth.is_some(), true)
     }
 }
 
@@ -2021,19 +2062,21 @@ impl geectl::http::HttpClient for FakeHttpClient {
         credentials: &geectl::auth::Credentials,
     ) -> Result<String, geectl::error::GeectlError> {
         match credentials {
-            geectl::auth::Credentials::Basic { username, password } => {
-                // The fake's `get_auth` records the URL in `authed_gets`
-                // and models a 401/403 as an auth rejection, exactly as
-                // the production path does.
-                <Self as HttpClient>::get_auth(self, url, username, password)
+            geectl::auth::Credentials::Basic { .. } => {
+                // Records the URL in `authed_gets` and models a
+                // 401/403 as an auth failure, exactly as
+                // geectl's transport does — freshcrab's
+                // corroborated-403 throttle rule stays off in
+                // this domain.
+                self.get_authed_canned(url, false)
                     .map_err(|e| crate::error::http_to_geectl(&e))
             }
             geectl::auth::Credentials::Bearer { token } => {
-                // The fake's `get_bearer` records the URL in
-                // `bearer_gets` and enforces a bearer-required
-                // fixture, exactly as the production path
-                // presents the token.
-                <Self as HttpClient>::get_bearer(self, url, token)
+                // Records the URL in `bearer_gets` and enforces
+                // a bearer-required fixture, exactly as the
+                // production path presents the token; the 403
+                // mapping is geectl's, not freshcrab's.
+                self.get_bearer_canned(url, token, false)
                     .map_err(|e| crate::error::http_to_geectl(&e))
             }
             // No credentials: a plain unauthenticated read,
@@ -2050,7 +2093,7 @@ impl geectl::http::HttpClient for FakeHttpClient {
             // the fake records an authed get and models a
             // 401/403 as an auth rejection, like Basic.
             geectl::auth::Credentials::Signature { .. } => self
-                .get_authed_canned(url)
+                .get_authed_canned(url, false)
                 .map_err(|e| crate::error::http_to_geectl(&e)),
             geectl::auth::Credentials::SshKey { .. } => Err(ssh_key_http_refusal()),
         }
@@ -2133,7 +2176,7 @@ impl geectl::http::HttpClient for FakeHttpClient {
         credentials: &geectl::auth::Credentials,
     ) -> Result<String, geectl::error::GeectlError> {
         let credentialed = geectl_credentialed(credentials)?;
-        self.post_canned(url, body, credentialed)
+        self.post_canned(url, body, credentialed, false)
             .map_err(|e| crate::error::http_to_geectl(&e))
     }
 
@@ -2214,6 +2257,7 @@ impl geectl::http::HttpClient for FakeHttpClient {
             url,
             "no canned put response",
             credentialed,
+            false,
         )
         .map_err(|e| crate::error::http_to_geectl(&e))
     }
@@ -2243,6 +2287,7 @@ impl geectl::http::HttpClient for FakeHttpClient {
             url,
             "no canned delete response",
             credentialed,
+            false,
         )
         .map_err(|e| crate::error::http_to_geectl(&e))
     }
@@ -4371,6 +4416,26 @@ mod tests {
             ),
             Some("Forbidden".to_string())
         );
+        // An escaped spelling of the duplicate key is the same
+        // key in both readings: the last value wins.
+        assert_eq!(
+            error_body_message(
+                r#"{"message": "Forbidden", "mess\u0061ge": "API rate limit exceeded"}"#
+            ),
+            Some("API rate limit exceeded".to_string())
+        );
+        assert_eq!(
+            error_body_message(
+                r#"{"message": "Forbidden", "mess\u0061ge": "API rate limit exceeded", "pad": ""#
+            ),
+            Some("API rate limit exceeded".to_string())
+        );
+        assert_eq!(
+            error_body_message(
+                r#"{"message": "API rate limit exceeded", "mess\u0061ge": "Forbidden", "pad": ""#
+            ),
+            Some("Forbidden".to_string())
+        );
         // A last duplicate that is not a string has no message,
         // like the strict parse.
         assert_eq!(
@@ -4426,6 +4491,58 @@ mod tests {
             .unwrap_err();
         assert!(err.is_forbidden(), "{err:?}");
         assert!(!err.is_rate_limited(), "{err:?}");
+    }
+
+    #[test]
+    fn fake_geectl_403_rate_limit_signal_stays_auth_failure() {
+        // The corroborated-403 throttle rule is freshcrab's
+        // credentialed mapping, not geectl's: geectl's transport
+        // reads a 403 as an auth failure (its one OBS
+        // result-limit marker aside), so a canned OBS/Gitea 403
+        // naming a rate limit must not leak into the geectl
+        // domain as RateLimited on any verb.
+        use geectl::auth::Credentials;
+        use geectl::error::ErrorKind;
+        use geectl::http::HttpClient as GeectlHttpClient;
+        let body = r#"{"message": "API rate limit exceeded"}"#;
+        let http = FakeHttpClient::new()
+            .with_status_headers(
+                "https://example.invalid/get",
+                403,
+                &[("Retry-After", "60"), ("X-RateLimit-Remaining", "5")],
+                body,
+            )
+            .with_post_status_headers(
+                "https://example.invalid/post",
+                403,
+                &[("Retry-After", "60"), ("X-RateLimit-Remaining", "5")],
+                body,
+            )
+            .with_put_status("https://example.invalid/put", 403, body)
+            .with_delete_status("https://example.invalid/delete", 403, body);
+        let creds = Credentials::Basic {
+            username: "u".to_string(),
+            password: crate::test_support::fake_password(),
+        };
+        for err in [
+            GeectlHttpClient::get_with(&http, "https://example.invalid/get", &creds).unwrap_err(),
+            GeectlHttpClient::post(&http, "https://example.invalid/post", "{}", &creds)
+                .unwrap_err(),
+            GeectlHttpClient::put(&http, "https://example.invalid/put", "{}", &creds).unwrap_err(),
+            GeectlHttpClient::delete(&http, "https://example.invalid/delete", &creds).unwrap_err(),
+        ] {
+            assert_eq!(err.kind(), ErrorKind::AuthFailed, "{err:?}");
+        }
+        // The same canned POST through freshcrab's own client
+        // keeps the corroborated-throttle reading.
+        let err = HttpClient::post(
+            &http,
+            "https://example.invalid/post",
+            "{}",
+            Some(("u", &crate::test_support::fake_password())),
+        )
+        .unwrap_err();
+        assert!(err.is_rate_limited(), "{err:?}");
     }
 
     #[test]
