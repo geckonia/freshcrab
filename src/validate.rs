@@ -34,20 +34,15 @@ pub fn is_email_like(value: &str) -> bool {
     }
 }
 
-/// True when the value is a GitHub `owner/repo` pair: exactly one
-/// `/`, both halves non-empty, each segment only ASCII letters,
-/// digits, `-`, `_` or `.` and never all dots. This is the same
-/// grammar the GitHub releases checker validates before
-/// interpolating the repo into its request URL (a `?` or a second
-/// `/` in a segment would rewrite the request; a segment
-/// with no alphanumeric character names nothing), so a value that
-/// passes here is one the checker accepts — config load and the
-/// checker never disagree. (The GitHub repos rule.)
 /// GitHub top-level routes that are not owners: `github.com/orgs/foo`
 /// is an organization page and `github.com/topics/rust` a topic
 /// page, never the repositories `orgs/foo` or `topics/rust`. The
 /// owner half of an `owner/repo` pair must not name one, in any
-/// case — GitHub owners are case-insensitive.
+/// case — GitHub owners are case-insensitive. The list is the
+/// route names GitHub itself serves at the top level (pages,
+/// redirects, and login-gated routes), audited against the
+/// live site; a name that is a real owner (`github`, `git`,
+/// `actions`, `community`, ...) is not listed.
 const GITHUB_RESERVED_OWNERS: &[&str] = &[
     "about",
     "account",
@@ -56,15 +51,21 @@ const GITHUB_RESERVED_OWNERS: &[&str] = &[
     "apps",
     "blog",
     "business",
+    "codespaces",
     "collections",
     "contact",
+    "copilot",
     "dashboard",
     "developer",
+    "discussions",
     "enterprise",
+    "enterprises",
+    "events",
     "explore",
     "features",
     "gist",
     "gists",
+    "guides",
     "help",
     "home",
     "issues",
@@ -72,24 +73,45 @@ const GITHUB_RESERVED_OWNERS: &[&str] = &[
     "login",
     "logout",
     "marketplace",
+    "mirrors",
+    "mobile",
     "new",
     "notifications",
     "organizations",
     "orgs",
+    "pages",
+    "partners",
     "pricing",
     "pull",
     "pulls",
+    "readme",
+    "repositories",
     "search",
     "security",
     "settings",
     "site",
     "sponsors",
+    "stars",
+    "status",
     "support",
+    "terms",
     "topics",
     "trending",
     "users",
+    "watching",
+    "wiki",
 ];
 
+/// True when the value is a GitHub `owner/repo` pair: exactly one
+/// `/`, both halves non-empty, each segment only ASCII letters,
+/// digits, `-`, `_` or `.` and never all dots, and the owner
+/// not a reserved top-level route. This is the same grammar
+/// the GitHub releases checker validates before interpolating
+/// the repo into its request URL (a `?` or a second `/` in a
+/// segment would rewrite the request; a segment with no
+/// alphanumeric character names nothing), so a value that
+/// passes here is one the checker accepts — config load and
+/// the checker never disagree. (The GitHub repos rule.)
 pub fn is_owner_repo(value: &str) -> bool {
     let Some((owner, repo)) =
         crate::ident::split_repository(crate::sources::ForgeKind::GitHub, value)
@@ -227,7 +249,29 @@ mod tests {
     fn is_owner_repo_rejects_github_reserved_owners() {
         // Top-level GitHub routes are not owners, in any case;
         // the checker and config load share this grammar.
-        for value in ["orgs/foo", "topics/rust", "Orgs/foo", "explore/foo"] {
+        for value in [
+            "orgs/foo",
+            "topics/rust",
+            "Orgs/foo",
+            "explore/foo",
+            "enterprises/foo",
+            "codespaces/foo",
+            "copilot/foo",
+            "stars/foo",
+            "watching/foo",
+            "discussions/foo",
+            "events/foo",
+            "mobile/foo",
+            "readme/foo",
+            "repositories/foo",
+            "terms/foo",
+            "pages/foo",
+            "partners/foo",
+            "status/foo",
+            "wiki/foo",
+            "mirrors/foo",
+            "guides/foo",
+        ] {
             assert!(!is_owner_repo(value), "{value}");
         }
         assert!(is_owner_repo("owner/topics"));

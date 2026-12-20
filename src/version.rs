@@ -156,13 +156,6 @@ fn spec_macro_definition_parts(line: &str) -> Option<(String, Option<String>)> {
     Some((name.to_string(), value))
 }
 
-/// One `%define` / `%global` line with a value: `(name, value)`,
-/// or None when the line is not a definition or carries no value.
-pub(crate) fn spec_macro_definition(line: &str) -> Option<(String, String)> {
-    let (name, value) = spec_macro_definition_parts(line)?;
-    Some((name, value?))
-}
-
 /// The macro name of one `%undefine` line, or `None` when the
 /// line is not an undefinition. The keyword matches
 /// ASCII-casefolded and needs a following space, like the

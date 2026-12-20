@@ -152,30 +152,31 @@ fn find_host_path<'a>(url: &'a ParsedUrl, host: &str) -> Option<&'a str> {
 const KNOWN_GITLAB_HOSTS: &[&str] = &["invent.kde.org", "salsa.debian.org"];
 
 /// The `(host, path)` of a GitLab URL, or None: a
-/// `gitlab.<host>/<project>` URL, a known GitLab host, or
-/// `www.gitlab.com` (normalized to `gitlab.com`). The host is
-/// the authority, explicit port included; the project is the
-/// path after it.
+/// `gitlab.<host>/<project>` URL or a known GitLab host. A
+/// leading `www.` names the same authority as the bare host
+/// (as `host_matches` treats it for the other forges), so it
+/// is stripped before the checks and from the returned host,
+/// explicit port included: `www.gitlab.com`,
+/// `www.invent.kde.org` and `www.gitlab.example.com` name
+/// `gitlab.com`, `invent.kde.org` and `gitlab.example.com`.
 fn find_gitlab_host(url: &ParsedUrl) -> Option<(String, &str)> {
     let path = url.path.strip_prefix('/')?;
     if path.is_empty() {
         return None;
     }
-    if url.host == "www.gitlab.com" {
-        let host = match url.host_with_port.strip_prefix("www.gitlab.com") {
-            Some(port) => format!("gitlab.com{port}"),
-            None => "gitlab.com".to_string(),
-        };
-        return Some((host, path));
+    let host = url.host.strip_prefix("www.").unwrap_or(&url.host);
+    let host_with_port = url
+        .host_with_port
+        .strip_prefix("www.")
+        .unwrap_or(&url.host_with_port);
+    if KNOWN_GITLAB_HOSTS.contains(&host) || host == "gitlab.com" {
+        return Some((host_with_port.to_string(), path));
     }
-    if KNOWN_GITLAB_HOSTS.contains(&url.host.as_str()) {
-        return Some((url.host_with_port.clone(), path));
-    }
-    let rest = url.host.strip_prefix("gitlab.")?;
+    let rest = host.strip_prefix("gitlab.")?;
     if rest.is_empty() {
         return None;
     }
-    Some((url.host_with_port.clone(), path))
+    Some((host_with_port.to_string(), path))
 }
 
 /// Percent-decode one URL segment (scoped npm names arrive encoded
@@ -512,49 +513,73 @@ fn spec_tag_value<'a>(line: &'a str, tag: &str) -> Option<&'a str> {
 }
 
 /// Read `Name:` / `URL:` / `Source0:` from a spec, macro-expanded.
-/// First occurrence wins for each tag; `Source:` counts as `Source0:`.
+/// First unguarded occurrence wins for each tag; `Source:`
+/// counts as `Source0:`. Only the preamble counts: defines
+/// and tags past the first section header are not preamble
+/// facts, and a guarded (`%if`) tag naming a different value
+/// than the unguarded one — or standing alone — makes the
+/// tag unresolvable instead of picking a branch. Guarded
+/// definitions are unresolvable through the shared collector,
+/// so a source built from one stays macro-tainted.
 pub fn parse_spec_sources(spec_text: &str) -> SpecSources {
-    let mut defs: std::collections::HashMap<String, Option<String>> =
-        std::collections::HashMap::new();
-    let mut name: Option<String> = None;
-    let mut url: Option<String> = None;
-    let mut source0: Option<String> = None;
-    for line in spec_text.lines() {
-        if let Some((key, value)) = crate::version::spec_macro_definition(line) {
-            match defs.get(&key) {
-                Some(Some(existing)) if *existing != value => {
-                    defs.insert(key, None);
-                }
-                Some(None) => {}
-                _ => {
-                    defs.insert(key, Some(value));
-                }
+    let lines = crate::version::spec_preamble_lines(spec_text);
+    let mut defs = crate::version::collect_spec_macros(
+        &lines,
+        crate::version::MacroDuplicatePolicy::Ambiguous,
+    );
+    // One tag slot: the first unguarded value, plus every
+    // guarded value that could override it.
+    #[derive(Default)]
+    struct TagSlot {
+        value: Option<String>,
+        guarded: Vec<String>,
+    }
+    impl TagSlot {
+        fn offer(&mut self, value: String, guarded: bool) {
+            if guarded {
+                self.guarded.push(value);
+            } else if self.value.is_none() {
+                self.value = Some(value);
             }
         }
-        if name.is_none() {
-            name = spec_tag_value(line, "Name:").map(str::to_string);
-        }
-        if url.is_none() {
-            url = spec_tag_value(line, "URL:").map(str::to_string);
-        }
-        if source0.is_none() {
-            source0 = spec_tag_value(line, "Source0:")
-                .or_else(|| spec_tag_value(line, "Source:"))
-                .map(str::to_string);
+        fn resolve(self) -> Option<String> {
+            let value = self.value?;
+            if self.guarded.iter().any(|guarded| guarded != &value) {
+                return None;
+            }
+            Some(value)
         }
     }
-    if let Some(name) = name {
+    let mut name = TagSlot::default();
+    let mut url = TagSlot::default();
+    let mut source0 = TagSlot::default();
+    for (line, guarded) in &lines {
+        if let Some(value) = spec_tag_value(line, "Name:") {
+            name.offer(value.to_string(), *guarded);
+        }
+        if let Some(value) = spec_tag_value(line, "URL:") {
+            url.offer(value.to_string(), *guarded);
+        }
+        if let Some(value) =
+            spec_tag_value(line, "Source0:").or_else(|| spec_tag_value(line, "Source:"))
+        {
+            source0.offer(value.to_string(), *guarded);
+        }
+    }
+    if let Some(name) = name.resolve() {
         let expanded = crate::version::expand_spec_macros(&name, &defs, true);
         defs.insert("name".to_string(), Some(expanded));
     }
-    if let Some(url) = url {
+    if let Some(url) = url.resolve() {
         defs.insert(
             "url".to_string(),
             Some(crate::version::expand_spec_macros(&url, &defs, true)),
         );
     }
     let url = defs.get("url").cloned().flatten();
-    let source0 = source0.map(|src| crate::version::expand_spec_macros(&src, &defs, true));
+    let source0 = source0
+        .resolve()
+        .map(|src| crate::version::expand_spec_macros(&src, &defs, true));
     SpecSources { url, source0 }
 }
 
@@ -861,6 +886,23 @@ mod tests {
             "https://github.com/explore/foo",
             "https://github.com/marketplace/foo",
             "https://github.com/settings/profile",
+            "https://github.com/enterprises/foo",
+            "https://github.com/codespaces/foo",
+            "https://github.com/copilot/foo",
+            "https://github.com/stars/foo",
+            "https://github.com/watching/foo",
+            "https://github.com/discussions/foo",
+            "https://github.com/events/foo",
+            "https://github.com/mobile/foo",
+            "https://github.com/readme/foo",
+            "https://github.com/repositories/foo",
+            "https://github.com/terms/foo",
+            "https://github.com/pages/foo",
+            "https://github.com/partners/foo",
+            "https://github.com/status/foo",
+            "https://github.com/wiki/foo",
+            "https://github.com/mirrors/foo",
+            "https://github.com/guides/foo",
         ] {
             assert_eq!(parse_forge_url(url), None, "{url}");
         }
@@ -938,6 +980,38 @@ mod tests {
                 project: "group/foo".to_string(),
             })
         );
+        // The `www.` form names the same authority for every
+        // GitLab host shape, not only gitlab.com.
+        for (url, host) in [
+            ("https://www.invent.kde.org/plasma/kwin", "invent.kde.org"),
+            (
+                "https://www.salsa.debian.org/debian/foo",
+                "salsa.debian.org",
+            ),
+            (
+                "https://www.gitlab.example.com/group/foo",
+                "gitlab.example.com",
+            ),
+            (
+                "https://www.gitlab.example.com:8443/group/foo",
+                "gitlab.example.com:8443",
+            ),
+        ] {
+            assert_eq!(
+                parse_forge_url(url),
+                Some(Forge::GitLab {
+                    host: host.to_string(),
+                    project: if host.starts_with("invent") {
+                        "plasma/kwin".to_string()
+                    } else if host.starts_with("salsa") {
+                        "debian/foo".to_string()
+                    } else {
+                        "group/foo".to_string()
+                    },
+                }),
+                "{url}"
+            );
+        }
         // An unlisted non-`gitlab.` host is not assumed GitLab.
         assert_eq!(parse_forge_url("https://example.com/group/foo"), None);
     }
@@ -1327,6 +1401,36 @@ mod tests {
         assert_eq!(
             sources.source0,
             Some("https://github.com/owner/foo/archive/v1.0.tar.gz".to_string())
+        );
+    }
+
+    #[test]
+    fn spec_sources_stop_at_the_first_section_and_guard() {
+        // Defines and tags in a section body, or guarded by
+        // `%if`, are not preamble facts: a section-local define
+        // must not expand the source, and a guarded tag is not
+        // the package's source.
+        let spec = "Name: foo\nVersion: 1.0\nSource0: https://example.com/%{flavor}/foo-1.0.tar.gz\n%build\n%define flavor stable\n";
+        assert_eq!(
+            parse_spec_sources(spec).source0,
+            Some("https://example.com/%{flavor}/foo-1.0.tar.gz".to_string())
+        );
+        let spec = "Name: foo\nVersion: 1.0\n%if 0%{?fedora}\nSource0: https://github.com/owner/foo/archive/v1.0.tar.gz\n%endif\n";
+        assert_eq!(parse_spec_sources(spec).source0, None);
+        let spec = "Name: foo\nVersion: 1.0\n%description\nSource0: https://github.com/owner/foo/archive/v1.0.tar.gz\n";
+        assert_eq!(parse_spec_sources(spec).source0, None);
+        // The conditional value form expands through the shared
+        // machinery, defined and undefined.
+        let spec =
+            "%define dist 1\nName: foo\nSource0: https://example.com/foo%{?dist:.fc}-1.0.tar.gz\n";
+        assert_eq!(
+            parse_spec_sources(spec).source0,
+            Some("https://example.com/foo.fc-1.0.tar.gz".to_string())
+        );
+        let spec = "Name: foo\nSource0: https://example.com/foo%{?dist:.fc}-1.0.tar.gz\n";
+        assert_eq!(
+            parse_spec_sources(spec).source0,
+            Some("https://example.com/foo-1.0.tar.gz".to_string())
         );
     }
 
