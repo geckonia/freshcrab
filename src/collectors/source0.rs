@@ -360,8 +360,15 @@ fn is_archive_file(file: &str) -> bool {
 /// crates.io, PyPI — in that order.
 pub fn parse_forge_url(url: &str) -> Option<Forge> {
     let url = parse_url(url)?;
-    // GitHub: github.com/<owner>/<repo>.
-    if let Some(rest) = find_host_path(&url, "github.com") {
+    // GitHub: github.com/<owner>/<repo>. The codeload archive
+    // host names the same pair (`codeload.github.com/<owner>/
+    // <repo>/tar.gz/<ref>`): it is allowed explicitly (with
+    // its `www.` form, like every other authority here),
+    // without restoring arbitrary github.com subdomains as
+    // the GitHub authority.
+    let github_rest =
+        find_host_path(&url, "github.com").or_else(|| find_host_path(&url, "codeload.github.com"));
+    if let Some(rest) = github_rest {
         let mut segments = rest.split('/');
         let owner = percent_decode(segments.next().unwrap_or(""));
         let repo = percent_decode(segments.next().unwrap_or(""));
@@ -1045,6 +1052,22 @@ mod tests {
                 repo: "repo".to_string(),
             })
         );
+        // The archive host is allowed explicitly: a codeload
+        // tarball URL names the same owner/repo, without
+        // restoring arbitrary github.com subdomains.
+        for url in [
+            "https://codeload.github.com/owner/repo/tar.gz/v1.0",
+            "https://www.codeload.github.com/owner/repo/zip/v1.0",
+        ] {
+            assert_eq!(
+                parse_forge_url(url),
+                Some(Forge::GitHub {
+                    owner: "owner".to_string(),
+                    repo: "repo".to_string(),
+                }),
+                "{url}"
+            );
+        }
         assert_eq!(
             parse_forge_url("https://www.crates.io/crates/foo"),
             Some(Forge::Crates {
