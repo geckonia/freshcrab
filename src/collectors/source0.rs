@@ -171,14 +171,13 @@ fn percent_decode(value: &str) -> String {
 }
 
 /// True when one decoded registry-name component is usable:
-/// non-empty, never all dots, and only ASCII letters, digits,
+/// it carries an alphanumeric character and only ASCII letters, digits,
 /// `-`, `_` or `.` (npm also allows `~`). A decoded `/` or a
 /// macro remnant (`%{name}`) fails here, so an encoded
 /// separator cannot manufacture an empty or extra component
 /// that then wins as the registry identity.
 fn valid_registry_component(component: &str, allow_tilde: bool) -> bool {
-    !component.is_empty()
-        && !component.chars().all(|ch| ch == '.')
+    component.chars().any(|ch| ch.is_ascii_alphanumeric())
         && component.chars().all(|ch| {
             ch.is_ascii_alphanumeric()
                 || ch == '-'
@@ -240,7 +239,11 @@ fn parse_npm_name(url: &ParsedUrl) -> Option<String> {
     let valid = match name.strip_prefix('@') {
         Some(scoped) => match scoped.split_once('/') {
             Some((scope, package)) => {
-                valid_registry_component(scope, true)
+                // The tarball markers are not a package name
+                // scoped either: `@scope/-` names no package.
+                package != "-"
+                    && package != "-v1"
+                    && valid_registry_component(scope, true)
                     && valid_registry_component(package, true)
                     && !package.contains('/')
             }
@@ -271,7 +274,9 @@ fn parse_crates_name(url: &ParsedUrl) -> Option<String> {
     };
     let end = rest.find('/').unwrap_or(rest.len());
     let name = percent_decode(&rest[..end]);
-    if valid_registry_component(&name, false) {
+    if name.starts_with(|ch: char| ch.is_ascii_alphanumeric())
+        && valid_registry_component(&name, false)
+    {
         return Some(name);
     }
     None
@@ -296,7 +301,9 @@ fn parse_pypi_name(url: &ParsedUrl) -> Option<String> {
         let _letter = segments.next();
         if let Some(name) = segments.next() {
             let name = percent_decode(name);
-            if valid_registry_component(&name, false) {
+            if name.starts_with(|ch: char| ch.is_ascii_alphanumeric())
+                && valid_registry_component(&name, false)
+            {
                 return Some(name);
             }
         }
@@ -305,7 +312,9 @@ fn parse_pypi_name(url: &ParsedUrl) -> Option<String> {
         if let Some(rest) = path.strip_prefix(prefix) {
             let end = rest.find('/').unwrap_or(rest.len());
             let name = percent_decode(&rest[..end]);
-            if valid_registry_component(&name, false) {
+            if name.starts_with(|ch: char| ch.is_ascii_alphanumeric())
+                && valid_registry_component(&name, false)
+            {
                 return Some(name);
             }
         }
@@ -1127,6 +1136,27 @@ mod tests {
             "https://registry.npmjs.org/foo%2Fbar",
             "https://crates.io/api/v1/crates/foo%2Fbar/1.2.3/download",
             "https://pypi.org/project/foo%2Fbar/",
+        ] {
+            assert_eq!(parse_forge_url(url), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn punctuation_only_components_name_nothing() {
+        // A component with no alphanumeric character is not a
+        // name: the npm tarball marker `-` (or `-v1`) must not
+        // win as a scoped package, and the forge/registry twins
+        // name nothing either.
+        for url in [
+            "https://registry.npmjs.org/@scope/-/pkg-1.0.tgz",
+            "https://registry.npmjs.org/@scope/-v1/pkg-1.0.tgz",
+            "https://registry.npmjs.org/@-/pkg",
+            "https://crates.io/api/v1/crates/-/1.2.3/download",
+            "https://pypi.org/project/-/",
+            "https://github.com/-/repo",
+            "https://github.com/owner/-",
+            "https://gitlab.com/-/foo",
+            "https://gitlab.com/group/-",
         ] {
             assert_eq!(parse_forge_url(url), None, "{url}");
         }
