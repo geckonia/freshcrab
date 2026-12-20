@@ -66,6 +66,11 @@ pub(crate) fn trim_owned(mut value: String) -> String {
     let end = start + trimmed.len();
     value.drain(..start);
     value.truncate(end - start);
+    // A heavily padded field does not keep its padded
+    // capacity in whatever map stores the trimmed value.
+    if value.capacity() > value.len().saturating_mul(2).max(64) {
+        value.shrink_to_fit();
+    }
     value
 }
 
@@ -570,6 +575,9 @@ mod tests {
         assert_eq!(trimmed.as_ptr(), ptr, "unpadded value keeps its buffer");
         assert_eq!(trim_owned(String::from("  tmux\t")), "tmux");
         assert_eq!(trim_owned(String::from("   ")), "");
+        let padded = trim_owned(format!("{}tmux{}", " ".repeat(4096), " ".repeat(4096)));
+        assert_eq!(padded, "tmux");
+        assert!(padded.capacity() < 4096, "padded capacity is released");
         assert_eq!(trim_owned(String::new()), "");
     }
 
