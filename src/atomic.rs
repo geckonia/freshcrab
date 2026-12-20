@@ -271,6 +271,61 @@ pub(crate) fn is_symlink_loop(error: &std::io::Error) -> bool {
     }
 }
 
+/// Write `bytes` to `path` in place, refusing a symlink or any
+/// other non-regular file at `path`: the open carries
+/// `O_NOFOLLOW` and `O_NONBLOCK`, and the opened fd is
+/// re-validated with fstat before anything is truncated, so a
+/// link planted where a regular file is expected (a checkout
+/// entry a package controls) can never redirect the write
+/// outside the directory the caller named. `O_NONBLOCK` keeps
+/// a FIFO at `path` from blocking the open; it is inert on the
+/// regular file the fstat check admits. A missing file is
+/// created with the umask default mode, like `fs::write`; an
+/// existing regular file keeps its mode and is truncated only
+/// after the check. Not atomic: callers that need a torn-write
+/// proof use the rename-based writes above; this is for a
+/// scratch checkout whose commit re-reads the tree.
+pub(crate) fn write_regular_file_no_follow(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    // Pre-check like the guarded read: the steady-state
+    // non-regular entry refuses with the same message the
+    // fstat check gives, instead of the raw open error (a
+    // FIFO open for write with no reader is ENXIO). The open
+    // flags and fstat below cover an entry swapped in after
+    // this check.
+    if let Ok(metadata) = std::fs::symlink_metadata(path)
+        && !metadata.is_file()
+    {
+        return Err(format!("cannot write file {path:?}: not a regular file"));
+    }
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = options.open(path).map_err(|e| {
+        if is_symlink_loop(&e) {
+            format!("cannot write file {path:?}: not a regular file")
+        } else {
+            format!("cannot write file {path:?}: {e}")
+        }
+    })?;
+    let opened = file
+        .metadata()
+        .map_err(|e| format!("cannot read metadata for {path:?}: {e}"))?;
+    if !opened.is_file() {
+        return Err(format!("cannot write file {path:?}: not a regular file"));
+    }
+    file.set_len(0)
+        .map_err(|e| format!("cannot write file {path:?}: {e}"))?;
+    file.write_all(bytes)
+        .map_err(|e| format!("cannot write file {path:?}: {e}"))?;
+    file.sync_all()
+        .map_err(|e| format!("cannot fsync file {path:?}: {e}"))?;
+    Ok(())
+}
+
 /// FNV-1a 64-bit offset basis: the starting hash for
 /// [`fnv1a_64`] and [`fnv1a_64_update`].
 pub(crate) const FNV1A_64_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
@@ -966,6 +1021,53 @@ mod tests {
             0o600
         );
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "one\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_regular_file_no_follow_refuses_a_symlink() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::write(&outside, "original\n").unwrap();
+        let link = dir.path().join("pkg.changes");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let err = write_regular_file_no_follow(&link, b"attacker bytes\n").unwrap_err();
+        assert!(err.contains("not a regular file"), "{err}");
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "original\n");
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the link itself stays in place for the caller to refuse on"
+        );
+    }
+
+    #[test]
+    fn write_regular_file_no_follow_creates_and_truncates() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("pkg.spec");
+        write_regular_file_no_follow(&path, b"longer contents\n").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"longer contents\n");
+        write_regular_file_no_follow(&path, b"short\n").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"short\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_regular_file_no_follow_refuses_a_fifo() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let fifo = dir.path().join("pkg.changes");
+        // mkfifo has no safe std wrapper; the coreutils
+        // binary is the test fixture, like the guarded-write
+        // FIFO test below.
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed: {status}");
+        let err = write_regular_file_no_follow(&fifo, b"bytes\n").unwrap_err();
+        assert!(err.contains("not a regular file"), "{err}");
     }
 
     #[test]
