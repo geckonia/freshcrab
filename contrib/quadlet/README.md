@@ -27,7 +27,11 @@ runs the daemon as
 `freshcrab --queue /var/lib/freshcrab/queue.json --review-ruleset /etc/freshcrab/review_ruleset.json daemon --config /etc/freshcrab/config.yaml`.
 Without `review_ruleset.json` beside the config, review-queue
 classification fails (the cycle still runs, but nothing
-classifies).
+classifies). The read-only mount also means a dashboard priority
+change cannot replace the config file: priority overrides are
+unavailable in this deployment (edit `priority_overrides` in the
+config by hand and restart), unlike the compose deployment,
+whose config directory is writable for exactly that write.
 
 An existing deployment creates the secrets it does not have yet
 and copies `review_ruleset.json` into `~/.config/freshcrab/`
@@ -204,6 +208,18 @@ The timer is enabled deliberately: unlike the skill's timer, which
 exists but is not enabled by install ("enable it after one watched
 run"), the daemon is meant to run unattended, so the nightly
 update runs from the start.
+
+Live workers have a runtime prerequisite this deployment does
+not meet: the opencode backend spawns each worker container
+itself, with `podman run`, and supervises it with `podman
+inspect`/`kill`, but the image ships no Podman binary and the
+units provide no runtime endpoint (no host socket mount, no
+`CONTAINER_HOST`), so live opencode workers cannot spawn here.
+Report-only and dry-run deployments never spawn and are
+unaffected; a live deployment uses a handover backend (`muse`
+or `external`) whose watcher runs outside, or a daemon
+deployment where Podman and its runtime endpoint are available
+to the daemon process.
 
 ## What changed from the skill shape
 
