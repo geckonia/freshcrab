@@ -33,8 +33,9 @@ struct CratesResponse {
     versions: Vec<CratesVersion>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Deserialize)]
 struct CratesCrate {
+    name: String,
     #[serde(default)]
     max_stable_version: Option<String>,
     #[serde(default)]
@@ -65,9 +66,15 @@ struct CratesVersion {
 /// when the preferred version is unusable — per-version dates are
 /// tolerated as absent by the date fallback, so a dateless response
 /// is indistinguishable from a crate with no dated stable version.
-pub fn parse_crates_response(body: &str) -> Result<VersionOutcome, HttpError> {
+pub fn parse_crates_response(body: &str, package: &str) -> Result<VersionOutcome, HttpError> {
     let response: CratesResponse = serde_json::from_str(body)
         .map_err(|e| HttpError::Other(format!("invalid crates.io response: {e}")))?;
+    if !response.krate.name.eq_ignore_ascii_case(package) {
+        return Err(HttpError::Other(format!(
+            "invalid crates.io response: name {} does not match {package}",
+            response.krate.name
+        )));
+    }
     // A crate with no versions at all is structurally incomplete:
     // a real crate always lists at least one version, so an empty
     // list is a malformed 200, not a no-stable miss — and without
@@ -153,7 +160,7 @@ impl<'a> Collector for CratesCollector<'a> {
         // `collect_outcomes`). A 200 with no stable version is not a
         // 404: the parse returns `NoStable` for that.
         match self.http.get(&url) {
-            Ok(body) => parse_crates_response(&body),
+            Ok(body) => parse_crates_response(&body, package),
             Err(e) if e.is_not_found() => Ok(VersionOutcome::NotFound),
             Err(e) => Err(e),
         }
@@ -167,13 +174,16 @@ mod tests {
     #[test]
     fn max_stable_version_extracted() {
         let body = r#"{
-            "crate": {"max_stable_version": "2.0.0", "newest_version": "2.0.0", "max_version": "2.0.0"},
+            "crate": {"name": "foo", "max_stable_version": "2.0.0", "newest_version": "2.0.0", "max_version": "2.0.0"},
             "versions": [
                 {"num": "1.0.0", "yanked": false, "created_at": "2022-01-01T00:00:00Z"},
                 {"num": "2.0.0", "yanked": false, "created_at": "2024-01-15T10:30:00Z"}
             ]
         }"#;
-        let candidate = parse_crates_response(body).unwrap().candidate().unwrap();
+        let candidate = parse_crates_response(body, "foo")
+            .unwrap()
+            .candidate()
+            .unwrap();
         assert_eq!(candidate.version, "2.0.0");
         assert_eq!(candidate.collector, "crates");
     }
@@ -185,13 +195,16 @@ mod tests {
         // `dist-tags.latest`: the dated fallback only runs when
         // the preferred version is unusable.
         let body = r#"{
-            "crate": {"max_stable_version": "2.0.0"},
+            "crate": {"name": "foo", "max_stable_version": "2.0.0"},
             "versions": [
                 {"num": "1.9.1", "yanked": false, "created_at": "2024-06-01T00:00:00Z"},
                 {"num": "2.0.0", "yanked": false, "created_at": "2024-01-15T10:30:00Z"}
             ]
         }"#;
-        let candidate = parse_crates_response(body).unwrap().candidate().unwrap();
+        let candidate = parse_crates_response(body, "foo")
+            .unwrap()
+            .candidate()
+            .unwrap();
         assert_eq!(candidate.version, "2.0.0");
     }
 
@@ -202,34 +215,40 @@ mod tests {
         // the newest dated stable instead of queueing an
         // unpublished version.
         let body = r#"{
-            "crate": {"max_stable_version": "2.0.0"},
+            "crate": {"name": "foo", "max_stable_version": "2.0.0"},
             "versions": [
                 {"num": "1.0.0", "yanked": false, "created_at": "2022-01-01T00:00:00Z"},
                 {"num": "1.9.1", "yanked": false, "created_at": "2024-06-01T00:00:00Z"}
             ]
         }"#;
-        let candidate = parse_crates_response(body).unwrap().candidate().unwrap();
+        let candidate = parse_crates_response(body, "foo")
+            .unwrap()
+            .candidate()
+            .unwrap();
         assert_eq!(candidate.version, "1.9.1");
     }
 
     #[test]
     fn prerelease_preferred_falls_back_to_newest_dated_stable() {
         let body = r#"{
-            "crate": {"max_stable_version": "3.0.0-beta.1", "newest_version": "3.0.0-beta.1"},
+            "crate": {"name": "foo", "max_stable_version": "3.0.0-beta.1", "newest_version": "3.0.0-beta.1"},
             "versions": [
                 {"num": "1.0.0", "yanked": false, "created_at": "2022-01-01T00:00:00Z"},
                 {"num": "2.0.0", "yanked": false, "created_at": "2024-01-15T10:30:00Z"},
                 {"num": "3.0.0-beta.1", "yanked": false, "created_at": "2024-06-01T00:00:00Z"}
             ]
         }"#;
-        let candidate = parse_crates_response(body).unwrap().candidate().unwrap();
+        let candidate = parse_crates_response(body, "foo")
+            .unwrap()
+            .candidate()
+            .unwrap();
         assert_eq!(candidate.version, "2.0.0");
     }
 
     #[test]
     fn yanked_versions_never_count() {
         let body = r#"{
-            "crate": {"max_stable_version": "2.0.0"},
+            "crate": {"name": "foo", "max_stable_version": "2.0.0"},
             "versions": [
                 {"num": "1.0.0", "yanked": false, "created_at": "2022-01-01T00:00:00Z"},
                 {"num": "2.0.0", "yanked": true, "created_at": "2024-01-15T10:30:00Z"}
@@ -237,7 +256,10 @@ mod tests {
         }"#;
         // The preferred version is yanked: the newest dated live
         // stable is 1.0.0.
-        let candidate = parse_crates_response(body).unwrap().candidate().unwrap();
+        let candidate = parse_crates_response(body, "foo")
+            .unwrap()
+            .candidate()
+            .unwrap();
         assert_eq!(candidate.version, "1.0.0");
     }
 
@@ -247,13 +269,13 @@ mod tests {
         // crate exists on crates.io, so it must never read as a
         // miss.
         let body = r#"{
-            "crate": {"max_stable_version": "3.0.0-beta.1"},
+            "crate": {"name": "foo", "max_stable_version": "3.0.0-beta.1"},
             "versions": [
                 {"num": "3.0.0-beta.1", "yanked": false, "created_at": "2024-06-01T00:00:00Z"}
             ]
         }"#;
         assert_eq!(
-            parse_crates_response(body).unwrap(),
+            parse_crates_response(body, "foo").unwrap(),
             VersionOutcome::NoStable
         );
     }
@@ -263,45 +285,48 @@ mod tests {
         // `9.0.0` sorts after `10.0.0` lexicographically; version
         // order must win the tie.
         let body = r#"{
-            "crate": {"max_stable_version": "11.0.0-beta.1"},
+            "crate": {"name": "foo", "max_stable_version": "11.0.0-beta.1"},
             "versions": [
                 {"num": "9.0.0", "yanked": false, "created_at": "2024-01-15T10:30:00Z"},
                 {"num": "10.0.0", "yanked": false, "created_at": "2024-01-15T10:30:00Z"},
                 {"num": "11.0.0-beta.1", "yanked": false, "created_at": "2024-06-01T00:00:00Z"}
             ]
         }"#;
-        let candidate = parse_crates_response(body).unwrap().candidate().unwrap();
+        let candidate = parse_crates_response(body, "foo")
+            .unwrap()
+            .candidate()
+            .unwrap();
         assert_eq!(candidate.version, "10.0.0");
     }
 
     #[test]
     fn invalid_json_is_err() {
-        assert!(parse_crates_response("not json").is_err());
+        assert!(parse_crates_response("not json", "foo").is_err());
     }
 
     #[test]
     fn missing_versions_is_err() {
         // Without a `versions` list the `max_stable_version` is
         // silently discarded and the read comes back a miss.
-        let body = r#"{"crate": {"max_stable_version": "2.0.0"}}"#;
-        assert!(parse_crates_response(body).is_err());
+        let body = r#"{"crate": {"name": "foo", "max_stable_version": "2.0.0"}}"#;
+        assert!(parse_crates_response(body, "foo").is_err());
     }
 
     #[test]
     fn empty_versions_is_err() {
-        let body = r#"{"crate": {"max_stable_version": "2.0.0"}, "versions": []}"#;
-        assert!(parse_crates_response(body).is_err());
+        let body = r#"{"crate": {"name": "foo", "max_stable_version": "2.0.0"}, "versions": []}"#;
+        assert!(parse_crates_response(body, "foo").is_err());
     }
 
     #[test]
     fn empty_crate_object_is_err() {
-        let body = r#"{"crate": {}}"#;
-        assert!(parse_crates_response(body).is_err());
+        let body = r#"{"crate": {"name": "foo"}}"#;
+        assert!(parse_crates_response(body, "foo").is_err());
     }
 
     #[test]
     fn proxy_error_object_is_err() {
-        assert!(parse_crates_response(r#"{"error": "proxy failure"}"#).is_err());
+        assert!(parse_crates_response(r#"{"error": "proxy failure"}"#, "foo").is_err());
     }
 
     #[test]
@@ -324,41 +349,60 @@ mod tests {
         // SemVer: `2.0.0-1` is a pre-release — `max_stable_version`
         // must not win over the stable 1.9.0.
         let body = r#"{
-            "crate": {"max_stable_version": "2.0.0-1"},
+            "crate": {"name": "foo", "max_stable_version": "2.0.0-1"},
             "versions": [
                 {"num": "1.9.0", "yanked": false, "created_at": "2024-01-15T10:30:00Z"},
                 {"num": "2.0.0-1", "yanked": false, "created_at": "2024-06-01T00:00:00Z"}
             ]
         }"#;
-        let candidate = parse_crates_response(body).unwrap().candidate().unwrap();
+        let candidate = parse_crates_response(body, "foo")
+            .unwrap()
+            .candidate()
+            .unwrap();
         assert_eq!(candidate.version, "1.9.0");
     }
 
     #[test]
     fn numeric_post_release_dated_is_prerelease() {
         let body = r#"{
-            "crate": {"max_stable_version": "3.0.0-beta.1"},
+            "crate": {"name": "foo", "max_stable_version": "3.0.0-beta.1"},
             "versions": [
                 {"num": "1.9.0", "yanked": false, "created_at": "2024-01-15T10:30:00Z"},
                 {"num": "2.0.0-1", "yanked": false, "created_at": "2024-07-01T00:00:00Z"},
                 {"num": "3.0.0-beta.1", "yanked": false, "created_at": "2024-06-01T00:00:00Z"}
             ]
         }"#;
-        let candidate = parse_crates_response(body).unwrap().candidate().unwrap();
+        let candidate = parse_crates_response(body, "foo")
+            .unwrap()
+            .candidate()
+            .unwrap();
         assert_eq!(candidate.version, "1.9.0");
     }
 
     #[test]
     fn blank_num_excluded_from_dated_fallback() {
         let body = r#"{
-            "crate": {"max_stable_version": "3.0.0-beta.1"},
+            "crate": {"name": "foo", "max_stable_version": "3.0.0-beta.1"},
             "versions": [
                 {"num": "", "yanked": false, "created_at": "2024-06-01T00:00:00Z"},
                 {"num": "1.0.0", "yanked": false, "created_at": "2024-01-15T10:30:00Z"},
                 {"num": "3.0.0-beta.1", "yanked": false, "created_at": "2024-06-01T00:00:00Z"}
             ]
         }"#;
-        let candidate = parse_crates_response(body).unwrap().candidate().unwrap();
+        let candidate = parse_crates_response(body, "foo")
+            .unwrap()
+            .candidate()
+            .unwrap();
         assert_eq!(candidate.version, "1.0.0");
+    }
+
+    #[test]
+    fn wrong_crate_name_is_err() {
+        use crate::http::FakeHttpClient;
+        let http = FakeHttpClient::new().with(
+            "https://crates.io/api/v1/crates/foo",
+            r#"{"crate": {"name": "bar", "max_stable_version": "9.9.9"}, "versions": [{"num": "9.9.9", "yanked": false, "created_at": "2024-01-15T10:30:00Z"}]}"#,
+        );
+        assert!(CratesCollector::new(&http).latest_version("foo").is_err());
     }
 }

@@ -21,23 +21,34 @@ struct AnityaResponse {
 
 #[derive(Debug, Deserialize)]
 struct AnityaProject {
+    name: String,
     #[serde(default)]
     version: Option<String>,
 }
 
 /// Parse an Anitya `/api/v2/projects/?name=<name>` response. Returns the
-/// latest version of the first matching project, or None for a genuine
-/// miss (no items, or no version on the first item). A body that fails
-/// to parse is an error, never a miss: a 200-with-garbage must read
-/// Lost, not NotFound (see `collect_outcomes`).
-pub fn parse_anitya_response(body: &str) -> Result<Option<Candidate>, HttpError> {
+/// latest version of the first project whose name matches `package`
+/// exactly, or None for a genuine miss (no items, or no version on the
+/// matching item). Items naming only other projects are contradictory
+/// evidence and read Lost. A body that fails to parse is an error,
+/// never a miss: a 200-with-garbage must read Lost, not NotFound
+/// (see `collect_outcomes`).
+pub fn parse_anitya_response(body: &str, package: &str) -> Result<Option<Candidate>, HttpError> {
     let response: AnityaResponse = serde_json::from_str(body)
         .map_err(|e| HttpError::Other(format!("invalid Anitya response: {e}")))?;
-    let Some(version) = response
+    let Some(project) = response
         .items
-        .first()
-        .and_then(|project| project.version.clone())
+        .iter()
+        .find(|project| project.name == package)
     else {
+        if response.items.is_empty() {
+            return Ok(None);
+        }
+        return Err(HttpError::Other(format!(
+            "invalid Anitya response: no project named {package}"
+        )));
+    };
+    let Some(version) = project.version.clone() else {
         return Ok(None);
     };
     if version.trim().is_empty() {
@@ -74,7 +85,7 @@ impl<'a> Collector for AnityaCollector<'a> {
         // Anitya tracks releases, it has no stable-release concept:
         // no items means untracked, which reads `NotFound`. The
         // parse keeps its `Option` shape.
-        parse_anitya_response(&body).map(|outcome| match outcome {
+        parse_anitya_response(&body, package).map(|outcome| match outcome {
             Some(candidate) => VersionOutcome::Found(candidate),
             None => VersionOutcome::NotFound,
         })
@@ -94,7 +105,7 @@ mod tests {
             ],
             "items_per_page": 25, "page": 1, "total_items": 2
         }"#;
-        let candidate = parse_anitya_response(body).unwrap().unwrap();
+        let candidate = parse_anitya_response(body, "foo").unwrap().unwrap();
         assert_eq!(candidate.version, "2.0");
         assert_eq!(candidate.collector, "anitya");
         assert!(!candidate.multi_source);
@@ -103,7 +114,7 @@ mod tests {
     #[test]
     fn no_items_is_none() {
         let body = r#"{"items": [], "items_per_page": 25, "page": 1, "total_items": 0}"#;
-        assert_eq!(parse_anitya_response(body).unwrap(), None);
+        assert_eq!(parse_anitya_response(body, "foo").unwrap(), None);
     }
 
     #[test]
@@ -111,19 +122,19 @@ mod tests {
         // A body with no `items` field is a shape change, not an
         // empty result: `{}` or an error object must read Lost,
         // never a clean miss.
-        assert!(parse_anitya_response("{}").is_err());
-        assert!(parse_anitya_response(r#"{"error": "upstream changed"}"#).is_err());
+        assert!(parse_anitya_response("{}", "foo").is_err());
+        assert!(parse_anitya_response(r#"{"error": "upstream changed"}"#, "foo").is_err());
     }
 
     #[test]
     fn missing_version_is_none() {
         let body = r#"{"items": [{"name": "foo"}]}"#;
-        assert_eq!(parse_anitya_response(body).unwrap(), None);
+        assert_eq!(parse_anitya_response(body, "foo").unwrap(), None);
     }
 
     #[test]
     fn invalid_json_is_err() {
-        assert!(parse_anitya_response("not json").is_err());
+        assert!(parse_anitya_response("not json", "foo").is_err());
     }
 
     #[test]
@@ -142,5 +153,25 @@ mod tests {
             .candidate()
             .unwrap();
         assert_eq!(candidate.version, "14.2");
+    }
+
+    #[test]
+    fn wrong_project_name_is_err() {
+        use crate::http::FakeHttpClient;
+        let http = FakeHttpClient::new().with(
+            "https://release-monitoring.org/api/v2/projects/?name=foo",
+            r#"{"items": [{"name": "bar", "version": "9.9"}]}"#,
+        );
+        assert!(AnityaCollector::new(&http).latest_version("foo").is_err());
+    }
+
+    #[test]
+    fn matching_project_wins_over_first_item() {
+        let body =
+            r#"{"items": [{"name": "bar", "version": "9.9"}, {"name": "foo", "version": "2.0"}]}"#;
+        assert_eq!(
+            parse_anitya_response(body, "foo").unwrap().unwrap().version,
+            "2.0"
+        );
     }
 }

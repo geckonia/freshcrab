@@ -32,6 +32,7 @@ const NPM_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
 
 #[derive(Debug, Deserialize)]
 struct NpmPackument {
+    name: String,
     // Every field is required: a body with no `dist-tags`,
     // `versions` or `time` key is a shape change, not an empty
     // result — `{}` or a proxy error object must read Lost, never
@@ -69,9 +70,15 @@ struct NpmDistTags {
 /// per-version dates are tolerated as absent by the date fallback,
 /// so a dateless packument is indistinguishable from a package with
 /// no dated stable version.
-pub fn parse_npm_response(body: &str) -> Result<VersionOutcome, HttpError> {
+pub fn parse_npm_response(body: &str, package: &str) -> Result<VersionOutcome, HttpError> {
     let packument: NpmPackument = serde_json::from_str(body)
         .map_err(|e| HttpError::Other(format!("invalid npm response: {e}")))?;
+    if !packument.name.eq_ignore_ascii_case(package) {
+        return Err(HttpError::Other(format!(
+            "invalid npm response: name {} does not match {package}",
+            packument.name
+        )));
+    }
     // A packument with no versions at all is structurally
     // incomplete: a real package always publishes at least one
     // version, so an empty map is a malformed 200, not a
@@ -160,7 +167,7 @@ impl<'a> Collector for NpmCollector<'a> {
         // `collect_outcomes`). A 200 with no stable version is not a
         // 404: the parse returns `NoStable` for that.
         match self.http.get(&url) {
-            Ok(body) => parse_npm_response(&body),
+            Ok(body) => parse_npm_response(&body, package),
             Err(e) if e.is_not_found() => Ok(VersionOutcome::NotFound),
             Err(e) => Err(e),
         }
@@ -173,8 +180,11 @@ mod tests {
 
     #[test]
     fn latest_tag_extracted() {
-        let body = r#"{"dist-tags": {"latest": "2.0.0"}, "versions": {"2.0.0": {}}, "time": {"2.0.0": "2024-01-15T10:30:00Z"}}"#;
-        let candidate = parse_npm_response(body).unwrap().candidate().unwrap();
+        let body = r#"{"name": "foo", "dist-tags": {"latest": "2.0.0"}, "versions": {"2.0.0": {}}, "time": {"2.0.0": "2024-01-15T10:30:00Z"}}"#;
+        let candidate = parse_npm_response(body, "foo")
+            .unwrap()
+            .candidate()
+            .unwrap();
         assert_eq!(candidate.version, "2.0.0");
         assert_eq!(candidate.collector, "npm");
     }
@@ -185,6 +195,7 @@ mod tests {
         // must win: without the `dist-tags` rename the tag never
         // deserializes and the date fallback returns 1.9.1.
         let body = r#"{
+            "name": "foo",
             "dist-tags": {"latest": "2.0.0"},
             "versions": {"1.9.1": {}, "2.0.0": {}},
             "time": {
@@ -192,13 +203,17 @@ mod tests {
                 "2.0.0": "2024-01-15T10:30:00Z"
             }
         }"#;
-        let candidate = parse_npm_response(body).unwrap().candidate().unwrap();
+        let candidate = parse_npm_response(body, "foo")
+            .unwrap()
+            .candidate()
+            .unwrap();
         assert_eq!(candidate.version, "2.0.0");
     }
 
     #[test]
     fn prerelease_latest_falls_back_to_newest_dated_stable() {
         let body = r#"{
+            "name": "foo",
             "dist-tags": {"latest": "3.0.0-beta.1"},
             "versions": {"1.0.0": {}, "2.0.0": {}, "3.0.0-beta.1": {}},
             "time": {
@@ -207,7 +222,10 @@ mod tests {
                 "3.0.0-beta.1": "2024-06-01T00:00:00Z"
             }
         }"#;
-        let candidate = parse_npm_response(body).unwrap().candidate().unwrap();
+        let candidate = parse_npm_response(body, "foo")
+            .unwrap()
+            .candidate()
+            .unwrap();
         assert_eq!(candidate.version, "2.0.0");
     }
 
@@ -216,11 +234,15 @@ mod tests {
         // A prerelease-only packument is present-but-no-stable: the
         // package exists on npm, so it must never read as a miss.
         let body = r#"{
+            "name": "foo",
             "dist-tags": {"latest": "3.0.0-beta.1"},
             "versions": {"3.0.0-beta.1": {}},
             "time": {"3.0.0-beta.1": "2024-06-01T00:00:00Z"}
         }"#;
-        assert_eq!(parse_npm_response(body).unwrap(), VersionOutcome::NoStable);
+        assert_eq!(
+            parse_npm_response(body, "foo").unwrap(),
+            VersionOutcome::NoStable
+        );
     }
 
     #[test]
@@ -228,6 +250,7 @@ mod tests {
         // `9.0.0` sorts after `10.0.0` lexicographically; version
         // order must win the tie.
         let body = r#"{
+            "name": "foo",
             "dist-tags": {"latest": "11.0.0-beta.1"},
             "versions": {"9.0.0": {}, "10.0.0": {}, "11.0.0-beta.1": {}},
             "time": {
@@ -236,20 +259,26 @@ mod tests {
                 "11.0.0-beta.1": "2024-06-01T00:00:00Z"
             }
         }"#;
-        let candidate = parse_npm_response(body).unwrap().candidate().unwrap();
+        let candidate = parse_npm_response(body, "foo")
+            .unwrap()
+            .candidate()
+            .unwrap();
         assert_eq!(candidate.version, "10.0.0");
     }
 
     #[test]
     fn empty_latest_falls_back() {
-        let body = r#"{"dist-tags": {"latest": ""}, "versions": {"1.0.0": {}}, "time": {"1.0.0": "2024-01-15T10:30:00Z"}}"#;
-        let candidate = parse_npm_response(body).unwrap().candidate().unwrap();
+        let body = r#"{"name": "foo", "dist-tags": {"latest": ""}, "versions": {"1.0.0": {}}, "time": {"1.0.0": "2024-01-15T10:30:00Z"}}"#;
+        let candidate = parse_npm_response(body, "foo")
+            .unwrap()
+            .candidate()
+            .unwrap();
         assert_eq!(candidate.version, "1.0.0");
     }
 
     #[test]
     fn invalid_json_is_err() {
-        assert!(parse_npm_response("not json").is_err());
+        assert!(parse_npm_response("not json", "foo").is_err());
     }
 
     #[test]
@@ -257,37 +286,38 @@ mod tests {
         // `{}` must not default every field: reading it as a miss
         // would let the watcher fall back to another source
         // instead of reporting the registry Lost.
-        assert!(parse_npm_response("{}").is_err());
+        assert!(parse_npm_response("{}", "foo").is_err());
     }
 
     #[test]
     fn proxy_error_object_is_err() {
-        assert!(parse_npm_response(r#"{"error": "proxy failure"}"#).is_err());
+        assert!(parse_npm_response(r#"{"error": "proxy failure"}"#, "foo").is_err());
     }
 
     #[test]
     fn missing_dist_tags_is_err() {
-        let body = r#"{"versions": {"2.0.0": {}}, "time": {"2.0.0": "2024-01-15T10:30:00Z"}}"#;
-        assert!(parse_npm_response(body).is_err());
+        let body = r#"{"name": "foo", "versions": {"2.0.0": {}}, "time": {"2.0.0": "2024-01-15T10:30:00Z"}}"#;
+        assert!(parse_npm_response(body, "foo").is_err());
     }
 
     #[test]
     fn missing_versions_is_err() {
-        let body =
-            r#"{"dist-tags": {"latest": "2.0.0"}, "time": {"2.0.0": "2024-01-15T10:30:00Z"}}"#;
-        assert!(parse_npm_response(body).is_err());
+        let body = r#"{"name": "foo", "dist-tags": {"latest": "2.0.0"}, "time": {"2.0.0": "2024-01-15T10:30:00Z"}}"#;
+        assert!(parse_npm_response(body, "foo").is_err());
     }
 
     #[test]
     fn empty_versions_is_err() {
-        let body = r#"{"dist-tags": {"latest": "2.0.0"}, "versions": {}, "time": {}}"#;
-        assert!(parse_npm_response(body).is_err());
+        let body =
+            r#"{"name": "foo", "dist-tags": {"latest": "2.0.0"}, "versions": {}, "time": {}}"#;
+        assert!(parse_npm_response(body, "foo").is_err());
     }
 
     #[test]
     fn missing_time_is_err() {
-        let body = r#"{"dist-tags": {"latest": "2.0.0"}, "versions": {"2.0.0": {}}}"#;
-        assert!(parse_npm_response(body).is_err());
+        let body =
+            r#"{"name": "foo", "dist-tags": {"latest": "2.0.0"}, "versions": {"2.0.0": {}}}"#;
+        assert!(parse_npm_response(body, "foo").is_err());
     }
 
     #[test]
@@ -295,7 +325,7 @@ mod tests {
         use crate::http::FakeHttpClient;
         let http = FakeHttpClient::new().with(
             "https://registry.npmjs.org/@scope%2Fpkg",
-            r#"{"dist-tags": {"latest": "1.0.0"}, "versions": {"1.0.0": {}}, "time": {"1.0.0": "2024-01-15T10:30:00Z"}}"#,
+            r#"{"name": "@scope/pkg", "dist-tags": {"latest": "1.0.0"}, "versions": {"1.0.0": {}}, "time": {"1.0.0": "2024-01-15T10:30:00Z"}}"#,
         );
         let collector = NpmCollector::new(&http);
         let candidate = collector
@@ -331,6 +361,7 @@ mod tests {
         // post-release — the `latest` tag must not win over the
         // stable 1.9.0.
         let body = r#"{
+            "name": "foo",
             "dist-tags": {"latest": "2.0.0-1"},
             "versions": {"1.9.0": {}, "2.0.0-1": {}},
             "time": {
@@ -338,7 +369,10 @@ mod tests {
                 "2.0.0-1": "2024-06-01T00:00:00Z"
             }
         }"#;
-        let candidate = parse_npm_response(body).unwrap().candidate().unwrap();
+        let candidate = parse_npm_response(body, "foo")
+            .unwrap()
+            .candidate()
+            .unwrap();
         assert_eq!(candidate.version, "1.9.0");
     }
 
@@ -347,6 +381,7 @@ mod tests {
         // The dated fallback applies the same SemVer rule: the
         // newest dated version must be a stable one.
         let body = r#"{
+            "name": "foo",
             "dist-tags": {"latest": "3.0.0-beta.1"},
             "versions": {"1.9.0": {}, "2.0.0-1": {}, "3.0.0-beta.1": {}},
             "time": {
@@ -355,7 +390,10 @@ mod tests {
                 "3.0.0-beta.1": "2024-06-01T00:00:00Z"
             }
         }"#;
-        let candidate = parse_npm_response(body).unwrap().candidate().unwrap();
+        let candidate = parse_npm_response(body, "foo")
+            .unwrap()
+            .candidate()
+            .unwrap();
         assert_eq!(candidate.version, "1.9.0");
     }
 
@@ -365,11 +403,12 @@ mod tests {
         // contradictory evidence reads Lost, never a queued
         // unpublished version.
         let body = r#"{
+            "name": "foo",
             "dist-tags": {"latest": "9.9.9"},
             "versions": {"1.0.0": {}},
             "time": {"1.0.0": "2024-01-15T10:30:00Z"}
         }"#;
-        assert!(parse_npm_response(body).is_err());
+        assert!(parse_npm_response(body, "foo").is_err());
     }
 
     #[test]
@@ -380,11 +419,15 @@ mod tests {
         // a *stable* absent `latest` reads Lost (see the sibling
         // test above).
         let body = r#"{
+            "name": "foo",
             "dist-tags": {"latest": "9.9.9-beta.1"},
             "versions": {"1.0.0": {}},
             "time": {"1.0.0": "2024-01-15T10:30:00Z"}
         }"#;
-        let candidate = parse_npm_response(body).unwrap().candidate().unwrap();
+        let candidate = parse_npm_response(body, "foo")
+            .unwrap()
+            .candidate()
+            .unwrap();
         assert_eq!(candidate.version, "1.0.0");
     }
 
@@ -393,6 +436,7 @@ mod tests {
         // A blank key in `versions` is not a version: the dated
         // fallback must skip it, not return "" as the candidate.
         let body = r#"{
+            "name": "foo",
             "dist-tags": {"latest": "3.0.0-beta.1"},
             "versions": {"": {}, "1.0.0": {}, "3.0.0-beta.1": {}},
             "time": {
@@ -401,7 +445,20 @@ mod tests {
                 "3.0.0-beta.1": "2024-06-01T00:00:00Z"
             }
         }"#;
-        let candidate = parse_npm_response(body).unwrap().candidate().unwrap();
+        let candidate = parse_npm_response(body, "foo")
+            .unwrap()
+            .candidate()
+            .unwrap();
         assert_eq!(candidate.version, "1.0.0");
+    }
+
+    #[test]
+    fn wrong_package_name_is_err() {
+        use crate::http::FakeHttpClient;
+        let http = FakeHttpClient::new().with(
+            "https://registry.npmjs.org/foo",
+            r#"{"name": "bar", "dist-tags": {"latest": "9.9.9"}, "versions": {"9.9.9": {}}, "time": {"9.9.9": "2024-01-15T10:30:00Z"}}"#,
+        );
+        assert!(NpmCollector::new(&http).latest_version("foo").is_err());
     }
 }

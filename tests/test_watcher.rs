@@ -85,7 +85,7 @@ fn repology_fixture_newest_wins() {
 #[test]
 fn anitya_fixture_version() {
     let body = fixture("anitya-foo.json");
-    let candidate = freshcrab::collectors::anitya::parse_anitya_response(&body)
+    let candidate = freshcrab::collectors::anitya::parse_anitya_response(&body, "foo")
         .unwrap()
         .unwrap();
     assert_eq!(candidate.version, "2.0");
@@ -94,7 +94,7 @@ fn anitya_fixture_version() {
 #[test]
 fn pypi_fixture_version() {
     let body = fixture("pypi-requests.json");
-    let candidate = freshcrab::collectors::pypi::parse_pypi_response(&body)
+    let candidate = freshcrab::collectors::pypi::parse_pypi_response(&body, "requests")
         .unwrap()
         .candidate()
         .unwrap();
