@@ -70,6 +70,8 @@ fn test_instance() -> Instance {
         gitea_credentials: Some(Credentials::Bearer {
             token: "test".to_string(),
         }),
+        obs_descriptor: None,
+        gitea_descriptor: None,
         obs_error: None,
         devel_gitea_credentials: Some(Credentials::Bearer {
             token: "test".to_string(),
