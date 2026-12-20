@@ -566,7 +566,7 @@ mod tests {
                 ScopeImpactRowDto::Entry(ScopeEntryImpactRowDto {
                     package: "bar".to_string(),
                     instance: String::new(),
-                    status: "pending".to_string(),
+                    status: ScopeEntryStatusDto::Pending,
                     pending_filing: false,
                     before: "out of scope".to_string(),
                     after: "in scope".to_string(),
@@ -665,6 +665,43 @@ mod tests {
         let mut drifted = forward;
         drifted["status"] = serde_json::json!("Review record");
         assert!(serde_json::from_value::<ScopeImpactRowDto>(drifted).is_err());
+        // An entry row's status is the queue-entry vocabulary,
+        // never another arm's discriminant or an unknown word:
+        // either would make the untagged arms ambiguous.
+        for status in ["Factory forward", "Review record", "mystery"] {
+            let entry = serde_json::json!({
+                "package": "foo", "instance": "default",
+                "status": status, "pending_filing": false,
+                "before": "in scope", "after": "out of scope"
+            });
+            assert!(
+                serde_json::from_value::<ScopeImpactRowDto>(entry).is_err(),
+                "{status}"
+            );
+        }
+        for (status, wire) in [
+            (ScopeEntryStatusDto::Pending, "pending"),
+            (ScopeEntryStatusDto::InProgress, "in_progress"),
+            (ScopeEntryStatusDto::Done, "done"),
+            (ScopeEntryStatusDto::Blocked, "blocked"),
+            (ScopeEntryStatusDto::Escalated, "escalated"),
+            (ScopeEntryStatusDto::Cancelled, "cancelled"),
+        ] {
+            assert_eq!(status.as_str(), wire);
+            assert_eq!(
+                serde_json::to_value(status).unwrap(),
+                serde_json::json!(wire)
+            );
+            let entry = serde_json::json!({
+                "package": "foo", "instance": "default",
+                "status": wire, "pending_filing": false,
+                "before": "in scope", "after": "out of scope"
+            });
+            assert!(matches!(
+                serde_json::from_value::<ScopeImpactRowDto>(entry).unwrap(),
+                ScopeImpactRowDto::Entry(row) if row.status == status
+            ));
+        }
         // The comparison missing arm likewise: exact wire
         // shape, drifted status or extra fields refuse.
         let missing = serde_json::json!({
