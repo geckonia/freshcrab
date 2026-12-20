@@ -871,7 +871,13 @@ fn worker_descriptor(
 /// set to the mount path (see `credential_file_mounts_in`) —
 /// only the username passes beside it. The agent socket
 /// variable does not pass either: the socket mounts and the
-/// variable is set to the mount path. No descriptor passes no
+/// variable is set to the mount path. A blank `.env` value
+/// does not materialize: materializing `NAME=''` would shadow
+/// the image value, where the same blank in the process
+/// environment is filtered from the passthrough — the
+/// provider key is the reachable case, since a blank winning
+/// geectl variable refuses resolution before selection. No
+/// descriptor passes no
 /// OBS variable, and no forge token ever passes: the plan
 /// names no forge host to scope one to, and no brief step
 /// reads a GitHub, GitLab, Gitea, Bugzilla, Redmine, or Jira
@@ -912,7 +918,9 @@ fn credential_env_selection(
                 .get(&name)
                 .and_then(|value| value.to_str())
                 .ok_or_else(|| format!("{name} is not valid UTF-8"))?;
-            materialized.push((name, value.to_string()));
+            if !value.trim().is_empty() {
+                materialized.push((name, value.to_string()));
+            }
         } else {
             passthrough.push(name);
         }
@@ -1146,7 +1154,10 @@ fn credential_file_mounts_in(
 /// to build the `podman run` invocation. The command is the
 /// agent invocation *inside* the container; the image, name,
 /// mount, and env passthrough are the container's own shape.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// `Debug` is manual: `env_materialized` carries `.env` secret
+/// values, so it prints names only — a derived `Debug` would
+/// print the values into any log or assertion failure.
+#[derive(Clone, PartialEq, Eq)]
 pub struct ContainerSpec {
     /// The worker container image (`agent.container_image`).
     pub image: String,
@@ -1187,6 +1198,30 @@ pub struct ContainerSpec {
     pub credential_files: Vec<CredentialFileMount>,
     /// The agent command inside the container.
     pub command: Vec<String>,
+}
+
+impl std::fmt::Debug for ContainerSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ContainerSpec")
+            .field("image", &self.image)
+            .field("container_name", &self.container_name)
+            .field("workdir_host", &self.workdir_host)
+            .field("run_as", &self.run_as)
+            .field("env_passthrough", &self.env_passthrough)
+            .field("env_values", &self.env_values)
+            .field(
+                "env_materialized",
+                &self
+                    .env_materialized
+                    .iter()
+                    .map(|(name, _)| name.as_str())
+                    .collect::<Vec<_>>(),
+            )
+            .field("geectl_config", &self.geectl_config)
+            .field("credential_files", &self.credential_files)
+            .field("command", &self.command)
+            .finish()
+    }
 }
 
 /// The container spawn seam: the production spawner shells out
@@ -2581,6 +2616,69 @@ mod tests {
             materialized,
             vec![("GEECTL_OBS_PASSWORD".to_string(), "secret".to_string())]
         );
+        // A blank `.env` provider key does not materialize as
+        // `NAME=''`: the same blank in the process environment
+        // is filtered from the passthrough, and materializing
+        // it would shadow the image value.
+        let mut env = canned_env(
+            &[
+                ("GEECTL_OBS_USERNAME", "alice"),
+                ("GEECTL_OBS_PASSWORD", "secret"),
+                ("ANTHROPIC_API_KEY", "  "),
+            ],
+            &[],
+        );
+        env.dotenv_names = vec!["ANTHROPIC_API_KEY".to_string()];
+        let descriptor = worker_descriptor(&default_resolved(), &env)
+            .unwrap()
+            .unwrap();
+        let (passthrough, materialized) =
+            credential_env_selection("anthropic/claude-opus-4-1", Some(&descriptor), &env).unwrap();
+        assert_eq!(
+            passthrough,
+            vec![
+                "GEECTL_OBS_USERNAME".to_string(),
+                "GEECTL_OBS_PASSWORD".to_string()
+            ]
+        );
+        assert!(materialized.is_empty(), "{materialized:?}");
+    }
+
+    #[test]
+    fn podman_argv_and_debug_never_carry_materialized_secrets() {
+        // A materialized `.env` secret reaches the worker
+        // through the podman child's environment: the argv
+        // carries `-e NAME` only, and `Debug` prints the name
+        // without the value, so neither a process listing nor
+        // a log/assert failure can leak it.
+        let spec = ContainerSpec {
+            image: "localhost/freshcrab-worker:latest".to_string(),
+            container_name: "freshcrab-worker-run-1".to_string(),
+            workdir_host: PathBuf::from("/srv/freshcrab/runs/run-1"),
+            run_as: "1001:1001".to_string(),
+            env_passthrough: vec!["GEECTL_OBS_USERNAME".to_string()],
+            env_values: Vec::new(),
+            env_materialized: vec![(
+                "GEECTL_OBS_PASSWORD".to_string(),
+                "materialized-secret".to_string(),
+            )],
+            geectl_config: None,
+            credential_files: Vec::new(),
+            command: vec!["opencode".to_string(), "run".to_string()],
+        };
+        let argv = podman_run_argv(&spec);
+        assert!(
+            argv.windows(2)
+                .any(|pair| pair == ["-e", "GEECTL_OBS_PASSWORD"]),
+            "{argv:?}"
+        );
+        assert!(
+            !argv.iter().any(|arg| arg.contains("materialized-secret")),
+            "{argv:?}"
+        );
+        let debug = format!("{spec:?}");
+        assert!(debug.contains("GEECTL_OBS_PASSWORD"), "{debug}");
+        assert!(!debug.contains("materialized-secret"), "{debug}");
     }
 
     #[test]

@@ -6312,16 +6312,6 @@ pub fn enumerate_instances() -> Result<InstanceScan, GeectlError> {
     ))
 }
 
-/// Enumerate instances with injectable credential resolvers, so
-/// tests control the environment without touching process env vars.
-/// `resolve_obs` / `resolve_gitea` resolve a credential and its
-/// descriptor for a URL the way
-/// `EnvObsAuth::credentials_and_descriptor_for_url_optional` /
-/// `EnvGiteaAuth::credentials_and_descriptor_for_url`
-/// do: `Ok(None)` when nothing is configured, `Ok(Some(..))`
-/// with the credential and its descriptor when the instance is
-/// scannable on that backend, `Err` when the credential set is
-/// misconfigured.
 /// True when a credential error is a real misconfiguration worth
 /// surfacing. Geectl refuses to forward the default instance's
 /// credentials to another URL (`CredentialsNotForwarded`) — that
@@ -6339,6 +6329,16 @@ fn is_credential_misconfiguration(err: &GeectlError) -> bool {
 pub type PairedResolver<'a> =
     &'a dyn Fn(&str) -> Result<Option<(Credentials, ResolvedCredential)>, GeectlError>;
 
+/// Enumerate instances with injectable credential resolvers, so
+/// tests control the environment without touching process env vars.
+/// `resolve_obs` / `resolve_gitea` resolve a credential and its
+/// descriptor for a URL the way
+/// `EnvObsAuth::credentials_and_descriptor_for_url_optional` /
+/// `EnvGiteaAuth::credentials_and_descriptor_for_url`
+/// do: `Ok(None)` when nothing is configured, `Ok(Some(..))`
+/// with the credential and its descriptor when the instance is
+/// scannable on that backend, `Err` when the credential set is
+/// misconfigured.
 pub fn enumerate_instances_with(
     file_config: &geectl_config::Config,
     obs_default: &str,
@@ -27599,9 +27599,12 @@ mod tests {
         test_descriptor_scoped(form, source_var, username_var, CredentialScope::Plain)
     }
 
-    /// A descriptor through geectl's validated read-back: the
-    /// fields are private, so tests build the serialized
-    /// shape a resolver would have produced.
+    /// A descriptor in geectl's serialized shape: the fields
+    /// are private, so tests build the shape a resolver would
+    /// have produced. The read-back is shape-validation only
+    /// and untrusted for passthrough or mount selection —
+    /// production re-resolves live per spawn; this helper only
+    /// feeds naming and fingerprint tests.
     fn test_descriptor_scoped(
         form: CredentialForm,
         source_var: &str,
