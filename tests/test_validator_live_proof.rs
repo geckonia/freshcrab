@@ -39,6 +39,11 @@
 //! the verdict and the body that would post, so the evidence is in
 //! the test output.
 
+// Uses the test doubles: packaging strips the path-only self
+// dev-dependency that enables test-support in the workspace,
+// so packaged runs need cargo test --features test-support.
+#![cfg(feature = "test-support")]
+
 use freshcrab::config::Config;
 use freshcrab::discovery::{GroupDirectory, GroupMembershipCache};
 use freshcrab::dry_run::DryRun;

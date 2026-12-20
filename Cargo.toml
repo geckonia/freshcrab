@@ -43,8 +43,10 @@ test-clock = []
 # Test doubles (src/test_support.rs, http::FakeHttpClient):
 # enabled only by dev-dependencies (this package and
 # freshcrab-ui); no shipped binary enables it, so the fakes
-# are absent from the production library.
-test-support = []
+# are absent from the production library. rustix/process is
+# enabled only here: its sole user is the test-temp sweep
+# pid probe in src/test_support.rs.
+test-support = ["rustix/process"]
 
 [dependencies]
 # Scratch checkout dirs for the stage-7b follow-up write
@@ -112,10 +114,9 @@ libc = "0.2"
 # (src/handover.rs): the crate forbids `unsafe` code, so the raw
 # libc calls are out and rustix is what buys `openat`/`O_NOFOLLOW`
 # without them. Already in the lock via tempfile, so this adds no
-# new transitive dependency. The `process` feature buys the
-# pid-existence probe for the test-temp sweep (src/test_support.rs);
-# it adds no new crate (linux-raw-sys is already in the lock).
-rustix = { version = "1", features = ["fs", "process"] }
+# new transitive dependency. The `process` feature (the
+# test-temp sweep pid probe) is enabled only by test-support.
+rustix = { version = "1", features = ["fs"] }
 # RFC 3339 timestamps (GitHub `published_at`): time's parser replaces
 # the hand-rolled parser in src/version.rs, and the status view
 # formats cycle times with it. Default features are off; only
@@ -155,9 +156,15 @@ pep440_rs = "0.7"
 semver = "1"
 
 [dev-dependencies]
-# Self-reference so integration tests (and the gen bin tests)
+# Self-reference so integration tests (and the bin tests)
 # build the library with the test doubles; dev-dependencies
-# never reach a shipped binary.
+# never reach a shipped binary. Packaging strips this
+# path-only dev-dependency from the published manifest
+# (verified with cargo package: the packaged Cargo.toml
+# carries an empty [dev-dependencies]), so packaged tests
+# must not rely on it: suites using the doubles gate
+# themselves on the feature and run packaged only under
+# cargo test --features test-support.
 freshcrab = { path = ".", features = ["test-support"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

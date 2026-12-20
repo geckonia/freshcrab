@@ -734,25 +734,16 @@ impl PoolRefusal {
         match *self {}
         #[cfg(test)]
         match self {
-            #[cfg(test)]
             PoolRefusal::DirtyWorktree => "dirty worktree",
-            #[cfg(test)]
             PoolRefusal::DetachedHead => "detached HEAD",
-            #[cfg(test)]
             PoolRefusal::UnsmudgedLfs => "unsmudged LFS",
-            #[cfg(test)]
             PoolRefusal::CloneUnderTmp => "clone under /tmp",
-            #[cfg(test)]
             PoolRefusal::HeadNotOnBase => "HEAD not on top of origin/<base>",
-            #[cfg(test)]
             PoolRefusal::HeadStackedOnMultiplePrs => {
                 "HEAD stacked on more than one of your open PRs"
             }
-            #[cfg(test)]
             PoolRefusal::HostArchNotBuilt => "host arch the PR project does not build",
-            #[cfg(test)]
             PoolRefusal::OtherOpenPrOnBase => "someone else's open PR on the base",
-            #[cfg(test)]
             PoolRefusal::TwoOwnOpenPrs => "two of your open PRs on the base",
         }
     }

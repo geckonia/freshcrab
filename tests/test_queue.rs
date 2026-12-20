@@ -1,5 +1,10 @@
 //! Integration tests for the queue: deduplication, persistence, dry-run.
 
+// Uses the test doubles: packaging strips the path-only self
+// dev-dependency that enables test-support in the workspace,
+// so packaged runs need cargo test --features test-support.
+#![cfg(feature = "test-support")]
+
 use freshcrab::dry_run::DryRun;
 use freshcrab::queue::{DedupChecks, Queue, QueueEntry, UpdateKind};
 use freshcrab::target::Target;

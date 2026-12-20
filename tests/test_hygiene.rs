@@ -13,6 +13,11 @@
 //! order, so that contract is pinned here through the real client
 //! (see the test).
 
+// Uses the test doubles: packaging strips the path-only self
+// dev-dependency that enables test-support in the workspace,
+// so packaged runs need cargo test --features test-support.
+#![cfg(feature = "test-support")]
+
 use std::collections::{BTreeMap, HashSet};
 
 use freshcrab::cleanup::{
