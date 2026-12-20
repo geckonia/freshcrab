@@ -131,28 +131,91 @@ fn legacy_proxy_cannot_authorize_worker_controls() {
 #[test]
 fn loopback_only_parse_refusals_name_topology_or_credential_first() {
     // Combined failures at parse time, on every
-    // loopback-only POST route: a duplicate protocol or
-    // origin header, or a foreign origin, names the
-    // topology/credential refusal when the peer or the
-    // presented credential already refuses the request.
-    // The loopback, credential-free request keeps the
-    // original 400-class refusal.
+    // loopback-only route and method: a duplicate protocol,
+    // host or origin header, a foreign origin, or a
+    // non-local Host names the topology/credential refusal
+    // when the peer or the presented credential already
+    // refuses the request. Scope reads and wrong-method
+    // requests are included: fixing the method or the Host
+    // cannot cure a refusal the peer already causes. The
+    // loopback, credential-free request keeps the original
+    // 400-class refusal.
     let loopback: Option<SocketAddr> = Some("127.0.0.1:1234".parse().unwrap());
     let remote: Option<SocketAddr> = Some("192.0.2.1:1234".parse().unwrap());
-    for (route, offending) in [
+    for (method, route, host, offending) in [
         (
+            "POST",
             "/api/scope/preview",
+            "localhost",
             "X-Freshcrab-Scope: 1\r\nX-Freshcrab-Scope: 1\r\n",
         ),
         (
+            "POST",
             "/api/scope/apply",
+            "localhost",
             "X-Freshcrab-Scope: 1\r\nOrigin: https://other.example\r\n",
         ),
         (
+            "POST",
             run_controls::CANCEL,
+            "localhost",
             "Origin: http://localhost\r\nOrigin: http://localhost\r\n",
         ),
-        (run_controls::RETRY, "Origin: https://other.example\r\n"),
+        (
+            "POST",
+            run_controls::RETRY,
+            "localhost",
+            "Origin: https://other.example\r\n",
+        ),
+        // Scope reads reached by LAN address: the Host is
+        // the LAN IP, the exact case the named 403 explains.
+        ("GET", "/api/scope", "192.168.1.5:8080", ""),
+        ("GET", "/scope", "192.168.1.5:8080", ""),
+        ("HEAD", "/api/scope", "192.168.1.5:8080", ""),
+        ("GET", "/api/scope", "localhost", "Host: evil.example\r\n"),
+        (
+            "GET",
+            "/api/scope",
+            "localhost",
+            "Origin: https://other.example\r\n",
+        ),
+        // Wrong-method requests to loopback-only routes.
+        (
+            "GET",
+            "/api/scope/preview",
+            "localhost",
+            "Origin: https://other.example\r\n",
+        ),
+        (
+            "PUT",
+            "/api/scope/apply",
+            "localhost",
+            "Origin: https://other.example\r\n",
+        ),
+        (
+            "GET",
+            run_controls::CANCEL,
+            "localhost",
+            "Origin: http://localhost\r\nOrigin: http://localhost\r\n",
+        ),
+        (
+            "PUT",
+            run_controls::RETRY,
+            "localhost",
+            "Origin: https://other.example\r\n",
+        ),
+        (
+            "GET",
+            update_check::PATH,
+            "localhost",
+            "Origin: https://other.example\r\n",
+        ),
+        (
+            "DELETE",
+            update_check::PATH,
+            "localhost",
+            "Origin: http://localhost\r\nOrigin: http://localhost\r\n",
+        ),
     ] {
         for (peer, authorization, named) in [
             (remote, "", "host networking"),
@@ -165,7 +228,7 @@ fn loopback_only_parse_refusals_name_topology_or_credential_first() {
             (loopback, "", ""),
         ] {
             let wire = format!(
-                "POST {route} HTTP/1.1\r\nHost: localhost\r\n{offending}{authorization}\r\n"
+                "{method} {route} HTTP/1.1\r\nHost: {host}\r\n{offending}{authorization}\r\n"
             );
             let result = read_request(
                 &mut wire.as_bytes(),
@@ -175,7 +238,7 @@ fn loopback_only_parse_refusals_name_topology_or_credential_first() {
             if named.is_empty() {
                 assert!(
                     matches!(result, Err(ParseError::Malformed(_))),
-                    "{route} {offending:?} loopback alone stays malformed: {result:?}"
+                    "{method} {route} {offending:?} loopback alone stays malformed: {result:?}"
                 );
             } else {
                 assert!(
@@ -183,7 +246,7 @@ fn loopback_only_parse_refusals_name_topology_or_credential_first() {
                         &result,
                         Err(ParseError::Forbidden(message, _)) if message.contains(named)
                     ),
-                    "{route} {offending:?} from {peer:?} must name {named:?}: {result:?}"
+                    "{method} {route} {offending:?} from {peer:?} must name {named:?}: {result:?}"
                 );
             }
         }

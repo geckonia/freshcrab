@@ -800,12 +800,43 @@ impl UiServer {
         );
         // Scope is loopback-only for reads too, and a presented
         // credential fails closed there like the daemon: pass
-        // it into the check instead of stripping it.
-        if scope
+        // it into the check instead of stripping it. The
+        // other loopback-only routes gate at this edge for
+        // every method, not only POST: forwarding a
+        // wrong-method request would let the daemon see this
+        // process as its loopback peer and answer method
+        // advice (with a presented credential silently
+        // stripped) for a refusal fixing the method cannot
+        // cure.
+        let loopback_only_path =
+            scope || freshcrab::api::is_loopback_only_mutation_path(&request.path);
+        if loopback_only_path
             && let Some(refusal) =
                 Response::loopback_only_refusal(remote, request.authorization.as_deref())
         {
-            freshcrab::api::audit_scope_request("freshcrab-ui", Some(&request.path), remote, 403);
+            if scope {
+                freshcrab::api::audit_scope_request(
+                    "freshcrab-ui",
+                    Some(&request.path),
+                    remote,
+                    403,
+                );
+            } else {
+                let remote_str = remote
+                    .map(|addr| addr.to_string())
+                    .unwrap_or_else(|| "unknown".to_string());
+                if request.authorization.is_some() {
+                    eprintln!(
+                        "freshcrab-ui: refused mutation {} from {remote_str} (credential presented on a loopback-only route)",
+                        sanitize_for_log(&request.path)
+                    );
+                } else {
+                    eprintln!(
+                        "freshcrab-ui: refused mutation {} from {remote_str} (mutation not authorized)",
+                        sanitize_for_log(&request.path)
+                    );
+                }
+            }
             return RawResponse::from_response(&refusal);
         }
         let mutation = request.method == "POST" && freshcrab::api::is_mutation_path(&request.path);
@@ -826,29 +857,9 @@ impl UiServer {
                 mutation_edge_authorized(remote, request.authorization.as_deref())
             };
             // A presented credential on a loopback-only route
-            // fails closed at this edge too, matching the
-            // daemon handlers: stripping it and succeeding
-            // would launder any presented value through the
-            // loopback hop. The shared refusal names the
-            // credential or the topology, whichever refused.
-            if loopback_only {
-                if let Some(refusal) =
-                    Response::loopback_only_refusal(remote, request.authorization.as_deref())
-                {
-                    if request.authorization.is_some() {
-                        eprintln!(
-                            "freshcrab-ui: refused mutation {} from {remote_str} (credential presented on a loopback-only route)",
-                            sanitize_for_log(&request.path)
-                        );
-                    } else {
-                        eprintln!(
-                            "freshcrab-ui: refused mutation {} from {remote_str} (mutation not authorized)",
-                            sanitize_for_log(&request.path)
-                        );
-                    }
-                    return RawResponse::from_response(&refusal);
-                }
-            } else if !edge_authorized {
+            // already failed closed at the any-method edge
+            // gate above, matching the daemon handlers.
+            if !loopback_only && !edge_authorized {
                 eprintln!(
                     "freshcrab-ui: refused mutation {} from {remote_str} (mutation not authorized)",
                     sanitize_for_log(&request.path)
