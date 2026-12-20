@@ -2732,7 +2732,9 @@ pub(crate) fn replace_config(
     original: &str,
     updated: &str,
 ) -> std::io::Result<()> {
-    replace_config_with(path, original, updated, crate::atomic::rename_tmp_file)
+    replace_config_with(path, original, updated, |tmp, path| {
+        crate::atomic::rename_tmp_file(tmp, path).map(|_| ())
+    })
 }
 
 fn replace_config_with(
@@ -6379,8 +6381,10 @@ mod tests {
         file.set_permissions(fs::Permissions::from_mode(0o640))
             .unwrap();
         assert!(
-            persist_checked_config(&file, &tmp, &path, 0o2640, crate::atomic::rename_tmp_file)
-                .is_err()
+            persist_checked_config(&file, &tmp, &path, 0o2640, |tmp, path| {
+                crate::atomic::rename_tmp_file(tmp, path).map(|_| ())
+            })
+            .is_err()
         );
         assert_eq!(fs::read_to_string(path).unwrap(), "# original");
         assert!(!tmp.try_exists().unwrap());
@@ -6394,8 +6398,10 @@ mod tests {
         fs::write(&path, "# original").unwrap();
         let (tmp, file) = crate::atomic::write_private_tmp_file(&path, "# checked").unwrap();
         fs::hard_link(&tmp, &link).unwrap();
-        let err = persist_checked_config(&file, &tmp, &path, 0o600, crate::atomic::rename_tmp_file)
-            .unwrap_err();
+        let err = persist_checked_config(&file, &tmp, &path, 0o600, |tmp, path| {
+            crate::atomic::rename_tmp_file(tmp, path).map(|_| ())
+        })
+        .unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
         assert_eq!(fs::read_to_string(path).unwrap(), "# original");
         assert_eq!(fs::read_to_string(link).unwrap(), "# checked");
@@ -6411,8 +6417,10 @@ mod tests {
         fs::remove_file(&tmp).unwrap();
         fs::write(&tmp, "# other").unwrap();
         assert!(
-            persist_checked_config(&file, &tmp, &path, 0o600, crate::atomic::rename_tmp_file)
-                .is_err()
+            persist_checked_config(&file, &tmp, &path, 0o600, |tmp, path| {
+                crate::atomic::rename_tmp_file(tmp, path).map(|_| ())
+            })
+            .is_err()
         );
         assert_eq!(fs::read_to_string(path).unwrap(), "# original");
         assert_eq!(fs::read_to_string(tmp).unwrap(), "# other");
@@ -6426,7 +6434,7 @@ mod tests {
         assert!(
             replace_config_with(&path, "# original", "# new", |tmp, path| {
                 assert_eq!(fs::read_to_string(tmp).unwrap(), "# new");
-                crate::atomic::rename_tmp_file(tmp, &path.join("not-a-directory"))
+                crate::atomic::rename_tmp_file(tmp, &path.join("not-a-directory")).map(|_| ())
             })
             .is_err()
         );

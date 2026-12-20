@@ -31,7 +31,8 @@
 //! who can reach the UI bind. Audit lines log the peer each hop
 //! actually saw. For every mutation (`POST /api/priority`,
 //! `/api/decide`, `/api/review-decide`, `/api/update-check`,
-//! `/api/item/cancel`, `/api/item/retry`), both hops also
+//! `/api/item/cancel`, `/api/item/retry`, `/api/scope/preview`,
+//! `/api/scope/apply`), both hops also
 //! reject a browser `Origin` that is not this loopback UI and
 //! any `Sec-Fetch-Site` other than `same-origin`; a client
 //! with no `Origin` passes that gate. Browser reads from a
