@@ -528,7 +528,11 @@ else:
     # length) pins the exact image beside any tag or none,
     # floating and placeholder included. The tag must start with
     # a tag character, so volume lines (freshcrab-state:/var/...)
-    # never match.
+    # never match. A service host with a port is not an image
+    # reference: the compose deployment names its upstreams that
+    # way (a URL authority, a Caddy reverse_proxy target), and a
+    # port is not a version copy. Only those two host contexts
+    # are exempt; a bare numeric tag elsewhere still fails.
     pattern = re.compile(
         rb"freshcrab[a-z0-9]*(?:(?:\.|__?|-+)[a-z0-9]+)*"
         rb"(?::(?=[A-Za-z0-9_.-]*[0-9])[A-Za-z0-9_][A-Za-z0-9_.-]*"
@@ -690,7 +694,38 @@ for raw in listing.stdout.split(b"\0"):
             continue
         content = read_content(fs_path)
         joined = re.sub(rb"\\(?:\r\n|\n)[ \t]*", b"", content)
-        if pattern.search(joined):
+        if mode == "tag":
+            # Port-scoped host exemption: a match is exempt only
+            # when it is exactly name:port (digits, no digest, a
+            # non-tag terminator) in a host context — a URL
+            # authority (optional userinfo) or a Caddy
+            # reverse_proxy target. A version tag or digest in
+            # those contexts is still a pinned image copy.
+            def exempt(match):
+                port = re.fullmatch(
+                    rb"freshcrab[a-z0-9]*(?:(?:\.|__?|-+)[a-z0-9]+)*:([0-9]+)",
+                    match.group(),
+                )
+                if not port or int(port.group(1)) > 65535:
+                    return False
+                tail = joined[match.end():match.end() + 1]
+                if tail and re.match(rb"[A-Za-z0-9_.@-]", tail):
+                    return False
+                before = joined[:match.start()]
+                return bool(
+                    re.search(rb"//(?:[^/\s@]+@)?$", before)
+                    or re.search(
+                        rb"(?:^|[^A-Za-z0-9_])reverse_proxy[ \t]+$",
+                        before,
+                    )
+                )
+
+            hit = any(
+                not exempt(match) for match in pattern.finditer(joined)
+            )
+        else:
+            hit = bool(pattern.search(joined))
+        if hit:
             if b"\0" in content:
                 hits.append("Binary file %s matches" % display)
             else:

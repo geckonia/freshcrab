@@ -1133,6 +1133,57 @@ plant "$dir" "floating tags"
 run_case "floating image tags pass" pass "$dir"
 assert_bumped "$dir"
 
+# A service host with a port is not an image reference: the
+# compose deployment names its upstreams as a URL authority and
+# a Caddy reverse_proxy target, so those pass. A bare numeric
+# tag outside a host context is still a pinned image copy.
+dir="${TMP}/host-ports"
+make_fixture "$dir"
+{
+  printf 'reverse_proxy freshcrab-ui:8080 {
+'
+  printf -- '--daemon-url http://freshcrab:8081
+'
+  printf 'reverse_proxy  freshcrab-ui:8080 {\n'
+  printf 'http://user@freshcrab:8081/\n'
+} >> "$dir/README.md"
+plant "$dir" "host ports"
+run_case "service host ports pass" pass "$dir"
+assert_bumped "$dir"
+
+dir="${TMP}/bare-numeric-tag"
+make_fixture "$dir"
+printf 'podman pull ghcr.io/geckonia/freshcrab:%s
+' "8080" >> "$dir/README.md"
+plant "$dir" "bare numeric tag"
+run_case "bare numeric image tag fails" fail "$dir" "concrete freshcrab image tag still appears in"
+
+# The host exemption is port-scoped: a version tag or digest in
+# a host context is still a pinned image copy and fails.
+host_pin_n=0
+for host_pin in "//freshcrab:""v9.9.7" "reverse_proxy freshcrab:""v9" "reverse_proxy freshcrab:""0.1.4"; do
+  host_pin_n=$((host_pin_n + 1))
+  dir="${TMP}/host-pin-$(printf '%s' "$host_pin" | tr -c 'a-z0-9' '-')"
+  make_fixture "$dir"
+  printf '%s\n' "$host_pin" >> "$dir/README.md"
+  plant "$dir" "host pin ${host_pin}"
+  run_case "host-context pin ${host_pin_n} fails" fail "$dir" "concrete freshcrab image tag still appears in"
+done
+
+dir="${TMP}/host-digest-pin"
+make_fixture "$dir"
+printf 'reverse_proxy freshcrab@sha256:%s\n' "$digest64" >> "$dir/README.md"
+plant "$dir" "host digest pin"
+run_case "host-context digest pin fails" fail "$dir" "concrete freshcrab image tag still appears in"
+
+# A digit run past the port range is not a port: a date-shaped
+# numeric tag in a host context still fails.
+dir="${TMP}/host-oversized-port"
+make_fixture "$dir"
+printf '//freshcrab:%s\n' "20261220" >> "$dir/README.md"
+plant "$dir" "host oversized port"
+run_case "host-context oversized port fails" fail "$dir" "concrete freshcrab image tag still appears in"
+
 # A duplicated lock entry refuses in every TOML spelling of its
 # name line, not only the canonical one cargo writes.
 dir="${TMP}/lock-duplicate-comment"
