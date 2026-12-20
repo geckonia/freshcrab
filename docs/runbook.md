@@ -77,8 +77,9 @@ podman pull ghcr.io/geckonia/freshcrab:vX.Y.Z
 
 If the pull reports the image as not found or unauthorized, log in
 first — `podman login ghcr.io` with a personal access token carrying
-`read:packages` — then pull again. Main pushes build the image but never
-publish it, so there is no `:main` tag.
+`read:packages` — then pull again. Main pushes build the image only
+when an image input changed and never publish it, so there is no
+`:main` tag.
 
 Run the daemon from the image. The entrypoint is `freshcrab` with a
 default `--config /app/config.yaml`; mount your config over it, mount

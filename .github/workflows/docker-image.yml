@@ -57,6 +57,8 @@ on:
     # validate job gates main pushes on the same list.
     paths:
       - Dockerfile
+      - .dockerignore
+      - Dockerfile.dockerignore
       - Cargo.toml
       - Cargo.lock
       - 'crates/**'
@@ -99,8 +101,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          # The paths gate diffs the push range locally.
-          fetch-depth: 0
+          # Full history only for the main-branch push, whose
+          # paths gate diffs the push range locally; pull
+          # request and tag runs compare nothing here.
+          fetch-depth: ${{ github.event_name == 'push' && github.ref_type == 'branch' && '0' || '1' }}
       # The push trigger cannot carry the paths filter (a tag
       # push would match nothing), so a main push is gated
       # here on the pull request trigger's path list. Anything
@@ -115,6 +119,8 @@ jobs:
           filters: |
             image:
               - 'Dockerfile'
+              - '.dockerignore'
+              - 'Dockerfile.dockerignore'
               - 'Cargo.toml'
               - 'Cargo.lock'
               - 'crates/**'
