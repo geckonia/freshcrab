@@ -947,7 +947,7 @@ mod tests {
         let http = FakeHttpClient::new()
             .with_status("https://registry.npmjs.org/unknown-pkg", 404, "not found")
             .with_status(
-                "https://crates.io/api/v1/crates/unknown-pkg",
+                "https://index.crates.io/un/kn/unknown-pkg",
                 404,
                 "not found",
             );

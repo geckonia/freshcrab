@@ -1981,8 +1981,8 @@ mod tests {
                         r#"[{"repo":"a","version":"3.0","status":"newest"},{"repo":"b","version":"3.0","status":"newest"}]"#
                     } else if url.contains("release-monitoring.org") {
                         r#"{"items":[]}"#
-                    } else if url == "https://crates.io/api/v1/crates/foo" {
-                        r#"{"crate": {"name": "foo", "max_stable_version": "3.0.0-beta.1"}, "versions": [{"num": "3.0.0-beta.1", "yanked": false, "created_at": "2024-06-01T00:00:00Z"}]}"#
+                    } else if url == "https://index.crates.io/3/f/foo" {
+                        r#"{"name":"foo","vers":"3.0.0-beta.1","yanked":false,"pubtime":"2024-06-01T00:00:00Z"}"#
                     } else {
                         assert!(url.contains("distrowatch.com"));
                         "<table><tr><td>bar</td><td>1.0</td></tr></table>"
@@ -2064,8 +2064,8 @@ mod tests {
                         r#"[{"repo":"a","version":"3.0","status":"newest"},{"repo":"b","version":"3.0","status":"newest"}]"#
                     } else if url.contains("release-monitoring.org") {
                         r#"{"items":[]}"#
-                    } else if url == "https://crates.io/api/v1/crates/foo" {
-                        r#"{"crate": {"name": "foo", "max_stable_version": "2.0.0"}, "versions": [{"num": "1.0.0", "yanked": false, "created_at": "2022-01-01T00:00:00Z"}, {"num": "2.0.0", "yanked": false, "created_at": "2024-01-15T10:30:00Z"}]}"#
+                    } else if url == "https://index.crates.io/3/f/foo" {
+                        "{\"name\":\"foo\",\"vers\":\"1.0.0\",\"yanked\":false,\"pubtime\":\"2022-01-01T00:00:00Z\"}\n{\"name\":\"foo\",\"vers\":\"2.0.0\",\"yanked\":false,\"pubtime\":\"2024-01-15T10:30:00Z\"}"
                     } else {
                         assert!(url.contains("distrowatch.com"));
                         "<table><tr><td>bar</td><td>1.0</td></tr></table>"
@@ -3792,10 +3792,9 @@ mod tests {
 
     #[test]
     fn malformed_source0_crates_is_partial_with_package_undetermined() {
-        // Same, through crates.io: a response with a
-        // `max_stable_version` but no `versions` list is
-        // structurally incomplete, so the newer Repology 3.0 must
-        // not win by fallback.
+        // Same, through crates.io: a sparse-index body that is
+        // not an index entry is structurally incomplete, so the
+        // newer Repology 3.0 must not win by fallback.
         let http = FakeHttpClient::new()
             .with(
                 "https://repology.org/api/v1/project/foo",
@@ -3806,8 +3805,8 @@ mod tests {
                 r#"{"items": []}"#,
             )
             .with(
-                "https://crates.io/api/v1/crates/foo",
-                r#"{"crate": {"name": "foo", "max_stable_version": "2.0.0"}}"#,
+                "https://index.crates.io/3/f/foo",
+                r#"{"crate": {"name": "foo", "max_stable_version": "2.0.0"}, "versions": null}"#,
             )
             .with(
                 "https://distrowatch.com/table.php?distribution=opensuse",
@@ -4013,8 +4012,8 @@ mod tests {
                 r#"{"items": []}"#,
             )
             .with(
-                "https://crates.io/api/v1/crates/foo",
-                r#"{"crate": {"name": "foo", "max_stable_version": "2.0.0"}, "versions": [{"num": "1.0.0", "yanked": false, "created_at": "2022-01-01T00:00:00Z"}, {"num": "2.0.0", "yanked": false, "created_at": "2024-01-15T10:30:00Z"}]}"#,
+                "https://index.crates.io/3/f/foo",
+                "{\"name\":\"foo\",\"vers\":\"1.0.0\",\"yanked\":false,\"pubtime\":\"2022-01-01T00:00:00Z\"}\n{\"name\":\"foo\",\"vers\":\"2.0.0\",\"yanked\":false,\"pubtime\":\"2024-01-15T10:30:00Z\"}",
             )
             .with(
                 "https://distrowatch.com/table.php?distribution=opensuse",

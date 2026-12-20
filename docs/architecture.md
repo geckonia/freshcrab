@@ -848,7 +848,7 @@ in-progress items, and the reconciliation state for parked items.
 | 2 | **Anitya / release-monitoring.org** | Upstream releases (GitHub, GitLab, PyPI, ...), JSON API (`GET /api/v2/projects/?name=<name>`). |
 | 3 | **PyPI JSON API** | `https://pypi.org/pypi/<name>/json`, for Python packages only — by the PyPI name from `Source0:` when the spec names one, else by the package-name prefix. The latest stable version (`info.version`, or the newest dated stable release when it is a pre-release). |
 | 4 | **npm registry** | `https://registry.npmjs.org/<name>`, for packages whose `Source0:` names an npm tarball. The `dist-tags.latest` version, or the newest dated stable release when latest is a pre-release. |
-| 5 | **crates.io** | `https://crates.io/api/v1/crates/<name>`, for packages whose `Source0:` names a crates.io crate. The `max_stable_version`, or the newest dated stable release when it is a pre-release, yanked, or absent from the versions list. |
+| 5 | **crates.io** | The sparse index (`https://index.crates.io/<path>` derived from the name), for packages whose `Source0:` names a crates.io crate. The highest live stable version by SemVer precedence, publication time breaking equal-precedence ties; yanked versions never count. |
 | 6 (signal) | **Distrowatch** | A secondary signal only — it confirms a version only with another source. |
 
 **Freshmeat is excluded as a source.**
