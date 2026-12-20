@@ -21,19 +21,19 @@ allow = [
 
 WORKFLOW = """\
 jobs:
-  dependency-review:
+  lint:
     steps:
-      - uses: example/dependency-review@v1
+      - uses: example/lint@v1
         with:
-          allow-licenses: MIT, Apache-2.0, BSD-2-Clause, Apache-2.0 WITH LLVM-exception
-          allow-dependencies-licenses: 'pkg:cargo/r-efi'
+          dependency-review-allow-licenses: MIT, Apache-2.0, BSD-2-Clause, Apache-2.0 WITH LLVM-exception
+          dependency-review-allow-dependencies-licenses: 'pkg:cargo/r-efi'
 """
 
 
 def run(tmp, deny=DENY, workflow=WORKFLOW):
     env = dict(os.environ)
     env["LICENSE_DENY_TOML"] = os.path.join(tmp, "deny.toml")
-    env["LICENSE_WORKFLOW_YML"] = os.path.join(tmp, "dependency-review.yml")
+    env["LICENSE_WORKFLOW_YML"] = os.path.join(tmp, "lint.yml")
     with open(env["LICENSE_DENY_TOML"], "w", encoding="utf-8") as handle:
         handle.write(deny)
     with open(env["LICENSE_WORKFLOW_YML"], "w", encoding="utf-8") as handle:
@@ -59,7 +59,8 @@ def expect(name, result, code, needle=None):
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         # Same set in a different order passes; the per-package
-        # allow-dependencies-licenses line is not the allowlist.
+        # The dependency-review-allow-dependencies-licenses line
+        # is not the allowlist.
         expect("matching", run(tmp), 0)
         # A licence allowed in deny.toml but missing from the
         # workflow (the BSD-2-Clause drift) fails, naming it.
@@ -70,12 +71,14 @@ def main():
         # PR-time guard must not diverge from the floor either.
         expect("extra in workflow", run(
             tmp, workflow=WORKFLOW.replace(
-                "allow-licenses: MIT,", "allow-licenses: ISC, MIT,")),
+                "dependency-review-allow-licenses: MIT,",
+                "dependency-review-allow-licenses: ISC, MIT,")),
             1, "ISC")
         # Duplicates on either side fail instead of being deduped.
         expect("duplicate in workflow", run(
             tmp, workflow=WORKFLOW.replace(
-                "allow-licenses: MIT,", "allow-licenses: MIT, MIT,")),
+                "dependency-review-allow-licenses: MIT,",
+                "dependency-review-allow-licenses: MIT, MIT,")),
             1, "duplicate")
         expect("duplicate in deny", run(
             tmp, deny=DENY.replace('"MIT",', '"MIT",\n    "MIT",')),
@@ -85,21 +88,25 @@ def main():
             tmp, workflow=WORKFLOW.replace(
                 "LLVM-exception\n", "LLVM-exception,\n")),
             1, "empty entry")
-        # Missing or duplicated allow-licenses lines fail closed.
+        # Missing or duplicated dependency-review-allow-licenses
+        # lines fail closed.
         expect("missing line", run(
             tmp, workflow="jobs: {}\n"), 1, "exactly one")
         expect("two lines", run(
-            tmp, workflow=WORKFLOW + "          allow-licenses: MIT\n"),
+            tmp, workflow=WORKFLOW
+                + "          dependency-review-allow-licenses: MIT\n"),
             1, "exactly one")
         # A quoted value is not the plain mirrored shape.
         expect("quoted value", run(
             tmp, workflow=WORKFLOW.replace(
-                "allow-licenses: MIT,", "allow-licenses: 'MIT,")),
+                "dependency-review-allow-licenses: MIT,",
+                "dependency-review-allow-licenses: 'MIT,")),
             1, "plain")
         # No space after the colon is not a YAML mapping entry.
         expect("no colon space", run(
             tmp, workflow=WORKFLOW.replace(
-                "allow-licenses: MIT", "allow-licenses:MIT")),
+                "dependency-review-allow-licenses: MIT,",
+                "dependency-review-allow-licenses:MIT")),
             1, "exactly one")
         # Unparsable deny.toml and a missing allow list fail.
         expect("bad toml", run(tmp, deny="[licenses\n"), 1, "could not parse")

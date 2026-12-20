@@ -1,0 +1,81 @@
+---
+name: lint
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+
+jobs:
+  # One lint job: actionlint with shellcheck, typos, the narration
+  # scan, and dependency review. The shared action runs every
+  # selected check and fails at the end naming each failed check.
+  # Dependency review runs on pull request events only and reports
+  # a skip on pushes to main.
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      # dependency-review-comment-summary-in-pr posts the review
+      # summary as a PR comment.
+      pull-requests: write
+    steps:
+      # Full history: the narration diff scan needs the base commit.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      # The dependency-review allow-licenses list below mirrors
+      # deny.toml; fail the job before the review runs if the two
+      # have drifted apart.
+      - name: Check the licence allowlist mirrors deny.toml
+        run: python3 scripts/check-license-allowlist.py
+      # Typos config auto-discovers from typos.toml. Narration:
+      # comments state current fact and why; state commentary and
+      # process stories belong in the pull-request body. The scan
+      # reads added comment lines in the diff and every comment in
+      # the tree. Generated man pages and shell completions are
+      # listed in .narration-allowlist.
+      - uses: geckonia/shared-ci-actions/lint@0860d3aa1de7183e2bda79be973095c05d026814 # main
+        with:
+          checks: actionlint,typos,narration,dependency-review
+          shellcheck-globs: "scripts/*.sh .github/workflows/*.sh"
+          typos-files: ""
+          typos-config: ""
+          typos-isolated: "false"
+          narration-base: ""
+          narration-scan: both
+          narration-paths: ""
+          narration-allowlist-file: .narration-allowlist
+          dependency-review-fail-on-severity: high
+          dependency-review-comment-summary-in-pr: on-failure
+          # The project is Apache-2.0; only licences that can be
+          # linked into it are allowed. The allow-list mirrors the
+          # [licenses] allow list in deny.toml, the compile-time
+          # floor; this guards the PR-time graph. The mirror is
+          # enforced by scripts/check-license-allowlist.py above:
+          # change both lists together or that step fails.
+          dependency-review-allow-licenses: 0BSD, Apache-2.0, Apache-2.0 WITH LLVM-exception, BSD-2-Clause, BSD-3-Clause, bzip2-1.0.6, CDLA-Permissive-2.0, ISC, MIT, Unicode-3.0, Unlicense, Zlib
+          # rust-cache is a CI-only action; its licence (LGPL-3.0-only
+          # — plain LGPL-3.0 text, no "or later" grant, verified
+          # against the repo's LICENSE) does not affect the Apache-2.0
+          # project, so exclude it from license checks. NOTE: this
+          # input takes bare PURLs only — the action splits on commas
+          # and parses each entry as a PURL, so a `purl, SPDX`
+          # qualifier fails config parsing. The allow is therefore
+          # per-package, not per-licence; that is accepted because
+          # the action is CI-only and never linked.
+          # r-efi is MIT OR Apache-2.0 OR LGPL-2.1-or-later: usable
+          # under MIT or Apache-2.0, so the LGPL arm never binds — but
+          # the action's matcher trips on it anyway. It arrives only as
+          # a dev-dependency (tempfile via rustix, test code only) and is
+          # never linked into the shipped binary.
+          dependency-review-allow-dependencies-licenses: 'pkg:githubactions/Swatinem/rust-cache, pkg:cargo/r-efi'
+          dependency-review-config-file: ""

@@ -14,7 +14,7 @@
 #   re-run is attempt 2, so it can never trigger another re-run.
 # - Only the workflows listed below: test. Release is excluded (a
 #   failed release re-run could re-publish), as are CodeQL,
-#   actionlint, dependency-review, typos, freshness, toolchain-pin and Bump opensuse-packaging-skill tag: their re-runs
+#   lint, freshness, toolchain-pin and Bump opensuse-packaging-skill tag: their re-runs
 #   carry side effects, and only test gains from debug logs. (There is no
 #   live workflow here; the live suite lives in geectl.)
 # - This workflow stays off its own list, and the job also refuses any
