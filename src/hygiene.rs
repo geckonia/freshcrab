@@ -63,6 +63,16 @@ pub const BROKEN_DURATION_SECS: u64 = BROKEN_DURATION_DAYS * 24 * 60 * 60;
 /// with this string, and the caller prints a static message for it.
 pub const MAINTAINED_PROJECTS_LOOKUP_FAILED: &str = "cannot list maintained projects";
 
+/// The static error maintained-project discovery fails with when
+/// no login is available: discovery needs a username, not just
+/// authentication — a bearer token alone authenticates but
+/// provides no username, so the diagnostic names the
+/// username-carrying credentials instead of reporting missing
+/// credentials. The CLI adds the explicit `--project`
+/// alternative; the daemon has no such flag, so the shared
+/// diagnostic does not name it.
+pub const MISSING_LOGIN_FOR_MAINTAINED_PROJECT_DISCOVERY: &str = "cannot discover maintained projects without an OBS login: a bearer token alone authenticates but provides no username; use Basic or Signature credentials (GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_SSH_KEY)";
+
 /// How many job-history entries to read per repository when dating
 /// the last success. The entries arrive newest-first — geectl's
 /// `job_history` sorts by endtime descending, with entries
@@ -1870,8 +1880,12 @@ fn resolve_git_repo_groups(
 /// `hygiene_projects` exclusion list from the config. Duplicates
 /// are kept here; `run_hygiene` dedupes them.
 /// `login` is the authenticated OBS username (None when the client
-/// carries no Basic credentials); `maintained_projects` lists that
-/// login's maintained projects and runs only when no CLI override
+/// carries no Basic or Signature credentials — a bearer token
+/// alone authenticates but provides no username, so discovery
+/// fails with [`MISSING_LOGIN_FOR_MAINTAINED_PROJECT_DISCOVERY`]
+/// unless explicit `--project` values are given);
+/// `maintained_projects` lists that login's maintained
+/// projects and runs only when no CLI override
 /// is given and a login exists — taking it as a parameter keeps
 /// the resolution hermetically testable instead of depending on
 /// the ambient environment or the network. A failed lookup fails
@@ -1900,7 +1914,7 @@ pub fn resolve_hygiene_projects(
         return Ok(cli_projects.to_vec());
     }
     let Some(login) = login.filter(|v| !v.trim().is_empty()) else {
-        return Err("missing OBS credentials".to_string());
+        return Err(MISSING_LOGIN_FOR_MAINTAINED_PROJECT_DISCOVERY.to_string());
     };
     let login = login.trim();
     // The login is a credential: validate it against the
@@ -2681,14 +2695,42 @@ mod tests {
         };
         // No login: an error, not a guessed project. Hermetic: the
         // login is passed explicitly, so the ambient environment
-        // cannot change it.
-        assert!(resolve_hygiene_projects(&cfg, &[], None, &never_called).is_err());
+        // cannot change it. The diagnostic distinguishes
+        // authentication from discovery: a bearer token alone
+        // authenticates but provides no username; explicit
+        // --project bypasses discovery (below).
+        let err = resolve_hygiene_projects(&cfg, &[], None, &never_called).unwrap_err();
+        assert_eq!(err, MISSING_LOGIN_FOR_MAINTAINED_PROJECT_DISCOVERY);
+        assert!(err.contains("bearer token alone authenticates"), "{err}");
+        assert!(err.contains("Basic or Signature"), "{err}");
+        // The shared diagnostic names no --project: the daemon
+        // path has no such flag; the CLI hint adds it.
+        assert!(!err.contains("--project"), "{err}");
         // A blank login is the same as unset.
-        assert!(resolve_hygiene_projects(&cfg, &[], Some("   "), &never_called).is_err());
+        let err = resolve_hygiene_projects(&cfg, &[], Some("   "), &never_called).unwrap_err();
+        assert_eq!(err, MISSING_LOGIN_FOR_MAINTAINED_PROJECT_DISCOVERY);
         // The home project is no fallback either: the lookup is the
         // only source once the CLI is empty.
         let cfg = load_config_text("home_project: home:bob\n").unwrap();
-        assert!(resolve_hygiene_projects(&cfg, &[], None, &never_called).is_err());
+        let err = resolve_hygiene_projects(&cfg, &[], None, &never_called).unwrap_err();
+        assert_eq!(err, MISSING_LOGIN_FOR_MAINTAINED_PROJECT_DISCOVERY);
+        // A bearer-only client is authenticated yet has no login
+        // to discover with; explicit --project bypasses discovery.
+        let http = crate::http::FakeHttpClient::new();
+        let bearer = ObsClient::with_base_and_credentials(
+            &http,
+            "https://api.opensuse.org",
+            Credentials::Bearer {
+                token: "test-token".to_string(),
+            },
+        )
+        .unwrap();
+        let err = resolve_hygiene_projects_for_obs(&cfg, &[], &bearer).unwrap_err();
+        assert_eq!(err, MISSING_LOGIN_FOR_MAINTAINED_PROJECT_DISCOVERY);
+        assert_eq!(
+            resolve_hygiene_projects_for_obs(&cfg, &["home:bob".to_string()], &bearer).unwrap(),
+            vec!["home:bob".to_string()]
+        );
     }
     /// A package read failure is remembered while the remaining
     /// packages are tried: when none resolves, the project fails

@@ -2366,9 +2366,9 @@ pub struct FakeObsGateway {
     /// (owner, repo) pairs `workflow_reviewers` was called for, in
     /// call order (same pin as `maintainership_calls`).
     pub workflow_reviewers_calls: std::cell::RefCell<Vec<(String, String)>>,
-    /// The acting login this fake authenticates as: the Basic
-    /// username its client would carry. None when the fake
-    /// carries no Basic credentials.
+    /// The acting login this fake authenticates as: the Basic or
+    /// Signature username its client would carry. None when the
+    /// fake carries no Basic or Signature credentials.
     pub acting_login: Option<String>,
     /// The endpoint this fake's Gitea arm answers for, or None
     /// when it carries none: `gitea_endpoint()` answers it, so

@@ -135,8 +135,9 @@
 //! binding, a failed re-read, or a no-longer-open request fails
 //! closed and the item is skipped. Authority is checked too:
 //! the token owner acts only when a review is outstanding for
-//! the acting identity (the OBS Basic username, or the Gitea
-//! token owner via `whoami`); a team or group ask authorizes
+//! the acting identity (the OBS Basic or Signature username, or
+//! the Gitea token owner via `whoami`); a team or group ask
+//! authorizes
 //! when a membership read proves the acting identity holds it
 //! (`team_member_get` on Gitea, `group_members` on OBS).
 //! The review state is re-read too: changes already requested
@@ -238,7 +239,8 @@
 //! the default. Instances come from geectl's config file
 //! (`[instances]` plus the effective `obs_url` / `gitea_url`); an
 //! instance is scannable on a backend when credentials resolve for
-//! it on that backend (OBS username/password or token, Gitea
+//! it on that backend (OBS username/password, username/SSH key,
+//! or token; Gitea
 //! Bearer <redacted> — see `geectl::auth`). An instance with no usable
 //! credentials on either backend is skipped and named in the report,
 //! never silently dropped. A failed search on one instance is
@@ -6939,7 +6941,8 @@ pub trait PullRequestSource {
     /// The Gitea token owner, through geectl's
     /// `GiteaClient::whoami` — the acting identity for the Gitea
     /// arm. The OBS arm has no such read: its acting identity is
-    /// the Basic username of the instance's OBS credentials.
+    /// the Basic or Signature username of the instance's OBS
+    /// credentials.
     fn whoami(&self) -> Result<GiteaUser, GeectlError>;
     /// Whether `login` is a member of Gitea team `team_id`,
     /// through geectl's `GiteaClient::team_member_get`. A
@@ -14560,10 +14563,11 @@ fn verify_canary_on_scan(
 
 /// The acting identity for a review action on one arm: the login
 /// that would post the comment or request the changes. OBS has no
-/// token-owner read, so the identity is the Basic username of the
-/// instance's OBS credentials; Gitea resolves it from the token
-/// owner (`whoami`). None when it cannot be resolved (an OBS
-/// token with no username, a failed `whoami`): the caller fails
+/// token-owner read, so the identity is the Basic or Signature
+/// username of the instance's OBS credentials; Gitea resolves it
+/// from the token owner (`whoami`). None when it cannot be
+/// resolved (a bearer token alone provides no username, a failed
+/// `whoami`): the caller fails
 /// closed on any check that needs the identity.
 /// True when the arm has anything to do this run: targets to act
 /// on, or a pending canary to verify. That guard means a

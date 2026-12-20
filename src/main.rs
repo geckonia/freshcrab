@@ -2650,10 +2650,12 @@ fn report_resolution_error(e: &str) {
         eprintln!("invalid GEECTL_OBS_USERNAME: expected a valid OBS username");
     } else if e.starts_with("invalid --project") {
         eprintln!("invalid --project: expected a valid OBS project name");
-    } else if e == "missing OBS credentials" {
-        eprintln!(
-            "project hygiene needs OBS credentials (GEECTL_OBS_APIKEY[_FILE], GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE], or GEECTL_OBS_USERNAME + GEECTL_OBS_SSH_KEY)"
-        );
+    } else if e == freshcrab::hygiene::MISSING_LOGIN_FOR_MAINTAINED_PROJECT_DISCOVERY {
+        // The static diagnostic distinguishes authentication
+        // from discovery (a bearer token alone provides no
+        // username); the CLI adds the explicit --project
+        // alternative the daemon path cannot offer.
+        eprintln!("{e}, or pass explicit --project");
     } else if e.starts_with(freshcrab::hygiene::MAINTAINED_PROJECTS_LOOKUP_FAILED) {
         eprintln!(
             "cannot list maintained projects: the OBS membership lookup failed; nothing was swept"

@@ -4085,7 +4085,8 @@ fn payload_from_plan(plan: &UpdatePlan) -> Result<SrPayload, GeectlError> {
         GeectlError::new(
             ErrorKind::InvalidInput,
             "cannot build an SR payload: the branch project is unresolved \
-             (set home_project in config.yaml or GEECTL_OBS_USERNAME/GEECTL_OBS_PASSWORD)",
+             (set home_project in config.yaml, GEECTL_OBS_USERNAME/GEECTL_OBS_PASSWORD, \
+             or GEECTL_OBS_USERNAME/GEECTL_OBS_SSH_KEY)",
         )
     })?;
     let devel_project = plan.devel_project.clone().ok_or_else(|| {
@@ -7083,6 +7084,7 @@ mod tests {
             format!("{err}").contains("branch project is unresolved"),
             "{err}"
         );
+        assert!(format!("{err}").contains("GEECTL_OBS_SSH_KEY"), "{err}");
     }
 
     /// A Leap 15.6 security entry for `package` (CVE-driven, as the
