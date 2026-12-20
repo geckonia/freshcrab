@@ -1302,7 +1302,14 @@ pub fn render_item(
                 out.push_str(&comparison_html(view));
             }
             out.push_str(&builds::details(entry, now_unix()));
-            if let Some(decision) = entry_view.and_then(|view| view.decision.as_ref()) {
+            // An empty revision renders no form, like the
+            // review form: the submit script drops empty
+            // fields, so the form could only post without
+            // its binding.
+            if let Some(decision) = entry_view
+                .and_then(|view| view.decision.as_ref())
+                .filter(|decision| !decision.decision_revision.trim().is_empty())
+            {
                 out.push_str(&updater_decision_html(
                     entry,
                     decision,
@@ -1438,13 +1445,21 @@ fn decision_auth_html(mutation_token_configured: bool) -> String {
 /// — without the script the form cannot submit at all. A 2xx
 /// is read back: only `recorded: true` reloads; a dry-run
 /// `recorded: false` shows the simulated outcome without
-/// implying anything was persisted.
+/// implying anything was persisted. A form whose decision
+/// revision is missing or empty never submits: empty fields
+/// drop out of the serialized body, so posting would record
+/// the decision without its binding.
 const DECISION_SCRIPT: &str = r#"<script>
 document.querySelectorAll("form[data-decide]").forEach(function (form) {
   form.addEventListener("submit", function (event) {
     event.preventDefault();
     var result = form.querySelector("[data-result]");
     var button = form.querySelector("button[type=submit]");
+    var revisionInput = form.querySelector("[name=decision_revision]");
+    if (!revisionInput || !revisionInput.value.trim()) {
+      result.textContent = "This form carries no decision binding; the decision was not recorded. Reload the page to see the current question.";
+      return;
+    }
     var fields = new FormData(form);
     var tokenInput = form.querySelector("[data-token]");
     var token = tokenInput ? tokenInput.value : "";

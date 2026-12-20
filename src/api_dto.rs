@@ -617,7 +617,10 @@ pub struct DecideResponse {
 /// (`approved` / `declined` / `dismissed`) on a review record.
 /// `decision_revision` is the optional interactive-review
 /// binding the form sends; absent keeps the CLI-shaped direct
-/// decide.
+/// decide. A presented `fingerprint_hash` is refused (400)
+/// on both decide endpoints: it is not a binding either
+/// honors, and dropping it would silently unbind the
+/// decision.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewDecideRequest {
     pub instance: String,

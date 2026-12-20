@@ -2928,6 +2928,19 @@ fn assert_decision_form(html: &str, endpoint: &str) {
         !html.contains("if (response.ok) { window.location.reload(); return; }"),
         "{html}"
     );
+    // The submit script refuses a form whose decision
+    // revision is missing or empty instead of posting the
+    // decision without its binding: the guard runs before
+    // the fetch.
+    assert!(
+        html.contains("querySelector(\"[name=decision_revision]\")"),
+        "{html}"
+    );
+    assert!(html.contains("!revisionInput.value.trim()"), "{html}");
+    assert!(html.contains("no decision binding"), "{html}");
+    let guard = html.find("no decision binding").expect("binding guard");
+    let fetch = html.find("fetch(form.dataset.decide").expect("fetch");
+    assert!(guard < fetch, "binding guard after fetch: {html}");
     // A stale question is distinguished from other refusals.
     assert!(html.contains("stale decision"), "{html}");
     assert!(html.contains("changed since this page loaded"), "{html}");
@@ -3008,6 +3021,23 @@ fn interactive_review_renders_only_for_escalated_items() {
     );
     assert!(!html.contains("data-decide"), "{html}");
 
+    // An empty or whitespace revision in the binding view
+    // renders no form: the submit script drops empty fields,
+    // so the form could only post without its binding.
+    for empty in ["", "   "] {
+        let mut blank = view.clone();
+        blank.decision.as_mut().unwrap().decision_revision = empty.to_string();
+        let html = freshcrab_ui::webui::render_item(
+            &snapshot,
+            &config,
+            Item::Updater(&snapshot.entries[0]),
+            Some(&blank),
+            None,
+            true,
+        );
+        assert!(!html.contains("data-decide"), "{empty:?}: {html}");
+    }
+
     // Escalated review record: the three existing kinds only.
     let mut record = test_record("obs:9", "default");
     record.status = "escalated".to_string();
@@ -3051,6 +3081,21 @@ fn interactive_review_renders_only_for_escalated_items() {
         false,
     );
     assert!(!html.contains("data-decide"), "{html}");
+    // An empty or whitespace escalation revision renders no
+    // form either, for the same reason.
+    for empty in ["", "   "] {
+        snapshot.reviews[0].escalation_revision = Some(empty.to_string());
+        let html = freshcrab_ui::webui::render_item(
+            &snapshot,
+            &config,
+            Item::Reviewer(&snapshot.reviews[0]),
+            None,
+            None,
+            false,
+        );
+        assert!(!html.contains("data-decide"), "{empty:?}: {html}");
+    }
+    snapshot.reviews[0].escalation_revision = None;
     // Non-escalated review record: no decision actions.
     snapshot.reviews[0].status = "open".to_string();
     let html = freshcrab_ui::webui::render_item(
