@@ -46,9 +46,32 @@ use std::collections::HashMap;
 use std::fmt;
 use std::str::FromStr;
 
-/// The forges the daemon polls.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ForgeKind {
+/// Define `ForgeKind` and `ForgeKind::ALL` from one variant list,
+/// so a new variant cannot be added to the enum without also
+/// appearing in `ALL`.
+macro_rules! forge_kinds {
+    ($($(#[$doc:meta])* $variant:ident),+ $(,)?) => {
+        /// The forges the daemon polls.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum ForgeKind {
+            $($(#[$doc])* $variant,)+
+        }
+
+        impl ForgeKind {
+            /// Every variant, in one place: the enumeration other
+            /// code iterates. Generated from the variant list
+            /// above, so it cannot omit a variant.
+            pub const ALL: [ForgeKind; forge_kinds!(@count $($variant),+)] =
+                [$(ForgeKind::$variant),+];
+        }
+    };
+    (@count $($variant:ident),+) => {
+        <[()]>::len(&[$(forge_kinds!(@unit $variant)),+])
+    };
+    (@unit $variant:ident) => { () };
+}
+
+forge_kinds! {
     /// openSUSE Build Service, via geectl's library.
     Obs,
     /// Gitea (src.opensuse.org), via geectl's library.
@@ -73,20 +96,6 @@ pub enum ForgeKind {
 }
 
 impl ForgeKind {
-    /// Every variant, in one place: the enumeration other code
-    /// iterates. Hand-maintained — a new variant must be added
-    /// here too; nothing enforces it, and an omission silently
-    /// narrows `has_handle_prefix`.
-    pub const ALL: [ForgeKind; 7] = [
-        ForgeKind::Obs,
-        ForgeKind::Gitea,
-        ForgeKind::GitHub,
-        ForgeKind::GitLab,
-        ForgeKind::Bugwarden,
-        ForgeKind::Jira,
-        ForgeKind::Redmine,
-    ];
-
     /// The config spelling (`forges:` in `config.yaml`).
     pub fn as_str(&self) -> &'static str {
         match self {
@@ -1167,5 +1176,22 @@ mod tests {
             Some(&Some("tok-ghe".to_string()))
         );
         assert_eq!(tokens.get("other.example.com"), Some(&None));
+    }
+}
+
+#[cfg(test)]
+mod forge_kind_tests {
+    use super::*;
+    use std::collections::HashSet;
+    use std::str::FromStr;
+
+    #[test]
+    fn all_forge_kinds_round_trip_without_duplicates() {
+        let names: HashSet<&str> = ForgeKind::ALL.iter().map(|forge| forge.as_str()).collect();
+        assert_eq!(names.len(), ForgeKind::ALL.len());
+        for forge in ForgeKind::ALL {
+            assert_eq!(ForgeKind::from_str(forge.as_str()).unwrap(), forge);
+            assert!(ForgeKind::has_handle_prefix(forge.handle_prefix()));
+        }
     }
 }
