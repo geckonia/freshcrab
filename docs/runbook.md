@@ -198,8 +198,13 @@ handoff options (or a free-text answer) for updater
 entries, approve/decline/dismiss for review records —
 recording through the same endpoints; non-escalated items
 expose no decision actions. The form binds by fingerprint
-hash, so a stale page refuses instead of deciding a
-re-escalated question.
+hash, so a stale page refuses as a stale question instead of
+deciding a re-escalated question. In dry-run the form shows
+the simulated outcome and records nothing. From the CLI,
+`freshcrab decide --instance <instance>` names the entry when
+a package exists on several instances (`--instance ''` is
+the default instance); without it an ambiguous package
+refuses.
 
 Open **Package Spend** at `/budget` and select **Today** or **This Month**.
 Choose a package to see its steps, models and backends, or follow the
