@@ -12142,7 +12142,7 @@ mod tests {
             panic!("a loginless view abstains");
         };
         assert!(
-            reason.contains("configured API key in the same credential scope takes precedence"),
+            reason.contains("configured API key in the same credential scope wins over Basic"),
             "{reason}"
         );
         assert!(reason.contains("remove that scope's API key"), "{reason}");
