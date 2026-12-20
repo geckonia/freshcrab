@@ -1,134 +1,156 @@
 //! crates.io collector (registry-driven).
 //!
-//! Endpoint: `GET https://crates.io/api/v1/crates/<name>` returns a JSON
-//! object with `crate.max_stable_version` (the newest non-pre-release)
-//! and a `versions` list carrying each version's `num`, `yanked` flag
-//! and `created_at`. A `max_stable_version` that is itself a
-//! pre-release, or missing from the versions list, falls back to the
-//! newest dated stable version (the skill's `probe_crates` rule); when
-//! no stable version exists there is no candidate. Yanked versions
-//! never count.
+//! Source: the sparse index, `GET https://index.crates.io/<path>`
+//! where `<path>` is derived from the crate name (see
+//! `index_path`). The body is NDJSON, one object per published
+//! version carrying `name`, `vers`, the `yanked` flag and
+//! `pubtime`. The candidate is the highest live stable version by
+//! SemVer precedence, with `pubtime` breaking ties between
+//! equal-precedence versions (build-metadata variants); yanked
+//! versions never count, and a crate with no live stable version
+//! has no candidate. The index is the version list crates.io
+//! recommends for this read: it carries every version in one
+//! file, where the crate API endpoint's `versions` list is
+//! being removed.
 //!
 //! Only used where `Source0` needs it (see
 //! `crate::collectors::source0`): the package name is the registry
 //! name from the `Source0` URL.
 
-use crate::collectors::{
-    Candidate, Collector, VersionOutcome, encode_path, is_semver_prerelease_version,
-};
+use crate::collectors::{Candidate, Collector, VersionOutcome, encode_path};
 use crate::http::{HttpClient, HttpError};
-use crate::version::{parse_rfc3339_to_epoch, rpmvercmp};
+use crate::version::parse_rfc3339_to_epoch;
 use serde::Deserialize;
+use std::collections::HashSet;
 
-pub const CRATES_API: &str = "https://crates.io/api/v1/crates";
+pub const CRATES_INDEX: &str = "https://index.crates.io";
 
-#[derive(Debug, Deserialize)]
-struct CratesResponse {
-    #[serde(rename = "crate")]
-    krate: CratesCrate,
-    // Required: a body with no `versions` key is a shape change,
-    // not an empty result — without it a `max_stable_version`
-    // would be silently discarded and the read would come back a
-    // clean miss (the Anitya `items` rule).
-    versions: Vec<CratesVersion>,
-}
+/// Largest sparse-index body read, in bytes. The biggest index
+/// files (a long-lived crate with many dependencies per version)
+/// run to a few MiB; the cap sits well past them and a body past
+/// it errors instead of truncating, so a partial version list
+/// can never read as complete.
+const MAX_INDEX_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
-struct CratesCrate {
+struct IndexEntry {
     name: String,
-    #[serde(default)]
-    max_stable_version: Option<String>,
-    #[serde(default)]
-    newest_version: Option<String>,
-    #[serde(default)]
-    max_version: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct CratesVersion {
-    num: String,
-    #[serde(default)]
+    vers: String,
+    // Required: a line with no `yanked` flag is a shape change,
+    // not a live version — defaulting it would let a yanked
+    // version back in as a candidate.
     yanked: bool,
     #[serde(default)]
-    created_at: Option<String>,
+    pubtime: Option<String>,
 }
 
-/// Parse a crates.io crate response. Returns the latest stable version,
-/// or `NoStable` when the crate exists but has no stable version at
-/// all — a prerelease-only or all-yanked crate is
-/// present-but-no-stable, never a miss (see `VersionOutcome`). A body that
-/// fails to parse, or is structurally incomplete (no `versions` key,
-/// or an empty versions list), is an error, never a miss: a
+/// The sparse-index path for a crate name: the lowercased name
+/// under `1/` (one character), `2/` (two), `3/<first>/` (three)
+/// or `<first two>/<next two>/` (four or more). None for an empty
+/// name, which names no crate.
+fn index_path(package: &str) -> Option<String> {
+    let name = package.to_ascii_lowercase();
+    let chars: Vec<char> = name.chars().collect();
+    let segment = |range: std::ops::Range<usize>| -> String {
+        encode_path(&chars[range].iter().collect::<String>())
+    };
+    let encoded = encode_path(&name);
+    match chars.len() {
+        0 => None,
+        1 => Some(format!("1/{encoded}")),
+        2 => Some(format!("2/{encoded}")),
+        3 => Some(format!("3/{}/{encoded}", segment(0..1))),
+        _ => Some(format!("{}/{}/{encoded}", segment(0..2), segment(2..4))),
+    }
+}
+
+/// Parse a sparse-index body. Returns the highest live stable
+/// version, or `NoStable` when the crate exists but has no live
+/// stable version at all — a prerelease-only or all-yanked crate
+/// is present-but-no-stable, never a miss (see `VersionOutcome`).
+/// The parse fails closed: an empty body, a line that is not an
+/// index entry, a name that does not match the requested crate,
+/// a duplicate or unparseable version, or an unparseable
+/// `pubtime` is an error, never a miss or a partial list — a
 /// 200-with-garbage must read Lost, not NotFound (see
-/// `collect_outcomes`). Tolerated boundary: a fully-shaped body whose
-/// versions carry no `created_at` still reads as
-/// present-but-no-stable (`NoStable`, which vetoes the fallback)
-/// when the preferred version is unusable — per-version dates are
-/// tolerated as absent by the date fallback, so a dateless response
-/// is indistinguishable from a crate with no dated stable version.
+/// `collect_outcomes`). A missing `pubtime` only loses the
+/// tie-break between equal-precedence versions; precedence
+/// itself needs no date.
 pub fn parse_crates_response(body: &str, package: &str) -> Result<VersionOutcome, HttpError> {
-    let response: CratesResponse = serde_json::from_str(body)
-        .map_err(|e| HttpError::Other(format!("invalid crates.io response: {e}")))?;
-    if !response.krate.name.eq_ignore_ascii_case(package) {
+    if body.len() > MAX_INDEX_BYTES {
         return Err(HttpError::Other(format!(
-            "invalid crates.io response: name {} does not match {package}",
-            response.krate.name
+            "invalid crates.io index response: body exceeds {MAX_INDEX_BYTES} bytes"
         )));
     }
-    // A crate with no versions at all is structurally incomplete:
-    // a real crate always lists at least one version, so an empty
-    // list is a malformed 200, not a no-stable miss — and without
-    // it the `max_stable_version` above would be discarded.
-    if response.versions.is_empty() {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut best: Option<(semver::Version, i64, String)> = None;
+    let mut entries = 0usize;
+    for line in body.lines() {
+        let entry: IndexEntry = serde_json::from_str(line)
+            .map_err(|e| HttpError::Other(format!("invalid crates.io index response: {e}")))?;
+        entries += 1;
+        if !entry.name.eq_ignore_ascii_case(package) {
+            return Err(HttpError::Other(format!(
+                "invalid crates.io index response: name {} does not match {package}",
+                entry.name
+            )));
+        }
+        if !seen.insert(entry.vers.clone()) {
+            return Err(HttpError::Other(format!(
+                "invalid crates.io index response: duplicate version {}",
+                entry.vers
+            )));
+        }
+        // Every index version is full SemVer; one that does not
+        // parse as written is a malformed body, not a version to
+        // skip silently or pad into shape.
+        let parsed = semver::Version::parse(&entry.vers).map_err(|_| {
+            HttpError::Other(format!(
+                "invalid crates.io index response: version {} is not SemVer",
+                entry.vers
+            ))
+        })?;
+        let epoch = match entry.pubtime.as_deref() {
+            Some(pubtime) => parse_rfc3339_to_epoch(pubtime).ok_or_else(|| {
+                HttpError::Other(format!(
+                    "invalid crates.io index response: pubtime {pubtime} does not parse"
+                ))
+            })?,
+            None => i64::MIN,
+        };
+        // Live stable versions only: a yanked version is not
+        // consumable and a pre-release is not the latest stable.
+        if entry.yanked || !parsed.pre.is_empty() {
+            continue;
+        }
+        let candidate = (parsed, epoch, entry.vers);
+        // `cmp_precedence`, not `Ord`: the total order compares
+        // build metadata, which carries no precedence and must
+        // not outrank the pubtime tie-break.
+        if best.as_ref().is_none_or(|current| {
+            candidate
+                .0
+                .cmp_precedence(&current.0)
+                .then_with(|| candidate.1.cmp(&current.1))
+                .then_with(|| candidate.2.cmp(&current.2))
+                .is_gt()
+        }) {
+            best = Some(candidate);
+        }
+    }
+    if entries == 0 {
+        // A real crate lists at least one version, so an empty
+        // body is a malformed 200, not a no-stable miss.
         return Err(HttpError::Other(
-            "invalid crates.io response: empty versions".to_string(),
+            "invalid crates.io index response: empty index".to_string(),
         ));
     }
-    // Live versions only: a yanked version is not consumable.
-    let live: Vec<&CratesVersion> = response
-        .versions
-        .iter()
-        .filter(|version| !version.yanked)
-        .collect();
-    let preferred = response
-        .krate
-        .max_stable_version
-        .or(response.krate.newest_version)
-        .or(response.krate.max_version)
-        .map(|version| version.trim().to_string())
-        .filter(|version| !version.is_empty());
-    if let Some(version) = preferred.filter(|version| {
-        !is_semver_prerelease_version(version) && live.iter().any(|live| live.num == *version)
-    }) {
-        return Ok(VersionOutcome::Found(Candidate {
-            collector: "crates",
-            version,
-            multi_source: false,
-        }));
-    }
-    // The preferred version is a pre-release, yanked, or missing from
-    // the versions list: the newest dated stable version is the latest
-    // stable instead.
-    let mut dated: Vec<(i64, String)> = live
-        .iter()
-        .filter(|version| !version.num.trim().is_empty())
-        .filter(|version| !is_semver_prerelease_version(&version.num))
-        .filter_map(|version| {
-            let date = version.created_at.as_deref()?;
-            let epoch = parse_rfc3339_to_epoch(date)?;
-            Some((epoch, version.num.clone()))
-        })
-        .collect();
-    dated.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| rpmvercmp(&a.1, &b.1)));
-    match dated.pop() {
-        Some((_, version)) => Ok(VersionOutcome::Found(Candidate {
+    match best {
+        Some((_, _, version)) => Ok(VersionOutcome::Found(Candidate {
             collector: "crates",
             version,
             multi_source: false,
         })),
-        // No dated stable version: the versions list is non-empty
-        // (an empty list reads Lost above), so the crate exists —
-        // present-but-no-stable, not a miss.
         None => Ok(VersionOutcome::NoStable),
     }
 }
@@ -152,14 +174,21 @@ impl<'a> Collector for CratesCollector<'a> {
         // Only registry-named packages reach this collector; the
         // caller maps the Source0 URL to the crate name. Here the
         // package is already the crate name.
-        let url = format!("{CRATES_API}/{}", encode_path(package));
+        let Some(path) = index_path(package) else {
+            return Err(HttpError::Other(
+                "invalid crates.io index request: empty crate name".to_string(),
+            ));
+        };
+        let url = format!("{CRATES_INDEX}/{path}");
         // A 404 is a fact about the registry, not a loss: the crate
         // is unknown there. Only Repology, PyPI, npm and crates.io map
         // a 404 to `NotFound` — a 404 on Anitya or Distrowatch means
         // the endpoint or table is gone, so it reads Lost (see
-        // `collect_outcomes`). A 200 with no stable version is not a
-        // 404: the parse returns `NoStable` for that.
-        match self.http.get(&url) {
+        // `collect_outcomes`). A 200 with no live stable version is
+        // not a 404: the parse returns `NoStable` for that. The read
+        // is bounded: an index body past the cap errors rather than
+        // truncating into a partial version list.
+        match self.http.get_bounded(&url, MAX_INDEX_BYTES) {
             Ok(body) => parse_crates_response(&body, package),
             Err(e) if e.is_not_found() => Ok(VersionOutcome::NotFound),
             Err(e) => Err(e),
@@ -171,16 +200,20 @@ impl<'a> Collector for CratesCollector<'a> {
 mod tests {
     use super::*;
 
+    fn entry(name: &str, vers: &str, yanked: bool, pubtime: &str) -> String {
+        format!(r#"{{"name":"{name}","vers":"{vers}","yanked":{yanked},"pubtime":"{pubtime}"}}"#)
+    }
+
     #[test]
-    fn max_stable_version_extracted() {
-        let body = r#"{
-            "crate": {"name": "foo", "max_stable_version": "2.0.0", "newest_version": "2.0.0", "max_version": "2.0.0"},
-            "versions": [
-                {"num": "1.0.0", "yanked": false, "created_at": "2022-01-01T00:00:00Z"},
-                {"num": "2.0.0", "yanked": false, "created_at": "2024-01-15T10:30:00Z"}
-            ]
-        }"#;
-        let candidate = parse_crates_response(body, "foo")
+    fn highest_stable_version_extracted() {
+        // Real index lines carry deps, features and a checksum
+        // beside the fields read here.
+        let body = [
+            entry("foo", "1.0.0", false, "2022-01-01T00:00:00Z"),
+            r#"{"name":"foo","vers":"2.0.0","deps":[{"name":"bar","req":"^1","features":[],"optional":false,"default_features":true,"target":null,"kind":"normal"}],"cksum":"00","features":{"default":[]},"yanked":false,"pubtime":"2024-01-15T10:30:00Z"}"#.to_string(),
+        ]
+        .join("\n");
+        let candidate = parse_crates_response(&body, "foo")
             .unwrap()
             .candidate()
             .unwrap();
@@ -189,55 +222,18 @@ mod tests {
     }
 
     #[test]
-    fn max_stable_wins_over_later_dated_backport() {
-        // `max_stable_version` is 2.0.0; 1.9.1 is a backport
-        // dated later. The preferred stable must win, like npm's
-        // `dist-tags.latest`: the dated fallback only runs when
-        // the preferred version is unusable.
-        let body = r#"{
-            "crate": {"name": "foo", "max_stable_version": "2.0.0"},
-            "versions": [
-                {"num": "1.9.1", "yanked": false, "created_at": "2024-06-01T00:00:00Z"},
-                {"num": "2.0.0", "yanked": false, "created_at": "2024-01-15T10:30:00Z"}
-            ]
-        }"#;
-        let candidate = parse_crates_response(body, "foo")
-            .unwrap()
-            .candidate()
-            .unwrap();
-        assert_eq!(candidate.version, "2.0.0");
-    }
-
-    #[test]
-    fn stable_preferred_absent_from_versions_falls_back_to_dated_stable() {
-        // A stable `max_stable_version` absent from the versions
-        // list was never published: the dated fallback returns
-        // the newest dated stable instead of queueing an
-        // unpublished version.
-        let body = r#"{
-            "crate": {"name": "foo", "max_stable_version": "2.0.0"},
-            "versions": [
-                {"num": "1.0.0", "yanked": false, "created_at": "2022-01-01T00:00:00Z"},
-                {"num": "1.9.1", "yanked": false, "created_at": "2024-06-01T00:00:00Z"}
-            ]
-        }"#;
-        let candidate = parse_crates_response(body, "foo")
-            .unwrap()
-            .candidate()
-            .unwrap();
-        assert_eq!(candidate.version, "1.9.1");
-    }
-
-    #[test]
-    fn prerelease_preferred_falls_back_to_newest_dated_stable() {
-        let body = r#"{
-            "crate": {"name": "foo", "max_stable_version": "3.0.0-beta.1", "newest_version": "3.0.0-beta.1"},
-            "versions": [
-                {"num": "1.0.0", "yanked": false, "created_at": "2022-01-01T00:00:00Z"},
-                {"num": "2.0.0", "yanked": false, "created_at": "2024-01-15T10:30:00Z"},
-                {"num": "3.0.0-beta.1", "yanked": false, "created_at": "2024-06-01T00:00:00Z"}
-            ]
-        }"#;
+    fn sparse_index_picks_highest_stable_not_backport() {
+        // The sparse index lists every version; the highest live
+        // stable version wins over a later-dated backport and a
+        // newer pre-release.
+        let body = concat!(
+            r#"{"name":"foo","vers":"2.0.0","yanked":false,"pubtime":"2024-01-15T10:30:00Z"}"#,
+            "\n",
+            r#"{"name":"foo","vers":"1.9.1","yanked":false,"pubtime":"2024-06-01T00:00:00Z"}"#,
+            "\n",
+            r#"{"name":"foo","vers":"3.0.0-beta.1","yanked":false,"pubtime":"2024-07-01T00:00:00Z"}"#,
+            "\n",
+        );
         let candidate = parse_crates_response(body, "foo")
             .unwrap()
             .candidate()
@@ -247,93 +243,188 @@ mod tests {
 
     #[test]
     fn yanked_versions_never_count() {
-        let body = r#"{
-            "crate": {"name": "foo", "max_stable_version": "2.0.0"},
-            "versions": [
-                {"num": "1.0.0", "yanked": false, "created_at": "2022-01-01T00:00:00Z"},
-                {"num": "2.0.0", "yanked": true, "created_at": "2024-01-15T10:30:00Z"}
-            ]
-        }"#;
-        // The preferred version is yanked: the newest dated live
-        // stable is 1.0.0.
-        let candidate = parse_crates_response(body, "foo")
+        // The highest stable version is yanked: the highest live
+        // stable version is 1.0.0, even though a backport is dated
+        // later than both.
+        let body = [
+            entry("foo", "1.0.0", false, "2022-01-01T00:00:00Z"),
+            entry("foo", "2.0.0", true, "2024-01-15T10:30:00Z"),
+            entry("foo", "1.9.1", false, "2024-06-01T00:00:00Z"),
+        ]
+        .join("\n");
+        let candidate = parse_crates_response(&body, "foo")
             .unwrap()
             .candidate()
             .unwrap();
-        assert_eq!(candidate.version, "1.0.0");
+        assert_eq!(candidate.version, "1.9.1");
     }
 
     #[test]
     fn no_stable_version_is_no_stable() {
         // A prerelease-only crate is present-but-no-stable: the
         // crate exists on crates.io, so it must never read as a
-        // miss.
-        let body = r#"{
-            "crate": {"name": "foo", "max_stable_version": "3.0.0-beta.1"},
-            "versions": [
-                {"num": "3.0.0-beta.1", "yanked": false, "created_at": "2024-06-01T00:00:00Z"}
-            ]
-        }"#;
+        // miss. An all-yanked stable set reads the same.
+        let body = entry("foo", "3.0.0-beta.1", false, "2024-06-01T00:00:00Z");
         assert_eq!(
-            parse_crates_response(body, "foo").unwrap(),
+            parse_crates_response(&body, "foo").unwrap(),
+            VersionOutcome::NoStable
+        );
+        let body = entry("foo", "2.0.0", true, "2024-06-01T00:00:00Z");
+        assert_eq!(
+            parse_crates_response(&body, "foo").unwrap(),
             VersionOutcome::NoStable
         );
     }
 
     #[test]
-    fn same_second_tie_breaks_by_version_not_string() {
-        // `9.0.0` sorts after `10.0.0` lexicographically; version
-        // order must win the tie.
-        let body = r#"{
-            "crate": {"name": "foo", "max_stable_version": "11.0.0-beta.1"},
-            "versions": [
-                {"num": "9.0.0", "yanked": false, "created_at": "2024-01-15T10:30:00Z"},
-                {"num": "10.0.0", "yanked": false, "created_at": "2024-01-15T10:30:00Z"},
-                {"num": "11.0.0-beta.1", "yanked": false, "created_at": "2024-06-01T00:00:00Z"}
-            ]
-        }"#;
+    fn equal_precedence_tie_breaks_by_pubtime() {
+        // Build metadata carries no SemVer precedence, so the
+        // later-published of two equal-precedence versions wins;
+        // a version with no `pubtime` loses that tie-break but
+        // still counts on precedence alone.
+        // The later-published variant is `build.1`, against
+        // string order: the date, not the build label, decides.
+        let body = [
+            entry("foo", "2.0.0+build.2", false, "2024-01-15T10:30:00Z"),
+            entry("foo", "2.0.0+build.1", false, "2024-06-01T00:00:00Z"),
+            entry("foo", "1.0.0", false, "2024-07-01T00:00:00Z"),
+        ]
+        .join("\n");
+        let candidate = parse_crates_response(&body, "foo")
+            .unwrap()
+            .candidate()
+            .unwrap();
+        assert_eq!(candidate.version, "2.0.0+build.1");
+
+        let body = r#"{"name":"foo","vers":"2.0.0","yanked":false}"#;
         let candidate = parse_crates_response(body, "foo")
             .unwrap()
             .candidate()
             .unwrap();
-        assert_eq!(candidate.version, "10.0.0");
+        assert_eq!(candidate.version, "2.0.0");
+
+        // Against a dated equal-precedence version, the dateless
+        // one loses the tie-break.
+        let body = [
+            r#"{"name":"foo","vers":"2.0.0+build.9","yanked":false}"#.to_string(),
+            entry("foo", "2.0.0+build.1", false, "2024-01-15T10:30:00Z"),
+        ]
+        .join("\n");
+        let candidate = parse_crates_response(&body, "foo")
+            .unwrap()
+            .candidate()
+            .unwrap();
+        assert_eq!(candidate.version, "2.0.0+build.1");
     }
 
     #[test]
-    fn invalid_json_is_err() {
-        assert!(parse_crates_response("not json", "foo").is_err());
+    fn numeric_post_release_is_prerelease() {
+        // SemVer: `2.0.0-1` is a pre-release, not a PEP 440
+        // post-release — it must not win over the stable 1.9.0.
+        let body = [
+            entry("foo", "1.9.0", false, "2024-01-15T10:30:00Z"),
+            entry("foo", "2.0.0-1", false, "2024-06-01T00:00:00Z"),
+        ]
+        .join("\n");
+        let candidate = parse_crates_response(&body, "foo")
+            .unwrap()
+            .candidate()
+            .unwrap();
+        assert_eq!(candidate.version, "1.9.0");
     }
 
     #[test]
-    fn missing_versions_is_err() {
-        // Without a `versions` list the `max_stable_version` is
-        // silently discarded and the read comes back a miss.
-        let body = r#"{"crate": {"name": "foo", "max_stable_version": "2.0.0"}}"#;
-        assert!(parse_crates_response(body, "foo").is_err());
+    fn malformed_index_is_err() {
+        // Every shape failure reads Lost, never a miss or a
+        // partial list: garbage, an empty body, the old crate API
+        // shape, a missing `yanked` flag, a duplicate version, an
+        // unparseable version and an unparseable `pubtime`.
+        for body in [
+            "not json",
+            "",
+            r#"{"crate": {"name": "foo", "max_stable_version": "2.0.0"}, "versions": null}"#,
+            r#"{"name":"foo","vers":"2.0.0","pubtime":"2024-01-15T10:30:00Z"}"#,
+            r#"{"name":"foo","vers":"banana","yanked":false,"pubtime":"2024-01-15T10:30:00Z"}"#,
+            r#"{"name":"foo","vers":"2.0","yanked":false,"pubtime":"2024-01-15T10:30:00Z"}"#,
+            r#"{"name":"foo","vers":"2.0.0","yanked":false,"pubtime":"not-a-date"}"#,
+        ] {
+            assert!(parse_crates_response(body, "foo").is_err(), "{body}");
+        }
+        let duplicate = [
+            entry("foo", "2.0.0", false, "2024-01-15T10:30:00Z"),
+            entry("foo", "2.0.0", true, "2024-01-15T10:30:00Z"),
+        ]
+        .join("\n");
+        assert!(parse_crates_response(&duplicate, "foo").is_err());
+        // A garbage line after a good one is still an error: the
+        // good prefix must not read as the complete list.
+        let truncated = format!(
+            "{}\n{{\"name\":\"foo\",\"vers\":",
+            entry("foo", "2.0.0", false, "2024-01-15T10:30:00Z")
+        );
+        assert!(parse_crates_response(&truncated, "foo").is_err());
     }
 
     #[test]
-    fn empty_versions_is_err() {
-        let body = r#"{"crate": {"name": "foo", "max_stable_version": "2.0.0"}, "versions": []}"#;
-        assert!(parse_crates_response(body, "foo").is_err());
+    fn wrong_crate_name_is_err() {
+        // Name corroboration covers every line, not just the
+        // first: another crate's entry anywhere in the body is
+        // contradictory evidence.
+        let body = [
+            entry("foo", "1.0.0", false, "2024-01-15T10:30:00Z"),
+            entry("bar", "9.9.9", false, "2024-01-15T10:30:00Z"),
+        ]
+        .join("\n");
+        assert!(parse_crates_response(&body, "foo").is_err());
+        // The canonical index name corroborates a differently
+        // cased request name.
+        let body = entry("Foo", "1.0.0", false, "2024-01-15T10:30:00Z");
+        assert!(parse_crates_response(&body, "foo").is_ok());
     }
 
     #[test]
-    fn empty_crate_object_is_err() {
-        let body = r#"{"crate": {"name": "foo"}}"#;
-        assert!(parse_crates_response(body, "foo").is_err());
+    fn index_paths_follow_name_length() {
+        assert_eq!(index_path("a").as_deref(), Some("1/a"));
+        assert_eq!(index_path("ab").as_deref(), Some("2/ab"));
+        assert_eq!(index_path("abc").as_deref(), Some("3/a/abc"));
+        assert_eq!(index_path("abcd").as_deref(), Some("ab/cd/abcd"));
+        assert_eq!(index_path("serde").as_deref(), Some("se/rd/serde"));
+        // The path is the lowercased name; `-` and `_` stay
+        // distinct, as they name distinct crates.
+        assert_eq!(index_path("Foo_Bar").as_deref(), Some("fo/o_/foo_bar"));
+        assert_eq!(index_path("foo-bar").as_deref(), Some("fo/o-/foo-bar"));
+        assert_eq!(index_path(""), None);
+        // An empty name errors at the collector instead of
+        // reading some index path.
+        use crate::http::FakeHttpClient;
+        let http = FakeHttpClient::new();
+        assert!(CratesCollector::new(&http).latest_version("").is_err());
     }
 
     #[test]
-    fn proxy_error_object_is_err() {
-        assert!(parse_crates_response(r#"{"error": "proxy failure"}"#, "foo").is_err());
+    fn collector_reads_the_index_path() {
+        use crate::http::FakeHttpClient;
+        let http = FakeHttpClient::new().with(
+            "https://index.crates.io/fo/o_/foo_bar",
+            &entry("foo_bar", "1.0.0", false, "2024-01-15T10:30:00Z"),
+        );
+        let candidate = CratesCollector::new(&http)
+            .latest_version("Foo_Bar")
+            .unwrap()
+            .candidate()
+            .unwrap();
+        assert_eq!(candidate.version, "1.0.0");
+        assert_eq!(
+            http.gets(),
+            vec!["https://index.crates.io/fo/o_/foo_bar".to_string()]
+        );
     }
 
     #[test]
     fn not_found_is_none_not_lost() {
         use crate::http::FakeHttpClient;
         let http = FakeHttpClient::new().with_status(
-            "https://crates.io/api/v1/crates/unknown-crate",
+            "https://index.crates.io/un/kn/unknown-crate",
             404,
             "not found",
         );
@@ -342,67 +433,5 @@ mod tests {
             collector.latest_version("unknown-crate").unwrap(),
             VersionOutcome::NotFound
         );
-    }
-
-    #[test]
-    fn numeric_post_release_preferred_is_prerelease() {
-        // SemVer: `2.0.0-1` is a pre-release — `max_stable_version`
-        // must not win over the stable 1.9.0.
-        let body = r#"{
-            "crate": {"name": "foo", "max_stable_version": "2.0.0-1"},
-            "versions": [
-                {"num": "1.9.0", "yanked": false, "created_at": "2024-01-15T10:30:00Z"},
-                {"num": "2.0.0-1", "yanked": false, "created_at": "2024-06-01T00:00:00Z"}
-            ]
-        }"#;
-        let candidate = parse_crates_response(body, "foo")
-            .unwrap()
-            .candidate()
-            .unwrap();
-        assert_eq!(candidate.version, "1.9.0");
-    }
-
-    #[test]
-    fn numeric_post_release_dated_is_prerelease() {
-        let body = r#"{
-            "crate": {"name": "foo", "max_stable_version": "3.0.0-beta.1"},
-            "versions": [
-                {"num": "1.9.0", "yanked": false, "created_at": "2024-01-15T10:30:00Z"},
-                {"num": "2.0.0-1", "yanked": false, "created_at": "2024-07-01T00:00:00Z"},
-                {"num": "3.0.0-beta.1", "yanked": false, "created_at": "2024-06-01T00:00:00Z"}
-            ]
-        }"#;
-        let candidate = parse_crates_response(body, "foo")
-            .unwrap()
-            .candidate()
-            .unwrap();
-        assert_eq!(candidate.version, "1.9.0");
-    }
-
-    #[test]
-    fn blank_num_excluded_from_dated_fallback() {
-        let body = r#"{
-            "crate": {"name": "foo", "max_stable_version": "3.0.0-beta.1"},
-            "versions": [
-                {"num": "", "yanked": false, "created_at": "2024-06-01T00:00:00Z"},
-                {"num": "1.0.0", "yanked": false, "created_at": "2024-01-15T10:30:00Z"},
-                {"num": "3.0.0-beta.1", "yanked": false, "created_at": "2024-06-01T00:00:00Z"}
-            ]
-        }"#;
-        let candidate = parse_crates_response(body, "foo")
-            .unwrap()
-            .candidate()
-            .unwrap();
-        assert_eq!(candidate.version, "1.0.0");
-    }
-
-    #[test]
-    fn wrong_crate_name_is_err() {
-        use crate::http::FakeHttpClient;
-        let http = FakeHttpClient::new().with(
-            "https://crates.io/api/v1/crates/foo",
-            r#"{"crate": {"name": "bar", "max_stable_version": "9.9.9"}, "versions": [{"num": "9.9.9", "yanked": false, "created_at": "2024-01-15T10:30:00Z"}]}"#,
-        );
-        assert!(CratesCollector::new(&http).latest_version("foo").is_err());
     }
 }
