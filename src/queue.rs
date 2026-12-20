@@ -2992,9 +2992,80 @@ pub struct LlmBackendOutage {
     pub packages: usize,
 }
 
+/// The queue store schema version this build writes and the
+/// newest it reads. A store stamped with a newer version was
+/// written by a newer build and may carry state this build
+/// would silently drop on save, so loading it is refused. A
+/// store with no version field predates the stamp and loads as
+/// the legacy shape, as does the bare entry array.
+const STORE_SCHEMA_VERSION: u32 = 1;
+
+/// The top-level fields this build understands in the store
+/// object: exactly `QueueStoreFile`'s fields. A store carrying
+/// any other top-level field holds state this build would drop
+/// on save, so it is refused (see `store_refusal`).
+const STORE_FIELDS: &[&str] = &[
+    "schema_version",
+    "entries",
+    "reviews",
+    "pool_stamps",
+    "cleanup_last_run_unix",
+    "reviewer_discovery",
+    "unknown_items",
+    "submission_baseline",
+    "decisions",
+    "scan_cursor",
+    "pending_collection",
+    "pending_dispatch",
+    "retire_charge",
+    "pending_marks",
+    "pending_receipts",
+    "cleanup_hygiene_first_seen",
+    "llm_backend_outage",
+    "llm_outage_packages",
+    "last_cycle_dispatch",
+    "pending_target_cleanups",
+    "update_checks",
+    "outcomes",
+];
+
+/// Why a store object must be refused outright, if it must: a
+/// schema version this build does not read, or an unknown
+/// top-level field. Checked on the parsed JSON value before the
+/// typed load, so the refusal is one decision shared by the
+/// load and by the save-time disk merge — the merge heals over
+/// unparsable bytes, but must never heal over a store written
+/// by a newer build. A legacy bare array, an unversioned
+/// object, and unparsable bytes carry no refusal here; the
+/// typed load reports those shapes itself.
+fn store_refusal(text: &str, path: &str) -> Option<QueueError> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    let object = value.as_object()?;
+    if let Some(version) = object.get("schema_version")
+        && version.as_u64() != Some(u64::from(STORE_SCHEMA_VERSION))
+    {
+        return Some(QueueError(format!(
+            "unsupported queue store schema_version {version} in {path}: this build reads schema_version {STORE_SCHEMA_VERSION} and legacy unversioned stores, refusing to load state it may not understand"
+        )));
+    }
+    object.keys().find(|key| !STORE_FIELDS.contains(&key.as_str())).map(|key| {
+        QueueError(format!(
+            "unknown top-level field `{key}` in queue store {path}: refusing to load state this build does not understand"
+        ))
+    })
+}
+
 // Load owned rows, but borrow them when writing the same wire format.
+// Unknown top-level fields are refused, like a future schema
+// version: state this build does not understand must fail the
+// load loudly instead of being dropped by the next save.
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct QueueStoreFile<Entries = Vec<QueueEntry>, Reviews = Vec<ReviewRecord>> {
+    /// The store schema version (see `STORE_SCHEMA_VERSION`):
+    /// absent in stores written before the stamp existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    schema_version: Option<u32>,
     #[serde(default)]
     entries: Entries,
     #[serde(default)]
@@ -3646,6 +3717,9 @@ impl Queue {
     /// The stamps are recorded only once the parse succeeded, so they
     /// name the bytes just adopted.
     fn load_from_text(&mut self, text: &str) -> Result<(), QueueError> {
+        if let Some(refusal) = store_refusal(text, &self.path) {
+            return Err(refusal);
+        }
         // A legacy file is a bare array of updater entries; anything
         // else is the store object. The shape is picked from the
         // first non-space byte so a corrupt file reports the parse
@@ -3654,6 +3728,7 @@ impl Queue {
             let entries: Vec<QueueEntry> = serde_json::from_str(text)
                 .map_err(|e| QueueError(format!("invalid queue file {}: {e}", self.path)))?;
             QueueStoreFile {
+                schema_version: None,
                 entries,
                 reviews: Vec::new(),
                 pool_stamps: Vec::new(),
@@ -3907,6 +3982,13 @@ impl Queue {
                 )));
             }
         };
+        // A store this build refuses (future schema, unknown
+        // top-level field) is not unparsable bytes to heal over:
+        // saving the in-memory queue over it would destroy state
+        // a newer build wrote. Refuse the save instead.
+        if let Some(refusal) = store_refusal(&text, &self.path) {
+            return Err(refusal);
+        }
         let mut disk = Self::empty(&self.path, None);
         if let Err(e) = disk.load_from_text(&text) {
             eprintln!(
@@ -4799,6 +4881,7 @@ impl Queue {
             })
             .collect();
         let store = QueueStoreFile {
+            schema_version: Some(STORE_SCHEMA_VERSION),
             entries: &self.entries,
             reviews,
             pool_stamps: self.pool_stamps.clone(),
@@ -12278,6 +12361,50 @@ mod tests {
         assert_eq!(foo.factory_version, "1.9");
         assert_eq!(foo.upstream_version, "2.0");
         assert_eq!(q2.find("bar").unwrap().status, "blocked");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn store_refuses_unknown_top_level_fields_and_future_schema() {
+        // The store is the daemon's durable state: an unknown
+        // top-level field is state this build does not understand
+        // (written by a newer build, or a hand edit), and loading
+        // past it would silently drop it on the next save. A
+        // schema version from the future is refused the same way.
+        // Legacy shapes still load: the bare entry array and the
+        // store object written before the version field existed.
+        let path = tmp_path();
+        let load = |text: &str| {
+            fs::write(&path, text).unwrap();
+            Queue::open_read(&path)
+        };
+        let err = load(r#"{"entries":[],"bogus_field":1}"#).err().unwrap();
+        assert!(err.to_string().contains("bogus_field"), "{err}");
+        let err = load(r#"{"schema_version":999,"entries":[]}"#)
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("schema_version"), "{err}");
+        assert!(load(r#"{"schema_version":1,"entries":[]}"#).is_ok());
+        assert!(load(r#"{"entries":[]}"#).is_ok());
+        assert!(load("[]").is_ok());
+        // A save stamps the current schema version.
+        let mut q = Queue::open(&path).unwrap();
+        q.save(&live()).unwrap();
+        drop(q);
+        let text = fs::read_to_string(&path).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["schema_version"], serde_json::json!(1), "{text}");
+        // The save-time disk merge refuses a future store too:
+        // healing over it would destroy the newer build's state.
+        let mut q = Queue::open(&path).unwrap();
+        fs::write(&path, r#"{"schema_version":999,"entries":[]}"#).unwrap();
+        let err = q.save(&live()).err().unwrap();
+        assert!(err.to_string().contains("schema_version"), "{err}");
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            r#"{"schema_version":999,"entries":[]}"#
+        );
+        drop(q);
         let _ = fs::remove_file(&path);
     }
 
