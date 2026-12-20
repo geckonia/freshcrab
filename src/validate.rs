@@ -56,6 +56,48 @@ pub fn is_owner_repo(value: &str) -> bool {
     })
 }
 
+/// True when the value is a GitLab project path:
+/// `namespace/project`, subgroups included — at least two
+/// segments, each non-empty, never all dots, and only ASCII
+/// letters, digits, `-`, `_` or `.`. This is the same grammar
+/// the GitLab tags checker validates before interpolating the
+/// project into its request URL, so a project the Source0
+/// resolver selects is one the checker accepts.
+pub fn is_gitlab_project(value: &str) -> bool {
+    let mut segments = value.split('/');
+    let (Some(_namespace), Some(_project)) = (segments.next(), segments.next()) else {
+        return false;
+    };
+    value.split('/').all(|segment| {
+        !segment.is_empty()
+            && !segment.chars().all(|ch| ch == '.')
+            && segment
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.')
+    })
+}
+
+/// True when the value is a GitLab host, with an optional
+/// numeric `:port`: dot-separated labels of ASCII letters,
+/// digits or `-`, no empty label. The tags checker's host
+/// grammar, shared with the Source0 resolver.
+pub fn is_gitlab_host(value: &str) -> bool {
+    let (host, port) = match value.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (value, None),
+    };
+    let port_valid = match port {
+        None => true,
+        Some(port) => !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()),
+    };
+    port_valid
+        && !host.is_empty()
+        && host
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '.')
+        && host.split('.').all(|label| !label.is_empty())
+}
+
 /// True when the value is a Jira project key: at least two
 /// characters, starting with an uppercase letter, all uppercase
 /// letters and digits (`[A-Z][A-Z0-9]+`).
@@ -118,6 +160,31 @@ mod tests {
         assert!(!is_owner_repo("owner/repo!"));
         assert!(!is_owner_repo("owner/repo#frag"));
         assert!(!is_owner_repo("owner:foo/repo"));
+    }
+
+    #[test]
+    fn is_gitlab_project_uses_the_tags_checker_grammar() {
+        assert!(is_gitlab_project("group/project"));
+        assert!(is_gitlab_project("group/sub/project"));
+        assert!(is_gitlab_project("group-name/project.name_v2"));
+        assert!(!is_gitlab_project("project"));
+        assert!(!is_gitlab_project("group/"));
+        assert!(!is_gitlab_project("/project"));
+        assert!(!is_gitlab_project("group//project"));
+        assert!(!is_gitlab_project("group/../project"));
+        assert!(!is_gitlab_project("group/project!"));
+        assert!(!is_gitlab_project(""));
+    }
+
+    #[test]
+    fn is_gitlab_host_admits_an_optional_numeric_port() {
+        assert!(is_gitlab_host("gitlab.com"));
+        assert!(is_gitlab_host("gitlab.example.com:8443"));
+        assert!(!is_gitlab_host("gitlab.com:abc"));
+        assert!(!is_gitlab_host("gitlab.com:"));
+        assert!(!is_gitlab_host("gitlab..com"));
+        assert!(!is_gitlab_host("gitlab.com?x=1"));
+        assert!(!is_gitlab_host(""));
     }
 
     #[test]

@@ -102,8 +102,11 @@ struct ParsedUrl {
 /// embedded in another URL's query or path never matches.
 fn parse_url(url: &str) -> Option<ParsedUrl> {
     let parsed = match url::Url::parse(url) {
-        Ok(parsed) => parsed,
-        Err(_) => {
+        // A bare `host:port/path` parses as scheme `host` with
+        // no host at all: it names a host, so it takes the same
+        // https retry as a bare `host/path`.
+        Ok(parsed) if parsed.host_str().is_some() => parsed,
+        _ => {
             let candidate = match url.strip_prefix("//") {
                 Some(rest) => format!("https://{rest}"),
                 None => format!("https://{url}"),
@@ -167,6 +170,24 @@ fn percent_decode(value: &str) -> String {
         .into_owned()
 }
 
+/// True when one decoded registry-name component is usable:
+/// non-empty, never all dots, and only ASCII letters, digits,
+/// `-`, `_` or `.` (npm also allows `~`). A decoded `/` or a
+/// macro remnant (`%{name}`) fails here, so an encoded
+/// separator cannot manufacture an empty or extra component
+/// that then wins as the registry identity.
+fn valid_registry_component(component: &str, allow_tilde: bool) -> bool {
+    !component.is_empty()
+        && !component.chars().all(|ch| ch == '.')
+        && component.chars().all(|ch| {
+            ch.is_ascii_alphanumeric()
+                || ch == '-'
+                || ch == '_'
+                || ch == '.'
+                || (allow_tilde && ch == '~')
+        })
+}
+
 /// The npm package name in a `registry.npmjs.org/<name>` or
 /// `npmjs.com/package/<name>` URL, or None. Scoped names keep their
 /// `@scope/`; a bare `-` or `-v1` segment is a tarball path, not a
@@ -213,7 +234,21 @@ fn parse_npm_name(url: &ParsedUrl) -> Option<String> {
             }
         }
     }
-    if !name.is_empty() && name != "-" && name != "-v1" {
+    // A scoped name is `@scope/name` with both components
+    // valid; an unscoped name is one valid component. A bare
+    // `-` or `-v1` segment is a tarball path, not a name.
+    let valid = match name.strip_prefix('@') {
+        Some(scoped) => match scoped.split_once('/') {
+            Some((scope, package)) => {
+                valid_registry_component(scope, true)
+                    && valid_registry_component(package, true)
+                    && !package.contains('/')
+            }
+            None => false,
+        },
+        None => name != "-" && name != "-v1" && valid_registry_component(&name, true),
+    };
+    if valid {
         return Some(name);
     }
     None
@@ -236,7 +271,7 @@ fn parse_crates_name(url: &ParsedUrl) -> Option<String> {
     };
     let end = rest.find('/').unwrap_or(rest.len());
     let name = percent_decode(&rest[..end]);
-    if !name.is_empty() {
+    if valid_registry_component(&name, false) {
         return Some(name);
     }
     None
@@ -259,15 +294,18 @@ fn parse_pypi_name(url: &ParsedUrl) -> Option<String> {
         let mut segments = rest.split('/');
         // `packages/source/<letter>/<name>/...`
         let _letter = segments.next();
-        if let Some(name) = segments.next().filter(|name| !name.is_empty()) {
-            return Some(percent_decode(name));
+        if let Some(name) = segments.next() {
+            let name = percent_decode(name);
+            if valid_registry_component(&name, false) {
+                return Some(name);
+            }
         }
     }
     for prefix in ["/project/", "/pypi/"] {
         if let Some(rest) = path.strip_prefix(prefix) {
             let end = rest.find('/').unwrap_or(rest.len());
             let name = percent_decode(&rest[..end]);
-            if !name.is_empty() {
+            if valid_registry_component(&name, false) {
                 return Some(name);
             }
         }
@@ -298,7 +336,11 @@ pub fn parse_forge_url(url: &str) -> Option<Forge> {
         let owner = percent_decode(segments.next().unwrap_or(""));
         let repo = percent_decode(segments.next().unwrap_or(""));
         let repo = repo.strip_suffix(".git").unwrap_or(&repo);
-        if !owner.is_empty() && !repo.is_empty() {
+        // The decoded pair must satisfy the releases checker's
+        // grammar: an encoded separator (`owner%2F`) must not
+        // select a forge the checker then rejects, winning over
+        // a valid URL forge.
+        if crate::validate::is_owner_repo(&format!("{owner}/{repo}")) {
             return Some(Forge::GitHub {
                 owner,
                 repo: repo.to_string(),
@@ -339,8 +381,6 @@ pub fn parse_forge_url(url: &str) -> Option<Forge> {
         if let Some(at) = cut {
             project = &project[..at];
         }
-        let project = project.trim_end_matches('/');
-        let project = project.strip_suffix(".git").unwrap_or(project);
         // Decode per segment: an encoded separator in one segment
         // (`group%2Ffoo`) names the nested project it encodes.
         let project = project
@@ -348,11 +388,19 @@ pub fn parse_forge_url(url: &str) -> Option<Forge> {
             .map(percent_decode)
             .collect::<Vec<_>>()
             .join("/");
-        // A GitLab project is namespace/project: a single component
-        // names a group, not a project, and must not become a
-        // checker target.
-        if !project.is_empty() && project.contains('/') {
-            return Some(Forge::GitLab { host, project });
+        let project = project.trim_end_matches('/');
+        let project = project.strip_suffix(".git").unwrap_or(project);
+        // The decoded project must satisfy the tags checker's
+        // grammar — namespace/project with every component
+        // non-empty and valid — so `group%2F` (decoding to
+        // `group/`) names nothing instead of winning over a
+        // valid URL forge and failing in the checker. The host
+        // is held to the same grammar.
+        if crate::validate::is_gitlab_host(&host) && crate::validate::is_gitlab_project(project) {
+            return Some(Forge::GitLab {
+                host,
+                project: project.to_string(),
+            });
         }
     }
     if let Some(name) = parse_npm_name(&url) {
@@ -989,6 +1037,99 @@ mod tests {
                 name: "requests".to_string(),
             })
         );
+    }
+
+    #[test]
+    fn decoded_empty_components_name_nothing() {
+        // An encoded separator must not manufacture an empty
+        // namespace/project component: `group/` names no project
+        // and must not win over a valid URL forge.
+        for url in [
+            "https://gitlab.com/group%2F",
+            "https://gitlab.com/%2Fgroup",
+            "https://gitlab.com/group%2F%2Ffoo",
+            "https://gitlab.com/group//foo",
+            "https://gitlab.com/group/.git",
+            "https://github.com/owner%2F/repo",
+            "https://github.com/owner/repo%2F",
+            "https://github.com/owner%2Fsub/repo",
+        ] {
+            assert_eq!(parse_forge_url(url), None, "{url}");
+        }
+        // A valid encoded nested path still names its project.
+        assert_eq!(
+            parse_forge_url("https://gitlab.com/group%2Fsub%2Ffoo"),
+            Some(Forge::GitLab {
+                host: "gitlab.com".to_string(),
+                project: "group/sub/foo".to_string(),
+            })
+        );
+        // The invalid Source0 forge falls back to the valid URL forge.
+        let resolution = resolve_upstream(
+            Some("https://github.com/realowner/realrepo"),
+            Some("https://gitlab.com/group%2F/-/archive/1.0/group-1.0.tar.gz"),
+        );
+        assert_eq!(
+            resolution.forge,
+            Some(Forge::GitHub {
+                owner: "realowner".to_string(),
+                repo: "realrepo".to_string(),
+            })
+        );
+        let resolution = resolve_upstream(
+            Some("https://gitlab.com/group/foo"),
+            Some("https://github.com/owner%2F/repo/archive/v1.0/repo-1.0.tar.gz"),
+        );
+        assert_eq!(
+            resolution.forge,
+            Some(Forge::GitLab {
+                host: "gitlab.com".to_string(),
+                project: "group/foo".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn bare_host_port_urls_parse() {
+        // `github.com:443/owner/repo` parses as scheme
+        // `github.com` with no host; the bare host/path retry
+        // under https must still name the forge.
+        assert_eq!(
+            parse_forge_url("github.com:443/owner/repo"),
+            Some(Forge::GitHub {
+                owner: "owner".to_string(),
+                repo: "repo".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_forge_url("gitlab.example.com:8443/group/foo"),
+            Some(Forge::GitLab {
+                host: "gitlab.example.com:8443".to_string(),
+                project: "group/foo".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_forge_url("github.com/owner/repo"),
+            Some(Forge::GitHub {
+                owner: "owner".to_string(),
+                repo: "repo".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn registry_decoded_slash_names_nothing() {
+        // The registry twin of the forge rule: a decoded slash
+        // must not manufacture an empty or extra name component.
+        for url in [
+            "https://registry.npmjs.org/@scope%2F",
+            "https://registry.npmjs.org/@%2Fpkg",
+            "https://registry.npmjs.org/foo%2Fbar",
+            "https://crates.io/api/v1/crates/foo%2Fbar/1.2.3/download",
+            "https://pypi.org/project/foo%2Fbar/",
+        ] {
+            assert_eq!(parse_forge_url(url), None, "{url}");
+        }
     }
 
     #[test]

@@ -22,7 +22,7 @@
 //! names a consumable version.
 
 use crate::http::{HttpClient, HttpError};
-use crate::validate::is_owner_repo;
+use crate::validate::{is_gitlab_host, is_gitlab_project, is_owner_repo};
 use crate::version::{parse_rfc3339_to_epoch, rpmvercmp};
 use serde::Deserialize;
 use std::cmp::Ordering;
@@ -545,32 +545,7 @@ impl<'a> GitlabTagsChecker<'a> {
     /// segment by segment). Dot-only segments (`.`, `..`) are
     /// rejected too.
     fn tags_url(&self, page: u32) -> Result<String, HttpError> {
-        // An optional `:port` may follow the host.
-        let (host, port) = match self.host.split_once(':') {
-            Some((host, port)) => (host, Some(port)),
-            None => (self.host.as_str(), None),
-        };
-        let port_valid = match port {
-            None => true,
-            Some(port) => !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()),
-        };
-        let host_valid = port_valid
-            && !host.is_empty()
-            && host
-                .chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '.')
-            && host
-                .split('.')
-                .all(|seg| !seg.is_empty() && !seg.chars().all(|ch| ch == '.'));
-        let project_valid = !self.project.is_empty()
-            && self.project.split('/').all(|seg| {
-                !seg.is_empty()
-                    && !seg.chars().all(|ch| ch == '.')
-                    && seg
-                        .chars()
-                        .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.')
-            });
-        if !host_valid || !project_valid {
+        if !is_gitlab_host(&self.host) || !is_gitlab_project(&self.project) {
             return Err(HttpError::Other(format!(
                 "invalid GitLab project: {:?} on {:?}",
                 self.project, self.host
