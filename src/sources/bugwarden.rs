@@ -32,11 +32,11 @@ use crate::collectors::encode_query;
 use crate::error::{BUGZILLA_AUTH_MARKER, map_keyed_error};
 use crate::http::{HttpClient, HttpError};
 use crate::sources::{
-    ForgeDescription, ForgeKind, ForgeSource, ItemKind, MAX_POLL_PAGES, PollPage, PollScope,
-    SourceError, SourceHealth, SourceItem, bugzilla_handle, parse_failure_description,
+    ForgeDescription, ForgeKind, ForgeSource, ItemKind, MAX_POLL_PAGES, PollLedger, PollPage,
+    PollScope, RowDedup, RowVerdict, SourceError, SourceHealth, SourceItem, bugzilla_handle,
+    parse_failure_description,
 };
 use serde::Deserialize;
-use std::collections::HashSet;
 
 /// The Bugzilla host the source polls: the label the ingest maps
 /// to the bug record's instance alias, and the instance the bug
@@ -351,13 +351,11 @@ impl ForgeSource for BugwardenSource<'_> {
         // pages: a narrow scope over a huge result set must not turn
         // one poll into an unbounded sweep, and hitting the cap
         // reports truncated (more may exist).
-        let limit = scope.effective_limit();
-        let page_size = limit.saturating_add(1);
+        let mut ledger = PollLedger::new(scope);
+        let page_size = ledger.probe_page_size(u32::MAX);
         let mut items: Vec<SourceItem> = Vec::new();
-        let mut seen_raw: HashSet<u64> = HashSet::new();
-        let mut seen_kept: HashSet<u64> = HashSet::new();
+        let mut dedup: RowDedup<u64> = RowDedup::new();
         let mut offset: u32 = 0;
-        let mut truncated = false;
         let mut pages = 0;
         loop {
             let bugs = self.fetch_page(offset, page_size)?;
@@ -378,8 +376,7 @@ impl ForgeSource for BugwardenSource<'_> {
                 // a named scope that cannot admit an empty target
                 // still blocks the sweep. Mirrors the GitLab poll's
                 // unkeyable-row handling.
-                if target.is_empty() {
-                    truncated = true;
+                if ledger.drop_unkeyable(target.is_empty()) {
                     continue;
                 }
                 // A repeated row (the offset windows shifted
@@ -390,11 +387,8 @@ impl ForgeSource for BugwardenSource<'_> {
                 // so it neither duplicates the item nor consumes
                 // a limit slot; a copy dropped by the filters
                 // below does not poison a later valid copy.
-                if !seen_raw.insert(bug.id) {
-                    truncated = true;
-                    if seen_kept.contains(&bug.id) {
-                        continue;
-                    }
+                if dedup.observe(&bug.id, &mut ledger.truncated) == RowVerdict::DropKeptRepeat {
+                    continue;
                 }
                 if !scope.admits(&target) {
                     continue;
@@ -424,44 +418,31 @@ impl ForgeSource for BugwardenSource<'_> {
                 if !is_open_status(&bug.status) {
                     continue;
                 }
-                seen_kept.insert(bug.id);
-                items.push(SourceItem {
-                    handle: bugzilla_handle(BUGZILLA_HOST, bug.id),
-                    forge: ForgeKind::Bugwarden,
-                    instance: BUGZILLA_HOST.to_string(),
-                    instance_url: String::new(),
-                    title: bug.summary,
-                    author: bug.creator,
-                    kind: ItemKind::Bug,
-                    status: bug.status,
+                dedup.mark_kept(bug.id);
+                items.push(SourceItem::new(
+                    bugzilla_handle(BUGZILLA_HOST, bug.id),
+                    ForgeKind::Bugwarden,
+                    BUGZILLA_HOST.to_string(),
+                    bug.summary,
+                    bug.creator,
+                    ItemKind::Bug,
+                    bug.status,
                     target,
-                    assignees: Vec::new(),
-                    asked_reviewers: Vec::new(),
-                    asked_teams: Vec::new(),
-                    head: String::new(),
-                    review_state: String::new(),
-                    reviews: Vec::new(),
-                    review_sha: String::new(),
-                    check_state: String::new(),
-                    checks: Vec::new(),
-                    check_sha: String::new(),
-                });
+                ));
             }
-            if items.len() > limit as usize {
-                truncated = true;
+            if ledger.kept_over_limit(items.len()) {
                 break;
             }
             if exhausted {
                 break;
             }
             if pages >= MAX_POLL_PAGES {
-                truncated = true;
+                ledger.note_truncated();
                 break;
             }
             offset = offset.saturating_add(page_size);
         }
-        items.truncate(limit as usize);
-        Ok(PollPage { items, truncated })
+        Ok(ledger.finish_capped(items))
     }
 }
 

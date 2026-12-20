@@ -27,13 +27,12 @@
 use crate::error::map_keyed_error;
 use crate::http::{HttpClient, HttpError};
 use crate::sources::{
-    ForgeDescription, ForgeKind, ForgeSource, ItemKind, MAX_POLL_PAGES, PollPage, PollScope,
-    SourceError, SourceHealth, SourceItem, gitlab_handle, parse_failure_description,
-    parse_list_rows, reject_non_bare_host,
+    ForgeDescription, ForgeKind, ForgeSource, ItemKind, MAX_POLL_PAGES, PollLedger, PollPage,
+    PollScope, RowDedup, RowVerdict, SourceError, SourceHealth, SourceItem, best_effort_identity,
+    gitlab_handle, is_own_item, parse_failure_description, parse_list_rows, reject_non_bare_host,
 };
 use serde::Deserialize;
 use std::cell::RefCell;
-use std::collections::HashSet;
 
 /// The most merge requests one list page asks for. GitLab caps
 /// `per_page` at 100 and silently serves 100 for a larger value,
@@ -283,19 +282,7 @@ impl ForgeSource for GitLabSource<'_> {
         // read: the poll counts only foreign items against the
         // limit, so the acting user's own items never starve the
         // discovery leg of foreign rows.
-        let identity = match self.fetch_identity(token) {
-            Ok(username) => Some(username),
-            Err(error) if matches!(error, SourceError::AuthRejected(_)) => {
-                crate::error::note_auth_rejection(error.to_string());
-                return Err(error);
-            }
-            Err(error) => {
-                eprintln!(
-                    "gitlab: acting identity read failed ({error}): polling without an identity; own items count against the limit and the discovery leg reads UNKNOWN"
-                );
-                None
-            }
-        };
+        let identity = best_effort_identity("gitlab", self.fetch_identity(token))?;
         // The poll asks for one more than the limit per page and
         // reports truncated when more foreign in-scope items
         // arrive than the limit takes, so a count of exactly the
@@ -313,25 +300,20 @@ impl ForgeSource for GitLabSource<'_> {
         // it. The sweep is capped at MAX_POLL_PAGES pages: a busy
         // instance must not turn one poll into an unbounded sweep,
         // and hitting the cap reports truncated (more may exist).
-        let limit = scope.effective_limit();
-        let page_size = limit.saturating_add(1).min(GITLAB_MAX_PER_PAGE);
+        let mut ledger = PollLedger::new(scope);
+        let page_size = ledger.probe_page_size(GITLAB_MAX_PER_PAGE);
         let mut items: Vec<SourceItem> = Vec::new();
-        let mut seen_raw: HashSet<(u64, u64)> = HashSet::new();
-        let mut seen_kept: HashSet<(u64, u64)> = HashSet::new();
-        let mut foreign: usize = 0;
-        let mut truncated = false;
+        let mut dedup: RowDedup<(u64, u64)> = RowDedup::new();
         let mut pages: u32 = 0;
         let mut page: u32 = 1;
         loop {
             if pages >= MAX_POLL_PAGES {
-                truncated = true;
+                ledger.note_truncated();
                 break;
             }
             let (mrs, skipped_row, raw_rows) = self.fetch_mrs(token, page, page_size)?;
             pages += 1;
-            if skipped_row {
-                truncated = true;
-            }
+            ledger.note_skipped_row(skipped_row);
             let exhausted = raw_rows < page_size as usize;
             for mr in mrs {
                 let target = project_path(&mr);
@@ -343,8 +325,7 @@ impl ForgeSource for GitLabSource<'_> {
                 // the row is dropped before counting toward the
                 // limit, so an unkeyable row never consumes a slot
                 // a keyable row needs.
-                if target.is_empty() {
-                    truncated = true;
+                if ledger.drop_unkeyable(target.is_empty()) {
                     continue;
                 }
                 // A repeated row (the offset windows shifted
@@ -355,60 +336,50 @@ impl ForgeSource for GitLabSource<'_> {
                 // so it neither duplicates the item nor consumes
                 // a foreign-limit slot; a copy dropped by the filters
                 // below does not poison a later valid copy.
-                if !seen_raw.insert((mr.project_id, mr.iid)) {
-                    truncated = true;
-                    if seen_kept.contains(&(mr.project_id, mr.iid)) {
-                        continue;
-                    }
+                if dedup.observe(&(mr.project_id, mr.iid), &mut ledger.truncated)
+                    == RowVerdict::DropKeptRepeat
+                {
+                    continue;
                 }
                 if !scope.admits(&target) {
                     continue;
                 }
-                // Without an identity every item counts foreign:
-                // the limit may truncate, and the next cycle
-                // re-polls — never a silent loss.
-                if !identity.as_deref().is_some_and(|id| {
-                    ForgeKind::GitLab.logins_equal(id, mr.author.username.as_str())
-                }) {
-                    foreign += 1;
-                }
-                seen_kept.insert((mr.project_id, mr.iid));
-                items.push(SourceItem {
-                    handle: gitlab_handle(&self.host, mr.project_id, mr.iid),
-                    forge: ForgeKind::GitLab,
-                    instance: self.host.clone(),
-                    instance_url: String::new(),
-                    title: mr.title,
-                    author: mr.author.username,
-                    kind: ItemKind::Submission,
-                    status: if mr.state.is_empty() {
-                        "opened".to_string()
-                    } else {
-                        mr.state
-                    },
-                    target,
-                    assignees: mr
-                        .assignees
-                        .into_iter()
-                        .map(|assignee| assignee.username)
-                        .collect(),
-                    asked_reviewers: mr
-                        .reviewers
-                        .into_iter()
-                        .map(|reviewer| reviewer.username)
-                        .collect(),
-                    asked_teams: Vec::new(),
-                    head: String::new(),
-                    review_state: String::new(),
-                    reviews: Vec::new(),
-                    review_sha: String::new(),
-                    check_state: String::new(),
-                    checks: Vec::new(),
-                    check_sha: String::new(),
-                });
+                ledger.count_row(is_own_item(
+                    ForgeKind::GitLab,
+                    identity.as_deref(),
+                    mr.author.username.as_str(),
+                ));
+                dedup.mark_kept((mr.project_id, mr.iid));
+                items.push(
+                    SourceItem::new(
+                        gitlab_handle(&self.host, mr.project_id, mr.iid),
+                        ForgeKind::GitLab,
+                        self.host.clone(),
+                        mr.title,
+                        mr.author.username,
+                        ItemKind::Submission,
+                        if mr.state.is_empty() {
+                            "opened".to_string()
+                        } else {
+                            mr.state
+                        },
+                        target,
+                    )
+                    .with_assignees(
+                        mr.assignees
+                            .into_iter()
+                            .map(|assignee| assignee.username)
+                            .collect(),
+                    )
+                    .with_asked_reviewers(
+                        mr.reviewers
+                            .into_iter()
+                            .map(|reviewer| reviewer.username)
+                            .collect(),
+                    ),
+                );
             }
-            if foreign > limit as usize {
-                truncated = true;
+            if ledger.foreign_over_limit() {
                 break;
             }
             if exhausted {
@@ -420,19 +391,10 @@ impl ForgeSource for GitLabSource<'_> {
         // own items ride along past it (they are dropped by the
         // discovery leg before its cap, and the queue keys them
         // like any item).
-        let mut foreign_kept = 0usize;
-        items.retain(|item| {
-            if identity
-                .as_deref()
-                .is_some_and(|id| ForgeKind::GitLab.logins_equal(id, item.author.as_str()))
-            {
-                true
-            } else {
-                foreign_kept += 1;
-                foreign_kept <= limit as usize
-            }
+        ledger.retain_foreign(&mut items, |item| {
+            is_own_item(ForgeKind::GitLab, identity.as_deref(), item.author.as_str())
         });
-        Ok(PollPage { items, truncated })
+        Ok(ledger.finish(items))
     }
 }
 

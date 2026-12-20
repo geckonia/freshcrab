@@ -32,12 +32,11 @@
 use crate::error::map_keyed_error;
 use crate::http::{HttpClient, HttpError};
 use crate::sources::{
-    ForgeDescription, ForgeKind, ForgeSource, ItemKind, MAX_POLL_PAGES, POLL_LIMIT, PollPage,
-    PollScope, SourceError, SourceHealth, SourceItem, env_token, parse_failure_description,
-    redmine_handle,
+    ForgeDescription, ForgeKind, ForgeSource, ItemKind, MAX_POLL_PAGES, POLL_LIMIT, PageShares,
+    PollLedger, PollPage, PollScope, RowDedup, SourceError, SourceHealth, SourceItem, env_token,
+    parse_failure_description, redmine_handle,
 };
 use serde::Deserialize;
-use std::collections::HashSet;
 
 /// The header the API key travels in. One spelling, shared by
 /// the poll and its tests.
@@ -293,19 +292,18 @@ impl ForgeSource for RedmineSource<'_> {
         // after it, so a busy first leg cannot spend the tail
         // legs' pages. Hitting a leg cap reports truncated
         // (more may exist) and the next leg still polls.
-        let limit = scope.effective_limit();
+        let mut ledger = PollLedger::new(scope);
         let leg_count = u32::try_from(self.assignees.len()).unwrap_or(u32::MAX);
-        let page_budget = MAX_POLL_PAGES.max(leg_count);
-        let base_share = page_budget / leg_count.max(1);
-        let extra_pages = page_budget % leg_count.max(1);
+        let shares = PageShares::new(MAX_POLL_PAGES.max(leg_count), leg_count);
         let mut items: Vec<SourceItem> = Vec::new();
-        let mut seen: HashSet<u64> = HashSet::new();
-        let mut truncated = false;
+        // The kept set is poll-wide (the legs overlap on an
+        // issue assigned to two configured users); the raw set
+        // is per leg, below.
+        let mut dedup: RowDedup<u64> = RowDedup::new();
         let mut pages: u32 = 0;
         'legs: for (leg_index, assignee) in self.assignees.iter().enumerate() {
             let leg_index = u32::try_from(leg_index).unwrap_or(u32::MAX);
-            let allocated_through = (leg_index + 1) * base_share + (leg_index + 1).min(extra_pages);
-            let per_leg_pages = allocated_through.saturating_sub(pages);
+            let per_leg_pages = shares.allowance(leg_index, pages);
             let mut leg_pages: u32 = 0;
             let mut leg_max_total: u64 = 0;
             let mut offset: u32 = 0;
@@ -315,20 +313,16 @@ impl ForgeSource for RedmineSource<'_> {
             // the raw row count no longer proves the leg was
             // enumerated — the poll reports truncated instead of
             // sweeping issues it never saw.
-            let mut leg_seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
+            let mut leg_dedup: RowDedup<u64> = RowDedup::new();
             loop {
-                if items.len() > limit as usize {
-                    truncated = true;
+                if ledger.kept_over_limit(items.len()) {
                     break 'legs;
                 }
                 if leg_pages >= per_leg_pages {
-                    truncated = true;
+                    ledger.note_truncated();
                     break;
                 }
-                let page_size = limit
-                    .saturating_sub(items.len() as u32)
-                    .saturating_add(1)
-                    .min(POLL_LIMIT);
+                let page_size = ledger.remaining_page_size(items.len(), POLL_LIMIT);
                 let page = self.fetch_page(*assignee, page_size, offset, api_key)?;
                 pages += 1;
                 leg_pages += 1;
@@ -347,18 +341,16 @@ impl ForgeSource for RedmineSource<'_> {
                     // an empty target still blocks the sweep.
                     // Mirrors the Bugzilla poll's unkeyable-row
                     // handling.
-                    if issue.id == 0 || issue.project.name.trim().is_empty() {
-                        truncated = true;
+                    if ledger.drop_unkeyable(issue.id == 0 || issue.project.name.trim().is_empty())
+                    {
                         continue;
                     }
                     // A repeat within the leg reports truncated,
                     // but only a copy already kept is dropped: a
                     // copy the filters below dropped must not
                     // poison a valid later copy in the same leg.
-                    if !leg_seen.insert(issue.id) {
-                        truncated = true;
-                    }
-                    if seen.contains(&issue.id) {
+                    leg_dedup.observe_raw(issue.id, &mut ledger.truncated);
+                    if dedup.is_kept(&issue.id) {
                         continue;
                     }
                     if !scope.admits(&issue.project.name) {
@@ -397,39 +389,30 @@ impl ForgeSource for RedmineSource<'_> {
                     // assignee, closed) must not poison a valid
                     // copy a later leg serves after a
                     // reassignment or reopen between legs.
-                    seen.insert(issue.id);
-                    items.push(SourceItem {
-                        handle: redmine_handle(&self.instance, issue.id),
-                        forge: ForgeKind::Redmine,
-                        instance: self.instance.clone(),
-                        instance_url: self.base_url.clone(),
-                        title: issue.subject,
-                        // The author user id is the author
-                        // identity: a display name is
-                        // display-only, never an identity, and the
-                        // record has no display field for it.
-                        author: if issue.author.id == 0 {
-                            String::new()
-                        } else {
-                            issue.author.id.to_string()
-                        },
-                        kind: ItemKind::Bug,
-                        status: "open".to_string(),
-                        target: issue.project.name,
-                        assignees: Vec::new(),
-                        asked_reviewers: Vec::new(),
-                        asked_teams: Vec::new(),
-                        head: String::new(),
-                        review_state: String::new(),
-                        reviews: Vec::new(),
-                        review_sha: String::new(),
-                        check_state: String::new(),
-                        checks: Vec::new(),
-                        check_sha: String::new(),
-                    });
+                    dedup.mark_kept(issue.id);
+                    items.push(
+                        SourceItem::new(
+                            redmine_handle(&self.instance, issue.id),
+                            ForgeKind::Redmine,
+                            self.instance.clone(),
+                            issue.subject,
+                            // The author user id is the author
+                            // identity: a display name is
+                            // display-only, never an identity, and the
+                            // record has no display field for it.
+                            if issue.author.id == 0 {
+                                String::new()
+                            } else {
+                                issue.author.id.to_string()
+                            },
+                            ItemKind::Bug,
+                            "open".to_string(),
+                            issue.project.name,
+                        )
+                        .with_instance_url(self.base_url.clone()),
+                    );
                 }
-                if items.len() > limit as usize {
-                    truncated = true;
+                if ledger.kept_over_limit(items.len()) {
                     break 'legs;
                 }
                 // The totals must agree with the rows served: a
@@ -440,12 +423,12 @@ impl ForgeSource for RedmineSource<'_> {
                 // means the total cannot prove enumeration
                 // either. Both report truncated, never complete.
                 if fetched > page.total_count {
-                    truncated = true;
+                    ledger.note_truncated();
                     break;
                 }
                 if fetched >= page.total_count {
                     if fetched < leg_max_total {
-                        truncated = true;
+                        ledger.note_truncated();
                     }
                     break;
                 }
@@ -455,14 +438,14 @@ impl ForgeSource for RedmineSource<'_> {
                     // completely. Truncated, never re-fetched —
                     // the same request would answer the same
                     // empty page.
-                    truncated = true;
+                    ledger.note_truncated();
                     break;
                 }
-                if items.len() >= limit as usize {
+                if ledger.kept_at_limit(items.len()) {
                     // The limit is reached and the leg has more:
                     // the list is truncated, and fetching another
                     // page cannot add a slot.
-                    truncated = true;
+                    ledger.note_truncated();
                     break 'legs;
                 }
                 // Advance by the rows served, not the rows
@@ -471,8 +454,7 @@ impl ForgeSource for RedmineSource<'_> {
                 offset = offset.saturating_add(u32::try_from(raw).unwrap_or(u32::MAX));
             }
         }
-        items.truncate(limit as usize);
-        Ok(PollPage { items, truncated })
+        Ok(ledger.finish_capped(items))
     }
 }
 

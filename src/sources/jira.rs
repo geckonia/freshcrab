@@ -39,12 +39,11 @@ use crate::config::build_jira_jql;
 use crate::error::map_keyed_error;
 use crate::http::{HttpClient, HttpError};
 use crate::sources::{
-    ForgeDescription, ForgeKind, ForgeSource, ItemKind, MAX_POLL_PAGES, POLL_LIMIT, PollPage,
-    PollScope, SourceError, SourceHealth, SourceItem, env_token, jira_handle,
-    parse_failure_description,
+    ForgeDescription, ForgeKind, ForgeSource, ItemKind, MAX_POLL_PAGES, POLL_LIMIT, PollLedger,
+    PollPage, PollScope, RowDedup, RowVerdict, SourceError, SourceHealth, SourceItem, env_token,
+    jira_handle, parse_failure_description,
 };
 use serde::Deserialize;
-use std::collections::HashSet;
 
 /// The credential variables the daemon reads for Jira. One spelling
 /// each, shared by the reader and the deployment checks.
@@ -445,21 +444,16 @@ impl ForgeSource for JiraSource<'_> {
         // still open plus one, so a page past the limit stops the
         // sweep instead of fetching a full page the poll cannot
         // use. Mirrors the Bugzilla poll's `limit + 1` page size.
-        let limit = scope.effective_limit();
+        let mut ledger = PollLedger::new(scope);
         let mut items: Vec<SourceItem> = Vec::new();
-        let mut seen_raw: HashSet<String> = HashSet::new();
-        let mut seen_kept: HashSet<String> = HashSet::new();
-        let mut truncated = false;
+        let mut dedup: RowDedup<String> = RowDedup::new();
         let mut next_page_token: Option<String> = None;
         let mut pages = 0;
         loop {
             // One past the slots still open, capped at the page
             // cap: the probe item is what tells a full window
             // from a truncated one.
-            let page_size = limit
-                .saturating_sub(items.len() as u32)
-                .saturating_add(1)
-                .min(POLL_LIMIT);
+            let page_size = ledger.remaining_page_size(items.len(), POLL_LIMIT);
             let page =
                 self.fetch_page(&jql, next_page_token.as_deref(), username, token, page_size)?;
             pages += 1;
@@ -475,8 +469,7 @@ impl ForgeSource for JiraSource<'_> {
                 // cannot admit an empty target still blocks the
                 // sweep. Mirrors the Bugzilla poll's unkeyable-row
                 // handling.
-                if key.is_empty() || fields.project.key.is_empty() {
-                    truncated = true;
+                if ledger.drop_unkeyable(key.is_empty() || fields.project.key.is_empty()) {
                     continue;
                 }
                 // A repeated row (the offset windows shifted
@@ -487,11 +480,8 @@ impl ForgeSource for JiraSource<'_> {
                 // so it neither duplicates the item nor consumes
                 // a limit slot; a copy dropped by the filters
                 // below does not poison a later valid copy.
-                if !seen_raw.insert(key.clone()) {
-                    truncated = true;
-                    if seen_kept.contains(&key) {
-                        continue;
-                    }
+                if dedup.observe(&key, &mut ledger.truncated) == RowVerdict::DropKeptRepeat {
+                    continue;
                 }
                 if !scope.admits(&fields.project.key) {
                     continue;
@@ -527,54 +517,45 @@ impl ForgeSource for JiraSource<'_> {
                     continue;
                 }
                 let handle = jira_handle(&self.instance, &key);
-                seen_kept.insert(key);
-                items.push(SourceItem {
-                    handle,
-                    forge: ForgeKind::Jira,
-                    instance: self.instance.clone(),
-                    instance_url: self.base_url.clone(),
-                    title: fields.summary,
-                    // The reporter accountId is the author
-                    // identity: a display name is display-only,
-                    // never an identity, and the record carries
-                    // no display field, so it is dropped here.
-                    author: fields
-                        .reporter
-                        .as_ref()
-                        .map(|user| user.account_id.clone())
-                        .unwrap_or_default(),
-                    kind: ItemKind::Bug,
-                    status: fields.status.status_category.key.clone(),
-                    target: fields.project.key,
-                    assignees: Vec::new(),
-                    asked_reviewers: Vec::new(),
-                    asked_teams: Vec::new(),
-                    head: String::new(),
-                    review_state: String::new(),
-                    reviews: Vec::new(),
-                    review_sha: String::new(),
-                    check_state: String::new(),
-                    checks: Vec::new(),
-                    check_sha: String::new(),
-                });
+                dedup.mark_kept(key);
+                items.push(
+                    SourceItem::new(
+                        handle,
+                        ForgeKind::Jira,
+                        self.instance.clone(),
+                        fields.summary,
+                        // The reporter accountId is the author
+                        // identity: a display name is display-only,
+                        // never an identity, and the record carries
+                        // no display field, so it is dropped here.
+                        fields
+                            .reporter
+                            .as_ref()
+                            .map(|user| user.account_id.clone())
+                            .unwrap_or_default(),
+                        ItemKind::Bug,
+                        fields.status.status_category.key.clone(),
+                        fields.project.key,
+                    )
+                    .with_instance_url(self.base_url.clone()),
+                );
             }
-            if items.len() > limit as usize {
-                truncated = true;
+            if ledger.kept_over_limit(items.len()) {
                 break;
             }
             if page.is_last {
                 break;
             }
             // The server says more exist.
-            if items.len() >= limit as usize {
+            if ledger.kept_at_limit(items.len()) {
                 // The limit is reached and the server has more:
                 // the list is truncated, and fetching another page
                 // cannot add a slot.
-                truncated = true;
+                ledger.note_truncated();
                 break;
             }
             if pages >= MAX_POLL_PAGES {
-                truncated = true;
+                ledger.note_truncated();
                 break;
             }
             match page.next_page_token {
@@ -584,13 +565,12 @@ impl ForgeSource for JiraSource<'_> {
                     // server claims more results it gives no way
                     // to reach. Truncated, never re-fetched: the
                     // same request would answer the same page.
-                    truncated = true;
+                    ledger.note_truncated();
                     break;
                 }
             }
         }
-        items.truncate(limit as usize);
-        Ok(PollPage { items, truncated })
+        Ok(ledger.finish_capped(items))
     }
 }
 
