@@ -1048,10 +1048,14 @@ impl PollLedger {
 /// What a repeated row means for the poll.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RowVerdict {
-    /// Keep processing the row: it is fresh, or a repeat of a
-    /// copy the filters dropped — a dropped copy never poisons
-    /// a valid later copy.
+    /// Keep processing the row: it is fresh.
     Proceed,
+    /// Keep processing the row: it repeats an identity whose
+    /// earlier copies the filters all dropped — a dropped
+    /// copy never poisons a valid later copy. The repeat
+    /// still truncates, and diagnostics must not claim this
+    /// row was skipped: no copy is retained yet.
+    ProceedRepeat,
     /// Drop the row before counting: a copy is already kept,
     /// so it neither duplicates the item nor consumes a
     /// limit slot.
@@ -1085,12 +1089,15 @@ impl<K: Eq + Hash> RowDedup<K> {
     where
         K: Clone,
     {
-        if !self.raw.insert(key.clone()) {
+        // Membership first: a repeat clones nothing.
+        if self.raw.contains(key) {
             *truncated = true;
             if self.kept.contains(key) {
                 return RowVerdict::DropKeptRepeat;
             }
+            return RowVerdict::ProceedRepeat;
         }
+        self.raw.insert(key.clone());
         RowVerdict::Proceed
     }
 
@@ -1624,7 +1631,7 @@ mod tests {
         // later copy is not poisoned.
         assert_eq!(dedup.observe(&7, &mut truncated), RowVerdict::Proceed);
         assert!(!truncated);
-        assert_eq!(dedup.observe(&7, &mut truncated), RowVerdict::Proceed);
+        assert_eq!(dedup.observe(&7, &mut truncated), RowVerdict::ProceedRepeat);
         assert!(truncated);
         // Once kept, a repeat drops before counting.
         dedup.mark_kept(7);

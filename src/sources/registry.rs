@@ -43,7 +43,8 @@ use crate::sources::jira::JiraSource;
 use crate::sources::redmine::RedmineSource;
 use crate::sources::{
     ForgeDescription, ForgeKind, ForgeSource, HostTokens, InertSource, ItemKind, PollPage,
-    PollScope, SourceError, SourceHealth, SourceItem, gitea_handle, obs_handle,
+    PollScope, RowDedup, RowVerdict, SourceError, SourceHealth, SourceItem, gitea_handle,
+    obs_handle,
 };
 use crate::target::MaintenanceRoute;
 use geectl::error::ErrorKind;
@@ -144,6 +145,19 @@ fn check_search_result(
     Ok(())
 }
 
+/// True when a summary is an open row on `forge`'s own arm:
+/// the validation half of [`summary_to_item`], cloning
+/// nothing, so a caller can reject a row (wrong arm, non-open,
+/// out of scope) before any field is cloned into an item.
+fn summary_is_open_on_arm(summary: &PullRequestSummary, forge: ForgeKind) -> bool {
+    summary.status == PullRequestStatus::Open
+        && matches!(
+            (forge, &summary.reference),
+            (ForgeKind::Obs, PullRequestRef::Obs(_))
+                | (ForgeKind::Gitea, PullRequestRef::Gitea { .. })
+        )
+}
+
 /// Map one pull-request summary to a queue item: `None` when
 /// the summary is not an open row of this arm — the arm search
 /// asked for open rows on its own backend, so a summary from
@@ -154,7 +168,7 @@ fn summary_to_item(
     forge: ForgeKind,
     instance: &str,
 ) -> Option<SourceItem> {
-    if summary.status != PullRequestStatus::Open {
+    if !summary_is_open_on_arm(summary, forge) {
         return None;
     }
     let handle = match (forge, &summary.reference) {
@@ -217,26 +231,30 @@ fn summaries_to_page(
             repo.to_lowercase()
         ),
     };
-    let mut raw: HashSet<String> = HashSet::new();
-    let mut kept: HashSet<String> = HashSet::new();
+    // The shared RowDedup rule, not a local copy: a repeat
+    // truncates and drops only when a copy is already kept.
+    let mut dedup: RowDedup<String> = RowDedup::new();
     let mut truncated = false;
     let mut items: Vec<SourceItem> = Vec::new();
     for summary in summaries {
         let identity = key(summary);
-        if !raw.insert(identity.clone()) {
+        if dedup.observe(&identity, &mut truncated) == RowVerdict::DropKeptRepeat {
+            continue;
+        }
+        if !summary_is_open_on_arm(summary, forge) {
             truncated = true;
-            if kept.contains(&identity) {
-                continue;
-            }
+            continue;
+        }
+        // Scope before construction: a rejected row clones
+        // none of its fields into an item nobody keeps.
+        if !scope.admits(&summary.target.repository) {
+            continue;
         }
         let Some(item) = summary_to_item(summary, forge, instance) else {
             truncated = true;
             continue;
         };
-        if !scope.admits(&summary.target.repository) {
-            continue;
-        }
-        kept.insert(identity);
+        dedup.mark_kept(identity);
         items.push(item);
     }
     if scope.limit.is_some_and(|limit| items.len() > limit) {
