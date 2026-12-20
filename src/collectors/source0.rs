@@ -355,6 +355,38 @@ fn is_archive_file(file: &str) -> bool {
     ARCHIVE_SUFFIXES.iter().any(|suffix| file.ends_with(suffix))
 }
 
+/// The first project separator in `project`: a literal `/` or
+/// an encoded `%2F`, which the per-segment decode below turns
+/// into the nested project it names. A marker (`/archive/`,
+/// `/tree/`) only qualifies with a namespace/project pair
+/// before it, and that pair exists exactly when a separator
+/// sits before the marker — computed once, so trying every
+/// marker occurrence stays linear in the path.
+fn first_project_separator(project: &str) -> Option<usize> {
+    let literal = project.find('/');
+    let encoded = project
+        .as_bytes()
+        .windows(3)
+        .position(|window| window.eq_ignore_ascii_case(b"%2f"));
+    match (literal, encoded) {
+        (Some(literal), Some(encoded)) => Some(literal.min(encoded)),
+        (literal, encoded) => literal.or(encoded),
+    }
+}
+
+/// Every occurrence of `marker` in `project`, including
+/// adjacent segments that share a slash (`tree/tree`,
+/// `archive/archive`): `match_indices` consumes the shared
+/// slash and never tries the second segment.
+fn marker_indices<'a>(project: &'a str, marker: &'a str) -> impl Iterator<Item = usize> + 'a {
+    let mut start = 0;
+    std::iter::from_fn(move || {
+        let at = project[start..].find(marker)? + start;
+        start = at + 1;
+        Some(at)
+    })
+}
+
 /// Classify one URL into a forge or registry, or None when it names
 /// neither. Mirrors the skill's `parse_forge`: GitHub, GitLab, npm,
 /// crates.io, PyPI — in that order.
@@ -400,41 +432,85 @@ pub fn parse_forge_url(url: &str) -> Option<Forge> {
     // to `group`).
     if let Some((host, rest)) = find_gitlab_host(&url) {
         let mut project = rest;
-        let mut cut = project.find("/-/");
-        if let Some(at) = project.find("/archive/") {
-            // A trailing slash is not a segment: `group/archive/foo/`
-            // carries one segment after `/archive/`, not a ref/file
-            // pair, so the slash is normalized away before testing.
-            let after = project[at + "/archive/".len()..].trim_end_matches('/');
-            // `/-/` is the authoritative project boundary: an
-            // `/archive/` before it is part of the project path (a
-            // subgroup named `archive`), never a download marker —
-            // `group/archive/-/archive/…` names `group/archive`.
-            // And `/archive/` only cuts on evidence of a download:
-            // a ref and an archive file after it. `sub/repo` after
-            // `/archive/` is a project path, not a download.
-            let is_download = after
-                .rsplit_once('/')
-                .is_some_and(|(_, file)| is_archive_file(file));
-            if is_download && cut.is_none_or(|earliest| at >= earliest) {
-                cut = Some(cut.map_or(at, |earliest: usize| earliest.min(at)));
+        // Boundary precedence: `/-/` is authoritative wherever
+        // it sits — an `archive` or `tree` segment before it
+        // is a subgroup name (`group/archive/-/archive/…`
+        // names `group/archive`). Without it, an archive
+        // download boundary (`/archive/<ref>/<archive file>`)
+        // outranks the legacy `/tree/<ref>` route: a `tree`
+        // segment before the download is a subgroup, never a
+        // cut that overrides the established boundary
+        // (`group/sub/tree/foo/archive/1.0/foo-1.0.tar.gz`
+        // names `group/sub/tree/foo`).
+        let cut = if let Some(at) = project.find("/-/") {
+            Some(at)
+        } else {
+            let separator = first_project_separator(project);
+            let pair_before = |at: usize| separator.is_some_and(|sep| sep < at);
+            // Every `/archive/` occurrence is tried: one with
+            // no namespace/project pair before it is a subgroup
+            // named `archive`, and a later occurrence can still
+            // be the download boundary
+            // (`group/archive/foo/archive/1.0/foo-1.0.tar.gz`).
+            // The earliest qualifying boundary wins. A
+            // download with no qualifying boundary still cuts
+            // at its first marker, so it names no project
+            // instead of the whole path. `/archive/` only cuts
+            // on download evidence — a ref and an archive file
+            // after it; `sub/repo` after it is a project path.
+            // A trailing slash is not a segment:
+            // `group/archive/foo/` carries one segment after
+            // `/archive/`, not a ref/file pair.
+            // Download evidence, computed once: the final
+            // segment of the slash-trimmed path is the file
+            // every `/archive/` suffix would split out, so a
+            // marker is a download boundary exactly when that
+            // file is an archive file and a `/` sits at or
+            // after the marker's end (the ref/file split).
+            // Re-splitting the suffix per marker rescans a
+            // long final segment for every marker occurrence,
+            // which is quadratic in the path length. The
+            // trimmed end likewise settles the `/tree/` ref
+            // check below as a position comparison.
+            let trimmed_end = project.trim_end_matches('/').len();
+            let trimmed = &project[..trimmed_end];
+            let download_file_at = trimmed
+                .rfind('/')
+                .filter(|&slash| is_archive_file(&trimmed[slash + 1..]));
+            let is_download =
+                |after_at: usize| download_file_at.is_some_and(|slash| slash >= after_at);
+            let mut first_download = None;
+            let mut archive_cut = None;
+            // A download-shaped path at the root
+            // (`archive/1.0/foo-1.0.tar.gz`) has no pair
+            // before its marker either: it names no project,
+            // unless a later marker qualifies
+            // (`archive/foo/archive/1.0/foo-1.0.tar.gz`).
+            if project.starts_with("archive/") && is_download("archive/".len()) {
+                first_download = Some(0);
             }
-        }
-        // The legacy route: `group/foo/tree/<ref>` names the
-        // project `group/foo`. `tree` needs a namespace/project
-        // pair before it and a ref after it — `group/tree/foo`
-        // is a subgroup named `tree` — and a `/-/` boundary
-        // anywhere proves the project runs to it, so a `tree`
-        // before one is a subgroup, not the legacy marker.
-        if !project.contains("/-/")
-            && let Some(at) = project.find("/tree/")
-            && project[..at].contains('/')
-            && !project[at + "/tree/".len()..]
-                .trim_end_matches('/')
-                .is_empty()
-        {
-            cut = Some(cut.map_or(at, |earliest: usize| earliest.min(at)));
-        }
+            for at in marker_indices(project, "/archive/") {
+                if !is_download(at + "/archive/".len()) {
+                    continue;
+                }
+                first_download.get_or_insert(at);
+                if pair_before(at) {
+                    archive_cut = Some(at);
+                    break;
+                }
+            }
+            // The legacy route: `group/foo/tree/<ref>` names
+            // the project `group/foo`. Every `/tree/`
+            // occurrence is tried — `tree` needs a
+            // namespace/project pair before it and a ref after
+            // it, so `group/tree/foo` is a subgroup named
+            // `tree` and the later marker in
+            // `group/tree/foo/tree/main` still cuts.
+            archive_cut.or(first_download).or_else(|| {
+                marker_indices(project, "/tree/")
+                    .find(|&at| pair_before(at) && trimmed_end > at + "/tree/".len())
+            })
+        };
         if let Some(at) = cut {
             project = &project[..at];
         }
@@ -850,6 +926,37 @@ mod tests {
                 project: "group/archive/sub".to_string(),
             })
         );
+        // An `archive` subgroup before the download boundary
+        // stays intact: the first `/archive/` has no
+        // namespace/project pair before it, so the later
+        // marker is the download boundary.
+        assert_eq!(
+            parse_forge_url("https://gitlab.com/group/archive/foo/archive/1.0/foo-1.0.tar.gz"),
+            Some(Forge::GitLab {
+                host: "gitlab.com".to_string(),
+                project: "group/archive/foo".to_string(),
+            })
+        );
+        // Adjacent `archive` segments share a slash; the
+        // second marker is the download boundary.
+        assert_eq!(
+            parse_forge_url("https://gitlab.com/group/archive/archive/1.0/foo-1.0.tar.gz"),
+            Some(Forge::GitLab {
+                host: "gitlab.com".to_string(),
+                project: "group/archive".to_string(),
+            })
+        );
+        // A download boundary with no namespace/project pair
+        // before it names no project, never the whole path —
+        // including a download-shaped path at the root.
+        assert_eq!(
+            parse_forge_url("https://gitlab.com/group/archive/1.0/foo-1.0.tar.gz"),
+            None
+        );
+        assert_eq!(
+            parse_forge_url("https://gitlab.com/archive/1.0/foo-1.0.tar.gz"),
+            None
+        );
     }
 
     #[test]
@@ -948,6 +1055,50 @@ mod tests {
                 "https://gitlab.com/group/sub/tree/foo/-/archive/1.0/foo-1.0.tar.gz",
                 "group/sub/tree/foo",
             ),
+            // An archive download boundary proves the same: the
+            // earlier `tree` is a subgroup, not the legacy marker.
+            (
+                "https://gitlab.com/group/sub/tree/foo/archive/1.0/foo-1.0.tar.gz",
+                "group/sub/tree/foo",
+            ),
+            (
+                "https://gitlab.com/group/tree/foo/archive/1.0/foo-1.0.tar.gz",
+                "group/tree/foo",
+            ),
+            // The first `tree` is a subgroup (no namespace/project
+            // pair before it); the later marker still cuts.
+            (
+                "https://gitlab.com/group/tree/foo/tree/main",
+                "group/tree/foo",
+            ),
+            // An `archive` subgroup before a `tree` marker stays
+            // intact, and a non-download `archive` after the
+            // marker is part of the ref, not a boundary.
+            (
+                "https://gitlab.com/group/archive/foo/tree/main",
+                "group/archive/foo",
+            ),
+            (
+                "https://gitlab.com/group/foo/tree/main/archive/bar",
+                "group/foo",
+            ),
+            // An encoded separator names the nested project, so
+            // it counts as the pair before the marker.
+            ("https://gitlab.com/group%2Ffoo/tree/main", "group/foo"),
+            // Adjacent `tree` segments share a slash; the
+            // second marker still cuts.
+            ("https://gitlab.com/group/tree/tree/main", "group/tree"),
+            // The archive boundary outranks a `tree` segment
+            // wherever it sits: a download-shaped
+            // `/archive/<ref>/<file>` after a tree-shaped
+            // prefix is the boundary, not part of a tree ref.
+            (
+                "https://gitlab.com/group/foo/tree/main/archive/1.0/foo-1.0.tar.gz",
+                "group/foo/tree/main",
+            ),
+            // `tree` as the namespace is a project path, not a
+            // marker: no pair sits before it.
+            ("https://gitlab.com/tree/main", "tree/main"),
         ] {
             assert_eq!(
                 parse_forge_url(url),
@@ -958,6 +1109,63 @@ mod tests {
                 "{url}"
             );
         }
+    }
+
+    #[test]
+    fn gitlab_marker_scanning_work_is_bounded() {
+        // Many marker occurrences in front of a long final
+        // segment: re-splitting the suffix for every
+        // `/archive/` marker rescans that segment per marker,
+        // which is quadratic in the path length. The download
+        // evidence and the trimmed end are computed once, so
+        // each marker is a position comparison. A non-archive
+        // tail is not a download at any marker, so the whole
+        // path stays the project; an archive tail cuts at the
+        // earliest qualifying marker; a slash-only tail is
+        // not a ref for the final `/tree/` marker, and the
+        // earliest qualifying marker still cuts.
+        let tail = "x".repeat(400_000);
+        let archives = "/archive".repeat(40_000);
+        let project = format!("group{archives}/{tail}");
+        assert_eq!(
+            parse_forge_url(&format!("https://gitlab.com/{project}")),
+            Some(Forge::GitLab {
+                host: "gitlab.com".to_string(),
+                project,
+            })
+        );
+        assert_eq!(
+            parse_forge_url(&format!(
+                "https://gitlab.com/group/foo{archives}/1.0/foo-1.0.tar.gz"
+            )),
+            Some(Forge::GitLab {
+                host: "gitlab.com".to_string(),
+                project: "group/foo".to_string(),
+            })
+        );
+        let trees = "/tree".repeat(40_000);
+        assert_eq!(
+            parse_forge_url(&format!(
+                "https://gitlab.com/group/foo{trees}/{}",
+                "/".repeat(400_000)
+            )),
+            Some(Forge::GitLab {
+                host: "gitlab.com".to_string(),
+                project: "group/foo".to_string(),
+            })
+        );
+        // A bare `/tree/` with only slashes after it carries
+        // no ref and does not cut.
+        assert_eq!(
+            parse_forge_url(&format!(
+                "https://gitlab.com/group/foo/tree/{}",
+                "/".repeat(400_000)
+            )),
+            Some(Forge::GitLab {
+                host: "gitlab.com".to_string(),
+                project: "group/foo/tree".to_string(),
+            })
+        );
     }
 
     #[test]
