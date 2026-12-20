@@ -3278,7 +3278,7 @@ fn assert_decision_form(html: &str, endpoint: &str) {
         "decision handler binds every form on the page: {html}"
     );
     let bound = html
-        .find("if (form.dataset.decisionBound) return;")
+        .find("if (form.dataset.mutationBound) return;")
         .expect("one-binding guard");
     let handler = html.find("addEventListener").expect("submit handler");
     assert!(bound < handler, "one-binding guard after handler: {html}");
@@ -3319,11 +3319,89 @@ fn assert_decision_form(html: &str, endpoint: &str) {
     assert!(html.contains("!revisionInput.value.trim()"), "{html}");
     assert!(html.contains("no decision binding"), "{html}");
     let guard = html.find("no decision binding").expect("binding guard");
-    let fetch = html.find("fetch(form.dataset.decide").expect("fetch");
+    let fetch = html
+        .find("fetch(priority || form.dataset.decide")
+        .expect("fetch");
     assert!(guard < fetch, "binding guard after fetch: {html}");
     // A stale question is distinguished from other refusals.
     assert!(html.contains("stale decision"), "{html}");
     assert!(html.contains("changed since this page loaded"), "{html}");
+}
+
+#[test]
+fn item_page_priority_form_posts_to_the_priority_endpoint() {
+    // The item page is where the operator sees the priority;
+    // changing it there posts the same {handle, priority}
+    // body the CLI-shaped endpoint takes, through the shared
+    // mutation script: session CSRF header from the page
+    // chrome, JSON body, no browser token field, submit
+    // disabled until the handler binds.
+    let config = canned_config();
+    let mut snapshot = canned_snapshot();
+    snapshot.entries = vec![test_entry("alpha", UpdateKind::Routine)];
+    snapshot.reviews = vec![test_record("obs:2", "default")];
+    snapshot.reviews[0].hotfix = true;
+    for (html, handle, current) in [
+        (
+            freshcrab_ui::webui::render_item(
+                &snapshot,
+                &config,
+                Item::Updater(&snapshot.entries[0]),
+                None,
+                None,
+            ),
+            "alpha",
+            "routine",
+        ),
+        (
+            freshcrab_ui::webui::render_item(
+                &snapshot,
+                &config,
+                Item::Reviewer(&snapshot.reviews[0]),
+                None,
+                None,
+            ),
+            "obs:2",
+            "hotfix",
+        ),
+    ] {
+        assert!(
+            html.contains("<form method=\"post\" data-priority=\"/api/priority\">"),
+            "{html}"
+        );
+        assert!(
+            html.contains(&format!(
+                "<input type=\"hidden\" name=\"handle\" value=\"{handle}\">"
+            )),
+            "{html}"
+        );
+        for priority in ["security", "hotfix", "routine"] {
+            let checked = if priority == current { " checked" } else { "" };
+            assert!(
+                html.contains(&format!(
+                    "name=\"priority\" value=\"{priority}\" required{checked}>"
+                )),
+                "{priority} option missing or wrongly checked: {html}"
+            );
+        }
+        assert!(
+            html.contains("<button type=\"submit\" disabled>Set priority</button>"),
+            "{html}"
+        );
+        // The shared mutation script: CSRF header from the
+        // meta tag, JSON to the form endpoint, the stored
+        // effective priority read back before any reload.
+        assert!(html.contains("meta[name=\"csrf-token\"]"), "{html}");
+        assert!(html.contains("X-CSRF-Token"), "{html}");
+        assert!(html.contains("data.effective"), "{html}");
+        assert!(!html.contains("Authorization"), "{html}");
+        assert!(!html.contains("name=\"token\""), "{html}");
+        assert!(html.contains("daemon token stays on the server"), "{html}");
+        assert!(
+            html.contains("sign-in when a password is configured, loopback included"),
+            "{html}"
+        );
+    }
 }
 
 #[test]
@@ -3421,7 +3499,7 @@ fn interactive_review_renders_only_for_escalated_items() {
         Some(&plain),
         None,
     );
-    assert!(!html.contains("data-decide"), "{html}");
+    assert!(!html.contains("data-decide=\""), "{html}");
 
     // An empty or whitespace revision in the binding view
     // renders no form: the submit script drops empty fields,
@@ -3436,7 +3514,7 @@ fn interactive_review_renders_only_for_escalated_items() {
             Some(&blank),
             None,
         );
-        assert!(!html.contains("data-decide"), "{empty:?}: {html}");
+        assert!(!html.contains("data-decide=\""), "{empty:?}: {html}");
     }
 
     // Escalated review record: the three existing kinds only.
@@ -3470,7 +3548,9 @@ fn interactive_review_renders_only_for_escalated_items() {
     assert_decision_form(&html, "/api/review-decide");
     // Two decision sections on one page each carry a scoped,
     // one-binding script; neither script selects every form in
-    // the document and double-binds the other section.
+    // the document and double-binds the other section. Each
+    // page also carries its priority section, so the combined
+    // pages hold four scoped mutation scripts.
     let combined = format!("{updater_page}{html}");
     assert_eq!(
         combined
@@ -3480,9 +3560,9 @@ fn interactive_review_renders_only_for_escalated_items() {
     );
     assert_eq!(
         combined
-            .matches("if (form.dataset.decisionBound) return;")
+            .matches("if (form.dataset.mutationBound) return;")
             .count(),
-        2
+        4
     );
     assert!(
         !combined.contains("document.querySelectorAll(\"form[data-decide]\")"),
@@ -3512,7 +3592,7 @@ fn interactive_review_renders_only_for_escalated_items() {
         None,
         None,
     );
-    assert!(!html.contains("data-decide"), "{html}");
+    assert!(!html.contains("data-decide=\""), "{html}");
     // An empty or whitespace escalation revision renders no
     // form either, for the same reason.
     for empty in ["", "   "] {
@@ -3524,7 +3604,7 @@ fn interactive_review_renders_only_for_escalated_items() {
             None,
             None,
         );
-        assert!(!html.contains("data-decide"), "{empty:?}: {html}");
+        assert!(!html.contains("data-decide=\""), "{empty:?}: {html}");
     }
     snapshot.reviews[0].escalation_revision = None;
     // Non-escalated review record: no decision actions.
@@ -3536,7 +3616,7 @@ fn interactive_review_renders_only_for_escalated_items() {
         None,
         None,
     );
-    assert!(!html.contains("data-decide"), "{html}");
+    assert!(!html.contains("data-decide=\""), "{html}");
 
     // The escalated list labels each item with its time.
     snapshot.reviews[0].status = "escalated".to_string();

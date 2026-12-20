@@ -1282,6 +1282,7 @@ pub fn render_item(
                 );
             }
             out.push_str("</dl>\n");
+            out.push_str(&priority_html(&entry.package, priority, overridden));
             if let Some(view) = entry_view {
                 ocr::View::render_dto(&mut out, &view.ocr);
             }
@@ -1389,6 +1390,7 @@ pub fn render_item(
                 );
             }
             out.push_str("</dl>\n");
+            out.push_str(&priority_html(&record.reference, priority, overridden));
             item_log::render(&mut out, &item, worker_log);
             if let Some(link) =
                 submission_url(&record.reference, &record.instance, &record.instance_url)
@@ -1417,42 +1419,90 @@ pub fn render_item(
     out
 }
 
-/// The auth explanation every decision form carries. The
+/// The auth explanation every mutation form carries. The
 /// daemon token is server-side and never reaches the
 /// browser. With a password configured, sign-in applies to
 /// every peer, loopback included; loopback alone suffices
 /// only when no password is configured.
-fn decision_auth_html() -> &'static str {
-    "<p>Recording a decision needs dashboard sign-in when a password is configured, loopback included; with no password configured, a loopback connection suffices. The daemon token stays on the server and is never entered here.</p>\n"
+fn mutation_auth_html(action: &str) -> String {
+    format!(
+        "<p>{action} needs dashboard sign-in when a password is configured, loopback included; with no password configured, a loopback connection suffices. The daemon token stays on the server and is never entered here.</p>\n"
+    )
 }
 
-/// The submit script shared by both decision forms: POST the
-/// form fields as JSON to the form's endpoint, with the
-/// session CSRF token header when the page carries one. The
-/// form posts (never GETs), and the submit button starts
-/// disabled and is enabled only once this handler is attached
-/// — without the script the form cannot submit at all. A 2xx
-/// is read back: only `recorded: true` reloads; a dry-run
-/// `recorded: false` shows the simulated outcome without
-/// implying anything was persisted. A form whose decision
-/// revision is missing or empty never submits: empty fields
-/// drop out of the serialized body, so posting would record
-/// the decision without its binding. Each section binds only
-/// its own form and marks it bound, so two decision sections
-/// on one page cannot attach duplicate submit handlers.
-const DECISION_SCRIPT: &str = r#"<script>
-var decisionSection = document.currentScript && document.currentScript.closest("section");
-(decisionSection ? decisionSection.querySelectorAll("form[data-decide]") : []).forEach(function (form) {
-  if (form.dataset.decisionBound) return;
-  form.dataset.decisionBound = "true";
+/// The priority form on the item page: the current effective
+/// priority checked, posting `{handle, priority}` to the
+/// same endpoint the `prioritize` CLI records through. The
+/// handle is the package for an updater entry and the
+/// reference for a review record, the two handle shapes the
+/// endpoint stores overrides for.
+fn priority_html(handle: &str, current: Priority, overridden: bool) -> String {
+    let mut out = String::from(
+        "<section aria-labelledby=\"priority-override\"><h2 id=\"priority-override\">Priority</h2>\n",
+    );
+    out.push_str(&format!(
+        "<p>Effective priority: {}{}. Setting one stores an override for <code translate=\"no\">{}</code>.</p>\n",
+        current.as_str(),
+        if overridden { " (override)" } else { "" },
+        escape_html(handle),
+    ));
+    out.push_str("<form method=\"post\" data-priority=\"/api/priority\">\n");
+    out.push_str(&format!(
+        "<input type=\"hidden\" name=\"handle\" value=\"{}\">\n",
+        escape_html(handle)
+    ));
+    out.push_str("<fieldset><legend>Priority</legend>\n");
+    for priority in [Priority::Security, Priority::Hotfix, Priority::Routine] {
+        out.push_str(&format!(
+            "<label><input type=\"radio\" name=\"priority\" value=\"{0}\" required{1}> {0}</label>\n",
+            priority.as_str(),
+            if priority == current { " checked" } else { "" },
+        ));
+    }
+    out.push_str("</fieldset>\n");
+    out.push_str(&mutation_auth_html("Changing the priority"));
+    out.push_str(
+        "<button type=\"submit\" disabled>Set priority</button> <span data-result role=\"status\"></span>\n</form>\n",
+    );
+    out.push_str(MUTATION_SCRIPT);
+    out.push_str("</section>\n");
+    out
+}
+
+/// The submit script shared by the mutation forms (the
+/// decision forms and the priority form): POST the form
+/// fields as JSON to the form's endpoint, with the session
+/// CSRF token header when the page carries one. The form
+/// posts (never GETs), and the submit button starts disabled
+/// and is enabled only once this handler is attached —
+/// without the script the form cannot submit at all. A 2xx
+/// is read back: a decision reloads only on
+/// `recorded: true` (a dry-run `recorded: false` shows the
+/// simulated outcome without implying anything was
+/// persisted), a priority change only when the read-back
+/// `effective` priority is the one submitted and no warning
+/// rides along. A decision form whose revision is missing
+/// or empty never submits: empty fields drop out of the
+/// serialized body, so posting would record the decision
+/// without its binding. Each section binds only its own
+/// form and marks it bound, so the mutation sections on one
+/// page cannot attach duplicate submit handlers.
+const MUTATION_SCRIPT: &str = r#"<script>
+var mutationSection = document.currentScript && document.currentScript.closest("section");
+(mutationSection ? mutationSection.querySelectorAll("form[data-decide], form[data-priority]") : []).forEach(function (form) {
+  if (form.dataset.mutationBound) return;
+  form.dataset.mutationBound = "true";
   form.addEventListener("submit", function (event) {
     event.preventDefault();
     var result = form.querySelector("[data-result]");
     var button = form.querySelector("button[type=submit]");
-    var revisionInput = form.querySelector("[name=decision_revision]");
-    if (!revisionInput || !revisionInput.value.trim()) {
-      result.textContent = "This form carries no decision binding; the decision was not recorded. Reload the page to see the current question.";
-      return;
+    var priority = form.dataset.priority;
+    if (!priority) {
+      var revisionInput = form.querySelector("[name=decision_revision]");
+      if (!revisionInput || !revisionInput.value.trim()) {
+        result.textContent = "This form carries no decision binding; the decision was not recorded. Reload the page to see the current question.";
+        return;
+      }
     }
     var fields = new FormData(form);
     var body = {};
@@ -1460,15 +1510,30 @@ var decisionSection = document.currentScript && document.currentScript.closest("
     var headers = { "Content-Type": "application/json" };
     var csrf = document.querySelector('meta[name="csrf-token"]');
     if (csrf) headers["X-CSRF-Token"] = csrf.content;
-    result.textContent = "Recording…";
+    result.textContent = priority ? "Saving…" : "Recording…";
     button.disabled = true;
     button.setAttribute("aria-busy", "true");
-    fetch(form.dataset.decide, {
+    fetch(priority || form.dataset.decide, {
       method: "POST",
       headers: headers,
       body: JSON.stringify(body)
     }).then(function (response) {
       return response.json().catch(function () { return null; }).then(function (data) {
+        if (priority) {
+          if (response.ok && data && data.effective === body.priority && !data.warning) { window.location.reload(); return; }
+          button.removeAttribute("aria-busy");
+          button.disabled = false;
+          if (response.ok && data && data.warning) {
+            result.textContent = "Priority stored, but the daemon warns: " + data.warning + ". Reload the page to check.";
+            return;
+          }
+          if (response.ok) {
+            result.textContent = "The daemon answered without confirming the priority was stored; reload the page to check.";
+            return;
+          }
+          result.textContent = "Refused (" + response.status + "): the priority was not changed. Reload the page and try again.";
+          return;
+        }
         if (response.ok && data && data.recorded === true) { window.location.reload(); return; }
         button.removeAttribute("aria-busy");
         button.disabled = false;
@@ -1493,7 +1558,9 @@ var decisionSection = document.currentScript && document.currentScript.closest("
     }).catch(function () {
       button.removeAttribute("aria-busy");
       button.disabled = false;
-      result.textContent = "The daemon could not be reached; the decision was not recorded.";
+      result.textContent = priority
+        ? "The daemon could not be reached; the priority was not changed."
+        : "The daemon could not be reached; the decision was not recorded.";
     });
   });
   form.querySelector("button[type=submit]").disabled = false;
@@ -1545,11 +1612,11 @@ fn updater_decision_html(
         out.push_str("</fieldset>\n");
     }
     out.push_str("<label>Decided by <input type=\"text\" name=\"decided_by\" required></label>\n");
-    out.push_str(decision_auth_html());
+    out.push_str(&mutation_auth_html("Recording a decision"));
     out.push_str(
         "<button type=\"submit\" disabled>Record decision</button> <span data-result role=\"status\"></span>\n</form>\n",
     );
-    out.push_str(DECISION_SCRIPT);
+    out.push_str(MUTATION_SCRIPT);
     out.push_str("</section>\n");
     out
 }
@@ -1594,11 +1661,11 @@ fn review_decision_html(record: &freshcrab::review_queue::ReviewRecord) -> Strin
         ));
     }
     out.push_str("</fieldset>\n");
-    out.push_str(decision_auth_html());
+    out.push_str(&mutation_auth_html("Recording a decision"));
     out.push_str(
         "<button type=\"submit\" disabled>Record decision</button> <span data-result role=\"status\"></span>\n</form>\n",
     );
-    out.push_str(DECISION_SCRIPT);
+    out.push_str(MUTATION_SCRIPT);
     out.push_str("</section>\n");
     out
 }
