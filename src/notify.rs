@@ -1083,22 +1083,36 @@ impl NotifyKey {
             hasher.update((bytes.len() as u64).to_le_bytes());
             hasher.update(bytes);
         }
+        // Destructure exhaustively: a new field fails to
+        // compile here until it is hashed, so the digest can
+        // never silently stop covering part of the key.
+        let NotifyKey {
+            event,
+            instance,
+            instance_url,
+            reference,
+            reason,
+            fingerprint,
+            ask,
+            options,
+            url,
+        } = self;
         let mut hasher = Sha256::new();
         field(&mut hasher, b"freshcrab-notify-key-v1");
         for part in [
-            &self.event,
-            &self.instance,
-            &self.instance_url,
-            &self.reference,
-            &self.reason,
-            &self.fingerprint,
-            &self.ask,
-            &self.url,
+            event,
+            instance,
+            instance_url,
+            reference,
+            reason,
+            fingerprint,
+            ask,
+            url,
         ] {
             field(&mut hasher, part.as_bytes());
         }
-        hasher.update((self.options.len() as u64).to_le_bytes());
-        for option in &self.options {
+        hasher.update((options.len() as u64).to_le_bytes());
+        for option in options {
             field(&mut hasher, option.as_bytes());
         }
         hasher.finalize().into()
@@ -1172,11 +1186,10 @@ const RETRY_MAX_DELAY: Duration = Duration::from_secs(60 * 60);
 /// `RETRY_MAX_DELAY`. Flushes run on every save, so without
 /// backoff a failing webhook is hammered per save.
 fn retry_delay(attempts: u32) -> Duration {
+    // The shift cap bounds the multiplier, so the product
+    // cannot overflow.
     let shift = attempts.saturating_sub(1).min(16);
-    RETRY_BASE_DELAY
-        .checked_mul(1u32 << shift)
-        .unwrap_or(RETRY_MAX_DELAY)
-        .min(RETRY_MAX_DELAY)
+    (RETRY_BASE_DELAY * (1u32 << shift)).min(RETRY_MAX_DELAY)
 }
 
 /// The loud drop line for a retry a bound discarded: the
@@ -1676,8 +1689,6 @@ impl Notifier {
                 let first_failed = first_failed.unwrap_or(now);
                 if attempts >= MAX_RETRY_ATTEMPTS {
                     drop_retry(&key, attempts, "retry attempt bound reached");
-                } else if now.duration_since(first_failed) >= MAX_RETRY_AGE {
-                    drop_retry(&key, attempts, "retry age bound reached");
                 } else {
                     failed.push(RetryEvent {
                         event,
@@ -2619,6 +2630,8 @@ pub(crate) mod tests {
         assert_eq!(retry_delay(1), Duration::from_secs(60));
         assert_eq!(retry_delay(2), Duration::from_secs(120));
         assert_eq!(retry_delay(3), Duration::from_secs(240));
+        assert_eq!(retry_delay(6), Duration::from_secs(1920));
+        assert_eq!(retry_delay(7), RETRY_MAX_DELAY);
         assert_eq!(retry_delay(20), RETRY_MAX_DELAY);
         assert_eq!(retry_delay(u32::MAX), RETRY_MAX_DELAY);
     }
@@ -2765,6 +2778,58 @@ pub(crate) mod tests {
         let mut second = review_queue_item(test_item()).dedup_key();
         second.options = vec!["a".to_string(), "b".to_string()];
         assert_ne!(first.digest(), second.digest());
+    }
+
+    #[test]
+    fn notify_key_digest_covers_every_field() {
+        // Every NotifyKey field feeds the digest: changing
+        // any one of them, and only it, changes the digest.
+        // The exhaustive destructure in `digest` makes a new
+        // field a compile error; this pins that each field
+        // actually reaches the hash.
+        let base = NotifyKey {
+            event: "event".to_string(),
+            instance: "instance".to_string(),
+            instance_url: "instance-url".to_string(),
+            reference: "reference".to_string(),
+            reason: "reason".to_string(),
+            fingerprint: "fingerprint".to_string(),
+            ask: "ask".to_string(),
+            options: vec!["option".to_string()],
+            url: "url".to_string(),
+        };
+        assert_eq!(base.digest(), base.clone().digest());
+        let mut variants: Vec<(&str, NotifyKey)> = Vec::new();
+        let mut variant = base.clone();
+        variant.event = "other".to_string();
+        variants.push(("event", variant));
+        let mut variant = base.clone();
+        variant.instance = "other".to_string();
+        variants.push(("instance", variant));
+        let mut variant = base.clone();
+        variant.instance_url = "other".to_string();
+        variants.push(("instance_url", variant));
+        let mut variant = base.clone();
+        variant.reference = "other".to_string();
+        variants.push(("reference", variant));
+        let mut variant = base.clone();
+        variant.reason = "other".to_string();
+        variants.push(("reason", variant));
+        let mut variant = base.clone();
+        variant.fingerprint = "other".to_string();
+        variants.push(("fingerprint", variant));
+        let mut variant = base.clone();
+        variant.ask = "other".to_string();
+        variants.push(("ask", variant));
+        let mut variant = base.clone();
+        variant.options = vec!["other".to_string()];
+        variants.push(("options", variant));
+        let mut variant = base.clone();
+        variant.url = "other".to_string();
+        variants.push(("url", variant));
+        for (field, variant) in variants {
+            assert_ne!(base.digest(), variant.digest(), "{field} not hashed");
+        }
     }
 
     #[test]
