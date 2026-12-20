@@ -3217,6 +3217,8 @@ pub(crate) mod tests {
         ));
         queue.notifier().flush(&live);
         assert!(client.posted().is_empty());
+        // The retry's backoff has elapsed by the abort flush.
+        queue.notifier().make_retries_due();
         // Recorded since: the abort discards this one, so it must
         // never post.
         queue.notifier().notify(&NotifyEvent::blocked_package(

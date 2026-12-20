@@ -13437,6 +13437,8 @@ mod discovery_tests {
         queue.escalate("retry", "retry this", &live).unwrap();
         queue.save_and_flush(&live).unwrap();
         assert!(client.posted().is_empty());
+        // The retry's backoff has elapsed by the recovery flush.
+        notifier.make_retries_due();
         queue.escalate("unrelated", "keep this", &live).unwrap();
         assert_eq!(notifier.pending_len(), 1);
 

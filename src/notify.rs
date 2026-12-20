@@ -56,10 +56,14 @@
 //! canonicalized in the key (lowercased scheme and host, default
 //! port dropped — the `same_api_url` equivalence), so a config
 //! respelling of the same instance does not notify twice. A failed
-//! send is never marked sent: it is re-queued for the next
-//! save-then-flush, so a transient failure is retried in the same
-//! process without a new notify; a later state change re-notifies
-//! across runs.
+//! send is never marked sent: it is re-queued with exponential
+//! backoff, so a transient failure is retried in the same process
+//! without a new notify — bounded by attempt count, age, and queue
+//! size, with a loud drop when a bound is hit, so a dead webhook
+//! neither hammers nor grows memory without limit in the
+//! long-running daemon. The sent/noted dedup sets store key
+//! digests under a FIFO cap for the same reason. A later state
+//! change re-notifies across runs.
 //!
 //! In dry-run, nothing is sent: the would-send is noted through
 //! the run's `DryRun` at flush time, like every other would-do in
@@ -73,8 +77,9 @@ use crate::url::{canonical_url, is_http_base, strip_api_suffix};
 use geectl::auth::same_api_url;
 use geectl::obs::OBS_API_BASE;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// The Discord webhook URL env var. Empty is unset, like
 /// `FRESHCRAB_DRY_RUN`.
@@ -1050,7 +1055,9 @@ fn format_message_for(event: &NotifyEvent, slack: bool) -> String {
 }
 
 /// The dedup key: one notified (event, item). A named struct,
-/// not a tuple, so the sent set stays readable.
+/// not a tuple, so the key stays readable. Queued events store
+/// their key, computed once at record time: dedup checks never
+/// recompute it (the key clones the reason, ask, and options).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct NotifyKey {
     event: String,
@@ -1064,6 +1071,123 @@ struct NotifyKey {
     url: String,
 }
 
+impl NotifyKey {
+    /// The fixed-size digest the sent/noted sets store: the
+    /// full key carries the reason, ask, and options, so an
+    /// unbounded set of keys grows with every distinct event
+    /// for the daemon's whole life. SHA-256 over a
+    /// length-prefixed encoding; only equality matters.
+    fn digest(&self) -> [u8; 32] {
+        use sha2::{Digest as _, Sha256};
+        fn field(hasher: &mut Sha256, bytes: &[u8]) {
+            hasher.update((bytes.len() as u64).to_le_bytes());
+            hasher.update(bytes);
+        }
+        let mut hasher = Sha256::new();
+        field(&mut hasher, b"freshcrab-notify-key-v1");
+        for part in [
+            &self.event,
+            &self.instance,
+            &self.instance_url,
+            &self.reference,
+            &self.reason,
+            &self.fingerprint,
+            &self.ask,
+            &self.url,
+        ] {
+            field(&mut hasher, part.as_bytes());
+        }
+        hasher.update((self.options.len() as u64).to_le_bytes());
+        for option in &self.options {
+            field(&mut hasher, option.as_bytes());
+        }
+        hasher.finalize().into()
+    }
+}
+
+/// How many sent/noted key digests are retained. Past the cap
+/// the oldest digest is forgotten (FIFO): a sweep re-emitting
+/// that exact event notifies again — a duplicate is the safe
+/// side, unbounded growth is not.
+const MAX_DEDUP_KEYS: usize = 4096;
+
+/// A bounded FIFO set of key digests (the sent and noted sets).
+#[derive(Default)]
+struct KeySet {
+    set: HashSet<[u8; 32]>,
+    order: VecDeque<[u8; 32]>,
+}
+
+impl KeySet {
+    fn contains(&self, digest: &[u8; 32]) -> bool {
+        self.set.contains(digest)
+    }
+
+    fn insert(&mut self, digest: [u8; 32]) {
+        if !self.set.insert(digest) {
+            return;
+        }
+        self.order.push_back(digest);
+        while self.order.len() > MAX_DEDUP_KEYS {
+            if let Some(oldest) = self.order.pop_front() {
+                self.set.remove(&oldest);
+            }
+        }
+    }
+}
+
+/// One recorded event with its dedup key, stored together so
+/// dedup and flush never recompute the key.
+struct QueuedEvent {
+    event: NotifyEvent,
+    key: NotifyKey,
+}
+
+/// One failed send awaiting retry: the event, its stored key,
+/// how many sends have failed, when the first failure landed,
+/// and when the next attempt is due.
+struct RetryEvent {
+    event: NotifyEvent,
+    key: NotifyKey,
+    attempts: u32,
+    first_failed: Instant,
+    next_attempt: Instant,
+}
+
+/// Failed sends retained for retry. Past the cap the oldest
+/// retry drops, loudly: a dead webhook must not grow the
+/// queue without limit as new events keep failing.
+const MAX_RETRIES: usize = 256;
+/// Total failed sends before a retry drops, loudly.
+const MAX_RETRY_ATTEMPTS: u32 = 12;
+/// Age bound from the first failure: a day-old notification
+/// is stale, and drops loudly instead of posting late.
+const MAX_RETRY_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+/// First retry delay; each later failure doubles it, capped.
+const RETRY_BASE_DELAY: Duration = Duration::from_secs(60);
+const RETRY_MAX_DELAY: Duration = Duration::from_secs(60 * 60);
+
+/// The delay before the next attempt after `attempts` failed
+/// sends: exponential from `RETRY_BASE_DELAY`, capped at
+/// `RETRY_MAX_DELAY`. Flushes run on every save, so without
+/// backoff a failing webhook is hammered per save.
+fn retry_delay(attempts: u32) -> Duration {
+    let shift = attempts.saturating_sub(1).min(16);
+    RETRY_BASE_DELAY
+        .checked_mul(1u32 << shift)
+        .unwrap_or(RETRY_MAX_DELAY)
+        .min(RETRY_MAX_DELAY)
+}
+
+/// The loud drop line for a retry a bound discarded: the
+/// event kind and reference, never the webhook URL.
+fn drop_retry(key: &NotifyKey, attempts: u32, why: &str) {
+    eprintln!(
+        "warning: dropping {} notification for {} after {attempts} failed attempt(s): {why}",
+        key.event, key.reference
+    );
+}
+
 /// The notification sink: the configured webhook URLs, the HTTP
 /// client, the sent set (dedup by event+item, shared across
 /// clones so every view over one store dedups together), and the
@@ -1074,24 +1198,24 @@ pub struct Notifier {
     discord_url: Option<String>,
     slack_url: Option<String>,
     client: Arc<dyn HttpClient + Send + Sync>,
-    sent: Arc<Mutex<HashSet<NotifyKey>>>,
+    sent: Arc<Mutex<KeySet>>,
     /// Keys noted by a dry-run flush. Separate from `sent` on
     /// purpose: a dry-run note must never suppress a later live
     /// send of the same event — the live `sent` set only ever
     /// records events that were actually posted. Shared across
     /// clones, like `sent`.
-    noted: Arc<Mutex<HashSet<NotifyKey>>>,
+    noted: Arc<Mutex<KeySet>>,
     /// Events recorded by `notify`, sent by `flush` after the
     /// state change they report is saved. Shared across clones,
     /// like `sent`, so every view over one store flushes together.
-    pending: Arc<Mutex<Vec<NotifyEvent>>>,
+    pending: Arc<Mutex<Vec<QueuedEvent>>>,
     /// Failed sends, re-queued by `flush` for the next
     /// save-then-flush. Kept apart from `pending` on purpose: a
     /// later stage's failed save drops the recorded events (see
     /// `discard_pending`), but the retries report state that
     /// already landed, so the drop must not take them with it.
     /// Shared across clones, like `pending`.
-    retries: Arc<Mutex<Vec<NotifyEvent>>>,
+    retries: Arc<Mutex<Vec<RetryEvent>>>,
     /// The web UI base URL for the notification link line.
     /// Shared across clones like `sent`, so a per-cycle
     /// update from the reloaded config reaches every view over one
@@ -1187,8 +1311,8 @@ impl Notifier {
             discord_url: clean_url(std::env::var(DISCORD_WEBHOOK_URL_ENV).ok(), "discord"),
             slack_url: clean_url(std::env::var(SLACK_WEBHOOK_URL_ENV).ok(), "slack"),
             client: Arc::new(UreqClient::new()),
-            sent: Arc::new(Mutex::new(HashSet::new())),
-            noted: Arc::new(Mutex::new(HashSet::new())),
+            sent: Arc::new(Mutex::new(KeySet::default())),
+            noted: Arc::new(Mutex::new(KeySet::default())),
             pending: Arc::new(Mutex::new(Vec::new())),
             retries: Arc::new(Mutex::new(Vec::new())),
             ui_base_url: Arc::new(Mutex::new(None)),
@@ -1214,8 +1338,8 @@ impl Notifier {
             discord_url: None,
             slack_url: None,
             client: Arc::new(UreqClient::new()),
-            sent: Arc::new(Mutex::new(HashSet::new())),
-            noted: Arc::new(Mutex::new(HashSet::new())),
+            sent: Arc::new(Mutex::new(KeySet::default())),
+            noted: Arc::new(Mutex::new(KeySet::default())),
             pending: Arc::new(Mutex::new(Vec::new())),
             retries: Arc::new(Mutex::new(Vec::new())),
             ui_base_url: Arc::new(Mutex::new(None)),
@@ -1233,8 +1357,8 @@ impl Notifier {
             discord_url: clean_url(discord_url, "discord"),
             slack_url: clean_url(slack_url, "slack"),
             client,
-            sent: Arc::new(Mutex::new(HashSet::new())),
-            noted: Arc::new(Mutex::new(HashSet::new())),
+            sent: Arc::new(Mutex::new(KeySet::default())),
+            noted: Arc::new(Mutex::new(KeySet::default())),
             pending: Arc::new(Mutex::new(Vec::new())),
             retries: Arc::new(Mutex::new(Vec::new())),
             ui_base_url: Arc::new(Mutex::new(None)),
@@ -1264,8 +1388,8 @@ impl Notifier {
 
     pub(crate) fn publish_to(self, notifier: &Self) {
         let staged = std::mem::take(&mut *lock_or_recover(&self.pending));
-        for event in staged {
-            notifier.notify(&event);
+        for queued in staged {
+            notifier.notify(&queued.event);
         }
     }
 
@@ -1292,9 +1416,9 @@ impl Notifier {
         let sent = lock_or_recover(&self.sent);
         let mut pending = lock_or_recover(&self.pending);
         let retries = lock_or_recover(&self.retries);
-        if sent.contains(&key)
-            || pending.iter().any(|e| e.dedup_key() == key)
-            || retries.iter().any(|e| e.dedup_key() == key)
+        if sent.contains(&key.digest())
+            || pending.iter().any(|queued| queued.key == key)
+            || retries.iter().any(|retry| retry.key == key)
         {
             return false;
         }
@@ -1309,7 +1433,7 @@ impl Notifier {
         let ui_base_url = lock_or_recover(&self.ui_base_url).clone();
         let mut event = event.clone();
         event.item_mut().ui_url = ui_url_for(ui_base_url.as_deref(), ui_path.as_deref());
-        pending.push(event);
+        pending.push(QueuedEvent { event, key });
         true
     }
 
@@ -1328,9 +1452,9 @@ impl Notifier {
     /// enforce on a notification that was never sent to any
     /// channel.
     pub fn was_told(&self, event: &NotifyEvent, count_noted: bool) -> bool {
-        let key = event.dedup_key();
-        lock_or_recover(&self.sent).contains(&key)
-            || (count_noted && lock_or_recover(&self.noted).contains(&key))
+        let digest = event.dedup_key().digest();
+        lock_or_recover(&self.sent).contains(&digest)
+            || (count_noted && lock_or_recover(&self.noted).contains(&digest))
     }
 
     /// Drop the recorded events without sending them. The caller
@@ -1346,6 +1470,16 @@ impl Notifier {
         pending.clear();
     }
 
+    /// Test-only: make every queued retry due, simulating the
+    /// backoff having elapsed, so abort-path tests can assert
+    /// a landed retry flushes without sleeping through it.
+    #[cfg(test)]
+    pub(crate) fn make_retries_due(&self) {
+        for retry in &mut *lock_or_recover(&self.retries) {
+            retry.next_attempt = retry.first_failed;
+        }
+    }
+
     /// How many events are queued to send. Test-only: lets a test
     /// tell a hold that re-queued an entry from one that passed
     /// it.
@@ -1355,35 +1489,55 @@ impl Notifier {
     }
 
     /// Send every recorded event, in recording order, once per
-    /// (event, item) — retries first, then the newly recorded
-    /// events (in dry-run, only the newly recorded events are
-    /// previewed — the retries stay queued for the next live
-    /// flush). Call after the state change the events report is
-    /// saved: a failed save drops the recorded events (see
-    /// `discard_pending`), so no notification goes out for state
-    /// that did not land, and a later stage's flush cannot send
-    /// them either. A channel with no URL configured is skipped; a
-    /// failed send is a stderr warning, never an error — the
-    /// notification never fails the run — and the event is
-    /// re-queued, apart from the recorded events, for the next
-    /// save-then-flush, so a transient failure is retried without
-    /// a new notify. A failed save before that retry drops the
+    /// (event, item) — due retries first, then the newly
+    /// recorded events (in dry-run, only the newly recorded
+    /// events are previewed — the retries stay queued for the
+    /// next live flush). Call after the state change the events
+    /// report is saved: a failed save drops the recorded events
+    /// (see `discard_pending`), so no notification goes out for
+    /// state that did not land, and a later stage's flush cannot
+    /// send them either. A channel with no URL configured is
+    /// skipped; a failed send is a stderr warning, never an
+    /// error — the notification never fails the run — and the
+    /// event is re-queued, apart from the recorded events, with
+    /// exponential backoff (`retry_delay`), so a transient
+    /// failure is retried without a new notify and a failing
+    /// webhook is not hammered on every save. Retries are
+    /// bounded: `MAX_RETRY_ATTEMPTS` failed sends, `MAX_RETRY_AGE`
+    /// since the first failure, or `MAX_RETRIES` queued each drop
+    /// the retry with a loud warning instead of retaining it
+    /// forever. A failed save before that retry drops the
     /// recorded events but not the retry (see `discard_pending`):
     /// the retry reports state that already landed, so it survives
-    /// for the next save-then-flush. A later state change that
-    /// produces a new event re-notifies. An event is marked sent
-    /// only when every configured channel accepted it: a partial
-    /// failure retries the whole event (and may duplicate the
-    /// channel that accepted it). In dry-run, nothing is sent:
-    /// the would-send is noted through `dry_run` instead, once per
+    /// for the next due flush. A later state change that produces
+    /// a new event re-notifies. An event is marked sent only when
+    /// every configured channel accepted it: a partial failure
+    /// retries the whole event (and may duplicate the channel
+    /// that accepted it). In dry-run, nothing is sent: the
+    /// would-send is noted through `dry_run` instead, once per
     /// configured channel in that channel's rendering, and the
     /// event is marked noted so it is not noted again. A dry-run
     /// preview covers the newly recorded events only: the retries
     /// stay queued for the next live flush — a retry reports state
     /// that already landed, and a preview must not consume it.
     pub fn flush(&self, dry_run: &DryRun) {
+        self.flush_at(dry_run, Instant::now());
+    }
+
+    /// `flush` at a named instant: the retry clock (backoff,
+    /// age) reads `now`, so tests advance time instead of
+    /// sleeping through the backoff.
+    fn flush_at(&self, dry_run: &DryRun, now: Instant) {
         if !self.enabled() {
             return;
+        }
+        // One send attempt: a due retry carries its failure
+        // history, a newly recorded event starts at zero.
+        struct Attempt {
+            event: NotifyEvent,
+            key: NotifyKey,
+            attempts: u32,
+            first_failed: Option<Instant>,
         }
         // Retries first: they report the oldest landed state, and
         // they stay ahead of events recorded since. A dry-run
@@ -1391,22 +1545,48 @@ impl Notifier {
         // already landed, its marker already persisted, so the
         // sweep never re-records it — consuming it in a preview
         // would lose the notification permanently. Only a live
-        // flush drains the retry set.
-        let mut events = Vec::new();
+        // flush drains due retries; one inside its backoff stays
+        // queued, and one past the age bound drops loudly
+        // instead of posting stale.
+        let mut attempts: Vec<Attempt> = Vec::new();
         if !dry_run.enabled() {
             let mut retries = lock_or_recover(&self.retries);
-            events.extend(std::mem::take(&mut *retries));
+            let mut retained = Vec::new();
+            for retry in std::mem::take(&mut *retries) {
+                if now.duration_since(retry.first_failed) >= MAX_RETRY_AGE {
+                    drop_retry(&retry.key, retry.attempts, "retry age bound reached");
+                } else if retry.next_attempt <= now {
+                    attempts.push(Attempt {
+                        event: retry.event,
+                        key: retry.key,
+                        attempts: retry.attempts,
+                        first_failed: Some(retry.first_failed),
+                    });
+                } else {
+                    retained.push(retry);
+                }
+            }
+            *retries = retained;
         }
         {
             let mut pending = lock_or_recover(&self.pending);
-            events.extend(std::mem::take(&mut *pending));
+            attempts.extend(
+                std::mem::take(&mut *pending)
+                    .into_iter()
+                    .map(|queued| Attempt {
+                        event: queued.event,
+                        key: queued.key,
+                        attempts: 0,
+                        first_failed: None,
+                    }),
+            );
         }
-        // Dedup by key, keeping the first occurrence: `notify`
-        // dedups against both sets, so a duplicate here means a
-        // bug — but a double send is user-visible, so the flush
-        // never sends one twice.
+        // Dedup by key digest, keeping the first occurrence:
+        // `notify` dedups against both sets, so a duplicate here
+        // means a bug — but a double send is user-visible, so
+        // the flush never sends one twice.
         let mut seen = HashSet::new();
-        events.retain(|e| seen.insert(e.dedup_key()));
+        attempts.retain(|attempt| seen.insert(attempt.key.digest()));
         // Refresh the UI link line from the current base before
         // sending: the base comes from the reloaded config, and an
         // event recorded before a reload — or a retry carried
@@ -1414,14 +1594,20 @@ impl Notifier {
         // time. Recomputing here makes the sent line follow the
         // current base instead of the stale one.
         let ui_base_url = lock_or_recover(&self.ui_base_url).clone();
-        for event in &mut events {
-            let ui_path = event.item().ui_path.clone();
-            event.item_mut().ui_url = ui_url_for(ui_base_url.as_deref(), ui_path.as_deref());
+        for attempt in &mut attempts {
+            let ui_path = attempt.event.item().ui_path.clone();
+            attempt.event.item_mut().ui_url =
+                ui_url_for(ui_base_url.as_deref(), ui_path.as_deref());
         }
-        let mut failed = Vec::new();
-        for event in &mut events {
-            let key = event.dedup_key();
-            let message = format_message(event);
+        let mut failed: Vec<RetryEvent> = Vec::new();
+        for attempt in attempts {
+            let Attempt {
+                event,
+                key,
+                attempts: prior_attempts,
+                first_failed,
+            } = attempt;
+            let message = format_message(&event);
             if dry_run.enabled() {
                 // Preview per configured channel, in that
                 // channel's rendering: a Slack-only deployment
@@ -1435,7 +1621,7 @@ impl Notifier {
                 // — the notification would be lost. An
                 // already-noted key is not noted twice.
                 let mut noted = lock_or_recover(&self.noted);
-                if noted.contains(&key) {
+                if noted.contains(&key.digest()) {
                     continue;
                 }
                 if self.discord_url.is_some() {
@@ -1444,10 +1630,10 @@ impl Notifier {
                 if self.slack_url.is_some() {
                     dry_run.note(&format!(
                         "would notify (slack): {}",
-                        format_message_slack(event)
+                        format_message_slack(&event)
                     ));
                 }
-                noted.insert(key);
+                noted.insert(key.digest());
                 continue;
             }
             let mut ok = true;
@@ -1474,7 +1660,7 @@ impl Notifier {
                 }
             }
             if let Some(url) = &self.slack_url {
-                let body = serde_json::json!({"text": format_message_slack(event)}).to_string();
+                let body = serde_json::json!({"text": format_message_slack(&event)}).to_string();
                 if let Err(e) = self.client.post_json(url, &body) {
                     eprintln!(
                         "warning: slack notification failed: {}",
@@ -1484,23 +1670,55 @@ impl Notifier {
                 }
             }
             if ok {
-                lock_or_recover(&self.sent).insert(key);
+                lock_or_recover(&self.sent).insert(key.digest());
             } else {
-                failed.push(event.clone());
+                let attempts = prior_attempts + 1;
+                let first_failed = first_failed.unwrap_or(now);
+                if attempts >= MAX_RETRY_ATTEMPTS {
+                    drop_retry(&key, attempts, "retry attempt bound reached");
+                } else if now.duration_since(first_failed) >= MAX_RETRY_AGE {
+                    drop_retry(&key, attempts, "retry age bound reached");
+                } else {
+                    failed.push(RetryEvent {
+                        event,
+                        key,
+                        attempts,
+                        first_failed,
+                        next_attempt: now + retry_delay(attempts),
+                    });
+                }
             }
         }
         if !failed.is_empty() {
-            // A failed send is re-queued for the next
-            // save-then-flush, not dropped: a transient failure
-            // must not silently lose the notification. The failed
-            // events keep their order in the retry set, apart from
-            // the recorded events — a later stage's failed save
-            // drops the recorded events (see `discard_pending`)
-            // but must not drop these retries, which report state
-            // that already landed. A later notify of the same event
-            // dedups against the retry instead of recording it twice.
+            // Failed sends re-queue apart from the recorded
+            // events: a later stage's failed save drops the
+            // recorded events (see `discard_pending`) but must
+            // not drop these retries, which report state that
+            // already landed. A later notify of the same event
+            // dedups against the retry instead of recording it
+            // twice. Past `MAX_RETRIES` the oldest retries drop
+            // loudly, so a dead webhook cannot grow the queue
+            // without limit. Oldest is by `first_failed`, not
+            // queue position: a due retry that fails again
+            // re-queues behind newer retries still in backoff,
+            // so the front is not the oldest. Equal
+            // `first_failed` drops in queue order.
             let mut retries = lock_or_recover(&self.retries);
             retries.extend(failed);
+            while retries.len() > MAX_RETRIES {
+                let oldest_index = retries
+                    .iter()
+                    .enumerate()
+                    .min_by(|(a_index, a), (b_index, b)| {
+                        a.first_failed
+                            .cmp(&b.first_failed)
+                            .then_with(|| a_index.cmp(b_index))
+                    })
+                    .map(|(index, _)| index)
+                    .unwrap_or(0);
+                let oldest = retries.remove(oldest_index);
+                drop_retry(&oldest.key, oldest.attempts, "retry queue bound reached");
+            }
         }
     }
 }
@@ -2062,12 +2280,13 @@ pub(crate) mod tests {
         );
         notifier.set_ui_base_url(Some("https://old.example".to_string()));
         notifier.notify(&review_queue_item(test_item()));
-        notifier.flush(&live());
+        let start = Instant::now();
+        notifier.flush_at(&live(), start);
         // Both sends failed: nothing posted, the event is queued
         // for retry.
         assert!(client.posted().is_empty());
         notifier.set_ui_base_url(Some("https://freshcrab.lab.example".to_string()));
-        notifier.flush(&live());
+        notifier.flush_at(&live(), start + RETRY_BASE_DELAY);
         let posted = client.posted();
         assert_eq!(posted.len(), 2);
         assert!(posted[0].1.contains(
@@ -2359,11 +2578,193 @@ pub(crate) mod tests {
         );
         let event = review_queue_item(test_item());
         notifier.notify(&event);
-        notifier.flush(&live());
+        let start = Instant::now();
+        notifier.flush_at(&live(), start);
         assert_eq!(client.posted().len(), 2);
-        notifier.flush(&live());
-        // Two attempts per channel (one per flush), all failed.
+        notifier.flush_at(&live(), start + RETRY_BASE_DELAY);
+        // Two attempts per channel (one per due flush), all failed.
         assert_eq!(client.posted().len(), 4);
+    }
+
+    #[test]
+    fn notify_failed_send_backs_off_before_retry() {
+        // A failed send is not retried on the very next flush:
+        // flushes happen on every save, so immediate retry
+        // hammers a failing webhook. The retry waits out its
+        // backoff, then posts without a new notify.
+        let client = Arc::new(FlakyHttpClient::new(2));
+        let notifier = Notifier::with_urls(
+            Some("https://discord.example/hook".to_string()),
+            Some("https://slack.example/hook".to_string()),
+            client.clone(),
+        );
+        let event = review_queue_item(test_item());
+        notifier.notify(&event);
+        notifier.flush(&live());
+        assert!(client.posted().is_empty());
+        notifier.flush(&live());
+        assert!(
+            client.posted().is_empty(),
+            "retry inside the backoff window must not post"
+        );
+        notifier.flush_at(
+            &live(),
+            Instant::now() + RETRY_BASE_DELAY + Duration::from_secs(1),
+        );
+        assert_eq!(client.posted().len(), 2, "due retry posts");
+    }
+
+    #[test]
+    fn notify_retry_delay_doubles_to_the_cap() {
+        assert_eq!(retry_delay(1), Duration::from_secs(60));
+        assert_eq!(retry_delay(2), Duration::from_secs(120));
+        assert_eq!(retry_delay(3), Duration::from_secs(240));
+        assert_eq!(retry_delay(20), RETRY_MAX_DELAY);
+        assert_eq!(retry_delay(u32::MAX), RETRY_MAX_DELAY);
+    }
+
+    #[test]
+    fn notify_retry_attempt_bound_drops_loudly() {
+        // A permanently failing webhook: the retry drops after
+        // MAX_RETRY_ATTEMPTS failed sends instead of re-queuing
+        // forever, and later flushes post nothing for it.
+        let client = Arc::new(FakeHttpClient::new());
+        let notifier = Notifier::with_urls(
+            Some("https://discord.example/hook".to_string()),
+            Some("https://slack.example/hook".to_string()),
+            client.clone(),
+        );
+        notifier.notify(&review_queue_item(test_item()));
+        let mut now = Instant::now();
+        for attempt in 1..=MAX_RETRY_ATTEMPTS {
+            notifier.flush_at(&live(), now);
+            now += retry_delay(attempt);
+        }
+        assert_eq!(client.posted().len(), (MAX_RETRY_ATTEMPTS * 2) as usize);
+        assert!(lock_or_recover(&notifier.retries).is_empty());
+        notifier.flush_at(&live(), now + RETRY_MAX_DELAY);
+        assert_eq!(client.posted().len(), (MAX_RETRY_ATTEMPTS * 2) as usize);
+    }
+
+    #[test]
+    fn notify_retry_age_bound_drops_without_posting() {
+        // A retry older than MAX_RETRY_AGE drops at the next
+        // live flush instead of posting a stale notification.
+        let client = Arc::new(FlakyHttpClient::new(2));
+        let notifier = Notifier::with_urls(
+            Some("https://discord.example/hook".to_string()),
+            Some("https://slack.example/hook".to_string()),
+            client.clone(),
+        );
+        notifier.notify(&review_queue_item(test_item()));
+        let start = Instant::now();
+        notifier.flush_at(&live(), start);
+        assert!(client.posted().is_empty());
+        notifier.flush_at(&live(), start + MAX_RETRY_AGE);
+        assert!(client.posted().is_empty(), "stale retry must not post");
+        assert!(lock_or_recover(&notifier.retries).is_empty());
+    }
+
+    #[test]
+    fn notify_retry_queue_bound_drops_oldest() {
+        // More failing events than MAX_RETRIES: the oldest
+        // retries drop (loudly) and the queue stays bounded;
+        // a dropped event can be recorded again, a retained
+        // one still dedups.
+        let client = Arc::new(FakeHttpClient::new());
+        let notifier = Notifier::with_urls(
+            Some("https://discord.example/hook".to_string()),
+            None,
+            client.clone(),
+        );
+        let mut events = Vec::new();
+        for index in 0..MAX_RETRIES + 5 {
+            let mut item = test_item();
+            item.reference = format!("obs:{index}");
+            let event = review_queue_item(item);
+            assert!(notifier.notify(&event));
+            events.push(event);
+        }
+        notifier.flush(&live());
+        assert_eq!(lock_or_recover(&notifier.retries).len(), MAX_RETRIES);
+        assert!(notifier.notify(&events[0]), "oldest retry dropped");
+        assert!(
+            !notifier.notify(&events[MAX_RETRIES + 4]),
+            "newest retained"
+        );
+    }
+
+    #[test]
+    fn notify_retry_queue_bound_drops_oldest_first_failed_not_front() {
+        // Queue position is not age order: a due retry that
+        // fails again re-queues behind newer retries still in
+        // backoff. Past MAX_RETRIES the trim drops the oldest
+        // first_failed, not the front of the queue.
+        let client = Arc::new(FakeHttpClient::new());
+        let notifier = Notifier::with_urls(
+            Some("https://discord.example/hook".to_string()),
+            None,
+            client.clone(),
+        );
+        let event = |reference: &str| {
+            let mut item = test_item();
+            item.reference = reference.to_string();
+            review_queue_item(item)
+        };
+        let start = Instant::now();
+        // The oldest retry fails first.
+        let oldest = event("obs:oldest");
+        assert!(notifier.notify(&oldest));
+        notifier.flush_at(&live(), start);
+        // MAX_RETRIES - 1 newer retries fail while the oldest
+        // is in backoff, filling the queue exactly.
+        let mut newer = Vec::new();
+        for index in 0..MAX_RETRIES - 1 {
+            let event = event(&format!("obs:newer-{index}"));
+            assert!(notifier.notify(&event));
+            newer.push(event);
+        }
+        notifier.flush_at(&live(), start + Duration::from_secs(30));
+        assert_eq!(lock_or_recover(&notifier.retries).len(), MAX_RETRIES);
+        // The oldest comes due and fails again: it re-queues
+        // behind the newer retries, which stay in backoff.
+        notifier.flush_at(&live(), start + Duration::from_secs(60));
+        assert_eq!(lock_or_recover(&notifier.retries).len(), MAX_RETRIES);
+        // One more failure pushes past the cap: the oldest
+        // first_failed drops, the front (a newer retry) stays.
+        let extra = event("obs:extra");
+        assert!(notifier.notify(&extra));
+        notifier.flush_at(&live(), start + Duration::from_secs(61));
+        assert_eq!(lock_or_recover(&notifier.retries).len(), MAX_RETRIES);
+        assert!(
+            notifier.notify(&oldest),
+            "oldest first_failed dropped, not the queue front"
+        );
+        assert!(
+            !notifier.notify(&newer[0]),
+            "newer retry at the queue front retained"
+        );
+    }
+
+    #[test]
+    fn notify_dedup_key_set_is_capped_and_hashed() {
+        // The sent/noted sets store digests under a FIFO cap:
+        // past MAX_DEDUP_KEYS the oldest digest is forgotten.
+        let mut set = KeySet::default();
+        for index in 0..=MAX_DEDUP_KEYS {
+            let mut digest = [0u8; 32];
+            digest[..8].copy_from_slice(&(index as u64).to_le_bytes());
+            set.insert(digest);
+        }
+        assert_eq!(set.order.len(), MAX_DEDUP_KEYS);
+        assert!(!set.contains(&[0u8; 32]), "oldest forgotten");
+        // Field boundaries are unambiguous in the digest: an
+        // option split differently is a different key.
+        let mut first = review_queue_item(test_item()).dedup_key();
+        first.options = vec!["ab".to_string()];
+        let mut second = review_queue_item(test_item()).dedup_key();
+        second.options = vec!["a".to_string(), "b".to_string()];
+        assert_ne!(first.digest(), second.digest());
     }
 
     #[test]
@@ -2379,9 +2780,10 @@ pub(crate) mod tests {
         );
         let event = review_queue_item(test_item());
         notifier.notify(&event);
-        notifier.flush(&live());
+        let start = Instant::now();
+        notifier.flush_at(&live(), start);
         assert_eq!(client.posted().len(), 2);
-        notifier.flush(&live());
+        notifier.flush_at(&live(), start + RETRY_BASE_DELAY);
         assert_eq!(client.posted().len(), 4);
         assert_eq!(
             client
@@ -2562,7 +2964,8 @@ pub(crate) mod tests {
         );
         let event = review_queue_item(test_item());
         notifier.notify(&event);
-        notifier.flush(&live());
+        let start = Instant::now();
+        notifier.flush_at(&live(), start);
         // Both sends failed: nothing posted, the event is queued
         // for retry.
         assert!(client.posted().is_empty());
@@ -2577,9 +2980,9 @@ pub(crate) mod tests {
         assert_eq!(dry_run.plan().len(), 2);
         assert!(dry_run.plan().iter().all(|l| l.contains("obs:124")));
         assert!(!dry_run.plan().iter().any(|l| l.contains("obs:123")));
-        // The retry survived the preview: the next live flush
-        // sends it, and a further flush sends nothing new.
-        notifier.flush(&live());
+        // The retry survived the preview: the next due live
+        // flush sends it, and a further flush sends nothing new.
+        notifier.flush_at(&live(), start + RETRY_BASE_DELAY);
         assert_eq!(client.posted().len(), 2);
         assert!(client.posted()[0].1.contains("obs:123 needs human review"));
         notifier.flush(&live());
@@ -3015,7 +3418,8 @@ pub(crate) mod tests {
         );
         let event = review_queue_item(test_item());
         notifier.notify(&event);
-        notifier.flush(&live());
+        let start = Instant::now();
+        notifier.flush_at(&live(), start);
         // Both sends failed: nothing posted, the event is queued
         // for retry.
         assert!(client.posted().is_empty());
@@ -3027,7 +3431,7 @@ pub(crate) mod tests {
         // A later stage's save fails: the recorded events drop —
         // but the retry survives the drop.
         notifier.discard_pending();
-        notifier.flush(&live());
+        notifier.flush_at(&live(), start + RETRY_BASE_DELAY);
         // The retry posts now that the webhook answers.
         assert_eq!(client.posted().len(), 2);
         assert!(client.posted()[0].1.contains("obs:123 needs human review"));
@@ -3048,10 +3452,11 @@ pub(crate) mod tests {
         );
         let event = review_queue_item(test_item());
         notifier.notify(&event);
-        notifier.flush(&live());
+        let start = Instant::now();
+        notifier.flush_at(&live(), start);
         assert!(client.posted().is_empty());
         notifier.notify(&event);
-        notifier.flush(&live());
+        notifier.flush_at(&live(), start + RETRY_BASE_DELAY);
         assert_eq!(client.posted().len(), 2);
     }
 
