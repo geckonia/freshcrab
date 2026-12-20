@@ -23,14 +23,14 @@ on:
 permissions:
   contents: read
 
-# A newer PR run cancels the superseded run on the same ref.
-# Push and scheduled runs get a per-run group, so they never
-# cancel or queue behind another run.
+# A newer pull request or main-push run cancels the superseded
+# run on the same ref. Scheduled runs get a per-run group, so
+# they never cancel or queue behind another run.
 concurrency:
   group: >-
     ${{ github.workflow }}-${{ github.ref }}-${{
-    github.event_name == 'pull_request' && 'pr' || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && 'shared' || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
 
 jobs:
   changes:
