@@ -40,7 +40,7 @@
 //!   rollover never splices two different dumps.
 
 use crate::collectors::Candidate;
-use crate::collectors::repology_limiter::utc_today;
+use crate::collectors::repology_limiter::utc_date_string;
 use crate::http::{HttpClient, HttpError};
 use crate::version::rpmvercmp;
 use fs2::FileExt;
@@ -61,6 +61,59 @@ const DUMP_META_FILE: &str = "repology-dump.json";
 /// the shared download across threads and processes.
 const DUMP_LOCK_FILE: &str = "repology-dump.lock";
 
+/// The dump generation date for `now`: the UTC date four hours
+/// ago. The dump rolls over at 04:00 UTC, so before 04:00 the
+/// served dump is yesterday's generation — stamping it with the
+/// calendar date would mark yesterday's dump fresh for the
+/// whole of today, and a cache seeded before 04:00 would never
+/// be served.
+fn dump_generation_date(now: std::time::SystemTime) -> String {
+    let shifted = now
+        .checked_sub(std::time::Duration::from_secs(4 * 60 * 60))
+        .unwrap_or(now);
+    utc_date_string(shifted)
+}
+
+/// The current dump generation date (see `dump_generation_date`).
+pub(crate) fn dump_generation_date_now() -> String {
+    dump_generation_date(std::time::SystemTime::now())
+}
+
+/// The most bytes one dump line may carry. A `packages` COPY
+/// row is a few hundred bytes; a line past this cap has no
+/// newline where the format promises one, and reading it whole
+/// would hold the stream in memory without bound.
+const MAX_DUMP_LINE_BYTES: usize = 1024 * 1024;
+
+/// The most compressed bytes one dump download may carry: the
+/// dump is ~2.6 GB, so this is headroom, not a target. A body
+/// past it is not the dump and must not fill the disk.
+const MAX_DUMP_DOWNLOAD_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+
+/// The most decompressed bytes drained after the packages
+/// block: the restored dump is >10 GB, so this bounds a corrupt
+/// tail without refusing a real one.
+const MAX_DUMP_TAIL_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+
+/// Copy at most `limit` bytes; a source carrying more fails
+/// closed instead of copying without bound. One byte past the
+/// limit is read to prove the excess, never the whole source.
+fn copy_bounded<R: std::io::Read, W: std::io::Write>(
+    reader: &mut R,
+    writer: &mut W,
+    limit: u64,
+) -> Result<u64, HttpError> {
+    use std::io::Read as _;
+    let copied = std::io::copy(&mut reader.take(limit + 1), writer)
+        .map_err(|e| HttpError::Other(format!("repology dump read failed: {e}")))?;
+    if copied > limit {
+        return Err(HttpError::Other(format!(
+            "repology dump exceeds the {limit}-byte bound"
+        )));
+    }
+    Ok(copied)
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct DumpMeta {
     date: String,
@@ -79,8 +132,27 @@ struct PartMeta {
     identity: String,
 }
 
+/// The most bytes a dump meta sidecar may carry: the files are
+/// a date, a size, or an identity string, so anything larger is
+/// not a meta file and reads as absent instead of loading
+/// without bound.
+const MAX_META_BYTES: u64 = 64 * 1024;
+
+fn read_bounded_string(path: &Path) -> Option<String> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path).ok()?;
+    let mut body = String::new();
+    file.take(MAX_META_BYTES + 1)
+        .read_to_string(&mut body)
+        .ok()?;
+    if body.len() as u64 > MAX_META_BYTES {
+        return None;
+    }
+    Some(body)
+}
+
 fn read_part_meta(path: &Path) -> Option<String> {
-    let body = std::fs::read_to_string(path).ok()?;
+    let body = read_bounded_string(path)?;
     let meta: PartMeta = serde_json::from_str(&body).ok()?;
     Some(meta.identity)
 }
@@ -267,16 +339,19 @@ fn parse_copy_row(line: &str, cols: &Columns) -> Result<Option<Row>, HttpError> 
     else {
         return Ok(None);
     };
-    let Some(shadow) = field(cols.shadow).and_then(|v| match v.as_str() {
+    let Some(shadow) = field(cols.shadow).and_then(|v| match v.trim() {
         "t" => Some(true),
         "f" => Some(false),
         _ => None,
     }) else {
         return Ok(None);
     };
+    // Repo and effname trim like version, as on the API path:
+    // a padded repo is the same source as its unpadded form,
+    // and a padded effname aggregates with its project.
     Ok(Some(Row {
-        repo,
-        effname,
+        repo: repo.trim().to_string(),
+        effname: effname.trim().to_string(),
         version: version.trim().to_string(),
         versionclass,
         shadow,
@@ -359,9 +434,18 @@ fn scan_dump<R: std::io::BufRead>(mut read: R) -> Result<HashMap<String, Candida
     let mut line = String::new();
     loop {
         line.clear();
-        let read_bytes = read
-            .read_line(&mut line)
-            .map_err(|e| HttpError::Other(format!("repology dump read failed: {e}")))?;
+        // Bounded: a line past the cap fails the scan instead
+        // of growing in memory until the stream ends.
+        let read_bytes = std::io::BufRead::read_line(
+            &mut std::io::Read::take(&mut read, MAX_DUMP_LINE_BYTES as u64 + 1),
+            &mut line,
+        )
+        .map_err(|e| HttpError::Other(format!("repology dump read failed: {e}")))?;
+        if line.len() > MAX_DUMP_LINE_BYTES {
+            return Err(HttpError::Other(format!(
+                "repology dump line exceeds the {MAX_DUMP_LINE_BYTES}-byte bound"
+            )));
+        }
         if read_bytes == 0 {
             break;
         }
@@ -410,8 +494,7 @@ fn scan_dump<R: std::io::BufRead>(mut read: R) -> Result<HashMap<String, Candida
     // Consume the decoder to EOF before publishing: the scan stops
     // at the terminator, so a corrupt zstd tail after it would
     // otherwise never be decoded and a partial table accepted.
-    std::io::copy(&mut read, &mut std::io::sink())
-        .map_err(|e| HttpError::Other(format!("repology dump read failed: {e}")))?;
+    copy_bounded(&mut read, &mut std::io::sink(), MAX_DUMP_TAIL_BYTES)?;
     Ok(aggs
         .into_iter()
         .filter_map(|(effname, agg)| agg.candidate().map(|c| (effname, c)))
@@ -428,7 +511,7 @@ fn scan_file(path: &Path) -> Result<HashMap<String, Candidate>, HttpError> {
 }
 
 fn read_meta(path: &Path) -> Option<DumpMeta> {
-    let body = std::fs::read_to_string(path).ok()?;
+    let body = read_bounded_string(path)?;
     serde_json::from_str(&body).ok()
 }
 
@@ -505,14 +588,15 @@ fn invalidate_dump_with_hook(dir: &Path, scanned: DumpIdentity, on_invalidate: &
     let _ = std::fs::remove_file(dir.join(DUMP_META_FILE));
 }
 
-/// The cached dump for today, when the meta date matches and the
+/// The cached dump for the generation, when the meta date
+/// matches and the
 /// file size matches the recorded size. No lock is taken here: a
 /// hit means the file is complete (the meta is written after the
 /// rename), so serving it needs no synchronization; the caller
 /// rechecks under the lock when a download may happen.
-fn fresh_dump(dir: &Path, today: &str) -> Option<(PathBuf, String)> {
+fn fresh_dump(dir: &Path, generation: &str) -> Option<(PathBuf, String)> {
     let meta = read_meta(&dir.join(DUMP_META_FILE))?;
-    if meta.date != today {
+    if meta.date != generation {
         return None;
     }
     let len = std::fs::metadata(dir.join(DUMP_FILE))
@@ -614,16 +698,16 @@ impl<'a> RepologyDump<'a> {
         &self,
         on_invalidate: &mut dyn FnMut(),
     ) -> Result<Arc<HashMap<String, Candidate>>, HttpError> {
-        let today = utc_today();
+        let generation = dump_generation_date_now();
         {
             let cache = self.cache.lock().unwrap();
             if let Some((date, map)) = cache.map.as_ref()
-                && *date == today
+                && *date == generation
             {
                 return Ok(map.clone());
             }
         }
-        let (path, date) = self.ensure_dump(&today)?;
+        let (path, date) = self.ensure_dump(&generation)?;
         // The identity of the file about to be scanned. The scan
         // runs after `ensure_dump` releases the publication lock,
         // so by the time it fails another reader may already have
@@ -685,7 +769,8 @@ impl<'a> RepologyDump<'a> {
         Ok(map)
     }
 
-    /// Return the dump file for today, downloading it when the
+    /// Return the dump file for the generation, downloading
+    /// it when the
     /// cached copy is missing, stale, or the wrong size. A fresh
     /// cached dump is served without taking the lock; anything
     /// else takes an exclusive flock on a lock file beside the
@@ -697,7 +782,7 @@ impl<'a> RepologyDump<'a> {
     /// failure invalidates under the lock again (see
     /// `invalidate_dump_with_hook`), so a stale reader can never delete a
     /// replacement published after its scan.
-    fn ensure_dump(&self, today: &str) -> Result<(PathBuf, String), HttpError> {
+    fn ensure_dump(&self, generation: &str) -> Result<(PathBuf, String), HttpError> {
         let Some(dir) = &self.state_dir else {
             return Err(HttpError::Other(
                 "repology dump fallback has no state directory".to_string(),
@@ -708,16 +793,16 @@ impl<'a> RepologyDump<'a> {
         // created there. Anything else takes the lock and rechecks
         // under it, so two concurrent cold lookups still share one
         // download.
-        if let Some(fresh) = fresh_dump(dir, today) {
+        if let Some(fresh) = fresh_dump(dir, generation) {
             return Ok(fresh);
         }
         let _lock = lock_dump(dir)?;
-        if let Some(fresh) = fresh_dump(dir, today) {
+        if let Some(fresh) = fresh_dump(dir, generation) {
             return Ok(fresh);
         }
         let meta_path = dir.join(DUMP_META_FILE);
         let file_path = dir.join(DUMP_FILE);
-        self.download(&file_path, &meta_path, today)
+        self.download(&file_path, &meta_path, generation)
     }
 
     /// Download the dump, resuming a partial `.part` file when the
@@ -730,12 +815,12 @@ impl<'a> RepologyDump<'a> {
     /// resuming yesterday's prefix into today's dump splices two
     /// different dumps. The meta records the download date and
     /// the verified size, so a stale or truncated file is never
-    /// mistaken for today's dump.
+    /// mistaken for the current generation.
     fn download(
         &self,
         file_path: &Path,
         meta_path: &Path,
-        today: &str,
+        generation: &str,
     ) -> Result<(PathBuf, String), HttpError> {
         let url = format!("{DUMP_BASE_URL}/{DUMP_LATEST_FILE}");
         let part_path = file_path
@@ -788,8 +873,24 @@ impl<'a> RepologyDump<'a> {
             .map_err(|e| HttpError::Other(format!("repology dump part open failed: {e}")))?;
             let mut writer = std::io::BufWriter::with_capacity(128 * 1024, &mut file);
             let mut reader = std::io::BufReader::with_capacity(128 * 1024, reader);
-            let copied = std::io::copy(&mut reader, &mut writer)
-                .map_err(|e| HttpError::Other(format!("repology dump download failed: {e}")))?;
+            // Bounded by the served total when known, and by
+            // the download cap when not: a body past either is
+            // not the dump and must not fill the disk.
+            let limit = total
+                .map(|total| total.saturating_sub(offset))
+                .unwrap_or_else(|| MAX_DUMP_DOWNLOAD_BYTES.saturating_sub(offset));
+            let copied = match copy_bounded(&mut reader, &mut writer, limit) {
+                Ok(copied) => copied,
+                Err(error) => {
+                    // An oversized body never resumes: drop the
+                    // partial file and its identity.
+                    drop(writer);
+                    drop(file);
+                    let _ = std::fs::remove_file(&part_path);
+                    let _ = remove_part_meta(&part_meta_path);
+                    return Err(error);
+                }
+            };
             writer
                 .flush()
                 .map_err(|e| HttpError::Other(format!("repology dump part flush failed: {e}")))?;
@@ -811,14 +912,14 @@ impl<'a> RepologyDump<'a> {
             .map_err(|e| HttpError::Other(format!("repology dump rename failed: {e}")))?;
         let _ = remove_part_meta(&part_meta_path);
         let meta = DumpMeta {
-            date: today.to_string(),
+            date: generation.to_string(),
             size: final_size,
         };
         let body = serde_json::to_string(&meta)
             .map_err(|e| HttpError::Other(format!("repology dump meta encode failed: {e}")))?;
         crate::atomic::atomic_write_private(meta_path, &body)
             .map_err(|e| HttpError::Other(format!("repology dump meta write failed: {e}")))?;
-        Ok((file_path.to_path_buf(), today.to_string()))
+        Ok((file_path.to_path_buf(), generation.to_string()))
     }
 }
 
@@ -882,6 +983,76 @@ mod tests {
         // All-shadow project: no candidate. Empty version: no candidate.
         assert!(!map.contains_key("shadowed"));
         assert!(!map.contains_key("badver"));
+    }
+
+    #[test]
+    fn scan_trims_repo_and_effname() {
+        // The dump path normalizes like the API path: padded
+        // repo/effname fields aggregate with their unpadded
+        // forms, so one repo cannot self-confirm by padding.
+        let padded = ROW_TMUX_DEBIAN
+            .replace("debian\t", " debian \t")
+            .replace("\ttmux\t3.8a", "\t tmux \t3.8a");
+        // Padded debian plus unpadded fedora at the same
+        // version: two repos for one project, multi-source —
+        // only when the padded effname aggregates with `tmux`.
+        let sql = [HEADER, &padded, ROW_TMUX_FEDORA, "\\."].join("\n");
+        let map = scan_dump(std::io::Cursor::new(sql)).unwrap();
+        let tmux = map.get("tmux").unwrap();
+        assert_eq!(tmux.version, "3.8a");
+        assert!(tmux.multi_source);
+        // The same repo padded and unpadded is one source.
+        let sql = [HEADER, &padded, ROW_TMUX_DEBIAN, "\\."].join("\n");
+        let map = scan_dump(std::io::Cursor::new(sql)).unwrap();
+        assert!(!map.get("tmux").unwrap().multi_source);
+    }
+
+    #[test]
+    fn scan_rejects_an_oversized_line() {
+        // A line with no newline must not grow without bound:
+        // the scan fails closed past the line cap instead of
+        // holding the whole stream in memory.
+        let sql = format!("{HEADER}\n{}\n\\.\n", "x".repeat(2 * 1024 * 1024));
+        let err = scan_dump(std::io::Cursor::new(sql)).unwrap_err();
+        assert!(err.to_string().contains("exceeds"), "{err}");
+    }
+
+    #[test]
+    fn dump_generation_date_rolls_at_0400_utc() {
+        // The dump rolls over at 04:00 UTC, so the generation
+        // date is the UTC date four hours ago: before 04:00 the
+        // served dump is yesterday's generation.
+        let at = |rfc3339: &str| {
+            std::time::UNIX_EPOCH
+                + std::time::Duration::from_secs(
+                    crate::version::parse_rfc3339_to_epoch(rfc3339).unwrap() as u64,
+                )
+        };
+        assert_eq!(
+            dump_generation_date(at("2026-12-20T03:59:59Z")),
+            "2026-12-19"
+        );
+        assert_eq!(
+            dump_generation_date(at("2026-12-20T04:00:00Z")),
+            "2026-12-20"
+        );
+        assert_eq!(
+            dump_generation_date(at("2027-01-01T00:30:00Z")),
+            "2026-12-31"
+        );
+    }
+
+    #[test]
+    fn bounded_copy_refuses_past_the_limit() {
+        let mut out: Vec<u8> = Vec::new();
+        let err = copy_bounded(&mut std::io::Cursor::new(vec![b'x'; 10]), &mut out, 4).unwrap_err();
+        assert!(err.to_string().contains("exceeds"), "{err}");
+        assert!(out.len() <= 5);
+        let mut out: Vec<u8> = Vec::new();
+        assert_eq!(
+            copy_bounded(&mut std::io::Cursor::new(vec![b'x'; 4]), &mut out, 4).unwrap(),
+            4
+        );
     }
 
     #[test]
@@ -952,7 +1123,7 @@ mod tests {
         let body = compress(&truncated);
         std::fs::write(dir.path().join(DUMP_FILE), &body).unwrap();
         let meta = serde_json::json!({
-            "date": utc_today(),
+            "date": dump_generation_date_now(),
             "size": body.len(),
         });
         std::fs::write(
@@ -1012,7 +1183,7 @@ mod tests {
         let garbage = vec![0x7fu8; 64];
         std::fs::write(dir.path().join(DUMP_FILE), &garbage).unwrap();
         let meta = serde_json::json!({
-            "date": utc_today(),
+            "date": dump_generation_date_now(),
             "size": garbage.len(),
         });
         std::fs::write(
@@ -1042,7 +1213,7 @@ mod tests {
         let body = compress("nothing here\n");
         std::fs::write(dir.path().join(DUMP_FILE), &body).unwrap();
         let meta = serde_json::json!({
-            "date": utc_today(),
+            "date": dump_generation_date_now(),
             "size": body.len(),
         });
         std::fs::write(
@@ -1073,7 +1244,7 @@ mod tests {
         let body = compress(sql);
         std::fs::write(dir.path().join(DUMP_FILE), &body).unwrap();
         let meta = serde_json::json!({
-            "date": utc_today(),
+            "date": dump_generation_date_now(),
             "size": body.len(),
         });
         std::fs::write(
@@ -1108,7 +1279,7 @@ mod tests {
         let body = compress(sql);
         std::fs::write(dir.path().join(DUMP_FILE), &body).unwrap();
         let meta = serde_json::json!({
-            "date": utc_today(),
+            "date": dump_generation_date_now(),
             "size": body.len(),
         });
         std::fs::write(
@@ -1129,7 +1300,7 @@ mod tests {
         std::fs::write(&tmp, &replacement).unwrap();
         std::fs::rename(&tmp, dir.path().join(DUMP_FILE)).unwrap();
         let meta = serde_json::json!({
-            "date": utc_today(),
+            "date": dump_generation_date_now(),
             "size": replacement.len(),
         });
         std::fs::write(
@@ -1272,7 +1443,7 @@ mod tests {
         let compressed = compress(&fixture_sql());
         std::fs::write(dir.path().join(DUMP_FILE), &compressed).unwrap();
         let meta = serde_json::json!({
-            "date": utc_today(),
+            "date": dump_generation_date_now(),
             "size": compressed.len(),
         });
         std::fs::write(
@@ -1467,7 +1638,7 @@ mod tests {
         let garbage = vec![0x7fu8; 64];
         std::fs::write(dir.path().join(DUMP_FILE), &garbage).unwrap();
         let meta = serde_json::json!({
-            "date": utc_today(),
+            "date": dump_generation_date_now(),
             "size": garbage.len(),
         });
         std::fs::write(
@@ -1512,7 +1683,7 @@ mod tests {
             std::fs::write(&tmp, &replacement).unwrap();
             std::fs::rename(&tmp, path.join(DUMP_FILE)).unwrap();
             let meta = serde_json::json!({
-                "date": utc_today(),
+                "date": dump_generation_date_now(),
                 "size": replacement.len(),
             });
             std::fs::write(
@@ -1530,7 +1701,7 @@ mod tests {
             let meta: DumpMeta =
                 serde_json::from_str(&std::fs::read_to_string(path.join(DUMP_META_FILE)).unwrap())
                     .unwrap();
-            assert_eq!(meta.date, utc_today());
+            assert_eq!(meta.date, dump_generation_date_now());
             assert_eq!(meta.size, replacement.len() as u64);
             let dump = RepologyDump::new(&http, Some(path.clone()));
             assert_eq!(dump.lookup("tmux").unwrap().unwrap().version, "3.8a");

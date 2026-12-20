@@ -85,15 +85,19 @@ struct RepologyPackage {
 pub fn parse_repology_response(body: &str) -> Result<Option<Candidate>, HttpError> {
     let mut packages: Vec<RepologyPackage> = serde_json::from_str(body)
         .map_err(|e| HttpError::Other(format!("invalid Repology response: {e}")))?;
-    // Versions are normalized once, here, at parse: rpmvercmp
+    // Fields are normalized once, here, at parse: rpmvercmp
     // does not ignore trailing separators, so a padded version
     // would fail equality against the trimmed best and drop a
-    // distinct repo. Normalizing at every compare instead kept
-    // producing a new untrimmed compare each round; a version
+    // distinct repo, a padded status would miss `newest`, and
+    // the same repo padded and unpadded would count as two
+    // sources. Normalizing at every compare instead kept
+    // producing a new untrimmed compare each round; a field
     // entering the collector is normalized once, and every
     // compare below reads the normalized value.
     for package in &mut packages {
+        package.repo = package.repo.trim().to_string();
         package.version = package.version.trim().to_string();
+        package.status = package.status.trim().to_string();
     }
     if packages.is_empty() {
         return Ok(None);
@@ -437,6 +441,27 @@ mod tests {
     }
 
     #[test]
+    fn padded_repo_and_status_are_trimmed_at_parse() {
+        // Repo and status normalize like version: a padded
+        // status still counts, and the same repo padded and
+        // unpadded is one source, not a consensus.
+        let body = r#"[
+            {"repo": " fedora_41 ", "version": "2.0", "status": " newest "},
+            {"repo": "fedora_41", "version": "2.0", "status": "newest"}
+        ]"#;
+        let candidate = parse_repology_response(body).unwrap().unwrap();
+        assert_eq!(candidate.version, "2.0");
+        assert!(!candidate.multi_source);
+        // A whitespace-only repo is no source, like a null repo.
+        let body = r#"[
+            {"repo": "fedora_41", "version": "2.0", "status": "newest"},
+            {"repo": " ", "version": "2.0", "status": "newest"}
+        ]"#;
+        let candidate = parse_repology_response(body).unwrap().unwrap();
+        assert!(!candidate.multi_source);
+    }
+
+    #[test]
     fn two_newest_repos_at_different_versions_do_not_confirm() {
         // Two `newest` entries, but only one repo at the max version:
         // still a single source for the max.
@@ -581,14 +606,14 @@ mod tests {
     fn rate_limited_api_falls_back_to_dump() {
         // Seed today's dump so no download is needed: the API
         // answer is irrelevant once it 429s.
-        use crate::collectors::repology_limiter::utc_today;
+        use crate::collectors::repology_dump::dump_generation_date_now;
         use crate::http::FakeHttpClient;
         let dir = crate::test_support::test_tempdir().unwrap();
         let sql = "COPY public.packages (repo, family, subrepo, name, effname, version, origversion, versionclass, maintainers, category, comment, homepage, licenses, downloads, flags, shadow, verfixed, flavors, extrafields) FROM stdin;\ndebian\ttmux\t\\N\ttmux\ttmux\t3.8a\t3.8a\t1\t{}\t\\N\t\\N\t\\N\t{}\t{}\t0\tf\tf\t{}\t{}\nfedora\ttmux\t\\N\ttmux\ttmux\t3.8a\t3.8a\t1\t{}\t\\N\t\\N\t\\N\t{}\t{}\t0\tf\tf\t{}\t{}\n\\.\n";
         let compressed = zstd::stream::encode_all(sql.as_bytes(), 3).unwrap();
         std::fs::write(dir.path().join("repology-dump.sql.zst"), &compressed).unwrap();
         let meta = serde_json::json!({
-            "date": utc_today(),
+            "date": dump_generation_date_now(),
             "size": compressed.len(),
         });
         std::fs::write(
@@ -621,14 +646,14 @@ mod tests {
         // live 2026-12-16 from two hosts): the API path is dead
         // until the client name is unblocked, so a 403 must answer
         // from the seeded dump, not fail the package.
-        use crate::collectors::repology_limiter::utc_today;
+        use crate::collectors::repology_dump::dump_generation_date_now;
         use crate::http::FakeHttpClient;
         let dir = crate::test_support::test_tempdir().unwrap();
         let sql = "COPY public.packages (repo, family, subrepo, name, effname, version, origversion, versionclass, maintainers, category, comment, homepage, licenses, downloads, flags, shadow, verfixed, flavors, extrafields) FROM stdin;\ndebian\ttmux\t\\N\ttmux\ttmux\t3.8a\t3.8a\t1\t{}\t\\N\t\\N\t\\N\t{}\t{}\t0\tf\tf\t{}\t{}\nfedora\ttmux\t\\N\ttmux\ttmux\t3.8a\t3.8a\t1\t{}\t\\N\t\\N\t\\N\t{}\t{}\t0\tf\tf\t{}\t{}\n\\.\n";
         let compressed = zstd::stream::encode_all(sql.as_bytes(), 3).unwrap();
         std::fs::write(dir.path().join("repology-dump.sql.zst"), &compressed).unwrap();
         let meta = serde_json::json!({
-            "date": utc_today(),
+            "date": dump_generation_date_now(),
             "size": compressed.len(),
         });
         std::fs::write(
@@ -663,14 +688,14 @@ mod tests {
         // "unknown project" on a dump miss. The seeded dump holds
         // tmux on purpose: a fallback would answer 3.8a, so the
         // error below proves the dump is never consulted.
-        use crate::collectors::repology_limiter::utc_today;
+        use crate::collectors::repology_dump::dump_generation_date_now;
         use crate::http::FakeHttpClient;
         let dir = crate::test_support::test_tempdir().unwrap();
         let sql = "COPY public.packages (repo, family, subrepo, name, effname, version, origversion, versionclass, maintainers, category, comment, homepage, licenses, downloads, flags, shadow, verfixed, flavors, extrafields) FROM stdin;\ndebian\ttmux\t\\N\ttmux\ttmux\t3.8a\t3.8a\t1\t{}\t\\N\t\\N\t\\N\t{}\t{}\t0\tf\tf\t{}\t{}\nfedora\ttmux\t\\N\ttmux\ttmux\t3.8a\t3.8a\t1\t{}\t\\N\t\\N\t\\N\t{}\t{}\t0\tf\tf\t{}\t{}\n\\.\n";
         let compressed = zstd::stream::encode_all(sql.as_bytes(), 3).unwrap();
         std::fs::write(dir.path().join("repology-dump.sql.zst"), &compressed).unwrap();
         let meta = serde_json::json!({
-            "date": utc_today(),
+            "date": dump_generation_date_now(),
             "size": compressed.len(),
         });
         std::fs::write(
