@@ -34,7 +34,7 @@ use crate::http::{HttpClient, HttpError};
 use crate::sources::{
     ForgeDescription, ForgeKind, ForgeSource, ItemKind, MAX_POLL_PAGES, POLL_LIMIT, PageShares,
     PollLedger, PollPage, PollScope, RowDedup, SourceError, SourceHealth, SourceItem, env_token,
-    parse_failure_description, redmine_handle,
+    parse_failure_description, redmine_handle, row_admission,
 };
 use serde::Deserialize;
 
@@ -341,8 +341,10 @@ impl ForgeSource for RedmineSource<'_> {
                     // an empty target still blocks the sweep.
                     // Mirrors the Bugzilla poll's unkeyable-row
                     // handling.
-                    if ledger.drop_unkeyable(issue.id == 0 || issue.project.name.trim().is_empty())
-                    {
+                    if !ledger.admit(row_admission(
+                        issue.id > 0 && !issue.project.name.trim().is_empty(),
+                        Some(true),
+                    )) {
                         continue;
                     }
                     // A repeat within the leg reports truncated,

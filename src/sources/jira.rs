@@ -41,7 +41,7 @@ use crate::http::{HttpClient, HttpError};
 use crate::sources::{
     ForgeDescription, ForgeKind, ForgeSource, ItemKind, MAX_POLL_PAGES, POLL_LIMIT, PollLedger,
     PollPage, PollScope, RowDedup, RowVerdict, SourceError, SourceHealth, SourceItem, env_token,
-    jira_handle, parse_failure_description,
+    jira_handle, parse_failure_description, row_admission,
 };
 use serde::Deserialize;
 
@@ -486,6 +486,19 @@ impl ForgeSource for JiraSource<'_> {
                 if !scope.admits(&fields.project.key) {
                     continue;
                 }
+                // Project backstop: the JQL asks for the
+                // configured projects, but the answer is not
+                // trusted — an issue from another project is
+                // filtered even under the broad poll scope,
+                // like the assignee and status backstops below.
+                // The match is exact: configured keys are
+                // validated uppercase project keys.
+                if !ledger.admit(row_admission(
+                    true,
+                    Some(self.projects.iter().any(|p| p == &fields.project.key)),
+                )) {
+                    continue;
+                }
                 // Assignee-only: only issues assigned to
                 // a configured accountId enter the queue.
                 // Unassigned issues carry a null `assignee` and
@@ -665,6 +678,28 @@ mod tests {
             body["nextPageToken"] = serde_json::Value::String(token.to_string());
         }
         body.to_string()
+    }
+
+    #[test]
+    fn poll_admission_drops_issue_outside_configured_projects() {
+        // The JQL asks for the configured projects, but the
+        // answer is not trusted: an issue from another project
+        // is filtered even under the broad poll scope, like the
+        // assignee and status backstops.
+        let body = page(
+            vec![
+                issue("FACTORY-1", "Open", "new", Some(account()), "FACTORY"),
+                issue("OTHER-2", "Open", "new", Some(account()), "OTHER"),
+            ],
+            true,
+            None,
+        );
+        let http = FakeHttpClient::new().with(&expected_url(None, POLL_LIMIT), &body);
+        let source = configured_source(&http);
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].target, "FACTORY");
+        assert!(!page.truncated);
     }
 
     #[test]
@@ -994,13 +1029,12 @@ mod tests {
 
     #[test]
     fn poll_admits_only_the_projects_the_scope_names() {
-        // The poll scope is the single client-side project check:
-        // with the Jira scope naming FACTORY, an issue from an
-        // unlisted project drops at the scope — and with the broad
-        // default it enters, because no second project list is
-        // kept on the source. The daemon always passes the Jira
-        // scope (`scope_for_forge`), the JQL is the server-side
-        // selection, and the ingest gate is authoritative.
+        // Two client-side project checks: the poll scope the
+        // daemon passes, and the configured-project admission
+        // backstop on the source. An issue from an unlisted
+        // project drops at either — the broad default scope
+        // does not admit it, because the JQL selection is not
+        // trusted.
         let body = page(
             vec![
                 issue("FACTORY-1", "Open", "new", Some(account()), "FACTORY"),
@@ -1021,7 +1055,8 @@ mod tests {
         let http = FakeHttpClient::new().with(&expected_url(None, POLL_LIMIT), &body);
         let source = configured_source(&http);
         let page = source.poll(&PollScope::default()).unwrap();
-        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].handle, "jira:jira:FACTORY-1");
     }
 
     #[test]
