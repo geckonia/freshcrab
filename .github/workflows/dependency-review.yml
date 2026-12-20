@@ -28,7 +28,7 @@ jobs:
       # job before the review runs if the two have drifted apart.
       - name: Check the licence allowlist mirrors deny.toml
         run: python3 scripts/check-license-allowlist.py
-      - uses: geckonia/shared-ci-actions/dependency-review@e2db4ab61373c63756fc66fa072197470f514301 # v2.0.0
+      - uses: geckonia/shared-ci-actions/dependency-review@09736a5e5acd371cd7ddfba9cbc782ed0a0cc13d # v3.0.0
         with:
           fail-on-severity: high
           comment-summary-in-pr: on-failure

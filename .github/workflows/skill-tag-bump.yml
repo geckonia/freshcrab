@@ -43,7 +43,7 @@ jobs:
           # .git/config where a third-party action could read it.
           persist-credentials: false
           fetch-depth: 0
-      - uses: geckonia/shared-ci-actions/pin-bump@e2db4ab61373c63756fc66fa072197470f514301 # v2.0.0
+      - uses: geckonia/shared-ci-actions/pin-bump@09736a5e5acd371cd7ddfba9cbc782ed0a0cc13d # v3.0.0
         with:
           token: ${{ secrets.SKILL_TAG_BUMP_PAT }}
           token-name: SKILL_TAG_BUMP_PAT
