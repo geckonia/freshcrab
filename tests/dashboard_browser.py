@@ -85,6 +85,7 @@ def check_update_form(browser, fixtures, width):
         suffix = ". Refresh for results." if code < 400 else ""
         expect(page.locator("#check-status")).to_have_text(f"#42 · {message}{suffix}")
         expect(button).to_be_enabled()
+        assert button.get_attribute("aria-busy") is None
     expect(package).to_be_focused()
     body = {
         "package": "curl",

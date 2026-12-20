@@ -244,6 +244,16 @@ fn daemon_down_without_cache_serves_unreachable_page() {
     let body = String::from_utf8_lossy(&response.body);
     assert!(body.contains("http://127.0.0.1:1"), "got: {body}");
     assert!(body.contains("unreachable"), "got: {body}");
+    // Themed like every other page, theme-color pair included.
+    assert!(
+        body.contains(freshcrab::api::theme::THEME_CSS),
+        "got: {body}"
+    );
+    assert!(
+        body.contains(&freshcrab::api::theme::theme_color_meta()),
+        "got: {body}"
+    );
+    assert_eq!(body.matches("theme-color").count(), 2);
 }
 
 #[test]
@@ -333,6 +343,8 @@ fn html_renders_from_state_and_stale_cache_after_daemon_dies() {
     let body = String::from_utf8_lossy(&response.body).into_owned();
     assert!(body.contains("freshcrab"), "got: {body}");
     assert!(body.contains("action=\"/api/update-check\""));
+    assert!(body.contains("button.setAttribute('aria-busy', 'true')"));
+    assert!(body.contains("button.removeAttribute('aria-busy')"));
     assert!(body.contains("value=\"obs/https/api.opensuse.org\""));
     assert!(body.contains("#42 <strong>curl</strong> · Pending"));
     handle.join().unwrap();
