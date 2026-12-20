@@ -593,7 +593,9 @@ fn valid_retry_after(value: &str) -> bool {
 
 /// The header half of the 403 rate-limit signal, over
 /// `(name, value)` pairs in arrival order (the first
-/// occurrence of each name decides, like `HeaderMap::get`):
+/// occurrence of each name decides, like `HeaderMap::get`; a
+/// `None` value is a non-UTF8 occurrence, which still decides
+/// and simply carries no signal):
 /// an exhausted `X-RateLimit-Remaining: 0`, or a valid
 /// `Retry-After` corroborated by the rate-limit header family
 /// (a numeric `X-RateLimit-Remaining`, quota remaining or
@@ -601,9 +603,9 @@ fn valid_retry_after(value: &str) -> bool {
 /// never suffices: WAFs and maintenance pages send it on
 /// plain 403s for every forge, and reading it as a throttle
 /// would downgrade a loud forbidden to a quiet skip.
-fn rate_limit_header_signal<'a>(headers: impl Iterator<Item = (&'a str, &'a str)>) -> bool {
-    let mut retry_after: Option<&str> = None;
-    let mut remaining: Option<&str> = None;
+fn rate_limit_header_signal<'a>(headers: impl Iterator<Item = (&'a str, Option<&'a str>)>) -> bool {
+    let mut retry_after: Option<Option<&str>> = None;
+    let mut remaining: Option<Option<&str>> = None;
     for (name, value) in headers {
         if retry_after.is_none() && name.eq_ignore_ascii_case("retry-after") {
             retry_after = Some(value);
@@ -611,8 +613,11 @@ fn rate_limit_header_signal<'a>(headers: impl Iterator<Item = (&'a str, &'a str)
             remaining = Some(value);
         }
     }
-    let remaining = remaining.and_then(|value| value.trim().parse::<u64>().ok());
-    remaining == Some(0) || (remaining.is_some() && retry_after.is_some_and(valid_retry_after))
+    let remaining = remaining
+        .flatten()
+        .and_then(|value| value.trim().parse::<u64>().ok());
+    remaining == Some(0)
+        || (remaining.is_some() && retry_after.flatten().is_some_and(valid_retry_after))
 }
 
 /// The body half of the signal: the error's own top-level
@@ -630,7 +635,7 @@ fn rate_limit_body_signal(body: &str) -> bool {
 /// maps a 403 as an auth failure, so the rule must not leak
 /// there.
 fn credentialed_403_is_rate_limited<'a>(
-    headers: impl Iterator<Item = (&'a str, &'a str)>,
+    headers: impl Iterator<Item = (&'a str, Option<&'a str>)>,
     body: &str,
 ) -> bool {
     rate_limit_header_signal(headers) || rate_limit_body_signal(body)
@@ -647,10 +652,14 @@ fn credentialed_403_is_rate_limited<'a>(
 /// body must not read as a throttle, so only a confirmed
 /// throttle stops enrichment globally.
 fn response_is_rate_limited(resp: &mut ureq::http::Response<ureq::Body>) -> bool {
+    // No filter_map: a non-UTF8 first occurrence must still
+    // decide (see `rate_limit_header_signal`), so it reaches
+    // the signal as a `None` value instead of being dropped
+    // for a valid duplicate behind it.
     let header_signal = rate_limit_header_signal(
         resp.headers()
             .iter()
-            .filter_map(|(name, value)| value.to_str().ok().map(|value| (name.as_str(), value))),
+            .map(|(name, value)| (name.as_str(), value.to_str().ok())),
     );
     if header_signal {
         return true;
@@ -1449,9 +1458,13 @@ impl FakeHttpClient {
     }
 
     /// Add a canned response with an explicit status for a GET to `url`.
+    /// Re-canning a URL replaces the whole canned answer, headers
+    /// included: stale response headers from an earlier can must
+    /// not leak into the new one.
     pub fn with_status(mut self, url: &str, status: u16, body: &str) -> Self {
         self.responses
             .insert(url.to_string(), (status, body.to_string()));
+        self.response_headers.remove(url);
         self
     }
 
@@ -1460,20 +1473,23 @@ impl FakeHttpClient {
     /// on a credentialed call, exactly as production maps it;
     /// a bare `Retry-After` stays forbidden.
     pub fn with_status_headers(
-        mut self,
+        self,
         url: &str,
         status: u16,
         headers: &[(&str, &str)],
         body: &str,
     ) -> Self {
-        self.response_headers.insert(
+        // Status first: `with_status` clears stale headers, so
+        // the new headers land after it.
+        let mut this = self.with_status(url, status, body);
+        this.response_headers.insert(
             url.to_string(),
             headers
                 .iter()
                 .map(|(name, value)| (name.to_string(), value.to_string()))
                 .collect(),
         );
-        self.with_status(url, status, body)
+        this
     }
 
     /// Add a canned byte response for `get_stream` to `url`: the
@@ -1660,29 +1676,33 @@ impl FakeHttpClient {
     }
 
     /// Add a canned response with an explicit status for a POST to `url`.
+    /// Re-canning clears stale POST response headers, like
+    /// `with_status` for GETs.
     pub fn with_post_status(mut self, url: &str, status: u16, body: &str) -> Self {
         self.post_responses
             .insert(url.to_string(), (status, body.to_string()));
+        self.post_response_headers.remove(url);
         self
     }
 
     /// Add a canned POST response with response headers, like
     /// `with_status_headers` for the POST path.
     pub fn with_post_status_headers(
-        mut self,
+        self,
         url: &str,
         status: u16,
         headers: &[(&str, &str)],
         body: &str,
     ) -> Self {
-        self.post_response_headers.insert(
+        let mut this = self.with_post_status(url, status, body);
+        this.post_response_headers.insert(
             url.to_string(),
             headers
                 .iter()
                 .map(|(name, value)| (name.to_string(), value.to_string()))
                 .collect(),
         );
-        self.with_post_status(url, status, body)
+        this
     }
 
     /// Add a canned response for a PUT to `url`.
@@ -1929,7 +1949,7 @@ fn canned(
                 && credentialed_403_is_rate_limited(
                     canned_headers
                         .iter()
-                        .map(|(name, value)| (name.as_str(), value.as_str())),
+                        .map(|(name, value)| (name.as_str(), Some(value.as_str()))),
                     body,
                 )
             {
@@ -4658,6 +4678,86 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.is_rate_limited(), "{err:?}");
+    }
+
+    #[test]
+    fn non_utf8_first_duplicate_header_decides_the_rate_limit_signal() {
+        // First occurrence decides, like HeaderMap::get: a
+        // non-UTF8 first X-RateLimit-Remaining is still the
+        // occurrence that decides, so a valid duplicate behind
+        // it must not manufacture a throttle signal. Same for a
+        // non-UTF8 first Retry-After corroborated by a numeric
+        // remaining.
+        let response = |headers: &[(&str, &[u8])]| {
+            let mut builder = ureq::http::Response::builder().status(403);
+            for (name, value) in headers {
+                builder =
+                    builder.header(*name, ureq::http::HeaderValue::from_bytes(value).unwrap());
+            }
+            builder
+                .body(ureq::Body::builder().data(r#"{"message":"Forbidden"}"#))
+                .unwrap()
+        };
+        let mut resp = response(&[
+            ("x-ratelimit-remaining", b"\xff"),
+            ("x-ratelimit-remaining", b"0"),
+        ]);
+        assert!(!response_is_rate_limited(&mut resp));
+        let mut resp = response(&[
+            ("retry-after", b"\xff"),
+            ("retry-after", b"60"),
+            ("x-ratelimit-remaining", b"5"),
+        ]);
+        assert!(!response_is_rate_limited(&mut resp));
+        // A valid first occurrence still signals, duplicate or not.
+        let mut resp = response(&[
+            ("x-ratelimit-remaining", b"0"),
+            ("x-ratelimit-remaining", b"\xff"),
+        ]);
+        assert!(response_is_rate_limited(&mut resp));
+    }
+
+    #[test]
+    fn fake_recanning_a_url_clears_stale_response_headers() {
+        // Re-canning a URL replaces the whole canned answer:
+        // headers from the earlier can must not leak into the
+        // new one, or a test that re-cans a plain 403 still
+        // reads the old throttle signal.
+        let http = FakeHttpClient::new()
+            .with_status_headers(
+                "https://example.invalid/get",
+                403,
+                &[("Retry-After", "60"), ("X-RateLimit-Remaining", "5")],
+                r#"{"message":"Forbidden"}"#,
+            )
+            .with_status(
+                "https://example.invalid/get",
+                403,
+                r#"{"message":"Forbidden"}"#,
+            )
+            .with_post_status_headers(
+                "https://example.invalid/post",
+                403,
+                &[("Retry-After", "60"), ("X-RateLimit-Remaining", "5")],
+                r#"{"message":"Forbidden"}"#,
+            )
+            .with_post_status(
+                "https://example.invalid/post",
+                403,
+                r#"{"message":"Forbidden"}"#,
+            );
+        let err = http
+            .get_bearer("https://example.invalid/get", "token")
+            .unwrap_err();
+        assert!(err.is_forbidden(), "{err:?}");
+        let err = HttpClient::post(
+            &http,
+            "https://example.invalid/post",
+            "{}",
+            Some(("u", &crate::test_support::fake_password())),
+        )
+        .unwrap_err();
+        assert!(err.is_forbidden(), "{err:?}");
     }
 
     #[test]
