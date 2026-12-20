@@ -1,0 +1,13 @@
+# TLS reverse proxy for the dashboard (caddy profile).
+# FRESHCRAB_DOMAIN comes from .env; Caddy obtains and renews the
+# certificate automatically. The UI password sign-in still applies
+# behind the proxy — TLS protects the password and session cookie
+# in transit, it does not replace authentication.
+{$FRESHCRAB_DOMAIN} {
+	reverse_proxy freshcrab-ui:8080 {
+		# Overwrite, never append: the UI sets the session
+		# cookie's Secure flag from X-Forwarded-Proto, so a
+		# client-supplied value must not survive the proxy.
+		header_up X-Forwarded-Proto https
+	}
+}

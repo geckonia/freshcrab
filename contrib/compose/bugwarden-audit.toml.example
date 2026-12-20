@@ -1,0 +1,9 @@
+# Copy to bugwarden-audit.toml for the bugwarden profile.
+# Operator-only JSONL audit stream: guard verdicts, rule names
+# and withheld bug ids. It is at least as sensitive as the bugs
+# it describes; the volume stays operator-only.
+path = "/var/log/bugwarden/audit.jsonl"
+fsync = false
+rotate_max_bytes = 67108864
+rotate_keep = 8
+suppressed_ids = true
