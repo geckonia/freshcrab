@@ -77,19 +77,22 @@ pub fn is_newer(candidate: &str, current: &str) -> bool {
 }
 
 /// The `Version:` field of one spec line, when the line sets it.
-/// A trailing comment is not part of the version: the value is the
-/// first whitespace token after the tag. This is the one reader both
-/// the Factory path and the review-queue bump classifier use, so
-/// both read comments the same way: `Version: 1.1 # comment` reads
-/// as `1.1`, never as newer than `Version: 1.1` through rpmvercmp.
-/// A value that names the `version` macro (`%{version}` /
-/// `%version`) is returned as-is: it is not a version on its own,
-/// and callers that need a concrete version resolve it through
-/// `spec_version_macro_value` (or treat it as unavailable — see
-/// `is_version_macro_reference`).
+/// The tag matches ASCII-casefolded. A trailing comment is not
+/// part of the version: the value is the first whitespace token
+/// after the tag. This is the one reader both the Factory path
+/// and the review-queue bump classifier use, so both read
+/// comments the same way: `Version: 1.1 # comment` reads as
+/// `1.1`, never as newer than `Version: 1.1` through rpmvercmp.
+/// A macro value (`%{major}.%{minor}`) is returned as written:
+/// it is not a version on its own, and callers that need a
+/// concrete version expand it through `parse_spec_version`.
 pub fn spec_version_line(line: &str) -> Option<String> {
     let trimmed = line.trim_start();
-    let rest = trimmed.strip_prefix("Version:")?;
+    // `to_ascii_lowercase` preserves byte length, so offsets in
+    // the lowercased line are offsets in the original.
+    let lower = trimmed.to_ascii_lowercase();
+    lower.strip_prefix("version:")?;
+    let rest = &trimmed["version:".len()..];
     let version = rest.split('#').next().unwrap_or(rest).trim();
     let version = version.split_whitespace().next().unwrap_or("");
     if version.is_empty() {
@@ -99,22 +102,23 @@ pub fn spec_version_line(line: &str) -> Option<String> {
 }
 
 /// True for a version value that names the `version` macro
-/// (`%{version}` / `%version`) instead of stating a version.
+/// (`%{version}` / `%version`, either case) instead of stating
+/// a version.
 pub fn is_version_macro_reference(value: &str) -> bool {
-    value == "%{version}" || value == "%version"
+    value.eq_ignore_ascii_case("%{version}") || value.eq_ignore_ascii_case("%version")
 }
 
-/// The text after the macro name of a `%define` / `%global` line
-/// whose macro name is exactly `version`, or None when the line is
-/// not such a definition. The keyword and the name match
-/// ASCII-casefolded (spec macros are ASCII); the keyword needs a
-/// following space (`%defineversion` is a macro invocation, not a
-/// definition), and a name that merely mentions "version"
-/// (`%define foo_version 1`) does not match.
-fn version_macro_definition_rest(line: &str) -> Option<&str> {
+/// One `%define` / `%global` line: `(name, value)`, the value
+/// `None` when the definition carries none, or `None` when the
+/// line is not a definition. The keyword matches
+/// ASCII-casefolded and needs a following space
+/// (`%defineversion` is a macro invocation, not a definition);
+/// the name is one word and the value is the rest of the line
+/// with a trailing comment stripped. This is the one macro
+/// definition reader: the `Version:` expansion below and the
+/// Source0 resolution both read definitions through it.
+fn spec_macro_definition_parts(line: &str) -> Option<(String, Option<String>)> {
     let trimmed = line.trim_start();
-    // `to_ascii_lowercase` preserves byte length, so offsets in the
-    // lowercased line are offsets in the original.
     let lower = trimmed.to_ascii_lowercase();
     let after_keyword = lower
         .strip_prefix("%define")
@@ -122,33 +126,192 @@ fn version_macro_definition_rest(line: &str) -> Option<&str> {
     if !after_keyword.is_empty() && !after_keyword.starts_with(char::is_whitespace) {
         return None;
     }
-    let after_keyword = after_keyword.trim_start();
-    if after_keyword.split_whitespace().next() != Some("version") {
-        return None;
-    }
-    let name_start = trimmed.len() - after_keyword.len();
-    Some(&trimmed[name_start + "version".len()..])
+    // Offsets in the lowercased line are offsets in the original.
+    let after_keyword = &trimmed[trimmed.len() - after_keyword.len()..];
+    let mut parts = after_keyword.split_whitespace();
+    let name = parts.next()?;
+    let rest = after_keyword.trim_start();
+    let rest = rest[name.len()..].trim_start();
+    let value = rest.split('#').next().unwrap_or("").trim();
+    let value = if value.is_empty() {
+        None
+    } else {
+        Some(value.to_string())
+    };
+    Some((name.to_string(), value))
+}
+
+/// One `%define` / `%global` line with a value: `(name, value)`,
+/// or None when the line is not a definition or carries no value.
+pub(crate) fn spec_macro_definition(line: &str) -> Option<(String, String)> {
+    let (name, value) = spec_macro_definition_parts(line)?;
+    Some((name, value?))
 }
 
 /// True for a `%define` / `%global` whose macro name is exactly
-/// `version` — whether or not it carries a value.
+/// `version` (either case) — whether or not it carries a value.
 pub fn is_spec_version_macro(line: &str) -> bool {
-    version_macro_definition_rest(line).is_some()
+    spec_macro_definition_parts(line).is_some_and(|(name, _)| name.eq_ignore_ascii_case("version"))
 }
 
 /// The value of a `%define` / `%global version` definition: the
 /// first whitespace token after the macro name, with a trailing
 /// comment stripped — the same shape as `spec_version_line`.
-/// None when the line does not define the `version` macro, or when
-/// it defines it with no value.
+/// None when the line does not define the `version` macro, or
+/// when it defines it with no value.
 pub fn spec_version_macro_value(line: &str) -> Option<String> {
-    let rest = version_macro_definition_rest(line)?;
-    let value = rest.split('#').next().unwrap_or(rest).trim();
-    let value = value.split_whitespace().next().unwrap_or("");
-    if value.is_empty() {
+    let (name, value) = spec_macro_definition_parts(line)?;
+    if !name.eq_ignore_ascii_case("version") {
         return None;
     }
-    Some(value.to_string())
+    let value = value?;
+    value.split_whitespace().next().map(str::to_string)
+}
+
+/// Expand the spec's own `%define` / `%global` macros in
+/// `value`: `%{name}` and `%name` from the definitions, an
+/// unknown `%{name}` left literal, `%{?name}` empty when
+/// undefined. A definition recorded as `None` (the Source0
+/// reader's ambiguous duplicate) or one rpm evaluates
+/// (`%(...)`, `%{lua`) leaves the use literal. `%%` is the
+/// escape for a literal `%`: it is copied through the passes
+/// untouched and collapsed only after the last one, so it is
+/// never re-expanded — not even when another macro in the same
+/// value expands. With `preserve_version`, `%{version}` is
+/// left as written: the Source0 reader reads the tag scheme
+/// from it, while the `Version:` reader expands it like any
+/// other macro.
+pub(crate) fn expand_spec_macros(
+    value: &str,
+    defs: &std::collections::HashMap<String, Option<String>>,
+    preserve_version: bool,
+) -> String {
+    // Byte-wise: the output is built from slices of the (valid UTF-8)
+    // input and definition values, so it stays valid UTF-8 without
+    // ever decoding a character.
+    let mut value = value.to_string();
+    for _ in 0..5 {
+        let mut out: Vec<u8> = Vec::with_capacity(value.len());
+        let bytes = value.as_bytes();
+        let mut i = 0;
+        let mut changed = false;
+        while i < bytes.len() {
+            if bytes[i] == b'%' && i + 1 < bytes.len() && bytes[i + 1] == b'%' {
+                // `%%` is the escape for a literal `%`: copy both
+                // bytes and never re-expand them — the collapsed
+                // `%` is restored after the loop, so a `%{name}`
+                // the collapse produces (or one another macro's
+                // expansion in the same pass sits next to) stays
+                // literal.
+                out.extend_from_slice(b"%%");
+                i += 2;
+            } else if bytes[i] == b'%' && i + 1 < bytes.len() {
+                // `%{?name}`, `%{name}`, or `%name`.
+                let (name, conditional, end) = if bytes[i + 1] == b'{' {
+                    let Some(close) = value[i + 2..].find('}') else {
+                        out.push(b'%');
+                        i += 1;
+                        continue;
+                    };
+                    let inner = &value[i + 2..i + 2 + close];
+                    let (conditional, name) = match inner.strip_prefix('?') {
+                        Some(rest) => (true, rest),
+                        None => (false, inner),
+                    };
+                    (name.to_string(), conditional, i + 2 + close + 1)
+                } else {
+                    let rest = &value[i + 1..];
+                    let len = rest
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .map(char::len_utf8)
+                        .sum::<usize>();
+                    if len == 0 {
+                        out.push(b'%');
+                        i += 1;
+                        continue;
+                    }
+                    (rest[..len].to_string(), false, i + 1 + len)
+                };
+                if preserve_version && name == "version" {
+                    out.extend_from_slice(&value.as_bytes()[i..end]);
+                    i = end;
+                    continue;
+                }
+                match defs.get(&name) {
+                    Some(Some(def)) if !def.contains("%(") && !def.contains("%{lua") => {
+                        out.extend_from_slice(def.as_bytes());
+                        changed = true;
+                    }
+                    Some(None) => {
+                        // Defined twice with different text: leave
+                        // the use literal.
+                        out.extend_from_slice(&value.as_bytes()[i..end]);
+                    }
+                    None if conditional => {
+                        changed = true;
+                    }
+                    None => {
+                        out.extend_from_slice(&value.as_bytes()[i..end]);
+                    }
+                    _ => {
+                        out.extend_from_slice(&value.as_bytes()[i..end]);
+                    }
+                }
+                i = end;
+            } else {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+        let expanded = String::from_utf8(out)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+        if !changed || expanded == value {
+            value = expanded;
+            break;
+        }
+        value = expanded;
+    }
+    // The `%%` escapes survive the passes untouched; collapse them
+    // to literal `%` only now that no further expansion runs.
+    value.replace("%%", "%")
+}
+
+/// Extract the Version field from a spec file, macro-expanded.
+/// Returns None if absent or unresolvable. The tag matches
+/// ASCII-casefolded through `spec_version_line`; the value
+/// expands through the spec's own `%define` / `%global`
+/// definitions (the shared `expand_spec_macros` machinery the
+/// Source0 reader uses), so a composite `Version:
+/// %{major}.%{minor}` reads as the version it names. The last
+/// definition of a macro wins, as in RPM. A value still
+/// carrying a `%` after expansion — an undefined macro, a
+/// cycle, a macro rpm evaluates — is no version: it yields
+/// None, never the literal through rpmvercmp.
+pub fn parse_spec_version(spec_text: &str) -> Option<String> {
+    // Definitions may sit anywhere in the file, so they are
+    // collected before the `Version:` tag is read.
+    let mut defs: std::collections::HashMap<String, Option<String>> =
+        std::collections::HashMap::new();
+    let mut raw: Option<String> = None;
+    for line in spec_text.lines() {
+        if let Some((name, value)) = spec_macro_definition(line) {
+            // The `version` macro also answers to its canonical
+            // lowercase name, whichever case defined it.
+            if name.eq_ignore_ascii_case("version") {
+                defs.insert("version".to_string(), Some(value.clone()));
+            }
+            defs.insert(name, Some(value));
+        }
+        if raw.is_none() {
+            raw = spec_version_line(line);
+        }
+    }
+    let expanded = expand_spec_macros(&raw?, &defs, false);
+    if expanded.is_empty() || expanded.contains('%') || expanded.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some(expanded)
 }
 
 /// Parse an RFC 3339 timestamp (`2021-03-04T05:06:07Z`, with an

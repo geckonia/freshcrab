@@ -16,35 +16,11 @@ use geectl::obs::ObsClient;
 /// the API base.
 pub const FACTORY_PROJECT: &str = "openSUSE:Factory";
 
-/// Extract the Version field from a spec file. Returns None if absent.
-/// The field is read through `crate::version::spec_version_line` —
-/// the one `Version:` reader, shared with the review-queue bump
-/// classifier — so a trailing comment is never part of the version.
-/// A `Version:` tag that names the `version` macro resolves against
-/// the spec's own `%define` / `%global version`: the tag names the
-/// macro, the define carries the value. An unresolvable reference
-/// yields None (the version is unavailable), never the literal
-/// `%{version}` — a literal macro reference compares as garbage
-/// through rpmvercmp.
-pub fn parse_spec_version(spec_text: &str) -> Option<String> {
-    // The define may sit anywhere in the file, so it is collected
-    // before the `Version:` tag is read.
-    let macro_version = spec_text
-        .lines()
-        .find_map(crate::version::spec_version_macro_value);
-    for line in spec_text.lines() {
-        let Some(version) = crate::version::spec_version_line(line) else {
-            continue;
-        };
-        if crate::version::is_version_macro_reference(&version) {
-            // A value that is itself a macro reference is still not
-            // a version.
-            return macro_version.filter(|v| !v.starts_with('%'));
-        }
-        return Some(version);
-    }
-    None
-}
+/// Extract the Version field from a spec file, macro-expanded:
+/// the shared reader in `crate::version`, so the Factory path,
+/// the review-queue bump classifier, and the Source0 macro
+/// expansion all read one spec grammar.
+pub use crate::version::parse_spec_version;
 
 #[derive(Clone, Copy)]
 pub struct FactoryClient<'a> {
@@ -146,6 +122,60 @@ mod tests {
     fn version_macro_defined_after_tag() {
         let spec = "Name: foo\nVersion: %{version}\n%define version 1.3\n";
         assert_eq!(parse_spec_version(spec), Some("1.3".to_string()));
+    }
+
+    #[test]
+    fn version_macro_composite_expands() {
+        let spec = "%define major 1\n%global minor 2\nName: foo\nVersion: %{major}.%{minor}\n";
+        assert_eq!(parse_spec_version(spec), Some("1.2".to_string()));
+        let spec = "%define major 1\n%define minor 2\nVersion: %major.%minor\n";
+        assert_eq!(parse_spec_version(spec), Some("1.2".to_string()));
+        // A define after the tag still resolves, and a version
+        // macro defined through another macro expands in passes.
+        let spec = "Version: %{version}\n%define version %{major}.0\n%define major 3\n";
+        assert_eq!(parse_spec_version(spec), Some("3.0".to_string()));
+    }
+
+    #[test]
+    fn version_last_define_wins() {
+        let spec = "%define major 1\n%define major 2\nVersion: %{major}.0\n";
+        assert_eq!(parse_spec_version(spec), Some("2.0".to_string()));
+        let spec = "%define version 1.0\n%global version 2.0\nVersion: %{version}\n";
+        assert_eq!(parse_spec_version(spec), Some("2.0".to_string()));
+    }
+
+    #[test]
+    fn version_tag_casefolds() {
+        assert_eq!(
+            parse_spec_version("VERSION: 1.2\n"),
+            Some("1.2".to_string())
+        );
+        assert_eq!(
+            parse_spec_version("version: 1.2\n"),
+            Some("1.2".to_string())
+        );
+    }
+
+    #[test]
+    fn version_leftover_macro_is_none() {
+        // An undefined macro in the value is not a version: the
+        // literal must never reach rpmvercmp.
+        assert_eq!(parse_spec_version("Version: 1.0%{dist}\n"), None);
+        assert_eq!(
+            parse_spec_version("%define major 1\nVersion: %{major}.%{minor}\n"),
+            None
+        );
+        assert_eq!(parse_spec_version("Version: 1.0%\n"), None);
+        // A conditional macro expands to empty when undefined and
+        // to its value when defined.
+        assert_eq!(
+            parse_spec_version("Version: 1.0%{?dist}\n"),
+            Some("1.0".to_string())
+        );
+        assert_eq!(
+            parse_spec_version("%define dist .fc\nVersion: 1.0%{?dist}\n"),
+            Some("1.0.fc".to_string())
+        );
     }
 
     #[test]
