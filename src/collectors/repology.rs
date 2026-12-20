@@ -442,9 +442,19 @@ mod tests {
 
     #[test]
     fn padded_repo_and_status_are_trimmed_at_parse() {
-        // Repo and status normalize like version: a padded
-        // status still counts, and the same repo padded and
-        // unpadded is one source, not a consensus.
+        // A padded newest status counts on its own: the only
+        // other row is a distinct repo, so no unpadded row
+        // for the same repo masks a missing status trim —
+        // without it this reads as a single source.
+        let body = r#"[
+            {"repo": "fedora_41", "version": "2.0", "status": " newest "},
+            {"repo": "debian_12", "version": "2.0", "status": "newest"}
+        ]"#;
+        let candidate = parse_repology_response(body).unwrap().unwrap();
+        assert_eq!(candidate.version, "2.0");
+        assert!(candidate.multi_source);
+        // Repo normalizes like status: the same repo padded
+        // and unpadded is one source, not a consensus.
         let body = r#"[
             {"repo": " fedora_41 ", "version": "2.0", "status": " newest "},
             {"repo": "fedora_41", "version": "2.0", "status": "newest"}
