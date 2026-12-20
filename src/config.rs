@@ -598,8 +598,9 @@ pub struct Config {
     /// one per submission — see `Worker::resolve_branch_project`).
     /// Empty (the default) means "derive it from the acting OBS
     /// login" (`home:{login}`); a configured API key in the same
-    /// credential scope takes precedence over username credentials
-    /// in that scope and provides no login. The worker needs a branch
+    /// credential scope wins over Basic credentials there (with
+    /// no Signature credential configured, which would win over
+    /// the API key) and provides no login. The worker needs a branch
     /// project to build an SR payload; without it, live filing
     /// escalates and dry-run planning notes the gap.
     pub home_project: String,

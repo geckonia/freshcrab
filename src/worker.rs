@@ -4087,9 +4087,10 @@ fn payload_from_plan(plan: &UpdatePlan) -> Result<SrPayload, GeectlError> {
             ErrorKind::InvalidInput,
             "cannot build an SR payload: the branch project is unresolved \
              (set home_project in config.yaml; a configured API key in the same credential scope \
-             takes precedence over username credentials in that scope, so remove that scope's API key \
-             (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_APIKEY[_FILE]_<ALIAS>) \
-             to use GEECTL_OBS_USERNAME/GEECTL_OBS_PASSWORD or \
+             wins over Basic credentials in that scope and no Signature credential is \
+             configured there (Signature would win over the API key), so remove that scope's \
+             API key (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_APIKEY[_FILE]_<ALIAS>) to use \
+             GEECTL_OBS_USERNAME/GEECTL_OBS_PASSWORD, or configure \
              GEECTL_OBS_USERNAME/GEECTL_OBS_SSH_KEY, or their alias forms)",
         )
     })?;
@@ -4152,9 +4153,10 @@ fn maintenance_incident_payload_from_plan(
             ErrorKind::InvalidInput,
             "cannot build a maintenance incident payload: the branch project is unresolved \
              (set home_project in config.yaml; a configured API key in the same credential scope \
-             takes precedence over username credentials in that scope, so remove that scope's API key \
-             (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_APIKEY[_FILE]_<ALIAS>) \
-             to use Basic or Signature username credentials)",
+             wins over Basic credentials in that scope and no Signature credential is \
+             configured there (Signature would win over the API key), so remove that scope's \
+             API key (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_APIKEY[_FILE]_<ALIAS>) to use \
+             Basic username credentials, or configure an SSH key for Signature credentials)",
         )
     })?;
     let mut payload = MaintenanceIncidentPayload::new(
@@ -7095,7 +7097,7 @@ mod tests {
         assert!(format!("{err}").contains("GEECTL_OBS_SSH_KEY"), "{err}");
         assert!(
             format!("{err}").contains(
-                "a configured API key in the same credential scope takes precedence over username credentials in that scope"
+                "a configured API key in the same credential scope wins over Basic credentials in that scope"
             ),
             "{err}"
         );
@@ -8114,7 +8116,7 @@ mod tests {
         let err = maintenance_incident_payload_from_plan(&unresolved, &instance).unwrap_err();
         assert!(
             format!("{err}").contains(
-                "a configured API key in the same credential scope takes precedence over username credentials in that scope"
+                "a configured API key in the same credential scope wins over Basic credentials in that scope"
             ),
             "{err}"
         );

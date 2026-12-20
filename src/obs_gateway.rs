@@ -257,8 +257,9 @@ pub trait ObsGateway {
     /// branch project and the forward self-check. None when the
     /// selected credentials provide no username (a bearer token
     /// alone authenticates but provides no username, a configured
-    /// API key in the same credential scope takes precedence over
-    /// username credentials in that scope, and an
+    /// API key in the same credential scope wins over Basic
+    /// credentials there with no Signature credential configured
+    /// (Signature would win over the API key), and an
     /// anonymous view names none): the caller then has no login
     /// to prove, never another instance's.
     fn acting_login(&self) -> Option<String>;
