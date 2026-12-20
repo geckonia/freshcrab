@@ -281,7 +281,7 @@ use crate::queue::{
     ItemLock, Queue, QueueEntry, ReclaimReport, ReviewerDiscoveryRecord, TESTING_REVIEW_STEP,
     UpdateKind, is_today, now_iso, now_unix, unreadable_wait,
 };
-use crate::sources::{ForgeKind, RowDedup, RowVerdict};
+use crate::sources::{ForgeKind, RowDedup, RowVerdict, summary_is_open_on_arm};
 use crate::target::Target;
 use geectl::auth::{
     Credentials, EnvGiteaAuth, EnvObsAuth, GITEA_TOKEN_FILE_VAR, GITEA_TOKEN_VAR,
@@ -7771,12 +7771,11 @@ fn discover_on_with_vars(
         // record under this backend, and it is not seen, so a
         // stored record for it still re-checks against fresh
         // server state below.
-        let arm_matches = matches!(
-            (backend, &summary.reference),
-            (PullRequestBackend::Obs, PullRequestRef::Obs(_))
-                | (PullRequestBackend::Gitea, PullRequestRef::Gitea { .. })
-        );
-        if !arm_matches || summary.status != PullRequestStatus::Open {
+        let forge = match backend {
+            PullRequestBackend::Obs => ForgeKind::Obs,
+            PullRequestBackend::Gitea => ForgeKind::Gitea,
+        };
+        if !summary_is_open_on_arm(summary, forge) {
             // One row counts unresolved once: a repeat already
             // counted above does not count again for also being
             // malformed.

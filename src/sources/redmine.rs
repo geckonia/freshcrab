@@ -38,6 +38,7 @@ use crate::sources::{
     PollLedger, PollPage, PollScope, RowDedup, SourceError, SourceHealth, SourceItem, env_token,
     parse_failure_description, redmine_handle, row_admission,
 };
+use crate::version::parse_rfc3339_to_epoch;
 use serde::Deserialize;
 
 /// The header the API key travels in. One spelling, shared by
@@ -391,15 +392,7 @@ impl ForgeSource for RedmineSource<'_> {
                         true,
                         match issue.closed_on.as_deref() {
                             None => Some(true),
-                            Some(closed)
-                                if time::OffsetDateTime::parse(
-                                    closed,
-                                    &time::format_description::well_known::Rfc3339,
-                                )
-                                .is_ok() =>
-                            {
-                                Some(false)
-                            }
+                            Some(closed) if parse_rfc3339_to_epoch(closed).is_some() => Some(false),
                             Some(_) => None,
                         },
                     )) {
