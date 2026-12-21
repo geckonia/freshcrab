@@ -14610,20 +14610,45 @@ pub(crate) fn acting_login(
     backend: PullRequestBackend,
     instance: &Instance,
 ) -> Option<String> {
-    match backend {
+    acting_login_result(source, backend, instance).ok()
+}
+
+/// The acting identity with its failure reason: an empty or
+/// whitespace-only login is no identity (a creator filter on it
+/// scopes nothing), and a failed Gitea `whoami` keeps its error
+/// so the caller can surface why instead of a bare unknown.
+pub(crate) fn acting_login_result(
+    source: &dyn PullRequestSource,
+    backend: PullRequestBackend,
+    instance: &Instance,
+) -> Result<String, GeectlError> {
+    let login = match backend {
         PullRequestBackend::Obs => instance
             .obs_credentials
             .as_ref()
             .and_then(|credentials| credentials.username())
-            .map(str::to_string),
+            .map(str::to_string)
+            .ok_or_else(|| {
+                GeectlError::new(
+                    ErrorKind::MissingCredentials,
+                    "the OBS credentials name no username",
+                )
+            })?,
         PullRequestBackend::Gitea => match source.whoami() {
-            Ok(user) => Some(user.login),
+            Ok(user) => user.login,
             Err(e) => {
                 crate::error::note_geectl_auth_rejection(&e);
-                None
+                return Err(e);
             }
         },
+    };
+    if login.trim().is_empty() {
+        return Err(GeectlError::new(
+            ErrorKind::MissingCredentials,
+            "the acting login is empty",
+        ));
     }
+    Ok(login.trim().to_string())
 }
 
 /// The shared per-arm setup: target selection plus the

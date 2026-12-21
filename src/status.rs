@@ -1,7 +1,8 @@
-//! The live unified status view (from `sr-status.py`): open OBS
-//! submit requests and Gitea pull requests across all configured
-//! instances, declines first, with
-//! STALE checks on the OBS rows. Below the live view, a
+//! The live unified status view (from `sr-status.py`): the acting
+//! login's own OBS submit requests and Gitea pull requests
+//! across all configured instances, declines first, with
+//! STALE checks on the OBS rows. Store-read sections stream
+//! first, before any forge read; then the live view. First, a
 //! held-filings section lists the testing-mode filings the
 //! submitter held for human review:
 //! that section reads the queue store, never the forges, and is
@@ -28,12 +29,18 @@
 //!
 //! The live section is live, never store-read: it searches the forges on
 //! every run, so a stale store cannot present an old request as
-//! open. The row cap keeps all declines and drops excess
+//! open. Each search is creator-scoped to the acting login and
+//! state-scoped per arm (open/declined on OBS, open/closed on
+//! Gitea): an unscoped search reads every creator's history —
+//! the OBS leg timed out and the Gitea leg failed
+//! `search_too_broad`. A leg whose acting login cannot be
+//! resolved fails closed instead of searching unbounded.
+//! The row cap keeps all declines and drops excess
 //! non-decline rows, announcing the cut (`N of M shown`) — the
 //! script's `--limit 40` is the default `--limit`, and the cap is
 //! disclosed, never silent. A failed search leg warns loudly and
 //! the view shows the leg that worked. Two deadlines bound the
-//! view: each search leg carries the search deadline (past it the
+//! view: all search legs share one search deadline (past it a
 //! leg fails as `search deadline reached`, like any other failed
 //! leg), and the detail phase carries the detail deadline, which
 //! gates only the per-item lookups (the detail budget).
@@ -41,12 +48,14 @@
 //! pinning no revision — those rows read "not checked" with the
 //! reason.
 
-use std::sync::{Arc, mpsc};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use crate::config::{Config, load_config};
 use crate::discovery::{
-    STATUS_DETAIL_DEADLINE_SECS, SourceHead, SourceListing, StaleState, StatusOpts, status_view,
+    SourceHead, SourceListing, StaleState, StatusOpts, StatusRow, StatusView, is_decline,
+    select_status_summaries, status_view, unchecked_stale_reason,
 };
 use crate::ident::package_of_target;
 use crate::notify::strip_newlines;
@@ -55,8 +64,9 @@ use crate::queue::{
     ItemLock, PendingFiling, Queue, QueueEntry, StatusQueue, UnknownItemRecord, VerdictProof,
 };
 use crate::review_queue::{
-    CredentialRef, Instance, InstanceScan, ReviewRecord, action_cap_rows, enumerate_instances,
-    format_cap, format_cap_with, instance_clients, parked_follow_up_intent, today_action_usage,
+    CredentialRef, Instance, InstanceScan, ReviewRecord, acting_login_result, action_cap_rows,
+    enumerate_instances, format_cap, format_cap_with, instance_clients, parked_follow_up_intent,
+    today_action_usage,
 };
 use crate::sources::jira::{JiraSource, jira_credentials};
 use crate::sources::redmine::{RedmineSource, redmine_api_key};
@@ -229,6 +239,114 @@ impl StatusData {
     }
 }
 
+/// The status performance budget, in seconds: store sections
+/// render first with no forge reads, then the live phase gets
+/// [`STATUS_SEARCH_DEADLINE_SECS`] for every search leg together
+/// (legs run in parallel, partial results render past it) plus
+/// [`STATUS_DETAIL_BUDGET_SECS`] for STALE detail lookups. A
+/// status view answers in seconds, never minutes.
+pub const STATUS_SEARCH_DEADLINE_SECS: u64 = 8;
+pub const STATUS_DETAIL_BUDGET_SECS: u64 = 4;
+
+/// The deadline `secs` from now, checked: a caller-supplied
+/// seconds count that no `Instant` can represent is a descriptive
+/// error, never a panic on the addition.
+fn deadline_after(secs: u64, label: &str) -> Result<std::time::Instant, String> {
+    std::time::Instant::now()
+        .checked_add(Duration::from_secs(secs))
+        .ok_or_else(|| format!("{label} deadline of {secs} seconds is too large to represent"))
+}
+
+/// Successful acting logins for one status run, keyed by
+/// (instance index, backend, credential key): the open leg and
+/// its serialized follower share an instance and credential, so
+/// a Gitea `whoami` is paid once per run, not once per leg. A
+/// distinct instance or credential resolves its own login — the
+/// same token can name a different login on another instance.
+type ActingLoginCache = Arc<Mutex<HashMap<(usize, &'static str, u64), String>>>;
+
+/// Spawn one search leg (one instance, one backend) on a worker
+/// thread, returning its result channel: the caller collects
+/// legs in parallel against the shared search deadline and
+/// abandons a leg past it as `search deadline reached`, warning
+/// in the view exactly like any other failed leg.
+///
+/// The search is one opaque blocking call (`PullRequestClient::search`
+/// paginates and reads each item back, and geectl bounds each HTTP
+/// request, not the leg), so the deadline needs a thread. The
+/// client travels as an `Arc` because the thread needs owned data
+/// — the geectl clients borrow the HTTP client, and a borrowed
+/// client cannot cross into a spawned thread.
+///
+/// An abandoned worker keeps running detached until its search
+/// returns (a blocked read cannot be interrupted); the view
+/// never waits for it. A thread that cannot be created fails
+/// the leg instead of panicking.
+fn spawn_search_leg(
+    http: &Arc<dyn geectl::http::HttpClient + Send + Sync>,
+    instance_index: usize,
+    instance: &Instance,
+    backend: PullRequestBackend,
+    state: PullRequestStatus,
+    credential_key: u64,
+    login_cache: &ActingLoginCache,
+) -> Result<mpsc::Receiver<Result<PullRequestSearchResult, GeectlError>>, GeectlError> {
+    let (tx, rx) = mpsc::channel();
+    let http = Arc::clone(http);
+    let instance = instance.clone();
+    let login_cache = Arc::clone(login_cache);
+    // `thread::spawn` panics when the thread cannot be created;
+    // a spawn failure is a failed leg like any other, so it maps
+    // to a leg error and the view warns instead of dying.
+    if let Err(e) = std::thread::Builder::new().spawn(move || {
+        let clients = instance_clients(&*http, &instance);
+        let client = PullRequestClient::new(clients.obs.as_ref(), clients.gitea.as_ref());
+        // Creator-scope to the acting login, resolved inside the
+        // deadline (the Gitea `whoami` is a server read): an
+        // unscoped search reads every creator's open and
+        // declined/closed history. Unresolvable fails the leg —
+        // never an unbounded search.
+        let cache_key = (instance_index, backend.as_str(), credential_key);
+        let cached = login_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&cache_key)
+            .cloned();
+        let creator = match cached.map(Ok).unwrap_or_else(|| {
+            acting_login_result(&client, backend, &instance).inspect(|login| {
+                login_cache
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(cache_key, login.clone());
+            })
+        }) {
+            Ok(creator) => creator,
+            Err(e) => {
+                let _ = tx.send(Err(GeectlError::new(
+                    e.kind(),
+                    format!("cannot resolve the acting login ({e}); refusing an unbounded search"),
+                )));
+                return;
+            }
+        };
+        // One state per leg: open rows never wait on, or get
+        // lost to, the creator's declined/closed history leg.
+        let query = PullRequestSearch {
+            backend: Some(backend),
+            states: vec![state],
+            creator: Some(creator),
+            ..PullRequestSearch::default()
+        };
+        let _ = tx.send(client.search(&query));
+    }) {
+        return Err(GeectlError::new(
+            ErrorKind::InternalError,
+            format!("failed to spawn search thread: {e}"),
+        ));
+    }
+    Ok(rx)
+}
+
 /// Render the live status view over all configured instances.
 /// `queue_path` is the queue store the held-filings section reads
 /// (the top-level `--queue`, default `queue.json`).
@@ -241,73 +359,6 @@ impl StatusData {
 /// reads as a bare `0 row(s)` with exit 0. With no scannable
 /// instances the view is a single `no scannable instances` line,
 /// never empty output.
-/// The default wall-clock bound on one status search leg (one
-/// instance, one backend): past it the leg fails as `search
-/// deadline reached` and warns in the view, like any other failed
-/// leg. The same 80 s as the detail deadline: a leg that cannot
-/// answer in the time the detail phase gets is a stalled forge,
-/// not a slow one. The bound is per leg, not per view — geectl
-/// bounds each HTTP request, but the leg is many requests
-/// (paginated search, one read-back per item), so only a
-/// leg-level deadline bounds it.
-pub const STATUS_SEARCH_DEADLINE_SECS: u64 = STATUS_DETAIL_DEADLINE_SECS;
-
-/// Run one search leg (one instance, one backend) with a
-/// wall-clock deadline: past it the leg fails as `search deadline
-/// reached`, and the caller warns in the view exactly like any
-/// other failed leg.
-///
-/// The search is one opaque blocking call (`PullRequestClient::search`
-/// paginates and reads each item back, and geectl bounds each HTTP
-/// request, not the leg), so the deadline needs a thread: the leg
-/// runs on a worker thread built from the shared HTTP client, and
-/// the caller waits on the channel only up to the deadline. The
-/// client travels as an `Arc` because the thread needs owned data
-/// — the geectl clients borrow the HTTP client, and a borrowed
-/// client cannot cross into a spawned thread.
-///
-/// On expiry the worker thread keeps running detached until its
-/// search returns (a blocked read cannot be interrupted); the view
-/// never waits for it. A thread that ends without sending (a panic
-/// in the search) fails the leg as an internal error instead of
-/// hanging the view, and a thread that cannot be created fails
-/// the leg the same way instead of panicking.
-fn search_leg_with_deadline(
-    http: &Arc<dyn geectl::http::HttpClient + Send + Sync>,
-    instance: &Instance,
-    query: &PullRequestSearch,
-    deadline: Duration,
-) -> Result<PullRequestSearchResult, GeectlError> {
-    let (tx, rx) = mpsc::channel();
-    let http = Arc::clone(http);
-    let instance = instance.clone();
-    let query = query.clone();
-    // `thread::spawn` panics when the thread cannot be created;
-    // a spawn failure is a failed leg like any other, so it maps
-    // to a leg error and the view warns instead of dying.
-    if let Err(e) = std::thread::Builder::new().spawn(move || {
-        let clients = instance_clients(&*http, &instance);
-        let client = PullRequestClient::new(clients.obs.as_ref(), clients.gitea.as_ref());
-        let _ = tx.send(client.search(&query));
-    }) {
-        return Err(GeectlError::new(
-            ErrorKind::InternalError,
-            format!("failed to spawn search thread: {e}"),
-        ));
-    }
-    match rx.recv_timeout(deadline) {
-        Ok(result) => result,
-        Err(mpsc::RecvTimeoutError::Timeout) => Err(GeectlError::new(
-            ErrorKind::Timeout,
-            "search deadline reached",
-        )),
-        Err(mpsc::RecvTimeoutError::Disconnected) => Err(GeectlError::new(
-            ErrorKind::InternalError,
-            "search thread ended without a result",
-        )),
-    }
-}
-
 pub fn run_status(
     geectl_http: Arc<dyn geectl::http::HttpClient + Send + Sync>,
     packages: Option<&[String]>,
@@ -315,8 +366,40 @@ pub fn run_status(
     queue_path: &str,
     config_path: &str,
 ) -> Result<String, String> {
+    let mut out = Vec::new();
+    run_status_to(
+        geectl_http,
+        packages,
+        limit,
+        queue_path,
+        config_path,
+        &mut out,
+    )?;
+    String::from_utf8(out).map_err(|e| e.to_string())
+}
+
+/// Stream the status view: store sections first (no forge reads,
+/// flushed immediately), then the live section inside its
+/// performance budget.
+pub fn run_status_to(
+    geectl_http: Arc<dyn geectl::http::HttpClient + Send + Sync>,
+    packages: Option<&[String]>,
+    limit: usize,
+    queue_path: &str,
+    config_path: &str,
+    writer: &mut dyn std::io::Write,
+) -> Result<(), String> {
     let scan = enumerate_instances().map_err(|e| format!("cannot enumerate instances: {e}"))?;
-    run_status_on(geectl_http, packages, limit, &scan, queue_path, config_path)
+    run_status_on_to(
+        geectl_http,
+        packages,
+        limit,
+        &scan,
+        STATUS_SEARCH_DEADLINE_SECS,
+        queue_path,
+        config_path,
+        writer,
+    )
 }
 
 /// Render the live status view over a pre-enumerated instance
@@ -333,7 +416,8 @@ pub fn run_status_on(
     queue_path: &str,
     config_path: &str,
 ) -> Result<String, String> {
-    run_status_on_with_search_deadline(
+    let mut out = Vec::new();
+    run_status_on_to(
         geectl_http,
         packages,
         limit,
@@ -341,12 +425,17 @@ pub fn run_status_on(
         STATUS_SEARCH_DEADLINE_SECS,
         queue_path,
         config_path,
-    )
+        &mut out,
+    )?;
+    String::from_utf8(out).map_err(|e| e.to_string())
 }
 
 /// The `run_status_on` view with the search deadline explicit, in
 /// seconds: tests pin a short deadline to prove a stalled leg
-/// warns instead of stalling the view.
+/// warns instead of stalling the view. The detail budget stays
+/// [`STATUS_DETAIL_BUDGET_SECS`] regardless of this deadline. A
+/// deadline too large to represent as an `Instant` is an error,
+/// never a panic.
 pub fn run_status_on_with_search_deadline(
     geectl_http: Arc<dyn geectl::http::HttpClient + Send + Sync>,
     packages: Option<&[String]>,
@@ -356,6 +445,126 @@ pub fn run_status_on_with_search_deadline(
     queue_path: &str,
     config_path: &str,
 ) -> Result<String, String> {
+    let mut out = Vec::new();
+    run_status_on_to(
+        geectl_http,
+        packages,
+        limit,
+        scan,
+        search_deadline_secs,
+        queue_path,
+        config_path,
+        &mut out,
+    )?;
+    String::from_utf8(out).map_err(|e| e.to_string())
+}
+
+/// Rows without STALE checks when the detail phase cannot run
+/// (budget expired, an orphaned search/detail thread still
+/// presenting the credential, a rejected credential, a thread
+/// that failed): the shared `status_view` selection and row
+/// labels, so declines read "declined", Gitea rows "not an OBS
+/// submit request", multi-action rows "N actions" — only a
+/// single-action non-decline OBS row, the kind whose check the
+/// detail phase would have run, carries `unchecked_reason`
+/// (and its "(not fetched: …)" note). The truncation warning
+/// rides alongside `warning`, never silently dropped.
+fn fallback_view(
+    summaries: &[PullRequestSummary],
+    limit: usize,
+    warning: String,
+    unchecked_reason: &str,
+) -> StatusView {
+    let total = summaries.len();
+    let (selected, truncated, truncation_warnings) = select_status_summaries(summaries, limit);
+    let mut warnings = vec![warning];
+    warnings.extend(truncation_warnings);
+    let mut rows: Vec<StatusRow> = selected
+        .iter()
+        .map(|summary| {
+            let (reason, note) = match unchecked_stale_reason(summary) {
+                Some(reason) => (reason, String::new()),
+                None => (
+                    unchecked_reason.to_string(),
+                    format!("(not fetched: {unchecked_reason})"),
+                ),
+            };
+            StatusRow {
+                reference: summary.reference.to_string(),
+                title: summary.title.clone(),
+                author: summary.author.clone(),
+                status: summary.status,
+                stale: StaleState::NotChecked { reason },
+                note,
+            }
+        })
+        .collect();
+    // The same stable declines-first ordering `status_view`
+    // applies after its detail phase (no fallback row is STALE,
+    // so the decline key is the whole order): selection backfill
+    // can interleave an open row between declines, and a detail
+    // timeout must not reorder the displayed rows.
+    rows.sort_by_key(|row| !is_decline(row.status));
+    StatusView {
+        shown: rows.len(),
+        rows,
+        total,
+        truncated,
+        warnings,
+    }
+}
+
+/// Identity of the credential a leg presents, hashed: legs
+/// sharing a backend and credential form one auth group, so a
+/// rejection skips only that group, never a distinct credential
+/// on another instance. No secret material is retained.
+fn credential_key(instance: &Instance, backend: PullRequestBackend) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    backend.as_str().hash(&mut hasher);
+    let credentials = match backend {
+        PullRequestBackend::Obs => instance.obs_credentials.as_ref(),
+        PullRequestBackend::Gitea => instance.gitea_credentials.as_ref(),
+    };
+    match credentials {
+        Some(geectl::auth::Credentials::Basic { username, password }) => {
+            "basic".hash(&mut hasher);
+            username.hash(&mut hasher);
+            password.hash(&mut hasher);
+        }
+        Some(geectl::auth::Credentials::Bearer { token }) => {
+            "bearer".hash(&mut hasher);
+            token.hash(&mut hasher);
+        }
+        Some(geectl::auth::Credentials::Signature { username, key }) => {
+            "signature".hash(&mut hasher);
+            username.hash(&mut hasher);
+            key.describe().hash(&mut hasher);
+        }
+        Some(geectl::auth::Credentials::SshKey { path }) => {
+            "ssh".hash(&mut hasher);
+            path.hash(&mut hasher);
+        }
+        Some(geectl::auth::Credentials::None) | None => "none".hash(&mut hasher),
+    }
+    hasher.finish()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_status_on_to(
+    geectl_http: Arc<dyn geectl::http::HttpClient + Send + Sync>,
+    packages: Option<&[String]>,
+    limit: usize,
+    scan: &InstanceScan,
+    search_deadline_secs: u64,
+    queue_path: &str,
+    config_path: &str,
+    writer: &mut dyn std::io::Write,
+) -> Result<(), String> {
+    // An unrepresentable search deadline fails before anything
+    // streams: a partial store view followed by the error would
+    // read as a truncated status, not a rejected deadline.
+    deadline_after(search_deadline_secs, "search")?;
     // The store, config, and ledger are read once, up front (see
     // `StatusData`): every section below renders from this one
     // build, so no section can disagree with another about the
@@ -366,6 +575,27 @@ pub fn run_status_on_with_search_deadline(
     // carries the store warning.
     let data = StatusData::load(queue_path, config_path);
     let records: &[ReviewRecord] = data.queue.as_ref().map_or(&[], |queue| queue.reviews());
+    // Store sections first, flushed before any forge read: the
+    // operator sees held/escalated/in-progress state instantly
+    // even when a forge leg stalls to its deadline.
+    let mut store = String::new();
+    store.push_str(&held_filings_section(&data, packages));
+    store.push_str(&held_forwards_section(&data, packages));
+    store.push_str(&escalated_section(&data, packages));
+    store.push_str(&in_progress_section(&data, packages));
+    store.push_str(&parked_section(&data));
+    store.push_str(&orphaned_section(scan, &data));
+    store.push_str(&review_action_caps_section(&data));
+    store.push_str(&last_cycle_dispatch_section(&data));
+    store.push_str(&budget_section(&data));
+    store.push_str(&jira_source_section(&data));
+    store.push_str(&redmine_source_section(&data));
+    store.push_str(&unknown_items_section(&data));
+    writer
+        .write_all(store.as_bytes())
+        .and_then(|()| writer.flush())
+        .map_err(|e| e.to_string())?;
+    let search_deadline = deadline_after(search_deadline_secs, "search")?;
     for (alias, reason) in &scan.unscannable {
         eprintln!(
             "status: instance {} unscannable: {}",
@@ -388,39 +618,45 @@ pub fn run_status_on_with_search_deadline(
         // nothing — empty output reads as a broken view.
         out.push_str("no scannable instances\n");
     }
+    // Search phase, then detail/render phase: every leg spawns
+    // and collects inside the one search deadline before any
+    // STALE detail lookup runs, so detail work can never steal
+    // a later instance's search budget. The first instance is
+    // credential groups in parallel waves (below).
+    let mut all_clients = Vec::new();
+    let mut all_summaries: Vec<Vec<PullRequestSummary>> = Vec::new();
+    let mut all_warnings: Vec<Vec<String>> = Vec::new();
     for instance in &scan.instances {
-        let clients = instance_clients(&*geectl_http, instance);
-        let obs = clients.obs;
-        let gitea = clients.gitea;
-        let obs_build_error = clients.obs_error;
-        let gitea_build_error = clients.gitea_error;
-        let client = PullRequestClient::new(obs.as_ref(), gitea.as_ref());
-        let mut summaries: Vec<PullRequestSummary> = Vec::new();
-        // Leg failures the view itself reports, after the rows:
-        // a missing arm warns when the instance carries a credential
-        // error for it, or when its client failed to build despite
-        // credentials (a real misconfiguration — the expected
-        // never-forwarded refusal carries no error and stays
-        // silent), and a failed search warns so a total failure
-        // never renders as a bare `0 row(s)` with exit 0.
-        let mut warnings: Vec<String> = Vec::new();
+        all_clients.push(instance_clients(&*geectl_http, instance));
+        all_summaries.push(Vec::new());
+        all_warnings.push(Vec::new());
+    }
+    let mut auth_failed_keys: Vec<u64> = Vec::new();
+    let mut search_orphaned_keys: Vec<u64> = Vec::new();
+    // Legs grouped by credential: one representative per group
+    // spawns in the first wave (all groups in parallel), the
+    // rest in the second, so a rejected credential is never
+    // re-presented while distinct credentials never wait on
+    // each other.
+    let mut legs: Vec<(usize, PullRequestBackend, PullRequestStatus, u64)> = Vec::new();
+    for (index, instance) in scan.instances.iter().enumerate() {
+        let clients = &all_clients[index];
         for backend in [PullRequestBackend::Obs, PullRequestBackend::Gitea] {
-            if match backend {
-                PullRequestBackend::Obs => obs.is_none(),
-                PullRequestBackend::Gitea => gitea.is_none(),
-            } {
-                // A credential error and a build error are the same
-                // warning: either way the arm is down for a reason
-                // the operator must see.
+            let present = match backend {
+                PullRequestBackend::Obs => clients.obs.is_some(),
+                PullRequestBackend::Gitea => clients.gitea.is_some(),
+            };
+            if !present {
                 if let Some(error) = match backend {
                     PullRequestBackend::Obs => {
-                        instance.obs_error.as_ref().or(obs_build_error.as_ref())
+                        instance.obs_error.as_ref().or(clients.obs_error.as_ref())
                     }
-                    PullRequestBackend::Gitea => {
-                        instance.gitea_error.as_ref().or(gitea_build_error.as_ref())
-                    }
+                    PullRequestBackend::Gitea => instance
+                        .gitea_error
+                        .as_ref()
+                        .or(clients.gitea_error.as_ref()),
                 } {
-                    warnings.push(format!(
+                    all_warnings[index].push(format!(
                         "{} {} arm unavailable: {error}",
                         instance.alias,
                         backend.as_str()
@@ -428,31 +664,127 @@ pub fn run_status_on_with_search_deadline(
                 }
                 continue;
             }
-            // Each arm reads only the states it can produce:
-            // OBS has no closed state (its declined requests
-            // read as declined), and no Gitea pull request can
-            // ever be declined — geectl's search rejects the
-            // shared [Open, Declined, Closed] filter on both
-            // arms, so the unscoped filter failed every leg and
-            // the view showed nothing for a scannable instance.
-            let states = match backend {
-                PullRequestBackend::Obs => {
-                    vec![PullRequestStatus::Open, PullRequestStatus::Declined]
-                }
-                PullRequestBackend::Gitea => {
-                    vec![PullRequestStatus::Open, PullRequestStatus::Closed]
-                }
+            let terminal = match backend {
+                PullRequestBackend::Obs => PullRequestStatus::Declined,
+                PullRequestBackend::Gitea => PullRequestStatus::Closed,
             };
-            match search_leg_with_deadline(
+            for state in [PullRequestStatus::Open, terminal] {
+                legs.push((index, backend, state, credential_key(instance, backend)));
+            }
+        }
+    }
+    // One representative leg per credential group spawns first,
+    // all groups in parallel; the group's remaining legs spawn
+    // as soon as its representative completes — never behind
+    // another group's slow leg, and never at all when the
+    // representative's credential was rejected.
+    // Open legs first across each credential group: terminal
+    // history never queues ahead of another instance open leg.
+    legs.sort_by_key(|leg| leg.2 != PullRequestStatus::Open);
+    let mut seen_keys: Vec<u64> = Vec::new();
+    let mut representatives = Vec::new();
+    let mut followers: Vec<(usize, PullRequestBackend, PullRequestStatus, u64)> = Vec::new();
+    for leg in legs {
+        if seen_keys.contains(&leg.3) {
+            followers.push(leg);
+        } else {
+            seen_keys.push(leg.3);
+            representatives.push(leg);
+        }
+    }
+    type SpawnedLeg = (
+        usize,
+        PullRequestBackend,
+        PullRequestStatus,
+        u64,
+        Result<mpsc::Receiver<Result<PullRequestSearchResult, GeectlError>>, GeectlError>,
+    );
+    let login_cache: ActingLoginCache = Arc::new(Mutex::new(HashMap::new()));
+    let mut spawned: Vec<SpawnedLeg> = Vec::new();
+    for (index, backend, state, key) in representatives {
+        if std::time::Instant::now() >= search_deadline {
+            // Release the group so followers warn the same way
+            // instead of hanging the loop.
+            spawned.push((
+                index,
+                backend,
+                state,
+                key,
+                Err(GeectlError::new(
+                    ErrorKind::Timeout,
+                    "search deadline reached",
+                )),
+            ));
+            continue;
+        }
+        spawned.push((
+            index,
+            backend,
+            state,
+            key,
+            spawn_search_leg(
                 &geectl_http,
-                instance,
-                &PullRequestSearch {
-                    backend: Some(backend),
-                    states,
-                    ..PullRequestSearch::default()
+                index,
+                &scan.instances[index],
+                backend,
+                state,
+                key,
+                &login_cache,
+            ),
+        ));
+    }
+    while !spawned.is_empty() || !followers.is_empty() {
+        let mut progressed = false;
+        let mut index = 0;
+        while index < spawned.len() {
+            // `orphaned` only when the deadline abandons a live
+            // thread: a timeout the thread itself reports (its
+            // HTTP read timed out, it ended) or a leg that never
+            // spawned leaves nothing presenting the credential.
+            let ready = match &spawned[index].4 {
+                Ok(rx) => match rx.try_recv() {
+                    Ok(result) => Some((Ok(result), false)),
+                    Err(mpsc::TryRecvError::Empty) => {
+                        if std::time::Instant::now() >= search_deadline {
+                            Some((
+                                Err(GeectlError::new(
+                                    ErrorKind::Timeout,
+                                    "search deadline reached",
+                                )),
+                                true,
+                            ))
+                        } else {
+                            None
+                        }
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => Some((
+                        Err(GeectlError::new(
+                            ErrorKind::InternalError,
+                            "search thread ended without a result",
+                        )),
+                        false,
+                    )),
                 },
-                Duration::from_secs(search_deadline_secs),
-            ) {
+                Err(_) => Some((
+                    Err(GeectlError::new(
+                        ErrorKind::InternalError,
+                        "search thread failed to spawn",
+                    )),
+                    false,
+                )),
+            };
+            let Some((result, orphaned)) = ready else {
+                index += 1;
+                continue;
+            };
+            progressed = true;
+            let (leg_index, backend, state, key, leg) = spawned.remove(index);
+            let result = match leg {
+                Err(e) => Err(e),
+                Ok(_) => result,
+            };
+            let instance = &scan.instances[leg_index];
+            match result.and_then(|result| result) {
                 Ok(found) => {
                     for skipped in &found.skipped_items {
                         eprintln!(
@@ -463,51 +795,118 @@ pub fn run_status_on_with_search_deadline(
                         );
                     }
                     if !found.skipped_items.is_empty() {
-                        // Skipped items are invisible on stdout
-                        // otherwise: a piped view would read as
-                        // complete with silently fewer rows. A
-                        // per-instance count warns in the view
-                        // itself; the per-item lines stay on
-                        // stderr above.
-                        warnings.push(format!(
+                        all_warnings[leg_index].push(format!(
                             "{} {} skipped search items: {}",
                             instance.alias,
                             backend.as_str(),
                             found.skipped_items.len()
                         ));
                     }
-                    summaries.extend(found.summaries);
+                    all_summaries[leg_index].extend(found.summaries);
                 }
                 Err(e) => {
-                    // Name the failed leg without implying a
-                    // fallback: a single-arm instance has no other
-                    // leg to show.
-                    let other_present = match backend {
-                        PullRequestBackend::Obs => gitea.is_some(),
-                        PullRequestBackend::Gitea => obs.is_some(),
-                    };
-                    let error = strip_newlines(&e.to_string());
-                    if other_present {
-                        eprintln!(
-                            "status: {} {} search failed: {error}; showing the other leg only",
-                            strip_newlines(&instance.alias),
-                            backend.as_str()
-                        );
-                    } else {
-                        eprintln!(
-                            "status: {} {} search failed: {error}",
-                            strip_newlines(&instance.alias),
-                            backend.as_str()
-                        );
+                    if orphaned && !search_orphaned_keys.contains(&key) {
+                        search_orphaned_keys.push(key);
                     }
-                    warnings.push(format!(
-                        "{} {} search failed: {error}",
-                        instance.alias,
+                    if e.kind() == ErrorKind::AuthFailed && !auth_failed_keys.contains(&key) {
+                        auth_failed_keys.push(key);
+                    }
+                    let error = strip_newlines(&e.to_string());
+                    eprintln!(
+                        "status: {} {} search failed: {error}",
+                        strip_newlines(&instance.alias),
                         backend.as_str()
+                    );
+                    all_warnings[leg_index].push(format!(
+                        "{} {} {} search failed: {error}",
+                        instance.alias,
+                        backend.as_str(),
+                        state.as_str()
                     ));
                 }
             }
+            // Followers of this credential group run one at a
+            // time: a rejection on any leg stops the rest
+            // instead of parallel siblings re-presenting it.
+            let mut remaining = Vec::new();
+            let mut released_one = false;
+            for (follower_index, follower_backend, state, follower_key) in followers {
+                if follower_key != key || released_one {
+                    remaining.push((follower_index, follower_backend, state, follower_key));
+                    continue;
+                }
+                let follower = &scan.instances[follower_index];
+                if auth_failed_keys.contains(&key) {
+                    all_warnings[follower_index].push(format!(
+                        "{} {} {} search skipped: authentication already rejected for this credential",
+                        follower.alias,
+                        follower_backend.as_str(),
+                        state.as_str()
+                    ));
+                } else if std::time::Instant::now() >= search_deadline {
+                    all_warnings[follower_index].push(format!(
+                        "{} {} {} search failed: search deadline reached before the leg started",
+                        follower.alias,
+                        follower_backend.as_str(),
+                        state.as_str()
+                    ));
+                } else {
+                    released_one = true;
+                    spawned.push((
+                        follower_index,
+                        follower_backend,
+                        state,
+                        key,
+                        spawn_search_leg(
+                            &geectl_http,
+                            follower_index,
+                            follower,
+                            follower_backend,
+                            state,
+                            key,
+                            &login_cache,
+                        ),
+                    ));
+                }
+            }
+            followers = remaining;
         }
+        if !progressed {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    // Detail budget runs from the detail phase, shared across
+    // instances: four seconds total, not per instance, and
+    // independent of the search deadline — a short explicit
+    // search deadline bounds the search legs, not the STALE
+    // lookups. The constant budget is unrepresentable only at
+    // the `Instant` ceiling; there the budget reads as already
+    // reached and rows render unchecked.
+    let mut detail_orphaned_keys: Vec<u64> = Vec::new();
+    let detail_deadline = deadline_after(STATUS_DETAIL_BUDGET_SECS, "detail")
+        .unwrap_or_else(|_| std::time::Instant::now());
+    for (index, instance) in scan.instances.iter().enumerate() {
+        let obs_auth_failed =
+            auth_failed_keys.contains(&credential_key(instance, PullRequestBackend::Obs));
+        let mut summaries = std::mem::take(&mut all_summaries[index]);
+        let mut warnings = all_warnings[index].clone();
+        warnings.sort();
+        // Legs complete in arrival order; render deterministically.
+        summaries.sort_by_cached_key(|summary| {
+            let reference = summary.reference.to_string();
+            let digits: String = reference
+                .chars()
+                .rev()
+                .take_while(|c| c.is_ascii_digit())
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            (
+                std::cmp::Reverse(digits.parse::<u64>().unwrap_or(0)),
+                reference,
+            )
+        });
         if let Some(packages) = packages {
             // Both legs here (OBS, Gitea) are strict one-slash
             // forges, so the OBS split reads both: a name fitting
@@ -519,21 +918,112 @@ pub fn run_status_on_with_search_deadline(
             });
         }
         let total = summaries.len();
-        let no_heads = NoHeads;
-        let heads: &dyn SourceHead = match &obs {
-            Some(obs) => obs,
-            None => &no_heads,
+        // Detail lookups run in a thread collected against the
+        // detail deadline: one stalled HTTP read cannot blow
+        // the budget; past it rows render without STALE checks.
+        let fallback_summaries = summaries.clone();
+        let obs_key = credential_key(instance, PullRequestBackend::Obs);
+        // An abandoned detail thread may still present this
+        // credential; do not start another beside it.
+        let search_orphaned = search_orphaned_keys.contains(&obs_key);
+        let detail_orphaned = detail_orphaned_keys.contains(&obs_key);
+        let view = if obs_auth_failed {
+            // The credential was already rejected: detail would
+            // run without OBS credentials and every OBS row would
+            // read as a fetch failure. Rows render unchecked
+            // under the rejection instead.
+            fallback_view(
+                &fallback_summaries,
+                limit,
+                "OBS authentication rejected".to_string(),
+                "authentication rejected",
+            )
+        } else if search_orphaned || detail_orphaned {
+            // An abandoned thread may still present this
+            // credential: rows render unchecked, naming which
+            // phase orphaned it — a search orphan is not the
+            // detail budget, which has only just started.
+            let reason = if search_orphaned {
+                "search thread still presenting credential"
+            } else {
+                "detail budget reached"
+            };
+            fallback_view(&fallback_summaries, limit, reason.to_string(), reason)
+        } else if std::time::Instant::now() >= detail_deadline {
+            // An earlier instance consumed the shared detail
+            // budget: go straight to the fallback instead of
+            // spawning a thread only to collect it with a zero
+            // timeout racing the new worker.
+            fallback_view(
+                &fallback_summaries,
+                limit,
+                "detail budget reached".to_string(),
+                "detail budget reached",
+            )
+        } else {
+            let (tx, rx) = mpsc::channel();
+            let http = Arc::clone(&geectl_http);
+            let thread_instance = instance.clone();
+            // The exact shared deadline instant: the detail
+            // thread checks against the same instant this loop
+            // collects against, so an abandoned thread stops
+            // starting lookups at the deadline — a seconds count
+            // rounded up would let it run past it.
+            let spawned = std::thread::Builder::new().spawn(move || {
+                let clients = instance_clients(&*http, &thread_instance);
+                let obs = &clients.obs;
+                let client = PullRequestClient::new(obs.as_ref(), clients.gitea.as_ref());
+                let no_heads = NoHeads;
+                let heads: &dyn SourceHead = match obs {
+                    Some(obs) => obs,
+                    None => &no_heads,
+                };
+                let view = status_view(
+                    &client,
+                    heads,
+                    summaries,
+                    StatusOpts {
+                        row_limit: Some(limit),
+                        detail_deadline,
+                        ..StatusOpts::default()
+                    },
+                );
+                let _ = tx.send((view, crate::error::auth_rejection_noted()));
+            });
+            match spawned {
+                Ok(_) => match rx.recv_timeout(
+                    detail_deadline.saturating_duration_since(std::time::Instant::now()),
+                ) {
+                    Ok((view, auth_rejected)) => {
+                        if auth_rejected && !auth_failed_keys.contains(&obs_key) {
+                            auth_failed_keys.push(obs_key);
+                        }
+                        view
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        detail_orphaned_keys.push(obs_key);
+                        fallback_view(
+                            &fallback_summaries,
+                            limit,
+                            "detail budget reached".to_string(),
+                            "detail budget reached",
+                        )
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => fallback_view(
+                        &fallback_summaries,
+                        limit,
+                        "detail thread failed".to_string(),
+                        "detail thread failed",
+                    ),
+                },
+                Err(e) => fallback_view(
+                    &fallback_summaries,
+                    limit,
+                    format!("detail thread failed to spawn: {e}"),
+                    "detail thread failed to spawn",
+                ),
+            }
         };
-        let view = status_view(
-            &client,
-            heads,
-            summaries,
-            StatusOpts {
-                row_limit: Some(limit),
-                detail_deadline_secs: STATUS_DETAIL_DEADLINE_SECS,
-                ..StatusOpts::default()
-            },
-        );
         if view.truncated {
             out.push_str(&format!(
                 "== {} ({}): {} of {} shown\n",
@@ -612,19 +1102,10 @@ pub fn run_status_on_with_search_deadline(
             out.push_str(&format!("warning: {}\n", strip_newlines(warning)));
         }
     }
-    out.push_str(&held_filings_section(&data, packages));
-    out.push_str(&held_forwards_section(&data, packages));
-    out.push_str(&escalated_section(&data, packages));
-    out.push_str(&in_progress_section(&data, packages));
-    out.push_str(&parked_section(&data));
-    out.push_str(&orphaned_section(scan, &data));
-    out.push_str(&review_action_caps_section(&data));
-    out.push_str(&last_cycle_dispatch_section(&data));
-    out.push_str(&budget_section(&data));
-    out.push_str(&jira_source_section(&data));
-    out.push_str(&redmine_source_section(&data));
-    out.push_str(&unknown_items_section(&data));
-    Ok(out)
+    writer
+        .write_all(out.as_bytes())
+        .and_then(|()| writer.flush())
+        .map_err(|e| e.to_string())
 }
 
 /// The target package a held filing files under: the name the
@@ -2220,12 +2701,12 @@ mod tests {
         // all, so every row gets its STALE check. A hardcoded
         // budget of 10 would leave rows 4..11 unchecked with a
         // "(not fetched: detail budget reached)" note.
-        let search_url = "https://api.opensuse.org/search/request?match=state%5B%40name%3D%27new%27%20or%20%40name%3D%27review%27%20or%20%40name%3D%27declined%27%5D";
+        let search_url = "https://api.opensuse.org/search/request?match=%40creator%3D%27freshcrab%27%20and%20state%5B%40name%3D%27new%27%20or%20%40name%3D%27review%27%5D";
         let mut http = FakeHttpClient::new();
         let mut collection = String::from("<collection matches=\"11\">");
         for id in 1..=11u64 {
             collection.push_str(&format!(
-                "<request creator=\"alice\" id=\"{id}\">\
+                "<request creator=\"freshcrab\" id=\"{id}\">\
   <action type=\"submit\">\
     <source package=\"foo\" project=\"home:alice\" />\
     <target package=\"foo\" project=\"openSUSE:Factory\" />\
@@ -2234,7 +2715,7 @@ mod tests {
 </request>"
             ));
             let show = format!(
-                "<request creator=\"alice\" id=\"{id}\">\
+                "<request creator=\"freshcrab\" id=\"{id}\">\
   <action type=\"submit\">\
     <source package=\"foo\" project=\"home:alice\" rev=\"3\" />\
     <target package=\"foo\" project=\"openSUSE:Factory\" />\
@@ -2366,13 +2847,21 @@ mod tests {
         // future edit re-adding an unproducible state (e.g.
         // Declined) to the Gitea arm would fail only at runtime,
         // dropping every Gitea row from the view.
-        let search_url = "https://src.opensuse.org/api/v1/repos/issues/search?type=pulls&state=all&page=1&limit=50";
+        let search_url = "https://src.opensuse.org/api/v1/repos/issues/search?type=pulls&state=open&created_by=scarabeusiv&page=1&limit=50";
         let open_122 = r#"{"number": 122, "user": {"login": "scarabeusiv"}, "title": "change_review_state", "body": "A test PR body.", "labels": [], "state": "open", "pull_request": {"merged": false, "draft": false}, "repository": {"full_name": "openSUSE/geectl"}}"#;
         let closed_123 = r#"{"number": 123, "user": {"login": "scarabeusiv"}, "title": "close_review_state", "body": "A test PR body.", "labels": [], "state": "closed", "pull_request": {"merged": false, "draft": false}, "repository": {"full_name": "openSUSE/geectl"}}"#;
         let pr_122 = r#"{"number": 122, "user": {"login": "scarabeusiv"}, "title": "change_review_state", "body": "A test PR body.", "labels": [{"name": "bug"}], "state": "open", "draft": false, "merged": false, "mergeable": true, "head": {"label": "scarabeusiv:change-review-state", "ref": "change-review-state", "sha": "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa", "repo": {"full_name": "scarabeusiv/geectl"}}, "base": {"label": "main", "ref": "main", "sha": "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa", "repo": {"full_name": "openSUSE/geectl"}}}"#;
         let pr_123 = r#"{"number": 123, "user": {"login": "scarabeusiv"}, "title": "close_review_state", "body": "A test PR body.", "labels": [{"name": "bug"}], "state": "closed", "draft": false, "merged": false, "mergeable": true, "head": {"label": "scarabeusiv:close-review-state", "ref": "close-review-state", "sha": "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa", "repo": {"full_name": "scarabeusiv/geectl"}}, "base": {"label": "main", "ref": "main", "sha": "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa", "repo": {"full_name": "openSUSE/geectl"}}}"#;
         let http = FakeHttpClient::new()
-            .with(search_url, &format!("[{open_122}, {closed_123}]"))
+            .with(
+                "https://src.opensuse.org/api/v1/user",
+                r#"{"login": "scarabeusiv"}"#,
+            )
+            .with(search_url, &format!("[{open_122}]"))
+            .with(
+                "https://src.opensuse.org/api/v1/repos/issues/search?type=pulls&state=closed&created_by=scarabeusiv&page=1&limit=50",
+                &format!("[{closed_123}]"),
+            )
             .with(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
                 pr_122,
@@ -2453,9 +2942,13 @@ mod tests {
     #[test]
     fn run_status_single_arm_instance_without_credential_error_warns_nothing() {
         let _clock = crate::observer::PinnedToday::pin();
-        let search_url = "https://api.opensuse.org/search/request?match=state%5B%40name%3D%27new%27%20or%20%40name%3D%27review%27%20or%20%40name%3D%27declined%27%5D";
-        let http =
-            FakeHttpClient::new().with(search_url, "<collection matches=\"0\"></collection>");
+        let search_url = "https://api.opensuse.org/search/request?match=%40creator%3D%27freshcrab%27%20and%20state%5B%40name%3D%27new%27%20or%20%40name%3D%27review%27%5D";
+        let http = FakeHttpClient::new()
+            .with(search_url, "<collection matches=\"0\"></collection>")
+            .with(
+                "https://api.opensuse.org/search/request?match=%40creator%3D%27freshcrab%27%20and%20state%5B%40name%3D%27declined%27%5D",
+                "<collection matches=\"0\"></collection>",
+            );
         // A real empty store and a real (empty) config, so the
         // store-read sections render instead of warning: the
         // test pins that the single arm itself warns nothing. An
@@ -2487,9 +2980,13 @@ mod tests {
 
     #[test]
     fn run_status_missing_arm_with_credential_error_warns_in_the_view() {
-        let search_url = "https://api.opensuse.org/search/request?match=state%5B%40name%3D%27new%27%20or%20%40name%3D%27review%27%20or%20%40name%3D%27declined%27%5D";
-        let http =
-            FakeHttpClient::new().with(search_url, "<collection matches=\"0\"></collection>");
+        let search_url = "https://api.opensuse.org/search/request?match=%40creator%3D%27freshcrab%27%20and%20state%5B%40name%3D%27new%27%20or%20%40name%3D%27review%27%5D";
+        let http = FakeHttpClient::new()
+            .with(search_url, "<collection matches=\"0\"></collection>")
+            .with(
+                "https://api.opensuse.org/search/request?match=%40creator%3D%27freshcrab%27%20and%20state%5B%40name%3D%27declined%27%5D",
+                "<collection matches=\"0\"></collection>",
+            );
         let view = run_status_on(
             Arc::new(http),
             None,
@@ -2525,7 +3022,7 @@ mod tests {
         .unwrap();
         assert!(view.contains("0 row(s)"), "view was: {view}");
         assert!(
-            view.contains("warning: default obs search failed:"),
+            view.contains("warning: default obs open search failed:"),
             "view was: {view}"
         );
     }
@@ -2575,10 +3072,14 @@ mod tests {
     fn run_status_newlines_in_forge_fields_render_single_line() {
         // A newline in a forge-controlled title or author must not
         // forge a row: the row renders on one line, newlines stripped.
-        let search_url = "https://src.opensuse.org/api/v1/repos/issues/search?type=pulls&state=all&page=1&limit=50";
+        let search_url = "https://src.opensuse.org/api/v1/repos/issues/search?type=pulls&state=open&created_by=scarabeusiv%0Aforged&page=1&limit=50";
         let open_122 = r#"{"number": 122, "user": {"login": "scarabeusiv\nforged"}, "title": "line1\nline2", "body": "A test PR body.", "labels": [], "state": "open", "pull_request": {"merged": false, "draft": false}, "repository": {"full_name": "openSUSE/geectl"}}"#;
         let pr_122 = r#"{"number": 122, "user": {"login": "scarabeusiv\nforged"}, "title": "line1\nline2", "body": "A test PR body.", "labels": [{"name": "bug"}], "state": "open", "draft": false, "merged": false, "mergeable": true, "head": {"label": "scarabeusiv:change-review-state", "ref": "change-review-state", "sha": "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa", "repo": {"full_name": "scarabeusiv/geectl"}}, "base": {"label": "main", "ref": "main", "sha": "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa", "repo": {"full_name": "openSUSE/geectl"}}}"#;
         let http = FakeHttpClient::new()
+            .with(
+                "https://src.opensuse.org/api/v1/user",
+                r#"{"login": "scarabeusiv\nforged"}"#,
+            )
             .with(search_url, &format!("[{open_122}]"))
             .with(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
@@ -2630,9 +3131,13 @@ mod tests {
         // A search item the read-back could not fetch (404) is
         // skipped, not shown: without a view warning the piped
         // view reads as complete with silently fewer rows.
-        let search_url = "https://src.opensuse.org/api/v1/repos/issues/search?type=pulls&state=all&page=1&limit=50";
+        let search_url = "https://src.opensuse.org/api/v1/repos/issues/search?type=pulls&state=open&created_by=scarabeusiv&page=1&limit=50";
         let open_122 = r#"{"number": 122, "user": {"login": "scarabeusiv"}, "title": "change_review_state", "body": "A test PR body.", "labels": [], "state": "open", "pull_request": {"merged": false, "draft": false}, "repository": {"full_name": "openSUSE/geectl"}}"#;
         let http = FakeHttpClient::new()
+            .with(
+                "https://src.opensuse.org/api/v1/user",
+                r#"{"login": "scarabeusiv"}"#,
+            )
             .with(search_url, &format!("[{open_122}]"))
             .with_status(
                 "https://src.opensuse.org/api/v1/repos/openSUSE/geectl/pulls/122",
@@ -2677,9 +3182,13 @@ mod tests {
         let _clock = crate::observer::PinnedToday::pin();
         // A multi-line arm error must not inject extra
         // warning-styled lines into the view.
-        let search_url = "https://api.opensuse.org/search/request?match=state%5B%40name%3D%27new%27%20or%20%40name%3D%27review%27%20or%20%40name%3D%27declined%27%5D";
-        let http =
-            FakeHttpClient::new().with(search_url, "<collection matches=\"0\"></collection>");
+        let search_url = "https://api.opensuse.org/search/request?match=%40creator%3D%27freshcrab%27%20and%20state%5B%40name%3D%27new%27%20or%20%40name%3D%27review%27%5D";
+        let http = FakeHttpClient::new()
+            .with(search_url, "<collection matches=\"0\"></collection>")
+            .with(
+                "https://api.opensuse.org/search/request?match=%40creator%3D%27freshcrab%27%20and%20state%5B%40name%3D%27declined%27%5D",
+                "<collection matches=\"0\"></collection>",
+            );
         // A real (empty) config and an empty budget ledger, so
         // the only warning line in the view is the arm error the
         // test pins.
@@ -2727,8 +3236,13 @@ mod tests {
         // against a 60 s stall, so the test proves the wait ends at
         // the deadline — an implementation without one would sit in
         // the stall for the full 60 s and render rows instead.
-        let search_url = "https://src.opensuse.org/api/v1/repos/issues/search?type=pulls&state=all&page=1&limit=50";
-        let http = FakeHttpClient::new().with_stalled(search_url);
+        let search_url = "https://src.opensuse.org/api/v1/repos/issues/search?type=pulls&state=open&created_by=scarabeusiv&page=1&limit=50";
+        let http = FakeHttpClient::new()
+            .with(
+                "https://src.opensuse.org/api/v1/user",
+                r#"{"login": "scarabeusiv"}"#,
+            )
+            .with_stalled(search_url);
         let scan = InstanceScan {
             instances: vec![Instance {
                 alias: "gitea".to_string(),
@@ -2758,18 +3272,595 @@ mod tests {
         .unwrap();
         assert!(view.contains("0 row(s)"), "view was: {view}");
         assert!(
-            view.contains("warning: gitea gitea search failed:"),
+            view.contains("warning: gitea gitea open search failed:"),
             "view was: {view}"
         );
         assert!(view.contains("search deadline reached"), "view was: {view}");
     }
 
     #[test]
-    fn search_deadline_is_the_detail_deadline() {
-        // The constant is the detail deadline, not a second copy
-        // of its value: a drifted literal would silently re-split
-        // the two deadlines the doc claims are the same.
-        assert_eq!(STATUS_SEARCH_DEADLINE_SECS, STATUS_DETAIL_DEADLINE_SECS);
+    fn run_status_unresolved_acting_login_refuses_unbounded_search() {
+        // No acting login, no search: an OBS bearer credential
+        // names no username and a Gitea `whoami` that fails
+        // leaves the creator unknown, so both legs fail closed
+        // instead of reading every creator's history (the OBS
+        // timeout / Gitea `search_too_broad` failure). The canned
+        // search answers would render rows if either leg searched
+        // unscoped.
+        let obs_search = "https://api.opensuse.org/search/request?match=state%5B%40name%3D%27new%27%20or%20%40name%3D%27review%27%5D";
+        let gitea_search = "https://src.opensuse.org/api/v1/repos/issues/search?type=pulls&state=all&page=1&limit=50";
+        let http = FakeHttpClient::new()
+            .with(obs_search, "<collection matches=\"0\"></collection>")
+            .with(gitea_search, "[]");
+        let scan = InstanceScan {
+            instances: vec![
+                Instance {
+                    alias: "obs".to_string(),
+                    alias_configured: false,
+                    url: "https://api.opensuse.org".to_string(),
+                    obs_credentials: Some(geectl::auth::Credentials::Bearer {
+                        token: "token".to_string(),
+                    }),
+                    gitea_credentials: None,
+                    obs_descriptor: None,
+                    gitea_descriptor: None,
+                    obs_error: None,
+                    devel_gitea_credentials: None,
+                    gitea_error: None,
+                },
+                Instance {
+                    alias: "gitea".to_string(),
+                    alias_configured: false,
+                    url: "https://src.opensuse.org".to_string(),
+                    obs_credentials: None,
+                    gitea_credentials: Some(geectl::auth::Credentials::Bearer {
+                        token: "token".to_string(),
+                    }),
+                    obs_descriptor: None,
+                    gitea_descriptor: None,
+                    obs_error: None,
+                    devel_gitea_credentials: None,
+                    gitea_error: None,
+                },
+            ],
+            unscannable: Vec::new(),
+        };
+        let view = run_status_on(
+            Arc::new(http),
+            None,
+            40,
+            &scan,
+            &missing_queue_path(),
+            &missing_config_path(),
+        )
+        .unwrap();
+        assert_eq!(view.matches("0 row(s)").count(), 2, "view was: {view}");
+        assert_eq!(
+            view.matches("refusing an unbounded search").count(),
+            4,
+            "view was: {view}"
+        );
+        // The failure reason rides the warning: a bare unknown
+        // cannot tell a missing username from a failed `whoami`.
+        assert!(
+            view.contains("the OBS credentials name no username"),
+            "view was: {view}"
+        );
+    }
+
+    #[test]
+    fn run_status_empty_acting_login_refuses_unbounded_search() {
+        // A `whoami` answering an empty login scopes nothing: a
+        // creator filter on "" paginates the instance-wide set.
+        // The leg fails closed like an unresolved login.
+        let http = FakeHttpClient::new()
+            .with(
+                "https://src.opensuse.org/api/v1/user",
+                r#"{"login": "  "}"#,
+            )
+            .with(
+                "https://src.opensuse.org/api/v1/repos/issues/search?type=pulls&state=open&created_by=%20%20&page=1&limit=50",
+                "[]",
+            );
+        let scan = InstanceScan {
+            instances: vec![Instance {
+                alias: "gitea".to_string(),
+                alias_configured: false,
+                url: "https://src.opensuse.org".to_string(),
+                obs_credentials: None,
+                gitea_credentials: Some(geectl::auth::Credentials::Bearer {
+                    token: "token".to_string(),
+                }),
+                obs_descriptor: None,
+                gitea_descriptor: None,
+                obs_error: None,
+                devel_gitea_credentials: None,
+                gitea_error: None,
+            }],
+            unscannable: Vec::new(),
+        };
+        let view = run_status_on(
+            Arc::new(http),
+            None,
+            40,
+            &scan,
+            &missing_queue_path(),
+            &missing_config_path(),
+        )
+        .unwrap();
+        assert!(view.contains("0 row(s)"), "view was: {view}");
+        assert!(
+            view.contains("the acting login is empty"),
+            "view was: {view}"
+        );
+        assert!(
+            view.contains("refusing an unbounded search"),
+            "view was: {view}"
+        );
+    }
+
+    #[test]
+    fn run_status_auth_rejection_skips_later_instances() {
+        // A rejected Gitea credential is presented once: the
+        // second instance, sharing that credential, is skipped
+        // with a warning even though its canned `whoami` and
+        // search would succeed. The third instance carries a
+        // distinct credential: its `whoami` and both searches
+        // run and its rows render — the rejection skips only
+        // its own credential group, never every later instance.
+        let open_124 = r#"{"number": 124, "user": {"login": "scarabeusiv"}, "title": "distinct_credential_open", "body": "A test PR body.", "labels": [], "state": "open", "pull_request": {"merged": false, "draft": false}, "repository": {"full_name": "openSUSE/geectl"}}"#;
+        let closed_125 = r#"{"number": 125, "user": {"login": "scarabeusiv"}, "title": "distinct_credential_closed", "body": "A test PR body.", "labels": [], "state": "closed", "pull_request": {"merged": false, "draft": false}, "repository": {"full_name": "openSUSE/geectl"}}"#;
+        let pr_124 = r#"{"number": 124, "user": {"login": "scarabeusiv"}, "title": "distinct_credential_open", "body": "A test PR body.", "labels": [], "state": "open", "draft": false, "merged": false, "mergeable": true, "head": {"label": "scarabeusiv:distinct-open", "ref": "distinct-open", "sha": "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa", "repo": {"full_name": "scarabeusiv/geectl"}}, "base": {"label": "main", "ref": "main", "sha": "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa", "repo": {"full_name": "openSUSE/geectl"}}}"#;
+        let pr_125 = r#"{"number": 125, "user": {"login": "scarabeusiv"}, "title": "distinct_credential_closed", "body": "A test PR body.", "labels": [], "state": "closed", "draft": false, "merged": false, "mergeable": true, "head": {"label": "scarabeusiv:distinct-closed", "ref": "distinct-closed", "sha": "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa", "repo": {"full_name": "scarabeusiv/geectl"}}, "base": {"label": "main", "ref": "main", "sha": "e490820bfabf010f5f267335067a52757aca72af2f62b02e38dad0d43a50f7aa", "repo": {"full_name": "openSUSE/geectl"}}}"#;
+        let http = FakeHttpClient::new()
+            .with_status("https://src.opensuse.org/api/v1/user", 401, "unauthorized")
+            .with(
+                "https://gitea.example.com/api/v1/user",
+                r#"{"login": "scarabeusiv"}"#,
+            )
+            .with(
+                "https://gitea.example.com/api/v1/repos/issues/search?type=pulls&state=open&created_by=scarabeusiv&page=1&limit=50",
+                "[]",
+            )
+            .with(
+                "https://gitea2.example.com/api/v1/user",
+                r#"{"login": "scarabeusiv"}"#,
+            )
+            .with(
+                "https://gitea2.example.com/api/v1/repos/issues/search?type=pulls&state=open&created_by=scarabeusiv&page=1&limit=50",
+                &format!("[{open_124}]"),
+            )
+            .with(
+                "https://gitea2.example.com/api/v1/repos/issues/search?type=pulls&state=closed&created_by=scarabeusiv&page=1&limit=50",
+                &format!("[{closed_125}]"),
+            )
+            .with(
+                "https://gitea2.example.com/api/v1/repos/openSUSE/geectl/pulls/124",
+                pr_124,
+            )
+            .with(
+                "https://gitea2.example.com/api/v1/repos/openSUSE/geectl/pulls/125",
+                pr_125,
+            );
+        let instance = |alias: &str, url: &str| Instance {
+            alias: alias.to_string(),
+            alias_configured: false,
+            url: url.to_string(),
+            obs_credentials: None,
+            gitea_credentials: Some(geectl::auth::Credentials::Bearer {
+                token: "token".to_string(),
+            }),
+            obs_descriptor: None,
+            gitea_descriptor: None,
+            obs_error: None,
+            devel_gitea_credentials: None,
+            gitea_error: None,
+        };
+        let scan = InstanceScan {
+            instances: vec![
+                instance("first", "https://src.opensuse.org"),
+                instance("second", "https://gitea.example.com"),
+                Instance {
+                    alias: "third".to_string(),
+                    alias_configured: false,
+                    url: "https://gitea2.example.com".to_string(),
+                    obs_credentials: None,
+                    gitea_credentials: Some(geectl::auth::Credentials::Bearer {
+                        token: "distinct-token".to_string(),
+                    }),
+                    obs_descriptor: None,
+                    gitea_descriptor: None,
+                    obs_error: None,
+                    devel_gitea_credentials: None,
+                    gitea_error: None,
+                },
+            ],
+            unscannable: Vec::new(),
+        };
+        let view = run_status_on(
+            Arc::new(http),
+            None,
+            40,
+            &scan,
+            &missing_queue_path(),
+            &missing_config_path(),
+        )
+        .unwrap();
+        assert!(
+            view.contains("second gitea open search skipped: authentication already rejected"),
+            "view was: {view}"
+        );
+        assert!(
+            view.contains("second gitea closed search skipped: authentication already rejected"),
+            "view was: {view}"
+        );
+        // The distinct credential is not skipped: both its legs
+        // ran and both rows render under its header.
+        assert!(
+            view.contains("== third (https://gitea2.example.com): 2 row(s)"),
+            "view was: {view}"
+        );
+        assert!(
+            view.contains("gitea:openSUSE/geectl#124"),
+            "view was: {view}"
+        );
+        assert!(
+            view.contains("gitea:openSUSE/geectl#125"),
+            "view was: {view}"
+        );
+        assert!(
+            !view.contains("third gitea open search skipped"),
+            "view was: {view}"
+        );
+        assert!(
+            !view.contains("third gitea closed search skipped"),
+            "view was: {view}"
+        );
+    }
+
+    #[test]
+    fn fallback_view_labels_rows_like_status_view_and_warns_on_truncation() {
+        // The detail-budget fallback shares status_view's
+        // selection and labels: a decline reads "declined" and a
+        // Gitea row "not an OBS submit request" — only the
+        // non-decline OBS row, whose check the detail phase
+        // would have run, blames the detail budget — and the
+        // row-limit cut warns instead of truncating silently.
+        use geectl::pull_request::{PullRequestEndpoint, PullRequestRef};
+        let summary = |reference: PullRequestRef, status: PullRequestStatus| PullRequestSummary {
+            reference,
+            title: "title".to_string(),
+            author: "alice".to_string(),
+            status,
+            source: PullRequestEndpoint {
+                repository: "home:alice/foo".to_string(),
+                ..PullRequestEndpoint::default()
+            },
+            target: PullRequestEndpoint {
+                repository: "devel:foo/foo".to_string(),
+                ..PullRequestEndpoint::default()
+            },
+            action_count: 1,
+        };
+        let gitea = |number: u64| PullRequestRef::Gitea {
+            owner: "alice".to_string(),
+            repo: "foo".to_string(),
+            number,
+        };
+        let mut multi = summary(PullRequestRef::Obs(6), PullRequestStatus::Open);
+        multi.action_count = 3;
+        let summaries = vec![
+            summary(PullRequestRef::Obs(1), PullRequestStatus::Open),
+            summary(PullRequestRef::Obs(2), PullRequestStatus::Declined),
+            summary(gitea(3), PullRequestStatus::Open),
+            summary(gitea(4), PullRequestStatus::Closed),
+            multi,
+            summary(PullRequestRef::Obs(5), PullRequestStatus::Open),
+        ];
+        let view = fallback_view(
+            &summaries,
+            5,
+            "detail budget reached".to_string(),
+            "detail budget reached",
+        );
+        assert_eq!(view.total, 6);
+        assert_eq!(view.shown, 5);
+        assert!(view.truncated);
+        assert!(
+            view.warnings
+                .iter()
+                .any(|warning| warning == "detail budget reached"),
+            "warnings were: {:?}",
+            view.warnings
+        );
+        assert!(
+            view.warnings
+                .iter()
+                .any(|warning| warning.contains("5 of 6 shown") && warning.contains("row limit 5")),
+            "warnings were: {:?}",
+            view.warnings
+        );
+        let reason = |reference: &str| {
+            view.rows
+                .iter()
+                .find(|row| row.reference == reference)
+                .map(|row| match &row.stale {
+                    StaleState::NotChecked { reason } => (reason.clone(), row.note.clone()),
+                    other => panic!("row {reference} not NotChecked: {other:?}"),
+                })
+        };
+        // Declines (OBS declined, Gitea closed) keep their own
+        // label and no note; the Gitea open row is not an OBS
+        // submit request; only the OBS open row carries the
+        // detail-budget reason and its not-fetched note.
+        assert_eq!(
+            reason("obs:2"),
+            Some(("declined".to_string(), String::new()))
+        );
+        assert_eq!(
+            reason("gitea:alice/foo#4"),
+            Some(("declined".to_string(), String::new()))
+        );
+        assert_eq!(
+            reason("gitea:alice/foo#3"),
+            Some(("not an OBS submit request".to_string(), String::new()))
+        );
+        assert_eq!(
+            reason("obs:1"),
+            Some((
+                "detail budget reached".to_string(),
+                "(not fetched: detail budget reached)".to_string()
+            ))
+        );
+        // A multi-action OBS row pins no single revision: its
+        // own label, never the detail budget.
+        assert_eq!(
+            reason("obs:6"),
+            Some(("3 actions".to_string(), String::new()))
+        );
+    }
+
+    #[test]
+    fn run_status_legs_parallel_partial_past_deadline() {
+        // Both legs stalled, one shared 1 s deadline: parallel
+        // legs finish near 1 s, not 2 s sequential, and both
+        // warn while the store sections still render.
+        let obs_search = "https://api.opensuse.org/search/request?match=%40creator%3D%27freshcrab%27%20and%20state%5B%40name%3D%27new%27%20or%20%40name%3D%27review%27%5D";
+        let gitea_search = "https://api.opensuse.org/api/v1/repos/issues/search?type=pulls&state=open&created_by=scarabeusiv&page=1&limit=50";
+        let http = FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/api/v1/user",
+                r#"{"login": "scarabeusiv"}"#,
+            )
+            .with_stalled(obs_search)
+            .with_stalled(gitea_search);
+        let scan = InstanceScan {
+            instances: vec![Instance {
+                alias: "default".to_string(),
+                alias_configured: false,
+                url: "https://api.opensuse.org".to_string(),
+                obs_credentials: Some(geectl::auth::Credentials::Basic {
+                    username: "freshcrab".to_string(),
+                    password: "secret".to_string(),
+                }),
+                gitea_credentials: Some(geectl::auth::Credentials::Bearer {
+                    token: "token".to_string(),
+                }),
+                obs_descriptor: None,
+                gitea_descriptor: None,
+                obs_error: None,
+                devel_gitea_credentials: None,
+                gitea_error: None,
+            }],
+            unscannable: Vec::new(),
+        };
+        let started = std::time::Instant::now();
+        let view = run_status_on_with_search_deadline(
+            Arc::new(http),
+            None,
+            40,
+            &scan,
+            1,
+            &missing_queue_path(),
+            &missing_config_path(),
+        )
+        .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(1900),
+            "legs ran sequentially: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            view.matches("search deadline reached").count(),
+            4,
+            "view was: {view}"
+        );
+        assert!(view.contains("== held filings"), "view was: {view}");
+    }
+
+    #[test]
+    fn run_status_unrepresentable_search_deadline_errors_instead_of_panicking() {
+        // The public entry point takes an arbitrary u64: u64::MAX
+        // seconds cannot be represented as an Instant deadline, so
+        // it returns a descriptive error instead of panicking on
+        // the deadline addition.
+        let scan = InstanceScan {
+            instances: Vec::new(),
+            unscannable: Vec::new(),
+        };
+        let error = run_status_on_with_search_deadline(
+            Arc::new(FakeHttpClient::new()),
+            None,
+            40,
+            &scan,
+            u64::MAX,
+            &missing_queue_path(),
+            &missing_config_path(),
+        )
+        .unwrap_err();
+        assert!(error.contains("search deadline"), "error was: {error}");
+    }
+
+    #[test]
+    fn fallback_view_orders_declines_first_like_status_view() {
+        // Limit 4 over four declines and one open row: selection
+        // backfills as decline, decline, open, decline, and the
+        // fallback must apply status_view's stable declines-first
+        // ordering so a detail timeout does not reorder the rows.
+        use geectl::pull_request::{PullRequestEndpoint, PullRequestRef};
+        let summary = |id: u64, status: PullRequestStatus| PullRequestSummary {
+            reference: PullRequestRef::Obs(id),
+            title: "title".to_string(),
+            author: "alice".to_string(),
+            status,
+            source: PullRequestEndpoint {
+                repository: "home:alice/foo".to_string(),
+                ..PullRequestEndpoint::default()
+            },
+            target: PullRequestEndpoint {
+                repository: "devel:foo/foo".to_string(),
+                ..PullRequestEndpoint::default()
+            },
+            action_count: 1,
+        };
+        let summaries = vec![
+            summary(1, PullRequestStatus::Declined),
+            summary(2, PullRequestStatus::Declined),
+            summary(3, PullRequestStatus::Declined),
+            summary(4, PullRequestStatus::Declined),
+            summary(5, PullRequestStatus::Open),
+        ];
+        let view = fallback_view(
+            &summaries,
+            4,
+            "detail budget reached".to_string(),
+            "detail budget reached",
+        );
+        let references: Vec<&str> = view.rows.iter().map(|row| row.reference.as_str()).collect();
+        assert_eq!(references, ["obs:1", "obs:2", "obs:3", "obs:5"]);
+    }
+
+    #[test]
+    fn run_status_gitea_whoami_resolved_once_per_instance_credential() {
+        // The open leg and its serialized closed follower share
+        // one instance and credential: the successful whoami is
+        // reused, so the shared search budget pays it once.
+        let http = Arc::new(
+            FakeHttpClient::new()
+                .with(
+                    "https://src.opensuse.org/api/v1/user",
+                    r#"{"login": "scarabeusiv"}"#,
+                )
+                .with(
+                    "https://src.opensuse.org/api/v1/repos/issues/search?type=pulls&state=open&created_by=scarabeusiv&page=1&limit=50",
+                    "[]",
+                )
+                .with(
+                    "https://src.opensuse.org/api/v1/repos/issues/search?type=pulls&state=closed&created_by=scarabeusiv&page=1&limit=50",
+                    "[]",
+                ),
+        );
+        let scan = InstanceScan {
+            instances: vec![Instance {
+                alias: "gitea".to_string(),
+                alias_configured: false,
+                url: "https://src.opensuse.org".to_string(),
+                obs_credentials: None,
+                gitea_credentials: Some(geectl::auth::Credentials::Bearer {
+                    token: "token".to_string(),
+                }),
+                obs_descriptor: None,
+                gitea_descriptor: None,
+                obs_error: None,
+                devel_gitea_credentials: None,
+                gitea_error: None,
+            }],
+            unscannable: Vec::new(),
+        };
+        let view = run_status_on(
+            Arc::clone(&http) as Arc<dyn geectl::http::HttpClient + Send + Sync>,
+            None,
+            40,
+            &scan,
+            &missing_queue_path(),
+            &missing_config_path(),
+        )
+        .unwrap();
+        assert!(view.contains("0 row(s)"), "view was: {view}");
+        let whoami_calls = http
+            .bearer_gets()
+            .iter()
+            .chain(http.gets().iter())
+            .filter(|url| url.as_str() == "https://src.opensuse.org/api/v1/user")
+            .count();
+        assert_eq!(whoami_calls, 1, "bearer gets: {:?}", http.bearer_gets());
+    }
+
+    #[test]
+    fn run_status_detail_budget_is_independent_of_search_deadline() {
+        // A 1 s explicit search deadline does not shorten the
+        // 4 s detail budget: a stalled STALE lookup is collected
+        // against the full detail budget, so the view returns
+        // well past the search deadline with the budget warning.
+        let search_url = "https://api.opensuse.org/search/request?match=%40creator%3D%27freshcrab%27%20and%20state%5B%40name%3D%27new%27%20or%20%40name%3D%27review%27%5D";
+        let collection = "<collection matches=\"1\"><request creator=\"freshcrab\" id=\"1\"><action type=\"submit\"><source package=\"foo\" project=\"home:alice\" /><target package=\"foo\" project=\"openSUSE:Factory\" /></action><state name=\"review\" when=\"2010-12-27T01:36:29\" who=\"alice\" /></request></collection>";
+        let http = FakeHttpClient::new()
+            .with(search_url, collection)
+            .with(
+                "https://api.opensuse.org/search/request?match=%40creator%3D%27freshcrab%27%20and%20state%5B%40name%3D%27declined%27%5D",
+                "<collection matches=\"0\"></collection>",
+            )
+            .with_stalled("https://api.opensuse.org/request/1?withhistory=1");
+        let started = std::time::Instant::now();
+        let view = run_status_on_with_search_deadline(
+            Arc::new(http),
+            None,
+            40,
+            &obs_only_scan(None, None),
+            1,
+            &missing_queue_path(),
+            &missing_config_path(),
+        )
+        .unwrap();
+        assert!(
+            started.elapsed() >= Duration::from_secs(2),
+            "detail budget was shortened by the search deadline: {:?}",
+            started.elapsed()
+        );
+        assert!(view.contains("detail budget reached"), "view was: {view}");
+    }
+
+    #[test]
+    fn status_live_budget_is_seconds() {
+        // The whole live phase fits the budget: search legs in
+        // parallel plus detail lookups, in seconds not minutes.
+        assert_eq!(STATUS_SEARCH_DEADLINE_SECS + STATUS_DETAIL_BUDGET_SECS, 12);
+    }
+
+    #[test]
+    fn run_status_store_sections_precede_live() {
+        // Store sections render first: held filings appear before
+        // the live instance header even though the live leg runs.
+        let search_url = "https://api.opensuse.org/search/request?match=%40creator%3D%27freshcrab%27%20and%20state%5B%40name%3D%27new%27%20or%20%40name%3D%27review%27%5D";
+        let http = FakeHttpClient::new()
+            .with(search_url, "<collection matches=\"0\"></collection>")
+            .with(
+                "https://api.opensuse.org/search/request?match=%40creator%3D%27freshcrab%27%20and%20state%5B%40name%3D%27declined%27%5D",
+                "<collection matches=\"0\"></collection>",
+            );
+        let view = run_status_on(
+            Arc::new(http),
+            None,
+            40,
+            &obs_only_scan(None, None),
+            &missing_queue_path(),
+            &missing_config_path(),
+        )
+        .unwrap();
+        assert!(
+            view.find("== held filings").unwrap() < view.find("== default (").unwrap(),
+            "view was: {view}"
+        );
     }
 
     fn live() -> DryRun {

@@ -2,11 +2,11 @@
 .el .ds Aq '
 .TH freshcrab-status 1  "freshcrab-status 0.2.2" 
 .SH NAME
-freshcrab\-status \- print the live unified status view: open OBS submit requests and Gitea pull requests across all configured instances, declines first, with STALE checks on the OBS rows, plus the store\-read sections from the queue store (held filings, escalated entries, in\-progress locks with their step and refs, parked records with their reconciliation state, review action caps)
+freshcrab\-status \- print the unified status view: store\-read sections first (held filings, escalated entries, in\-progress locks with their step and refs, parked records with their reconciliation state, review action caps), then the acting login\*(Aqs own OBS submit requests and Gitea pull requests across all configured instances, declines first, with STALE checks on the OBS rows, inside a seconds\-scale live budget with partial results past it
 .SH SYNOPSIS
 \fBfreshcrab status\fR [\fB\-\-config\fR] [\fB\-\-limit\fR] [\fB\-\-packages\fR] [\fB\-\-json\fR] [\fB\-\-packages\-file\fR] [\fB\-\-in\-flight\fR] [\fB\-\-maintainer\fR] [\fB\-h\fR|\fB\-\-help\fR] 
 .SH DESCRIPTION
-print the live unified status view: open OBS submit requests and Gitea pull requests across all configured instances, declines first, with STALE checks on the OBS rows, plus the store\-read sections from the queue store (held filings, escalated entries, in\-progress locks with their step and refs, parked records with their reconciliation state, review action caps)
+print the unified status view: store\-read sections first (held filings, escalated entries, in\-progress locks with their step and refs, parked records with their reconciliation state, review action caps), then the acting login\*(Aqs own OBS submit requests and Gitea pull requests across all configured instances, declines first, with STALE checks on the OBS rows, inside a seconds\-scale live budget with partial results past it
 .SH OPTIONS
 .TP
 \fB\-\-config\fR \fI<path>\fR
