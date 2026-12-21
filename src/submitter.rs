@@ -18,8 +18,18 @@
 //!   filing: a cell broken in both versions moves, a cell the
 //!   candidate broke is a regression that defers the filing for
 //!   determination, and a broken candidate cell with no settled
-//!   previous-version evidence defers it undetermined. A
-//!   maintenance incident is stricter: 100% 1:1 old/new across
+//!   previous-version evidence defers it undetermined. An open
+//!   submit request that is exactly the filing — same source
+//!   project and package pinned to a revision carrying the
+//!   current source tree, same target project and package,
+//!   cleanup on accept with no other accept option, the filing's
+//!   description, and the acting login as creator when known —
+//!   is adopted as filed instead of duplicate-escalating: the
+//!   filing landed outside the
+//!   submitter (or raced it), and adopting records the sr_id the
+//!   delta watch then tracks. A different open request is a
+//!   foreign duplicate and still escalates. A maintenance
+//!   incident is stricter: 100% 1:1 old/new across
 //!   every arch, cell and multibuild flavor of the specified
 //!   repository, exact same settled build status, zero
 //!   regression — the devel subset sampling never applies
@@ -83,7 +93,7 @@ use geectl::error::{ErrorKind, GeectlError};
 use geectl::gitea::PrCreateOptions;
 use geectl::obs::{
     CveId, ForwardLine, MaintenanceIncidentPayload, NamedRole, Owner, Request, RequestAction,
-    RequestSearch, RequestState, RevisionSpec, SrPayload,
+    RequestSearch, RequestState, RevisionSpec, SourceUpdate, SrPayload,
 };
 use geectl::pull_request::{MaintenanceTarget, PullRequestRef, Submitted};
 use std::collections::BTreeMap;
@@ -332,9 +342,11 @@ enum FileOutcome {
     /// A re-checked leg failed: drop the filing, keep the entry
     /// pending — the worker rebuilds the filing next cycle.
     Stale(String),
-    /// The server already holds the request: drop the filing and
-    /// escalate for a human (the open request may be another
-    /// maintainer's, or a crash-recovery duplicate).
+    /// The server already holds a different request: drop the
+    /// filing and escalate for a human (the open request may be
+    /// another maintainer's, or a crash-recovery duplicate). An
+    /// open request that is exactly this filing is `Filed`
+    /// instead (see `exact_open_submit_request`).
     Duplicate { reason: String },
     /// The payload cannot be built: retrying would fail the same
     /// way forever. Drop the filing and escalate.
@@ -1489,18 +1501,60 @@ fn file_submit(
     lock_fresh: bool,
     dry_run: &DryRun,
 ) -> FileOutcome {
-    // The pre-check: never file a submit when an open SR for the
-    // package already exists — the create would fail as a duplicate,
-    // and the open SR may be another maintainer's. The check names
-    // the devel package recorded in the filing: the SR targets the
-    // renamed package, so the Factory name misses it.
     let package = filing
         .source_packages
         .first()
         .map(String::as_str)
         .unwrap_or(entry.package.as_str());
+    // The payload builds first: its cleanup-scope refusal judges
+    // the source before any adoption below, so a filing naming a
+    // foreign source escalates instead of adopting an open SR
+    // filed from that source.
+    let payload = match build_submit_payload(filing, own_home) {
+        Ok(payload) => payload,
+        Err(reason) => return FileOutcome::Fatal { reason },
+    };
+    // The pre-check: never file a submit when an open SR for the
+    // package already exists — the create would fail as a
+    // duplicate, and the open SR may be another maintainer's.
+    // The check names the devel package recorded in the filing:
+    // the SR targets the renamed package, so the Factory name
+    // misses it. An open SR that is exactly this filing is
+    // adopted as filed instead: it landed outside the submitter,
+    // and duplicate-escalating it would drop the filing and lose
+    // the sr_id. Live runs only: a dry-run plans, it does not
+    // adopt a filing it never made.
     match gateway.has_open_sr(package) {
         Ok(true) => {
+            if dry_run.live() {
+                match exact_open_submit_request(gateway, filing, package) {
+                    Ok(ExactOpenSr::Adopted(id)) => return FileOutcome::Filed(id),
+                    Ok(ExactOpenSr::Ambiguous(ids)) => {
+                        return FileOutcome::Duplicate {
+                            reason: format!(
+                                "multiple exact open submit requests for {}: {}; escalating instead of adopting one",
+                                entry.package,
+                                ids.join(", ")
+                            ),
+                        };
+                    }
+                    Ok(ExactOpenSr::None) => {}
+                    Err(err) => {
+                        if is_auth_error(&err) {
+                            return FileOutcome::AuthFailed { forge: "OBS" };
+                        }
+                        restore_attempt_on_pre_failure(queue, entry, lock_fresh, dry_run);
+                        return FileOutcome::Retryable {
+                            reason: format!(
+                                "cannot check for an exact open SR for {}: {err}",
+                                entry.package
+                            ),
+                            validator_refusal_rule: None,
+                            reached_post: false,
+                        };
+                    }
+                }
+            }
             return FileOutcome::Duplicate {
                 reason: format!("submit request already open for {}", entry.package),
             };
@@ -1521,10 +1575,6 @@ fn file_submit(
             };
         }
     }
-    let payload = match build_submit_payload(filing, own_home) {
-        Ok(payload) => payload,
-        Err(reason) => return FileOutcome::Fatal { reason },
-    };
     if let Err(reason) = record_filing_intent(queue, entry, filing, dry_run) {
         // The record runs before the POST: nothing was attempted,
         // so give back the attempt the lock take spent.
@@ -1538,15 +1588,241 @@ fn file_submit(
     match post_error::post_once(|| gateway.file_submit(&payload, dry_run)) {
         Ok(Some(filed)) => FileOutcome::Filed(filed.id),
         Ok(None) => FileOutcome::Planned,
-        Err(err) => map_filing_error(
-            err,
-            &entry.package,
-            "OBS",
-            "filing the submit",
-            "submit request",
-            is_open_submit_duplicate,
-        ),
+        Err(err) => {
+            // The race: the exact SR landed between the pre-check
+            // and the POST, and the create refused as a duplicate.
+            // Adopt it like the pre-check does; a foreign
+            // duplicate keeps the duplicate-escalate below. A
+            // filed-foreign-duplicate is not this refusal (its
+            // matcher is the kind check in `map_filing_error`),
+            // so it never adopts over the foreign request
+            // standing next to the filed one.
+            if dry_run.live() && is_open_submit_duplicate(&err.error().error) {
+                match exact_open_submit_request(gateway, filing, package) {
+                    Ok(ExactOpenSr::Adopted(id)) => return FileOutcome::Filed(id),
+                    Ok(ExactOpenSr::Ambiguous(ids)) => {
+                        return FileOutcome::Duplicate {
+                            reason: format!(
+                                "multiple exact open submit requests for {}: {}; escalating instead of adopting one",
+                                entry.package,
+                                ids.join(", ")
+                            ),
+                        };
+                    }
+                    Ok(ExactOpenSr::None) => {}
+                    Err(lookup_err) => {
+                        if is_auth_error(&lookup_err) {
+                            return FileOutcome::AuthFailed { forge: "OBS" };
+                        }
+                        // The POST was attempted and refused; the
+                        // filing stays and the pre-check adopts
+                        // the exact SR next cycle.
+                        return FileOutcome::Retryable {
+                            reason: format!(
+                                "cannot check for an exact open SR for {}: {lookup_err}",
+                                entry.package
+                            ),
+                            validator_refusal_rule: None,
+                            reached_post: true,
+                        };
+                    }
+                }
+            }
+            map_filing_error(
+                err,
+                &entry.package,
+                "OBS",
+                "filing the submit",
+                "submit request",
+                is_open_submit_duplicate,
+            )
+        }
     }
+}
+
+/// What the exact-open-SR lookup found for a submit filing.
+enum ExactOpenSr {
+    /// One open request is exactly this filing: adopt it as
+    /// filed under its id.
+    Adopted(String),
+    /// No open request is exactly this filing: the open request
+    /// the pre-check saw is foreign, or there is none.
+    None,
+    /// More than one open request is exactly this filing: which
+    /// one the entry tracks is undecidable, so none is adopted.
+    Ambiguous(Vec<String>),
+}
+
+/// The open submit request that is exactly this filing, if one
+/// stands: every leg `exact_submit_source_rev` judges equal, and
+/// the pinned source revision still carrying the current source
+/// tree. The filing POST pins the current source
+/// (`addrevision=1`), so a request pinned to an older tree is
+/// not this filing's content — adopting it would mark the
+/// stamped update done while cleanup on acceptance deletes the
+/// branch package carrying it. An unpinned or non-carrying
+/// revision is foreign; a failed carries read is an error, so
+/// the caller defers (or stops on auth) instead of adopting
+/// blind, exactly like a failed lookup read. Only an
+/// otherwise-exact candidate pays the carries read: a foreign
+/// request's revision is never judged. The lookup names the
+/// filing's source: an exact request carries that source, so
+/// the source-scoped search finds it, while a foreign request
+/// from another branch never enters the candidate set. The
+/// search also returns declined requests, so the state leg is
+/// judged here, not by the search.
+fn exact_open_submit_request(
+    gateway: &dyn ObsGateway,
+    filing: &PendingFiling,
+    package: &str,
+) -> Result<ExactOpenSr, GeectlError> {
+    let ids = gateway.open_requests_for_package(&filing.source_project, package)?;
+    if ids.len() > 50 {
+        // Too many open requests to judge: undecidable, like the
+        // forward evaluation's open-request cap. The caller
+        // defers instead of adopting or escalating blind.
+        return Err(GeectlError::new(
+            ErrorKind::ServerError,
+            format!(
+                "too many open requests for {}/{package} to judge an exact match",
+                filing.source_project
+            ),
+        ));
+    }
+    let acting_login = gateway.acting_login();
+    let acting_login = acting_login
+        .as_deref()
+        .map(str::trim)
+        .filter(|login| !login.is_empty());
+    let mut exact: Vec<String> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for id in &ids {
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let request = gateway.show_request(id)?;
+        let Some(source_rev) = exact_submit_source_rev(&request, filing, package, acting_login)
+        else {
+            continue;
+        };
+        if gateway.source_revision_carries_current(
+            &filing.source_project,
+            package,
+            Some(source_rev),
+        )? {
+            let exact_id = request.id.to_string();
+            if !exact.contains(&exact_id) {
+                exact.push(exact_id);
+            }
+        }
+    }
+    Ok(match exact.len() {
+        0 => ExactOpenSr::None,
+        1 => ExactOpenSr::Adopted(exact.remove(0)),
+        _ => ExactOpenSr::Ambiguous(exact),
+    })
+}
+
+/// The pinned source revision of `request` when it is exactly
+/// the submit `filing` would file, else `None`: open, a single
+/// submit action, and every identity leg equal. Every `Request`
+/// and `RequestAction::Submit` field is judged or named here —
+/// no field is discarded unseen:
+///
+/// * `creator` equals the acting login when one is known (a
+///   credential with no username proves no creator, so the leg
+///   abstains and the content legs decide);
+/// * `description` equals the filing's — the text carries the
+///   version, changes and CVEs the filing claims;
+/// * `title`, `priority` and `accept_at` are unset: the filing
+///   sets none of them, so a request carrying one was shaped by
+///   someone else and escalates instead of adopting;
+/// * the state is new or review and not superseded; who moved
+///   it, when, who approved and the state comment are
+///   post-filing evolution, not identity;
+/// * reviews and history are the server's and reviewers'
+///   post-filing record, not identity; the id is the adopted
+///   output, any value;
+/// * the one submit action names the filing's source project
+///   and package, target project and package, cleanup on accept
+///   (the payload always carries cleanup; see
+///   `build_submit_payload`), neither `updatelink` nor
+///   `makeoriginolder` (accept effects the filing never sets),
+///   no acceptinfo (an open request was not accepted), and a
+///   pinned source revision — returned for the carries-current
+///   judgement, since an unpinned request freezes nothing the
+///   filing stamped.
+fn exact_submit_source_rev<'a>(
+    request: &'a Request,
+    filing: &PendingFiling,
+    package: &str,
+    acting_login: Option<&str>,
+) -> Option<&'a str> {
+    let Request {
+        id: _,
+        creator,
+        title,
+        description,
+        actions,
+        priority,
+        state,
+        reviews: _,
+        history: _,
+        accept_at,
+    } = request;
+    if title.is_some()
+        || priority.is_some()
+        || accept_at.is_some()
+        || description != &filing.description
+    {
+        return None;
+    }
+    if let Some(acting_login) = acting_login
+        && creator != acting_login
+    {
+        return None;
+    }
+    let geectl::obs::RequestStateInfo {
+        name,
+        who: _,
+        when: _,
+        created: _,
+        superseded_by,
+        approver: _,
+        comment: _,
+    } = state;
+    if !matches!(name, RequestState::New | RequestState::Review) || superseded_by.is_some() {
+        return None;
+    }
+    let [action] = actions.as_slice() else {
+        return None;
+    };
+    let RequestAction::Submit {
+        source_project,
+        source_package,
+        source_rev,
+        target_project,
+        target_package,
+        sourceupdate,
+        updatelink,
+        makeoriginolder,
+        acceptinfo,
+    } = action
+    else {
+        return None;
+    };
+    if source_project != &filing.source_project
+        || source_package != package
+        || target_project.as_deref() != Some(filing.target_project.as_str())
+        || target_package.as_deref() != Some(package)
+        || *sourceupdate != Some(SourceUpdate::Cleanup)
+        || *updatelink
+        || *makeoriginolder
+        || acceptinfo.is_some()
+    {
+        return None;
+    }
+    source_rev.as_deref().filter(|rev| !rev.is_empty())
 }
 
 fn build_submit_payload(
@@ -6832,6 +7108,587 @@ mod tests {
             "submit request already open for foo"
         );
         assert!(!report.outcomes[0].forward);
+    }
+
+    /// One open submit request document for the `submit_filing`
+    /// hop, with the legs a case varies: id, source project,
+    /// target project, cleanup, and state. The exact match is
+    /// id 1407813 from the filing's own branch to the filing's
+    /// target with cleanup, still open.
+    fn open_submit_request(
+        id: &str,
+        source_project: &str,
+        target_project: &str,
+        cleanup: bool,
+        state: &str,
+    ) -> Request {
+        let options = if cleanup {
+            "<options><sourceupdate>cleanup</sourceupdate></options>"
+        } else {
+            ""
+        };
+        parse_request(&format!(
+            "<request id=\"{id}\" creator=\"alice\">\
+               <action type=\"submit\">\
+                 <source project=\"{source_project}\" package=\"foo\" rev=\"currentrev123\" />\
+                 <target project=\"{target_project}\" package=\"foo\" />\
+                 {options}\
+               </action>\
+               <state name=\"{state}\" who=\"alice\" when=\"2026-12-21T00:00:00\" />\
+               <description>Update foo to 2.0</description>\
+             </request>"
+        ))
+        .expect("parse open submit request")
+    }
+
+    fn exact_open_submit_request(id: &str) -> Request {
+        open_submit_request(
+            id,
+            "home:alice:branches:devel:languages:python",
+            "devel:languages:python",
+            true,
+            "new",
+        )
+    }
+
+    #[test]
+    fn direct_exact_open_sr_is_adopted_as_filed() {
+        // The SR was filed outside the submitter from the
+        // filing's own branch to the filing's target with
+        // cleanup: it is this filing, already landed. The
+        // submitter adopts it as filed (sr_id recorded, entry
+        // done) instead of duplicate-escalating and losing the
+        // id, and never POSTs a second request.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record filing");
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.has_open_sr = Ok(true);
+        gateway.acting_login = Some("alice".to_string());
+        gateway.open_requests_for_package = Ok(vec!["1407813".to_string()]);
+        gateway.show_request = Ok(exact_open_submit_request("1407813"));
+        gateway.file_submit = Ok(Some(("9999999".to_string(), Vec::new())));
+        use std::cell::Cell;
+        use std::rc::Rc;
+        let posted = Rc::new(Cell::new(false));
+        let posted_hook = posted.clone();
+        *gateway.file_submit_hook.borrow_mut() = Some(Rc::new(move || {
+            posted_hook.set(true);
+        }) as Rc<dyn Fn()>);
+        let report = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
+            .expect("submitter run");
+        assert_eq!(report.direct_filed, 1);
+        assert_eq!(report.escalated, 0);
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].outcome, "filed");
+        assert_eq!(report.outcomes[0].sr_id.as_deref(), Some("1407813"));
+        assert!(!posted.get(), "adoption never POSTs a second SR");
+        assert_eq!(
+            gateway.open_requests_calls.borrow().clone(),
+            vec![(
+                "home:alice:branches:devel:languages:python".to_string(),
+                "foo".to_string()
+            )],
+            "the adoption lookup names the filing source"
+        );
+        assert_eq!(
+            gateway.source_revision_carries_calls.borrow().clone(),
+            vec![(
+                "home:alice:branches:devel:languages:python".to_string(),
+                "foo".to_string(),
+                Some("currentrev123".to_string())
+            )],
+            "the pinned revision is judged against the filing source"
+        );
+        let entry = queue.find("foo").expect("entry");
+        assert_eq!(entry.status, "done");
+        assert_eq!(entry.sr_id.as_deref(), Some("1407813"));
+        assert!(entry.pending_filing.is_none());
+    }
+
+    #[test]
+    fn direct_foreign_open_sr_still_escalates() {
+        // An open SR that is not this filing — another source, a
+        // different target, no cleanup, or no longer open — is a
+        // foreign duplicate: escalate, record no sr_id.
+        let cases = [
+            (
+                "foreign source",
+                open_submit_request(
+                    "1407814",
+                    "home:bob:branches:devel:languages:python",
+                    "devel:languages:python",
+                    true,
+                    "new",
+                ),
+            ),
+            (
+                "different target",
+                open_submit_request(
+                    "1407814",
+                    "home:alice:branches:devel:languages:python",
+                    "devel:tools",
+                    true,
+                    "new",
+                ),
+            ),
+            (
+                "no cleanup",
+                open_submit_request(
+                    "1407814",
+                    "home:alice:branches:devel:languages:python",
+                    "devel:languages:python",
+                    false,
+                    "new",
+                ),
+            ),
+            (
+                "declined",
+                open_submit_request(
+                    "1407814",
+                    "home:alice:branches:devel:languages:python",
+                    "devel:languages:python",
+                    true,
+                    "declined",
+                ),
+            ),
+        ];
+        for (label, request) in cases {
+            let dry = live();
+            let mut queue = test_queue();
+            let tree = add_stamped_entry(&mut queue);
+            queue
+                .record_pending_filing("foo", submit_filing(tree), &dry)
+                .expect("record filing");
+            let mut gateway = FakeObsGateway::new();
+            gateway.source_files = Ok(gate_files());
+            gateway.has_open_sr = Ok(true);
+            gateway.open_requests_for_package = Ok(vec!["1407814".to_string()]);
+            gateway.show_request = Ok(request);
+            let report = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
+                .expect("submitter run");
+            assert_eq!(report.direct_filed, 0, "{label}");
+            assert_eq!(report.escalated, 1, "{label}");
+            assert_eq!(report.outcomes[0].outcome, "escalated", "{label}");
+            assert_eq!(
+                report.outcomes[0].reason, "submit request already open for foo",
+                "{label}"
+            );
+            let entry = queue.find("foo").expect("entry");
+            assert_eq!(entry.status, "escalated", "{label}");
+            assert!(entry.sr_id.is_none(), "{label}");
+        }
+    }
+
+    /// One otherwise-exact open SR varied on a single exactness
+    /// leg, with the carries-current answer its pinned revision
+    /// reads: every case differs from the filing the submitter
+    /// would POST, so none may be adopted.
+    fn inexact_open_submit_requests() -> Vec<(&'static str, Request, Result<bool, GeectlError>)> {
+        fn varied(
+            label: &'static str,
+            mutate: impl FnOnce(&mut Request),
+        ) -> (&'static str, Request, Result<bool, GeectlError>) {
+            let mut request = exact_open_submit_request("1407814");
+            mutate(&mut request);
+            (label, request, Ok(true))
+        }
+        fn action(request: &mut Request) -> &mut RequestAction {
+            &mut request.actions[0]
+        }
+        let mut stale = exact_open_submit_request("1407814");
+        if let RequestAction::Submit { source_rev, .. } = action(&mut stale) {
+            *source_rev = Some("oldrev123".to_string());
+        }
+        vec![
+            // The pin names an older tree than the branch now
+            // carries: adopting it would mark the stamped update
+            // done while cleanup deletes the branch carrying it.
+            ("stale pinned revision", stale, Ok(false)),
+            varied("unpinned source", |request| {
+                if let RequestAction::Submit { source_rev, .. } = action(request) {
+                    *source_rev = None;
+                }
+            }),
+            varied("wrong description", |request| {
+                request.description = "Update foo to 1.9".to_string();
+            }),
+            varied("foreign creator", |request| {
+                request.creator = "mallory".to_string();
+            }),
+            varied("updatelink", |request| {
+                if let RequestAction::Submit { updatelink, .. } = action(request) {
+                    *updatelink = true;
+                }
+            }),
+            varied("makeoriginolder", |request| {
+                if let RequestAction::Submit {
+                    makeoriginolder, ..
+                } = action(request)
+                {
+                    *makeoriginolder = true;
+                }
+            }),
+            varied("title", |request| {
+                request.title = Some("Update foo".to_string());
+            }),
+            varied("priority", |request| {
+                request.priority = Some(geectl::obs::RequestPriority::Important);
+            }),
+            varied("scheduled acceptance", |request| {
+                request.accept_at = Some("2026-12-22T00:00:00".to_string());
+            }),
+            varied("acceptinfo", |request| {
+                if let RequestAction::Submit { acceptinfo, .. } = action(request) {
+                    *acceptinfo = Some(geectl::obs::AcceptInfo {
+                        rev: "currentrev123".to_string(),
+                        srcmd5: "a".repeat(32),
+                        oproject: None,
+                        opackage: None,
+                        osrcmd5: None,
+                        xsrcmd5: None,
+                        oxsrcmd5: None,
+                    });
+                }
+            }),
+            varied("superseded", |request| {
+                request.state.superseded_by = Some(1407815);
+            }),
+        ]
+    }
+
+    #[test]
+    fn direct_inexact_open_sr_is_never_adopted() {
+        // A stale pin, an unpinned source, edited text, another
+        // creator, or an accept option the filing never sets is
+        // a foreign duplicate on both adoption paths — the
+        // pre-check and the POST duplicate race — never this
+        // filing adopted as done.
+        for (label, request, carries) in inexact_open_submit_requests() {
+            for post_race in [false, true] {
+                let dry = live();
+                let mut queue = test_queue();
+                let tree = add_stamped_entry(&mut queue);
+                queue
+                    .record_pending_filing("foo", submit_filing(tree), &dry)
+                    .expect("record filing");
+                let mut gateway = FakeObsGateway::new();
+                gateway.source_files = Ok(gate_files());
+                gateway.acting_login = Some("alice".to_string());
+                gateway.source_revision_carries_current = carries.clone();
+                gateway.open_requests_for_package = Ok(vec!["1407814".to_string()]);
+                gateway.show_request = Ok(request.clone());
+                if post_race {
+                    gateway.has_open_sr = Ok(false);
+                    gateway.file_submit = Err(GeectlError::new(
+                        ErrorKind::AlreadyExists,
+                        "submit request already exists",
+                    ));
+                } else {
+                    gateway.has_open_sr = Ok(true);
+                }
+                let report =
+                    run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
+                        .expect("submitter run");
+                assert_eq!(report.direct_filed, 0, "{label} post_race={post_race}");
+                assert_eq!(report.escalated, 1, "{label} post_race={post_race}");
+                assert_eq!(
+                    report.outcomes[0].outcome, "escalated",
+                    "{label} post_race={post_race}"
+                );
+                assert!(
+                    report.outcomes[0]
+                        .reason
+                        .contains("submit request already open for foo"),
+                    "{label} post_race={post_race}: {}",
+                    report.outcomes[0].reason
+                );
+                let entry = queue.find("foo").expect("entry");
+                assert_eq!(entry.status, "escalated", "{label} post_race={post_race}");
+                assert!(entry.sr_id.is_none(), "{label} post_race={post_race}");
+            }
+        }
+    }
+
+    #[test]
+    fn direct_exact_open_sr_carries_failure_defers_or_stops() {
+        // The pinned revision's carries-current read fails: a
+        // transient failure defers with the filing kept (the
+        // pre-check gives back the attempt, the POST race keeps
+        // it), and an auth failure stops the run — on both
+        // adoption paths, never an adoption judged blind.
+        for post_race in [false, true] {
+            for auth in [false, true] {
+                let dry = live();
+                let mut queue = test_queue();
+                let tree = add_stamped_entry(&mut queue);
+                queue
+                    .record_pending_filing("foo", submit_filing(tree), &dry)
+                    .expect("record filing");
+                let mut gateway = FakeObsGateway::new();
+                gateway.source_files = Ok(gate_files());
+                gateway.acting_login = Some("alice".to_string());
+                gateway.source_revision_carries_current = Err(GeectlError::new(
+                    if auth {
+                        ErrorKind::AuthFailed
+                    } else {
+                        ErrorKind::ServerError
+                    },
+                    "boom",
+                ));
+                gateway.open_requests_for_package = Ok(vec!["1407813".to_string()]);
+                gateway.show_request = Ok(exact_open_submit_request("1407813"));
+                if post_race {
+                    gateway.has_open_sr = Ok(false);
+                    gateway.file_submit = Err(GeectlError::new(
+                        ErrorKind::AlreadyExists,
+                        "submit request already exists",
+                    ));
+                } else {
+                    gateway.has_open_sr = Ok(true);
+                }
+                let result =
+                    run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false);
+                if auth {
+                    assert!(result.is_err(), "post_race={post_race}: auth stops the run");
+                    // Each iteration is its own cycle: drain the
+                    // noted rejection the daemon cycle drains, so
+                    // the next iteration presents credentials again.
+                    let _ = crate::error::take_auth_rejection();
+                    continue;
+                }
+                let report = result.expect("submitter run");
+                assert_eq!(report.direct_filed, 0, "post_race={post_race}");
+                assert_eq!(report.escalated, 0, "post_race={post_race}");
+                assert_eq!(
+                    report.outcomes[0].outcome, "skipped",
+                    "post_race={post_race}"
+                );
+                assert!(
+                    report.outcomes[0]
+                        .reason
+                        .contains("cannot check for an exact open SR for foo"),
+                    "post_race={post_race}: {}",
+                    report.outcomes[0].reason
+                );
+                let entry = queue.find("foo").expect("entry");
+                assert_eq!(entry.status, "pending", "post_race={post_race}");
+                assert!(entry.pending_filing.is_some(), "post_race={post_race}");
+                assert!(entry.sr_id.is_none(), "post_race={post_race}");
+                assert_eq!(
+                    entry.attempts,
+                    u32::from(post_race),
+                    "post_race={post_race}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn direct_exact_open_sr_next_to_foreign_is_adopted() {
+        // The exact SR and a foreign one stand open together:
+        // this filing landed, so it is adopted; the foreign
+        // request is not this entry's to escalate over.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record filing");
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.has_open_sr = Ok(true);
+        gateway.acting_login = Some("alice".to_string());
+        gateway.open_requests_for_package = Ok(vec!["1407814".to_string(), "1407813".to_string()]);
+        gateway.show_request_by_id.insert(
+            "1407814".to_string(),
+            Ok(open_submit_request(
+                "1407814",
+                "home:bob:branches:devel:languages:python",
+                "devel:languages:python",
+                true,
+                "review",
+            )),
+        );
+        gateway.show_request_by_id.insert(
+            "1407813".to_string(),
+            Ok(exact_open_submit_request("1407813")),
+        );
+        let report = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
+            .expect("submitter run");
+        assert_eq!(report.direct_filed, 1);
+        assert_eq!(report.escalated, 0);
+        assert_eq!(queue.find("foo").unwrap().sr_id.as_deref(), Some("1407813"));
+    }
+
+    #[test]
+    fn direct_two_exact_open_srs_escalate_as_ambiguous() {
+        // Two exact open SRs: which one is this filing is
+        // undecidable, so neither is adopted — a human owns the
+        // duplicate pair.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record filing");
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.has_open_sr = Ok(true);
+        gateway.acting_login = Some("alice".to_string());
+        gateway.open_requests_for_package = Ok(vec!["1407813".to_string(), "1407815".to_string()]);
+        gateway.show_request_by_id.insert(
+            "1407813".to_string(),
+            Ok(exact_open_submit_request("1407813")),
+        );
+        gateway.show_request_by_id.insert(
+            "1407815".to_string(),
+            Ok(exact_open_submit_request("1407815")),
+        );
+        let report = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
+            .expect("submitter run");
+        assert_eq!(report.direct_filed, 0);
+        assert_eq!(report.escalated, 1);
+        assert!(queue.find("foo").unwrap().sr_id.is_none());
+    }
+
+    #[test]
+    fn direct_submit_post_duplicate_adopts_exact_open_sr() {
+        // The race: no open SR at the pre-check, the exact SR
+        // lands before the POST, and the create refuses as a
+        // duplicate. The exact open SR is adopted instead of
+        // duplicate-escalating the filing that landed.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record filing");
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.has_open_sr = Ok(false);
+        gateway.acting_login = Some("alice".to_string());
+        gateway.file_submit = Err(GeectlError::new(
+            ErrorKind::AlreadyExists,
+            "submit request already exists",
+        ));
+        gateway.open_requests_for_package = Ok(vec!["1407813".to_string()]);
+        gateway.show_request = Ok(exact_open_submit_request("1407813"));
+        let report = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
+            .expect("submitter run");
+        assert_eq!(report.direct_filed, 1);
+        assert_eq!(report.escalated, 0);
+        let entry = queue.find("foo").expect("entry");
+        assert_eq!(entry.status, "done");
+        assert_eq!(entry.sr_id.as_deref(), Some("1407813"));
+    }
+
+    #[test]
+    fn direct_exact_open_sr_is_not_adopted_in_dry_run() {
+        // A dry-run plans, it does not adopt: the exact open SR
+        // keeps the duplicate outcome and the lookup never runs,
+        // so a dry-run report never claims a filing it did not
+        // make.
+        let dry = DryRun::new(true);
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &live())
+            .expect("record filing");
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.has_open_sr = Ok(true);
+        gateway.open_requests_for_package = Ok(vec!["1407813".to_string()]);
+        gateway.show_request = Ok(exact_open_submit_request("1407813"));
+        let report = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
+            .expect("submitter run");
+        assert_eq!(report.direct_filed, 0);
+        assert_eq!(report.escalated, 1);
+        assert!(gateway.open_requests_calls.borrow().is_empty());
+        assert!(queue.find("foo").unwrap().sr_id.is_none());
+    }
+
+    #[test]
+    fn direct_exact_open_sr_lookup_failure_retries() {
+        // The adoption lookup cannot read the open requests:
+        // defer hourly with the filing kept, never escalate a
+        // filing that may already have landed, and give back
+        // the attempt the lock take spent.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record filing");
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.has_open_sr = Ok(true);
+        gateway.open_requests_for_package = Err(GeectlError::new(ErrorKind::ServerError, "boom"));
+        let report = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
+            .expect("submitter run");
+        assert_eq!(report.direct_filed, 0);
+        assert_eq!(report.escalated, 0);
+        assert_eq!(report.outcomes[0].outcome, "skipped");
+        assert!(
+            report.outcomes[0]
+                .reason
+                .contains("cannot check for an exact open SR for foo"),
+            "{}",
+            report.outcomes[0].reason
+        );
+        let entry = queue.find("foo").expect("entry");
+        assert_eq!(entry.status, "pending");
+        assert!(entry.pending_filing.is_some());
+        assert_eq!(entry.attempts, 0);
+    }
+
+    #[test]
+    fn exact_submit_request_rejects_extra_actions() {
+        // A request carrying the exact submit plus another
+        // action does more than this filing: never adopted.
+        let request = parse_request(
+            "<request id=\"1407816\" creator=\"alice\">\
+               <action type=\"submit\">\
+                 <source project=\"home:alice:branches:devel:languages:python\" package=\"foo\" rev=\"currentrev123\" />\
+                 <target project=\"devel:languages:python\" package=\"foo\" />\
+                 <options><sourceupdate>cleanup</sourceupdate></options>\
+               </action>\
+               <action type=\"delete\">\
+                 <target project=\"devel:languages:python\" package=\"bar\" />\
+               </action>\
+               <state name=\"new\" who=\"alice\" when=\"2026-12-21T00:00:00\" />\
+               <description>Update foo to 2.0</description>\
+             </request>",
+        )
+        .expect("parse multi-action request");
+        assert!(
+            exact_submit_source_rev(
+                &request,
+                &submit_filing("tree".to_string()),
+                "foo",
+                Some("alice"),
+            )
+            .is_none()
+        );
+        // The creator leg abstains when no acting login is known
+        // and decides when one is: the exact request reads exact
+        // with no login and with its creator as the login, and
+        // foreign under another login.
+        let exact = exact_open_submit_request("1407813");
+        let filing = submit_filing("tree".to_string());
+        assert_eq!(
+            exact_submit_source_rev(&exact, &filing, "foo", None),
+            Some("currentrev123")
+        );
+        assert_eq!(
+            exact_submit_source_rev(&exact, &filing, "foo", Some("alice")),
+            Some("currentrev123")
+        );
+        assert!(exact_submit_source_rev(&exact, &filing, "foo", Some("mallory")).is_none());
     }
 
     #[test]
