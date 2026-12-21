@@ -8242,7 +8242,10 @@ impl GateSource for PipelineGateSource<'_, '_> {
         })
     }
 
-    fn build_results(&self, entry: &QueueEntry) -> Result<(BuildResults, String), GeectlError> {
+    fn build_results(
+        &self,
+        entry: &QueueEntry,
+    ) -> Result<(crate::waits::BuildMatrix, String), GeectlError> {
         // The devel read runs on the entry's own OBS client: a
         // tagged entry with no client fails the wait closed for
         // that entry instead of judging another instance's builds.
@@ -8260,10 +8263,13 @@ impl GateSource for PipelineGateSource<'_, '_> {
             // matrix reads NoAnswer, so the dispatcher proceeds to
             // the worker, which escalates NoDevelProject.
             return Ok((
-                BuildResults {
-                    state: None,
-                    results: Vec::new(),
-                },
+                crate::waits::BuildMatrix::new(
+                    "",
+                    BuildResults {
+                        state: None,
+                        results: Vec::new(),
+                    },
+                ),
                 entry.package.to_string(),
             ));
         };
@@ -8275,7 +8281,10 @@ impl GateSource for PipelineGateSource<'_, '_> {
         // package and file on a failed build.
         let client = PullRequestClient::new(Some(obs), None);
         let results = client.build_results(&devel_project, &devel_package)?;
-        Ok((results, devel_package))
+        Ok((
+            crate::waits::BuildMatrix::new(devel_project, results),
+            devel_package,
+        ))
     }
 }
 
@@ -11281,14 +11290,20 @@ mod delta_watch_tests {
             })
         }
 
-        fn build_results(&self, entry: &QueueEntry) -> Result<(BuildResults, String), GeectlError> {
+        fn build_results(
+            &self,
+            entry: &QueueEntry,
+        ) -> Result<(crate::waits::BuildMatrix, String), GeectlError> {
             // An empty matrix: the wait judge reads NoAnswer and
             // the dispatcher proceeds.
             Ok((
-                BuildResults {
-                    state: None,
-                    results: Vec::new(),
-                },
+                crate::waits::BuildMatrix::new(
+                    "",
+                    BuildResults {
+                        state: None,
+                        results: Vec::new(),
+                    },
+                ),
                 entry.package.clone(),
             ))
         }
@@ -19818,7 +19833,7 @@ mod gate_tests {
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><title>foo</title><devel project=\"devel:foo\" package=\"foo-renamed\"/></package>",
             )
             .with(
-                "https://api.opensuse.org/build/devel:foo/_result?package=foo-renamed",
+                "https://api.opensuse.org/build/devel:foo/_result?package=foo-renamed&multibuild=1",
                 "<resultlist state=\"abc\"><result project=\"devel:foo\" repository=\"openSUSE_Factory\" arch=\"x86_64\" code=\"published\" state=\"published\" dirty=\"false\"><status package=\"foo-renamed\" code=\"failed\"/></result></resultlist>",
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
@@ -19839,9 +19854,13 @@ mod gate_tests {
         );
         let (results, build_package) = source.build_results(&gate_entry("1.9", "2.0")).unwrap();
         assert_eq!(build_package, "foo-renamed");
-        assert_eq!(results.results.len(), 1);
-        assert_eq!(results.results[0].statuses[0].package, "foo-renamed");
-        assert_eq!(results.results[0].statuses[0].code, "failed");
+        assert_eq!(results.project, "devel:foo");
+        assert_eq!(results.results.results.len(), 1);
+        assert_eq!(
+            results.results.results[0].statuses[0].package,
+            "foo-renamed"
+        );
+        assert_eq!(results.results.results[0].statuses[0].code, "failed");
         // Judged on the devel name the matrix settles Failed: the
         // dispatcher waits instead of filing.
         let (verdict, _) = judge_build(&results, &build_package, None, 1000);

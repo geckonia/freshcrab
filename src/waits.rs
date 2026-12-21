@@ -5,9 +5,27 @@
 //!
 //! The verdicts mirror obs-wait's exit codes. The judge reads
 //! the geectl build-results matrix for the package, filtered to
-//! the gate scope (`crate::scope`): a cell outside the scope never
-//! blocks. A package with no in-scope cells reads NoAnswer —
-//! nothing builds it there, so there is nothing to wait on.
+//! the gate scope (`crate::scope`), and judges every in-scope
+//! cell by parity with the previous version: a cell already
+//! broken there (for example a toolchain Leap cannot satisfy
+//! yet, broken at the previous version too) does not block; a
+//! cell that built in the previous version and is broken in the
+//! candidate is a regression that must be determined before
+//! filing; a broken candidate cell with no settled
+//! previous-version evidence is undetermined and fails closed.
+//! Maintenance incidents judge stricter
+//! ([`judge_maintenance`]): a 100% 1:1 old/new comparison
+//! across every arch, cell and multibuild flavor of the
+//! specified repository, exact same settled build status,
+//! zero regression — the devel subset sampling never applies
+//! there, and equality of unsettled cells is no evidence.
+//! A package with no judged cells — none in scope, or only
+//! disabled-off or broken/excluded-repository cells, which
+//! this devel judge skips — reads NoAnswer: nothing judged
+//! builds it there, so there is nothing to wait on. The
+//! maintenance judge skips no repository state: a
+//! broken/excluded/disabled repository cell is unsettled
+//! evidence there and defers Pending.
 //! QUEUED-STUCK needs time evidence the matrix does not carry
 //! (no commit or job timestamps), so it escalates from a previous
 //! Pending wait: a build still only-scheduled after 30 minutes of
@@ -18,9 +36,16 @@
 //! origin block — the distinction only changes the recheck delay.
 
 use crate::notify::strip_newlines;
-use crate::scope::{Scope, is_off, repository_carries_no_evidence};
-use geectl::obs::{BuildResult, BuildResults};
+use crate::scope::{
+    CellBuildState, CellParity, Scope, cell_is_settled_evidence, cell_key, cell_parity,
+    flavor_suffix, is_off, repository_carries_no_evidence, repository_is_settled_evidence,
+    repository_matches,
+};
+#[cfg(test)]
+use geectl::obs::BuildResult;
+use geectl::obs::BuildResults;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 /// How long a build that only finished scheduling has been
 /// waiting before it reads QUEUED-STUCK.
@@ -82,15 +107,137 @@ pub fn next_check_delay(verdict: BuildWaitVerdict) -> u64 {
     }
 }
 
-/// Judge the build-results matrix for `package`. `previous` is
-/// the entry's recorded wait state, if any:
-/// a build still only-scheduled after 30 minutes of waiting
-/// escalates Pending to QueuedStuck, and a still-scheduled
-/// QueuedStuck stays QueuedStuck (it already waited 30 minutes
-/// to get there). Returns the verdict and the reason for the log
-/// and the waiting outcome.
+/// A build-results matrix together with the project it was
+/// read for. Project identity is part of cell identity: a
+/// cell naming any other project is foreign evidence and
+/// earns no credit, however its repository is spelled, and
+/// `standard` reads as the Tumbleweed arm only in a Factory
+/// project. Every judge takes this carrier so no call site
+/// can hand a matrix in without naming its project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildMatrix {
+    pub project: String,
+    pub results: BuildResults,
+}
+
+impl BuildMatrix {
+    pub fn new(project: impl Into<String>, results: BuildResults) -> Self {
+        Self {
+            project: project.into(),
+            results,
+        }
+    }
+}
+
+/// One in-scope build cell extracted from a matrix: the main
+/// package or one multibuild flavor (`flavor` is `""` or
+/// `":flavor"`).
+struct JudgeCell<'a> {
+    project: &'a str,
+    repository: &'a str,
+    arch: &'a str,
+    flavor: &'a str,
+    code: &'a str,
+    detail: Option<&'a String>,
+    state: CellBuildState,
+    dirty: bool,
+    settled_repository: bool,
+}
+
+/// The package's in-scope cells in one matrix, multibuild
+/// flavors included as their own cells. A disabled repo/arch
+/// is off and a broken or excluded repository cell is OBS-side
+/// state, not this package's build: this devel judge skips
+/// both, as it skips an excluded/disabled/locked package
+/// status, so a matrix whose only cells are off or skipped
+/// has no judged cells and reads NoAnswer. A dirty cell
+/// carries the previous build's statuses, so its code is
+/// never settled evidence: a dirty green or broken code reads
+/// Building/Unknown, not a verdict for either version. The
+/// same holds for a repository that is neither settled
+/// (published or unpublished,
+/// [`repository_is_settled_evidence`]) nor off/skipped above
+/// (unknown, locked, publishing, empty, unrecognized): its
+/// package statuses may be stale, so a succeeded or failed
+/// code there reads Building and the wait defers Pending —
+/// never Green, and the cell is retained, so it does not
+/// vanish into NoAnswer.
+fn judge_cells<'a>(matrix: &'a BuildMatrix, package: &str) -> Vec<JudgeCell<'a>> {
+    let scope = Scope::default();
+    let mut cells = Vec::new();
+    for cell in &matrix.results.results {
+        if cell.project != matrix.project {
+            continue;
+        }
+        if !scope.judged(&cell.project, &cell.repository, &cell.arch) {
+            continue;
+        }
+        if is_off(&cell.code) || repository_carries_no_evidence(&cell.code) {
+            continue;
+        }
+        for status in &cell.statuses {
+            let Some(flavor) = flavor_suffix(&status.package, package) else {
+                continue;
+            };
+            if matches!(status.code.as_str(), "excluded" | "disabled" | "locked") {
+                continue;
+            }
+            let settled_repository = repository_is_settled_evidence(&cell.code);
+            let state = match status.code.as_str() {
+                "succeeded" if !cell.dirty && settled_repository => CellBuildState::Green,
+                "failed" | "unresolvable" | "broken" if !cell.dirty && settled_repository => {
+                    CellBuildState::Broken
+                }
+                "failed" | "unresolvable" | "broken" if cell.dirty => CellBuildState::Unknown,
+                _ => CellBuildState::Building,
+            };
+            cells.push(JudgeCell {
+                project: &cell.project,
+                repository: &cell.repository,
+                arch: &cell.arch,
+                flavor,
+                code: &status.code,
+                detail: status.details.as_ref(),
+                state,
+                dirty: cell.dirty,
+                settled_repository,
+            });
+        }
+    }
+    cells
+}
+
+/// Judge a candidate build with no previous-version matrix: a
+/// broken cell is undetermined and fails closed. Callers with a
+/// previous-version matrix use [`judge_build_parity`].
+#[cfg(test)]
 pub fn judge_build(
-    results: &BuildResults,
+    results: &BuildMatrix,
+    package: &str,
+    previous: Option<&WaitState>,
+    now: u64,
+) -> (BuildWaitVerdict, String) {
+    judge_build_parity(results, None, package, previous, now)
+}
+
+/// Judge the candidate build-results matrix for `package` by
+/// parity with the previous version's matrix (`previous_results`,
+/// each carrying the project it was read for; foreign-project
+/// cells earn no credit on either side,
+/// the devel/target project build of the version being replaced;
+/// `None` when no previous-version evidence was read). Every
+/// in-scope cell counts, Leap included: broken in both versions
+/// is parity and moves, broken only in the candidate is a
+/// regression, broken with no settled previous evidence is
+/// undetermined. Regression and undetermined both settle Failed
+/// with an hourly recheck: determination is required before
+/// filing, never a silent pass and never an unbounded wait.
+/// `previous` is the entry's recorded wait state for the
+/// QUEUED-STUCK escalation. Returns the verdict and the reason
+/// for the log and the waiting outcome.
+pub fn judge_build_parity(
+    results: &BuildMatrix,
+    previous_results: Option<&BuildMatrix>,
     package: &str,
     previous: Option<&WaitState>,
     now: u64,
@@ -102,92 +249,130 @@ pub fn judge_build(
     // name, so a control-char difference never miscounts cells
     // as NoAnswer.
     let display_package = strip_newlines(package);
-    let scope = Scope::default();
-    // The package's statuses in scope cells only: a disabled
-    // repo/arch is off, an excluded/disabled package status
-    // carries no build, and a broken or excluded repository
-    // cell is OBS-side state (e.g. unresolvable preinstalls in
-    // the repository itself), not this package's build: it
-    // carries no evidence either way and never blocks filing.
-    let mut cells: Vec<(&BuildResult, &str, Option<&String>)> = Vec::new();
-    for cell in &results.results {
-        if !scope.judged(&cell.project, &cell.repository, &cell.arch) {
-            continue;
-        }
-        if is_off(&cell.code) || repository_carries_no_evidence(&cell.code) {
-            continue;
-        }
-        for status in &cell.statuses {
-            if status.package != package {
-                continue;
-            }
-            // A `locked` package code carries no build, like
-            // `excluded` / `disabled` (`build_code_kind` reads it
-            // as no evidence either way): a locked-only matrix has
-            // no cells to judge and reads NoAnswer, never Pending.
-            if matches!(status.code.as_str(), "excluded" | "disabled" | "locked") {
-                continue;
-            }
-            cells.push((cell, status.code.as_str(), status.details.as_ref()));
-        }
-    }
+    let cells = judge_cells(results, package);
     if cells.is_empty() {
         return (
             BuildWaitVerdict::NoAnswer,
             format!("no build cells for {display_package} in scope"),
         );
     }
-    // A failed package code settles the verdict: the dispatcher
-    // never files on a failed build.
-    for (_, code, detail) in &cells {
-        if matches!(*code, "failed" | "unresolvable" | "broken") {
-            // The detail is forge text (a build-log excerpt):
-            // strip it before it persists in the wait reason.
-            let why = detail
-                .map(|detail| format!(": {}", strip_newlines(detail)))
-                .unwrap_or_default();
-            return (
-                BuildWaitVerdict::Failed,
-                format!("build {} for {display_package}{why}", strip_newlines(code)),
-            );
+    // Previous-version state per cell identity. Conflicting
+    // duplicate cells are unknown evidence, never a coin flip.
+    let mut previous_states: HashMap<(String, String, String), CellBuildState> = HashMap::new();
+    if let Some(previous_results) = previous_results {
+        for cell in judge_cells(previous_results, package) {
+            let key = cell_key(cell.project, cell.repository, cell.arch, cell.flavor);
+            match previous_states.get(&key) {
+                Some(existing) if *existing != cell.state => {
+                    previous_states.insert(key, CellBuildState::Unknown);
+                }
+                _ => {
+                    previous_states.insert(key, cell.state);
+                }
+            }
         }
     }
-    // Green needs every package code succeeded and no dirty cell:
-    // a dirty cell still carries the previous build's statuses, so
-    // the build has not settled. Broken/excluded repository cells
-    // were filtered out above: OBS-side repository state is not
-    // this package's build evidence, mirroring `classify_build`.
-    if cells.iter().all(|(_, code, _)| *code == "succeeded")
-        && cells.iter().all(|(cell, _, _)| !cell.dirty)
-    {
+    let parity: Vec<CellParity> = cells
+        .iter()
+        .map(|cell| {
+            cell_parity(
+                cell.state,
+                previous_states
+                    .get(&cell_key(
+                        cell.project,
+                        cell.repository,
+                        cell.arch,
+                        cell.flavor,
+                    ))
+                    .copied(),
+            )
+        })
+        .collect();
+    // A regression or an undetermined broken cell settles the
+    // verdict: the dispatcher never files on either. The detail
+    // is forge text (a build-log excerpt): strip it before it
+    // persists in the wait reason.
+    for (cell, outcome) in cells.iter().zip(&parity) {
+        let why = cell
+            .detail
+            .map(|detail| format!(": {}", strip_newlines(detail)))
+            .unwrap_or_default();
+        let where_cell = format!(
+            "{}/{}{}",
+            strip_newlines(cell.repository),
+            strip_newlines(cell.arch),
+            strip_newlines(cell.flavor)
+        );
+        match outcome {
+            CellParity::Regression => {
+                return (
+                    BuildWaitVerdict::Failed,
+                    format!(
+                        "build regression for {display_package}: {where_cell} {} (previous version built there); determination required{why}",
+                        strip_newlines(cell.code)
+                    ),
+                );
+            }
+            CellParity::Undetermined => {
+                return (
+                    BuildWaitVerdict::Failed,
+                    format!(
+                        "build parity undetermined for {display_package}: {where_cell} {} with no settled previous-version evidence; determination required{why}",
+                        strip_newlines(cell.code)
+                    ),
+                );
+            }
+            _ => {}
+        }
+    }
+    if parity.iter().all(|outcome| *outcome == CellParity::Pass) {
+        let parity_cells: Vec<String> = cells
+            .iter()
+            .filter(|cell| cell.state == CellBuildState::Broken)
+            .map(|cell| {
+                format!(
+                    "{}/{}{} {}",
+                    strip_newlines(cell.repository),
+                    strip_newlines(cell.arch),
+                    strip_newlines(cell.flavor),
+                    strip_newlines(cell.code)
+                )
+            })
+            .collect();
+        if parity_cells.is_empty() {
+            return (
+                BuildWaitVerdict::Green,
+                format!("build green for {display_package}"),
+            );
+        }
         return (
             BuildWaitVerdict::Green,
-            format!("build green for {display_package}"),
+            format!(
+                "build parity for {display_package}: already broken in previous version: {}",
+                parity_cells.join(", ")
+            ),
         );
     }
-    // Still in flight: classify the waiting cells (a succeeded
-    // code in a dirty cell still waits — the cell has not settled).
-    let waiting: Vec<(&BuildResult, &str)> = cells
+    // Still waiting: the non-pass cells. A settled code in a
+    // dirty cell or an unsettled repository still waits — the
+    // cell has not settled.
+    let waiting: Vec<&JudgeCell> = cells
         .iter()
-        .filter(|(cell, code, _)| *code != "succeeded" || cell.dirty)
-        .map(|(cell, code, _)| (*cell, *code))
+        .zip(&parity)
+        .filter(|(_, outcome)| **outcome != CellParity::Pass)
+        .map(|(cell, _)| cell)
         .collect();
     if !waiting.is_empty()
-        && waiting.iter().all(|(_, code)| *code == "scheduled")
+        && waiting.iter().all(|cell| cell.code == "scheduled")
         && let Some(previous) = previous
     {
         // QUEUED-STUCK is sticky: a build still only-scheduled
         // stays stuck — it already waited 30 minutes to get
         // here, so re-judging it Pending would flap the recheck
         // between an hour and ten minutes.
-        if previous.verdict == BuildWaitVerdict::QueuedStuck {
-            return (
-                BuildWaitVerdict::QueuedStuck,
-                format!("only scheduled cells left for {display_package} for 30+ minutes"),
-            );
-        }
-        if previous.verdict == BuildWaitVerdict::Pending
-            && now.saturating_sub(previous.recorded_at) >= QUEUED_STUCK_SECS
+        if previous.verdict == BuildWaitVerdict::QueuedStuck
+            || (previous.verdict == BuildWaitVerdict::Pending
+                && now.saturating_sub(previous.recorded_at) >= QUEUED_STUCK_SECS)
         {
             return (
                 BuildWaitVerdict::QueuedStuck,
@@ -195,7 +380,7 @@ pub fn judge_build(
             );
         }
     }
-    if !waiting.is_empty() && waiting.iter().all(|(_, code)| *code == "blocked") {
+    if !waiting.is_empty() && waiting.iter().all(|cell| cell.code == "blocked") {
         return (
             BuildWaitVerdict::BlockedUpstream,
             format!("only blocked cells left for {display_package}"),
@@ -203,16 +388,43 @@ pub fn judge_build(
     }
     let codes: Vec<String> = waiting
         .iter()
-        .map(|(_, code)| strip_newlines(code))
+        .map(|cell| strip_newlines(cell.code))
         .collect();
-    if codes.iter().all(|code| code.as_str() == "succeeded") {
-        // Every waiting cell already reports `succeeded`: the build
-        // is not in flight, it has not settled — dirty cells still
-        // carry the previous build's statuses. Say so: "build in
-        // flight: succeeded" reads contradictory.
+    if waiting.iter().all(|cell| {
+        matches!(
+            cell.code,
+            "succeeded" | "failed" | "unresolvable" | "broken"
+        )
+    }) {
+        // Every waiting cell already reports a settled code: the
+        // build is not in flight, it has not settled. Such a cell
+        // waits only because it is dirty (still carrying the
+        // previous build's statuses), its repository is unsettled
+        // (its statuses may be stale), or both — name the actual
+        // cause: "build in flight: succeeded" reads contradictory,
+        // and a dirty claim directs determination at cells that
+        // may not exist.
+        let cause = match (
+            waiting.iter().any(|cell| cell.dirty),
+            waiting.iter().any(|cell| !cell.settled_repository),
+        ) {
+            (true, true) => "dirty cells and unsettled repositories",
+            (true, false) => "dirty cells",
+            (false, true) => "unsettled repositories",
+            (false, false) => "unsettled cells",
+        };
+        let mut settled_codes: Vec<String> = Vec::new();
+        for code in &codes {
+            if !settled_codes.contains(code) {
+                settled_codes.push(code.clone());
+            }
+        }
         return (
             BuildWaitVerdict::Pending,
-            format!("build not settled for {display_package}: succeeded codes in dirty cells"),
+            format!(
+                "build not settled for {display_package}: {} codes in {cause}",
+                settled_codes.join(", ")
+            ),
         );
     }
     (
@@ -220,6 +432,201 @@ pub fn judge_build(
         format!(
             "build in flight for {display_package}: {}",
             codes.join(", ")
+        ),
+    )
+}
+
+/// One cell of a maintenance 1:1 comparison: the raw package
+/// build code and whether the cell is settled evidence
+/// ([`cell_is_settled_evidence`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MaintenanceCell {
+    code: String,
+    settled: bool,
+}
+
+/// The package's cells in one matrix for the maintenance 1:1
+/// comparison: every arch and every multibuild flavor, no
+/// subset. `repository` restricts to the specified repository
+/// when given, matching every spelling of it
+/// ([`repository_matches`]); `None` compares every repository
+/// in the matrix (the fail-closed shape when the specified
+/// repository is unknown). Foreign-project cells earn no
+/// credit, and repository matching and keying are
+/// project-aware, so a home project's `standard` never reads
+/// as the Tumbleweed cell or as a specified Leap repository.
+/// Cells key by repository identity, arch and flavor suffix,
+/// so the candidate branch project's specified repository
+/// (`openSUSE_Leap_16.0`, `openSUSE_Leap_15.6_Update`) and the
+/// release project's `standard` are one cell,
+/// and the dotted branch package's flavor keys as the plain
+/// package's. Conflicting duplicate cells read as an
+/// unsettled unknown code, never a coin flip.
+fn maintenance_cells(
+    matrix: &BuildMatrix,
+    package: &str,
+    repository: Option<&str>,
+) -> std::collections::BTreeMap<(String, String, String), MaintenanceCell> {
+    let mut cells: std::collections::BTreeMap<(String, String, String), MaintenanceCell> =
+        std::collections::BTreeMap::new();
+    for cell in &matrix.results.results {
+        if cell.project != matrix.project {
+            continue;
+        }
+        if repository.is_some_and(|repo| !repository_matches(&cell.project, &cell.repository, repo))
+        {
+            continue;
+        }
+        for status in &cell.statuses {
+            let Some(flavor) = flavor_suffix(&status.package, package) else {
+                continue;
+            };
+            let key = cell_key(&cell.project, &cell.repository, &cell.arch, flavor);
+            let value = MaintenanceCell {
+                code: status.code.clone(),
+                settled: cell_is_settled_evidence(&cell.code, &status.code, cell.dirty),
+            };
+            match cells.get(&key) {
+                Some(existing) if *existing != value => {
+                    cells.insert(
+                        key,
+                        MaintenanceCell {
+                            code: "unknown".to_string(),
+                            settled: false,
+                        },
+                    );
+                }
+                _ => {
+                    cells.insert(key, value);
+                }
+            }
+        }
+    }
+    cells
+}
+
+/// Judge a maintenance candidate by 100% 1:1 comparison with
+/// the previous version: every arch, cell and multibuild
+/// flavor of the specified repository (`repository`, or every
+/// repository when unknown), exact same settled build status,
+/// zero regression. A cell built in the previous version that
+/// is broken, unresolvable, missing or extra in the candidate
+/// blocks filing until determined; a settled status change in
+/// either direction blocks the same way — there is no
+/// parity-by-pre-existing-breakage shortcut beyond exact
+/// settled equality, and a flavor is a cell like any other.
+/// A cell unsettled on either side (dirty, pending, locked,
+/// unknown, unrecognized, or in a repository that is not
+/// published or unpublished — including a broken, excluded or
+/// disabled repository: maintenance skips no repository
+/// state, unlike the devel judge) defers as Pending until it
+/// settles: equality
+/// of unsettled cells is no evidence, and a difference while
+/// unsettled is not yet a regression. An empty side is
+/// undetermined and fails closed: no 1:1 comparison is
+/// possible. `candidate_package` and `previous_package` differ
+/// when the branch package carries the repository suffix
+/// (`foo.openSUSE_Leap_15.6_Update` against `foo`); their
+/// flavors share one identity either way.
+pub fn judge_maintenance(
+    candidate: &BuildMatrix,
+    previous: Option<&BuildMatrix>,
+    candidate_package: &str,
+    previous_package: &str,
+    repository: Option<&str>,
+) -> (BuildWaitVerdict, String) {
+    let display_package = strip_newlines(candidate_package);
+    let Some(previous) = previous else {
+        return (
+            BuildWaitVerdict::Failed,
+            format!(
+                "maintenance 1:1 undetermined for {display_package}: no previous-version build evidence; determination required"
+            ),
+        );
+    };
+    let candidate_cells = maintenance_cells(candidate, candidate_package, repository);
+    let previous_cells = maintenance_cells(previous, previous_package, repository);
+    if candidate_cells.is_empty() || previous_cells.is_empty() {
+        return (
+            BuildWaitVerdict::Failed,
+            format!(
+                "maintenance 1:1 undetermined for {display_package}: {} cells candidate, {} cells previous version; determination required",
+                candidate_cells.len(),
+                previous_cells.len()
+            ),
+        );
+    }
+    let where_cell = |key: &(String, String, String)| {
+        format!(
+            "{}/{}{}",
+            strip_newlines(&key.0),
+            strip_newlines(&key.1),
+            strip_newlines(&key.2)
+        )
+    };
+    let mut pending: Vec<String> = Vec::new();
+    // Every previous cell must exist in the candidate with the
+    // exact same settled status.
+    for (key, old) in &previous_cells {
+        match candidate_cells.get(key) {
+            None if !old.settled => pending.push(where_cell(key)),
+            None => {
+                return (
+                    BuildWaitVerdict::Failed,
+                    format!(
+                        "maintenance regression for {display_package}: {} {} in previous version, missing in candidate; determination required",
+                        where_cell(key),
+                        strip_newlines(&old.code)
+                    ),
+                );
+            }
+            Some(new) if !old.settled || !new.settled => {
+                pending.push(where_cell(key));
+            }
+            Some(new) if new.code != old.code => {
+                return (
+                    BuildWaitVerdict::Failed,
+                    format!(
+                        "maintenance regression for {display_package}: {} {} in previous version, {} in candidate; determination required",
+                        where_cell(key),
+                        strip_newlines(&old.code),
+                        strip_newlines(&new.code)
+                    ),
+                );
+            }
+            Some(_) => {}
+        }
+    }
+    // No extra candidate cells: 1:1 means the same set.
+    for (key, new) in &candidate_cells {
+        if !previous_cells.contains_key(key) {
+            if !new.settled {
+                pending.push(where_cell(key));
+                continue;
+            }
+            return (
+                BuildWaitVerdict::Failed,
+                format!(
+                    "maintenance regression for {display_package}: {} in candidate with no previous-version cell; determination required",
+                    where_cell(key)
+                ),
+            );
+        }
+    }
+    if !pending.is_empty() {
+        return (
+            BuildWaitVerdict::Pending,
+            format!(
+                "maintenance 1:1 not settled for {display_package}: {}",
+                pending.join(", ")
+            ),
+        );
+    }
+    (
+        BuildWaitVerdict::Green,
+        format!(
+            "maintenance 1:1 identical build status for {display_package}: {} cells",
+            previous_cells.len()
         ),
     )
 }
@@ -257,11 +664,25 @@ mod tests {
         }
     }
 
-    fn results(cells: Vec<BuildResult>) -> BuildResults {
-        BuildResults {
-            state: None,
-            results: cells,
-        }
+    /// Wrap single-project fixture cells as the matrix read
+    /// for their project. Mixed-project fixtures name the
+    /// requested project explicitly with [`matrix_for`].
+    fn results(cells: Vec<BuildResult>) -> BuildMatrix {
+        let project = cells
+            .first()
+            .map(|cell| cell.project.clone())
+            .unwrap_or_default();
+        matrix_for(&project, cells)
+    }
+
+    fn matrix_for(project: &str, cells: Vec<BuildResult>) -> BuildMatrix {
+        BuildMatrix::new(
+            project,
+            BuildResults {
+                state: None,
+                results: cells,
+            },
+        )
     }
 
     #[test]
@@ -288,6 +709,197 @@ mod tests {
             judge_build(&matrix, "foo", None, 1000).0,
             BuildWaitVerdict::Green
         );
+    }
+
+    fn parity_matrix(factory: &str, leap: &str) -> BuildMatrix {
+        results(vec![
+            cell(
+                "devel:foo",
+                "openSUSE_Factory",
+                "x86_64",
+                "published",
+                false,
+                vec![status("foo", factory)],
+            ),
+            cell(
+                "devel:foo",
+                "16.0",
+                "x86_64",
+                "published",
+                false,
+                vec![status("foo", leap)],
+            ),
+        ])
+    }
+
+    #[test]
+    fn leap_already_unresolvable_in_previous_version_moves() {
+        // Leap cannot resolve the toolchain at the previous
+        // version either, so parity moves.
+        let candidate = parity_matrix("succeeded", "unresolvable");
+        let previous = parity_matrix("succeeded", "unresolvable");
+        let (verdict, reason) = judge_build_parity(&candidate, Some(&previous), "foo", None, 1000);
+        assert_eq!(verdict, BuildWaitVerdict::Green);
+        assert!(
+            reason.contains("already broken in previous version"),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn leap_newly_unresolvable_where_previous_built_determines() {
+        // Leap built at the previous version and is
+        // unresolvable in the candidate: filing waits for
+        // determination.
+        let candidate = parity_matrix("succeeded", "unresolvable");
+        let previous = parity_matrix("succeeded", "succeeded");
+        let (verdict, reason) = judge_build_parity(&candidate, Some(&previous), "foo", None, 1000);
+        assert_eq!(verdict, BuildWaitVerdict::Failed);
+        assert!(reason.contains("build regression"), "{reason}");
+        assert!(reason.contains("16.0/x86_64"), "{reason}");
+    }
+
+    #[test]
+    fn broken_without_previous_evidence_is_undetermined() {
+        let candidate = parity_matrix("succeeded", "unresolvable");
+        // No previous matrix at all.
+        let (verdict, reason) = judge_build(&candidate, "foo", None, 1000);
+        assert_eq!(verdict, BuildWaitVerdict::Failed);
+        assert!(reason.contains("parity undetermined"), "{reason}");
+        // Previous matrix with no Leap cell.
+        let previous = results(vec![cell(
+            "devel:foo",
+            "openSUSE_Factory",
+            "x86_64",
+            "published",
+            false,
+            vec![status("foo", "succeeded")],
+        )]);
+        assert_eq!(
+            judge_build_parity(&candidate, Some(&previous), "foo", None, 1000).0,
+            BuildWaitVerdict::Failed
+        );
+        // Previous Leap cell still building: unsettled evidence.
+        let previous = parity_matrix("succeeded", "building");
+        assert_eq!(
+            judge_build_parity(&candidate, Some(&previous), "foo", None, 1000).0,
+            BuildWaitVerdict::Failed
+        );
+    }
+
+    #[test]
+    fn factory_regression_blocks_and_identical_broken_moves() {
+        let candidate = parity_matrix("failed", "succeeded");
+        let previous = parity_matrix("succeeded", "succeeded");
+        assert_eq!(
+            judge_build_parity(&candidate, Some(&previous), "foo", None, 1000).0,
+            BuildWaitVerdict::Failed
+        );
+        // Identical broken in both versions on every cell moves.
+        let candidate = parity_matrix("failed", "unresolvable");
+        let previous = parity_matrix("failed", "unresolvable");
+        assert_eq!(
+            judge_build_parity(&candidate, Some(&previous), "foo", None, 1000).0,
+            BuildWaitVerdict::Green
+        );
+        // Candidate fixing a previously broken cell moves.
+        let candidate = parity_matrix("succeeded", "succeeded");
+        assert_eq!(
+            judge_build_parity(&candidate, Some(&previous), "foo", None, 1000).0,
+            BuildWaitVerdict::Green
+        );
+    }
+
+    #[test]
+    fn parity_matches_across_repository_spellings() {
+        // The same arm spelled differently on each side is the
+        // same cell: candidate Tumbleweed/Leap-prefixed against
+        // previous Factory/bare-Leap, and standard in
+        // openSUSE:Factory against Tumbleweed.
+        let candidate = results(vec![
+            cell(
+                "home:alice:branches:foo",
+                "openSUSE_Tumbleweed",
+                "x86_64",
+                "published",
+                false,
+                vec![status("foo", "failed")],
+            ),
+            cell(
+                "home:alice:branches:foo",
+                "openSUSE_Leap_16.0",
+                "x86_64",
+                "published",
+                false,
+                vec![status("foo", "unresolvable")],
+            ),
+        ]);
+        let previous = results(vec![
+            cell(
+                "devel:foo",
+                "openSUSE_Factory",
+                "x86_64",
+                "published",
+                false,
+                vec![status("foo", "failed")],
+            ),
+            cell(
+                "devel:foo",
+                "16.0",
+                "x86_64",
+                "published",
+                false,
+                vec![status("foo", "unresolvable")],
+            ),
+        ]);
+        assert_eq!(
+            judge_build_parity(&candidate, Some(&previous), "foo", None, 1000).0,
+            BuildWaitVerdict::Green
+        );
+        // Regression across spellings reads regression, not
+        // undetermined.
+        let previous_green = results(vec![
+            cell(
+                "devel:foo",
+                "openSUSE_Factory",
+                "x86_64",
+                "published",
+                false,
+                vec![status("foo", "succeeded")],
+            ),
+            cell(
+                "devel:foo",
+                "16.0",
+                "x86_64",
+                "published",
+                false,
+                vec![status("foo", "succeeded")],
+            ),
+        ]);
+        let (verdict, reason) =
+            judge_build_parity(&candidate, Some(&previous_green), "foo", None, 1000);
+        assert_eq!(verdict, BuildWaitVerdict::Failed);
+        assert!(reason.contains("build regression"), "{reason}");
+        // standard in openSUSE:Factory is the Tumbleweed arm.
+        let candidate = results(vec![cell(
+            "home:alice:branches:foo",
+            "openSUSE_Tumbleweed",
+            "x86_64",
+            "published",
+            false,
+            vec![status("foo", "failed")],
+        )]);
+        let previous = results(vec![cell(
+            "openSUSE:Factory",
+            "standard",
+            "x86_64",
+            "published",
+            false,
+            vec![status("foo", "succeeded")],
+        )]);
+        let (verdict, reason) = judge_build_parity(&candidate, Some(&previous), "foo", None, 1000);
+        assert_eq!(verdict, BuildWaitVerdict::Failed);
+        assert!(reason.contains("build regression"), "{reason}");
     }
 
     #[test]
@@ -393,6 +1005,115 @@ mod tests {
             reason,
             "build not settled for foo: succeeded codes in dirty cells"
         );
+    }
+
+    #[test]
+    fn unsettled_reason_names_dirty_unsettled_repository_or_both() {
+        // A settled package code waits only because its cell has
+        // not settled: dirty, an unsettled repository, or both.
+        // The reason names the actual cause, never dirty cells
+        // that do not exist.
+        let previous = results(vec![cell(
+            "devel:foo",
+            "openSUSE_Tumbleweed",
+            "x86_64",
+            "published",
+            false,
+            vec![status("foo", "succeeded")],
+        )]);
+        // Unsettled repository, not dirty.
+        let candidate = results(vec![cell(
+            "home:alice:branches:foo",
+            "openSUSE_Tumbleweed",
+            "x86_64",
+            "unknown",
+            false,
+            vec![status("foo", "succeeded")],
+        )]);
+        let (verdict, reason) = judge_build_parity(&candidate, Some(&previous), "foo", None, 1000);
+        assert_eq!(verdict, BuildWaitVerdict::Pending);
+        assert_eq!(
+            reason,
+            "build not settled for foo: succeeded codes in unsettled repositories"
+        );
+        assert!(!reason.contains("dirty"), "{reason}");
+        // Dirty, settled repository.
+        let candidate = results(vec![cell(
+            "devel:foo",
+            "openSUSE_Factory",
+            "x86_64",
+            "published",
+            true,
+            vec![status("foo", "succeeded")],
+        )]);
+        let (verdict, reason) = judge_build(&candidate, "foo", None, 1000);
+        assert_eq!(verdict, BuildWaitVerdict::Pending);
+        assert_eq!(
+            reason,
+            "build not settled for foo: succeeded codes in dirty cells"
+        );
+        // Both causes in one cell, and split across two cells.
+        for candidate in [
+            results(vec![cell(
+                "home:alice:branches:foo",
+                "openSUSE_Tumbleweed",
+                "x86_64",
+                "unknown",
+                true,
+                vec![status("foo", "succeeded")],
+            )]),
+            results(vec![
+                cell(
+                    "devel:foo",
+                    "openSUSE_Factory",
+                    "x86_64",
+                    "published",
+                    true,
+                    vec![status("foo", "succeeded")],
+                ),
+                cell(
+                    "devel:foo",
+                    "16.0",
+                    "x86_64",
+                    "locked",
+                    false,
+                    vec![status("foo", "succeeded")],
+                ),
+            ]),
+        ] {
+            let (verdict, reason) = judge_build(&candidate, "foo", None, 1000);
+            assert_eq!(verdict, BuildWaitVerdict::Pending);
+            assert_eq!(
+                reason,
+                "build not settled for foo: succeeded codes in dirty cells and unsettled repositories"
+            );
+        }
+        // The same naming for a settled failure code: it is not
+        // in flight, its cell has not settled.
+        for (repository_code, dirty, expected) in [
+            (
+                "published",
+                true,
+                "build not settled for foo: failed codes in dirty cells",
+            ),
+            (
+                "unknown",
+                false,
+                "build not settled for foo: failed codes in unsettled repositories",
+            ),
+        ] {
+            let candidate = results(vec![cell(
+                "devel:foo",
+                "openSUSE_Factory",
+                "x86_64",
+                repository_code,
+                dirty,
+                vec![status("foo", "failed")],
+            )]);
+            let (verdict, reason) = judge_build(&candidate, "foo", None, 1000);
+            assert_eq!(verdict, BuildWaitVerdict::Pending);
+            assert_eq!(reason, expected);
+        }
     }
 
     #[test]
@@ -741,6 +1462,946 @@ mod tests {
         assert_eq!(
             judge_build(&matrix, "foo", None, 1000).0,
             BuildWaitVerdict::Pending
+        );
+    }
+
+    /// The previous-version matrix in production shape: the
+    /// update project builds in `standard`.
+    fn maintenance_matrix(cells: Vec<(&str, &str)>) -> BuildMatrix {
+        results(
+            cells
+                .into_iter()
+                .map(|(arch, code)| {
+                    cell(
+                        "openSUSE:Leap:15.6:Update",
+                        "standard",
+                        arch,
+                        "published",
+                        false,
+                        vec![status("foo", code)],
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    /// The candidate matrix in production shape: the
+    /// maintenance branch project carries the specified
+    /// repository, the branch package its suffix.
+    fn maintenance_candidate_matrix(cells: Vec<(&str, &str)>) -> BuildMatrix {
+        results(
+            cells
+                .into_iter()
+                .map(|(arch, code)| {
+                    cell(
+                        "home:alice:branches:OBS_Maintained:foo",
+                        "openSUSE_Leap_15.6_Update",
+                        arch,
+                        "published",
+                        false,
+                        vec![status("foo.openSUSE_Leap_15.6_Update", code)],
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn maintenance_1to1_exact_status_moves_any_change_blocks() {
+        let repo = Some("openSUSE_Leap_15.6_Update");
+        let candidate_package = "foo.openSUSE_Leap_15.6_Update";
+        let previous = maintenance_matrix(vec![
+            ("x86_64", "succeeded"),
+            ("aarch64", "succeeded"),
+            ("ppc64le", "succeeded"),
+            ("s390x", "failed"),
+        ]);
+        // Exact 1:1, including the pre-existing s390x failure
+        // at the exact same status, moves.
+        let candidate = maintenance_candidate_matrix(vec![
+            ("x86_64", "succeeded"),
+            ("aarch64", "succeeded"),
+            ("ppc64le", "succeeded"),
+            ("s390x", "failed"),
+        ]);
+        assert_eq!(
+            judge_maintenance(&candidate, Some(&previous), candidate_package, "foo", repo).0,
+            BuildWaitVerdict::Green
+        );
+        // One arch outside any devel subset breaking blocks,
+        // even with the sampled archs green.
+        let candidate = maintenance_candidate_matrix(vec![
+            ("x86_64", "succeeded"),
+            ("aarch64", "succeeded"),
+            ("ppc64le", "unresolvable"),
+            ("s390x", "failed"),
+        ]);
+        let (verdict, reason) =
+            judge_maintenance(&candidate, Some(&previous), candidate_package, "foo", repo);
+        assert_eq!(verdict, BuildWaitVerdict::Failed);
+        assert!(reason.contains("ppc64le"), "{reason}");
+        // A status change on the pre-existing failure blocks
+        // too: exact equality, no parity shortcut.
+        let candidate = maintenance_candidate_matrix(vec![
+            ("x86_64", "succeeded"),
+            ("aarch64", "succeeded"),
+            ("ppc64le", "succeeded"),
+            ("s390x", "unresolvable"),
+        ]);
+        assert_eq!(
+            judge_maintenance(&candidate, Some(&previous), candidate_package, "foo", repo).0,
+            BuildWaitVerdict::Failed
+        );
+        // Missing candidate cell blocks; no previous evidence
+        // blocks undetermined.
+        let candidate = maintenance_candidate_matrix(vec![
+            ("x86_64", "succeeded"),
+            ("aarch64", "succeeded"),
+            ("ppc64le", "succeeded"),
+        ]);
+        assert_eq!(
+            judge_maintenance(&candidate, Some(&previous), candidate_package, "foo", repo).0,
+            BuildWaitVerdict::Failed
+        );
+        assert_eq!(
+            judge_maintenance(&candidate, None, candidate_package, "foo", repo).0,
+            BuildWaitVerdict::Failed
+        );
+        // Still building defers Pending, never Green.
+        let candidate = maintenance_candidate_matrix(vec![
+            ("x86_64", "building"),
+            ("aarch64", "succeeded"),
+            ("ppc64le", "succeeded"),
+            ("s390x", "failed"),
+        ]);
+        assert_eq!(
+            judge_maintenance(&candidate, Some(&previous), candidate_package, "foo", repo).0,
+            BuildWaitVerdict::Pending
+        );
+    }
+
+    fn flavor_matrix(
+        project: &str,
+        repository: &str,
+        repository_code: &str,
+        dirty: bool,
+        statuses: Vec<(&str, &str)>,
+    ) -> BuildMatrix {
+        results(vec![cell(
+            project,
+            repository,
+            "x86_64",
+            repository_code,
+            dirty,
+            statuses
+                .into_iter()
+                .map(|(package, code)| status(package, code))
+                .collect(),
+        )])
+    }
+
+    #[test]
+    fn maintenance_flavor_cells_judge_1to1() {
+        let repo = Some("openSUSE_Leap_15.6_Update");
+        let previous = flavor_matrix(
+            "openSUSE:Leap:15.6:Update",
+            "standard",
+            "published",
+            false,
+            vec![("foo", "succeeded"), ("foo:flavor", "succeeded")],
+        );
+        // A flavor regression blocks even with the main package
+        // identical.
+        let candidate = flavor_matrix(
+            "home:alice:branches:foo",
+            "openSUSE_Leap_15.6_Update",
+            "published",
+            false,
+            vec![("foo", "succeeded"), ("foo:flavor", "failed")],
+        );
+        let (verdict, reason) = judge_maintenance(&candidate, Some(&previous), "foo", "foo", repo);
+        assert_eq!(verdict, BuildWaitVerdict::Failed);
+        assert!(reason.contains(":flavor"), "{reason}");
+        // A missing flavor cell blocks; an extra flavor cell
+        // blocks.
+        let candidate = flavor_matrix(
+            "home:alice:branches:foo",
+            "openSUSE_Leap_15.6_Update",
+            "published",
+            false,
+            vec![("foo", "succeeded")],
+        );
+        assert_eq!(
+            judge_maintenance(&candidate, Some(&previous), "foo", "foo", repo).0,
+            BuildWaitVerdict::Failed
+        );
+        let previous_main = flavor_matrix(
+            "openSUSE:Leap:15.6:Update",
+            "standard",
+            "published",
+            false,
+            vec![("foo", "succeeded")],
+        );
+        assert_eq!(
+            judge_maintenance(&previous, Some(&previous_main), "foo", "foo", repo).0,
+            BuildWaitVerdict::Failed
+        );
+        // Exact flavor equality moves, including a flavor failed
+        // in both versions and a flavor excluded in both.
+        for flavor_code in ["succeeded", "failed", "excluded"] {
+            let previous = flavor_matrix(
+                "openSUSE:Leap:15.6:Update",
+                "standard",
+                "published",
+                false,
+                vec![("foo", "succeeded"), ("foo:flavor", flavor_code)],
+            );
+            let candidate = flavor_matrix(
+                "home:alice:branches:foo",
+                "openSUSE_Leap_15.6_Update",
+                "published",
+                false,
+                vec![("foo", "succeeded"), ("foo:flavor", flavor_code)],
+            );
+            assert_eq!(
+                judge_maintenance(&candidate, Some(&previous), "foo", "foo", repo).0,
+                BuildWaitVerdict::Green,
+                "{flavor_code}"
+            );
+        }
+        // The dotted branch package's flavor is the same flavor
+        // identity as the plain package's.
+        let candidate = flavor_matrix(
+            "home:alice:branches:foo",
+            "openSUSE_Leap_15.6_Update",
+            "published",
+            false,
+            vec![
+                ("foo.openSUSE_Leap_15.6_Update", "succeeded"),
+                ("foo.openSUSE_Leap_15.6_Update:flavor", "failed"),
+            ],
+        );
+        assert_eq!(
+            judge_maintenance(
+                &candidate,
+                Some(&previous),
+                "foo.openSUSE_Leap_15.6_Update",
+                "foo",
+                repo
+            )
+            .0,
+            BuildWaitVerdict::Failed
+        );
+        let candidate = flavor_matrix(
+            "home:alice:branches:foo",
+            "openSUSE_Leap_15.6_Update",
+            "published",
+            false,
+            vec![
+                ("foo.openSUSE_Leap_15.6_Update", "succeeded"),
+                ("foo.openSUSE_Leap_15.6_Update:flavor", "succeeded"),
+                // Another package and its flavor are not this
+                // package's cells.
+                ("bar", "failed"),
+                ("bar:flavor", "failed"),
+                ("foo2:flavor", "failed"),
+            ],
+        );
+        assert_eq!(
+            judge_maintenance(
+                &candidate,
+                Some(&previous),
+                "foo.openSUSE_Leap_15.6_Update",
+                "foo",
+                repo
+            )
+            .0,
+            BuildWaitVerdict::Green
+        );
+    }
+
+    #[test]
+    fn maintenance_unsettled_equality_defers_pending() {
+        let repo = Some("openSUSE_Leap_15.6_Update");
+        // Equality of unsettled codes is no evidence: unknown,
+        // in-flight, locked and unrecognized codes defer on
+        // either side, never Green and never Failed on the
+        // difference while unsettled.
+        for code in [
+            "unknown",
+            "dispatching",
+            "locked",
+            "scheduling",
+            "scheduled",
+            "blocked",
+            "building",
+            "signing",
+            "finished",
+            "frobnicate",
+        ] {
+            let candidate = flavor_matrix(
+                "home:alice:branches:foo",
+                "openSUSE_Leap_15.6_Update",
+                "published",
+                false,
+                vec![("foo", code)],
+            );
+            let previous = flavor_matrix(
+                "openSUSE:Leap:15.6:Update",
+                "standard",
+                "published",
+                false,
+                vec![("foo", code)],
+            );
+            assert_eq!(
+                judge_maintenance(&candidate, Some(&previous), "foo", "foo", repo).0,
+                BuildWaitVerdict::Pending,
+                "{code} == {code}"
+            );
+            let previous_settled = flavor_matrix(
+                "openSUSE:Leap:15.6:Update",
+                "standard",
+                "published",
+                false,
+                vec![("foo", "succeeded")],
+            );
+            assert_eq!(
+                judge_maintenance(&candidate, Some(&previous_settled), "foo", "foo", repo).0,
+                BuildWaitVerdict::Pending,
+                "candidate {code} vs settled"
+            );
+            let candidate_settled = flavor_matrix(
+                "home:alice:branches:foo",
+                "openSUSE_Leap_15.6_Update",
+                "published",
+                false,
+                vec![("foo", "succeeded")],
+            );
+            assert_eq!(
+                judge_maintenance(&candidate_settled, Some(&previous), "foo", "foo", repo).0,
+                BuildWaitVerdict::Pending,
+                "settled vs previous {code}"
+            );
+        }
+        // A repository cell that is not published or
+        // unpublished carries no settled evidence, whatever
+        // package code it reports.
+        let settled = flavor_matrix(
+            "openSUSE:Leap:15.6:Update",
+            "standard",
+            "published",
+            false,
+            vec![("foo", "succeeded")],
+        );
+        for repository_code in ["broken", "excluded", "building", "dispatching"] {
+            let matrix = flavor_matrix(
+                "home:alice:branches:foo",
+                "openSUSE_Leap_15.6_Update",
+                repository_code,
+                false,
+                vec![("foo", "succeeded")],
+            );
+            assert_eq!(
+                judge_maintenance(&matrix, Some(&settled), "foo", "foo", repo).0,
+                BuildWaitVerdict::Pending,
+                "candidate repository {repository_code}"
+            );
+            let previous = flavor_matrix(
+                "openSUSE:Leap:15.6:Update",
+                "standard",
+                repository_code,
+                false,
+                vec![("foo", "succeeded")],
+            );
+            let candidate_settled = flavor_matrix(
+                "home:alice:branches:foo",
+                "openSUSE_Leap_15.6_Update",
+                "published",
+                false,
+                vec![("foo", "succeeded")],
+            );
+            assert_eq!(
+                judge_maintenance(&candidate_settled, Some(&previous), "foo", "foo", repo).0,
+                BuildWaitVerdict::Pending,
+                "previous repository {repository_code}"
+            );
+        }
+        // A dirty cell defers even at identical codes.
+        let dirty = flavor_matrix(
+            "home:alice:branches:foo",
+            "openSUSE_Leap_15.6_Update",
+            "published",
+            true,
+            vec![("foo", "succeeded")],
+        );
+        assert_eq!(
+            judge_maintenance(&dirty, Some(&settled), "foo", "foo", repo).0,
+            BuildWaitVerdict::Pending
+        );
+        // Conflicting duplicates are unsettled, never a coin
+        // flip.
+        let conflicting = results(vec![
+            cell(
+                "home:alice:branches:foo",
+                "openSUSE_Leap_15.6_Update",
+                "x86_64",
+                "published",
+                false,
+                vec![status("foo", "succeeded")],
+            ),
+            cell(
+                "home:alice:branches:foo",
+                "openSUSE_Leap_15.6_Update",
+                "x86_64",
+                "published",
+                false,
+                vec![status("foo", "failed")],
+            ),
+        ]);
+        assert_eq!(
+            judge_maintenance(&conflicting, Some(&settled), "foo", "foo", repo).0,
+            BuildWaitVerdict::Pending
+        );
+    }
+
+    #[test]
+    fn maintenance_unsettled_repository_codes_defer_pending() {
+        let repo = Some("openSUSE_Leap_15.6_Update");
+        // A stale succeeded in a repository whose state is not
+        // known and final is no evidence: unknown, locked,
+        // disabled, publishing, empty and unrecognized
+        // repository codes defer against a published baseline,
+        // in either direction, and equality of two such cells
+        // defers too.
+        let settled = flavor_matrix(
+            "openSUSE:Leap:15.6:Update",
+            "standard",
+            "published",
+            false,
+            vec![("foo", "succeeded")],
+        );
+        for repository_code in [
+            "unknown",
+            "locked",
+            "disabled",
+            "publishing",
+            "frobnicate",
+            "",
+        ] {
+            let matrix = flavor_matrix(
+                "home:alice:branches:foo",
+                "openSUSE_Leap_15.6_Update",
+                repository_code,
+                false,
+                vec![("foo", "succeeded")],
+            );
+            assert_eq!(
+                judge_maintenance(&matrix, Some(&settled), "foo", "foo", repo).0,
+                BuildWaitVerdict::Pending,
+                "candidate repository {repository_code:?}"
+            );
+            let previous = flavor_matrix(
+                "openSUSE:Leap:15.6:Update",
+                "standard",
+                repository_code,
+                false,
+                vec![("foo", "succeeded")],
+            );
+            let candidate_settled = flavor_matrix(
+                "home:alice:branches:foo",
+                "openSUSE_Leap_15.6_Update",
+                "published",
+                false,
+                vec![("foo", "succeeded")],
+            );
+            assert_eq!(
+                judge_maintenance(&candidate_settled, Some(&previous), "foo", "foo", repo).0,
+                BuildWaitVerdict::Pending,
+                "previous repository {repository_code:?}"
+            );
+            assert_eq!(
+                judge_maintenance(&matrix, Some(&previous), "foo", "foo", repo).0,
+                BuildWaitVerdict::Pending,
+                "repository {repository_code:?} on both sides"
+            );
+        }
+        // Published and unpublished are the settled repository
+        // states: the same settled package status across them
+        // is an exact 1:1 match.
+        let unpublished = flavor_matrix(
+            "home:alice:branches:foo",
+            "openSUSE_Leap_15.6_Update",
+            "unpublished",
+            false,
+            vec![("foo", "succeeded")],
+        );
+        assert_eq!(
+            judge_maintenance(&unpublished, Some(&settled), "foo", "foo", repo).0,
+            BuildWaitVerdict::Green
+        );
+    }
+
+    #[test]
+    fn devel_unsettled_repository_defers_not_green() {
+        // A stale succeeded in an unknown, locked, publishing,
+        // empty or unrecognized repository is unsettled
+        // evidence: the wait defers Pending against a green
+        // previous version, never Green, and never NoAnswer
+        // (NoAnswer proceeds past a build nobody judged).
+        let previous = results(vec![cell(
+            "devel:foo",
+            "openSUSE_Factory",
+            "x86_64",
+            "published",
+            false,
+            vec![status("foo", "succeeded")],
+        )]);
+        for repository_code in ["unknown", "locked", "publishing", "frobnicate", ""] {
+            let candidate = results(vec![cell(
+                "home:alice:branches:foo",
+                "openSUSE_Tumbleweed",
+                "x86_64",
+                repository_code,
+                false,
+                vec![status("foo", "succeeded")],
+            )]);
+            assert_eq!(
+                judge_build_parity(&candidate, Some(&previous), "foo", None, 1000).0,
+                BuildWaitVerdict::Pending,
+                "candidate repository {repository_code:?}"
+            );
+            // A failed code in such a repository is unsettled
+            // too: defer, not a settled regression.
+            let candidate = results(vec![cell(
+                "home:alice:branches:foo",
+                "openSUSE_Tumbleweed",
+                "x86_64",
+                repository_code,
+                false,
+                vec![status("foo", "failed")],
+            )]);
+            assert_eq!(
+                judge_build_parity(&candidate, Some(&previous), "foo", None, 1000).0,
+                BuildWaitVerdict::Pending,
+                "failed in candidate repository {repository_code:?}"
+            );
+        }
+        // An in-flight repository with an in-flight package is
+        // the ordinary wait: Pending.
+        let candidate = results(vec![cell(
+            "home:alice:branches:foo",
+            "openSUSE_Tumbleweed",
+            "x86_64",
+            "building",
+            false,
+            vec![status("foo", "building")],
+        )]);
+        assert_eq!(
+            judge_build_parity(&candidate, Some(&previous), "foo", None, 1000).0,
+            BuildWaitVerdict::Pending
+        );
+        // A disabled repository is off: no cells to judge.
+        let candidate = results(vec![cell(
+            "home:alice:branches:foo",
+            "openSUSE_Tumbleweed",
+            "x86_64",
+            "disabled",
+            false,
+            vec![status("foo", "succeeded")],
+        )]);
+        assert_eq!(
+            judge_build(&candidate, "foo", None, 1000).0,
+            BuildWaitVerdict::NoAnswer
+        );
+    }
+
+    #[test]
+    fn maintenance_repository_spellings_are_one_cell() {
+        // Production spellings are one cell identity: the
+        // candidate branch project's specified repository
+        // against the Leap release project's `standard`,
+        // flavors included.
+        let candidate = flavor_matrix(
+            "home:alice:branches:foo",
+            "openSUSE_Leap_16.0",
+            "published",
+            false,
+            vec![("foo", "succeeded"), ("foo:flavor", "succeeded")],
+        );
+        let previous = flavor_matrix(
+            "openSUSE:Leap:16.0",
+            "standard",
+            "published",
+            false,
+            vec![("foo", "succeeded"), ("foo:flavor", "succeeded")],
+        );
+        assert_eq!(
+            judge_maintenance(
+                &candidate,
+                Some(&previous),
+                "foo",
+                "foo",
+                Some("openSUSE_Leap_16.0")
+            )
+            .0,
+            BuildWaitVerdict::Green
+        );
+        // A flavor regression across the spellings still blocks.
+        let candidate = flavor_matrix(
+            "home:alice:branches:foo",
+            "openSUSE_Leap_16.0",
+            "published",
+            false,
+            vec![("foo", "succeeded"), ("foo:flavor", "failed")],
+        );
+        assert_eq!(
+            judge_maintenance(
+                &candidate,
+                Some(&previous),
+                "foo",
+                "foo",
+                Some("openSUSE_Leap_16.0")
+            )
+            .0,
+            BuildWaitVerdict::Failed
+        );
+        // Another repository's cells stay out of the specified
+        // comparison.
+        let candidate = results(vec![
+            cell(
+                "home:alice:branches:foo",
+                "openSUSE_Leap_16.0",
+                "x86_64",
+                "published",
+                false,
+                vec![
+                    status("foo", "succeeded"),
+                    status("foo:flavor", "succeeded"),
+                ],
+            ),
+            cell(
+                "home:alice:branches:foo",
+                "openSUSE_Leap_16.1",
+                "x86_64",
+                "published",
+                false,
+                vec![status("foo", "failed")],
+            ),
+        ]);
+        assert_eq!(
+            judge_maintenance(
+                &candidate,
+                Some(&previous),
+                "foo",
+                "foo",
+                Some("openSUSE_Leap_16.0")
+            )
+            .0,
+            BuildWaitVerdict::Green
+        );
+    }
+
+    #[test]
+    fn devel_parity_flavor_cells_judge() {
+        let previous = flavor_matrix(
+            "devel:foo",
+            "openSUSE_Factory",
+            "published",
+            false,
+            vec![("foo", "succeeded"), ("foo:flavor", "succeeded")],
+        );
+        // A flavor broken only in the candidate is a regression.
+        let candidate = flavor_matrix(
+            "home:alice:branches:foo",
+            "openSUSE_Tumbleweed",
+            "published",
+            false,
+            vec![("foo", "succeeded"), ("foo:flavor", "failed")],
+        );
+        let (verdict, reason) = judge_build_parity(&candidate, Some(&previous), "foo", None, 1000);
+        assert_eq!(verdict, BuildWaitVerdict::Failed);
+        assert!(reason.contains("build regression"), "{reason}");
+        // The same flavor broken in both versions is parity.
+        let previous_broken = flavor_matrix(
+            "devel:foo",
+            "openSUSE_Factory",
+            "published",
+            false,
+            vec![("foo", "succeeded"), ("foo:flavor", "failed")],
+        );
+        assert_eq!(
+            judge_build_parity(&candidate, Some(&previous_broken), "foo", None, 1000).0,
+            BuildWaitVerdict::Green
+        );
+        // No previous flavor cell: undetermined, never parity by
+        // the main package's evidence.
+        let previous_main = flavor_matrix(
+            "devel:foo",
+            "openSUSE_Factory",
+            "published",
+            false,
+            vec![("foo", "succeeded")],
+        );
+        let (verdict, reason) =
+            judge_build_parity(&candidate, Some(&previous_main), "foo", None, 1000);
+        assert_eq!(verdict, BuildWaitVerdict::Failed);
+        assert!(reason.contains("parity undetermined"), "{reason}");
+        // An excluded flavor carries no build in the devel
+        // subset vocabulary, like an excluded main package.
+        let candidate = flavor_matrix(
+            "home:alice:branches:foo",
+            "openSUSE_Tumbleweed",
+            "published",
+            false,
+            vec![("foo", "succeeded"), ("foo:flavor", "excluded")],
+        );
+        assert_eq!(
+            judge_build_parity(&candidate, Some(&previous), "foo", None, 1000).0,
+            BuildWaitVerdict::Green
+        );
+    }
+
+    #[test]
+    fn maintenance_home_standard_is_not_the_tumbleweed_cell() {
+        // standard is the Tumbleweed arm only inside a Factory
+        // project. In a home project it is its own repository:
+        // it neither satisfies a specified Tumbleweed comparison
+        // nor collapses into the Tumbleweed cell key.
+        let candidate = flavor_matrix(
+            "home:alice:branches:foo",
+            "standard",
+            "published",
+            false,
+            vec![("foo", "succeeded")],
+        );
+        let previous = flavor_matrix(
+            "openSUSE:Factory",
+            "standard",
+            "published",
+            false,
+            vec![("foo", "succeeded")],
+        );
+        assert_eq!(
+            judge_maintenance(
+                &candidate,
+                Some(&previous),
+                "foo",
+                "foo",
+                Some("openSUSE_Tumbleweed")
+            )
+            .0,
+            BuildWaitVerdict::Failed,
+            "home standard does not satisfy the Tumbleweed cell"
+        );
+        let candidate = results(vec![
+            cell(
+                "home:alice:branches:foo",
+                "standard",
+                "x86_64",
+                "published",
+                false,
+                vec![status("foo", "succeeded")],
+            ),
+            cell(
+                "home:alice:branches:foo",
+                "openSUSE_Tumbleweed",
+                "x86_64",
+                "published",
+                false,
+                vec![status("foo", "succeeded")],
+            ),
+        ]);
+        assert_eq!(
+            judge_maintenance(&candidate, Some(&previous), "foo", "foo", None).0,
+            BuildWaitVerdict::Failed,
+            "home standard plus Tumbleweed is two cells, not one"
+        );
+    }
+
+    #[test]
+    fn foreign_project_cells_earn_no_parity_or_maintenance_credit() {
+        // A foreign green cell in the candidate matrix does not
+        // cover the candidate's own broken cell, and a foreign
+        // green cell in the previous matrix is no settled
+        // previous-version evidence.
+        let candidate = matrix_for(
+            "home:alice:branches:foo",
+            vec![
+                cell(
+                    "home:alice:branches:foo",
+                    "openSUSE_Tumbleweed",
+                    "x86_64",
+                    "published",
+                    false,
+                    vec![status("foo", "failed")],
+                ),
+                cell(
+                    "openSUSE:Factory",
+                    "standard",
+                    "x86_64",
+                    "published",
+                    false,
+                    vec![status("foo", "succeeded")],
+                ),
+            ],
+        );
+        let previous = matrix_for(
+            "devel:foo",
+            vec![cell(
+                "home:mallory",
+                "openSUSE_Tumbleweed",
+                "x86_64",
+                "published",
+                false,
+                vec![status("foo", "succeeded")],
+            )],
+        );
+        assert_eq!(
+            judge_build_parity(&candidate, Some(&previous), "foo", None, 1000).0,
+            BuildWaitVerdict::Failed,
+            "foreign previous green cannot determine the regression"
+        );
+        // Maintenance: the foreign cell neither fills a missing
+        // candidate cell nor counts as an extra one.
+        let candidate = matrix_for(
+            "home:alice:branches:foo",
+            vec![cell(
+                "openSUSE:Leap:16.0",
+                "16.0",
+                "x86_64",
+                "published",
+                false,
+                vec![status("foo", "succeeded")],
+            )],
+        );
+        let previous = flavor_matrix(
+            "openSUSE:Leap:16.0",
+            "standard",
+            "published",
+            false,
+            vec![("foo", "succeeded")],
+        );
+        assert_eq!(
+            judge_maintenance(
+                &candidate,
+                Some(&previous),
+                "foo",
+                "foo",
+                Some("openSUSE_Leap_16.0")
+            )
+            .0,
+            BuildWaitVerdict::Failed,
+            "foreign candidate cell is missing candidate evidence"
+        );
+    }
+
+    #[test]
+    fn maintenance_production_repository_shapes() {
+        // Gitea arm, production shape: the candidate branch
+        // project carries the specified repository
+        // (openSUSE_Leap_16.0, added by the worker route), the
+        // Leap release project builds in `standard`. Exact 1:1
+        // is Green; a foreign-project cell and another
+        // repository's cell earn no credit and are no extra.
+        let candidate = matrix_for(
+            "home:alice:branches:foo-2.0",
+            vec![
+                cell(
+                    "home:alice:branches:foo-2.0",
+                    "openSUSE_Leap_16.0",
+                    "x86_64",
+                    "published",
+                    false,
+                    vec![status("foo", "succeeded")],
+                ),
+                cell(
+                    "home:alice:branches:foo-2.0",
+                    "openSUSE_Leap_16.1",
+                    "x86_64",
+                    "published",
+                    false,
+                    vec![status("foo", "failed")],
+                ),
+                cell(
+                    "home:mallory:branches:foo-2.0",
+                    "openSUSE_Leap_16.0",
+                    "aarch64",
+                    "published",
+                    false,
+                    vec![status("foo", "failed")],
+                ),
+            ],
+        );
+        let previous = flavor_matrix(
+            "openSUSE:Leap:16.0",
+            "standard",
+            "published",
+            false,
+            vec![("foo", "succeeded")],
+        );
+        assert_eq!(
+            judge_maintenance(
+                &candidate,
+                Some(&previous),
+                "foo",
+                "foo",
+                Some("openSUSE_Leap_16.0")
+            )
+            .0,
+            BuildWaitVerdict::Green,
+            "candidate specified repository against release standard"
+        );
+        // The same candidate with only a `standard` repository
+        // is not specified-repository evidence: the worker
+        // route must add the specified repository, and the
+        // judge fails closed with the baseline counted.
+        let candidate_standard = flavor_matrix(
+            "home:alice:branches:foo-2.0",
+            "standard",
+            "published",
+            false,
+            vec![("foo", "succeeded")],
+        );
+        let (verdict, reason) = judge_maintenance(
+            &candidate_standard,
+            Some(&previous),
+            "foo",
+            "foo",
+            Some("openSUSE_Leap_16.0"),
+        );
+        assert_eq!(verdict, BuildWaitVerdict::Failed);
+        assert!(
+            reason.contains("0 cells candidate, 1 cells previous version"),
+            "{reason}"
+        );
+        // OBS arm, production shape: the maintenance branch
+        // candidate carries openSUSE_Leap_15.6_Update, the
+        // update project builds in `standard`.
+        let candidate = flavor_matrix(
+            "home:alice:branches:OBS_Maintained:foo",
+            "openSUSE_Leap_15.6_Update",
+            "published",
+            false,
+            vec![("foo.openSUSE_Leap_15.6_Update", "succeeded")],
+        );
+        let previous = flavor_matrix(
+            "openSUSE:Leap:15.6:Update",
+            "standard",
+            "published",
+            false,
+            vec![("foo", "succeeded")],
+        );
+        assert_eq!(
+            judge_maintenance(
+                &candidate,
+                Some(&previous),
+                "foo.openSUSE_Leap_15.6_Update",
+                "foo",
+                Some("openSUSE_Leap_15.6_Update")
+            )
+            .0,
+            BuildWaitVerdict::Green,
+            "OBS candidate specified repository against update standard"
         );
     }
 

@@ -281,6 +281,10 @@ use crate::queue::{
     ItemLock, Queue, QueueEntry, ReclaimReport, ReviewerDiscoveryRecord, TESTING_REVIEW_STEP,
     UpdateKind, is_today, now_iso, now_unix, unreadable_wait,
 };
+use crate::scope::{
+    CellBuildState, CellParity, canonical_repository, cell_key, cell_parity, flavor_suffix,
+    repository_in_scope,
+};
 use crate::sources::{ForgeKind, RowDedup, RowVerdict, summary_is_open_on_arm};
 use crate::target::Target;
 use geectl::auth::{Credentials, EnvGiteaAuth, EnvObsAuth, ResolvedCredential, same_api_url};
@@ -2833,7 +2837,7 @@ pub struct BuildSignal {
     #[serde(default = "default_unknown")]
     pub status: String,
     /// The per-cell build codes behind `status`, one per
-    /// (repository, arch) cell the signal read.
+    /// (repository, arch, flavor) cell the signal read.
     #[serde(default)]
     pub cells: Vec<BuildCell>,
     /// The target (devel) package's build status, same vocabulary
@@ -2872,11 +2876,25 @@ fn default_unknown() -> String {
     "unknown".to_string()
 }
 
-/// One (repository, arch) cell of the build-status signal.
+/// One (project, repository, arch, flavor) cell of the
+/// build-status signal: the main package or one multibuild
+/// flavor. The project is part of the cell identity:
+/// `standard` is the Tumbleweed arm only in a Factory
+/// project.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildCell {
+    /// The project the cell was read from. Empty for cells
+    /// written before the field existed; an empty project
+    /// earns no `standard`-as-Tumbleweed credit.
+    #[serde(default)]
+    pub project: String,
     pub repository: String,
     pub arch: String,
+    /// The multibuild flavor identity: `""` for the main
+    /// package, `":flavor"` for a flavor cell. Empty for cells
+    /// written before the field existed.
+    #[serde(default)]
+    pub flavor: String,
     pub code: String,
     /// True when the cell is marked for re-scheduling: its state
     /// may already be stale, so a `succeeded` here is not green
@@ -2884,9 +2902,11 @@ pub struct BuildCell {
     #[serde(default)]
     pub dirty: bool,
     /// The repository's own state (`published`, `broken`, ...):
-    /// a `broken` or `excluded` repository is OBS-side state and
-    /// carries no build evidence either way. Empty for cells
-    /// written before the field existed.
+    /// only `published` and `unpublished` are settled evidence
+    /// for the package code in the cell; a `broken` or
+    /// `excluded` repository is OBS-side state and carries no
+    /// build evidence either way. Empty for cells written
+    /// before the field existed, which is unsettled evidence.
     #[serde(default)]
     pub repository_code: String,
 }
@@ -6756,6 +6776,7 @@ impl<'a> PullRequestSource for PullRequestClient<'a> {
                 project,
                 &ResultsQuery {
                     package: Some(package.to_string()),
+                    multibuild: true,
                     ..ResultsQuery::default()
                 },
             )
@@ -8919,33 +8940,56 @@ fn build_signal(source: &dyn PullRequestSource, pr: &PullRequest) -> BuildSignal
                 ));
             }
         };
-    let (status, cells, reason) = match build_status_for(source, source_project, source_package) {
-        Ok((status, cells)) => (status, cells, None),
-        Err(e) => {
-            crate::error::note_geectl_auth_rejection(&e);
-            ("unknown".to_string(), Vec::new(), Some(e.to_string()))
-        }
-    };
-    let (target_status, target_reason) =
+    // The target (devel) cells are the previous version: read
+    // them first so the candidate is judged by parity against
+    // them. A failed target read leaves previous evidence
+    // unknown, so a broken candidate cell reads undetermined
+    // (`unknown`), never parity by assumption.
+    let (target_cells, target_status, target_reason) =
         match split_repository(ForgeKind::Obs, &pr.target.repository) {
-            Some((target_project, target_package)) if !crate::error::auth_rejection_noted() => {
-                match build_status_for(source, target_project, target_package) {
-                    Ok((target_status, _)) => (target_status, None),
+            Some((target_project, target_package)) => {
+                match build_cells_for(source, target_project, target_package) {
+                    Ok(cells) => {
+                        // The target status is the raw
+                        // aggregate: a failure devel already has
+                        // reads any_failed here. Parity against
+                        // these cells judges the candidate below;
+                        // it never rewrites the target's own
+                        // status to all_green.
+                        let status = classify_build_raw(&cells);
+                        (cells, status, None)
+                    }
                     Err(e) => {
                         crate::error::note_geectl_auth_rejection(&e);
-                        ("unknown".to_string(), Some(e.to_string()))
+                        (Vec::new(), "unknown".to_string(), Some(e.to_string()))
                     }
                 }
             }
-            Some(_) => (
-                "unknown".to_string(),
-                Some(crate::error::auth_guard_error().to_string()),
-            ),
             None => (
+                Vec::new(),
                 "unknown".to_string(),
                 Some("target names no project/package to build".to_string()),
             ),
         };
+    let (status, cells, reason) = if crate::error::auth_rejection_noted() && target_reason.is_some()
+    {
+        (
+            "unknown".to_string(),
+            Vec::new(),
+            Some(crate::error::auth_guard_error().to_string()),
+        )
+    } else {
+        match build_cells_for(source, source_project, source_package) {
+            Ok(cells) => {
+                let status = classify_build_parity(&cells, &target_cells);
+                (status, cells, None)
+            }
+            Err(e) => {
+                crate::error::note_geectl_auth_rejection(&e);
+                ("unknown".to_string(), Vec::new(), Some(e.to_string()))
+            }
+        }
+    };
     BuildSignal {
         status,
         cells,
@@ -8956,32 +9000,42 @@ fn build_signal(source: &dyn PullRequestSource, pr: &PullRequest) -> BuildSignal
 }
 
 /// The build status of one package in one project, restricted to
-/// the Tumbleweed and Leap 16 repositories and the x86_64 and
+/// the judged scope (Tumbleweed/Factory and Leap 16 arms, every
+/// spelling) and the x86_64 and
 /// aarch64 architectures. Returns the aggregate status and the
 /// per-cell codes behind it. The build is the package's current
 /// status in the project: the read surface does not tie
 /// a build to the request's exact source revision, so an older
 /// green build cannot be told from a current one here — that needs
 /// the build-test flow, not this read.
-fn build_status_for(
+fn build_cells_for(
     source: &dyn PullRequestSource,
     project: &str,
     package: &str,
-) -> Result<(String, Vec<BuildCell>), GeectlError> {
+) -> Result<Vec<BuildCell>, GeectlError> {
     let matrix = source.build_results(project, package)?;
     let mut cells: Vec<BuildCell> = Vec::new();
     for cell in &matrix.results {
-        if !is_signal_repo(&cell.repository) {
+        // Foreign-project cells earn no credit: the matrix was
+        // read for `project`, and a cell naming another
+        // project is not this project's build, however its
+        // repository is spelled.
+        if cell.project != project {
+            continue;
+        }
+        if !repository_in_scope(&cell.project, &cell.repository) {
             continue;
         }
         if cell.arch != "x86_64" && cell.arch != "aarch64" {
             continue;
         }
         for status in &cell.statuses {
-            if status.package == package {
+            if let Some(flavor) = flavor_suffix(&status.package, package) {
                 cells.push(BuildCell {
+                    project: cell.project.clone(),
                     repository: cell.repository.clone(),
                     arch: cell.arch.clone(),
+                    flavor: flavor.to_string(),
                     code: status.code.clone(),
                     dirty: cell.dirty,
                     repository_code: cell.code.clone(),
@@ -8989,60 +9043,162 @@ fn build_status_for(
             }
         }
     }
-    Ok((classify_build(&cells), cells))
+    Ok(cells)
 }
 
-/// The aggregate build status over the cells the signal read:
-/// any failure dominates, then any in-progress build, then all
-/// green; no evidence at all is `unknown`. All green needs a
-/// settled clean cell on Tumbleweed and on Leap 16, on BOTH
-/// required arches (x86_64 and aarch64): a dirty cell is stale
-/// evidence, not green, so a matrix missing a settled clean
-/// cell for any of the four combos is unknown, not green. A
-/// broken or excluded repository cell is OBS-side state, not
-/// this package's build: it carries no evidence either way —
-/// neither green credit nor a failure — mirroring the bounded
-/// wait judge in `crate::waits`.
+/// The aggregate build status over the candidate cells, judged
+/// by parity with the previous version's cells: a cell broken in
+/// both versions is parity and does not block, a cell green in
+/// the previous version and broken in the candidate is a
+/// regression (`any_failed`, determination required), and a
+/// broken candidate cell with no settled previous evidence is
+/// undetermined (`unknown`), never parity by assumption. Leap
+/// cells count exactly like Tumbleweed cells, and a multibuild
+/// flavor cell judges against the previous version's same
+/// flavor. All green needs a settled pass (green or
+/// parity-broken) of the main package on Tumbleweed and on
+/// Leap 16, on BOTH required arches: a dirty cell is stale
+/// evidence, not a pass, and a cell in a repository that is
+/// not published or unpublished earns no credit either. A
+/// candidate cell with an unknown outcome — an unknown or
+/// unrecognized package code, main or flavor — blocks
+/// all_green and reads unknown; excluded, disabled and
+/// locked package cells are the no-evidence vocabulary and
+/// do not block. A broken or excluded repository cell is
+/// OBS-side state, not this package's build: it carries no
+/// evidence either way, mirroring the bounded-wait judge.
+#[cfg(test)]
 fn classify_build(cells: &[BuildCell]) -> String {
+    classify_build_parity(cells, &[])
+}
+
+fn cell_state(cell: &BuildCell) -> CellBuildState {
+    if crate::scope::repository_carries_no_evidence(&cell.repository_code) {
+        return CellBuildState::Unknown;
+    }
+    // A settled package code in a repository that is not
+    // published or unpublished may be stale: no green credit
+    // and no failure, Unknown. An in-flight package code is a
+    // build in flight whatever the repository state.
+    let settled_repository = crate::scope::repository_is_settled_evidence(&cell.repository_code);
+    match build_code_kind(&cell.code) {
+        BuildCodeKind::Green if !cell.dirty && settled_repository => CellBuildState::Green,
+        BuildCodeKind::Failed if !cell.dirty && settled_repository => CellBuildState::Broken,
+        BuildCodeKind::Building => CellBuildState::Building,
+        _ => CellBuildState::Unknown,
+    }
+}
+
+/// The raw aggregate over one package's cells, with no parity
+/// baseline: a settled broken cell is any_failed, exactly as
+/// `target_status` documents. The candidate judgement is
+/// [`classify_build_parity`]; the two never share a verdict by
+/// feeding a package its own cells as the previous version.
+fn classify_build_raw(cells: &[BuildCell]) -> String {
+    classify_build_cells(cells, None)
+}
+
+fn classify_build_parity(cells: &[BuildCell], previous: &[BuildCell]) -> String {
+    classify_build_cells(cells, Some(previous))
+}
+
+fn classify_build_cells(cells: &[BuildCell], previous: Option<&[BuildCell]>) -> String {
+    let mut previous_states: std::collections::HashMap<(String, String, String), CellBuildState> =
+        std::collections::HashMap::new();
+    for cell in previous.unwrap_or(&[]) {
+        let key = cell_key(&cell.project, &cell.repository, &cell.arch, &cell.flavor);
+        let state = cell_state(cell);
+        match previous_states.get(&key) {
+            Some(existing) if *existing != state => {
+                previous_states.insert(key, CellBuildState::Unknown);
+            }
+            _ => {
+                previous_states.insert(key, state);
+            }
+        }
+    }
     let mut tw_x86 = false;
     let mut tw_aarch64 = false;
     let mut leap_x86 = false;
     let mut leap_aarch64 = false;
     let mut any_building = false;
+    let mut any_undetermined = false;
+    let mut any_unknown = false;
     for cell in cells {
         if crate::scope::repository_carries_no_evidence(&cell.repository_code) {
             continue;
         }
-        match build_code_kind(&cell.code) {
-            BuildCodeKind::Failed => return "any_failed".to_string(),
-            BuildCodeKind::Building => any_building = true,
-            BuildCodeKind::Green => {
-                // A green code in a dirty cell is stale, not
-                // settled: it earns no green credit.
-                if cell.dirty {
+        // Raw mode has no baseline: a settled broken cell is a
+        // failure outright, never parity and never undetermined.
+        let outcome = match previous {
+            Some(_) => cell_parity(
+                cell_state(cell),
+                previous_states
+                    .get(&cell_key(
+                        &cell.project,
+                        &cell.repository,
+                        &cell.arch,
+                        &cell.flavor,
+                    ))
+                    .copied(),
+            ),
+            None => match cell_state(cell) {
+                CellBuildState::Green => CellParity::Pass,
+                CellBuildState::Broken => CellParity::Regression,
+                CellBuildState::Building => CellParity::Building,
+                CellBuildState::Unknown => CellParity::Unknown,
+            },
+        };
+        match outcome {
+            CellParity::Regression => return "any_failed".to_string(),
+            CellParity::Undetermined => any_undetermined = true,
+            CellParity::Building => any_building = true,
+            CellParity::Pass => {
+                // Pass credit by canonical arm identity, main
+                // package only: every Factory spelling earns
+                // the Tumbleweed credit, every Leap spelling
+                // the Leap credit, and a flavor pass never
+                // substitutes for the main package's cell. A
+                // suffixed Factory repository earns neither: it
+                // is judged, but it is not the Tumbleweed arm.
+                if !cell.flavor.is_empty() {
                     continue;
                 }
-                if is_tumbleweed_repo(&cell.repository) {
-                    if cell.arch == "x86_64" {
-                        tw_x86 = true;
-                    } else if cell.arch == "aarch64" {
-                        tw_aarch64 = true;
+                match canonical_repository(&cell.project, &cell.repository).as_deref() {
+                    Some("opensuse_tumbleweed") => {
+                        if cell.arch == "x86_64" {
+                            tw_x86 = true;
+                        } else if cell.arch == "aarch64" {
+                            tw_aarch64 = true;
+                        }
                     }
-                } else if is_leap16_repo(&cell.repository) {
-                    if cell.arch == "x86_64" {
-                        leap_x86 = true;
-                    } else if cell.arch == "aarch64" {
-                        leap_aarch64 = true;
+                    Some(repo) if repo.starts_with("16.") => {
+                        if cell.arch == "x86_64" {
+                            leap_x86 = true;
+                        } else if cell.arch == "aarch64" {
+                            leap_aarch64 = true;
+                        }
                     }
+                    _ => {}
                 }
             }
-            BuildCodeKind::NoEvidence => {}
+            CellParity::Unknown => {
+                // An unknown candidate outcome blocks all_green:
+                // unknown or unrecognized evidence, main or
+                // flavor, is unsettled, never silently dropped.
+                // Excluded, disabled and locked package cells
+                // are the no-evidence vocabulary: they earn no
+                // credit and do not block.
+                if !matches!(cell.code.as_str(), "excluded" | "disabled" | "locked") {
+                    any_unknown = true;
+                }
+            }
         }
     }
     if any_building {
         return "building".to_string();
     }
-    if tw_x86 && tw_aarch64 && leap_x86 && leap_aarch64 {
+    if !any_undetermined && !any_unknown && tw_x86 && tw_aarch64 && leap_x86 && leap_aarch64 {
         return "all_green".to_string();
     }
     "unknown".to_string()
@@ -9072,33 +9228,6 @@ fn build_code_kind(code: &str) -> BuildCodeKind {
         "failed" | "unresolvable" | "broken" => BuildCodeKind::Failed,
         _ => BuildCodeKind::NoEvidence,
     }
-}
-
-/// True for a repository the build signal reads: Tumbleweed or
-/// Leap 16, matched by exact repository name. A home or devel
-/// project that builds against other repositories contributes no
-/// cells, so the signal reads `unknown` there. The match is
-/// anchored — a substring match would let a staging repository
-/// whose name merely contains `tumbleweed` earn green credit.
-fn is_signal_repo(name: &str) -> bool {
-    is_tumbleweed_repo(name) || is_leap16_repo(name)
-}
-
-fn is_tumbleweed_repo(name: &str) -> bool {
-    name.eq_ignore_ascii_case("openSUSE_Tumbleweed")
-}
-
-fn is_leap16_repo(name: &str) -> bool {
-    // Anchored to the Leap 16 series: `openSUSE_Leap_16.0`,
-    // `16.1`, and later minors — but not a staging repository
-    // whose name merely starts with one (`16.0_staging`).
-    let lower = name.to_lowercase();
-    if lower == "opensuse_leap_16" {
-        return true;
-    }
-    lower.strip_prefix("opensuse_leap_16.").is_some_and(|rest| {
-        !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-    })
 }
 
 /// The CVE ids named in `text`, normalized and deduplicated.
@@ -30740,12 +30869,16 @@ mod tests {
     // ---- Step 2: signal readers ----
 
     fn build_matrix(cells: Vec<(&str, &str, &str)>) -> BuildResults {
+        build_matrix_in("home:alice", cells)
+    }
+
+    fn build_matrix_in(project: &str, cells: Vec<(&str, &str, &str)>) -> BuildResults {
         BuildResults {
             state: None,
             results: cells
                 .into_iter()
                 .map(|(repository, arch, code)| BuildResult {
-                    project: "home:alice".to_string(),
+                    project: project.to_string(),
                     repository: repository.to_string(),
                     arch: arch.to_string(),
                     code: "published".to_string(),
@@ -30956,8 +31089,10 @@ mod tests {
             build: BuildSignal {
                 status: "all_green".to_string(),
                 cells: vec![BuildCell {
+                    project: "home:alice:branches:foo".to_string(),
                     repository: "openSUSE_Tumbleweed".to_string(),
                     arch: "x86_64".to_string(),
+                    flavor: ":flavor".to_string(),
                     code: "succeeded".to_string(),
                     dirty: false,
                     repository_code: "published".to_string(),
@@ -32462,15 +32597,17 @@ mod tests {
     fn build_classify_all_green_any_failed_building_unknown() {
         fn cell(repository: &str, arch: &str, code: &str) -> BuildCell {
             BuildCell {
+                project: "home:alice:branches:foo".to_string(),
                 repository: repository.to_string(),
                 arch: arch.to_string(),
+                flavor: String::new(),
                 code: code.to_string(),
                 dirty: false,
                 repository_code: "published".to_string(),
             }
         }
-        // All green needs a settled clean cell for every required
-        // combination: Tumbleweed and Leap 16, x86_64 and aarch64.
+        // All green needs a settled pass on Tumbleweed and Leap
+        // 16, both arches.
         assert_eq!(
             classify_build(&[
                 cell("openSUSE_Tumbleweed", "x86_64", "succeeded"),
@@ -32480,26 +32617,51 @@ mod tests {
             ]),
             "all_green"
         );
-        // Three of the four combos is unknown, not all green.
+        // Parity: Leap unresolvable in candidate and previous
+        // version alike does not block all_green.
+        let candidate = [
+            cell("openSUSE_Tumbleweed", "x86_64", "succeeded"),
+            cell("openSUSE_Tumbleweed", "aarch64", "succeeded"),
+            cell("openSUSE_Leap_16.0", "x86_64", "unresolvable"),
+            cell("openSUSE_Leap_16.0", "aarch64", "unresolvable"),
+        ];
+        assert_eq!(classify_build_parity(&candidate, &candidate), "all_green");
+        // Regression: Leap built in the previous version and is
+        // unresolvable in the candidate.
+        let previous = [
+            cell("openSUSE_Tumbleweed", "x86_64", "succeeded"),
+            cell("openSUSE_Tumbleweed", "aarch64", "succeeded"),
+            cell("openSUSE_Leap_16.0", "x86_64", "succeeded"),
+            cell("openSUSE_Leap_16.0", "aarch64", "succeeded"),
+        ];
+        assert_eq!(classify_build_parity(&candidate, &previous), "any_failed");
+        // Undetermined: no previous-version evidence at all.
+        assert_eq!(classify_build(&candidate), "unknown");
+        // A building Leap cell beside settled green is building,
+        // not all_green.
         assert_eq!(
             classify_build(&[
                 cell("openSUSE_Tumbleweed", "x86_64", "succeeded"),
                 cell("openSUSE_Tumbleweed", "aarch64", "succeeded"),
                 cell("openSUSE_Leap_16.0", "x86_64", "succeeded"),
+                cell("openSUSE_Leap_16.0", "aarch64", "building"),
             ]),
-            "unknown"
+            "building"
         );
-        // Tumbleweed green alone is unknown, not all green.
+        // One Tumbleweed arch alone is unknown, not all green.
         assert_eq!(
             classify_build(&[cell("openSUSE_Tumbleweed", "x86_64", "succeeded")]),
             "unknown"
         );
         assert_eq!(
-            classify_build(&[
-                cell("openSUSE_Tumbleweed", "x86_64", "succeeded"),
-                cell("openSUSE_Leap_16.0", "x86_64", "succeeded"),
-                cell("openSUSE_Tumbleweed", "aarch64", "failed"),
-            ]),
+            classify_build_parity(
+                &[
+                    cell("openSUSE_Tumbleweed", "x86_64", "succeeded"),
+                    cell("openSUSE_Leap_16.0", "x86_64", "succeeded"),
+                    cell("openSUSE_Tumbleweed", "aarch64", "failed"),
+                ],
+                &[cell("openSUSE_Tumbleweed", "aarch64", "succeeded")],
+            ),
             "any_failed"
         );
         assert_eq!(
@@ -32535,11 +32697,11 @@ mod tests {
         assert_eq!(
             classify_build(&[
                 cell("openSUSE_Tumbleweed", "x86_64", "succeeded"),
-                cell("openSUSE_Tumbleweed", "aarch64", "succeeded"),
-                cell("openSUSE_Leap_16.0", "x86_64", "succeeded"),
                 BuildCell {
-                    repository: "openSUSE_Leap_16.0".to_string(),
+                    project: "home:alice:branches:foo".to_string(),
+                    repository: "openSUSE_Tumbleweed".to_string(),
                     arch: "aarch64".to_string(),
+                    flavor: String::new(),
                     code: "succeeded".to_string(),
                     dirty: true,
                     repository_code: "published".to_string(),
@@ -32549,18 +32711,18 @@ mod tests {
         );
         // A broken or excluded repository cell is OBS-side state:
         // it earns no green credit, but it is not a failure
-        // either — the healthy combos alone cannot make all_green
-        // without the fourth, and a failed package code inside
-        // the broken cell does not dominate.
+        // either — the healthy arch alone cannot make all_green,
+        // and a failed package code inside the broken cell does
+        // not dominate.
         for repository_code in ["broken", "excluded"] {
             assert_eq!(
                 classify_build(&[
                     cell("openSUSE_Tumbleweed", "x86_64", "succeeded"),
-                    cell("openSUSE_Tumbleweed", "aarch64", "succeeded"),
-                    cell("openSUSE_Leap_16.0", "x86_64", "succeeded"),
                     BuildCell {
-                        repository: "openSUSE_Leap_16.0".to_string(),
+                        project: "home:alice:branches:foo".to_string(),
+                        repository: "openSUSE_Tumbleweed".to_string(),
                         arch: "aarch64".to_string(),
+                        flavor: String::new(),
                         code: "failed".to_string(),
                         dirty: false,
                         repository_code: repository_code.to_string(),
@@ -32573,17 +32735,328 @@ mod tests {
     }
 
     #[test]
+    fn build_classify_parity_matches_across_repository_spellings() {
+        fn cell(repository: &str, arch: &str, code: &str) -> BuildCell {
+            BuildCell {
+                project: "home:alice:branches:foo".to_string(),
+                repository: repository.to_string(),
+                arch: arch.to_string(),
+                flavor: String::new(),
+                code: code.to_string(),
+                dirty: false,
+                repository_code: "published".to_string(),
+            }
+        }
+        // Candidate spelled Tumbleweed/Leap-prefixed, previous
+        // spelled Factory/bare-Leap: broken in both is parity.
+        let candidate = [
+            cell("openSUSE_Tumbleweed", "x86_64", "succeeded"),
+            cell("openSUSE_Tumbleweed", "aarch64", "succeeded"),
+            cell("openSUSE_Leap_16.0", "x86_64", "unresolvable"),
+            cell("openSUSE_Leap_16.0", "aarch64", "unresolvable"),
+        ];
+        let previous = [
+            cell("openSUSE_Factory", "x86_64", "succeeded"),
+            cell("openSUSE_Factory", "aarch64", "succeeded"),
+            cell("16.0", "x86_64", "unresolvable"),
+            cell("16.0", "aarch64", "unresolvable"),
+        ];
+        assert_eq!(classify_build_parity(&candidate, &previous), "all_green");
+        // Previous built on Leap: the candidate breakage is a
+        // regression, any_failed, never unknown.
+        let previous_green = [
+            cell("openSUSE_Factory", "x86_64", "succeeded"),
+            cell("openSUSE_Factory", "aarch64", "succeeded"),
+            cell("16.0", "x86_64", "succeeded"),
+            cell("16.0", "aarch64", "succeeded"),
+        ];
+        assert_eq!(
+            classify_build_parity(&candidate, &previous_green),
+            "any_failed"
+        );
+        // Tumbleweed arm across spellings: candidate failed on
+        // Tumbleweed, previous failed on Factory, is parity and
+        // earns the Tumbleweed pass; previous green there is a
+        // regression.
+        let candidate = [
+            cell("openSUSE_Tumbleweed", "x86_64", "failed"),
+            cell("openSUSE_Tumbleweed", "aarch64", "succeeded"),
+            cell("openSUSE_Leap_16.0", "x86_64", "succeeded"),
+            cell("openSUSE_Leap_16.0", "aarch64", "succeeded"),
+        ];
+        let previous = [
+            cell("openSUSE_Factory", "x86_64", "failed"),
+            cell("openSUSE_Factory", "aarch64", "succeeded"),
+            cell("16.0", "x86_64", "succeeded"),
+            cell("16.0", "aarch64", "succeeded"),
+        ];
+        assert_eq!(classify_build_parity(&candidate, &previous), "all_green");
+        // Production Leap baseline shape: the previous version
+        // in the Leap release project's `standard` repository
+        // is the Leap cell the candidate's specified
+        // repository judges against — broken there is parity,
+        // green there makes the candidate breakage a
+        // regression. A devel project's `standard` is no such
+        // evidence.
+        let candidate = [
+            cell("openSUSE_Tumbleweed", "x86_64", "succeeded"),
+            cell("openSUSE_Tumbleweed", "aarch64", "succeeded"),
+            cell("openSUSE_Leap_16.0", "x86_64", "unresolvable"),
+            cell("openSUSE_Leap_16.0", "aarch64", "unresolvable"),
+        ];
+        let leap_standard = |arch: &str, code: &str| {
+            let mut cell = cell("standard", arch, code);
+            cell.project = "openSUSE:Leap:16.0".to_string();
+            cell
+        };
+        let previous = [
+            cell("openSUSE_Factory", "x86_64", "succeeded"),
+            cell("openSUSE_Factory", "aarch64", "succeeded"),
+            leap_standard("x86_64", "unresolvable"),
+            leap_standard("aarch64", "unresolvable"),
+        ];
+        assert_eq!(classify_build_parity(&candidate, &previous), "all_green");
+        let previous_green = [
+            cell("openSUSE_Factory", "x86_64", "succeeded"),
+            cell("openSUSE_Factory", "aarch64", "succeeded"),
+            leap_standard("x86_64", "succeeded"),
+            leap_standard("aarch64", "succeeded"),
+        ];
+        assert_eq!(
+            classify_build_parity(&candidate, &previous_green),
+            "any_failed"
+        );
+        let devel_standard = |arch: &str| {
+            let mut cell = cell("standard", arch, "unresolvable");
+            cell.project = "devel:foo".to_string();
+            cell
+        };
+        let previous_devel_standard = [
+            cell("openSUSE_Factory", "x86_64", "succeeded"),
+            cell("openSUSE_Factory", "aarch64", "succeeded"),
+            devel_standard("x86_64"),
+            devel_standard("aarch64"),
+        ];
+        assert_eq!(
+            classify_build_parity(&candidate, &previous_devel_standard),
+            "unknown",
+            "devel standard is not Leap evidence"
+        );
+        let candidate = [
+            cell("openSUSE_Tumbleweed", "x86_64", "failed"),
+            cell("openSUSE_Tumbleweed", "aarch64", "succeeded"),
+            cell("openSUSE_Leap_16.0", "x86_64", "succeeded"),
+            cell("openSUSE_Leap_16.0", "aarch64", "succeeded"),
+        ];
+        let mut factory_standard = cell("standard", "x86_64", "succeeded");
+        factory_standard.project = "openSUSE:Factory".to_string();
+        let previous_green = [
+            factory_standard,
+            cell("openSUSE_Factory", "aarch64", "succeeded"),
+            cell("16.0", "x86_64", "succeeded"),
+            cell("16.0", "aarch64", "succeeded"),
+        ];
+        assert_eq!(
+            classify_build_parity(&candidate, &previous_green),
+            "any_failed"
+        );
+    }
+
+    #[test]
+    fn build_classify_flavor_keys_apart_from_main() {
+        fn cell(repository: &str, arch: &str, flavor: &str, code: &str) -> BuildCell {
+            BuildCell {
+                project: "home:alice:branches:foo".to_string(),
+                repository: repository.to_string(),
+                arch: arch.to_string(),
+                flavor: flavor.to_string(),
+                code: code.to_string(),
+                dirty: false,
+                repository_code: "published".to_string(),
+            }
+        }
+        let main_green = [
+            cell("openSUSE_Tumbleweed", "x86_64", "", "succeeded"),
+            cell("openSUSE_Tumbleweed", "aarch64", "", "succeeded"),
+            cell("openSUSE_Leap_16.0", "x86_64", "", "succeeded"),
+            cell("openSUSE_Leap_16.0", "aarch64", "", "succeeded"),
+        ];
+        // A flavor broken in the candidate against the same
+        // flavor green in the previous version is any_failed,
+        // even with every main cell green: the flavor never
+        // keys as the main package.
+        let mut candidate = main_green.to_vec();
+        candidate.push(cell("openSUSE_Leap_16.0", "x86_64", ":flavor", "failed"));
+        let mut previous = main_green.to_vec();
+        previous.push(cell("16.0", "x86_64", ":flavor", "succeeded"));
+        assert_eq!(classify_build_parity(&candidate, &previous), "any_failed");
+        // The same flavor broken in both versions is parity.
+        previous[4].code = "failed".to_string();
+        assert_eq!(classify_build_parity(&candidate, &previous), "all_green");
+        // A flavor pass never substitutes for a missing main
+        // cell's arm credit.
+        let flavor_only = [
+            cell("openSUSE_Tumbleweed", "x86_64", ":flavor", "succeeded"),
+            cell("openSUSE_Tumbleweed", "aarch64", ":flavor", "succeeded"),
+            cell("openSUSE_Leap_16.0", "x86_64", ":flavor", "succeeded"),
+            cell("openSUSE_Leap_16.0", "aarch64", ":flavor", "succeeded"),
+        ];
+        assert_eq!(classify_build(&flavor_only), "unknown");
+        // A cell written before the flavor field existed loads
+        // as the main package.
+        let cell: BuildCell = serde_json::from_str(
+            r#"{"repository":"openSUSE_Tumbleweed","arch":"x86_64","code":"succeeded"}"#,
+        )
+        .expect("legacy cell");
+        assert_eq!(cell.flavor, "");
+        assert_eq!(cell.project, "");
+        // A legacy standard cell names no project, so it earns
+        // no Tumbleweed credit.
+        let legacy_standard: BuildCell = serde_json::from_str(
+            r#"{"repository":"standard","arch":"x86_64","code":"succeeded","repository_code":"published"}"#,
+        )
+        .expect("legacy standard cell");
+        assert_eq!(classify_build(&[legacy_standard]), "unknown");
+    }
+
+    #[test]
+    fn build_classify_unsettled_repository_and_unknown_flavor_block_all_green() {
+        fn cell(repository: &str, arch: &str, flavor: &str, code: &str) -> BuildCell {
+            BuildCell {
+                project: "home:alice:branches:foo".to_string(),
+                repository: repository.to_string(),
+                arch: arch.to_string(),
+                flavor: flavor.to_string(),
+                code: code.to_string(),
+                dirty: false,
+                repository_code: "published".to_string(),
+            }
+        }
+        let main_green = [
+            cell("openSUSE_Tumbleweed", "x86_64", "", "succeeded"),
+            cell("openSUSE_Tumbleweed", "aarch64", "", "succeeded"),
+            cell("openSUSE_Leap_16.0", "x86_64", "", "succeeded"),
+            cell("openSUSE_Leap_16.0", "aarch64", "", "succeeded"),
+        ];
+        // A stale succeeded in a repository whose state is not
+        // known and final earns no arm credit: unknown, locked,
+        // disabled, publishing, empty and unrecognized
+        // repository codes read unknown, never all_green.
+        for repository_code in [
+            "unknown",
+            "locked",
+            "disabled",
+            "publishing",
+            "frobnicate",
+            "",
+        ] {
+            let mut candidate = main_green.to_vec();
+            candidate[0].repository_code = repository_code.to_string();
+            assert_eq!(
+                classify_build_parity(&candidate, &main_green),
+                "unknown",
+                "candidate repository {repository_code:?}"
+            );
+            assert_eq!(
+                classify_build_raw(&candidate),
+                "unknown",
+                "raw candidate repository {repository_code:?}"
+            );
+        }
+        // An unknown flavor cell is unsettled evidence: mains
+        // green plus a flavor unknown against the previous
+        // flavor green reads unknown, by parity and raw.
+        let mut candidate = main_green.to_vec();
+        candidate.push(cell("openSUSE_Leap_16.0", "x86_64", ":flavor", "unknown"));
+        let mut previous = main_green.to_vec();
+        previous.push(cell("16.0", "x86_64", ":flavor", "succeeded"));
+        assert_eq!(classify_build_parity(&candidate, &previous), "unknown");
+        assert_eq!(classify_build_raw(&candidate), "unknown");
+        // An unrecognized flavor code blocks the same way.
+        candidate[4].code = "frobnicate".to_string();
+        assert_eq!(classify_build_parity(&candidate, &previous), "unknown");
+        assert_eq!(classify_build_raw(&candidate), "unknown");
+        // Previous-side unknown with a green candidate flavor
+        // stays a pass.
+        candidate[4].code = "succeeded".to_string();
+        previous[4].code = "unknown".to_string();
+        assert_eq!(classify_build_parity(&candidate, &previous), "all_green");
+        // Excluded, disabled and locked flavor cells are the
+        // no-evidence vocabulary: no credit, and they do not
+        // block all_green earned by the main cells.
+        for flavor_code in ["excluded", "disabled", "locked"] {
+            candidate[4].code = flavor_code.to_string();
+            assert_eq!(
+                classify_build_parity(&candidate, &previous),
+                "all_green",
+                "flavor {flavor_code}"
+            );
+            assert_eq!(
+                classify_build_raw(&candidate),
+                "all_green",
+                "raw flavor {flavor_code}"
+            );
+        }
+        // A disabled main cell earns no arm credit.
+        let mut candidate = main_green.to_vec();
+        candidate[0].code = "disabled".to_string();
+        assert_eq!(classify_build_parity(&candidate, &main_green), "unknown");
+        assert_eq!(classify_build_raw(&candidate), "unknown");
+    }
+
+    #[test]
+    fn build_signal_target_status_is_the_raw_aggregate() {
+        // A devel target with settled-broken Leap cells reports
+        // any_failed as target_status, while the candidate
+        // broken the same way reads all_green by parity.
+        let candidate = build_matrix(vec![
+            ("openSUSE_Tumbleweed", "x86_64", "succeeded"),
+            ("openSUSE_Tumbleweed", "aarch64", "succeeded"),
+            ("openSUSE_Leap_16.0", "x86_64", "unresolvable"),
+            ("openSUSE_Leap_16.0", "aarch64", "unresolvable"),
+        ]);
+        let target = build_matrix_in(
+            "devel:foo",
+            vec![
+                ("openSUSE_Factory", "x86_64", "succeeded"),
+                ("openSUSE_Factory", "aarch64", "succeeded"),
+                ("16.0", "x86_64", "unresolvable"),
+                ("16.0", "aarch64", "unresolvable"),
+            ],
+        );
+        let source = FakeSource::new(vec![])
+            .with_build("home:alice", "foo", Ok(candidate))
+            .with_build("devel:foo", "foo", Ok(target));
+        let pr = obs_pr_with_reviews(vec![]);
+        let signal = build_signal(&source, &pr);
+        assert_eq!(signal.target_status, "any_failed");
+        assert_eq!(signal.status, "all_green");
+    }
+
+    #[test]
     fn signal_repo_matching() {
-        assert!(is_signal_repo("openSUSE_Tumbleweed"));
-        assert!(is_signal_repo("openSUSE_Leap_16.0"));
-        assert!(is_signal_repo("openSUSE_Leap_16.1"));
-        assert!(!is_signal_repo("openSUSE_Leap_15.6"));
-        assert!(!is_signal_repo("SLE_15_SP6"));
-        assert!(!is_signal_repo("openSUSE_Factory"));
+        // Every spelling of both arms is in scope, on either
+        // side: home Tumbleweed/Leap-prefixed and devel
+        // Factory/bare-Leap alike.
+        assert!(repository_in_scope("home:alice", "openSUSE_Tumbleweed"));
+        assert!(repository_in_scope("devel:foo", "openSUSE_Factory"));
+        assert!(repository_in_scope("home:alice", "openSUSE_Leap_16.0"));
+        assert!(repository_in_scope("devel:foo", "16.0"));
+        assert!(repository_in_scope("devel:foo", "16.1"));
+        assert!(repository_in_scope("openSUSE:Factory", "standard"));
+        assert!(!repository_in_scope("home:alice", "standard"));
+        assert!(!repository_in_scope("devel:foo", "openSUSE_Leap_15.6"));
+        assert!(!repository_in_scope("devel:foo", "SLE_15_SP6"));
         // A staging repository whose name merely starts with a
         // signal repo's name earns no green credit.
-        assert!(!is_signal_repo("openSUSE_Tumbleweed_staging"));
-        assert!(!is_signal_repo("openSUSE_Leap_16.0_staging"));
+        assert!(!repository_in_scope(
+            "home:alice",
+            "openSUSE_Tumbleweed_staging"
+        ));
+        assert!(!repository_in_scope(
+            "home:alice",
+            "openSUSE_Leap_16.0_staging"
+        ));
     }
 
     #[test]
@@ -32597,11 +33070,122 @@ mod tests {
             ("openSUSE_Tumbleweed", "ppc64le", "failed"),
         ]);
         let source = FakeSource::new(vec![]).with_build("home:alice", "foo", Ok(matrix));
-        let (status, cells) = build_status_for(&source, "home:alice", "foo").unwrap();
+        let cells = build_cells_for(&source, "home:alice", "foo").unwrap();
+        let status = classify_build(&cells);
         assert_eq!(status, "all_green");
         // The Leap 15.6 failure and the ppc64le failure are outside
         // the signal's repos/arches, so they do not count.
         assert_eq!(cells.len(), 4);
+    }
+
+    #[test]
+    fn build_cells_for_filters_foreign_project_cells() {
+        // A mixed-project matrix: the foreign home project's
+        // standard cells are not the requested Factory project's
+        // Tumbleweed arm, however green they read.
+        let cell = |project: &str, repository: &str, arch: &str| BuildResult {
+            project: project.to_string(),
+            repository: repository.to_string(),
+            arch: arch.to_string(),
+            code: "published".to_string(),
+            state: "published".to_string(),
+            dirty: false,
+            details: None,
+            statuses: vec![PackageBuildStatus {
+                package: "foo".to_string(),
+                code: "succeeded".to_string(),
+                details: None,
+            }],
+        };
+        let matrix = BuildResults {
+            state: None,
+            results: vec![
+                cell("home:alice", "standard", "x86_64"),
+                cell("home:alice", "standard", "aarch64"),
+                cell("openSUSE:Factory", "openSUSE_Leap_16.0", "x86_64"),
+                cell("openSUSE:Factory", "openSUSE_Leap_16.0", "aarch64"),
+            ],
+        };
+        let source = FakeSource::new(vec![]).with_build("openSUSE:Factory", "foo", Ok(matrix));
+        let cells = build_cells_for(&source, "openSUSE:Factory", "foo").unwrap();
+        assert_eq!(cells.len(), 2, "foreign cells earn no credit: {cells:?}");
+        assert!(cells.iter().all(|cell| cell.project == "openSUSE:Factory"));
+        assert_eq!(classify_build(&cells), "unknown");
+    }
+
+    type StatusCells<'a> = Vec<(&'a str, &'a str, Vec<(&'a str, &'a str)>)>;
+
+    fn build_matrix_statuses(cells: StatusCells<'_>) -> BuildResults {
+        build_matrix_statuses_in("home:alice", cells)
+    }
+
+    fn build_matrix_statuses_in(project: &str, cells: StatusCells<'_>) -> BuildResults {
+        BuildResults {
+            state: None,
+            results: cells
+                .into_iter()
+                .map(|(repository, arch, statuses)| BuildResult {
+                    project: project.to_string(),
+                    repository: repository.to_string(),
+                    arch: arch.to_string(),
+                    code: "published".to_string(),
+                    state: "published".to_string(),
+                    dirty: false,
+                    details: None,
+                    statuses: statuses
+                        .into_iter()
+                        .map(|(package, code)| PackageBuildStatus {
+                            package: package.to_string(),
+                            code: code.to_string(),
+                            details: None,
+                        })
+                        .collect(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn build_signal_flavor_cells_judge_by_parity() {
+        // Multibuild flavor cells are build cells: a flavor
+        // broken only in the candidate is any_failed, the same
+        // flavor broken in the target is parity, and the cells
+        // carry the flavor identity.
+        let green = vec![("foo", "succeeded"), ("foo:flavor", "succeeded")];
+        let flavor_failed = vec![("foo", "succeeded"), ("foo:flavor", "failed")];
+        let matrix = |leap: Vec<(&str, &str)>| {
+            build_matrix_statuses(vec![
+                ("openSUSE_Tumbleweed", "x86_64", green.clone()),
+                ("openSUSE_Tumbleweed", "aarch64", green.clone()),
+                ("openSUSE_Leap_16.0", "x86_64", leap.clone()),
+                ("openSUSE_Leap_16.0", "aarch64", leap),
+            ])
+        };
+        let target_matrix = |leap: Vec<(&str, &str)>| {
+            build_matrix_statuses_in(
+                "devel:foo",
+                vec![
+                    ("openSUSE_Factory", "x86_64", green.clone()),
+                    ("openSUSE_Factory", "aarch64", green.clone()),
+                    ("16.0", "x86_64", leap.clone()),
+                    ("16.0", "aarch64", leap),
+                ],
+            )
+        };
+        // Flavor regression against a green target flavor.
+        let source = FakeSource::new(vec![])
+            .with_build("home:alice", "foo", Ok(matrix(flavor_failed.clone())))
+            .with_build("devel:foo", "foo", Ok(target_matrix(green.clone())));
+        let signal = build_signal(&source, &obs_pr_with_reviews(vec![]));
+        assert_eq!(signal.status, "any_failed");
+        assert_eq!(signal.cells.len(), 8);
+        // Flavor parity: broken in both versions.
+        let source = FakeSource::new(vec![])
+            .with_build("home:alice", "foo", Ok(matrix(flavor_failed.clone())))
+            .with_build("devel:foo", "foo", Ok(target_matrix(flavor_failed)));
+        let signal = build_signal(&source, &obs_pr_with_reviews(vec![]));
+        assert_eq!(signal.status, "all_green");
+        assert_eq!(signal.target_status, "any_failed");
     }
 
     #[test]
@@ -32626,12 +33210,15 @@ mod tests {
             .with_build(
                 "devel:foo",
                 "foo",
-                Ok(build_matrix(vec![
-                    ("openSUSE_Tumbleweed", "x86_64", "succeeded"),
-                    ("openSUSE_Tumbleweed", "aarch64", "succeeded"),
-                    ("openSUSE_Leap_16.0", "x86_64", "succeeded"),
-                    ("openSUSE_Leap_16.0", "aarch64", "succeeded"),
-                ])),
+                Ok(build_matrix_in(
+                    "devel:foo",
+                    vec![
+                        ("openSUSE_Tumbleweed", "x86_64", "succeeded"),
+                        ("openSUSE_Tumbleweed", "aarch64", "succeeded"),
+                        ("openSUSE_Leap_16.0", "x86_64", "succeeded"),
+                        ("openSUSE_Leap_16.0", "aarch64", "succeeded"),
+                    ],
+                )),
             )
             .with_maintainers("devel:foo", "foo", Ok(vec![named_role("someone")]));
         let record = signal_record("obs:123", "obs");
@@ -32765,11 +33352,10 @@ mod tests {
             .with_build(
                 "devel:foo",
                 "foo",
-                Ok(build_matrix(vec![(
-                    "openSUSE_Tumbleweed",
-                    "x86_64",
-                    "succeeded",
-                )])),
+                Ok(build_matrix_in(
+                    "devel:foo",
+                    vec![("openSUSE_Tumbleweed", "x86_64", "succeeded")],
+                )),
             )
             .with_maintainers("devel:foo", "foo", Ok(vec![named_role("someone")]));
         let record = signal_record("obs:123", "obs");
@@ -32802,11 +33388,10 @@ mod tests {
             .with_build(
                 "devel:foo",
                 "foo",
-                Ok(build_matrix(vec![(
-                    "openSUSE_Tumbleweed",
-                    "x86_64",
-                    "succeeded",
-                )])),
+                Ok(build_matrix_in(
+                    "devel:foo",
+                    vec![("openSUSE_Tumbleweed", "x86_64", "succeeded")],
+                )),
             )
             .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]));
         let snapshot = read_signals(
@@ -32836,11 +33421,10 @@ mod tests {
             .with_build(
                 "devel:foo",
                 "foo",
-                Ok(build_matrix(vec![(
-                    "openSUSE_Tumbleweed",
-                    "x86_64",
-                    "succeeded",
-                )])),
+                Ok(build_matrix_in(
+                    "devel:foo",
+                    vec![("openSUSE_Tumbleweed", "x86_64", "succeeded")],
+                )),
             )
             .with_maintainers("devel:foo", "foo", Ok(vec![]));
         let snapshot = read_signals(
@@ -32870,11 +33454,10 @@ mod tests {
             .with_build(
                 "devel:foo",
                 "foo",
-                Ok(build_matrix(vec![(
-                    "openSUSE_Tumbleweed",
-                    "x86_64",
-                    "succeeded",
-                )])),
+                Ok(build_matrix_in(
+                    "devel:foo",
+                    vec![("openSUSE_Tumbleweed", "x86_64", "succeeded")],
+                )),
             )
             .with_maintainers("devel:foo", "foo", Err(err(ErrorKind::ServerError, "boom")));
         let snapshot = read_signals(
@@ -36594,12 +37177,15 @@ mod tests {
             .with_build(
                 "devel:foo",
                 "foo",
-                Ok(build_matrix(vec![
-                    ("openSUSE_Tumbleweed", "x86_64", "succeeded"),
-                    ("openSUSE_Tumbleweed", "aarch64", "succeeded"),
-                    ("openSUSE_Leap_16.0", "x86_64", "succeeded"),
-                    ("openSUSE_Leap_16.0", "aarch64", "succeeded"),
-                ])),
+                Ok(build_matrix_in(
+                    "devel:foo",
+                    vec![
+                        ("openSUSE_Tumbleweed", "x86_64", "succeeded"),
+                        ("openSUSE_Tumbleweed", "aarch64", "succeeded"),
+                        ("openSUSE_Leap_16.0", "x86_64", "succeeded"),
+                        ("openSUSE_Leap_16.0", "aarch64", "succeeded"),
+                    ],
+                )),
             )
             .with_maintainers("devel:foo", "foo", Ok(vec![named_role("someone")]));
         let path = tmp_path("refresh-ok");
@@ -36659,12 +37245,15 @@ mod tests {
             .with_build(
                 "devel:foo",
                 "foo",
-                Ok(build_matrix(vec![
-                    ("openSUSE_Tumbleweed", "x86_64", "succeeded"),
-                    ("openSUSE_Tumbleweed", "aarch64", "succeeded"),
-                    ("openSUSE_Leap_16.0", "x86_64", "succeeded"),
-                    ("openSUSE_Leap_16.0", "aarch64", "succeeded"),
-                ])),
+                Ok(build_matrix_in(
+                    "devel:foo",
+                    vec![
+                        ("openSUSE_Tumbleweed", "x86_64", "succeeded"),
+                        ("openSUSE_Tumbleweed", "aarch64", "succeeded"),
+                        ("openSUSE_Leap_16.0", "x86_64", "succeeded"),
+                        ("openSUSE_Leap_16.0", "aarch64", "succeeded"),
+                    ],
+                )),
             )
             .with_maintainers("devel:foo", "foo", Ok(vec![named_role("someone")]))
     }

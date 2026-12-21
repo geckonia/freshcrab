@@ -1966,7 +1966,8 @@ pub struct PendingFiling {
     /// pull request to a pool repo).
     pub kind: String,
     /// The project the filing comes from (the branch project for a
-    /// submit, the maintenance branch for an incident).
+    /// submit, the maintenance branch for an incident, the
+    /// candidate build project for a Gitea maintenance filing).
     pub source_project: String,
     /// The packages in the source project, one action each.
     pub source_packages: Vec<String>,

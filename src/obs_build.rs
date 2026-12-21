@@ -5,6 +5,7 @@ use crate::live_executor::read_workdir_file;
 use crate::obs_gateway::ResolvedInstance;
 use crate::queue::{Queue, QueueEntry, SpawnRecord};
 use crate::review_queue::{enumerate_instances, instance_clients};
+use crate::scope::flavor_suffix;
 use crate::sources::{ForgeKind, registry::DownSet};
 use crate::worker::UpdatePlan;
 use geectl::obs::{ObsClient, ResultsQuery, RevisionSpec};
@@ -922,16 +923,10 @@ fn inspect(
         let before = jobs.len();
         if cell.project == target.project && !cell.dirty {
             for status in &cell.statuses {
-                let flavor = if status.package == target.package {
-                    ""
-                } else if let Some((base, flavor)) = status.package.split_once(':')
-                    && base == target.package
-                    && !flavor.is_empty()
-                {
-                    flavor
-                } else {
+                let Some(flavor) = flavor_suffix(&status.package, &target.package) else {
                     continue;
                 };
+                let flavor = flavor.strip_prefix(':').unwrap_or(flavor);
                 jobs.push((cell, Some(status), flavor));
             }
         }

@@ -357,9 +357,34 @@ change, not in the gates:
   the maintained-instances listing reports — never a plain branch,
   and never from a devel project, which a Leap plan does not have
   (see `UpdateExecutor`). For a git-maintained release the executor
-  forks the pool repo through the gateway's `maintenance_branch_gitea`
-  and the fix branch is `{package}-leap-{version}` in the token
-  owner's fork.
+  forks the pool repo through the gateway's `maintenance_branch_gitea`,
+  passing the plan's branch project as
+  `GiteaMaintenanceBranchOptions.target_project` — that project is
+  the candidate build project the filing carries and the submitter
+  judges 1:1 against the Leap baseline — and the fix branch is
+  `{package}-leap-{version}` in the token owner's fork.
+- **Ensure the specified repository in the candidate project.**
+  The submitter judges the candidate 1:1 in the specified
+  repository — the release project name with `:` folded to `_`
+  (`openSUSE_Leap_16.0` for Leap 16.0, `openSUSE_Leap_15.6_Update`
+  for the 15.6 update project) — against the release project's
+  own `standard` repository. The Gitea maintenance branch copies
+  no repositories, so a fresh candidate project builds nowhere
+  until this step runs; a candidate `standard` repository is
+  never that evidence. After branching, read both projects with
+  `geectl build list-repositories <project>`: the candidate must
+  carry the specified repository building against
+  `<release project>/standard` for exactly the architectures the
+  release project's `standard` carries. When it is absent, add
+  it with `geectl remote repo-add --live --arch <arch>... --path
+  <release project>/standard <candidate project> <specified
+  repository>` (one `--arch` per baseline architecture), then
+  re-read and verify the definition. When a same-named
+  repository exists with another path or architecture set, or
+  the release project carries no `standard`, escalate — never
+  overwrite it and never file on a `standard`-only candidate.
+  The daemon verifies this definition again before handing the
+  filing to the submitter.
 - **The `.changes` entry must name the CVE.** Every security-fix
   changelog entry carries the CVE reference it fixes. This is the
   checkable rule the CVE validator enforces: if the changelog for

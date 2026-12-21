@@ -101,9 +101,12 @@ use crate::queue::{
 };
 use crate::sources::ForgeKind;
 use crate::sources::registry::{DownMatch, DownSet};
-use crate::waits::{BuildWaitVerdict, WaitState, judge_build, next_check_delay};
+use crate::waits::{
+    BuildMatrix, BuildWaitVerdict, WaitState, judge_build_parity, next_check_delay,
+};
 use crate::worker::{AuthForge, OcrVerdict, UpdatePlan, Worker, WorkerOutcome};
 use geectl::error::{ErrorKind, GeectlError};
+#[cfg(test)]
 use geectl::obs::BuildResults;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -124,7 +127,8 @@ pub trait GateSource {
     ) -> Result<GateInput, GateError>;
 
     /// The devel-package build-results matrix for the entry's
-    /// package, plus the devel package name the cells belong to:
+    /// package, carrying the devel project it was read for,
+    /// plus the devel package name the cells belong to:
     /// the devel name can differ from the Factory name, and the
     /// wait judge filters cells by package name, so the judge must
     /// use the returned name — judging on the Factory name would
@@ -132,7 +136,7 @@ pub trait GateSource {
     /// failed build. The matrix is read on the entry's own OBS
     /// client, so a tagged entry with no client fails closed
     /// instead of judging another instance's builds.
-    fn build_results(&self, entry: &QueueEntry) -> Result<(BuildResults, String), GeectlError>;
+    fn build_results(&self, entry: &QueueEntry) -> Result<(BuildMatrix, String), GeectlError>;
 }
 
 /// One queue entry, one outcome: the dispatcher's view of the
@@ -1928,10 +1932,15 @@ impl<'a> Dispatcher<'a> {
             }
             // Bounded wait: judge the
             // devel build before any budget is reserved or lock
-            // taken — a waiting entry spends nothing. A non-green
-            // build records a wait state and a "waiting" outcome
-            // and skips the worker: the dispatcher waits instead of
-            // blocking, and never files on a failed build. A build
+            // taken — a waiting entry spends nothing. The devel
+            // matrix is the previous version, so it is its own
+            // parity baseline here: a settled broken cell is
+            // pre-existing and does not block dispatch (the
+            // submitter judges the candidate against this
+            // baseline before filing), while an unsettled cell
+            // waits for the baseline to settle. A waiting build records a wait
+            // state and a "waiting" outcome and skips the worker:
+            // the dispatcher waits instead of blocking. A build
             // read that fails records a "skipped" outcome and moves
             // on, like the gate: one unreadable build must not
             // abort the whole batch. A package with no build cells
@@ -1958,8 +1967,13 @@ impl<'a> Dispatcher<'a> {
                     // this same read, so the judge and the stamp
                     // never disagree.
                     let entry_now = now_unix();
-                    let (verdict, reason) =
-                        judge_build(&results, &build_package, wait_state.as_ref(), entry_now);
+                    let (verdict, reason) = judge_build_parity(
+                        &results,
+                        Some(&results),
+                        &build_package,
+                        wait_state.as_ref(),
+                        entry_now,
+                    );
                     (verdict, reason, entry_now)
                 }
                 Err(e) if e.kind() == ErrorKind::AuthFailed => {
@@ -2797,7 +2811,7 @@ pub(crate) mod tests {
     /// build-results matrix for every package.
     struct FakeGateSource {
         input: GateInput,
-        results: BuildResults,
+        results: BuildMatrix,
         /// The devel package name the canned matrix belongs to:
         /// the judge runs on this name, not the entry's Factory
         /// name.
@@ -2835,10 +2849,7 @@ pub(crate) mod tests {
             Ok(self.input.clone())
         }
 
-        fn build_results(
-            &self,
-            _entry: &QueueEntry,
-        ) -> Result<(BuildResults, String), GeectlError> {
+        fn build_results(&self, _entry: &QueueEntry) -> Result<(BuildMatrix, String), GeectlError> {
             Ok((self.results.clone(), self.results_package.clone()))
         }
     }
@@ -2864,7 +2875,7 @@ pub(crate) mod tests {
             self.inner.gate_input(queue, package, entry)
         }
 
-        fn build_results(&self, entry: &QueueEntry) -> Result<(BuildResults, String), GeectlError> {
+        fn build_results(&self, entry: &QueueEntry) -> Result<(BuildMatrix, String), GeectlError> {
             *self.build_results_calls.lock().unwrap() += 1;
             self.inner.build_results(entry)
         }
@@ -2888,7 +2899,7 @@ pub(crate) mod tests {
             self.inner.gate_input(queue, package, entry)
         }
 
-        fn build_results(&self, entry: &QueueEntry) -> Result<(BuildResults, String), GeectlError> {
+        fn build_results(&self, entry: &QueueEntry) -> Result<(BuildMatrix, String), GeectlError> {
             std::thread::sleep(self.delay);
             self.inner.build_results(entry)
         }
@@ -2917,7 +2928,7 @@ pub(crate) mod tests {
             self.inner.gate_input(queue, package, entry)
         }
 
-        fn build_results(&self, entry: &QueueEntry) -> Result<(BuildResults, String), GeectlError> {
+        fn build_results(&self, entry: &QueueEntry) -> Result<(BuildMatrix, String), GeectlError> {
             self.inner.build_results(entry)
         }
     }
@@ -2942,10 +2953,7 @@ pub(crate) mod tests {
             self.inner.gate_input(queue, package, entry)
         }
 
-        fn build_results(
-            &self,
-            _entry: &QueueEntry,
-        ) -> Result<(BuildResults, String), GeectlError> {
+        fn build_results(&self, _entry: &QueueEntry) -> Result<(BuildMatrix, String), GeectlError> {
             Err(GeectlError::new(self.kind, self.error.clone()))
         }
     }
@@ -2970,7 +2978,7 @@ pub(crate) mod tests {
             })
         }
 
-        fn build_results(&self, entry: &QueueEntry) -> Result<(BuildResults, String), GeectlError> {
+        fn build_results(&self, entry: &QueueEntry) -> Result<(BuildMatrix, String), GeectlError> {
             self.inner.build_results(entry)
         }
     }
@@ -2987,11 +2995,14 @@ pub(crate) mod tests {
 
     /// An empty build-results matrix: the wait judge reads
     /// NoAnswer and the dispatcher proceeds.
-    fn empty_results() -> BuildResults {
-        BuildResults {
-            state: None,
-            results: Vec::new(),
-        }
+    fn empty_results() -> BuildMatrix {
+        BuildMatrix::new(
+            "devel:languages:python",
+            BuildResults {
+                state: None,
+                results: Vec::new(),
+            },
+        )
     }
 
     fn allow_gate() -> FakeGateSource {
@@ -5614,24 +5625,27 @@ pub(crate) mod tests {
 
     /// A one-cell build-results matrix for `package` with the
     /// given package code.
-    fn results_for(package: &str, code: &str) -> BuildResults {
-        BuildResults {
-            state: None,
-            results: vec![geectl::obs::BuildResult {
-                project: "devel:languages:python".to_string(),
-                repository: "openSUSE_Factory".to_string(),
-                arch: "x86_64".to_string(),
-                code: "published".to_string(),
-                state: "published".to_string(),
-                dirty: false,
-                details: None,
-                statuses: vec![geectl::obs::PackageBuildStatus {
-                    package: package.to_string(),
-                    code: code.to_string(),
+    fn results_for(package: &str, code: &str) -> BuildMatrix {
+        BuildMatrix::new(
+            "devel:languages:python",
+            BuildResults {
+                state: None,
+                results: vec![geectl::obs::BuildResult {
+                    project: "devel:languages:python".to_string(),
+                    repository: "openSUSE_Factory".to_string(),
+                    arch: "x86_64".to_string(),
+                    code: "published".to_string(),
+                    state: "published".to_string(),
+                    dirty: false,
                     details: None,
+                    statuses: vec![geectl::obs::PackageBuildStatus {
+                        package: package.to_string(),
+                        code: code.to_string(),
+                        details: None,
+                    }],
                 }],
-            }],
-        }
+            },
+        )
     }
 
     #[test]
@@ -6032,10 +6046,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn waiting_reason_is_stripped_in_wait_state_and_outcome() {
-        // The judge's reason carries a build-log detail with a
-        // newline: the persisted wait state and the waiting
-        // outcome both read it stripped.
+    fn parity_reason_is_stripped_and_dispatch_proceeds() {
+        // A settled failed devel cell is the parity baseline:
+        // dispatch proceeds, and no wait state persists the
+        // build-log detail.
         let path = tmp_path();
         let mut queue = Queue::open(&path).unwrap();
         let live = DryRun::new(false);
@@ -6056,23 +6070,26 @@ pub(crate) mod tests {
         let cfg = config(4, Some(20));
         let gate = FakeGateSource {
             input: proceed_input("foo"),
-            results: BuildResults {
-                state: None,
-                results: vec![geectl::obs::BuildResult {
-                    project: "devel:foo".to_string(),
-                    repository: "openSUSE_Factory".to_string(),
-                    arch: "x86_64".to_string(),
-                    code: "published".to_string(),
-                    state: "published".to_string(),
-                    dirty: false,
-                    details: None,
-                    statuses: vec![geectl::obs::PackageBuildStatus {
-                        package: "foo".to_string(),
-                        code: "failed".to_string(),
-                        details: Some("first line\nforged second line".to_string()),
+            results: BuildMatrix::new(
+                "devel:foo",
+                BuildResults {
+                    state: None,
+                    results: vec![geectl::obs::BuildResult {
+                        project: "devel:foo".to_string(),
+                        repository: "openSUSE_Factory".to_string(),
+                        arch: "x86_64".to_string(),
+                        code: "published".to_string(),
+                        state: "published".to_string(),
+                        dirty: false,
+                        details: None,
+                        statuses: vec![geectl::obs::PackageBuildStatus {
+                            package: "foo".to_string(),
+                            code: "failed".to_string(),
+                            details: Some("first line\nforged second line".to_string()),
+                        }],
                     }],
-                }],
-            },
+                },
+            ),
             results_package: "foo".to_string(),
             fail_gate_for: None,
             stop_for: None,
@@ -6080,17 +6097,9 @@ pub(crate) mod tests {
         let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.outcomes.len(), 1);
-        assert_eq!(report.outcomes[0].outcome, "waiting");
+        assert_ne!(report.outcomes[0].outcome, "waiting");
         assert!(!report.outcomes[0].reason.contains('\n'));
-        let wait = queue
-            .find("foo")
-            .unwrap()
-            .wait
-            .as_ref()
-            .expect("wait state kept");
-        assert_eq!(wait.verdict, BuildWaitVerdict::Failed);
-        assert!(!wait.reason.contains('\n'));
-        assert!(wait.reason.contains("first lineforged second line"));
+        assert!(queue.find("foo").unwrap().wait.is_none());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -6559,7 +6568,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn failed_build_records_wait_and_never_files() {
+    fn preexisting_failed_build_dispatches_by_parity() {
         let path = tmp_path();
         let mut queue = Queue::open(&path).unwrap();
         let live = DryRun::new(false);
@@ -6587,15 +6596,13 @@ pub(crate) mod tests {
         };
         let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
-        assert_eq!(report.filed, 0);
+        // Settled broken at the previous version is parity: the
+        // worker runs instead of waiting on a pre-existing
+        // failure. The candidate is judged against this baseline
+        // before filing.
         assert_eq!(report.outcomes.len(), 1);
-        assert_eq!(report.outcomes[0].outcome, "waiting");
-        assert!(report.outcomes[0].reason.contains("failed"));
-        let entry = queue.find("foo").unwrap();
-        assert_eq!(entry.status, "pending");
-        let wait = entry.wait.as_ref().expect("wait state recorded");
-        assert_eq!(wait.verdict, BuildWaitVerdict::Failed);
-        assert!(wait.next_check_at > now_unix());
+        assert_ne!(report.outcomes[0].outcome, "waiting");
+        assert!(queue.find("foo").unwrap().wait.is_none());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -6620,14 +6627,14 @@ pub(crate) mod tests {
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &live);
         let cfg = config(4, Some(20));
-        // The devel package is renamed: the matrix carries a failed
-        // cell for `foo-renamed`, nothing for the Factory name
-        // `foo`. Judged on the Factory name the matrix would read
-        // NoAnswer and the dispatcher would file on the failed
-        // build; judged on the devel name it waits.
+        // The devel package is renamed: the matrix carries a
+        // building cell for `foo-renamed`, nothing for the
+        // Factory name `foo`. Judged on the Factory name the
+        // matrix would read NoAnswer and dispatch; judged on the
+        // devel name it waits for the baseline to settle.
         let gate = FakeGateSource {
             input: proceed_input("foo"),
-            results: results_for("foo-renamed", "failed"),
+            results: results_for("foo-renamed", "building"),
             results_package: "foo-renamed".to_string(),
             fail_gate_for: None,
             stop_for: None,
@@ -6637,11 +6644,11 @@ pub(crate) mod tests {
         assert_eq!(report.filed, 0);
         assert_eq!(report.outcomes.len(), 1);
         assert_eq!(report.outcomes[0].outcome, "waiting");
-        assert!(report.outcomes[0].reason.contains("failed"));
+        assert!(report.outcomes[0].reason.contains("building"));
         let entry = queue.find("foo").unwrap();
         assert_eq!(entry.status, "pending");
         let wait = entry.wait.as_ref().expect("wait state recorded");
-        assert_eq!(wait.verdict, BuildWaitVerdict::Failed);
+        assert_eq!(wait.verdict, BuildWaitVerdict::Pending);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -8697,7 +8704,7 @@ pub(crate) mod tests {
             fn build_results(
                 &self,
                 entry: &QueueEntry,
-            ) -> Result<(BuildResults, String), GeectlError> {
+            ) -> Result<(BuildMatrix, String), GeectlError> {
                 allow_gate().build_results(entry)
             }
         }

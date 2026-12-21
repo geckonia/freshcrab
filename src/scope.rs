@@ -1,10 +1,29 @@
 //! Which OBS repo/arch counts, shared by the observer and the queues.
 //!
-//! One module defines the scope, so the gate and the wait cannot drift:
+//! One module defines the scope the judges share. The bounded wait
+//! and the review signal judge every in-scope cell by parity with
+//! the previous version: a cell already broken in the previous
+//! version does not block, a cell that built there and is broken
+//! in the candidate is a regression to determine, and a broken
+//! candidate cell with no previous-version evidence is
+//! undetermined, never parity by assumption. That subset is the
+//! devel-project validation economy; a maintenance incident
+//! compares 100% 1:1 across every arch, cell and multibuild
+//! flavor of its specified repository, exact settled status
+//! only ([`ValidationContext`], [`cell_is_settled_evidence`]):
 //! Factory repos (`openSUSE_(Factory|Tumbleweed)`, plus `standard` in
-//! `openSUSE:Factory*` projects) and Leap 16 repos, on x86_64 and
-//! aarch64. Widening takes optional extra repo/arch patterns in this one
-//! place; any further freshcrab target is added here, never per-consumer.
+//! `openSUSE:Factory*` projects) and Leap 16 repos (including
+//! `standard` in an `openSUSE:Leap:16.x` release project, which
+//! is that release's repository), on x86_64 and aarch64.
+//! Repository identity is project-aware throughout: a
+//! project's `standard` repository is that project's own
+//! repository ([`repository_identity`]), so a release
+//! project's `standard` is its specified maintenance
+//! repository and a home or devel project's `standard` is
+//! neither the Tumbleweed cell nor any specified Leap
+//! repository. Widening takes optional extra repo/arch
+//! patterns in this one place; any further freshcrab target
+//! is added here, never per-consumer.
 //!
 //! Rust reimplementation of the skill's `_obs_scope.py` (pure scope
 //! logic only). The script's `origin` and `codes` helpers are not
@@ -17,9 +36,22 @@
 //!   patterns are searches, not full matches.
 //! * `OFF` is `{"disabled"}` only: an `excluded` repo/arch still counts
 //!   as judged, because exclusion follows the spec the change may edit.
-//!   Separately, a repository cell whose own state is `broken` or
-//!   `excluded` is OBS-side state and carries no build evidence in any
-//!   settle judge (`repository_carries_no_evidence`).
+//! * Settled repository evidence is an allowlist
+//!   (`repository_is_settled_evidence`): only `published` and
+//!   `unpublished` prove the repository state is known and final
+//!   for build-status purposes. Every other repository code —
+//!   `publishing`, `unknown`, `locked`, `disabled`, pending,
+//!   empty, unrecognized — is unsettled, so a stale package
+//!   status it carries is no evidence. Separately, a repository
+//!   cell whose own state is `broken` or `excluded` is OBS-side
+//!   state (`repository_carries_no_evidence`): the devel,
+//!   review and hygiene judges skip it — neither credit nor
+//!   failure nor wait there — while the maintenance 1:1 judge
+//!   does not skip it: the cell is unsettled evidence and the
+//!   comparison defers Pending until it settles. A `disabled`
+//!   repository is off in the devel judge alone; maintenance
+//!   defers on it the same way, review reads it unknown, and
+//!   hygiene keeps it as an unsettled veto.
 
 use regex::Regex;
 use std::sync::LazyLock;
@@ -27,14 +59,14 @@ use std::sync::LazyLock;
 /// Factory repos: `openSUSE_Factory`, `openSUSE_Factory_<word>`,
 /// `openSUSE_Tumbleweed`. Full match.
 static FACTORY_REPO: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\AopenSUSE_(?:Factory(?:_\w+)?|Tumbleweed)\z")
+    Regex::new(r"(?i)\AopenSUSE_(?:Factory(?:_\w+)?|Tumbleweed)\z")
         .expect("literal Factory repo pattern")
 });
 
 /// Leap 16 repos: `16.<digits>`, with optional `openSUSE_Leap_` prefix.
 /// Full match.
 static LEAP16_REPO: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\A(?:openSUSE_Leap_)?16\.\d+\z").expect("literal Leap 16 repo pattern")
+    Regex::new(r"(?i)\A(?:openSUSE_Leap_)?16\.\d+\z").expect("literal Leap 16 repo pattern")
 });
 
 /// Architectures that count by default.
@@ -45,13 +77,325 @@ const DEFAULT_ARCHES: &[&str] = &["x86_64", "aarch64"];
 /// follows the spec the change may edit.
 pub const OFF: &[&str] = &["disabled"];
 
+/// One build cell's settled state for parity judging. A dirty cell
+/// carries the previous build's statuses, so it is never settled
+/// evidence for either version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CellBuildState {
+    Green,
+    Broken,
+    Building,
+    Unknown,
+}
+
+/// The parity outcome for one candidate cell against the previous
+/// version's same cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CellParity {
+    /// Green, or broken in both versions: does not block.
+    Pass,
+    /// Broken in the candidate, green in the previous version:
+    /// our change broke it; determination required before filing.
+    Regression,
+    /// Broken in the candidate with no settled previous-version
+    /// evidence: fail closed, never parity by assumption.
+    Undetermined,
+    Building,
+    Unknown,
+}
+
+/// Judge one candidate cell by parity with the previous version.
+pub fn cell_parity(candidate: CellBuildState, previous: Option<CellBuildState>) -> CellParity {
+    match candidate {
+        CellBuildState::Green => CellParity::Pass,
+        CellBuildState::Broken => match previous {
+            Some(CellBuildState::Broken) => CellParity::Pass,
+            Some(CellBuildState::Green) => CellParity::Regression,
+            _ => CellParity::Undetermined,
+        },
+        CellBuildState::Building => CellParity::Building,
+        CellBuildState::Unknown => CellParity::Unknown,
+    }
+}
+
+/// How completely a build judgement must compare candidate
+/// against previous version. Two contexts, decided by the
+/// filing kind at the shared layer, never by a call site
+/// sampling repositories on its own:
+///
+/// * `Devel` — a devel-project update. Parity per cell over
+///   the judged subset (Tumbleweed/Factory and Leap 16 arms,
+///   x86_64 and aarch64): sampling repositories is a
+///   validation economy here.
+/// * `Maintenance` — a maintenance incident. A 100% 1:1
+///   old/new comparison across every arch, cell and multibuild
+///   flavor of the specified repository, zero regression,
+///   exact same settled build status. No subset, no sampling,
+///   and no parity-by-pre-existing-breakage beyond exact
+///   settled-status equality: equality of unsettled cells is
+///   no evidence. Every maintenance arm judges this way,
+///   including the Gitea arm; a filing with no candidate or
+///   baseline build matrix to compare defers undetermined
+///   instead of filing on the gate stamp alone. An unknown
+///   filing context judges as `Maintenance`: full comparison
+///   is the fail-closed side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValidationContext {
+    Devel,
+    Maintenance,
+}
+
+impl ValidationContext {
+    /// The context for a pending filing kind: `submit` is a
+    /// devel update, every maintenance kind and anything
+    /// unknown is full 1:1.
+    pub fn for_filing_kind(kind: &str) -> Self {
+        match kind {
+            "submit" => ValidationContext::Devel,
+            _ => ValidationContext::Maintenance,
+        }
+    }
+}
+
+/// Which judged arm a repository belongs to: the
+/// Tumbleweed/Factory arm or the Leap 16 arm. One definition,
+/// shared by every filter, key, judge and classify path: a
+/// spelling list at a call site is how the arms drift apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepositoryArm {
+    Factory,
+    Leap16,
+}
+
+/// The canonical identity of a repository name, or `None` when
+/// the name is no judged repository. The same arm is spelled
+/// differently by project shape: a home or branch project builds
+/// against `openSUSE_Tumbleweed` and `openSUSE_Leap_16.0`, a
+/// devel project against `openSUSE_Factory` and `16.0`,
+/// `openSUSE:Factory` itself against `standard`, and an
+/// `openSUSE:Leap:16.x` release project against its own
+/// `standard`. All Factory spellings are one cell identity,
+/// every Leap 16 spelling is one, and case folds. A suffixed
+/// Factory repository (`openSUSE_Factory_ARM`) is its own
+/// identity: it is a different repository from the Tumbleweed
+/// arm, never merged into it. Project-aware: `standard` is a
+/// judged arm only inside the project whose arm it is — a
+/// Factory project (including `openSUSE:Factory:*`) for
+/// Tumbleweed, a Leap 16 release project for Leap 16; in any
+/// other project it is no judged repository and keeps its own
+/// project-derived identity under [`repository_identity`],
+/// never another arm's cell.
+pub fn canonical_repository(project: &str, repository: &str) -> Option<String> {
+    let lower = repository.to_ascii_lowercase();
+    if matches!(lower.as_str(), "opensuse_tumbleweed" | "opensuse_factory")
+        || (lower == "standard" && is_factory_project(project))
+    {
+        return Some("opensuse_tumbleweed".to_string());
+    }
+    if lower == "standard"
+        && let Some(minor) = leap16_release_project(project)
+    {
+        return Some(minor.to_string());
+    }
+    if FACTORY_REPO.is_match(repository) {
+        // Only the suffixed Factory repositories reach here.
+        return Some(lower);
+    }
+    if LEAP16_REPO.is_match(repository) {
+        let minor = lower
+            .strip_prefix("opensuse_leap_")
+            .unwrap_or(lower.as_str());
+        return Some(minor.to_string());
+    }
+    None
+}
+
+/// Which judged arm repository `repository` of project
+/// `project` belongs to, or `None` when it is out of scope:
+/// a Factory repository name, repo `standard` in an
+/// `openSUSE:Factory` project (including `openSUSE:Factory:*`),
+/// a Leap 16 repository name, or repo `standard` in an
+/// `openSUSE:Leap:16.x` release project. Project-aware,
+/// because `standard` is an arm only inside the project whose
+/// arm it is.
+pub fn repository_arm(project: &str, repository: &str) -> Option<RepositoryArm> {
+    if factory(project, repository) {
+        Some(RepositoryArm::Factory)
+    } else if is_leap16_repo(repository)
+        || (repository.eq_ignore_ascii_case("standard")
+            && leap16_release_project(project).is_some())
+    {
+        Some(RepositoryArm::Leap16)
+    } else {
+        None
+    }
+}
+
+/// The Leap 16 version (`16.0`) when `project` is exactly that
+/// release project (`openSUSE:Leap:16.0`), else `None`. A
+/// subproject (`openSUSE:Leap:16.0:Update`) is a different
+/// project with its own `standard` identity, never the
+/// release arm by prefix.
+fn leap16_release_project(project: &str) -> Option<&str> {
+    let version = project.strip_prefix("openSUSE:Leap:")?;
+    is_leap16_repo(version).then_some(version)
+}
+
+/// Whether repository `repository` of project `project` is in
+/// the judged scope at all: either arm of [`repository_arm`].
+pub fn repository_in_scope(project: &str, repository: &str) -> bool {
+    repository_arm(project, repository).is_some()
+}
+
+/// The identity of a repository name for cell keying and
+/// specified-repository matching: the canonical identity when
+/// the name is a judged repository (every spelling of one arm
+/// is one identity, see [`canonical_repository`]); else, for
+/// a project's `standard` repository, the project-derived
+/// identity — the project name with `:` folded to `_`,
+/// lowercased, which is exactly the specified-repository
+/// spelling of that project ([`specified_repository`]); else
+/// the lowercased name itself. So a release project's
+/// `standard` (`openSUSE:Leap:15.6:Update`) and the candidate
+/// branch project's specified repository
+/// (`openSUSE_Leap_15.6_Update`) are one identity by
+/// construction, generally for any release project, while a
+/// home or devel project's `standard` keys as its own
+/// project's repository, apart from the Tumbleweed arm, from
+/// every specified Leap repository, and from every other
+/// project's `standard`. A cell naming no project (written
+/// before the project field existed) keys its `standard` as
+/// `standard`: it earns no arm credit and matches no
+/// specified repository.
+pub fn repository_identity(project: &str, repository: &str) -> String {
+    if let Some(canonical) = canonical_repository(project, repository) {
+        return canonical;
+    }
+    if repository.eq_ignore_ascii_case("standard") && !project.is_empty() {
+        return specified_repository(project).to_ascii_lowercase();
+    }
+    repository.to_ascii_lowercase()
+}
+
+/// The specified repository name for a release project: the
+/// project name with `:` folded to `_`
+/// (`openSUSE:Leap:15.6:Update` builds its maintenance
+/// candidate in `openSUSE_Leap_15.6_Update`, while the release
+/// project itself builds in `standard`). One derivation,
+/// shared by the submitter's judge context and the worker
+/// route that creates the repository in the candidate
+/// project.
+pub fn specified_repository(release_project: &str) -> String {
+    release_project.replace(':', "_")
+}
+
+/// Whether repository `repository` of project `project` is
+/// the specified repository: one identity under
+/// [`repository_identity`] for that project, so every spelling
+/// of the specified repository matches and no other repository
+/// does. A release project's `standard` matches its own
+/// specified repository; a home project's `standard` never
+/// matches a specified Tumbleweed or Leap repository — the
+/// candidate branch project must carry the specified
+/// repository itself — and a Factory project's `standard`
+/// matches Tumbleweed.
+pub fn repository_matches(project: &str, repository: &str, specified: &str) -> bool {
+    repository_identity(project, repository) == repository_identity(project, specified)
+}
+
+/// The identity a candidate cell shares with the previous
+/// version's cell: the project-aware repository identity of
+/// the cell's own project, arch and multibuild
+/// flavor suffix, so every spelling of one arm keys the same
+/// cell and a flavor never keys as the main package. An
+/// out-of-scope name keys by its lowercased spelling: it never
+/// earns credit, and two cells spelled alike still collide as
+/// duplicates.
+pub fn cell_key(
+    project: &str,
+    repository: &str,
+    arch: &str,
+    flavor: &str,
+) -> (String, String, String) {
+    (
+        repository_identity(project, repository),
+        arch.to_string(),
+        flavor.to_string(),
+    )
+}
+
+/// The multibuild flavor identity of a build status for
+/// `package`: `Some("")` for the main package, `Some(":flavor")`
+/// for a flavor status (`package:flavor`), `None` for any other
+/// package's status. The dotted branch package's flavor
+/// (`foo.<repository>:flavor` against `foo.<repository>`) is
+/// the same `:flavor` identity as the plain package's
+/// (`foo:flavor` against `foo`), so candidate and baseline
+/// flavors key alike.
+pub fn flavor_suffix<'a>(status_package: &'a str, package: &str) -> Option<&'a str> {
+    if package.is_empty() {
+        return None;
+    }
+    if status_package == package {
+        return Some("");
+    }
+    let suffix = status_package.strip_prefix(package)?;
+    if suffix.starts_with(':') && suffix.len() > 1 {
+        Some(suffix)
+    } else {
+        None
+    }
+}
+
+/// Whether a repository code proves the repository state is
+/// known and final for build-status purposes: `published` or
+/// `unpublished`, the OBS repository scheduler states where
+/// publishing is done or off and the package statuses in the
+/// cell are final. An allowlist, like the settled package
+/// codes: `publishing` is still moving, `unknown` is a
+/// repository the scheduler has not seen (its package states
+/// are not yet updated), and `locked`, `disabled`, `broken`,
+/// `excluded`, pending, empty and unrecognized codes prove
+/// nothing about the package statuses they carry. Every
+/// settle judge reads this one vocabulary.
+pub fn repository_is_settled_evidence(code: &str) -> bool {
+    matches!(code, "published" | "unpublished")
+}
+
+/// Whether one build cell is settled evidence: not dirty, the
+/// repository code is settled evidence
+/// ([`repository_is_settled_evidence`]), and the package code
+/// is a settled build status (`succeeded`, `failed`,
+/// `unresolvable`, `broken`, `excluded`, `disabled`). Dirty
+/// cells, pending package codes (geectl's waiting set:
+/// blocked, scheduled, scheduling, dispatching, building,
+/// signing, finished), `locked`, `unknown`, any unrecognized
+/// package code, and a repository that is not published or
+/// unpublished are unsettled: equality of two unsettled cells
+/// is no evidence, never a 1:1 match.
+pub fn cell_is_settled_evidence(repository_code: &str, package_code: &str, dirty: bool) -> bool {
+    !dirty
+        && repository_is_settled_evidence(repository_code)
+        && matches!(
+            package_code,
+            "succeeded" | "failed" | "unresolvable" | "broken" | "excluded" | "disabled"
+        )
+}
+
 /// Whether repo `repo` of project `project` is a Tumbleweed/Factory
 /// repository: a Factory repo name, or repo `standard` in an
-/// `openSUSE:Factory` project (including `openSUSE:Factory:*`).
+/// `openSUSE:Factory` project (including `openSUSE:Factory:*`)
+/// or in `openSUSE:Tumbleweed` itself.
 pub fn factory(project: &str, repo: &str) -> bool {
     FACTORY_REPO.is_match(repo)
-        || (repo == "standard"
-            && (project == "openSUSE:Factory" || project.starts_with("openSUSE:Factory:")))
+        || (repo.eq_ignore_ascii_case("standard")
+            && (is_factory_project(project) || project == "openSUSE:Tumbleweed"))
+}
+
+/// Whether `project` is `openSUSE:Factory` or a project under
+/// it.
+fn is_factory_project(project: &str) -> bool {
+    project == "openSUSE:Factory" || project.starts_with("openSUSE:Factory:")
 }
 
 /// Whether repo `repo` is a Leap 16 repository.
@@ -70,11 +414,23 @@ pub fn is_off(code: &str) -> bool {
     OFF.contains(&code)
 }
 
-/// Whether a repository cell state carries no build evidence: a
-/// `broken` repository (e.g. unresolvable preinstalls in the
-/// repository itself) or an `excluded` one is OBS-side state, not
-/// the package's build. Every settle judge skips such cells —
-/// neither green credit nor a failure, and never a wait.
+/// Whether a repository cell state carries no build evidence
+/// in the judges that skip it: a `broken` repository (e.g.
+/// unresolvable preinstalls in the repository itself) or an
+/// `excluded` one is OBS-side state, not the package's build.
+/// The devel bounded-wait judge, the review classify and the
+/// hygiene sweep skip such cells — neither green credit nor a
+/// failure, and never a wait there; a devel matrix whose only
+/// cells are skipped (or disabled-off) reads NoAnswer. The
+/// maintenance 1:1 judge never skips: it does not call this,
+/// and a broken, excluded or disabled repository cell is
+/// unsettled evidence there that defers Pending. This skip
+/// vocabulary is distinct from settled evidence
+/// ([`repository_is_settled_evidence`]): a repository that is
+/// neither skipped/off nor settled (unknown, locked,
+/// publishing, pending, unrecognized) defers the devel and
+/// maintenance judges Pending and reads unknown in review; it
+/// does not vanish.
 pub fn repository_carries_no_evidence(code: &str) -> bool {
     matches!(code, "broken" | "excluded")
 }
@@ -146,16 +502,19 @@ impl Scope {
     }
 
     /// Whether repo/arch of a build in `project` counts: a Tumbleweed
-    /// or (with Leap on) Leap 16 repo, or one the extra repo pattern
+    /// or (with Leap on) Leap 16 repo (a Leap 16 release
+    /// project's `standard` included), or one the extra repo pattern
     /// matches, on x86_64, aarch64 or an arch the extra arch pattern
     /// matches.
     pub fn judged(&self, project: &str, repo: &str, arch: &str) -> bool {
-        let wanted = factory(project, repo)
-            || (self.leap && is_leap16_repo(repo))
-            || self
-                .extra_repos
-                .as_ref()
-                .is_some_and(|repos| repos.is_match(repo));
+        let wanted = match repository_arm(project, repo) {
+            Some(RepositoryArm::Factory) => true,
+            Some(RepositoryArm::Leap16) => self.leap,
+            None => false,
+        } || self
+            .extra_repos
+            .as_ref()
+            .is_some_and(|repos| repos.is_match(repo));
         wanted
             && (is_default_arch(arch)
                 || self
@@ -191,6 +550,7 @@ mod tests {
         assert!(factory("openSUSE:Factory", "standard"));
         assert!(factory("openSUSE:Factory:Staging:A", "standard"));
         assert!(factory("openSUSE:Factory:ARM", "standard"));
+        assert!(factory("openSUSE:Tumbleweed", "standard"));
     }
 
     #[test]
@@ -232,8 +592,12 @@ mod tests {
     fn judged_default_scope() {
         assert!(judged("openSUSE:Factory", "openSUSE_Tumbleweed", "x86_64"));
         assert!(judged("openSUSE:Factory", "openSUSE_Factory", "aarch64"));
-        assert!(judged("openSUSE:Leap:16.0", "openSUSE_Leap_16.0", "x86_64"));
+        assert!(judged("home:alice", "openSUSE_Leap_16.0", "x86_64"));
+        assert!(judged("openSUSE:Leap:16.0", "standard", "x86_64"));
         assert!(judged("openSUSE:Factory", "standard", "aarch64"));
+        // A home or devel standard is no judged arm.
+        assert!(!judged("home:alice", "standard", "x86_64"));
+        assert!(!judged("devel:foo", "standard", "x86_64"));
         // Right repo, wrong arch; right arch, wrong repo.
         assert!(!judged(
             "openSUSE:Factory",
@@ -246,8 +610,9 @@ mod tests {
     #[test]
     fn leap_false_disables_the_leap_arm_only() {
         let scope = Scope::new().with_leap(false);
-        assert!(!scope.judged("openSUSE:Leap:16.0", "openSUSE_Leap_16.0", "x86_64"));
-        assert!(!scope.judged("openSUSE:Leap:16.0", "16.0", "x86_64"));
+        assert!(!scope.judged("home:alice", "openSUSE_Leap_16.0", "x86_64"));
+        assert!(!scope.judged("openSUSE:Leap:16.0", "standard", "x86_64"));
+        assert!(!scope.judged("devel:foo", "16.0", "x86_64"));
         assert!(scope.judged("openSUSE:Factory", "openSUSE_Tumbleweed", "x86_64"));
     }
 
@@ -263,8 +628,8 @@ mod tests {
             .with_leap(false)
             .with_extra_repos("15")
             .unwrap();
-        assert!(scope.judged("openSUSE:Leap:15.6", "openSUSE_Leap_15.6", "x86_64"));
-        assert!(!scope.judged("openSUSE:Leap:16.0", "openSUSE_Leap_16.0", "x86_64"));
+        assert!(scope.judged("home:alice", "openSUSE_Leap_15.6", "x86_64"));
+        assert!(!scope.judged("home:alice", "openSUSE_Leap_16.0", "x86_64"));
     }
 
     #[test]
@@ -284,6 +649,134 @@ mod tests {
     }
 
     #[test]
+    fn parity_broken_before_moves_broken_new_determines() {
+        use CellBuildState::*;
+        assert_eq!(cell_parity(Broken, Some(Broken)), CellParity::Pass);
+        assert_eq!(cell_parity(Broken, Some(Green)), CellParity::Regression);
+        assert_eq!(cell_parity(Broken, None), CellParity::Undetermined);
+        assert_eq!(
+            cell_parity(Broken, Some(Building)),
+            CellParity::Undetermined
+        );
+        assert_eq!(cell_parity(Broken, Some(Unknown)), CellParity::Undetermined);
+        assert_eq!(cell_parity(Green, Some(Broken)), CellParity::Pass);
+        assert_eq!(cell_parity(Building, Some(Green)), CellParity::Building);
+        assert_eq!(
+            cell_key("home:alice", "openSUSE_Leap_16.0", "x86_64", ""),
+            cell_key("devel:foo", "16.0", "x86_64", "")
+        );
+    }
+
+    #[test]
+    fn canonical_repository_unifies_arm_spellings() {
+        for spelling in [
+            "openSUSE_Tumbleweed",
+            "openSUSE_Factory",
+            "opensuse_tumbleweed",
+            "OPENSUSE_FACTORY",
+        ] {
+            assert_eq!(
+                canonical_repository("home:alice", spelling).as_deref(),
+                Some("opensuse_tumbleweed"),
+                "{spelling}"
+            );
+        }
+        // standard is the Tumbleweed arm only in a Factory
+        // project; elsewhere it has no canonical identity.
+        assert_eq!(
+            canonical_repository("openSUSE:Factory", "standard").as_deref(),
+            Some("opensuse_tumbleweed")
+        );
+        assert_eq!(
+            canonical_repository("openSUSE:Factory:Staging:A", "standard").as_deref(),
+            Some("opensuse_tumbleweed")
+        );
+        assert_eq!(canonical_repository("home:alice", "standard"), None);
+        assert_eq!(canonical_repository("devel:foo", "standard"), None);
+        for spelling in ["16.0", "openSUSE_Leap_16.0", "OPENSUSE_LEAP_16.0"] {
+            assert_eq!(
+                canonical_repository("devel:foo", spelling).as_deref(),
+                Some("16.0"),
+                "{spelling}"
+            );
+        }
+        assert_eq!(
+            canonical_repository("devel:foo", "openSUSE_Leap_16.1").as_deref(),
+            Some("16.1")
+        );
+        // A suffixed Factory repository is its own identity.
+        assert_eq!(
+            canonical_repository("devel:foo", "openSUSE_Factory_ARM").as_deref(),
+            Some("opensuse_factory_arm")
+        );
+        // Out of scope names have no canonical identity: staging
+        // repositories, Leap 15, Slowroll.
+        for spelling in [
+            "openSUSE_Tumbleweed_staging",
+            "openSUSE_Leap_16.0_staging",
+            "openSUSE_Leap_15.6",
+            "15.6",
+            "openSUSE_Slowroll",
+            "SLE_15_SP6",
+        ] {
+            assert_eq!(
+                canonical_repository("home:alice", spelling),
+                None,
+                "{spelling}"
+            );
+        }
+        // Every spelling of one arm keys the same cell.
+        assert_eq!(
+            cell_key("home:alice", "openSUSE_Tumbleweed", "x86_64", ""),
+            cell_key("devel:foo", "openSUSE_Factory", "x86_64", "")
+        );
+        assert_eq!(
+            cell_key("openSUSE:Factory", "standard", "aarch64", ""),
+            cell_key("home:alice", "openSUSE_Tumbleweed", "aarch64", "")
+        );
+        // A home project's standard keys apart from Tumbleweed.
+        assert_ne!(
+            cell_key("home:alice", "standard", "aarch64", ""),
+            cell_key("home:alice", "openSUSE_Tumbleweed", "aarch64", "")
+        );
+        assert_ne!(
+            cell_key("devel:foo", "openSUSE_Factory_ARM", "aarch64", ""),
+            cell_key("home:alice", "openSUSE_Tumbleweed", "aarch64", "")
+        );
+    }
+
+    #[test]
+    fn repository_arm_is_project_aware_for_standard() {
+        assert_eq!(
+            repository_arm("devel:foo", "openSUSE_Factory"),
+            Some(RepositoryArm::Factory)
+        );
+        assert_eq!(
+            repository_arm("home:alice", "openSUSE_Tumbleweed"),
+            Some(RepositoryArm::Factory)
+        );
+        assert_eq!(
+            repository_arm("openSUSE:Factory", "standard"),
+            Some(RepositoryArm::Factory)
+        );
+        assert_eq!(repository_arm("home:alice", "standard"), None);
+        assert_eq!(
+            repository_arm("devel:foo", "16.0"),
+            Some(RepositoryArm::Leap16)
+        );
+        assert_eq!(
+            repository_arm("home:alice", "openSUSE_Leap_16.1"),
+            Some(RepositoryArm::Leap16)
+        );
+        assert_eq!(repository_arm("devel:foo", "openSUSE_Leap_15.6"), None);
+        assert!(repository_in_scope("devel:foo", "16.1"));
+        assert!(!repository_in_scope(
+            "devel:foo",
+            "openSUSE_Tumbleweed_staging"
+        ));
+    }
+
+    #[test]
     fn off_is_disabled_only() {
         assert_eq!(OFF, &["disabled"]);
         assert!(is_off("disabled"));
@@ -292,6 +785,213 @@ mod tests {
         assert!(!is_off("excluded"));
         assert!(!is_off("succeeded"));
         assert!(!is_off(""));
+    }
+
+    #[test]
+    fn flavor_suffix_names_main_and_flavors_only() {
+        assert_eq!(flavor_suffix("foo", "foo"), Some(""));
+        assert_eq!(flavor_suffix("foo:flavor", "foo"), Some(":flavor"));
+        // The dotted branch package's flavor is the same
+        // identity as the plain package's.
+        assert_eq!(
+            flavor_suffix(
+                "foo.openSUSE_Leap_15.6_Update:flavor",
+                "foo.openSUSE_Leap_15.6_Update"
+            ),
+            flavor_suffix("foo:flavor", "foo")
+        );
+        for status in ["bar", "bar:flavor", "foo2:flavor", "foo:", "foo-flavor", ""] {
+            assert_eq!(flavor_suffix(status, "foo"), None, "{status}");
+        }
+        assert_eq!(flavor_suffix("foo", ""), None);
+        // A flavor keys apart from the main package.
+        assert_ne!(
+            cell_key("devel:foo", "16.0", "x86_64", ":flavor"),
+            cell_key("home:alice", "openSUSE_Leap_16.0", "x86_64", "")
+        );
+        assert_eq!(
+            cell_key("devel:foo", "16.0", "x86_64", ":flavor"),
+            cell_key("home:alice", "openSUSE_Leap_16.0", "x86_64", ":flavor")
+        );
+    }
+
+    #[test]
+    fn repository_identity_matches_every_spelling_of_the_specified() {
+        assert!(repository_matches(
+            "devel:foo",
+            "16.0",
+            "openSUSE_Leap_16.0"
+        ));
+        assert!(repository_matches(
+            "home:alice",
+            "openSUSE_Leap_16.0",
+            "16.0"
+        ));
+        assert!(repository_matches(
+            "home:alice",
+            "opensuse_leap_15.6_update",
+            "openSUSE_Leap_15.6_Update"
+        ));
+        assert!(!repository_matches(
+            "devel:foo",
+            "16.1",
+            "openSUSE_Leap_16.0"
+        ));
+        assert!(!repository_matches(
+            "home:alice",
+            "15.6",
+            "openSUSE_Leap_15.6_Update"
+        ));
+        assert!(!repository_matches(
+            "home:alice",
+            "openSUSE_Leap_16.0_staging",
+            "openSUSE_Leap_16.0"
+        ));
+        // standard matches Tumbleweed only in a Factory project.
+        assert!(repository_matches(
+            "openSUSE:Factory",
+            "standard",
+            "openSUSE_Tumbleweed"
+        ));
+        assert!(!repository_matches(
+            "home:alice",
+            "standard",
+            "openSUSE_Tumbleweed"
+        ));
+        assert!(repository_matches("home:alice", "standard", "standard"));
+    }
+
+    #[test]
+    fn standard_identity_is_project_aware() {
+        // A release project's `standard` is that project's
+        // specified repository: the identity derives from the
+        // project name generally, not from a spelling list.
+        assert!(repository_matches(
+            "openSUSE:Leap:16.0",
+            "standard",
+            "openSUSE_Leap_16.0"
+        ));
+        assert!(repository_matches(
+            "openSUSE:Leap:15.6:Update",
+            "standard",
+            "openSUSE_Leap_15.6_Update"
+        ));
+        assert!(repository_matches(
+            "openSUSE:Leap:16.1",
+            "standard",
+            "openSUSE_Leap_16.1"
+        ));
+        assert!(!repository_matches(
+            "openSUSE:Leap:15.6",
+            "standard",
+            "openSUSE_Leap_15.6_Update"
+        ));
+        // The Leap 16 release standard is the Leap 16 arm, one
+        // cell with every candidate spelling of it.
+        assert_eq!(
+            repository_arm("openSUSE:Leap:16.0", "standard"),
+            Some(RepositoryArm::Leap16)
+        );
+        assert!(repository_in_scope("openSUSE:Leap:16.0", "standard"));
+        assert_eq!(
+            cell_key("openSUSE:Leap:16.0", "standard", "x86_64", ""),
+            cell_key("home:alice", "openSUSE_Leap_16.0", "x86_64", "")
+        );
+        assert_eq!(
+            cell_key("openSUSE:Leap:15.6:Update", "standard", "x86_64", ""),
+            cell_key("home:alice", "openSUSE_Leap_15.6_Update", "x86_64", "")
+        );
+        // A home or devel project's `standard` is its own
+        // repository: never the Tumbleweed cell, never a
+        // specified Leap repository, and two such projects'
+        // standard cells never key alike.
+        assert!(!repository_matches(
+            "home:alice",
+            "standard",
+            "openSUSE_Leap_16.0"
+        ));
+        assert!(!repository_matches(
+            "devel:foo",
+            "standard",
+            "openSUSE_Tumbleweed"
+        ));
+        assert_eq!(repository_arm("devel:foo", "standard"), None);
+        assert_ne!(
+            cell_key("home:alice", "standard", "x86_64", ""),
+            cell_key("devel:foo", "standard", "x86_64", "")
+        );
+        // Factory standard stays the Tumbleweed arm.
+        assert!(repository_matches(
+            "openSUSE:Factory",
+            "standard",
+            "openSUSE_Tumbleweed"
+        ));
+        assert_eq!(
+            specified_repository("openSUSE:Leap:15.6:Update"),
+            "openSUSE_Leap_15.6_Update"
+        );
+        assert_eq!(
+            specified_repository("openSUSE:Leap:16.0"),
+            "openSUSE_Leap_16.0"
+        );
+    }
+
+    #[test]
+    fn settled_evidence_vocabulary() {
+        for code in [
+            "succeeded",
+            "failed",
+            "unresolvable",
+            "broken",
+            "excluded",
+            "disabled",
+        ] {
+            assert!(cell_is_settled_evidence("published", code, false), "{code}");
+        }
+        for code in [
+            "unknown",
+            "locked",
+            "blocked",
+            "scheduled",
+            "scheduling",
+            "dispatching",
+            "building",
+            "signing",
+            "finished",
+            "frobnicate",
+            "",
+        ] {
+            assert!(
+                !cell_is_settled_evidence("published", code, false),
+                "{code}"
+            );
+        }
+        // Dirty unsettles even a settled package code. The
+        // repository side is an allowlist: only published and
+        // unpublished prove the repository state is known and
+        // final for build-status purposes; every other
+        // repository code unsettles, whatever package code it
+        // carries.
+        assert!(!cell_is_settled_evidence("published", "succeeded", true));
+        assert!(cell_is_settled_evidence("unpublished", "succeeded", false));
+        for repository_code in [
+            "broken",
+            "excluded",
+            "building",
+            "dispatching",
+            "scheduled",
+            "publishing",
+            "unknown",
+            "locked",
+            "disabled",
+            "frobnicate",
+            "",
+        ] {
+            assert!(
+                !cell_is_settled_evidence(repository_code, "succeeded", false),
+                "{repository_code}"
+            );
+        }
     }
 
     #[test]
