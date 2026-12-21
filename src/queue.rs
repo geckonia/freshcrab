@@ -8304,6 +8304,49 @@ impl Queue {
         }
     }
 
+    /// Retire an entry whose update already landed in devel
+    /// (the dispatch gate's landed-STOP: devel is at the entry's
+    /// upstream version, whoever filed it). The candidate is
+    /// useless — keeping it pending re-gates it every cycle
+    /// forever — so it leaves the pending set as `done`, with
+    /// its pending filing, handoff and wait dropped. The entry
+    /// record stays as evidence; a newer upstream version
+    /// refreshes it in place through `add`. Returns true when
+    /// an entry was retired. Dry-run changes nothing.
+    pub fn retire_landed_for(&mut self, package: &str, instance: &str, dry_run: &DryRun) -> bool {
+        if !dry_run.allow(&format!("retire landed entry for {package}")) {
+            return false;
+        }
+        let Some(at) = self.entries.iter().position(|e| {
+            e.matches_identity(package, instance)
+                && e.status == "pending"
+                && !e.cancelling()
+                && !e.cancelled()
+        }) else {
+            return false;
+        };
+        // Finish the outcome rows before clearing the lock and
+        // spawn they key on, mirroring every other terminal path.
+        let snapshot = self.entries[at].clone();
+        self.finish_run(&snapshot, crate::outcomes::Run::Unknown, dry_run);
+        // The spawn clears through the one funnel, so a retained
+        // Muse spawn's worktree cache and worker log finish with
+        // the entry instead of leaking. Cancelling entries were
+        // excluded above, so the funnel cannot refuse here.
+        let _ = self.clear_spawn_for(package, instance, dry_run);
+        let entry = &mut self.entries[at];
+        entry.status = "done".to_string();
+        entry.pending_filing = None;
+        entry.handoff = None;
+        entry.spawn_record = None;
+        entry.action_intent = None;
+        entry.wait = None;
+        entry.lock = None;
+        entry.testing = false;
+        entry.updated_at = now_iso();
+        true
+    }
+
     /// Clear the unreadable waits for `package`: the queue entry's
     /// retry backoff, and the cooldown and submitter retry of every
     /// review record for the package. Only unreadable values are
@@ -14110,6 +14153,25 @@ mod tests {
         assert!(q.find("foo").unwrap().pending_filing.is_some());
         assert!(q.clear_pending_filing("foo", &live()));
         assert!(q.find("foo").unwrap().pending_filing.is_none());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn retire_landed_prunes_pending_entry() {
+        // Landed in devel: the candidate leaves the pending set
+        // as done with its filing dropped; dry-run changes
+        // nothing; a second retire is a no-op.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_pending_entry(&mut q, "foo");
+        let dry = DryRun::new(true);
+        assert!(!q.retire_landed_for("foo", "", &dry));
+        assert_eq!(q.find("foo").unwrap().status, "pending");
+        assert!(q.retire_landed_for("foo", "", &live()));
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "done");
+        assert!(entry.pending_filing.is_none());
+        assert!(!q.retire_landed_for("foo", "", &live()));
         let _ = fs::remove_file(&path);
     }
 
