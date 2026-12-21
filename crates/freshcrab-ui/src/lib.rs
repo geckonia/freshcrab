@@ -1010,7 +1010,16 @@ impl UiServer {
         secure: bool,
     ) -> RawResponse {
         let Some(fields) = parse_login_form(request) else {
-            return RawResponse::from_response(&Response::bad_request(false));
+            // A form the parser cannot read (wrong content
+            // type, duplicated or unknown fields) is a
+            // browser-shape failure, not a credential
+            // failure: answer a fresh sign-in form with
+            // guidance instead of a bare bad-request dead
+            // end. No session is minted and the password
+            // is not checked.
+            return self
+                .login_form("/", Some("That sign-in submission could not be read. Open this page over the same scheme and address you sign in from, then try again."), secure, remote)
+                .with_status(400, "Bad Request");
         };
         let next = safe_next(fields.next.as_deref());
         // CSRF: the form field and the cookie must agree,
@@ -1135,6 +1144,37 @@ impl UiServer {
             .with_header("Set-Cookie", auth::login_csrf_cookie(&csrf_token, secure))
     }
 
+    /// Fresh sign-in form for a malformed sign-in
+    /// request refused at parse time, when the target is
+    /// a login route and password auth is configured.
+    /// None keeps the generic bad-request answer for
+    /// every other route. The CSRF cookie is not marked
+    /// Secure: the refusal may itself be a scheme
+    /// mismatch, and the retry must be able to carry
+    /// the cookie back over the scheme the operator
+    /// actually used; a successful sign-in re-pins the
+    /// session cookie from the forwarded proto.
+    pub fn login_bad_request(
+        &mut self,
+        target: Option<&str>,
+        remote: Option<SocketAddr>,
+    ) -> Option<RawResponse> {
+        self.auth.as_ref()?;
+        let path = target?.split('?').next()?;
+        if !matches!(path, "/login" | "/login/basic") {
+            return None;
+        }
+        // The auth response headers handle() adds to every
+        // parsed request: this path bypasses handle(), and
+        // the form carries a live login-CSRF token.
+        Some(
+            self.login_form("/", Some("That sign-in submission could not be read. Open this page over the same scheme and address you sign in from, then try again."), false, remote)
+                .with_status(400, "Bad Request")
+                .with_header("Cache-Control", "no-store".to_string())
+                .with_header("Referrer-Policy", "no-referrer".to_string()),
+        )
+    }
+
     /// `POST /logout`: invalidate the session server-side
     /// (both ids when the session cookie is duplicated) and
     /// clear the cookie, but only on proof of intent: a
@@ -1193,7 +1233,13 @@ impl UiServer {
                 .iter()
                 .any(|session_id| auth.session_csrf(session_id, now).is_some())
             {
-                return RawResponse::from_response(&Response::forbidden(false));
+                // Stale form (page rendered before a
+                // restart or session rotation): not a bare
+                // forbidden dead end. Back to the dashboard,
+                // whose fresh page carries the current CSRF
+                // token; the session stays live, nothing is
+                // cleared on an unproven intent.
+                return RawResponse::redirect("/");
             }
         }
         if request.authorization.is_some() {
@@ -1859,7 +1905,17 @@ fn handle_connection(stream: &mut TcpStream, server: &mut UiServer) {
                 stream.peer_addr().ok(),
                 400,
             );
-            RawResponse::from_response(&Response::bad_request(is_api_target(target.as_deref())))
+            // A malformed sign-in request (scheme/origin
+            // mismatch, duplicated headers) gets the same
+            // fresh-form answer as an unparsable form:
+            // the operator can retry from a known-good
+            // page instead of a bare bad request.
+            match server.login_bad_request(target.as_deref(), stream.peer_addr().ok()) {
+                Some(response) => response,
+                None => RawResponse::from_response(&Response::bad_request(is_api_target(
+                    target.as_deref(),
+                ))),
+            }
         }
         Err(ParseError::Forbidden(message, target)) => {
             freshcrab::api::audit_scope_request(
