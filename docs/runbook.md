@@ -476,6 +476,7 @@ packages:
   - ffmpeg-4
   - rust
   - python3-requests
+  - geectl
   - gcc13
 
 # Outside auto-update:
@@ -513,6 +514,13 @@ package_overrides:
   python3-requests:
     track:
       registry: pypi
+  # A `_service` tar_scm package has a local `Source0:` naming no
+  # registry; tracking crates (or npm, or pypi) runs that collector by
+  # package name so a candidate exists for the forge checker to
+  # confirm.
+  geectl:
+    track:
+      registry: crates
   # Deliberately pinned upstream: never yields an entry; the reason
   # rides the feed note.
   gcc13:
