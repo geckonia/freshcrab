@@ -156,7 +156,16 @@ human decision on a review item and ignores the scope flags
 entirely, like it ignores `--packages` — the flags scope the
 watcher run, and a decision is not a watcher run. A scoped pass
 takes no final save and records no last-cycle dispatch — it is a
-read of the feed, not a pipeline step.
+read of the feed, not a pipeline step. A scoped report-only pass
+returns the envelope right after the watcher sweep: it does not
+run the review discovery, signal-refresh, or classify stages over
+every maintained submission. The unscoped pass and the daemon run
+the full review pipeline before their feed return. Dedup still
+applies to the sweep: when the devel-packages index cannot be read
+because no Gitea credential may be presented to it (none
+configured, or the configured token belongs to another host), the
+candidate is skipped (fail-closed) instead of queueing as an
+unchecked false update.
 
 ### `--packages <name>`
 

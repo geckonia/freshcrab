@@ -62,7 +62,7 @@ use crate::queue::{
     DAILY_SR_CAP_REASON, DedupChecks, HandoffKind, HandoffProgress, HandoffRecord, Queue,
     QueueEntry, QueueError, ReclaimSummary, ReviewerDiscoveryBucketItem, ReviewerDiscoveryInstance,
     ReviewerDiscoveryRecord, SpawnRecord, StoredUnknownItem, SubmissionBaseline, UnknownItemRecord,
-    now_iso, now_unix,
+    devel_credentials_unavailable, now_iso, now_unix,
 };
 use crate::review_queue::{
     ActionBudget, Instance, InstanceScan, PullRequestSource, ReviewActionKind, ReviewQueue,
@@ -3146,6 +3146,52 @@ fn filing_instance_for<'a>(instances: &'a [Instance], filing_url: &str) -> Optio
         .find(|instance| geectl::auth::same_api_url(&instance.url, filing_url).unwrap_or(false))
 }
 
+/// The filing instance's own OBS client from an enumerated
+/// scan: it carries the devel-packages Gitea credentials
+/// enumeration recorded for that instance. The raw default
+/// client does not, so its index reads resolve the token from
+/// the environment again and fail when only the alias-scoped
+/// token is configured. Every path that reads the devel index
+/// through the filing instance selects its client here, so
+/// scheduled and requested discovery present the same
+/// credentials. None when no enumerated filing instance has
+/// an OBS arm: the caller falls back to its default client,
+/// and the devel dedup then fails closed when no eligible
+/// token exists.
+pub fn filing_obs_client_from_scan<'a>(
+    http: &'a dyn geectl::http::HttpClient,
+    scan: &InstanceScan,
+    filing_url: &str,
+) -> Option<geectl::obs::ObsClient<'a>> {
+    let instance = filing_instance_for(&scan.instances, filing_url)?;
+    instance_clients(http, instance).obs
+}
+
+/// [`filing_obs_client_from_scan`] over a fresh enumeration,
+/// for the paths that hold no scan: the requested wake, the
+/// maintainer-scope resolution, and cancellation collection.
+/// An enumeration or filing-URL failure is logged and reads
+/// as no filing client, never as another instance's client.
+pub fn filing_obs_client<'a>(
+    http: &'a dyn geectl::http::HttpClient,
+) -> Option<geectl::obs::ObsClient<'a>> {
+    let scan = match enumerate_instances() {
+        Ok(scan) => scan,
+        Err(e) => {
+            eprintln!("filing client: cannot enumerate instances: {e}");
+            return None;
+        }
+    };
+    let filing_url = match effective_obs_url_and_instances() {
+        Ok((url, _)) => url,
+        Err(e) => {
+            eprintln!("filing client: cannot read the effective OBS URL: {e}");
+            return None;
+        }
+    };
+    filing_obs_client_from_scan(http, &scan, &filing_url)
+}
+
 /// The stage-boundary auth check: a noted/local rejection
 /// stops the pipeline before the next credential-presenting
 /// stage, as the marker error the daemon trips on. Drains the
@@ -3214,8 +3260,13 @@ pub(crate) fn reconcile_cancellations_only(
             }
         }
     }
+    // The gateway's default view is the filing client when one
+    // enumerates, so collection's devel reads present the same
+    // credentials as discovery's; the raw default client is
+    // the fallback when none does.
+    let filing_client = filing_obs_client(geectl_http);
     let gateway = crate::obs_gateway::GeectlObsGateway::from_instance_clients(
-        obs,
+        filing_client.as_ref().unwrap_or(obs),
         clients.iter().map(|(alias, url, configured, client)| {
             (alias.clone(), url.clone(), *configured, client)
         }),
@@ -3354,16 +3405,25 @@ pub fn run_pipeline_once(
             eprintln!("delta watch: cannot enumerate instances for final-state reads: {e}");
         }
     }
+    // Discovery and the gate read through the filing client
+    // when one was enumerated (see
+    // `filing_obs_client_from_scan`): it carries the
+    // devel-packages credentials the raw default client lacks.
+    let filing_client = instance_scan
+        .as_ref()
+        .ok()
+        .and_then(|scan| filing_obs_client_from_scan(geectl_http, scan, &filing_url));
+    let filing_obs = filing_client.as_ref().unwrap_or(obs);
     let gateway = if delta_obs.is_empty() {
         let mut gateway =
-            crate::obs_gateway::GeectlObsGateway::new(obs).with_obs_url(filing_url.clone());
+            crate::obs_gateway::GeectlObsGateway::new(filing_obs).with_obs_url(filing_url.clone());
         if let Some(gitea) = gitea_client.as_ref() {
             gateway = gateway.with_gitea(gitea);
         }
         gateway
     } else {
         crate::obs_gateway::GeectlObsGateway::from_instance_clients(
-            obs,
+            filing_obs,
             delta_obs.iter().map(|(alias, (url, client))| {
                 (
                     alias.clone(),
@@ -3393,7 +3453,7 @@ pub fn run_pipeline_once(
         |queue| {
             auth_stop(&mut auth_rejected)?;
             discover_updates(
-                obs,
+                filing_obs,
                 factory,
                 watcher,
                 config,
@@ -3425,6 +3485,17 @@ pub fn run_pipeline_once(
     // Scope/watcher/devel/coverage auth stops here, before
     // discovery presents the same credentials again.
     auth_stop(&mut auth_rejected)?;
+    // A scoped report-only pass is a read of the feed, not a
+    // pipeline step: return the envelope now instead of running
+    // the review discovery/signal-refresh/classify stages over
+    // every maintained submission, which is unbounded work the
+    // scope never asked for. The unscoped pass (and the daemon)
+    // still runs the full review pipeline before its feed return.
+    if packages.is_some() && config.report_only {
+        let feed = crate::feed::FeedReport::report_only(entries, &coverage, false);
+        let mut save_failed = false;
+        return finish_feed_observation(queue, &gateway, dry_run, feed, &mut save_failed);
+    }
     // The review queue discovers submissions across all configured
     // instances on every run (report-only: it reads and records,
     // posts nothing). It runs after the update queue is saved, so
@@ -4437,7 +4508,7 @@ pub fn run_pipeline_once(
     // no login argument, so no login can leak across instances.
     let submitter_filing_instance = filing_alias.clone();
     let gate_source = PipelineGateSource::new(
-        obs,
+        filing_obs,
         identities,
         discovery_for_gate(fresh_discovery),
         gate_instance_obs,
@@ -4547,6 +4618,25 @@ fn finish_observation(
     feed: Option<crate::feed::FeedReport>,
     save_failed: &mut bool,
 ) -> Result<Option<PipelineReport>, String> {
+    let Some(feed) = feed else {
+        // Observation still reconciles and saves filing
+        // outcomes on the acting path; only the feed report
+        // is absent.
+        reconcile_outcomes(queue, gateway, dry_run, save_failed)?;
+        return Ok(None);
+    };
+    finish_feed_observation(queue, gateway, dry_run, feed, save_failed).map(Some)
+}
+
+/// Reconcile filing outcomes and persist them, noting a save
+/// failure on `save_failed`; a noted auth rejection stops the
+/// run before the next credential-presenting stage.
+fn reconcile_outcomes(
+    queue: &mut Queue,
+    gateway: &dyn crate::obs_gateway::ObsGateway,
+    dry_run: &DryRun,
+    save_failed: &mut bool,
+) -> Result<(), String> {
     if dry_run.live()
         && queue.outcomes.reconcile(gateway, now_unix())
         && let Err(e) = queue.save(dry_run)
@@ -4555,14 +4645,24 @@ fn finish_observation(
         *save_failed = true;
     }
     let mut auth_rejected = None;
-    auth_stop(&mut auth_rejected)?;
-    let Some(mut feed) = feed else {
-        return Ok(None);
-    };
+    auth_stop(&mut auth_rejected)
+}
+
+/// [`finish_observation`] with a feed in hand: the report is
+/// always produced, so the scoped report-only return needs no
+/// missing-report case.
+fn finish_feed_observation(
+    queue: &mut Queue,
+    gateway: &dyn crate::obs_gateway::ObsGateway,
+    dry_run: &DryRun,
+    mut feed: crate::feed::FeedReport,
+    save_failed: &mut bool,
+) -> Result<PipelineReport, String> {
+    reconcile_outcomes(queue, gateway, dry_run, save_failed)?;
     feed.save_failed |= *save_failed;
     let json = serde_json::to_string_pretty(&feed)
         .map_err(|e| format!("cannot serialize report-only feed: {e}"))?;
-    Ok(Some(PipelineReport {
+    Ok(PipelineReport {
         dispatched: 0,
         filed: 0,
         planned: 0,
@@ -4574,9 +4674,9 @@ fn finish_observation(
         held: 0,
         dispatch_by_forge: std::collections::BTreeMap::new(),
         save_failed: feed.save_failed,
-        auth_rejected,
+        auth_rejected: None,
         stdout_json: json,
-    }))
+    })
 }
 
 /// The acting identities reviewer discovery resolved per
@@ -7332,15 +7432,19 @@ pub(crate) fn discover_updates(
                 continue;
             }
         }
-        // The devel-version check is a public-API read: on error, log
-        // loudly and skip that check (fail-open for this check only —
-        // a transient hiccup must not drop the package).
+        // The devel-version check reads the devel-packages index,
+        // which needs Gitea credentials: missing credentials fail
+        // closed in `Queue::add` (an unchecked candidate must not
+        // queue as a false update), while a transient failure logs
+        // loudly and skips that check (fail-open for this check
+        // only — a hiccup must not drop the package).
         let devel_version = |pkg: &str| match obs.devel_version(pkg) {
-            Ok(version) => version,
+            Ok(version) => Ok(version),
+            Err(e) if devel_credentials_unavailable(&e) => Err(e),
             Err(e) => {
                 crate::error::note_geectl_auth_rejection(&e);
                 eprintln!("warning: devel version check failed for {pkg}: {e}");
-                None
+                Ok(None)
             }
         };
         // The open-SR check is fail-closed for a non-auth failure:
@@ -7372,17 +7476,19 @@ pub(crate) fn discover_updates(
         // The devel-package lookup names the renamed target for the
         // open-SR check: the submit request targets the devel
         // project under the devel name, so the Factory name misses
-        // an open SR for a renamed target. A failed lookup falls
-        // back to the Factory name (fail-open, like the
-        // devel-version check above): the check still runs, just
-        // under the Factory name.
+        // an open SR for a renamed target. A transiently failed
+        // lookup falls back to the Factory name (fail-open, like
+        // the devel-version check above): the check still runs,
+        // just under the Factory name. Missing credentials fail
+        // closed in `Queue::add` instead of falling back unchecked.
         let devel_package = |pkg: &str| match obs.devel_project(FACTORY_PROJECT, pkg) {
-            Ok(Some(record)) => Some(record.package),
-            Ok(None) => None,
+            Ok(Some(record)) => Ok(Some(record.package)),
+            Ok(None) => Ok(None),
+            Err(e) if devel_credentials_unavailable(&e) => Err(e),
             Err(e) => {
                 crate::error::note_geectl_auth_rejection(&e);
                 eprintln!("warning: devel package lookup failed for {pkg}: {e}");
-                None
+                Ok(None)
             }
         };
         match queue.add(
@@ -13458,6 +13564,121 @@ mod discovery_tests {
                 }
             );
         }
+    }
+
+    fn alias_instance(alias: &str, url: &str, devel_token: Option<&str>) -> Instance {
+        Instance {
+            alias: alias.to_string(),
+            alias_configured: true,
+            url: url.to_string(),
+            obs_credentials: Some(Credentials::Basic {
+                username: "test".to_string(),
+                password: crate::test_support::fake_password(),
+            }),
+            gitea_credentials: devel_token.map(|token| Credentials::Bearer {
+                token: token.to_string(),
+            }),
+            obs_descriptor: None,
+            gitea_descriptor: None,
+            devel_gitea_credentials: devel_token.map(|token| Credentials::Bearer {
+                token: token.to_string(),
+            }),
+            obs_error: None,
+            gitea_error: None,
+        }
+    }
+
+    #[test]
+    fn filing_client_presents_alias_only_devel_token_on_both_discovery_paths() {
+        // The devel token exists only as the filing alias's
+        // recorded credentials: scheduled and requested
+        // discovery both select the filing client and queue
+        // the candidate instead of skipping it fail-closed.
+        // The decoy instance's token must never be presented.
+        let index_url =
+            "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/raw/pkgs/_meta/devel_packages";
+        for sweep in [Sweep::Scheduled, Sweep::Requested] {
+            let dir = crate::test_support::test_tempdir().unwrap();
+            let path = dir.path().join("queue.json");
+            let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+            let instance = checks::instance_key(geectl::obs::OBS_API_BASE).unwrap();
+            if sweep == Sweep::Requested {
+                queue.check_instance = Some(instance.clone());
+                queue.request_check(&instance, "foo".into(), 1).unwrap();
+            }
+            let fake = recovery_http(false)
+                .with(
+                    "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                    r#"<package name="foo" project="openSUSE:Factory"></package>"#,
+                )
+                .with_bearer(index_url, "alias-token", "foo devel:tools\n")
+                .with(
+                    "https://api.opensuse.org/source/devel:tools/foo/foo.spec",
+                    "Version: 1.9\n",
+                );
+            let scan = InstanceScan {
+                instances: vec![
+                    alias_instance("other", "https://api.example.invalid", Some("decoy-token")),
+                    alias_instance("prod", geectl::obs::OBS_API_BASE, Some("alias-token")),
+                ],
+                unscannable: Vec::new(),
+            };
+            let client = filing_obs_client_from_scan(&fake, &scan, geectl::obs::OBS_API_BASE)
+                .expect("filing instance has an OBS arm");
+            let factory = FactoryClient::new(&client);
+            let live = DryRun::new(false);
+            let watcher = Watcher::new(&fake, factory, None, &live);
+            let config = Config {
+                packages: vec!["foo".into()],
+                report_only: false,
+                dry_run: false,
+                ..Config::default()
+            };
+            discover_updates(
+                &client,
+                &factory,
+                &watcher,
+                &config,
+                &mut queue,
+                None,
+                &live,
+                sweep,
+                None,
+                None,
+                &[],
+            )
+            .unwrap();
+            assert!(
+                queue.in_flight("foo"),
+                "candidate queued, not skipped fail-closed"
+            );
+            assert!(
+                fake.bearer_gets().iter().any(|url| url == index_url),
+                "devel index read presented the alias token: {:?}",
+                fake.bearer_gets()
+            );
+            if sweep == Sweep::Requested {
+                assert_eq!(queue.update_checks[0].outcome, Outcome::Queued);
+            }
+        }
+    }
+
+    #[test]
+    fn filing_client_selection_none_without_an_obs_arm() {
+        // No eligible filing client: selection is None and the
+        // caller falls back to its default client, whose devel
+        // dedup fails closed without an eligible token (the
+        // queue-level skip both credential kinds pin).
+        let fake = FakeHttpClient::new();
+        let mut instance = alias_instance("prod", geectl::obs::OBS_API_BASE, Some("alias-token"));
+        instance.obs_credentials = None;
+        let scan = InstanceScan {
+            instances: vec![instance],
+            unscannable: Vec::new(),
+        };
+        assert!(filing_obs_client_from_scan(&fake, &scan, geectl::obs::OBS_API_BASE).is_none());
+        let scan = InstanceScan::default();
+        assert!(filing_obs_client_from_scan(&fake, &scan, geectl::obs::OBS_API_BASE).is_none());
     }
 
     pub(super) fn recovery_http(auth: bool) -> FakeHttpClient {
@@ -21188,6 +21409,117 @@ pub(crate) mod tests {
             assert!(
                 metrics.stage(stage).is_none(),
                 "{stage} recorded a sample for a stage that never ran"
+            );
+        }
+    }
+
+    #[test]
+    fn scoped_report_only_returns_feed_without_review_stages() {
+        use crate::http::FakeHttpClient;
+        let dir = test_dir("scoped-report-only");
+        let mut queue = tmp_queue(&dir);
+        let mut config = test_config();
+        config.report_only = true;
+        let geectl_http = geectl::http::UreqClient::new(geectl::http::Timeout::default()).unwrap();
+        let fake = FakeHttpClient::new();
+        let http = &fake as &dyn crate::http::HttpClient;
+        let obs = crate::test_support::test_obs_client(&fake);
+        let factory = FactoryClient::new(&obs);
+        let dry_run = crate::test_support::dry();
+        let watcher = Watcher::new(http, factory, None, &dry_run);
+        let metrics = Metrics::new();
+        let report = run_pipeline_once(
+            &geectl_http,
+            http,
+            &obs,
+            &factory,
+            &watcher,
+            &config,
+            &mut queue,
+            Some(&[]),
+            "review-ruleset.json",
+            &dry_run,
+            &Testing::new(false),
+            None,
+            DownSet::default(),
+            &metrics,
+            &[],
+        )
+        .unwrap();
+        assert!(
+            report.stdout_json.contains("\"entries\""),
+            "{}",
+            report.stdout_json
+        );
+        for stage in [
+            STAGE_REVIEW_DISCOVERY,
+            STAGE_REVIEWER_DISCOVERY,
+            STAGE_REVIEW_SIGNALS,
+            STAGE_DELTA_WATCH,
+            STAGE_REVIEW_CLASSIFY,
+        ] {
+            assert!(
+                metrics.stage(stage).is_none(),
+                "{stage} ran on a scoped report-only pass"
+            );
+        }
+    }
+
+    #[test]
+    fn unscoped_report_only_still_runs_review_stages() {
+        // The complementary case: packages = None keeps the
+        // full review pipeline before the feed return, so the
+        // scoped fast path cannot widen by dropping its guard.
+        use crate::http::FakeHttpClient;
+        let dir = test_dir("unscoped-report-only");
+        let mut queue = tmp_queue(&dir);
+        let mut config = test_config();
+        config.report_only = true;
+        config.watch_all_packages = true;
+        let geectl_http = geectl::http::UreqClient::new(geectl::http::Timeout::default()).unwrap();
+        let fake = FakeHttpClient::new().with(
+            "https://api.opensuse.org/source/openSUSE:Factory",
+            "<directory></directory>",
+        );
+        let http = &fake as &dyn crate::http::HttpClient;
+        let obs = crate::test_support::test_obs_client(&fake);
+        let factory = FactoryClient::new(&obs);
+        let dry_run = crate::test_support::dry();
+        let watcher = Watcher::new(http, factory, None, &dry_run);
+        let metrics = Metrics::new();
+        let report = run_pipeline_once(
+            &geectl_http,
+            http,
+            &obs,
+            &factory,
+            &watcher,
+            &config,
+            &mut queue,
+            None,
+            "review-ruleset.json",
+            &dry_run,
+            &Testing::new(false),
+            None,
+            DownSet::default(),
+            &metrics,
+            &[],
+        )
+        .unwrap();
+        assert!(
+            report.stdout_json.contains("\"entries\""),
+            "{}",
+            report.stdout_json
+        );
+        for stage in [
+            STAGE_REVIEW_DISCOVERY,
+            STAGE_REVIEWER_DISCOVERY,
+            STAGE_REVIEW_SIGNALS,
+            STAGE_DELTA_WATCH,
+            STAGE_REVIEW_CLASSIFY,
+        ] {
+            assert!(
+                metrics.stage(stage).is_some(),
+                "{stage} did not run on an unscoped report-only pass"
             );
         }
     }
