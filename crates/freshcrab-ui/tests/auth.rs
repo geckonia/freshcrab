@@ -288,7 +288,7 @@ fn login_form_session_cookie_flags_and_logout() {
     assert_eq!(server.handle(&get_logout, remote()).status, 405);
     let mut no_csrf = request("POST", "/logout");
     no_csrf.cookie = Some(session.clone());
-    assert_eq!(server.handle(&no_csrf, remote()).status, 403);
+    assert_eq!(server.handle(&no_csrf, remote()).status, 303);
     let mut logout = request("POST", "/logout");
     logout.cookie = Some(session.clone());
     logout.content_type = Some("application/x-www-form-urlencoded".to_string());
@@ -379,7 +379,8 @@ fn duplicate_session_cookie_invalidates_both_values() {
     logout.cookie = Some(format!("{first}; {second}"));
     logout.authorization = Some(basic_header("operator", PASSWORD));
     let response = server.handle(&logout, remote());
-    assert_eq!(response.status, 403);
+    assert_eq!(response.status, 303);
+    assert_eq!(header(&response, "location"), Some("/"));
     assert!(
         set_cookies(&response).is_empty(),
         "Basic logout set cookies"
@@ -400,7 +401,8 @@ fn duplicate_session_cookie_invalidates_both_values() {
     let mut logout = request("POST", "/logout");
     logout.cookie = Some(format!("{first}; {second}"));
     let response = server.handle(&logout, remote());
-    assert_eq!(response.status, 403);
+    assert_eq!(response.status, 303);
+    assert_eq!(header(&response, "location"), Some("/"));
     assert!(
         set_cookies(&response).is_empty(),
         "no-proof logout set cookies"
@@ -1009,7 +1011,8 @@ fn logout_without_csrf_session_or_basic_clears_nothing() {
     req.cookie = Some(session.clone());
     req.authorization = Some(basic_header("operator", PASSWORD));
     let response = server.handle(&req, remote());
-    assert_eq!(response.status, 403);
+    assert_eq!(response.status, 303);
+    assert_eq!(header(&response, "location"), Some("/"));
     assert!(set_cookies(&response).is_empty());
     let mut page = request("GET", "/");
     page.cookie = Some(session);
@@ -1659,4 +1662,138 @@ fn hash_password_reads_stdin_and_prints_a_usable_hash() {
         String::from_utf8_lossy(&output.stderr).contains("too long"),
         "{output:?}"
     );
+}
+
+#[test]
+fn malformed_login_post_renders_fresh_form_not_bare_bad_request() {
+    let mut server = auth_server();
+    // A login POST whose form cannot be parsed (no
+    // form content type, as a scheme/origin-mismatched
+    // browser retry produces at the parse layer) answers
+    // the sign-in form with guidance and a fresh CSRF
+    // cookie, never a bare "bad request" dead end.
+    let response = server.handle(&request("POST", "/login"), remote());
+    assert_eq!(response.status, 400);
+    let html = body(&response);
+    assert!(html.contains("Sign in"), "{html}");
+    assert!(html.contains("could not be read"), "{html}");
+    assert!(
+        set_cookies(&response)
+            .iter()
+            .any(|cookie| cookie.starts_with("freshcrab_login_csrf=")),
+        "{:?}",
+        response.headers
+    );
+    assert!(
+        set_cookies(&response)
+            .iter()
+            .all(|cookie| !cookie.starts_with("freshcrab_session=")),
+        "malformed login minted a session"
+    );
+}
+
+#[test]
+fn parse_refused_login_target_renders_fresh_form() {
+    let mut server = auth_server();
+    let response = server
+        .login_bad_request(Some("/login?next=%2F"), remote())
+        .expect("login target gets the fresh form");
+    assert_eq!(response.status, 400);
+    assert!(body(&response).contains("could not be read"));
+    assert_eq!(header(&response, "cache-control"), Some("no-store"));
+    assert_eq!(header(&response, "referrer-policy"), Some("no-referrer"));
+    assert!(
+        set_cookies(&response)
+            .iter()
+            .all(|cookie| !cookie.starts_with("freshcrab_session=")),
+        "parse-refused login minted a session"
+    );
+    assert!(
+        set_cookies(&response).iter().any(|cookie| {
+            cookie.starts_with("freshcrab_login_csrf=") && !cookie.contains("Secure")
+        }),
+        "{:?}",
+        response.headers
+    );
+    assert!(
+        server
+            .login_bad_request(Some("/login/basic"), remote())
+            .is_some()
+    );
+    assert!(
+        server
+            .login_bad_request(Some("/api/state"), remote())
+            .is_none()
+    );
+    assert!(server.login_bad_request(None, remote()).is_none());
+}
+
+#[test]
+fn stale_login_csrf_recovers_with_fresh_form_then_signs_in() {
+    // Form issued before a restart: token and cookie agree
+    // with each other but not with this process's secret.
+    let mut before = auth_server();
+    let (stale_csrf, stale_cookie) = login_form(&mut before, remote());
+    let mut server = auth_server();
+    let mut post = request("POST", "/login");
+    post.content_type = Some("application/x-www-form-urlencoded".to_string());
+    post.cookie = Some(stale_cookie);
+    post.body = format!(
+        "username=operator&password={}&csrf_token={stale_csrf}&next=%2F",
+        PASSWORD.replace(' ', "+")
+    )
+    .into_bytes();
+    let response = server.handle(&post, remote());
+    assert_eq!(response.status, 403, "{}", body(&response));
+    let html = body(&response);
+    assert!(html.contains("expired or is invalid"), "{html}");
+    assert!(html.contains("Sign in"), "{html}");
+    // The re-rendered form carries a fresh token+cookie
+    // pair that signs in without another page load.
+    let csrf = html
+        .split("name=\"csrf_token\" value=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("fresh form carries a CSRF token")
+        .to_string();
+    assert_ne!(csrf, stale_csrf);
+    let cookie = set_cookies(&response)
+        .into_iter()
+        .find(|cookie| cookie.starts_with("freshcrab_login_csrf="))
+        .expect("fresh form sets the CSRF cookie")
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let mut retry = request("POST", "/login");
+    retry.content_type = Some("application/x-www-form-urlencoded".to_string());
+    retry.cookie = Some(cookie);
+    retry.body = format!(
+        "username=operator&password={}&csrf_token={csrf}&next=%2F",
+        PASSWORD.replace(' ', "+")
+    )
+    .into_bytes();
+    let response = server.handle(&retry, remote());
+    assert_eq!(response.status, 303, "{}", body(&response));
+    assert!(
+        set_cookies(&response)
+            .iter()
+            .any(|cookie| cookie.starts_with("freshcrab_session=")),
+        "retry minted no session"
+    );
+}
+
+#[test]
+fn stale_logout_csrf_redirects_home_for_fresh_form() {
+    let mut server = auth_server();
+    let session = mint_session(&mut server, remote());
+    let mut post = request("POST", "/logout");
+    post.content_type = Some("application/x-www-form-urlencoded".to_string());
+    post.cookie = Some(session);
+    post.body = b"csrf_token=stale".to_vec();
+    let response = server.handle(&post, remote());
+    // Not a bare forbidden dead end: back to the dashboard,
+    // whose fresh page carries the current CSRF token.
+    assert_eq!(response.status, 303, "{}", body(&response));
+    assert_eq!(header(&response, "location"), Some("/"));
 }
