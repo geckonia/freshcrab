@@ -4452,9 +4452,9 @@ fn payload_from_plan(plan: &UpdatePlan) -> Result<SrPayload, GeectlError> {
 /// `:Update` project is unverified (see `docs/leap-and-cve.md`); the
 /// omit is unreachable via `run_maintenance` today (unknown versions
 /// are refused first) and exists for a future release mapping.
-/// No cleanup opt-in: the
-/// incident source is the maintenance working area, which the
-/// maintainer may reuse for the next incident (geectl's default).
+/// Cleanup is opted in: OBS deletes the branch package (and its
+/// project when it was the last package) when the incident is
+/// accepted, so accepted branches never pile up.
 /// The fix-branch name a git-maintained Leap update files from:
 /// `{package}-{release}` (e.g. `foo-leap-16.0`). A pure function
 /// of the package and target, so the filing step and the live
@@ -4484,7 +4484,8 @@ fn maintenance_incident_payload_from_plan(
         &[instance.target_package.as_str()],
         MAINTENANCE_PROJECT,
         &plan.description,
-    )?;
+    )?
+    .with_cleanup()?;
     if let Some(release_project) = plan.target.update_project() {
         payload = payload.with_release_project(&release_project)?;
     }
@@ -4866,6 +4867,7 @@ mod tests {
         gateway_for_foo, gateway_for_leap_16_foo, gateway_for_leap_foo, leap_15_5_instance,
         leap_15_6_instance,
     };
+    use geectl::obs::SourceUpdate;
 
     fn entry(package: &str) -> QueueEntry {
         QueueEntry::new(
@@ -7120,6 +7122,9 @@ mod tests {
         assert_eq!(payload.source_package(), "foo-renamed");
         assert_eq!(payload.target_package(), "foo-renamed");
         assert_eq!(payload.target_project(), "devel:languages:python");
+        // OBS deletes the branch package (and its project when it
+        // was the last package) when the request is accepted.
+        assert_eq!(payload.source_update(), SourceUpdate::Cleanup);
     }
 
     #[test]
@@ -7602,10 +7607,9 @@ mod tests {
                             payload.target_releaseproject(),
                             Some("openSUSE:Leap:15.6:Update")
                         );
-                        // No cleanup opt-in: the incident source is the
-                        // maintenance working area, which the maintainer
-                        // may reuse (geectl's default).
-                        assert!(payload.source_update().is_none());
+                        // Cleanup opted in: OBS deletes the branch
+                        // package on acceptance.
+                        assert_eq!(payload.source_update(), Some(SourceUpdate::Cleanup));
                         assert!(payload.validate_xml().is_ok());
                         // The filed description is the backport text,
                         // not a version-bump claim.
@@ -8700,6 +8704,7 @@ mod tests {
             payload.source_packages()[0],
             "foo.openSUSE_Leap_16.0_Update"
         );
+        assert_eq!(payload.source_update(), Some(SourceUpdate::Cleanup));
     }
 
     #[test]

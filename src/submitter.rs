@@ -1594,12 +1594,17 @@ fn file_maintenance_obs(
 
 fn build_maintenance_payload(filing: &PendingFiling) -> Result<MaintenanceIncidentPayload, String> {
     let packages: Vec<&str> = filing.source_packages.iter().map(String::as_str).collect();
+    // Cleanup deletes the branch package (and its project when it
+    // was the last package) on acceptance; it applies to home
+    // projects only, so a filing naming a foreign source refuses
+    // here instead of deleting someone else's branch.
     let payload = MaintenanceIncidentPayload::new(
         &filing.source_project,
         &packages,
         MAINTENANCE_PROJECT,
         &filing.description,
     )
+    .and_then(|payload| payload.with_cleanup())
     .map_err(|err| {
         format!(
             "cannot build the maintenance incident payload for {}: {err}",
@@ -4554,7 +4559,7 @@ mod tests {
     use crate::queue::{DedupChecks, HandoffDecision, HandoffKind, HandoffProgress, HandoffRecord};
     use crate::target::Target;
     use crate::worker::{OcrFinding, OcrGrade};
-    use geectl::obs::parse_request;
+    use geectl::obs::{SourceUpdate, parse_request};
 
     fn test_queue() -> Queue {
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -4657,6 +4662,29 @@ mod tests {
             validator_refusal_rule: None,
             validator_refusal_count: 0,
         }
+    }
+
+    #[test]
+    fn filed_payloads_clean_up_branch_on_acceptance() {
+        // OBS deletes the source branch package (and its project
+        // when it was the last package) on acceptance when the
+        // payload carries cleanup; both filing kinds must carry it.
+        let submit = build_submit_payload(&submit_filing("tree".to_string())).unwrap();
+        assert_eq!(submit.source_update(), SourceUpdate::Cleanup);
+        let incident =
+            build_maintenance_payload(&maintenance_obs_filing("tree".to_string())).unwrap();
+        assert_eq!(incident.source_update(), Some(SourceUpdate::Cleanup));
+    }
+
+    #[test]
+    fn maintenance_cleanup_refuses_foreign_source() {
+        // Cleanup deletes the source on acceptance and applies to
+        // home projects only: a filing naming a foreign source
+        // refuses instead of deleting someone else's branch.
+        let mut filing = maintenance_obs_filing("tree".to_string());
+        filing.source_project = "devel:languages:python".to_string();
+        let err = build_maintenance_payload(&filing).unwrap_err();
+        assert!(err.contains("cleanup"), "{err}");
     }
 
     fn maintenance_gitea_filing(tree: String) -> PendingFiling {
