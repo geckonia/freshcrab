@@ -241,10 +241,19 @@ change, not in the gates:
   update project when known (`15.6` → `openSUSE:Leap:15.6:Update`)
   and otherwise omitted (geectl documents the server stores a
   filing-time-resolved value when none is filed; what it resolves
-  from is unverified). Cleanup is opted in: OBS deletes the branch
-  package (and its project when it was the last package) when the
-  incident is accepted; cleanup applies to home sources only, so a
-  filing naming a foreign source refuses. For
+  from is unverified). Cleanup is opted in explicitly at every
+  payload builder: OBS deletes the branch package (and its project
+  when it was the last package) when the request is accepted;
+  cleanup applies to home branch sources only, so a filing naming
+  a devel or shared source refuses, and a direct submit filing
+  naming another user's home branch refuses as a wrong source
+  (its source is the per-submission branch under the acting home
+  project; the maintenance branch is the server-derived instance
+  target and may be another maintainer's home branch). The
+  maintenance release project derives from the entry target's
+  route only: a filing naming a different release project, or a
+  kind that does not match the entry route, escalates instead of
+  judging against the named baseline. For
   a git-maintained release (16.0/16.1, no `:Update` project) it
   files a Gitea pull request instead: the pool repo
   (`pool/<package>`) and codestream branch (e.g. `slfo-1.2` for

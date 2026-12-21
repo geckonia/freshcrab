@@ -3178,7 +3178,8 @@ impl<'a> Worker<'a> {
         // a planned outcome with a clear note (the plan is still
         // logged); in live mode it is an escalation (filing needs a
         // source project).
-        let payload = match payload_from_plan(&plan) {
+        let own_home = own_home_project(&self.home_project, None);
+        let payload = match payload_from_plan(&plan, own_home.as_deref()) {
             Ok(payload) => Some(payload),
             Err(e) => {
                 if self.dry_run.live() {
@@ -4392,6 +4393,63 @@ fn branch_subproject_fallback_suffix(entry: &QueueEntry) -> String {
     digest[..4].iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// The acting user's own home project (`home:<user>`): config
+/// `home_project` first, else the acting login — the same base
+/// `resolve_branch_project` branches under. `None` when neither
+/// is known (a credential with no username and no configured
+/// home project): the cleanup check then judges the source shape
+/// only, and the live filing path fails closed without a
+/// username before anything files.
+pub(crate) fn own_home_project(config_home: &str, acting_login: Option<&str>) -> Option<String> {
+    let config_home = config_home.trim();
+    if !config_home.is_empty() {
+        return Some(config_home.to_string());
+    }
+    acting_login
+        .map(str::trim)
+        .filter(|login| !login.is_empty())
+        .map(|login| format!("home:{login}"))
+}
+
+/// Why a cleanup-carrying payload must refuse `source_project`,
+/// or `None` when cleanup may delete it on acceptance. Cleanup
+/// is explicit at every builder — never the payload default
+/// alone: cleanup sources are home branches
+/// (`home:<user>:branches:<segment>`), so a devel project or a
+/// shared top-level home project is a wrong source and refuses
+/// (escalates) instead of filing with cleanup that deletes it,
+/// or silently without cleanup, which would mask the wrong
+/// source. Callers whose source is the per-submission branch
+/// under the acting user's own home project (the direct submit
+/// builders) pass `own_home`, and another user's home branch
+/// refuses the same way; the maintenance builders pass `None`
+/// because their branch is the server-derived instance target
+/// and may be another maintainer's home branch. When the own
+/// home project is unknown only the branch shape can judge
+/// (see [`own_home_project`]).
+pub(crate) fn cleanup_source_refusal(
+    source_project: &str,
+    own_home: Option<&str>,
+) -> Option<String> {
+    let branch = source_project
+        .strip_prefix("home:")
+        .and_then(|rest| rest.split_once(":branches:"))
+        .filter(|(user, segment)| !user.is_empty() && !user.contains(':') && !segment.is_empty());
+    if branch.is_none() {
+        return Some(format!(
+            "refusing cleanup from {source_project}: cleanup deletes the source package on acceptance and applies only to a home branch (home:<user>:branches:<segment>); a foreign or shared source is a wrong source, not a no-cleanup filing"
+        ));
+    }
+    if let Some(own_home) = own_home
+        && !source_project.starts_with(&format!("{own_home}:branches:"))
+    {
+        return Some(format!(
+            "refusing cleanup from {source_project}: cleanup deletes the source package on acceptance and the source is not a branch under the acting home project {own_home}; a foreign source is a wrong source, not a no-cleanup filing"
+        ));
+    }
+    None
+}
+
 /// Build a geectl SR payload from an update plan (Factory only).
 /// The plan must carry a devel project and the branch project must
 /// be resolved (see `UpdatePlan::branch_project`); an unresolved
@@ -4401,7 +4459,7 @@ fn branch_subproject_fallback_suffix(entry: &QueueEntry) -> String {
 /// `maintenance_incident_payload_from_plan`). The plan already carries
 /// geectl's `CveId` (validated by `build_plan`), and the payload enforces the
 /// changelog-CVE rule and the never-Factory target rule itself.
-fn payload_from_plan(plan: &UpdatePlan) -> Result<SrPayload, GeectlError> {
+fn payload_from_plan(plan: &UpdatePlan, own_home: Option<&str>) -> Result<SrPayload, GeectlError> {
     let source_project = plan.branch_project.clone().ok_or_else(|| {
         GeectlError::new(
             ErrorKind::InvalidInput,
@@ -4421,6 +4479,14 @@ fn payload_from_plan(plan: &UpdatePlan) -> Result<SrPayload, GeectlError> {
              (a Leap plan carries a maintenance incident payload, not an SR payload)",
         )
     })?;
+    // Cleanup is opted into explicitly, never inherited from
+    // the payload default alone: the source is the
+    // per-submission branch under the acting home project, and
+    // a foreign source refuses here instead of filing a
+    // request whose acceptance deletes it.
+    if let Some(refusal) = cleanup_source_refusal(&source_project, own_home) {
+        return Err(GeectlError::new(ErrorKind::InvalidInput, refusal));
+    }
     // The SR files the devel package under its own name: a renamed
     // devel package's branch and devel entry both carry the devel
     // name, not the Factory name.
@@ -4428,7 +4494,7 @@ fn payload_from_plan(plan: &UpdatePlan) -> Result<SrPayload, GeectlError> {
         .devel_package
         .as_deref()
         .unwrap_or(plan.package.as_str());
-    SrPayload::new(
+    let payload = SrPayload::new(
         &source_project,
         devel_package,
         &devel_project,
@@ -4436,7 +4502,9 @@ fn payload_from_plan(plan: &UpdatePlan) -> Result<SrPayload, GeectlError> {
         &plan.description,
         &plan.changes_entry,
         &plan.cves,
-    )
+    )?;
+    payload.check_cleanup_scope()?;
+    Ok(payload)
 }
 
 /// Build a geectl maintenance-incident payload from a Leap plan and
@@ -4479,6 +4547,15 @@ fn maintenance_incident_payload_from_plan(
              Basic username credentials, or configure an SSH key for Signature credentials)",
         )
     })?;
+    // Cleanup is opted into explicitly below; a source that is
+    // not a home branch refuses first, so acceptance never
+    // deletes a devel or shared source. The maintenance branch
+    // is the server-derived instance target and may be another
+    // maintainer's home branch, so no own-home check applies
+    // here, unlike the direct submit source.
+    if let Some(refusal) = cleanup_source_refusal(&source_project, None) {
+        return Err(GeectlError::new(ErrorKind::InvalidInput, refusal));
+    }
     let mut payload = MaintenanceIncidentPayload::new(
         &source_project,
         &[instance.target_package.as_str()],
@@ -7115,16 +7192,41 @@ mod tests {
                 &entry("foo"),
                 Some("devel:languages:python"),
                 Some("foo-renamed"),
-                Some("home:scarabeus_iv".to_string()),
+                Some("home:scarabeus_iv:branches:foo-2.0".to_string()),
             )
             .unwrap();
-        let payload = payload_from_plan(&plan).expect("payload builds");
+        let payload = payload_from_plan(&plan, Some("home:scarabeus_iv")).expect("payload builds");
         assert_eq!(payload.source_package(), "foo-renamed");
         assert_eq!(payload.target_package(), "foo-renamed");
         assert_eq!(payload.target_project(), "devel:languages:python");
         // OBS deletes the branch package (and its project when it
         // was the last package) when the request is accepted.
         assert_eq!(payload.source_update(), SourceUpdate::Cleanup);
+    }
+
+    #[test]
+    fn payload_from_plan_refuses_foreign_cleanup_source() {
+        // The SR payload carries cleanup by default, deleting the
+        // source on acceptance: a plan whose branch project is a
+        // devel project or another user's home branch refuses
+        // instead of filing a request whose acceptance deletes
+        // that source.
+        let dry = DryRun::new(true);
+        let gateway = FakeObsGateway::new();
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        for source in ["devel:languages:python", "home:someoneelse:branches:foo"] {
+            let plan = worker
+                .build_plan(
+                    &entry("foo"),
+                    Some("devel:languages:python"),
+                    None,
+                    Some(source.to_string()),
+                )
+                .unwrap();
+            let err = payload_from_plan(&plan, Some("home:scarabeus_iv")).unwrap_err();
+            assert!(format!("{err}").contains("cleanup"), "{source}: {err}");
+        }
     }
 
     #[test]
@@ -7417,7 +7519,7 @@ mod tests {
         let plan = worker
             .build_plan(&entry("foo"), Some("devel:languages:python"), None, None)
             .unwrap();
-        let err = payload_from_plan(&plan).unwrap_err();
+        let err = payload_from_plan(&plan, Some("home:scarabeus_iv")).unwrap_err();
         assert!(
             format!("{err}").contains("branch project is unresolved"),
             "{err}"
