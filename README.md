@@ -240,7 +240,7 @@ image provides:
 - `ocr` — the review grader (open-code-review).
 - opensuse-packaging-skill docs — at
   `/usr/share/doc/freshcrab/opensuse-packaging-skill/` (fetched at
-  build time from tag v4.7.1 of openSUSE/openSUSE-packaging-skill,
+  build time from tag v4.10.2 of openSUSE/openSUSE-packaging-skill,
   not in the repo; see `docs/runbook.md`).
 
 The agent runtime is deployment configuration and is not shipped

@@ -111,9 +111,9 @@ RUN python3 -m venv --system-site-packages /opt/spec-cleaner && \
 # carries just the skill docs.
 FROM registry.opensuse.org/opensuse/tumbleweed:latest AS skill
 
-ARG PACKAGING_SKILL_TAG=v4.7.1
+ARG PACKAGING_SKILL_TAG=v4.10.2
 # The commit the tag points to, pinned alongside it and verified below.
-ARG PACKAGING_SKILL_SHA=4f06b530651d0059a26a8b742a7e542c25f84977
+ARG PACKAGING_SKILL_SHA=97f1a30ffec38a55118a64c2214872fda282916c
 
 RUN zypper --non-interactive refresh && \
     zypper --non-interactive install --no-recommends git \
