@@ -2288,7 +2288,16 @@ pub struct FakeObsGateway {
     pub maintainership: Result<Maintainership, GeectlError>,
     pub workflow_reviewers: Result<Vec<String>, GeectlError>,
     pub show_request: Result<Request, GeectlError>,
+    /// Requests by id, checked before the canned `show_request`
+    /// answer: tests that need distinct requests per id (an exact
+    /// open SR next to a foreign one) pin them here instead of
+    /// the single canned value. An id missing from the map falls
+    /// through to the canned answer.
+    pub show_request_by_id: BTreeMap<String, Result<Request, GeectlError>>,
     pub open_requests_for_package: Result<Vec<String>, GeectlError>,
+    /// (project, package) pairs `open_requests_for_package` was
+    /// called for, in call order.
+    pub open_requests_calls: std::cell::RefCell<Vec<(String, String)>>,
     pub search_requests: Result<Vec<Request>, GeectlError>,
     pub factory_packages_for_devel: Result<Vec<String>, GeectlError>,
     pub factory_packages_for_devel_calls: std::cell::Cell<usize>,
@@ -2297,6 +2306,11 @@ pub struct FakeObsGateway {
     /// set it reads the decline as unfixed, like production
     /// before the carries check existed.
     pub source_revision_carries_current: Result<bool, GeectlError>,
+    /// (project, package, revision) triples
+    /// `source_revision_carries_current` was called for, in call
+    /// order (test pin: the adoption carries read names the
+    /// filing source and the request's pinned revision).
+    pub source_revision_carries_calls: std::cell::RefCell<Vec<(String, String, Option<String>)>>,
     /// The canned package log, newest first. Defaults to empty:
     /// a test that does not set it reads no first revision.
     pub package_log: Result<Vec<geectl::obs::HistoryEntry>, GeectlError>,
@@ -2464,11 +2478,14 @@ impl FakeObsGateway {
             maintainership: Err(crate::obs_gateway::missing_gitea_arm()),
             workflow_reviewers: Ok(Vec::new()),
             show_request: Err(GeectlError::new(ErrorKind::NotFound, "no request canned")),
+            show_request_by_id: BTreeMap::new(),
             open_requests_for_package: Ok(Vec::new()),
+            open_requests_calls: std::cell::RefCell::new(Vec::new()),
             search_requests: Ok(Vec::new()),
             factory_packages_for_devel: Ok(Vec::new()),
             factory_packages_for_devel_calls: Default::default(),
             source_revision_carries_current: Ok(true),
+            source_revision_carries_calls: std::cell::RefCell::new(Vec::new()),
             package_log: Ok(Vec::new()),
             package_log_calls: std::cell::RefCell::new(Vec::new()),
             source_file: Err(GeectlError::new(ErrorKind::NotFound, "no file canned")),
@@ -2897,15 +2914,21 @@ impl ObsGateway for FakeObsGateway {
         self.workflow_reviewers.clone()
     }
 
-    fn show_request(&self, _id: &str) -> Result<Request, GeectlError> {
-        self.show_request.clone()
+    fn show_request(&self, id: &str) -> Result<Request, GeectlError> {
+        match self.show_request_by_id.get(id) {
+            Some(canned) => canned.clone(),
+            None => self.show_request.clone(),
+        }
     }
 
     fn open_requests_for_package(
         &self,
-        _project: &str,
-        _package: &str,
+        project: &str,
+        package: &str,
     ) -> Result<Vec<String>, GeectlError> {
+        self.open_requests_calls
+            .borrow_mut()
+            .push((project.to_string(), package.to_string()));
         self.open_requests_for_package.clone()
     }
 
@@ -3088,10 +3111,15 @@ impl ObsGateway for FakeObsGateway {
 
     fn source_revision_carries_current(
         &self,
-        _project: &str,
-        _package: &str,
-        _rev: Option<&str>,
+        project: &str,
+        package: &str,
+        rev: Option<&str>,
     ) -> Result<bool, GeectlError> {
+        self.source_revision_carries_calls.borrow_mut().push((
+            project.to_string(),
+            package.to_string(),
+            rev.map(str::to_string),
+        ));
         self.source_revision_carries_current.clone()
     }
 
