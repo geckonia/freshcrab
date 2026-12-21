@@ -168,14 +168,22 @@ set `FRESHCRAB_UI_PASSWORD_HASH` (or
 `FRESHCRAB_UI_PASSWORD_HASH_FILE`, a file whose trimmed
 contents are the hash) in the UI environment;
 `FRESHCRAB_UI_USER` overrides the default username
-`freshcrab`. The browser signs in at `/login` (form, or the
+`freshcrab`. A loopback caller needs no password even when
+one is configured: a loopback peer, or an operator-listed
+loopback-publish source peer (`FRESHCRAB_UI_LOOPBACK_PEERS`,
+comma-separated IP literals — the bridge hairpin address a
+host-loopback published port arrives from), with a local
+`Host` and no forwarded headers. Forwarded headers never
+create the bypass; a reverse proxy always faces the
+password. Loopback mutations still require the CSRF token
+the page carries. Every other peer signs in at `/login` (form, or the
 browser Basic prompt via `/login/basic`, exchanged by POST)
 for a session cookie (HttpOnly, SameSite=Strict, 12 hours;
 `Secure` when the request carries `X-Forwarded-Proto:
 https`); per-request Basic also works for scripts. The
 browser `Origin` scheme is pinned to that header's first
 value — absent pins plain `http`, the direct listener's
-scheme, and a malformed value refuses every `Origin` — so
+scheme, and a malformed value refuses every non-null `Origin` — so
 the other scheme for the same authority (a plain-HTTP page
 on the dashboard host riding a TLS deployment, or an
 `https` claim no proxy attested) refuses at the parser on
@@ -202,12 +210,18 @@ from every peer until the global lock expires — live
 sessions keep working, and a successful sign-in clears
 only that peer's bucket, never the global one. Credential
 failures, lockouts, login successes and logouts audit-log
-the peer and outcome, never the username or password. With a
-password configured every route but the
-sign-in routes themselves (`/login`, `/login/basic`, and
-the no-op unauthenticated `POST /logout`) requires sign-in
-from any peer, loopback included, so a same-host
-reverse proxy cannot bypass it — terminate TLS in that
+the peer and outcome, never the username or password;
+audit lines an unauthenticated caller can trigger are
+rate-bounded (60 a minute, then a suppressed count). With a
+password configured a loopback caller (loopback or
+attested loopback-publish peer, local `Host`, no forwarded
+headers) needs no sign-in; every other peer signs in, so a
+same-host reverse proxy — forwarded headers, public Host —
+cannot bypass it. A headerless same-host proxy is
+indistinguishable from a local client: it must set
+forwarded headers, or disable the attestation
+(`FRESHCRAB_UI_LOOPBACK_PEERS=` empty in compose, and
+bind the UI away from loopback peers). Terminate TLS in that
 proxy and have it set (overwrite) `X-Forwarded-Proto: https`,
 or the password and session cookie cross the network in
 clear and browser `Origin`s refuse against the plain-`http`
@@ -238,10 +252,10 @@ token: set `FRESHCRAB_API_TOKEN` (32-512 ASCII printable
 characters, no whitespace) or `FRESHCRAB_API_TOKEN_FILE` (a
 file whose trimmed contents are the token) in BOTH the
 daemon and the UI environment. The UI holds it server-side
-and forwards it only on signed-in priority/decide/
-review-decide mutations; it is never sent to the browser,
+and forwards it only on authorized priority/decide/
+review-decide mutations and loopback-only attestation; it is never sent to the browser,
 and a browser-presented bearer token is refused on
-guarded routes (ignored only beside a live session
+guarded routes (ignored only beside a live session or the loopback caller
 there, which already authorizes the request), and
 never forwarded. A token
 set in the UI but not the daemon (or an older daemon
@@ -249,8 +263,10 @@ that does not advertise token validation)
 fails mutations closed at the UI edge. Without a token that
 deployment's mutations answer 403 unless the daemon sees
 the UI as a loopback peer. `POST /api/update-check`,
-worker-control cancel/retry and scope stay loopback-peer-
-only at both hops, signed in or not. Daemon down, the UI
+worker-control cancel/retry and scope stay loopback-
+caller-only, signed in or not: the UI attests its validated
+loopback caller to the daemon with the server-side token
+plus the route protocol header. Daemon down, the UI
 serves its last snapshot under a stale banner (or a 503
 unreachable page when it never fetched one) and proxied
 `/api/*` answers 503 JSON. `ui_bind`/`ui_port` in an
@@ -264,13 +280,14 @@ The dashboard is a read-first view of the queue
 (docs/architecture.md); the writes it offers are the priority
 override, [updater scope](#change-updater-scope) and human decisions (`POST /api/decide` and `POST
 /api/review-decide`, the same decisions as the `freshcrab decide`
-CLI), authorized by dashboard sign-in when a password is
-configured, loopback included, or by a loopback peer when
-none is (the daemon token itself stays server-side);
-updater scope stays loopback-peer-only at both hops. The
+CLI), authorized by a loopback caller without a password, or
+by dashboard sign-in from any other peer when a password
+is configured (the daemon token itself stays server-side);
+updater scope stays loopback-only, attested to the daemon
+by the UI on bridge deployments. The
 item page carries the priority form for updater entries and
 review records alike, posting to `POST /api/priority` with
-the session CSRF header like the decision forms. In dry-run
+the session or loopback CSRF header (Basic needs none) like the decision forms. In dry-run
 the decisions validate and report would-do instead of
 writing. Escalated items carry an interactive-review form
 on their item page — the escalation reason and time, the
@@ -598,7 +615,7 @@ curl -i -H 'Freshcrab-Update-Check: v1' \
   http://127.0.0.1:8081/api/update-check
 ```
 
-Direct requests require a loopback connection, `application/json`, and exactly
+Direct requests require a loopback connection or token-plus-protocol attestation, `application/json`, and exactly
 one `Freshcrab-Update-Check: v1` header. The dashboard supplies this header
 after validating the caller. Upgrade both components before using the form.
 
@@ -1246,7 +1263,7 @@ path refuses the queue’s charge receipts instead of reusing them.
 ## Cancel a worker or retry a cancelled update
 
 Open the package in `freshcrab-ui` and check the instance and run ID.
-Both the UI and daemon API require loopback peers for mutations.
+Loopback-only mutations require the attested loopback caller.
 Choose **Cancel Worker** and confirm. Refresh the item after the next live
 cycle. **Requested** means the daemon saved the request, not that the
 worker stopped. **Uncertain** keeps the assignment and spawn for another
@@ -1429,9 +1446,18 @@ cannot judge maintainership for an unknown caller.
 ## Change updater scope
 
 Open **Updater Scope** (`/scope`) in `freshcrab-ui`. Reading scope, previewing
-and applying changes require loopback connections at both the UI and daemon,
-and a local `Host` (`localhost`, `127.0.0.1` or `[::1]`, with optional port):
-a DNS-rebound site reaching loopback under its own name is refused. Reaching the UI through a published container port or a LAN address is a non-loopback peer and is refused 403 with that explanation in the response; use host networking or an SSH tunnel to the loopback bind. The same loopback-only rule and message cover update-check and worker cancel/retry.
+and applying changes require a loopback caller at the UI — a loopback peer,
+or the attested loopback-publish source of a host-loopback published
+container port (`FRESHCRAB_UI_LOOPBACK_PEERS`, or the
+compose UI's `--discover-loopback-peers` default-route
+discovery) — with a local `Host` (`localhost`, `127.0.0.1`
+or `[::1]`, with optional port) and no forwarded headers: a DNS-rebound
+site reaching loopback under its own name is refused, and a reverse
+proxy's forwarded headers void the attestation, so signed-in remote
+peers are refused 403 with that explanation in the response. The UI
+attests its validated loopback caller to the daemon server-side, so the
+bridge deployment needs no host networking. The same loopback-only rule
+and message cover update-check and worker cancel/retry.
 **Apply Change writes the config file even in dry-run mode.** Use **Preview
 Change** to inspect the impact without writing. For example, choose
 **Add Exclusion**, enter `vim`, and select **Preview Change**. Check the

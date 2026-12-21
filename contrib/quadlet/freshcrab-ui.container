@@ -31,10 +31,11 @@ Pull=never
 # API at its loopback address, which is what lets mutations
 # pass the loopback-only rule at both hops. Binding off-loopback
 # (--bind 0.0.0.0) without a UI password refuses to start; with
-# one, sign-in is required from every peer, and plain HTTP
-# exposes the password and session — terminate TLS in a
-# reverse proxy. Scope, update-check and worker control stay
-# loopback-peer-only even signed in.
+# one, sign-in is required from every non-loopback peer
+# (loopback stays passwordless; forwarded headers void
+# that), and plain HTTP exposes the password and session —
+# terminate TLS in a reverse proxy. Scope, update-check
+# and worker control stay loopback-only even signed in.
 Network=host
 Entrypoint=/usr/local/bin/freshcrab-ui
 Exec=--bind 127.0.0.1 --port 8080 --daemon-url http://127.0.0.1:8081

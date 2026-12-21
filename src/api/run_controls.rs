@@ -49,6 +49,7 @@ pub(super) fn enabled(
         && panel.config_warning.is_none()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn handle(
     request: &HttpRequest,
     action: RunAction,
@@ -57,8 +58,9 @@ pub(super) fn handle(
     enabled: bool,
     config: &Config,
     remote: Option<SocketAddr>,
+    mutation_token: Option<&str>,
 ) -> Response {
-    let body = validate(request, remote);
+    let body = validate(request, remote, mutation_token);
     let (response, identity) = match body {
         Err(response) => (response, String::new()),
         Ok(body) => {
@@ -76,24 +78,41 @@ pub(super) fn handle(
         }
     };
     eprintln!(
-        "freshcrab-api: {action:?}{identity} peer={remote:?} status={}",
+        "freshcrab-api: {} {action:?}{identity} peer={remote:?} status={}",
+        sanitize_for_log(&request.path),
         response.status
     );
     response
 }
 
-fn validate(request: &HttpRequest, remote: Option<SocketAddr>) -> Result<RunRequest, Response> {
-    // Worker-control is loopback-only: no bearer token opens
-    // it, and a presented header fails closed rather than
-    // being laundered by a loopback proxy hop. Topology and
-    // credential refusals outrank the method advice, as on
-    // the scope and update-check routes.
-    if let Some(refusal) = Response::loopback_only_refusal(remote, request.authorization.as_deref())
-    {
+fn validate(
+    request: &HttpRequest,
+    remote: Option<SocketAddr>,
+    mutation_token: Option<&str>,
+) -> Result<RunRequest, Response> {
+    // Worker-control is loopback-only: a loopback peer with
+    // no credential, or the UI attesting its validated
+    // loopback caller with the server-side token plus the
+    // protocol header, exactly like scope and update-check.
+    // Topology and credential refusals outrank the method
+    // advice.
+    if let Some(refusal) = loopback_only_attestation_refusal(
+        remote,
+        request.authorization.as_deref(),
+        mutation_token,
+        request.worker_protocol,
+        WORKER_CONTROL_PROTOCOL_MESSAGE,
+    ) {
         return Err(refusal);
     }
     if request.method != "POST" {
         return Err(Response::method_not_allowed_post(true));
+    }
+    if !request.worker_protocol {
+        return Err(Response::forbidden_message(
+            true,
+            WORKER_CONTROL_PROTOCOL_MESSAGE,
+        ));
     }
     if !is_json_content_type(request.content_type.as_deref()) {
         return Err(Response::unsupported_media_type(true));
@@ -155,5 +174,51 @@ fn apply(
             );
             Response::internal_error(true)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(authorization: Option<&str>) -> HttpRequest {
+        HttpRequest {
+            update_check_v1: false,
+            worker_protocol: true,
+            authorization: authorization.map(str::to_string),
+            cookie: None,
+            csrf_token: None,
+            forwarded_proto: None,
+            path: CANCEL.into(),
+            method: "POST".into(),
+            query: vec![],
+            content_type: Some("application/json".into()),
+            body: br#"{"instance":"obs","package":"foo","expected_run_id":"run-1","expected_generation":1}"#
+                .to_vec(),
+            loopback_trusted: false,
+            origin_null: false,
+        }
+    }
+
+    #[test]
+    fn worker_control_attested_ui_token_opens_remote_peer() {
+        let remote: SocketAddr = "10.89.0.5:1234".parse().unwrap();
+        let token = "test-token-0123456789abcdef0123456789";
+        assert!(
+            validate(
+                &request(Some(&format!("Bearer {token}"))),
+                Some(remote),
+                Some(token)
+            )
+            .is_ok()
+        );
+        for authorization in [Some("Bearer wrong-token-0123456789abcdef"), None] {
+            let refusal = validate(&request(authorization), Some(remote), Some(token))
+                .expect_err("unattested remote peer refuses");
+            assert_eq!(refusal.status, 403, "{authorization:?}");
+        }
+        // Loopback peer with no credential still passes.
+        let loopback: SocketAddr = "127.0.0.1:1234".parse().unwrap();
+        assert!(validate(&request(None), Some(loopback), Some(token)).is_ok());
     }
 }

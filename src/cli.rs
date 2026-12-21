@@ -427,8 +427,16 @@ pub struct UiArgs {
     /// Read a password from stdin and print its argon2id hash
     /// for FRESHCRAB_UI_PASSWORD_HASH, then exit. Pipe the
     /// password in; it is never taken from the command line.
-    #[arg(long, conflicts_with_all = ["daemon_url", "bind", "port"])]
+    #[arg(long, conflicts_with_all = ["daemon_url", "bind", "port", "discover_loopback_peers"])]
     pub hash_password: bool,
+    /// Discover the loopback-publish hairpin peers (default
+    /// gateway and own address on that route) and attest
+    /// them passwordless, for a container whose published
+    /// port is host-loopback only. An operator-set
+    /// FRESHCRAB_UI_LOOPBACK_PEERS, empty included, wins
+    /// over discovery.
+    #[arg(long)]
+    pub discover_loopback_peers: bool,
 }
 
 /// The `freshcrab-ui` clap command, for the asset generator.
@@ -468,6 +476,7 @@ mod tests {
         assert_eq!(args.bind, "127.0.0.1");
         assert_eq!(args.port, 8080);
         assert!(!args.hash_password);
+        assert!(!args.discover_loopback_peers);
         let args = UiArgs::try_parse_from(["freshcrab-ui", "--hash-password"]).unwrap();
         assert!(args.hash_password);
         // Hashing is a standalone mode: serving flags conflict

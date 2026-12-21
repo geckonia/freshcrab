@@ -26,6 +26,7 @@ impl Fixture {
     fn call(&self, action: &str, body: Value, status: u16) -> Value {
         let request = HttpRequest {
             update_check_v1: false,
+            worker_protocol: false,
             authorization: None,
             cookie: None,
             csrf_token: None,
@@ -35,6 +36,8 @@ impl Fixture {
             query: vec![],
             content_type: Some("application/json".into()),
             body: serde_json::to_vec(&body).unwrap(),
+            loopback_trusted: false,
+            origin_null: false,
         };
         let mut replaced = false;
         let response = handle(
@@ -44,6 +47,7 @@ impl Fixture {
             Some("127.0.0.1:1234".parse().unwrap()),
             &mut replaced,
             true,
+            None,
         );
         assert_eq!(response.status, status, "{}", response.body);
         assert_eq!(replaced, action == "/apply" && status == 200);
@@ -593,6 +597,7 @@ fn scope_bodies_reject_unknown_and_duplicate_fields() {
     let raw = |action: &str, body: String| {
         let request = HttpRequest {
             update_check_v1: false,
+            worker_protocol: false,
             authorization: None,
             cookie: None,
             csrf_token: None,
@@ -602,6 +607,8 @@ fn scope_bodies_reject_unknown_and_duplicate_fields() {
             query: vec![],
             content_type: Some("application/json".into()),
             body: body.into_bytes(),
+            loopback_trusted: false,
+            origin_null: false,
         };
         let mut replaced = false;
         let response = handle(
@@ -611,6 +618,7 @@ fn scope_bodies_reject_unknown_and_duplicate_fields() {
             Some("127.0.0.1:1234".parse().unwrap()),
             &mut replaced,
             true,
+            None,
         );
         assert!(!replaced);
         response.status
@@ -1404,6 +1412,7 @@ fn graduation_without_a_filing_invalidates_forward_confirmation() {
             "api" => {
                 let request = HttpRequest {
                     update_check_v1: false,
+                    worker_protocol: false,
                     authorization: None,
                     cookie: None,
                     csrf_token: None,
@@ -1411,6 +1420,8 @@ fn graduation_without_a_filing_invalidates_forward_confirmation() {
                     method: "POST".into(), path: "/api/decide".into(), query: vec![],
                     content_type: Some("application/json".into()),
                     body: serde_json::to_vec(&json!({"package":"alias", "fingerprint":key, "decision":"approve", "decided_by":"secret-reviewer"})).unwrap(),
+                    loopback_trusted: false,
+            origin_null: false,
                 };
                 let response = handle_decide(
                     &request,
@@ -1556,6 +1567,7 @@ fn large_scope_preview_shares_forward_candidates() {
     });
     let request = HttpRequest {
         update_check_v1: false,
+        worker_protocol: false,
         authorization: None,
         cookie: None,
         csrf_token: None,
@@ -1565,6 +1577,8 @@ fn large_scope_preview_shares_forward_candidates() {
         query: vec![],
         content_type: Some("application/json".into()),
         body: serde_json::to_vec(&proposal).unwrap(),
+        loopback_trusted: false,
+        origin_null: false,
     };
     let start = Instant::now();
     let response = handle(
@@ -1574,6 +1588,7 @@ fn large_scope_preview_shares_forward_candidates() {
         Some("127.0.0.1:1234".parse().unwrap()),
         &mut false,
         true,
+        None,
     );
     assert_eq!(response.status, 200);
     eprintln!("{} bytes in {:?}", response.body.len(), start.elapsed());
@@ -1684,7 +1699,7 @@ fn scope_get_requires_a_loopback_peer() {
     let f = Fixture::new("packages:\n  - foo\n");
     let request = parse_request(b"GET /api/scope HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
     for peer in [None, Some("192.0.2.1:1234".parse().unwrap())] {
-        let response = handle(&request, &f.path, &f.queue, peer, &mut false, false);
+        let response = handle(&request, &f.path, &f.queue, peer, &mut false, false, None);
         assert_eq!(response.status, 403);
         assert!(!response.body.contains("foo"));
     }
@@ -1692,7 +1707,7 @@ fn scope_get_requires_a_loopback_peer() {
 }
 
 #[test]
-fn scope_bearer_token_does_not_open_scope() {
+fn scope_browser_bearer_token_does_not_open_scope() {
     // Scope is loopback-only: a presented bearer token is
     // refused even on a loopback peer, never laundered by the
     // UI proxy hop, and never opens scope to a remote peer.
@@ -1706,7 +1721,7 @@ fn scope_bearer_token_does_not_open_scope() {
     ] {
         for action in ["", "/preview", "/apply"] {
             request.path = format!("/api/scope{action}");
-            let response = handle(&request, &f.path, &f.queue, peer, &mut false, false);
+            let response = handle(&request, &f.path, &f.queue, peer, &mut false, false, None);
             assert_eq!(response.status, 403, "{action} {peer:?}");
             assert!(!response.body.contains("foo"));
         }
@@ -1725,14 +1740,23 @@ fn scope_protocol_refusal_yields_to_topology_and_credential() {
     let remote = Some("192.0.2.1:1234".parse().unwrap());
     for action in ["", "/preview", "/apply"] {
         for (peer, authorization, named) in [
-            (remote, None, "host networking"),
-            (None, None, "host networking"),
-            (loopback, Some("Bearer x"), "does not accept a credential"),
-            (remote, Some("Bearer x"), "does not accept a credential"),
+            (remote, None, "host-loopback published container port"),
+            (None, None, "host-loopback published container port"),
+            (
+                loopback,
+                Some("Bearer x"),
+                "does not accept a browser credential",
+            ),
+            (
+                remote,
+                Some("Bearer x"),
+                "does not accept a browser credential",
+            ),
             (loopback, None, "protocol header"),
         ] {
             let request = HttpRequest {
                 update_check_v1: false,
+                worker_protocol: false,
                 authorization: authorization.map(str::to_string),
                 path: format!("/api/scope{action}"),
                 method: "POST".into(),
@@ -1742,8 +1766,10 @@ fn scope_protocol_refusal_yields_to_topology_and_credential() {
                 cookie: None,
                 csrf_token: None,
                 forwarded_proto: None,
+                loopback_trusted: false,
+                origin_null: false,
             };
-            let response = handle(&request, &f.path, &f.queue, peer, &mut false, false);
+            let response = handle(&request, &f.path, &f.queue, peer, &mut false, false, None);
             assert_eq!(response.status, 403, "{action} {peer:?} {authorization:?}");
             assert!(
                 response.body.contains(named),
@@ -1796,24 +1822,60 @@ fn strict_browser_posts_only() {
     let remote = Some("127.0.0.1:1234".parse().unwrap());
     let mut replaced = false;
     assert_eq!(
-        handle(&request, &f.path, &f.queue, None, &mut replaced, false).status,
+        handle(
+            &request,
+            &f.path,
+            &f.queue,
+            None,
+            &mut replaced,
+            false,
+            None
+        )
+        .status,
         403
     );
     let peer = Some("192.0.2.1:1234".parse().unwrap());
     for action in ["", "/preview", "/apply"] {
         request.path = format!("/api/scope{action}");
         assert_eq!(
-            handle(&request, &f.path, &f.queue, peer, &mut replaced, false).status,
+            handle(
+                &request,
+                &f.path,
+                &f.queue,
+                peer,
+                &mut replaced,
+                false,
+                None
+            )
+            .status,
             403
         );
     }
     assert_eq!(
-        handle(&request, &f.path, &f.queue, remote, &mut replaced, true).status,
+        handle(
+            &request,
+            &f.path,
+            &f.queue,
+            remote,
+            &mut replaced,
+            true,
+            None
+        )
+        .status,
         415
     );
     request.method = "GET".into();
     assert_eq!(
-        handle(&request, &f.path, &f.queue, remote, &mut replaced, false).status,
+        handle(
+            &request,
+            &f.path,
+            &f.queue,
+            remote,
+            &mut replaced,
+            false,
+            None
+        )
+        .status,
         405
     );
     assert!(!replaced);
@@ -2228,6 +2290,7 @@ fn scope_read_refuses_duplicate_query_keys() {
     let f = Fixture::new("packages:\n  - foo\n");
     let request = HttpRequest {
         update_check_v1: false,
+        worker_protocol: false,
         authorization: None,
         cookie: None,
         csrf_token: None,
@@ -2237,6 +2300,8 @@ fn scope_read_refuses_duplicate_query_keys() {
         query: vec![("page".into(), "1".into()), ("page".into(), "2".into())],
         content_type: None,
         body: Vec::new(),
+        loopback_trusted: false,
+        origin_null: false,
     };
     let mut replaced = false;
     let response = handle(
@@ -2246,7 +2311,118 @@ fn scope_read_refuses_duplicate_query_keys() {
         Some("127.0.0.1:1234".parse().unwrap()),
         &mut replaced,
         true,
+        None,
     );
     assert_eq!(response.status, 400, "{}", response.body);
     assert!(!replaced);
+}
+
+#[test]
+fn scope_attested_ui_token_opens_remote_peer() {
+    let f = Fixture::new("packages:\n  - devel:tools/bar\n");
+    let remote: SocketAddr = "10.89.0.5:1234".parse().unwrap();
+    let get = |authorization: Option<&str>| HttpRequest {
+        update_check_v1: false,
+        worker_protocol: false,
+        authorization: authorization.map(str::to_string),
+        cookie: None,
+        csrf_token: None,
+        forwarded_proto: None,
+        path: "/api/scope".into(),
+        method: "GET".into(),
+        query: vec![],
+        content_type: None,
+        body: Vec::new(),
+        loopback_trusted: false,
+        origin_null: false,
+    };
+    let token = "test-token-0123456789abcdef0123456789";
+    // Valid token + protocol header: the UI attestation.
+    let mut replaced = false;
+    let response = handle(
+        &get(Some(&format!("Bearer {token}"))),
+        &f.path,
+        &f.queue,
+        Some(remote),
+        &mut replaced,
+        true,
+        Some(token),
+    );
+    assert_eq!(response.status, 200, "{}", response.body);
+    // Valid token without the protocol header names it.
+    let response = handle(
+        &get(Some(&format!("Bearer {token}"))),
+        &f.path,
+        &f.queue,
+        Some(remote),
+        &mut replaced,
+        false,
+        Some(token),
+    );
+    assert_eq!(response.status, 403);
+    assert!(
+        response.body.contains("protocol header"),
+        "{}",
+        response.body
+    );
+    // Wrong token and no token stay topology refusals.
+    for authorization in [Some("Bearer wrong-token-0123456789abcdef"), None] {
+        let response = handle(
+            &get(authorization),
+            &f.path,
+            &f.queue,
+            Some(remote),
+            &mut replaced,
+            true,
+            Some(token),
+        );
+        assert_eq!(response.status, 403, "{authorization:?}");
+        assert!(response.body.contains("loopback"), "{}", response.body);
+    }
+    assert!(!replaced);
+}
+
+#[test]
+fn scope_daemon_hop_bridge_shape_parses() {
+    // The UI proxy hop: bridge peer, daemon's own Host, no
+    // Origin, server-side token plus protocol header. The
+    // parser must pass it to the handler attestation.
+    let peer: SocketAddr = "10.89.0.77:1234".parse().unwrap();
+    for wire in [
+        "GET /api/scope HTTP/1.1\r\nHost: freshcrab:8081\r\nX-Freshcrab-Scope: 1\r\nAuthorization: Bearer test-token\r\n\r\n",
+        "POST /api/scope/preview HTTP/1.1\r\nHost: freshcrab:8081\r\nX-Freshcrab-Scope: 1\r\nAuthorization: Bearer test-token\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+    ] {
+        let request = read_request(
+            &mut wire.as_bytes(),
+            Instant::now() + Duration::from_secs(5),
+            Some(peer),
+        )
+        .expect("daemon scope hop parses");
+        assert!(request.authorization.is_some());
+    }
+}
+
+#[test]
+fn scope_daemon_hop_shape_negatives_refuse() {
+    let peer: SocketAddr = "10.89.0.77:1234".parse().unwrap();
+    for wire in [
+        // No protocol header.
+        "GET /api/scope HTTP/1.1\r\nHost: freshcrab:8081\r\nAuthorization: Bearer test-token\r\n\r\n",
+        // No credential.
+        "GET /api/scope HTTP/1.1\r\nHost: freshcrab:8081\r\nX-Freshcrab-Scope: 1\r\n\r\n",
+        // Browser Origin present: not the headerless hop.
+        "GET /api/scope HTTP/1.1\r\nHost: freshcrab:8081\r\nX-Freshcrab-Scope: 1\r\nAuthorization: Bearer test-token\r\nOrigin: http://freshcrab:8081\r\n\r\n",
+        // Fetch metadata present.
+        "POST /api/scope/preview HTTP/1.1\r\nHost: freshcrab:8081\r\nX-Freshcrab-Scope: 1\r\nAuthorization: Bearer test-token\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+    ] {
+        assert!(
+            read_request(
+                &mut wire.as_bytes(),
+                Instant::now() + Duration::from_secs(5),
+                Some(peer),
+            )
+            .is_err(),
+            "{wire}"
+        );
+    }
 }

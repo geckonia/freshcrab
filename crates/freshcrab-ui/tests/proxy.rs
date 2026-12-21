@@ -167,8 +167,9 @@ fn canned_daemon(
                 404 => "Not Found",
                 _ => "Status",
             };
+            let allow = if status == 405 { "Allow: POST\r\n" } else { "" };
             let response = format!(
-                "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{allow}Connection: close\r\n\r\n{body}",
                 body.len()
             );
             stream.write_all(response.as_bytes()).unwrap();
@@ -184,6 +185,7 @@ fn canned_daemon(
 fn get(path: &str) -> HttpRequest {
     HttpRequest {
         update_check_v1: false,
+        worker_protocol: false,
         authorization: None,
         cookie: None,
         csrf_token: None,
@@ -193,7 +195,18 @@ fn get(path: &str) -> HttpRequest {
         query: Vec::new(),
         body: Vec::new(),
         content_type: None,
+        loopback_trusted: false,
+        origin_null: false,
     }
+}
+
+/// Parser-attested loopback shape: local Host, no forwarded
+/// headers, loopback peer. Direct requests bypass the parser,
+/// so positive loopback-only shapes carry the attestation
+/// explicitly, as in auth.rs.
+fn trusted(mut req: HttpRequest) -> HttpRequest {
+    req.loopback_trusted = true;
+    req
 }
 
 fn loopback() -> Option<SocketAddr> {
@@ -511,6 +524,7 @@ fn update_check_checks_the_browser_peer_before_proxying() {
             std::time::Instant::now() + std::time::Duration::from_secs(5),
             loopback(),
             false,
+            &[],
         )
     };
     let body = r#"{"instance":"obs/https/api.opensuse.org","package":"curl","target":"factory"}"#;
@@ -589,7 +603,7 @@ fn scope_edge_refusals_and_lost_responses() {
     let (daemon, handle) = raw_daemon(vec![String::new(), String::new()]);
     let mut server = UiServer::new(daemon);
     for path in ["/api/scope/preview", "/api/scope/apply"] {
-        let mut request = get(path);
+        let mut request = trusted(get(path));
         request.method = "POST".into();
         request.query.push(("opaque".into(), "secret".into()));
         request.body = b"{}".to_vec();
@@ -610,7 +624,7 @@ fn scope_edge_refusals_and_lost_responses() {
 }
 
 #[test]
-fn scope_protocol_is_set_only_for_authorized_posts() {
+fn scope_protocol_is_set_only_for_authorized_requests() {
     let (daemon, seen, handle) = canned_daemon(
         vec![("/api/scope", 200, "application/json", "{}".into())],
         3,
@@ -625,7 +639,12 @@ fn scope_protocol_is_set_only_for_authorized_posts() {
             }
         }
     }
-    assert_eq!(server.handle(&get("/api/scope"), loopback()).status, 200);
+    assert_eq!(
+        server
+            .handle(&trusted(get("/api/scope")), loopback())
+            .status,
+        200
+    );
     // A presented credential on the loopback-only scope read
     // fails closed at this edge, like the daemon direct.
     let mut credentialed = get("/api/scope");
@@ -640,6 +659,7 @@ fn scope_protocol_is_set_only_for_authorized_posts() {
             std::time::Instant::now() + std::time::Duration::from_secs(5),
             loopback(),
             false,
+            &[],
         )
         .unwrap();
         // A presented credential does not open scope at the
@@ -655,8 +675,8 @@ fn scope_protocol_is_set_only_for_authorized_posts() {
     }
     handle.join().unwrap();
     let seen = seen.lock().unwrap();
-    assert!(!seen[0].contains("X-Freshcrab-Scope"));
-    for post in &seen[1..] {
+    assert_eq!(seen.len(), 3);
+    for post in &seen[..] {
         assert_eq!(post.matches("X-Freshcrab-Scope: 1\r\n").count(), 1);
         assert!(!post.contains("Freshcrab-Update-Check"));
         assert!(!post.contains("Authorization:"), "{post}");
@@ -677,6 +697,7 @@ fn worker_controls_forward_only_the_worker_protocol() {
             std::time::Instant::now() + std::time::Duration::from_secs(5),
             loopback(),
             false,
+            &[],
         )
         .unwrap();
         assert_eq!(server.handle(&request, None).status, 403);
@@ -707,7 +728,7 @@ fn mutation_edge_refuses_non_loopback_and_wrong_content_type() {
 fn assert_mutation_edge(path: &str) {
     let daemon = DaemonUrl::parse("http://127.0.0.1:1").unwrap();
     let mut server = UiServer::new(daemon);
-    let mut request = get(path);
+    let mut request = trusted(get(path));
     request.method = "POST".to_string();
     request.content_type = Some("application/json".to_string());
     request.body = b"{}".to_vec();
@@ -1039,7 +1060,7 @@ fn proxy_refuses_control_characters_in_content_type() {
     request.method = "POST".to_string();
     request.content_type = Some("application/json; x\rInjected: evil".to_string());
     request.body = b"{}".to_vec();
-    let response = server.handle(&request, loopback());
+    let response = server.handle(&trusted(request), loopback());
     assert_eq!(response.status, 503);
     let body = String::from_utf8_lossy(&response.body);
     assert!(body.contains("control characters"), "got: {body}");
@@ -1256,13 +1277,13 @@ fn loopback_only_403_explains_itself_and_mapped_loopback_passes() {
         assert_eq!(response.status, 403, "{method} {path}");
         let body = String::from_utf8(response.body).unwrap();
         assert!(
-            body.contains("loopback") && body.contains("host networking"),
+            body.contains("loopback") && body.contains("host-loopback published container port"),
             "{method} {path} 403 must explain the loopback rule, got {body}"
         );
     }
     // A presented credential on a loopback-only route is
     // named as such, not as a topology refusal: the peer is
-    // already loopback, so host-networking advice misleads.
+    // already loopback, so topology advice misleads.
     for (method, path) in [
         ("GET", "/api/scope"),
         ("POST", "/api/scope/preview"),
@@ -1281,7 +1302,7 @@ fn loopback_only_403_explains_itself_and_mapped_loopback_passes() {
         assert_eq!(response.status, 403, "{method} {path}");
         let body = String::from_utf8(response.body).unwrap();
         assert!(
-            body.contains("does not accept a credential"),
+            body.contains("does not accept a browser credential"),
             "{method} {path} credential 403 must name the credential, got {body}"
         );
     }
@@ -1300,7 +1321,7 @@ fn loopback_only_403_explains_itself_and_mapped_loopback_passes() {
         assert_eq!(response.status, 403, "{method} {path}");
         let body = String::from_utf8(response.body).unwrap();
         assert!(
-            body.contains("does not accept a credential"),
+            body.contains("does not accept a browser credential"),
             "{method} {path} remote credential 403 must name the credential, got {body}"
         );
     }
@@ -1335,10 +1356,18 @@ fn loopback_only_403_explains_itself_and_mapped_loopback_passes() {
     // ::ffff:127.0.0.1; that is loopback, not a remote peer,
     // for reads and for loopback-only mutations alike.
     let mapped = Some("[::ffff:127.0.0.1]:1234".parse().unwrap());
-    assert_eq!(server.handle(&get("/api/scope"), mapped).status, 200);
+    assert_eq!(
+        server.handle(&trusted(get("/api/scope")), mapped).status,
+        200
+    );
     let mapped_two = Some("[::ffff:127.0.0.2]:1234".parse().unwrap());
-    assert_eq!(server.handle(&get("/api/scope"), mapped_two).status, 200);
-    let mut preview = get("/api/scope/preview");
+    assert_eq!(
+        server
+            .handle(&trusted(get("/api/scope")), mapped_two)
+            .status,
+        200
+    );
+    let mut preview = trusted(get("/api/scope/preview"));
     preview.method = "POST".into();
     preview.content_type = Some("application/json".into());
     preview.body = b"{}".to_vec();
@@ -1347,12 +1376,14 @@ fn loopback_only_403_explains_itself_and_mapped_loopback_passes() {
 }
 
 #[test]
-fn session_scope_csrf_is_checked_at_the_edge_and_never_forwarded() {
-    // A signed-in scope preview/apply from loopback carries
-    // the session CSRF token to the UI edge; the daemon hop
-    // carries only the scope protocol header. The CSRF
-    // token, the session cookie and the server-side daemon
-    // token never ride along to the daemon on scope.
+fn scope_csrf_is_checked_at_the_edge_and_never_forwarded() {
+    // Scope preview/apply is loopback-caller-only: a session
+    // on a raw loopback peer (the same-host proxy shape) does
+    // not open it. The attested loopback caller carries the
+    // loopback CSRF token to the UI edge; the daemon hop
+    // carries the scope protocol header plus the
+    // server-side token attestation. The CSRF token and
+    // the cookies never ride along to the daemon.
     let server_token = "0123456789abcdef0123456789abcdef";
     let (daemon, seen, handle) = canned_daemon(
         vec![
@@ -1360,12 +1391,12 @@ fn session_scope_csrf_is_checked_at_the_edge_and_never_forwarded() {
                 "/api/state",
                 200,
                 "application/json",
-                state_json(freshcrab_api::API_VERSION),
+                state_response_with_token(freshcrab_api::API_VERSION, false, true),
             ),
             ("/api/scope/preview", 200, "application/json", "{}".into()),
             ("/api/scope/apply", 200, "application/json", "{}".into()),
         ],
-        3,
+        6,
     );
     let mut server = auth_server(daemon, Some(server_token.to_string()));
     // Log in through the form, then read the CSRF token from
@@ -1411,25 +1442,57 @@ fn session_scope_csrf_is_checked_at_the_edge_and_never_forwarded() {
     page.cookie = Some(session.clone());
     let response = server.handle(&page, loopback());
     assert_eq!(response.status, 200, "{:?}", response.body);
-    let csrf = String::from_utf8_lossy(&response.body)
+    let session_csrf = String::from_utf8_lossy(&response.body)
         .split("<meta name=\"csrf-token\" content=\"")
         .nth(1)
         .and_then(|rest| rest.split('"').next())
         .expect("authenticated page carries the CSRF meta tag")
         .to_string();
+    // Session + session CSRF on a raw loopback peer: refused.
+    // Only the parser-attested loopback caller opens scope.
+    let mut refused = get("/api/scope/preview");
+    refused.method = "POST".to_string();
+    refused.content_type = Some("application/json".to_string());
+    refused.body = b"{}".to_vec();
+    refused.cookie = Some(session.clone());
+    refused.csrf_token = Some(session_csrf);
+    assert_eq!(server.handle(&refused, loopback()).status, 403);
+    // Attested loopback page chrome carries the loopback
+    // CSRF token and cookie, session cookie still presented.
+    let mut page = trusted(get("/"));
+    page.cookie = Some(session.clone());
+    let response = server.handle(&page, loopback());
+    assert_eq!(response.status, 200, "{:?}", response.body);
+    let csrf = String::from_utf8_lossy(&response.body)
+        .split("<meta name=\"csrf-token\" content=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("loopback page carries the CSRF meta tag")
+        .to_string();
+    let loopback_cookie = response
+        .headers
+        .iter()
+        .find(|(key, value)| {
+            key.eq_ignore_ascii_case("set-cookie") && value.starts_with("freshcrab_loopback_csrf=")
+        })
+        .map(|(_, value)| value.split(';').next().unwrap().to_string())
+        .expect("loopback page sets the CSRF cookie");
     for path in ["/api/scope/preview", "/api/scope/apply"] {
-        let mut request = get(path);
+        let mut request = trusted(get(path));
         request.method = "POST".to_string();
         request.content_type = Some("application/json".to_string());
         request.body = b"{}".to_vec();
-        request.cookie = Some(session.clone());
+        request.cookie = Some(format!("{session}; {loopback_cookie}"));
         request.csrf_token = Some(csrf.clone());
         assert_eq!(server.handle(&request, loopback()).status, 200, "{path}");
     }
     handle.join().unwrap();
     let seen = seen.lock().unwrap();
-    assert_eq!(seen.len(), 3, "{seen:?}");
-    for post in &seen[1..] {
+    assert_eq!(seen.len(), 6, "{seen:?}");
+    for post in seen
+        .iter()
+        .filter(|post| post.starts_with("POST /api/scope/"))
+    {
         assert_eq!(
             post.matches("X-Freshcrab-Scope: 1\r\n").count(),
             1,
@@ -1439,7 +1502,35 @@ fn session_scope_csrf_is_checked_at_the_edge_and_never_forwarded() {
         assert!(!post.contains(&csrf), "{post}");
         assert!(!post.contains("Cookie:"), "{post}");
         assert!(!post.contains(&session), "{post}");
-        assert!(!post.contains("Authorization:"), "{post}");
-        assert!(!post.contains(server_token), "{post}");
+        assert!(
+            post.contains(&format!("Authorization: Bearer {server_token}\r\n")),
+            "{post}"
+        );
     }
+}
+
+#[test]
+fn proxied_daemon_405_keeps_its_allow_header() {
+    // The daemon's 405 advice crosses the proxy hop: the
+    // UI captures the single Allow instead of dropping it.
+    let (daemon, _seen, handle) = canned_daemon(
+        vec![(
+            "/api/priority",
+            405,
+            "application/json",
+            "{\"error\":\"method not allowed, use POST\"}\n".to_string(),
+        )],
+        1,
+    );
+    let mut server = UiServer::new(daemon);
+    let response = server.handle(&trusted(get("/api/priority")), loopback());
+    handle.join().unwrap();
+    assert_eq!(response.status, 405);
+    let allows: Vec<&str> = response
+        .headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("allow"))
+        .map(|(_, value)| value.as_str())
+        .collect();
+    assert_eq!(allows, ["POST"]);
 }

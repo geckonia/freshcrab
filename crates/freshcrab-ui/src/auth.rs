@@ -3,9 +3,9 @@
 //! environment, exchanged at `/login` (form) or
 //! `/login/basic` (HTTP Basic, POST only) for a server-side
 //! session cookie. Sessions live in memory only; a restart
-//! logs everyone out. Login CSRF tokens are stateless signed
-//! double-submit tokens, so issuing them keeps no server
-//! state an unauthenticated burst could evict. Login
+//! logs everyone out. Login CSRF tokens are signed
+//! double-submit tokens; issuing keeps no server
+//! state an unauthenticated burst could evict; consumed nonces are remembered to expiry. Login
 //! failures are rate-limited per peer IP and globally with
 //! exponential lockout, checked before the password verify
 //! so a locked bucket costs no argon2 work. A global
@@ -29,10 +29,18 @@ pub const SESSION_COOKIE: &str = "freshcrab_session";
 /// Pre-auth login CSRF cookie name (signed double-submit
 /// with the form field; no server-side token state).
 pub const LOGIN_CSRF_COOKIE: &str = "freshcrab_login_csrf";
+/// Loopback-caller CSRF cookie name (signed double-submit
+/// with the `X-CSRF-Token` header; no session is minted for
+/// a host-loopback caller, so mutations prove intent with
+/// this token instead).
+pub const LOOPBACK_CSRF_COOKIE: &str = "freshcrab_loopback_csrf";
 /// Session lifetime: absolute, no sliding renewal.
 pub const SESSION_TTL: Duration = Duration::from_secs(12 * 60 * 60);
 /// Login CSRF token lifetime.
 const LOGIN_CSRF_TTL: Duration = Duration::from_secs(30 * 60);
+/// Loopback CSRF token lifetime, matching the session TTL
+/// a signed-in caller would carry.
+const LOOPBACK_CSRF_TTL: Duration = SESSION_TTL;
 /// Live sessions kept in total. Past this, minting refuses
 /// instead of evicting another peer's session.
 const MAX_SESSIONS: usize = 64;
@@ -48,6 +56,13 @@ const PER_IP_THRESHOLD: usize = 5;
 const GLOBAL_THRESHOLD: usize = 100;
 /// Per-IP rate-limit entries kept; least recent evicted.
 const MAX_RATE_ENTRIES: usize = 4096;
+/// Consumed login CSRF nonces remembered. Only a proven
+/// password records one, so this bounds operator logins
+/// inside one token lifetime, not attacker state; past it
+/// the soonest-expiring nonce is forgotten first (its
+/// replay window is the shortest, and replay still needs
+/// the password).
+const MAX_USED_LOGIN_CSRF: usize = 1024;
 /// Default operator username when `FRESHCRAB_UI_USER` is unset.
 pub const DEFAULT_USER: &str = "freshcrab";
 
@@ -170,6 +185,170 @@ pub fn validate_bind(bind: IpAddr, auth: Option<&UiAuth>) -> Result<(), String> 
         ));
     }
     Ok(())
+}
+
+/// Operator-listed loopback-publish source peers from
+/// `FRESHCRAB_UI_LOOPBACK_PEERS`: comma-separated IP
+/// literals a published host-loopback port presents as
+/// (the bridge gateway, or the UI container's own bridge
+/// address under rootless hairpin forwarding). Listing a
+/// peer attests the published port is reachable from the
+/// host loopback only; widening the publish to a network
+/// voids the attestation and the variable must go. Unset
+/// or blank means only a literal loopback peer attests
+/// (blank is the explicit disable for the compose
+/// discovery). A malformed or oversized list refuses
+/// startup.
+/// The operator-listed peers, or `None` when the variable
+/// is unset (discovery may run). Set-but-blank is the
+/// explicit disable and reads as an empty list.
+pub fn loopback_peers_from_env() -> Result<Option<Vec<IpAddr>>, String> {
+    let Some(raw) = env_string("FRESHCRAB_UI_LOOPBACK_PEERS")? else {
+        return Ok(None);
+    };
+    if raw.trim().is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    let mut peers = Vec::new();
+    for part in raw.split(',') {
+        let part = part.trim();
+        let ip: IpAddr = part.parse().map_err(|_| {
+            format!("FRESHCRAB_UI_LOOPBACK_PEERS entry {part:?} is not an IP literal")
+        })?;
+        let ip = freshcrab::api::canonical_ip(ip);
+        if !peers.contains(&ip) {
+            peers.push(ip);
+        }
+    }
+    if peers.is_empty() || peers.len() > 16 {
+        return Err("FRESHCRAB_UI_LOOPBACK_PEERS must list 1-16 IP literals".to_string());
+    }
+    Ok(Some(peers))
+}
+
+/// Discover the loopback-publish hairpin peers for a
+/// container whose published port is host-loopback only:
+/// the default-route gateway (docker bridge shape) and
+/// this process's own address on that route (rootless
+/// hairpin shape), per address family. Only the default
+/// route counts — attesting every interface address and
+/// every gateway would also attest peers on networks the
+/// published port never arrives on. Each source logs what
+/// it found; finding nothing logs that the dashboard will
+/// require the password, instead of silently disabling
+/// attestation. An operator-set
+/// `FRESHCRAB_UI_LOOPBACK_PEERS` (empty included) wins
+/// over discovery in the caller and never reaches here.
+pub fn discover_loopback_peers() -> Vec<IpAddr> {
+    let mut peers: Vec<IpAddr> = Vec::new();
+    let mut add = |peer: IpAddr, source: &str| {
+        let peer = freshcrab::api::canonical_ip(peer);
+        if freshcrab::api::ip_is_loopback(peer) {
+            return;
+        }
+        eprintln!("freshcrab-ui: loopback-publish peer {peer} discovered ({source})");
+        if !peers.contains(&peer) {
+            peers.push(peer);
+        }
+    };
+    match std::fs::read_to_string("/proc/net/route") {
+        Ok(routes) => {
+            for gateway in default_gateways_v4(&routes) {
+                add(IpAddr::V4(gateway), "IPv4 default gateway");
+                if let Some(own) = own_address_toward(IpAddr::V4(gateway)) {
+                    add(own, "own IPv4 address on the default route");
+                }
+            }
+        }
+        Err(e) => eprintln!("freshcrab-ui: cannot read /proc/net/route for peer discovery: {e}"),
+    }
+    match std::fs::read_to_string("/proc/net/ipv6_route") {
+        Ok(routes) => {
+            for gateway in default_gateways_v6(&routes) {
+                add(IpAddr::V6(gateway), "IPv6 default gateway");
+                if let Some(own) = own_address_toward(IpAddr::V6(gateway)) {
+                    add(own, "own IPv6 address on the default route");
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!("freshcrab-ui: cannot read /proc/net/ipv6_route for peer discovery: {e}")
+        }
+    }
+    if peers.is_empty() {
+        eprintln!(
+            "freshcrab-ui: no loopback-publish peer discovered; the dashboard will require the password (set FRESHCRAB_UI_LOOPBACK_PEERS to pin the peer)"
+        );
+    }
+    peers
+}
+
+/// Default-route gateways from `/proc/net/route` text:
+/// destination and mask both zero, gateway nonzero.
+fn default_gateways_v4(routes: &str) -> Vec<std::net::Ipv4Addr> {
+    let mut gateways = Vec::new();
+    for line in routes.lines().skip(1) {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 8 || fields[1] != "00000000" || fields[7] != "00000000" {
+            continue;
+        }
+        if let Ok(raw) = u32::from_str_radix(fields[2], 16)
+            && raw != 0
+        {
+            let gateway = std::net::Ipv4Addr::from(raw.to_le_bytes());
+            if !gateways.contains(&gateway) {
+                gateways.push(gateway);
+            }
+        }
+    }
+    gateways
+}
+
+/// Default-route gateways from `/proc/net/ipv6_route`
+/// text: destination and prefix length both zero, gateway
+/// nonzero. Link-local gateways count: a bridge gateway
+/// is commonly `fe80::1`, and the peer address the socket
+/// reports for it is that same link-local address.
+fn default_gateways_v6(routes: &str) -> Vec<std::net::Ipv6Addr> {
+    let mut gateways = Vec::new();
+    for line in routes.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 5
+            || fields[4].len() != 32
+            || fields[0].trim_start_matches('0') != ""
+            || fields[1] != "00"
+        {
+            continue;
+        }
+        let Ok(bytes) = (0..16)
+            .map(|index| u8::from_str_radix(&fields[4][index * 2..index * 2 + 2], 16))
+            .collect::<Result<Vec<u8>, _>>()
+        else {
+            continue;
+        };
+        let mut octets = [0u8; 16];
+        octets.copy_from_slice(&bytes);
+        let gateway = std::net::Ipv6Addr::from(octets);
+        if !gateway.is_unspecified() && !gateways.contains(&gateway) {
+            gateways.push(gateway);
+        }
+    }
+    gateways
+}
+
+/// This process's own address on the route toward
+/// `gateway`, from a connected UDP socket's local address
+/// (no packet is sent). The rootless hairpin presents the
+/// container's own address as the published port's peer.
+fn own_address_toward(gateway: IpAddr) -> Option<IpAddr> {
+    let bind = if gateway.is_ipv6() {
+        "[::]:0"
+    } else {
+        "0.0.0.0:0"
+    };
+    let socket = std::net::UdpSocket::bind(bind).ok()?;
+    socket.connect(SocketAddr::new(gateway, 9)).ok()?;
+    socket.local_addr().ok().map(|addr| addr.ip())
 }
 
 /// Hash a password for `FRESHCRAB_UI_PASSWORD_HASH`: argon2id
@@ -343,6 +522,11 @@ pub fn login_csrf_cookie(token: &str, secure: bool) -> String {
     set_cookie(LOGIN_CSRF_COOKIE, token, LOGIN_CSRF_TTL, secure)
 }
 
+/// The `Set-Cookie` value carrying the loopback CSRF token.
+pub fn loopback_csrf_cookie(token: &str) -> String {
+    set_cookie(LOOPBACK_CSRF_COOKIE, token, LOOPBACK_CSRF_TTL, false)
+}
+
 /// The `Set-Cookie` value clearing the login CSRF cookie.
 pub fn clear_login_csrf_cookie(secure: bool) -> String {
     set_cookie(LOGIN_CSRF_COOKIE, "", Duration::ZERO, secure)
@@ -448,10 +632,7 @@ impl Bucket {
 /// by arriving in the other form. Every peer-keyed bucket
 /// reads the peer through here.
 pub fn canonical_peer_ip(peer: Option<SocketAddr>) -> Option<IpAddr> {
-    peer.map(|addr| match addr.ip() {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
-        ip => ip,
-    })
+    peer.map(|addr| freshcrab::api::canonical_ip(addr.ip()))
 }
 
 /// One auth audit line: the canonical peer and the outcome,
@@ -536,9 +717,15 @@ impl RateLimiter {
 pub struct AuthState {
     config: UiAuth,
     sessions: HashMap<String, Session>,
-    /// HMAC key for login CSRF tokens, generated on first
+    /// HMAC key for login and loopback CSRF tokens, generated on first
     /// issuance; a restart invalidates outstanding forms.
-    login_csrf_key: Option<[u8; 32]>,
+    csrf_signing_key: Option<[u8; 32]>,
+    /// Login CSRF tokens already exchanged for a session,
+    /// by nonce, with their expiry: a successful sign-in
+    /// consumes its form token, so replaying the pair
+    /// cannot mint a second session. Only a proven password
+    /// records an entry, so the set stays operator-sized.
+    used_login_csrf: HashMap<String, u64>,
     next_session_seq: u64,
     limiter: RateLimiter,
 }
@@ -548,7 +735,8 @@ impl AuthState {
         Self {
             config,
             sessions: HashMap::new(),
-            login_csrf_key: None,
+            csrf_signing_key: None,
+            used_login_csrf: HashMap::new(),
             next_session_seq: 0,
             limiter: RateLimiter::default(),
         }
@@ -571,7 +759,7 @@ impl AuthState {
         now: Instant,
     ) -> Result<(), VerifyError> {
         if let Some(retry) = self.limiter.locked_for(peer, now) {
-            eprintln!("{}", auth_audit_line(peer, "credential check locked"));
+            freshcrab::api::audit_log(auth_audit_line(peer, "credential check locked"));
             return Err(VerifyError::Locked(retry));
         }
         let user_ok = constant_time_eq(user.as_bytes(), self.config.user.as_bytes());
@@ -583,7 +771,7 @@ impl AuthState {
             Ok(())
         } else {
             self.limiter.record_failure(peer, now);
-            eprintln!("{}", auth_audit_line(peer, "credential failure"));
+            freshcrab::api::audit_log(auth_audit_line(peer, "credential failure"));
             Err(VerifyError::Invalid)
         }
     }
@@ -597,14 +785,11 @@ impl AuthState {
         now: Instant,
     ) -> Option<Duration> {
         if let Some(retry) = self.limiter.locked_for(peer, now) {
-            eprintln!("{}", auth_audit_line(peer, "credential check locked"));
+            freshcrab::api::audit_log(auth_audit_line(peer, "credential check locked"));
             return Some(retry);
         }
         self.limiter.record_failure(peer, now);
-        eprintln!(
-            "{}",
-            auth_audit_line(peer, "credential failure (unparsable)")
-        );
+        freshcrab::api::audit_log(auth_audit_line(peer, "credential failure (unparsable)"));
         None
     }
 
@@ -687,12 +872,75 @@ impl AuthState {
     /// state, so an unauthenticated burst of login-page
     /// loads cannot evict a pending form's token.
     pub fn issue_login_csrf(&mut self, now: SystemTime) -> Result<String, String> {
-        let key = match self.login_csrf_key {
+        self.issue_signed_csrf("login", LOGIN_CSRF_TTL, now)
+    }
+
+    /// Verify a login CSRF token: signed by this process,
+    /// inside its lifetime, and not already consumed by a
+    /// successful sign-in.
+    pub fn verify_login_csrf(&mut self, token: &str, now: SystemTime) -> bool {
+        if !self.verify_signed_csrf("login", LOGIN_CSRF_TTL, token, now) {
+            return false;
+        }
+        if let Ok(now) = now.duration_since(UNIX_EPOCH).map(|d| d.as_secs()) {
+            self.used_login_csrf.retain(|_, expiry| *expiry > now);
+        }
+        let nonce = token.split('.').next().unwrap_or_default();
+        !self.used_login_csrf.contains_key(nonce)
+    }
+
+    /// Consume a login CSRF token after a successful
+    /// sign-in, pruning expired entries.
+    pub fn consume_login_csrf(&mut self, token: &str, now: SystemTime) {
+        let Ok(now) = now.duration_since(UNIX_EPOCH).map(|d| d.as_secs()) else {
+            return;
+        };
+        self.used_login_csrf.retain(|_, expiry| *expiry > now);
+        if let Some((nonce, expiry)) = token
+            .split_once('.')
+            .and_then(|(nonce, rest)| rest.split_once('.').map(|(expiry, _)| (nonce, expiry)))
+            && let Ok(expiry) = expiry.parse::<u64>()
+        {
+            while self.used_login_csrf.len() >= MAX_USED_LOGIN_CSRF
+                && !self.used_login_csrf.contains_key(nonce)
+            {
+                let Some(soonest) = self
+                    .used_login_csrf
+                    .iter()
+                    .min_by_key(|(_, expiry)| *expiry)
+                    .map(|(nonce, _)| nonce.clone())
+                else {
+                    break;
+                };
+                self.used_login_csrf.remove(&soonest);
+            }
+            self.used_login_csrf.insert(nonce.to_string(), expiry);
+        }
+    }
+
+    /// Issue a loopback-caller CSRF token, domain-separated
+    /// from the login token so neither validates as the
+    /// other.
+    pub fn issue_loopback_csrf(&mut self, now: SystemTime) -> Result<String, String> {
+        self.issue_signed_csrf("loopback", LOOPBACK_CSRF_TTL, now)
+    }
+
+    pub fn verify_loopback_csrf(&self, token: &str, now: SystemTime) -> bool {
+        self.verify_signed_csrf("loopback", LOOPBACK_CSRF_TTL, token, now)
+    }
+
+    fn issue_signed_csrf(
+        &mut self,
+        purpose: &str,
+        ttl: Duration,
+        now: SystemTime,
+    ) -> Result<String, String> {
+        let key = match self.csrf_signing_key {
             Some(key) => key,
             None => {
                 let mut key = [0u8; 32];
                 getrandom::fill(&mut key).map_err(|e| format!("cannot read randomness: {e}"))?;
-                self.login_csrf_key = Some(key);
+                self.csrf_signing_key = Some(key);
                 key
             }
         };
@@ -700,22 +948,23 @@ impl AuthState {
             .duration_since(UNIX_EPOCH)
             .map_err(|e| format!("system clock before the epoch: {e}"))?
             .as_secs()
-            + LOGIN_CSRF_TTL.as_secs();
+            + ttl.as_secs();
         let payload = format!("{}.{expiry}", random_token()?);
-        let mac = login_csrf_mac(&key, &payload);
+        let mac = signed_csrf_mac(&key, purpose, &payload);
         Ok(format!(
             "{payload}.{}",
             base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(mac)
         ))
     }
 
-    /// Verify a login CSRF token: true only for a token this
-    /// process signed, still inside its lifetime. The token
-    /// is not single-use — the double-submit cookie match
-    /// plus the password check are the login CSRF defence,
-    /// and replaying a form still needs both.
-    pub fn verify_login_csrf(&self, token: &str, now: SystemTime) -> bool {
-        let Some(key) = self.login_csrf_key else {
+    fn verify_signed_csrf(
+        &self,
+        purpose: &str,
+        ttl: Duration,
+        token: &str,
+        now: SystemTime,
+    ) -> bool {
+        let Some(key) = self.csrf_signing_key else {
             return false;
         };
         let Some((payload, mac)) = token.rsplit_once('.') else {
@@ -733,13 +982,13 @@ impl AuthState {
         let Ok(now) = now.duration_since(UNIX_EPOCH).map(|d| d.as_secs()) else {
             return false;
         };
-        if expiry <= now || expiry > now + LOGIN_CSRF_TTL.as_secs() {
+        if expiry <= now || expiry > now + ttl.as_secs() {
             return false;
         }
         let Ok(mac) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(mac) else {
             return false;
         };
-        let mut verifier = login_csrf_hmac(&key);
+        let mut verifier = signed_csrf_hmac(&key, purpose);
         verifier.update(payload.as_bytes());
         verifier.verify_slice(&mac).is_ok()
     }
@@ -747,14 +996,16 @@ impl AuthState {
 
 /// The login CSRF HMAC, domain-separated from any other use
 /// of the key.
-fn login_csrf_hmac(key: &[u8; 32]) -> Hmac<Sha256> {
+fn signed_csrf_hmac(key: &[u8; 32], purpose: &str) -> Hmac<Sha256> {
     let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("a 32-byte HMAC key is valid");
-    mac.update(b"freshcrab-login-csrf-v1\0");
+    mac.update(b"freshcrab-csrf-v1\0");
+    mac.update(purpose.as_bytes());
+    mac.update(b"\0");
     mac
 }
 
-fn login_csrf_mac(key: &[u8; 32], payload: &str) -> Vec<u8> {
-    let mut mac = login_csrf_hmac(key);
+fn signed_csrf_mac(key: &[u8; 32], purpose: &str, payload: &str) -> Vec<u8> {
+    let mut mac = signed_csrf_hmac(key, purpose);
     mac.update(payload.as_bytes());
     mac.finalize().into_bytes().to_vec()
 }
@@ -1073,6 +1324,44 @@ mod tests {
             auth_audit_line(None, "credential check locked"),
             "freshcrab-ui: auth credential check locked from unknown"
         );
+    }
+
+    #[test]
+    fn default_gateways_parse_only_default_routes() {
+        // /proc/net/route: header, a default route via
+        // 172.17.0.1 (010011AC little-endian), a subnet route
+        // that must not attest, and a default route with no
+        // gateway (direct) that names no peer.
+        let routes = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\n\
+            eth0\t00000000\t010011AC\t0003\t0\t0\t0\t00000000\n\
+            eth1\t000011AC\t010022AC\t0003\t0\t0\t0\t0000FFFF\n\
+            eth2\t00000000\t00000000\t0001\t0\t0\t0\t00000000\n";
+        assert_eq!(
+            default_gateways_v4(routes),
+            [std::net::Ipv4Addr::new(172, 17, 0, 1)]
+        );
+        // /proc/net/ipv6_route: a default route via fe80::1
+        // and a non-default route that must not attest.
+        let v6 = "00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000001 00000400 00000000 00000000 00000003 eth0\n\
+            fe800000000000000000000000000000 40 00000000000000000000000000000000 00 fe800000000000000000000000000002 00000100 00000000 00000000 00000001 eth0\n";
+        assert_eq!(
+            default_gateways_v6(v6),
+            ["fe80::1".parse::<std::net::Ipv6Addr>().unwrap()]
+        );
+        assert!(default_gateways_v6("garbage\n").is_empty());
+        assert!(default_gateways_v4("garbage\n").is_empty());
+    }
+
+    #[test]
+    fn used_login_csrf_set_is_bounded() {
+        let mut state = AuthState::new(test_auth());
+        let now = SystemTime::now();
+        let expiry = now.duration_since(UNIX_EPOCH).unwrap().as_secs() + 600;
+        for index in 0..MAX_USED_LOGIN_CSRF + 10 {
+            let token = format!("nonce{index}.{expiry}.mac");
+            state.consume_login_csrf(&token, now);
+        }
+        assert_eq!(state.used_login_csrf.len(), MAX_USED_LOGIN_CSRF);
     }
 
     #[test]

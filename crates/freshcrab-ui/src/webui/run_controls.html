@@ -27,7 +27,8 @@
       if (response.ok) {
         status.textContent = action === 'cancel' ? 'Cancellation requested. Refresh after the next cycle.' : 'Update queued. Refresh to see progress.';
       } else {
-        status.textContent = response.status === 409 ? 'Run changed or no longer eligible. Refresh this page.' : 'Request failed. Check planner status and refresh.';
+        const data = await response.json().catch(() => ({}));
+        status.textContent = data.error || (response.status === 409 ? 'Run changed or no longer eligible. Refresh this page.' : 'Request failed. Check planner status and refresh.');
       }
     } catch {
       status.textContent = 'Could not confirm the request. Refresh to check the run.';

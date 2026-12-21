@@ -22,6 +22,7 @@ pub(super) fn handle(
     config_path: &str,
     dry_run_override: Option<bool>,
     remote: Option<SocketAddr>,
+    mutation_token: Option<&str>,
 ) -> Response {
     let response = post(
         request,
@@ -30,6 +31,7 @@ pub(super) fn handle(
         config_path,
         dry_run_override,
         remote,
+        mutation_token,
         checks::current_instance,
     );
     eprintln!(
@@ -39,6 +41,7 @@ pub(super) fn handle(
     response
 }
 
+#[allow(clippy::too_many_arguments)]
 fn post(
     request: &HttpRequest,
     queue: &Mutex<Queue>,
@@ -46,14 +49,19 @@ fn post(
     config_path: &str,
     dry_run_override: Option<bool>,
     remote: Option<SocketAddr>,
+    mutation_token: Option<&str>,
     resolve: impl FnOnce() -> Option<String>,
 ) -> Response {
-    // A loopback connection alone does not establish that the UI checked its caller.
-    // Update-check is loopback-only: no bearer token opens it,
-    // and a presented header fails closed rather than being
-    // laundered by a loopback proxy hop.
-    if let Some(refusal) = Response::loopback_only_refusal(remote, request.authorization.as_deref())
-    {
+    // Loopback-only: a loopback peer with no credential, or
+    // the UI attesting its validated loopback caller with
+    // the server-side token plus the protocol header.
+    if let Some(refusal) = loopback_only_attestation_refusal(
+        remote,
+        request.authorization.as_deref(),
+        mutation_token,
+        request.update_check_v1,
+        UPDATE_CHECK_PROTOCOL_MESSAGE,
+    ) {
         return refusal;
     }
     if request.method != "POST" {
@@ -219,6 +227,7 @@ mod tests {
                 config.to_str().unwrap(),
                 None,
                 Some(peer.parse().unwrap()),
+                None,
                 || Some(resolved.get().into()),
             )
         };
@@ -229,7 +238,7 @@ mod tests {
             "protocol header",
             "protocol header",
             "cross-origin",
-            "does not accept a credential",
+            "does not accept a browser credential",
         ];
         for (headers, named) in [
             "",
@@ -258,7 +267,9 @@ mod tests {
         let remote = send(BODY, "192.0.2.1:1234");
         assert_eq!(remote.status, 403);
         assert!(
-            remote.body.contains("host networking"),
+            remote
+                .body
+                .contains("host-loopback published container port"),
             "remote 403 must name the loopback rule, got {}",
             remote.body
         );
@@ -268,7 +279,9 @@ mod tests {
         let legacy_remote = send_with(BODY, "192.0.2.1:1234", "");
         assert_eq!(legacy_remote.status, 403);
         assert!(
-            legacy_remote.body.contains("host networking"),
+            legacy_remote
+                .body
+                .contains("host-loopback published container port"),
             "legacy remote 403 must name the loopback rule, got {}",
             legacy_remote.body
         );
@@ -281,7 +294,7 @@ mod tests {
         assert!(
             credentialed_remote
                 .body
-                .contains("does not accept a credential"),
+                .contains("does not accept a browser credential"),
             "credentialed 403 must name the credential, got {}",
             credentialed_remote.body
         );
@@ -295,42 +308,42 @@ mod tests {
             (
                 "Freshcrab-Update-Check: v2\r\n",
                 "192.0.2.1:1234",
-                "host networking",
+                "host-loopback published container port",
             ),
             (
                 "Freshcrab-Update-Check: v1\r\nfreshcrab-update-check: v1\r\n",
                 "192.0.2.1:1234",
-                "host networking",
+                "host-loopback published container port",
             ),
             (
                 "Freshcrab-Update-Check: v1\r\nOrigin: https://other.example\r\n",
                 "192.0.2.1:1234",
-                "host networking",
+                "host-loopback published container port",
             ),
             (
                 "Freshcrab-Update-Check: v2\r\nAuthorization: Bearer x\r\n",
                 local,
-                "does not accept a credential",
+                "does not accept a browser credential",
             ),
             (
                 "Authorization: Bearer x\r\nFreshcrab-Update-Check: v2\r\n",
                 local,
-                "does not accept a credential",
+                "does not accept a browser credential",
             ),
             (
                 "Freshcrab-Update-Check: v1\r\nfreshcrab-update-check: v1\r\nAuthorization: Bearer x\r\n",
                 local,
-                "does not accept a credential",
+                "does not accept a browser credential",
             ),
             (
                 "Freshcrab-Update-Check: v1\r\nOrigin: https://other.example\r\nAuthorization: Bearer x\r\n",
                 local,
-                "does not accept a credential",
+                "does not accept a browser credential",
             ),
             (
                 "Freshcrab-Update-Check: v1\r\nOrigin: http://localhost:8081\r\nOrigin: http://localhost:8081\r\nAuthorization: Bearer x\r\n",
                 local,
-                "does not accept a credential",
+                "does not accept a browser credential",
             ),
         ] {
             let response = send_with(BODY, peer, headers);
@@ -428,4 +441,69 @@ mod tests {
         assert_eq!(keys, ["id", "status"]);
         assert!(disk.entries().is_empty());
     }
+}
+
+#[cfg(test)]
+mod attestation_tests {
+    use super::*;
+
+    #[test]
+    fn update_check_attested_ui_token_opens_remote_peer() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let queue =
+            Mutex::new(Queue::open(dir.path().join("queue.json").to_str().unwrap()).unwrap());
+        queue.lock().unwrap().check_instance = Some(INSTANCE_FOR_TEST.into());
+        let published = ArcSwap::from_pointee(PublishedState::default());
+        let config = dir.path().join("config.yaml");
+        std::fs::write(&config, "dry_run: false\nreport_only: false\n").unwrap();
+        let token = "test-token-0123456789abcdef0123456789";
+        let remote: SocketAddr = "10.89.0.5:1234".parse().unwrap();
+        let request = |authorization: Option<&str>, protocol: bool| HttpRequest {
+            update_check_v1: protocol,
+            worker_protocol: false,
+            authorization: authorization.map(str::to_string),
+            cookie: None,
+            csrf_token: None,
+            forwarded_proto: None,
+            path: PATH.into(),
+            method: "POST".into(),
+            query: vec![],
+            content_type: Some("application/json".into()),
+            body: BODY_FOR_TEST.as_bytes().to_vec(),
+            loopback_trusted: false,
+            origin_null: false,
+        };
+        let send = |request: &HttpRequest| {
+            post(
+                request,
+                &queue,
+                &published,
+                config.to_str().unwrap(),
+                None,
+                Some(remote),
+                Some(token),
+                || Some(INSTANCE_FOR_TEST.into()),
+            )
+        };
+        // Attested: passes the loopback gate and queues.
+        let response = send(&request(Some(&format!("Bearer {token}")), true));
+        assert_eq!(response.status, 202, "{}", response.body);
+        // Token without protocol header names the protocol.
+        let response = send(&request(Some(&format!("Bearer {token}")), false));
+        assert_eq!(response.status, 403);
+        assert!(
+            response.body.contains("protocol header"),
+            "{}",
+            response.body
+        );
+        // Wrong or absent token stays a topology refusal.
+        for authorization in [Some("Bearer wrong-token-0123456789abcdef"), None] {
+            let response = send(&request(authorization, true));
+            assert_eq!(response.status, 403, "{authorization:?} {}", response.body);
+        }
+    }
+
+    const INSTANCE_FOR_TEST: &str = "obs/https/api.opensuse.org";
+    const BODY_FOR_TEST: &str =
+        r#"{"instance":"obs/https/api.opensuse.org","target":"factory","package":"foo"}"#;
 }

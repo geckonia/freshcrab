@@ -186,26 +186,43 @@ services:
     # non-loopback bind there would serve the dashboard
     # unauthenticated. The check is the --hash-password flag the
     # auth build adds; an older image refuses to start instead.
+    # The published port is host-loopback only, but the peer
+    # the UI sees for it is the bridge hairpin (rootless
+    # podman: this container's own address; docker: the
+    # bridge gateway), never 127.0.0.1. Discover both at
+    # start and attest them as loopback-publish sources so
+    # the host-loopback dashboard is passwordless while
+    # every other peer (caddy included: its own address,
+    # plus forwarded headers, which void the attestation)
+    # still signs in. An operator-set
+    # FRESHCRAB_UI_LOOPBACK_PEERS in an override file wins
+    # over discovery. Widening the published bind voids
+    # this: the attested peers then carry network clients.
     entrypoint:
       - /bin/bash
       - -ec
-      - >-
-        freshcrab-ui --help | grep -q -- --hash-password ||
-        { echo "freshcrab-ui: image has no UI password auth;
-        set FRESHCRAB_VERSION to a release that includes it" >&2;
-        exit 78; };
-        exec freshcrab-ui --bind 0.0.0.0 --port 8080
-        --daemon-url http://freshcrab:8081
+      - |
+        freshcrab-ui --help | grep -q -- --discover-loopback-peers || {
+          echo "freshcrab-ui: image has no UI password auth; set FRESHCRAB_VERSION to a release that includes it" >&2
+          exit 78
+        }
+        exec freshcrab-ui --bind 0.0.0.0 --port 8080 --daemon-url http://freshcrab:8081 --discover-loopback-peers
     environment:
       # Argon2id hash from `freshcrab-ui --hash-password`; the
       # plaintext password is configured nowhere. Required: the
       # UI binds 0.0.0.0 inside the bridge and refuses to start
       # without a password hash.
-      FRESHCRAB_UI_PASSWORD_HASH_FILE: /run/secrets/ui_password_hash
+      - FRESHCRAB_UI_PASSWORD_HASH_FILE=/run/secrets/ui_password_hash
       # Same bearer token as the daemon, held server-side and
-      # forwarded only on signed-in mutations.
-      FRESHCRAB_API_TOKEN_FILE: /run/secrets/api_token
-      # FRESHCRAB_UI_USER: freshcrab   # default username
+      # forwarded only on authorized mutations and loopback attestation.
+      - FRESHCRAB_API_TOKEN_FILE=/run/secrets/api_token
+      # Unset discovers hairpin peers (the entrypoint flag);
+      # explicit empty in .env disables attestation; a value
+      # pins the peer list. Passthrough form: unset stays
+      # unset in the container, which is how the binary
+      # tells disable from discover.
+      - FRESHCRAB_UI_LOOPBACK_PEERS
+      # - FRESHCRAB_UI_USER=freshcrab   # default username
     secrets:
       - ui_password_hash
       - api_token
@@ -222,6 +239,9 @@ services:
       freshcrab:
         condition: service_healthy
     healthcheck:
+      # Loopback peer + local Host is passwordless, so
+      # /login bounces to / with 303; 200 is the sign-in
+      # form shape. Either proves the listener is up.
       test:
         - CMD
         - python3
@@ -230,7 +250,7 @@ services:
           import http.client,sys;
           c=http.client.HTTPConnection('127.0.0.1',8080,timeout=3);
           c.request('GET','/login');
-          sys.exit(0 if c.getresponse().status == 200 else 1)
+          sys.exit(0 if c.getresponse().status in (200,303) else 1)
       interval: 15s
       timeout: 5s
       start_period: 15s

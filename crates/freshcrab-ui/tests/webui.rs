@@ -89,7 +89,7 @@ fn route_test_with_budget(
                 .any(|(key, value)| key == "package" && value == &entry.package)
         })
         .and_then(item_log::initial_page);
-    freshcrab_ui::webui::route_html(request, &state, worker_log.as_ref(), None)
+    freshcrab_ui::webui::route_html(request, &state, worker_log.as_ref(), None, true)
 }
 
 fn route_decide_published_test(
@@ -297,6 +297,7 @@ fn get(path: &str) -> HttpRequest {
     };
     HttpRequest {
         update_check_v1: false,
+        worker_protocol: false,
         authorization: None,
         cookie: None,
         csrf_token: None,
@@ -306,6 +307,8 @@ fn get(path: &str) -> HttpRequest {
         query: parse_query(query),
         body: Vec::new(),
         content_type: None,
+        loopback_trusted: false,
+        origin_null: false,
     }
 }
 
@@ -770,6 +773,7 @@ fn test_observer(queue_path: &str) -> Arc<Mutex<Observer>> {
 fn post_decide(path: &str, body: &str) -> HttpRequest {
     HttpRequest {
         update_check_v1: false,
+        worker_protocol: false,
         authorization: None,
         cookie: None,
         csrf_token: None,
@@ -779,6 +783,8 @@ fn post_decide(path: &str, body: &str) -> HttpRequest {
         query: Vec::new(),
         body: body.as_bytes().to_vec(),
         content_type: Some("application/json".to_string()),
+        loopback_trusted: false,
+        origin_null: false,
     }
 }
 
@@ -893,6 +899,7 @@ fn dashboard_pages_keep_escaped_details_and_empty_states() {
         Item::Updater(&snapshot.entries[0]),
         None,
         None,
+        true,
     );
     let queue = route_test(&get("/"), &snapshot, &config).body;
     for html in [&item, &queue] {
@@ -996,6 +1003,7 @@ fn cycle_tab_renders_tool_metrics() {
                 ),
             ]),
         },
+        true,
     );
     assert!(html.contains("<div id=\"tool-metrics\"><h2>Tool metrics</h2>"));
     assert!(html.contains("<div id=\"efficiency-metrics\"><h2>Efficiency metrics</h2>"));
@@ -1035,6 +1043,7 @@ fn cycle_tab_renders_tool_metrics() {
         None,
         &freshcrab::api_dto::ToolMetricsDto::default(),
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
+        true,
     );
     assert!(html.contains("rpmcrab</th><td>no metrics reported yet</td>"));
 }
@@ -1056,6 +1065,7 @@ fn expired_cooldown_renders_expired_not_a_dash() {
         None,
         &freshcrab::api_dto::ToolMetricsDto::default(),
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
+        true,
     );
     assert!(
         html.contains("<dt>Cooldown</dt><dd>expired</dd>"),
@@ -1094,6 +1104,7 @@ fn dashboard_tabs_are_shareable_and_only_render_the_selected_section() {
             None,
             &freshcrab::api_dto::ToolMetricsDto::default(),
             &freshcrab::api_dto::EfficiencyMetricsDto::default(),
+            true,
         );
         assert!(html.contains(text), "missing {text}");
         assert!(html.contains("Store-read snapshot:"));
@@ -1182,6 +1193,7 @@ fn dashboard_rows_with_the_same_updated_at_render_the_same_age() {
         None,
         &freshcrab::api_dto::ToolMetricsDto::default(),
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
+        true,
     );
     let age_of = |handle: &str| -> String {
         let row = html
@@ -1457,6 +1469,7 @@ fn dashboard_suppresses_orphaned_section_on_unreadable_config() {
         None,
         &freshcrab::api_dto::ToolMetricsDto::default(),
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
+        true,
     );
     assert!(
         html.contains("instance scan unavailable, orphaned state unknown"),
@@ -1479,6 +1492,7 @@ fn dashboard_suppresses_orphaned_section_on_unreadable_config() {
         None,
         &freshcrab::api_dto::ToolMetricsDto::default(),
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
+        true,
     );
     assert!(
         html.contains("orphaned instance gone: 2 record(s)"),
@@ -1506,6 +1520,7 @@ fn dashboard_shows_last_good_config_banner_on_unreadable_config() {
         None,
         &freshcrab::api_dto::ToolMetricsDto::default(),
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
+        true,
     );
     // The banner names the last good config and the live
     // pause, not an unknown kill-switch state on defaults.
@@ -1526,6 +1541,7 @@ fn dashboard_shows_last_good_config_banner_on_unreadable_config() {
         None,
         &freshcrab::api_dto::ToolMetricsDto::default(),
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
+        true,
     );
     assert!(!html.contains("Kill switch"), "got: {html}");
 }
@@ -1548,6 +1564,7 @@ fn dashboard_shows_kill_switch_banner() {
         None,
         &freshcrab::api_dto::ToolMetricsDto::default(),
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
+        true,
     );
     assert!(html.contains("Kill switch is ON"), "got: {html}");
     assert!(
@@ -1572,6 +1589,7 @@ fn dashboard_escapes_store_values() {
         None,
         &freshcrab::api_dto::ToolMetricsDto::default(),
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
+        true,
     );
     assert!(html.contains("&lt;b&gt;evil&lt;/b&gt;"), "got: {html}");
     assert!(!html.contains("<b>evil</b>"), "got: {html}");
@@ -1630,7 +1648,7 @@ fn item_page_shows_every_field_and_the_forge_link() {
     let item = item_from_query(&snapshot, &parse_query("kind=review&ref=obs:123"))
         .unwrap()
         .unwrap();
-    let html = freshcrab_ui::webui::render_item(&snapshot, &config, item, None, None);
+    let html = freshcrab_ui::webui::render_item(&snapshot, &config, item, None, None, true);
     assert!(html.contains("Store-read snapshot as of"), "got: {html}");
     assert!(
         html.contains("https://build.opensuse.org/request/show/123"),
@@ -1643,7 +1661,7 @@ fn item_page_shows_every_field_and_the_forge_link() {
     let item = item_from_query(&snapshot, &parse_query("kind=updater&package=theta"))
         .unwrap()
         .unwrap();
-    let html = freshcrab_ui::webui::render_item(&snapshot, &config, item, None, None);
+    let html = freshcrab_ui::webui::render_item(&snapshot, &config, item, None, None, true);
     assert!(
         html.contains("https://build.opensuse.org/request/show/456"),
         "got: {html}"
@@ -1661,6 +1679,7 @@ fn dashboard_browser() {
     let config = live_config();
     let request = HttpRequest {
         update_check_v1: false,
+        worker_protocol: false,
         authorization: None,
         cookie: None,
         csrf_token: None,
@@ -1670,6 +1689,8 @@ fn dashboard_browser() {
         query: parse_query("q=pkg&page=1"),
         body: Vec::new(),
         content_type: None,
+        loopback_trusted: false,
+        origin_null: false,
     };
     let mut snapshot = state.read_published().unwrap().snapshot;
     Arc::make_mut(&mut snapshot).check_instance = Some("obs/https/api.opensuse.org".into());
@@ -1683,6 +1704,7 @@ fn dashboard_browser() {
         None,
         &freshcrab::api_dto::ToolMetricsDto::default(),
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
+        true,
     );
     std::fs::write(dir.path().join("index.html"), html).unwrap();
     let mut paged = canned_snapshot();
@@ -1744,6 +1766,7 @@ fn dashboard_browser() {
         Some(&initial_poll),
         &freshcrab::api_dto::ToolMetricsDto::default(),
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
+        true,
     );
     std::fs::write(dir.path().join("cycle.html"), cycle_html).unwrap();
     let capture = |name| {
@@ -1972,6 +1995,7 @@ fn dashboard_shows_cycle_and_poll_status() {
         Some(&poll),
         &freshcrab::api_dto::ToolMetricsDto::default(),
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
+        true,
     );
     // The client refresh matches the server fallback for a
     // failed/skipped poll without a reason.
@@ -2009,6 +2033,7 @@ fn dashboard_shows_cycle_and_poll_status() {
         Some(&poll),
         &freshcrab::api_dto::ToolMetricsDto::default(),
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
+        true,
     );
     let html = html.split("<script>").next().unwrap();
     assert!(html.contains("Cycle in progress"), "got: {html}");
@@ -2031,6 +2056,7 @@ fn dashboard_shows_cycle_and_poll_status() {
         Some(&poll),
         &freshcrab::api_dto::ToolMetricsDto::default(),
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
+        true,
     );
     let html = html.split("<script>").next().unwrap();
     assert!(html.contains("Cycle in progress since"), "got: {html}");
@@ -2049,6 +2075,7 @@ fn dashboard_shows_cycle_and_poll_status() {
         None,
         &freshcrab::api_dto::ToolMetricsDto::default(),
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
+        true,
     );
     let html = html.split("<script>").next().unwrap();
     assert!(html.contains("No cycle completed yet."), "got: {html}");
@@ -2092,6 +2119,7 @@ fn dashboard_shows_cycle_and_poll_status() {
             Some(&retained),
             &freshcrab::api_dto::ToolMetricsDto::default(),
             &freshcrab::api_dto::EfficiencyMetricsDto::default(),
+            true,
         );
         let html = html.split("<script>").next().unwrap();
         assert!(html.contains(label), "outcome label: {html}");
@@ -2133,6 +2161,7 @@ fn dashboard_shows_cycle_and_poll_status() {
             Some(&poll),
             &freshcrab::api_dto::ToolMetricsDto::default(),
             &freshcrab::api_dto::EfficiencyMetricsDto::default(),
+            true,
         );
         let html = html.split("<script>").next().unwrap();
         assert!(html.contains(label), "outcome label: {html}");
@@ -2386,6 +2415,7 @@ fn huge_page_number_does_not_panic_and_renders_empty() {
         None,
         &freshcrab::api_dto::ToolMetricsDto::default(),
         &freshcrab::api_dto::EfficiencyMetricsDto::default(),
+        true,
     );
     assert!(
         html.contains("Page 99 is past the end of the list"),
@@ -3256,15 +3286,14 @@ fn assert_decision_form(html: &str, endpoint: &str) {
     assert!(!html.contains("data-token"), "{html}");
     assert!(!html.contains("name=\"token\""), "{html}");
     assert!(html.contains("daemon token stays on the server"), "{html}");
-    // The explanation must not imply loopback alone suffices
-    // once a password is configured: sign-in then applies to
-    // every peer, loopback included.
+    // Loopback suffices; sign-in applies to every
+    // non-loopback peer.
     assert!(
-        html.contains("sign-in when a password is configured, loopback included"),
+        html.contains("loopback dashboard, or dashboard sign-in when a password is configured"),
         "{html}"
     );
     assert!(
-        html.contains("with no password configured, a loopback connection suffices"),
+        html.contains("a signed-in remote connection opens it"),
         "{html}"
     );
     assert!(
@@ -3356,6 +3385,7 @@ fn item_page_priority_form_posts_to_the_priority_endpoint() {
                 Item::Updater(&snapshot.entries[0]),
                 None,
                 None,
+                true,
             ),
             "alpha",
             "routine",
@@ -3367,6 +3397,7 @@ fn item_page_priority_form_posts_to_the_priority_endpoint() {
                 Item::Reviewer(&snapshot.reviews[0]),
                 None,
                 None,
+                true,
             ),
             "obs:2",
             "hotfix",
@@ -3405,7 +3436,7 @@ fn item_page_priority_form_posts_to_the_priority_endpoint() {
         assert!(!html.contains("name=\"token\""), "{html}");
         assert!(html.contains("daemon token stays on the server"), "{html}");
         assert!(
-            html.contains("sign-in when a password is configured, loopback included"),
+            html.contains("loopback dashboard, or dashboard sign-in when a password is configured"),
             "{html}"
         );
     }
@@ -3472,6 +3503,7 @@ fn interactive_review_renders_only_for_escalated_items() {
         Item::Updater(&snapshot.entries[0]),
         Some(&view),
         None,
+        true,
     );
     assert!(html.contains("Interactive review"), "{html}");
     assert!(html.contains("data-decide=\"/api/decide\""), "{html}");
@@ -3490,9 +3522,10 @@ fn interactive_review_renders_only_for_escalated_items() {
         Item::Updater(&snapshot.entries[0]),
         Some(&view),
         None,
+        true,
     );
     assert!(
-        html.contains("dashboard sign-in when a password is configured, loopback included"),
+        html.contains("loopback dashboard, or dashboard sign-in when a password is configured"),
         "{html}"
     );
     assert!(!html.contains("data-token"), "{html}");
@@ -3505,6 +3538,7 @@ fn interactive_review_renders_only_for_escalated_items() {
         Item::Updater(&snapshot.entries[0]),
         Some(&plain),
         None,
+        true,
     );
     assert!(!html.contains("data-decide=\""), "{html}");
 
@@ -3520,6 +3554,7 @@ fn interactive_review_renders_only_for_escalated_items() {
             Item::Updater(&snapshot.entries[0]),
             Some(&blank),
             None,
+            true,
         );
         assert!(!html.contains("data-decide=\""), "{empty:?}: {html}");
     }
@@ -3537,6 +3572,7 @@ fn interactive_review_renders_only_for_escalated_items() {
         Item::Reviewer(&snapshot.reviews[0]),
         None,
         None,
+        true,
     );
     assert!(
         html.contains("data-decide=\"/api/review-decide\""),
@@ -3551,6 +3587,7 @@ fn interactive_review_renders_only_for_escalated_items() {
         Item::Reviewer(&snapshot.reviews[0]),
         None,
         None,
+        true,
     );
     assert_decision_form(&html, "/api/review-decide");
     // Two decision sections on one page each carry a scoped,
@@ -3598,6 +3635,7 @@ fn interactive_review_renders_only_for_escalated_items() {
         Item::Reviewer(&snapshot.reviews[0]),
         None,
         None,
+        true,
     );
     assert!(!html.contains("data-decide=\""), "{html}");
     // An empty or whitespace escalation revision renders no
@@ -3610,6 +3648,7 @@ fn interactive_review_renders_only_for_escalated_items() {
             Item::Reviewer(&snapshot.reviews[0]),
             None,
             None,
+            true,
         );
         assert!(!html.contains("data-decide=\""), "{empty:?}: {html}");
     }
@@ -3622,6 +3661,7 @@ fn interactive_review_renders_only_for_escalated_items() {
         Item::Reviewer(&snapshot.reviews[0]),
         None,
         None,
+        true,
     );
     assert!(!html.contains("data-decide=\""), "{html}");
 
@@ -3630,4 +3670,37 @@ fn interactive_review_renders_only_for_escalated_items() {
     let page = route_test(&get("/?tab=escalated"), &snapshot, &config).body;
     assert!(page.contains("esc-pkg"), "{page}");
     assert!(page.contains("escalated at"), "{page}");
+}
+
+#[test]
+fn remote_dashboard_disables_loopback_only_controls() {
+    // A signed-in remote caller gets loopback-only controls
+    // disabled and named, never an enabled button whose
+    // submit 403s; the loopback caller keeps them enabled.
+    let mut snapshot = canned_snapshot();
+    snapshot.check_instance = Some("obs/https/api.opensuse.org".into());
+    let config = canned_config();
+    let query = ListQuery::from_dashboard(&[]);
+    let render = |loopback_caller: bool| {
+        freshcrab_ui::webui::render_dashboard(
+            &snapshot,
+            &canned_panel(&snapshot, &config),
+            &config,
+            &query,
+            None,
+            &CycleStatus::default(),
+            None,
+            &freshcrab::api_dto::ToolMetricsDto::default(),
+            &freshcrab::api_dto::EfficiencyMetricsDto::default(),
+            loopback_caller,
+        )
+    };
+    let remote = render(false);
+    assert!(
+        remote.contains("<button type=\"submit\" disabled>Request check</button>"),
+        "remote update-check button not disabled"
+    );
+    assert!(remote.contains("disabled on this connection"));
+    let local = render(true);
+    assert!(local.contains("<button type=\"submit\">Request check</button>"));
 }

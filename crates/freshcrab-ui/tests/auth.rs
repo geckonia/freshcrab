@@ -35,11 +35,19 @@ fn request(method: &str, path: &str) -> HttpRequest {
         body: Vec::new(),
         content_type: None,
         update_check_v1: false,
+        worker_protocol: false,
         authorization: None,
         cookie: None,
         csrf_token: None,
         forwarded_proto: None,
+        loopback_trusted: false,
+        origin_null: false,
     }
+}
+
+fn trusted(mut req: HttpRequest) -> HttpRequest {
+    req.loopback_trusted = true;
+    req
 }
 
 fn loopback() -> Option<SocketAddr> {
@@ -309,6 +317,41 @@ fn login_form_session_cookie_flags_and_logout() {
 }
 
 #[test]
+fn loopback_logout_invalidates_presented_session() {
+    let mut server = auth_server();
+    let (session, _csrf) = login(&mut server, remote());
+    let mut page = trusted(request("GET", "/"));
+    page.cookie = Some(session.clone());
+    let response = server.handle(&page, loopback());
+    assert_eq!(response.status, 503);
+    assert!(body(&response).contains("/logout"));
+    let loopback_csrf = body(&response)
+        .split("<meta name=\"csrf-token\" content=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("loopback page carries CSRF meta")
+        .to_string();
+    let loopback_cookie = set_cookies(&response)
+        .into_iter()
+        .find(|cookie| cookie.starts_with("freshcrab_loopback_csrf="))
+        .expect("loopback page sets CSRF cookie")
+        .split(";")
+        .next()
+        .unwrap()
+        .to_string();
+    let mut logout = trusted(request("POST", "/logout"));
+    logout.cookie = Some(format!("{session}; {loopback_cookie}"));
+    logout.content_type = Some("application/x-www-form-urlencoded".to_string());
+    logout.body = format!("csrf_token={loopback_csrf}").into_bytes();
+    let response = server.handle(&logout, loopback());
+    assert_eq!(response.status, 303);
+    assert_eq!(header(&response, "location"), Some("/"));
+    let mut page = request("GET", "/");
+    page.cookie = Some(session);
+    assert_eq!(server.handle(&page, remote()).status, 303);
+}
+
+#[test]
 fn duplicate_session_cookie_invalidates_both_values() {
     let mut server = auth_server();
     let live = |server: &mut UiServer, session: &str| {
@@ -473,11 +516,11 @@ fn wrong_password_generic_error_and_login_csrf() {
             .any(|cookie| cookie.starts_with("freshcrab_login_csrf=")),
         "expired-form response sets no fresh login CSRF cookie"
     );
-    // The login CSRF token is a stateless signed
-    // double-submit: it verifies until expiry, so the same
-    // form can be submitted again; a tampered token refuses.
+    // A successful sign-in consumes its login CSRF token:
+    // replaying the same form pair cannot mint a second
+    // session; a tampered token refuses too.
     let (csrf, cookie) = login_form(&mut server, remote());
-    for expected in [303, 303] {
+    for expected in [303, 403] {
         let mut post = request("POST", "/login");
         post.content_type = Some("application/x-www-form-urlencoded".to_string());
         post.cookie = Some(cookie.clone());
@@ -570,8 +613,9 @@ fn session_mutations_require_csrf_and_loopback_only_stays_loopback() {
             "{path} loopback with forged CSRF"
         );
     }
-    // Loopback-only mutations stay loopback-peer-only even
-    // authenticated with CSRF; from loopback they proceed.
+    // Loopback-only mutations stay loopback-caller-only even
+    // authenticated with CSRF: a session arriving on a raw
+    // loopback peer (same-host proxy shape) is refused too.
     for path in [
         "/api/update-check",
         "/api/scope/preview",
@@ -588,15 +632,15 @@ fn session_mutations_require_csrf_and_loopback_only_stays_loopback() {
             server
                 .handle(&mutation(path, Some(&csrf)), loopback())
                 .status,
-            503,
-            "{path} loopback"
+            403,
+            "{path} session on loopback peer"
         );
     }
     // Scope read likewise.
     let mut scope = request("GET", "/api/scope");
     scope.cookie = Some(session.clone());
     assert_eq!(server.handle(&scope, remote()).status, 403);
-    assert_eq!(server.handle(&scope, loopback()).status, 503);
+    assert_eq!(server.handle(&scope, loopback()).status, 403);
 }
 
 #[test]
@@ -807,7 +851,13 @@ fn loopback_without_password_unchanged() {
     let mut mutation = request("POST", "/api/decide");
     mutation.content_type = Some("application/json".to_string());
     mutation.body = b"{}".to_vec();
-    assert_eq!(server.handle(&mutation, loopback()).status, 503);
+    assert_eq!(
+        server.handle(&trusted(mutation.clone()), loopback()).status,
+        503
+    );
+    // Raw loopback peer without parser attestation is the
+    // same-host proxy shape: forwarded headers voided it.
+    assert_eq!(server.handle(&mutation, loopback()).status, 403);
     assert_eq!(server.handle(&mutation, remote()).status, 403);
     assert_eq!(
         server
@@ -823,7 +873,7 @@ fn non_loopback_bind_without_password_refused() {
     assert!(validate_bind("127.0.0.1".parse().unwrap(), None).is_ok());
     // serve() refuses before binding, so this returns at once.
     let daemon = DaemonUrl::parse("http://127.0.0.1:1").unwrap();
-    let error = freshcrab_ui::serve(daemon, "0.0.0.0", 0, None, None).unwrap_err();
+    let error = freshcrab_ui::serve(daemon, "0.0.0.0", 0, None, None, Vec::new()).unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
     assert!(error.to_string().contains("non-loopback"), "{error}");
 }
@@ -836,15 +886,15 @@ fn parser_browser_auth_origin_and_headers() {
     // allowed with it; scope stays local either way.
     let wire = "GET / HTTP/1.1\r\nHost: dashboard.example\r\nOrigin: https://dashboard.example\r\nSec-Fetch-Site: same-origin\r\nCookie: freshcrab_session=abc\r\nX-CSRF-Token: xyz\r\nX-Forwarded-Proto: https\r\n\r\n";
     assert!(read_request(&mut wire.as_bytes(), deadline, loopback()).is_err());
-    let parsed = read_request_ui(&mut wire.as_bytes(), deadline, loopback(), true).unwrap();
+    let parsed = read_request_ui(&mut wire.as_bytes(), deadline, loopback(), true, &[]).unwrap();
     assert_eq!(parsed.cookie.as_deref(), Some("freshcrab_session=abc"));
     assert_eq!(parsed.csrf_token.as_deref(), Some("xyz"));
     assert_eq!(parsed.forwarded_proto.as_deref(), Some("https"));
     let scope_wire = "POST /api/scope/apply HTTP/1.1\r\nHost: dashboard.example\r\nOrigin: https://dashboard.example\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
-    assert!(read_request_ui(&mut scope_wire.as_bytes(), deadline, loopback(), true).is_err());
+    assert!(read_request_ui(&mut scope_wire.as_bytes(), deadline, loopback(), true, &[]).is_err());
     // Cross-site origin refuses even with browser auth.
     let cross = "POST /api/decide HTTP/1.1\r\nHost: dashboard.example\r\nOrigin: https://evil.example\r\nSec-Fetch-Site: cross-site\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
-    assert!(read_request_ui(&mut cross.as_bytes(), deadline, loopback(), true).is_err());
+    assert!(read_request_ui(&mut cross.as_bytes(), deadline, loopback(), true, &[]).is_err());
     // Duplicate browser-auth headers are malformed under
     // browser auth, never picked between. Without browser
     // auth (the daemon parse, and the UI with no password)
@@ -860,10 +910,10 @@ fn parser_browser_auth_origin_and_headers() {
             "GET /api/queue HTTP/1.1\r\nHost: localhost\r\n{header}: {first}\r\n{header}: {second}\r\n\r\n"
         );
         assert!(
-            read_request_ui(&mut duplicate.as_bytes(), deadline, loopback(), true).is_err(),
+            read_request_ui(&mut duplicate.as_bytes(), deadline, loopback(), true, &[]).is_err(),
             "duplicate {header} parsed under browser auth"
         );
-        let parsed = read_request_ui(&mut duplicate.as_bytes(), deadline, loopback(), false)
+        let parsed = read_request_ui(&mut duplicate.as_bytes(), deadline, loopback(), false, &[])
             .unwrap_or_else(|e| panic!("duplicate {header} refused without browser auth: {e:?}"));
         assert_eq!(parsed.cookie, None, "duplicate {header}");
         assert_eq!(parsed.csrf_token, None, "duplicate {header}");
@@ -872,7 +922,7 @@ fn parser_browser_auth_origin_and_headers() {
         // captured, without browser auth.
         let single =
             format!("GET /api/queue HTTP/1.1\r\nHost: localhost\r\n{header}: {first}\r\n\r\n");
-        let parsed = read_request_ui(&mut single.as_bytes(), deadline, loopback(), false)
+        let parsed = read_request_ui(&mut single.as_bytes(), deadline, loopback(), false, &[])
             .unwrap_or_else(|e| panic!("single {header} refused without browser auth: {e:?}"));
         assert_eq!(parsed.cookie, None, "single {header}");
         assert_eq!(parsed.csrf_token, None, "single {header}");
@@ -880,8 +930,8 @@ fn parser_browser_auth_origin_and_headers() {
     }
     // Case-insensitive duplicates count too under browser auth.
     let duplicate = "GET / HTTP/1.1\r\nHost: localhost\r\nCookie: a=1\r\ncookie: b=2\r\n\r\n";
-    assert!(read_request_ui(&mut duplicate.as_bytes(), deadline, loopback(), true).is_err());
-    assert!(read_request_ui(&mut duplicate.as_bytes(), deadline, loopback(), false).is_ok());
+    assert!(read_request_ui(&mut duplicate.as_bytes(), deadline, loopback(), true, &[]).is_err());
+    assert!(read_request_ui(&mut duplicate.as_bytes(), deadline, loopback(), false, &[]).is_ok());
     // The plain no-browser-auth entry point agrees.
     let parsed = read_request(&mut duplicate.as_bytes(), deadline, loopback()).unwrap();
     assert_eq!(parsed.cookie, None);
@@ -1133,7 +1183,7 @@ fn parser_auth_posts_refuse_cross_site() {
                 "POST {path} HTTP/1.1\r\nHost: dashboard.example\r\n{headers}\r\nContent-Length: 0\r\n\r\n"
             );
             assert!(
-                read_request_ui(&mut wire.as_bytes(), deadline, remote(), true).is_err(),
+                read_request_ui(&mut wire.as_bytes(), deadline, remote(), true, &[]).is_err(),
                 "POST {path} with {headers:?} parsed"
             );
         }
@@ -1150,7 +1200,7 @@ fn parser_auth_posts_refuse_cross_site() {
             );
             let wire = wire.replace("\r\n\r\nContent-Length", "\r\nContent-Length");
             assert!(
-                read_request_ui(&mut wire.as_bytes(), deadline, remote(), true).is_ok(),
+                read_request_ui(&mut wire.as_bytes(), deadline, remote(), true, &[]).is_ok(),
                 "POST {path} with {headers:?} refused"
             );
         }
@@ -1201,10 +1251,18 @@ fn parser_authorization_refuses_cross_site_on_every_route() {
             "Origin: https://evil.example",
             "Origin: null",
         ] {
+            // Origin: null is the webview shape: known reads
+            // accept it, the credential check still decides.
+            if headers == "Origin: null"
+                && matches!(method, "GET" | "HEAD")
+                && matches!(path, "/" | "/api/queue")
+            {
+                continue;
+            }
             let wire = make_wire(method, path, Some(&authorization), headers);
             for peer in [remote(), loopback()] {
                 assert!(
-                    read_request_ui(&mut wire.as_bytes(), deadline, peer, true).is_err(),
+                    read_request_ui(&mut wire.as_bytes(), deadline, peer, true, &[]).is_err(),
                     "{method} {path} with Authorization and {headers:?} parsed for {peer:?}"
                 );
             }
@@ -1221,7 +1279,7 @@ fn parser_authorization_refuses_cross_site_on_every_route() {
             let wire = make_wire(method, path, Some(&authorization), headers);
             for peer in [remote(), loopback()] {
                 assert!(
-                    read_request_ui(&mut wire.as_bytes(), deadline, peer, true).is_ok(),
+                    read_request_ui(&mut wire.as_bytes(), deadline, peer, true, &[]).is_ok(),
                     "{method} {path} with Authorization and {headers:?} refused for {peer:?}"
                 );
             }
@@ -1238,7 +1296,7 @@ fn parser_authorization_refuses_cross_site_on_every_route() {
             "Origin: https://evil.example\r\nSec-Fetch-Site: cross-site",
         );
         assert!(
-            read_request_ui(&mut wire.as_bytes(), deadline, remote(), true).is_err(),
+            read_request_ui(&mut wire.as_bytes(), deadline, remote(), true, &[]).is_err(),
             "GET /api/queue with Authorization {authorization:?} cross-site parsed"
         );
     }
@@ -1250,7 +1308,7 @@ fn parser_authorization_refuses_cross_site_on_every_route() {
     ] {
         let wire = make_wire("POST", "/login/x", Some(&authorization), headers);
         assert!(
-            read_request_ui(&mut wire.as_bytes(), deadline, remote(), true).is_err(),
+            read_request_ui(&mut wire.as_bytes(), deadline, remote(), true, &[]).is_err(),
             "POST /login/x with Authorization and {headers:?} parsed"
         );
     }
@@ -1266,7 +1324,7 @@ fn parser_authorization_refuses_cross_site_on_every_route() {
             "Origin: http://evil.example\r\nSec-Fetch-Site: cross-site",
         );
         assert!(
-            read_request_ui(&mut wire.as_bytes(), deadline, remote(), true).is_ok(),
+            read_request_ui(&mut wire.as_bytes(), deadline, remote(), true, &[]).is_ok(),
             "{method} {path} without Authorization cross-site refused"
         );
         // The daemon parse is unchanged: the LAN read
@@ -1325,7 +1383,7 @@ fn parser_no_password_ui_refuses_public_host_headerless() {
                 "{method} {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
             );
             assert!(
-                read_request_ui(&mut wire.as_bytes(), deadline, loopback(), false).is_err(),
+                read_request_ui(&mut wire.as_bytes(), deadline, loopback(), false, &[]).is_err(),
                 "{method} {path} headerless under Host {host} parsed without a password"
             );
         }
@@ -1334,7 +1392,7 @@ fn parser_no_password_ui_refuses_public_host_headerless() {
             "{method} {path} HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
         );
         assert!(
-            read_request_ui(&mut wire.as_bytes(), deadline, loopback(), false).is_err(),
+            read_request_ui(&mut wire.as_bytes(), deadline, loopback(), false, &[]).is_err(),
             "{method} {path} with no Host parsed without a password"
         );
     }
@@ -1350,7 +1408,7 @@ fn parser_no_password_ui_refuses_public_host_headerless() {
                 "{method} {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
             );
             assert!(
-                read_request_ui(&mut wire.as_bytes(), deadline, loopback(), false).is_ok(),
+                read_request_ui(&mut wire.as_bytes(), deadline, loopback(), false, &[]).is_ok(),
                 "{method} {path} under local Host {host} refused without a password"
             );
         }
@@ -1363,7 +1421,7 @@ fn parser_no_password_ui_refuses_public_host_headerless() {
             "{method} {path} HTTP/1.1\r\nHost: dashboard.example\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
         );
         assert!(
-            read_request_ui(&mut wire.as_bytes(), deadline, loopback(), true).is_ok(),
+            read_request_ui(&mut wire.as_bytes(), deadline, loopback(), true, &[]).is_ok(),
             "{method} {path} headerless under a public Host refused with a password"
         );
     }
@@ -1398,7 +1456,13 @@ fn parser_public_host_reverse_proxy_limits() {
     // the guard.
     let deadline = Instant::now() + Duration::from_secs(5);
     let parse = |wire: &str, browser_auth: bool| {
-        read_request_ui(&mut wire.as_bytes(), deadline, loopback(), browser_auth)
+        read_request_ui(
+            &mut wire.as_bytes(),
+            deadline,
+            loopback(),
+            browser_auth,
+            &[],
+        )
     };
     let browser = |method: &str, path: &str| {
         format!(
@@ -1513,25 +1577,25 @@ fn parser_browser_auth_loopback_only_refusal_naming() {
         // Browser auth, loopback peer (the public-Host proxy
         // shape): refused, but never with the credential
         // message.
-        let result = read_request_ui(&mut wire.as_bytes(), deadline, loopback(), true);
+        let result = read_request_ui(&mut wire.as_bytes(), deadline, loopback(), true, &[]);
         match result {
             Err(freshcrab::api::ParseError::Forbidden(message, _)) => assert!(
-                !message.contains("does not accept a credential")
-                    && !message.contains("remove the Authorization"),
-                "{method} {path} browser-auth loopback refusal named the credential: {message}"
+                message.contains("requires a loopback connection")
+                    && !message.contains("does not accept a browser credential"),
+                "{method} {path} browser-auth loopback proxy refusal must name topology: {message}"
             ),
-            Err(_) => {}
+            Err(other) => panic!("{method} {path} loopback proxy refusal was {other:?}"),
             Ok(_) => panic!("{method} {path} under a public Host parsed with browser auth"),
         }
         // Browser auth, remote peer: the topology message
         // names the cause, not the sign-in credential.
-        let result = read_request_ui(&mut wire.as_bytes(), deadline, remote(), true);
+        let result = read_request_ui(&mut wire.as_bytes(), deadline, remote(), true, &[]);
         assert!(
             matches!(
                 result,
                 Err(freshcrab::api::ParseError::Forbidden(message, _))
                     if message.contains("requires a loopback connection")
-                        && !message.contains("does not accept a credential")
+                        && !message.contains("does not accept a browser credential")
             ),
             "{method} {path} browser-auth remote refusal must name the topology: {result:?}"
         );
@@ -1539,12 +1603,12 @@ fn parser_browser_auth_loopback_only_refusal_naming() {
         // the credential naming is unchanged, loopback or
         // remote.
         for peer in [loopback(), remote()] {
-            let result = read_request_ui(&mut wire.as_bytes(), deadline, peer, false);
+            let result = read_request_ui(&mut wire.as_bytes(), deadline, peer, false, &[]);
             assert!(
                 matches!(
                     result,
                     Err(freshcrab::api::ParseError::Forbidden(message, _))
-                        if message.contains("does not accept a credential")
+                        if message.contains("does not accept a browser credential")
                 ),
                 "{method} {path} without browser auth must name the credential: {result:?}"
             );
@@ -1574,7 +1638,7 @@ fn no_password_scope_page_credential_is_named() {
             let response = server.handle(&req, peer);
             assert_eq!(response.status, 403, "{method} {path}");
             assert!(
-                body(&response).contains("does not accept a credential"),
+                body(&response).contains("does not accept a browser credential"),
                 "{method} {path} credential refusal must name the credential: {}",
                 body(&response)
             );
@@ -1585,7 +1649,7 @@ fn no_password_scope_page_credential_is_named() {
     req.authorization = Some("Bearer presented".to_string());
     let response = server.handle(&req, loopback());
     assert_eq!(response.status, 403);
-    assert!(!body(&response).contains("does not accept a credential"));
+    assert!(!body(&response).contains("does not accept a browser credential"));
 }
 
 fn run_hash_password(stdin: &[u8]) -> std::process::Output {
@@ -1796,4 +1860,347 @@ fn stale_logout_csrf_redirects_home_for_fresh_form() {
     // whose fresh page carries the current CSRF token.
     assert_eq!(response.status, 303, "{}", body(&response));
     assert_eq!(header(&response, "location"), Some("/"));
+}
+
+#[test]
+fn loopback_peer_is_passwordless_but_remote_still_signs_in() {
+    let mut server = auth_server();
+    // Loopback: no sign-in redirect, guard passes to the
+    // dead daemon (503), and /login bounces to the dashboard.
+    assert_eq!(
+        server
+            .handle(&trusted(request("GET", "/")), loopback())
+            .status,
+        503
+    );
+    let login = server.handle(&trusted(request("GET", "/login")), loopback());
+    assert_eq!(login.status, 303);
+    assert_eq!(header(&login, "location"), Some("/"));
+    // Remote and unknown peers still sign in.
+    for peer in [remote(), None] {
+        assert_eq!(server.handle(&request("GET", "/"), peer).status, 303);
+    }
+}
+
+#[test]
+fn parser_accepts_origin_null_login_post() {
+    // Webview/sandboxed browsers send Origin: null on the
+    // form POST; the login CSRF double-submit in the handler
+    // is the proof, so the parser must not refuse it.
+    let wire = "POST /login HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nOrigin: null\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 0\r\n\r\n";
+    let deadline = Instant::now() + Duration::from_secs(60);
+    assert!(read_request_ui(&mut wire.as_bytes(), deadline, remote(), true, &[]).is_ok());
+}
+
+#[test]
+fn parser_loopback_attestation_matrix() {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let parse = |wire: &str, peer: Option<SocketAddr>, peers: &[std::net::IpAddr]| {
+        read_request_ui(&mut wire.as_bytes(), deadline, peer, true, peers)
+    };
+    let get = "GET / HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n";
+    assert!(parse(get, loopback(), &[]).unwrap().loopback_trusted);
+    let bridge: std::net::IpAddr = "10.89.0.5".parse().unwrap();
+    assert!(
+        parse(get, peer("10.89.0.5"), &[bridge])
+            .unwrap()
+            .loopback_trusted
+    );
+    assert!(!parse(get, peer("10.89.0.5"), &[]).unwrap().loopback_trusted);
+    assert!(
+        !parse(get, peer("10.89.0.6"), &[bridge])
+            .unwrap()
+            .loopback_trusted
+    );
+    for header in [
+        "X-Forwarded-Proto: https",
+        "X-Forwarded-Proto: http",
+        "X-Forwarded-For: 127.0.0.1",
+        "X-Forwarded-Host: localhost",
+        "Forwarded: for=127.0.0.1",
+    ] {
+        let wire = format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n{header}\r\n\r\n");
+        assert!(
+            !parse(&wire, loopback(), &[]).unwrap().loopback_trusted,
+            "{header}"
+        );
+    }
+    let evil = "GET / HTTP/1.1\r\nHost: evil.example\r\n\r\n";
+    assert!(!parse(evil, loopback(), &[]).unwrap().loopback_trusted);
+    let cross = "POST /api/decide HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nOrigin: https://evil.example\r\nSec-Fetch-Site: cross-site\r\nContent-Length: 0\r\n\r\n";
+    assert!(parse(cross, loopback(), &[]).is_err());
+    let null_csrf = "POST /api/decide HTTP/1.1\r\nHost: example.com\r\nOrigin: null\r\nX-CSRF-Token: abc\r\nContent-Length: 0\r\n\r\n";
+    assert!(parse(null_csrf, remote(), &[]).is_ok());
+    let null_bare = "POST /api/decide HTTP/1.1\r\nHost: example.com\r\nOrigin: null\r\nContent-Length: 0\r\n\r\n";
+    assert!(parse(null_bare, remote(), &[]).is_err());
+    let null_basic = "POST /login/basic HTTP/1.1\r\nHost: example.com\r\nOrigin: null\r\nContent-Length: 0\r\n\r\n";
+    assert!(parse(null_basic, remote(), &[]).is_err());
+}
+
+#[test]
+fn loopback_mutations_require_csrf_and_scope_opens() {
+    let mut server = auth_server().with_loopback_peers(vec!["10.89.0.5".parse().unwrap()]);
+    let page = server.handle(&trusted(request("GET", "/")), peer("10.89.0.5"));
+    assert_eq!(page.status, 503);
+    let csrf = body(&page)
+        .split("<meta name=\"csrf-token\" content=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("loopback page carries CSRF meta")
+        .to_string();
+    let cookie = set_cookies(&page)
+        .into_iter()
+        .find(|cookie| cookie.starts_with("freshcrab_loopback_csrf="))
+        .expect("loopback page sets CSRF cookie")
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    assert!(!body(&page).contains("Log out"));
+    for path in [
+        "/api/priority",
+        "/api/decide",
+        "/api/scope/preview",
+        "/api/update-check",
+        "/api/item/cancel",
+    ] {
+        let mut bare = trusted(request("POST", path));
+        bare.content_type = Some("application/json".to_string());
+        bare.body = b"{}".to_vec();
+        assert_eq!(
+            server.handle(&bare, peer("10.89.0.5")).status,
+            403,
+            "{path} without CSRF"
+        );
+        let mut forged = bare.clone();
+        forged.csrf_token = Some("forged".to_string());
+        forged.cookie = Some(cookie.clone());
+        assert_eq!(
+            server.handle(&forged, peer("10.89.0.5")).status,
+            403,
+            "{path} forged CSRF"
+        );
+        let mut ok = bare.clone();
+        ok.csrf_token = Some(csrf.clone());
+        ok.cookie = Some(cookie.clone());
+        assert_eq!(
+            server.handle(&ok, peer("10.89.0.5")).status,
+            503,
+            "{path} with CSRF"
+        );
+    }
+    let scope = server.handle(&trusted(request("GET", "/api/scope")), peer("10.89.0.5"));
+    assert_eq!(scope.status, 503);
+    let (session, _csrf) = login(&mut server, remote());
+    let mut page = request("GET", "/scope");
+    page.cookie = Some(session);
+    let response = server.handle(&page, remote());
+    assert_eq!(response.status, 403);
+    assert!(
+        body(&response).contains("loopback only"),
+        "{}",
+        body(&response)
+    );
+}
+
+#[test]
+fn loopback_ignores_ambient_basic_and_forwarded_proto() {
+    let mut server = auth_server();
+    let mut req = trusted(request("GET", "/"));
+    req.authorization = Some(basic_header("operator", &format!("{PASSWORD}-wrong")));
+    assert_eq!(server.handle(&req, loopback()).status, 503);
+    let mut proxied = trusted(request("GET", "/"));
+    proxied.forwarded_proto = Some("https".to_string());
+    assert_eq!(server.handle(&proxied, loopback()).status, 303);
+}
+
+#[test]
+fn head_and_hardening_headers() {
+    let mut server = auth_server();
+    let response = server.handle(&trusted(request("HEAD", "/")), loopback());
+    assert_eq!(response.status, 503);
+    assert_eq!(header(&response, "x-content-type-options"), Some("nosniff"));
+    let response = server.handle(&request("PUT", "/login"), remote());
+    assert_eq!(response.status, 405);
+    assert_eq!(header(&response, "allow"), Some("GET, HEAD, POST"));
+    assert!(body(&response).contains("GET or POST"));
+}
+
+#[test]
+fn remote_login_submit_matrix() {
+    // Non-loopback peer through a TLS reverse proxy shape:
+    // forwarded proto voids any loopback attestation, the
+    // password is required, and the full submit flow works.
+    let mut server = auth_server();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let parse = |wire: &str| {
+        read_request_ui(&mut wire.as_bytes(), deadline, remote(), true, &[])
+            .expect("remote wire parses")
+    };
+    let form =
+        parse("GET /login HTTP/1.1\r\nHost: dashboard.example\r\nX-Forwarded-Proto: https\r\n\r\n");
+    assert!(!form.loopback_trusted);
+    let response = server.handle(&form, remote());
+    assert_eq!(response.status, 200);
+    assert!(!body(&response).contains("not encrypted"));
+    let csrf = body(&response)
+        .split("name=\"csrf_token\" value=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("remote login form carries CSRF")
+        .to_string();
+    let cookie = set_cookies(&response)
+        .into_iter()
+        .find(|cookie| cookie.starts_with("freshcrab_login_csrf="))
+        .expect("remote login form sets CSRF cookie")
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let submit = |origin: &str, password: &str, csrf: &str, cookie: &str| {
+        let body = format!(
+            "username=operator&password={}&csrf_token={}&next=%2F",
+            freshcrab::api::encode_query_value(password),
+            freshcrab::api::encode_query_value(csrf)
+        );
+        parse(&format!(
+            "POST /login HTTP/1.1\r\nHost: dashboard.example\r\nX-Forwarded-Proto: https\r\nOrigin: {origin}\r\nContent-Type: application/x-www-form-urlencoded\r\nCookie: {cookie}\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ))
+    };
+    // Wrong password: generic refusal, no session.
+    let response = server.handle(
+        &submit(
+            "https://dashboard.example",
+            &format!("{PASSWORD}-wrong"),
+            &csrf,
+            &cookie,
+        ),
+        remote(),
+    );
+    assert_eq!(response.status, 401);
+    // Correct password, same-origin https: session minted,
+    // Secure cookie under the forwarded-https shape.
+    let (csrf, cookie) = login_form(&mut server, remote());
+    let response = server.handle(
+        &submit("https://dashboard.example", PASSWORD, &csrf, &cookie),
+        remote(),
+    );
+    assert_eq!(response.status, 303, "{}", body(&response));
+    let session_cookie = set_cookies(&response)
+        .into_iter()
+        .find(|cookie| cookie.starts_with("freshcrab_session="))
+        .expect("remote login sets session")
+        .to_string();
+    assert!(session_cookie.contains("Secure"), "{session_cookie}");
+    let session = session_cookie.split(';').next().unwrap().to_string();
+    // Session reads the dashboard; scope stays refused.
+    let mut page = request("GET", "/");
+    page.cookie = Some(session.clone());
+    page.forwarded_proto = Some("https".to_string());
+    assert_eq!(server.handle(&page, remote()).status, 503);
+    let mut scope = request("GET", "/api/scope");
+    scope.cookie = Some(session);
+    scope.forwarded_proto = Some("https".to_string());
+    assert_eq!(server.handle(&scope, remote()).status, 403);
+    // Origin: null remote submit (in-app webview) also works.
+    let (csrf, cookie) = login_form(&mut server, remote());
+    let response = server.handle(&submit("null", PASSWORD, &csrf, &cookie), remote());
+    assert_eq!(response.status, 303, "{}", body(&response));
+    // Cross-origin remote submit refuses at the parser.
+    let body = "username=operator&password=x&csrf_token=y";
+    let wire = format!(
+        "POST /login HTTP/1.1\r\nHost: dashboard.example\r\nX-Forwarded-Proto: https\r\nOrigin: https://evil.example\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    assert!(read_request_ui(&mut wire.as_bytes(), deadline, remote(), true, &[]).is_err());
+}
+
+#[test]
+fn loopback_csrf_token_reused_across_pages_and_scope_page_opens() {
+    let mut server = auth_server();
+    let page = server.handle(&trusted(request("GET", "/")), loopback());
+    let csrf = body(&page)
+        .split("<meta name=\"csrf-token\" content=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("loopback page carries CSRF meta")
+        .to_string();
+    let cookie = set_cookies(&page)
+        .into_iter()
+        .find(|cookie| cookie.starts_with("freshcrab_loopback_csrf="))
+        .expect("loopback page sets CSRF cookie")
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    // Second tab presenting the cookie gets the same token.
+    let mut second = trusted(request("GET", "/"));
+    second.cookie = Some(cookie);
+    let page = server.handle(&second, loopback());
+    assert!(
+        body(&page).contains(&format!("<meta name=\"csrf-token\" content=\"{csrf}\">")),
+        "second page must reuse the presented token"
+    );
+    // Scope page opens for the loopback caller.
+    let scope = server.handle(&trusted(request("GET", "/scope")), loopback());
+    assert_eq!(scope.status, 503);
+}
+
+#[test]
+fn method_not_allowed_carries_one_allow_header() {
+    // The 405 constructor owns Allow; callers adding their
+    // own beside it rendered the header twice (and, on the
+    // proxy scope arm, with a body naming the wrong method).
+    let mut server = auth_server();
+    let (session, _csrf) = login(&mut server, remote());
+    for (method, path, allow) in [
+        ("DELETE", "/login", "GET, HEAD, POST"),
+        ("GET", "/logout", "POST"),
+        ("POST", "/", "GET, HEAD"),
+    ] {
+        let mut req = request(method, path);
+        req.cookie = Some(session.clone());
+        let response = server.handle(&req, remote());
+        assert_eq!(response.status, 405, "{method} {path}: {}", body(&response));
+        let allows: Vec<&str> = response
+            .headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("allow"))
+            .map(|(_, value)| value.as_str())
+            .collect();
+        assert_eq!(allows, [allow], "{method} {path}");
+    }
+}
+
+#[test]
+fn basic_logout_with_null_origin_clears_nothing() {
+    // Origin: null reaches logout only on a CSRF proof. A
+    // Basic logout carries none, so a sandboxed cross-site
+    // form riding cached Basic cannot end the session; the
+    // same Basic logout without the null origin still works.
+    let mut server = auth_server();
+    let (session, _csrf) = login(&mut server, remote());
+    let basic = basic_header("operator", PASSWORD);
+    let mut req = request("POST", "/logout");
+    req.origin_null = true;
+    req.authorization = Some(basic.clone());
+    let response = server.handle(&req, remote());
+    assert_eq!(response.status, 303);
+    assert_eq!(header(&response, "location"), Some("/"));
+    assert!(
+        set_cookies(&response)
+            .iter()
+            .all(|cookie| !cookie.starts_with("freshcrab_session=")),
+        "null-origin Basic logout cleared the cookie"
+    );
+    // The session is still live.
+    let mut page = request("GET", "/");
+    page.cookie = Some(session);
+    assert_eq!(server.handle(&page, remote()).status, 503);
+    // Without the null origin the Basic logout ends it.
+    let mut req = request("POST", "/logout");
+    req.authorization = Some(basic);
+    let response = server.handle(&req, remote());
+    assert_eq!(header(&response, "location"), Some("/login"));
 }

@@ -621,6 +621,7 @@ fn conflict(message: &str) -> Response {
         reason: "Conflict",
         content_type: "application/json",
         body: Response::json_error_body(message),
+        allow: None,
     }
 }
 
@@ -780,15 +781,21 @@ pub(super) fn handle(
     remote: Option<SocketAddr>,
     replaced: &mut bool,
     scope_protocol: bool,
+    mutation_token: Option<&str>,
 ) -> Response {
     let path = Path::new(path);
-    // Scope is loopback-only: no bearer token opens it, and a
-    // presented header fails closed rather than being
-    // laundered by a loopback proxy hop. Topology and
-    // credential refusals outrank the protocol-header
-    // advice, which cannot fix either.
-    if let Some(refusal) = Response::loopback_only_refusal(remote, request.authorization.as_deref())
-    {
+    // Scope is loopback-only: a loopback peer with no
+    // credential, or the UI attesting its validated loopback
+    // caller with the server-side token plus the protocol
+    // header. Topology and credential refusals outrank the
+    // protocol-header advice, which cannot fix either.
+    if let Some(refusal) = loopback_only_attestation_refusal(
+        remote,
+        request.authorization.as_deref(),
+        mutation_token,
+        scope_protocol,
+        SCOPE_PROTOCOL_MESSAGE,
+    ) {
         return refusal;
     }
     // A legacy UI proxy forwards JSON from a loopback peer

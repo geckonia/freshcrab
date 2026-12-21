@@ -110,9 +110,9 @@ fn legacy_proxy_cannot_authorize_worker_controls() {
         };
         let before = std::fs::read(&path).unwrap();
         // The pre-controls UI forwards only host, framing, content type and body.
-        assert_eq!(post(""), 400);
-        assert_eq!(post("Freshcrab-Update-Check: v1\r\n"), 400);
-        assert_eq!(post("Freshcrab-Worker-Control: 0\r\n"), 400);
+        assert_eq!(post(""), 403);
+        assert_eq!(post("Freshcrab-Update-Check: v1\r\n"), 403);
+        assert_eq!(post("Freshcrab-Worker-Control: 0\r\n"), 403);
         assert_eq!(post("Freshcrab-Worker-Control : forged\r\n"), 400);
         let current = "Freshcrab-Worker-Control: 1\r\n";
         assert_eq!(
@@ -218,12 +218,12 @@ fn loopback_only_parse_refusals_name_topology_or_credential_first() {
         ),
     ] {
         for (peer, authorization, named) in [
-            (remote, "", "host networking"),
-            (None, "", "host networking"),
+            (remote, "", "host-loopback published container port"),
+            (None, "", "host-loopback published container port"),
             (
                 loopback,
                 "Authorization: Bearer x\r\n",
-                "does not accept a credential",
+                "does not accept a browser credential",
             ),
             (loopback, "", ""),
         ] {
@@ -237,7 +237,13 @@ fn loopback_only_parse_refusals_name_topology_or_credential_first() {
             );
             if named.is_empty() {
                 assert!(
-                    matches!(result, Err(ParseError::Malformed(_))),
+                    matches!(result, Err(ParseError::Malformed(_)))
+                        || matches!(
+                            &result,
+                            Err(ParseError::Forbidden(message, _))
+                                if route == update_check::PATH
+                                    && message.contains("cross-origin update check")
+                        ),
                     "{method} {route} {offending:?} loopback alone stays malformed: {result:?}"
                 );
             } else {
@@ -273,9 +279,14 @@ fn worker_control_parse_refusals_are_audited_once_per_connection() {
         .iter()
         .zip(["/api/item/cancel", "/api/item/retry"])
     {
-        for line in &group[..6] {
+        for (index, line) in group[..6].iter().enumerate() {
+            let status = if index < 3 {
+                "status=403"
+            } else {
+                "status=400"
+            };
             assert!(
-                line.contains(action) && line.ends_with("status=400") && !line.contains("package="),
+                line.contains(action) && line.ends_with(status) && !line.contains("package="),
                 "{line}"
             );
         }
