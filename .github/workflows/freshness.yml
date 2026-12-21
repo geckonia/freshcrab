@@ -53,7 +53,7 @@ jobs:
       # re-download and rebuild every dependency. Pinned to the v2
       # tag's commit; Dependabot tracks SHA pins and proposes updates.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - uses: geckonia/shared-ci-actions/freshness@55efb4b971f8605a0f4c5ace31e8047db73d1eaa # v3.0.0
+      - uses: geckonia/shared-ci-actions/freshness@263a3d581834c92ecdb61b7ab3e81bcb6a53c310 # v3.1.0
       # Last: a pin failure must not skip the audit checks above.
       - name: Worker tool pins are current
         run: python3 scripts/check-tool-pins.py
