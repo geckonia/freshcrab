@@ -37,9 +37,9 @@
 
 use crate::notify::strip_newlines;
 use crate::scope::{
-    CellBuildState, CellParity, Scope, cell_is_settled_evidence, cell_key, cell_parity,
-    flavor_suffix, is_off, repository_carries_no_evidence, repository_is_settled_evidence,
-    repository_matches,
+    CellBuildState, CellParity, MaintenanceSide, Scope, cell_is_settled_evidence, cell_key,
+    cell_parity, flavor_suffix, is_off, maintenance_repository_key, repository_carries_no_evidence,
+    repository_is_settled_evidence,
 };
 #[cfg(test)]
 use geectl::obs::BuildResult;
@@ -112,7 +112,9 @@ pub fn next_check_delay(verdict: BuildWaitVerdict) -> u64 {
 /// cell naming any other project is foreign evidence and
 /// earns no credit, however its repository is spelled, and
 /// `standard` reads as the Tumbleweed arm only in a Factory
-/// project. Every judge takes this carrier so no call site
+/// project or in `openSUSE:Tumbleweed` itself; a home, devel
+/// or subproject `standard` is its own repository. Every
+/// judge takes this carrier so no call site
 /// can hand a matrix in without naming its project.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuildMatrix {
@@ -447,22 +449,24 @@ struct MaintenanceCell {
 
 /// The package's cells in one matrix for the maintenance 1:1
 /// comparison: every arch and every multibuild flavor, no
-/// subset. `repository` restricts to the specified repository
-/// when given, matching every spelling of it
-/// ([`repository_matches`]); `None` compares every repository
-/// in the matrix (the fail-closed shape when the specified
-/// repository is unknown). Foreign-project cells earn no
-/// credit, and repository matching and keying are
-/// project-aware, so a home project's `standard` never reads
-/// as the Tumbleweed cell or as a specified Leap repository.
-/// Cells key by repository identity, arch and flavor suffix,
-/// so the candidate branch project's specified repository
+/// subset. Matching and keying are exact-shape per side
+/// ([`maintenance_repository_key`]): with a specified
+/// repository the candidate counts only that exact name and
+/// the previous side only the release project's `standard`,
+/// so an alias spelling — a repository whose definition was
+/// never verified — earns no credit alone or completing the
+/// set; `None` compares every repository by exact name (the
+/// fail-closed shape when the specified repository is
+/// unknown). Foreign-project cells earn no credit. Cells key
+/// by that repository key, arch and flavor suffix, so the
+/// candidate branch project's specified repository
 /// (`openSUSE_Leap_16.0`, `openSUSE_Leap_15.6_Update`) and the
-/// release project's `standard` are one cell,
-/// and the dotted branch package's flavor keys as the plain
-/// package's. Conflicting duplicate cells read as an
-/// unsettled unknown code, never a coin flip.
+/// release project's `standard` are one cell, and the dotted
+/// branch package's flavor keys as the plain package's.
+/// Conflicting duplicate cells read as an unsettled unknown
+/// code, never a coin flip.
 fn maintenance_cells(
+    side: MaintenanceSide,
     matrix: &BuildMatrix,
     package: &str,
     repository: Option<&str>,
@@ -473,15 +477,20 @@ fn maintenance_cells(
         if cell.project != matrix.project {
             continue;
         }
-        if repository.is_some_and(|repo| !repository_matches(&cell.project, &cell.repository, repo))
-        {
+        let Some(repository_key) =
+            maintenance_repository_key(side, &cell.project, &cell.repository, repository)
+        else {
             continue;
-        }
+        };
         for status in &cell.statuses {
             let Some(flavor) = flavor_suffix(&status.package, package) else {
                 continue;
             };
-            let key = cell_key(&cell.project, &cell.repository, &cell.arch, flavor);
+            let key = (
+                repository_key.clone(),
+                cell.arch.clone(),
+                flavor.to_string(),
+            );
             let value = MaintenanceCell {
                 code: status.code.clone(),
                 settled: cell_is_settled_evidence(&cell.code, &status.code, cell.dirty),
@@ -544,8 +553,18 @@ pub fn judge_maintenance(
             ),
         );
     };
-    let candidate_cells = maintenance_cells(candidate, candidate_package, repository);
-    let previous_cells = maintenance_cells(previous, previous_package, repository);
+    let candidate_cells = maintenance_cells(
+        MaintenanceSide::Candidate,
+        candidate,
+        candidate_package,
+        repository,
+    );
+    let previous_cells = maintenance_cells(
+        MaintenanceSide::Previous,
+        previous,
+        previous_package,
+        repository,
+    );
     if candidate_cells.is_empty() || previous_cells.is_empty() {
         return (
             BuildWaitVerdict::Failed,
@@ -2164,9 +2183,12 @@ mod tests {
     #[test]
     fn maintenance_home_standard_is_not_the_tumbleweed_cell() {
         // standard is the Tumbleweed arm only inside a Factory
-        // project. In a home project it is its own repository:
-        // it neither satisfies a specified Tumbleweed comparison
-        // nor collapses into the Tumbleweed cell key.
+        // project or openSUSE:Tumbleweed itself. In a home
+        // project it is its own repository, and maintenance
+        // matching is exact-shape per side: a home `standard`
+        // is not the specified Tumbleweed repository, and a
+        // Factory project's `standard` is not the Tumbleweed
+        // release baseline. Neither side counts a cell.
         let candidate = flavor_matrix(
             "home:alice:branches:foo",
             "standard",
@@ -2181,17 +2203,17 @@ mod tests {
             false,
             vec![("foo", "succeeded")],
         );
-        assert_eq!(
-            judge_maintenance(
-                &candidate,
-                Some(&previous),
-                "foo",
-                "foo",
-                Some("openSUSE_Tumbleweed")
-            )
-            .0,
-            BuildWaitVerdict::Failed,
-            "home standard does not satisfy the Tumbleweed cell"
+        let (verdict, reason) = judge_maintenance(
+            &candidate,
+            Some(&previous),
+            "foo",
+            "foo",
+            Some("openSUSE_Tumbleweed"),
+        );
+        assert_eq!(verdict, BuildWaitVerdict::Failed, "{reason}");
+        assert!(
+            reason.contains("0 cells candidate, 0 cells previous version"),
+            "{reason}"
         );
         let candidate = results(vec![
             cell(
@@ -2402,6 +2424,377 @@ mod tests {
             .0,
             BuildWaitVerdict::Green,
             "OBS candidate specified repository against update standard"
+        );
+    }
+
+    #[test]
+    fn maintenance_alias_repository_cells_are_not_evidence() {
+        // The filing-time verification proves the exact
+        // specified repository's definition against the release
+        // project's `standard`. An alias spelling of either arm
+        // is a repository whose definition was never verified:
+        // it earns no maintenance credit on either side, alone
+        // or completing the 1:1 set. Canonical alias identity
+        // stays the devel parity and classify model.
+        // Candidate alias-only, both arms and the Leap 15.6
+        // update variants: no candidate cell counts.
+        for (specified, candidate_repository, release_project) in [
+            ("openSUSE_Leap_16.0", "16.0", "openSUSE:Leap:16.0"),
+            ("openSUSE_Leap_16.1", "16.1", "openSUSE:Leap:16.1"),
+            (
+                "openSUSE_Leap_16.0",
+                "OPENSUSE_LEAP_16.0",
+                "openSUSE:Leap:16.0",
+            ),
+            (
+                "openSUSE_Leap_15.6_Update",
+                "opensuse_leap_15.6_update",
+                "openSUSE:Leap:15.6:Update",
+            ),
+            (
+                "openSUSE_Leap_15.6_Update",
+                "15.6_Update",
+                "openSUSE:Leap:15.6:Update",
+            ),
+            (
+                "openSUSE_Leap_15.6_Update",
+                "openSUSE_Leap_15.6",
+                "openSUSE:Leap:15.6:Update",
+            ),
+            (
+                "openSUSE_Tumbleweed",
+                "openSUSE_Factory",
+                "openSUSE:Tumbleweed",
+            ),
+            (
+                "openSUSE_Factory",
+                "openSUSE_Tumbleweed",
+                "openSUSE:Factory",
+            ),
+        ] {
+            let candidate = flavor_matrix(
+                "home:alice:branches:foo",
+                candidate_repository,
+                "published",
+                false,
+                vec![("foo", "succeeded")],
+            );
+            let previous = flavor_matrix(
+                release_project,
+                "standard",
+                "published",
+                false,
+                vec![("foo", "succeeded")],
+            );
+            let (verdict, reason) =
+                judge_maintenance(&candidate, Some(&previous), "foo", "foo", Some(specified));
+            assert_eq!(
+                verdict,
+                BuildWaitVerdict::Failed,
+                "candidate {candidate_repository} for {specified}: {reason}"
+            );
+            assert!(
+                reason.contains("0 cells candidate, 1 cells previous version"),
+                "candidate {candidate_repository} for {specified}: {reason}"
+            );
+        }
+        // Baseline alias-only: the candidate carries the exact
+        // specified repository, the previous side an alias, the
+        // exact name inside the release project, or a
+        // case-variant `standard`. No previous cell counts.
+        for (specified, release_project, previous_repository) in [
+            ("openSUSE_Leap_16.0", "openSUSE:Leap:16.0", "16.0"),
+            ("openSUSE_Leap_16.1", "openSUSE:Leap:16.1", "16.1"),
+            (
+                "openSUSE_Leap_16.0",
+                "openSUSE:Leap:16.0",
+                "openSUSE_Leap_16.0",
+            ),
+            (
+                "openSUSE_Leap_15.6_Update",
+                "openSUSE:Leap:15.6:Update",
+                "Standard",
+            ),
+            (
+                "openSUSE_Leap_15.6_Update",
+                "openSUSE:Leap:15.6:Update",
+                "openSUSE_Leap_15.6_Update",
+            ),
+            ("openSUSE_Tumbleweed", "openSUSE:Factory", "standard"),
+            (
+                "openSUSE_Tumbleweed",
+                "openSUSE:Tumbleweed",
+                "openSUSE_Factory",
+            ),
+        ] {
+            let candidate = flavor_matrix(
+                "home:alice:branches:foo",
+                specified,
+                "published",
+                false,
+                vec![("foo", "succeeded")],
+            );
+            let previous = flavor_matrix(
+                release_project,
+                previous_repository,
+                "published",
+                false,
+                vec![("foo", "succeeded")],
+            );
+            let (verdict, reason) =
+                judge_maintenance(&candidate, Some(&previous), "foo", "foo", Some(specified));
+            assert_eq!(
+                verdict,
+                BuildWaitVerdict::Failed,
+                "previous {previous_repository} in {release_project} for {specified}: {reason}"
+            );
+            assert!(
+                reason.contains("1 cells candidate, 0 cells previous version"),
+                "previous {previous_repository} in {release_project} for {specified}: {reason}"
+            );
+        }
+        // An alias completing the candidate set, by arch or by
+        // flavor, leaves the specified cell missing.
+        let previous = results(vec![
+            cell(
+                "openSUSE:Leap:16.0",
+                "standard",
+                "x86_64",
+                "published",
+                false,
+                vec![status("foo", "succeeded")],
+            ),
+            cell(
+                "openSUSE:Leap:16.0",
+                "standard",
+                "aarch64",
+                "published",
+                false,
+                vec![status("foo", "succeeded")],
+            ),
+        ]);
+        let candidate = results(vec![
+            cell(
+                "home:alice:branches:foo",
+                "openSUSE_Leap_16.0",
+                "x86_64",
+                "published",
+                false,
+                vec![status("foo", "succeeded")],
+            ),
+            cell(
+                "home:alice:branches:foo",
+                "16.0",
+                "aarch64",
+                "published",
+                false,
+                vec![status("foo", "succeeded")],
+            ),
+        ]);
+        let (verdict, reason) = judge_maintenance(
+            &candidate,
+            Some(&previous),
+            "foo",
+            "foo",
+            Some("openSUSE_Leap_16.0"),
+        );
+        assert_eq!(verdict, BuildWaitVerdict::Failed, "{reason}");
+        assert!(reason.contains("aarch64"), "{reason}");
+        let previous = flavor_matrix(
+            "openSUSE:Leap:16.0",
+            "standard",
+            "published",
+            false,
+            vec![("foo", "succeeded"), ("foo:flavor", "succeeded")],
+        );
+        let candidate = results(vec![
+            cell(
+                "home:alice:branches:foo",
+                "openSUSE_Leap_16.0",
+                "x86_64",
+                "published",
+                false,
+                vec![status("foo", "succeeded")],
+            ),
+            cell(
+                "home:alice:branches:foo",
+                "16.0",
+                "x86_64",
+                "published",
+                false,
+                vec![status("foo:flavor", "succeeded")],
+            ),
+        ]);
+        let (verdict, reason) = judge_maintenance(
+            &candidate,
+            Some(&previous),
+            "foo",
+            "foo",
+            Some("openSUSE_Leap_16.0"),
+        );
+        assert_eq!(verdict, BuildWaitVerdict::Failed, "{reason}");
+        assert!(reason.contains(":flavor"), "{reason}");
+        // An alias completing the baseline set leaves the
+        // candidate cell extra: the exact name inside the
+        // release project is not its `standard`.
+        let previous = results(vec![
+            cell(
+                "openSUSE:Leap:16.0",
+                "standard",
+                "x86_64",
+                "published",
+                false,
+                vec![status("foo", "succeeded")],
+            ),
+            cell(
+                "openSUSE:Leap:16.0",
+                "openSUSE_Leap_16.0",
+                "aarch64",
+                "published",
+                false,
+                vec![status("foo", "succeeded")],
+            ),
+        ]);
+        let candidate = results(vec![
+            cell(
+                "home:alice:branches:foo",
+                "openSUSE_Leap_16.0",
+                "x86_64",
+                "published",
+                false,
+                vec![status("foo", "succeeded")],
+            ),
+            cell(
+                "home:alice:branches:foo",
+                "openSUSE_Leap_16.0",
+                "aarch64",
+                "published",
+                false,
+                vec![status("foo", "succeeded")],
+            ),
+        ]);
+        let (verdict, reason) = judge_maintenance(
+            &candidate,
+            Some(&previous),
+            "foo",
+            "foo",
+            Some("openSUSE_Leap_16.0"),
+        );
+        assert_eq!(verdict, BuildWaitVerdict::Failed, "{reason}");
+        assert!(reason.contains("aarch64"), "{reason}");
+        // An alias beside a failed specified cell neither masks
+        // it nor conflicts with it: the regression reads.
+        let previous = flavor_matrix(
+            "openSUSE:Leap:16.0",
+            "standard",
+            "published",
+            false,
+            vec![("foo", "succeeded")],
+        );
+        let candidate = results(vec![
+            cell(
+                "home:alice:branches:foo",
+                "openSUSE_Leap_16.0",
+                "x86_64",
+                "published",
+                false,
+                vec![status("foo", "failed")],
+            ),
+            cell(
+                "home:alice:branches:foo",
+                "16.0",
+                "x86_64",
+                "published",
+                false,
+                vec![status("foo", "succeeded")],
+            ),
+        ]);
+        let (verdict, reason) = judge_maintenance(
+            &candidate,
+            Some(&previous),
+            "foo",
+            "foo",
+            Some("openSUSE_Leap_16.0"),
+        );
+        assert_eq!(verdict, BuildWaitVerdict::Failed, "{reason}");
+        assert!(reason.contains("maintenance regression"), "{reason}");
+        // A candidate `standard` is never the specified
+        // repository: not in the release project itself (that
+        // is the baseline evidence) and not in a project whose
+        // name folds to the specified spelling.
+        let previous = flavor_matrix(
+            "openSUSE:Leap:15.6:Update",
+            "standard",
+            "published",
+            false,
+            vec![("foo", "succeeded")],
+        );
+        for candidate_project in ["openSUSE:Leap:15.6:Update", "openSUSE_Leap_15.6_Update"] {
+            let candidate = flavor_matrix(
+                candidate_project,
+                "standard",
+                "published",
+                false,
+                vec![("foo", "succeeded")],
+            );
+            let (verdict, reason) = judge_maintenance(
+                &candidate,
+                Some(&previous),
+                "foo",
+                "foo",
+                Some("openSUSE_Leap_15.6_Update"),
+            );
+            assert_eq!(
+                verdict,
+                BuildWaitVerdict::Failed,
+                "candidate standard in {candidate_project}: {reason}"
+            );
+            assert!(
+                reason.contains("0 cells candidate, 1 cells previous version"),
+                "candidate standard in {candidate_project}: {reason}"
+            );
+        }
+        // With no specified repository the comparison is exact
+        // per repository: an alias does not key as the
+        // specified name, and the production pair (candidate
+        // specified name, release `standard`) is one cell.
+        let candidate = flavor_matrix(
+            "home:alice:branches:foo",
+            "16.0",
+            "published",
+            false,
+            vec![("foo", "succeeded")],
+        );
+        let previous = flavor_matrix(
+            "openSUSE:Leap:16.0",
+            "openSUSE_Leap_16.0",
+            "published",
+            false,
+            vec![("foo", "succeeded")],
+        );
+        assert_eq!(
+            judge_maintenance(&candidate, Some(&previous), "foo", "foo", None).0,
+            BuildWaitVerdict::Failed,
+            "alias keys apart from the specified name"
+        );
+        let candidate = flavor_matrix(
+            "home:alice:branches:foo",
+            "openSUSE_Leap_16.0",
+            "published",
+            false,
+            vec![("foo", "succeeded")],
+        );
+        let previous = flavor_matrix(
+            "openSUSE:Leap:16.0",
+            "standard",
+            "published",
+            false,
+            vec![("foo", "succeeded")],
+        );
+        assert_eq!(
+            judge_maintenance(&candidate, Some(&previous), "foo", "foo", None).0,
+            BuildWaitVerdict::Green,
+            "production pair is one cell"
         );
     }
 
