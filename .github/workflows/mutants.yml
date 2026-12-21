@@ -4,9 +4,11 @@
 # Budget: 8 shards at max-parallel 2, at most 12 mutants a shard
 # and a 45-minute shard budget inside the 60-minute job timeout:
 # at most 96 mutants a week, holding two of the organisation's
-# 20 hosted runners. The files input names one rotating slice
-# sized to that budget; rotate it as slices go green. A scope
-# over the cap fails before running, with the cap named.
+# 20 hosted runners. The files input names a pool over that
+# budget; rotate-slice runs a rotating window of it, keyed
+# on the workflow run number, so the pool is covered over
+# successive weeks. The cap still refuses a listed share
+# over 12 mutants.
 # freshcrab runs Wednesday 02:29 UTC in the organisation
 # stagger (one repository a night, Sunday free), so scheduled
 # mutants runs never stack across repositories.
@@ -48,20 +50,25 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: geckonia/shared-ci-actions/setup-rust@55efb4b971f8605a0f4c5ace31e8047db73d1eaa # v3.0.0
+      - uses: geckonia/shared-ci-actions/setup-rust@263a3d581834c92ecdb61b7ab3e81bcb6a53c310 # v3.1.0
         with:
           toolchain: stable
       - id: mutants
-        uses: geckonia/shared-ci-actions/mutants@55efb4b971f8605a0f4c5ace31e8047db73d1eaa # v3.0.0
+        uses: geckonia/shared-ci-actions/mutants@263a3d581834c92ecdb61b7ab3e81bcb6a53c310 # v3.1.0
         with:
           shard: ${{ matrix.shard }}
           shards: "8"
           max-shards: "8"
           max-mutants: "12"
           budget-minutes: "45"
+          rotate-slice: "true"
+          rotation: ${{ github.run_number }}
           cache: "false"
           files: |
             src/validate.rs
+            src/ident.rs
+            src/url.rs
+            src/scope.rs
       - name: Write shard counts
         if: always()
         env:
@@ -71,10 +78,19 @@ jobs:
           TIMEOUT: ${{ steps.mutants.outputs.timeout }}
           UNVIABLE: ${{ steps.mutants.outputs.unviable }}
           RESULT: ${{ steps.mutants.outputs.result }}
+          # The applied rotation and window, empty when the
+          # whole scope ran: the counts then carry neither
+          # line and are never read as a slice.
+          ROTATION: ${{ steps.mutants.outputs.rotation }}
+          WINDOW: ${{ steps.mutants.outputs.window }}
         run: |
-          printf 'caught=%s\nmissed=%s\ntimeout=%s\nunviable=%s\nresult=%s\n' \
-            "$CAUGHT" "$MISSED" "$TIMEOUT" "$UNVIABLE" "$RESULT" \
-            >"mutants-counts-$SHARD.txt"
+          {
+            printf 'caught=%s\nmissed=%s\ntimeout=%s\nunviable=%s\nresult=%s\n' \
+              "$CAUGHT" "$MISSED" "$TIMEOUT" "$UNVIABLE" "$RESULT"
+            if [ -n "$ROTATION" ]; then
+              printf 'rotation=%s\nwindow=%s\n' "$ROTATION" "$WINDOW"
+            fi
+          } >"mutants-counts-$SHARD.txt"
       - name: Upload shard counts
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -106,7 +122,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: geckonia/shared-ci-actions
-          ref: 55efb4b971f8605a0f4c5ace31e8047db73d1eaa # v3.0.0
+          ref: 263a3d581834c92ecdb61b7ab3e81bcb6a53c310 # v3.1.0
           path: .shared-ci-actions
           persist-credentials: false
       - name: Download shard counts
