@@ -72,9 +72,13 @@ use crate::queue::{
 use crate::review_queue::{ReviewQueue, ReviewRecord};
 use crate::scope::{ValidationContext, specified_repository};
 use crate::sources::ForgeKind;
+use crate::target::MaintenanceRoute;
 use crate::version::is_newer;
 use crate::waits::{BuildMatrix, BuildWaitVerdict, judge_build_parity, judge_maintenance};
-use crate::worker::{MAINTENANCE_PROJECT, OcrVerdict, verify_specified_repository};
+use crate::worker::{
+    MAINTENANCE_PROJECT, OcrVerdict, cleanup_source_refusal, own_home_project,
+    verify_specified_repository,
+};
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::gitea::PrCreateOptions;
 use geectl::obs::{
@@ -554,7 +558,15 @@ fn run_direct_filings(
             });
             continue;
         }
-        match file_pending_filing(queue, gateway, &entry, &filing, filing_instance, dry_run) {
+        match file_pending_filing(
+            queue,
+            gateway,
+            config,
+            &entry,
+            &filing,
+            filing_instance,
+            dry_run,
+        ) {
             FileOutcome::Filed(id) => {
                 report.direct_filed += 1;
                 report.outcomes.push(SubmitterEntryOutcome {
@@ -1039,6 +1051,7 @@ fn record_filing_intent(
 fn file_pending_filing(
     queue: &mut Queue,
     gateway: &dyn ObsGateway,
+    config: &Config,
     entry: &QueueEntry,
     filing: &PendingFiling,
     filing_instance: Option<&str>,
@@ -1254,8 +1267,21 @@ fn file_pending_filing(
     // never leaves a durable intent behind. A pre-POST Retryable
     // inside a `file_*` restores the attempt the lock take spent;
     // a POST-failure Retryable keeps it — the POST may have landed.
+    // The acting home project the cleanup-carrying builders
+    // judge their source against: config `home_project` first,
+    // else this instance view's acting login — the base the
+    // worker branched under.
+    let own_home = own_home_project(&config.home_project, gateway.acting_login().as_deref());
     let outcome = match filing.kind.as_str() {
-        "submit" => file_submit(queue, gateway, entry, filing, lock_fresh, dry_run),
+        "submit" => file_submit(
+            queue,
+            gateway,
+            entry,
+            filing,
+            own_home.as_deref(),
+            lock_fresh,
+            dry_run,
+        ),
         "maintenance-obs" => {
             file_maintenance_obs(queue, gateway, entry, filing, lock_fresh, dry_run)
         }
@@ -1459,6 +1485,7 @@ fn file_submit(
     gateway: &dyn ObsGateway,
     entry: &QueueEntry,
     filing: &PendingFiling,
+    own_home: Option<&str>,
     lock_fresh: bool,
     dry_run: &DryRun,
 ) -> FileOutcome {
@@ -1494,7 +1521,7 @@ fn file_submit(
             };
         }
     }
-    let payload = match build_submit_payload(filing) {
+    let payload = match build_submit_payload(filing, own_home) {
         Ok(payload) => payload,
         Err(reason) => return FileOutcome::Fatal { reason },
     };
@@ -1522,7 +1549,10 @@ fn file_submit(
     }
 }
 
-fn build_submit_payload(filing: &PendingFiling) -> Result<SrPayload, String> {
+fn build_submit_payload(
+    filing: &PendingFiling,
+    own_home: Option<&str>,
+) -> Result<SrPayload, String> {
     let Some(package) = filing.source_packages.first() else {
         return Err(format!(
             "submit filing for {} names no source package",
@@ -1540,7 +1570,18 @@ fn build_submit_payload(filing: &PendingFiling) -> Result<SrPayload, String> {
             }
         }
     }
-    SrPayload::new(
+    // Cleanup is opted into explicitly, never inherited from
+    // the payload default alone: the direct submit source is
+    // the per-submission branch under the acting home project,
+    // and a foreign source refuses (escalates) here instead of
+    // filing a request whose acceptance deletes it, or filing
+    // silently without cleanup and masking the wrong source.
+    if let Some(refusal) = cleanup_source_refusal(&filing.source_project, own_home) {
+        return Err(format!(
+            "cannot build the submit payload for {package}: {refusal}"
+        ));
+    }
+    let payload = SrPayload::new(
         &filing.source_project,
         package,
         &filing.target_project,
@@ -1549,7 +1590,11 @@ fn build_submit_payload(filing: &PendingFiling) -> Result<SrPayload, String> {
         &filing.changes_entry,
         &cves,
     )
-    .map_err(|err| format!("cannot build the submit payload for {package}: {err}"))
+    .map_err(|err| format!("cannot build the submit payload for {package}: {err}"))?;
+    payload
+        .check_cleanup_scope()
+        .map_err(|err| format!("cannot build the submit payload for {package}: {err}"))?;
+    Ok(payload)
 }
 
 fn file_maintenance_obs(
@@ -1560,7 +1605,7 @@ fn file_maintenance_obs(
     lock_fresh: bool,
     dry_run: &DryRun,
 ) -> FileOutcome {
-    let payload = match build_maintenance_payload(filing) {
+    let payload = match build_maintenance_payload(entry, filing) {
         Ok(payload) => payload,
         Err(reason) => return FileOutcome::Fatal { reason },
     };
@@ -1592,34 +1637,44 @@ fn file_maintenance_obs(
     }
 }
 
-fn build_maintenance_payload(filing: &PendingFiling) -> Result<MaintenanceIncidentPayload, String> {
+fn build_maintenance_payload(
+    entry: &QueueEntry,
+    filing: &PendingFiling,
+) -> Result<MaintenanceIncidentPayload, String> {
     let packages: Vec<&str> = filing.source_packages.iter().map(String::as_str).collect();
     // Cleanup deletes the branch package (and its project when it
-    // was the last package) on acceptance; it applies to home
-    // projects only, so a filing naming a foreign source refuses
-    // here instead of deleting someone else's branch.
-    let payload = MaintenanceIncidentPayload::new(
+    // was the last package) on acceptance; it is opted into
+    // explicitly and applies only to a home branch, so a filing
+    // naming a devel or shared source refuses here instead of
+    // deleting it. The maintenance branch is the server-derived
+    // instance target and may be another maintainer's home
+    // branch, so no own-home check applies here, unlike the
+    // direct submit source.
+    if let Some(refusal) = cleanup_source_refusal(&filing.source_project, None) {
+        return Err(format!(
+            "cannot build the maintenance incident payload for {}: {refusal}",
+            filing.source_project
+        ));
+    }
+    // The release project derives from the entry target only
+    // (see `maintenance_release_project`): a filing naming a
+    // different one refuses instead of filing the incident
+    // against the named release.
+    let release_project = maintenance_release_project(entry, filing)?;
+    MaintenanceIncidentPayload::new(
         &filing.source_project,
         &packages,
         MAINTENANCE_PROJECT,
         &filing.description,
     )
     .and_then(|payload| payload.with_cleanup())
+    .and_then(|payload| payload.with_release_project(&release_project))
     .map_err(|err| {
         format!(
             "cannot build the maintenance incident payload for {}: {err}",
             filing.source_project
         )
-    })?;
-    match &filing.target_releaseproject {
-        Some(release) => payload.with_release_project(release).map_err(|err| {
-            format!(
-                "cannot build the maintenance incident payload for {}: {err}",
-                filing.source_project
-            )
-        }),
-        None => Ok(payload),
-    }
+    })
 }
 
 fn file_maintenance_gitea(
@@ -2183,45 +2238,60 @@ enum CandidateParity {
 
 /// The release project a maintenance filing's specified
 /// repository and baseline derive from, or the escalation
-/// reason when the filing names none. The OBS arm names it
-/// in `target_releaseproject` (the update project); the
-/// Gitea arm derives the Leap project from the entry target
-/// (its filing carries no release project). Any other kind
-/// reaching the maintenance context is unknown and
-/// escalates here, the same outcome the dispatch gives it,
-/// instead of judging cells against a guessed baseline.
+/// reason when the entry target names none. The entry target's
+/// maintenance route decides it — the update project on the
+/// OBS arm, the Leap project itself on the Gitea arm — never
+/// the filing: a named `target_releaseproject` that differs
+/// from the entry-derived project escalates instead of driving
+/// the definition re-verification and the 1:1 baseline from a
+/// self-consistent wrong baseline, a filing kind that does not
+/// match the entry target's route escalates the same way, and
+/// an unknown kind escalates here, the same outcome the
+/// dispatch gives it, instead of judging cells against a
+/// guessed baseline. The OBS filing must name the derived
+/// project (production filings carry it); the Gitea filing
+/// carries none and derives it.
 fn maintenance_release_project(
     entry: &QueueEntry,
     filing: &PendingFiling,
 ) -> Result<String, String> {
-    let named = filing
+    let (expected, route_kind) = match entry.target.maintenance_route() {
+        MaintenanceRoute::Obs { update_project } => (update_project, "maintenance-obs"),
+        MaintenanceRoute::Gitea => (entry.target.obs_project(), "maintenance-gitea"),
+        MaintenanceRoute::NotMaintained => {
+            return Err(format!(
+                "candidate build parity escalates filing for {}: {} filing entry target {} names no Leap baseline project; determination required",
+                entry.package, filing.kind, entry.target
+            ));
+        }
+    };
+    if filing.kind != route_kind {
+        return Err(match filing.kind.as_str() {
+            "maintenance-obs" | "maintenance-gitea" => format!(
+                "candidate build parity escalates filing for {}: {} filing does not match entry target {} maintenance route ({route_kind}); determination required",
+                entry.package, filing.kind, entry.target
+            ),
+            other => format!(
+                "candidate build parity escalates filing for {}: unknown pending filing kind {other:?}; determination required",
+                entry.package
+            ),
+        });
+    }
+    match filing
         .target_releaseproject
         .as_deref()
-        .filter(|project| !project.is_empty());
-    match filing.kind.as_str() {
-        "maintenance-obs" => named.map(str::to_string).ok_or_else(|| {
-            format!(
-                "candidate build parity escalates filing for {}: maintenance-obs filing names no target release project: no specified repository or baseline to verify against; determination required",
-                entry.package
-            )
-        }),
-        "maintenance-gitea" => match named {
-            Some(project) => Ok(project.to_string()),
-            None => entry
-                .target
-                .leap_version()
-                .map(|_| entry.target.obs_project())
-                .ok_or_else(|| {
-                    format!(
-                        "candidate build parity escalates filing for {}: maintenance-gitea filing entry target {} names no Leap baseline project; determination required",
-                        entry.package, entry.target
-                    )
-                }),
-        },
-        other => Err(format!(
-            "candidate build parity escalates filing for {}: unknown pending filing kind {other:?}; determination required",
+        .filter(|project| !project.is_empty())
+    {
+        Some(named) if named != expected => Err(format!(
+            "candidate build parity escalates filing for {}: filing names target release project {named} but entry target {} derives {expected}; the named project does not override the entry baseline; determination required",
+            entry.package, entry.target
+        )),
+        Some(_) => Ok(expected),
+        None if route_kind == "maintenance-obs" => Err(format!(
+            "candidate build parity escalates filing for {}: maintenance-obs filing names no target release project: no specified repository or baseline to verify against; determination required",
             entry.package
         )),
+        None => Ok(expected),
     }
 }
 
@@ -4669,11 +4739,154 @@ mod tests {
         // OBS deletes the source branch package (and its project
         // when it was the last package) on acceptance when the
         // payload carries cleanup; both filing kinds must carry it.
-        let submit = build_submit_payload(&submit_filing("tree".to_string())).unwrap();
+        let submit =
+            build_submit_payload(&submit_filing("tree".to_string()), Some("home:alice")).unwrap();
         assert_eq!(submit.source_update(), SourceUpdate::Cleanup);
+        let entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Leap {
+                version: "15.6".to_string(),
+            },
+            crate::queue::UpdateKind::Routine,
+        );
         let incident =
-            build_maintenance_payload(&maintenance_obs_filing("tree".to_string())).unwrap();
+            build_maintenance_payload(&entry, &maintenance_obs_filing("tree".to_string())).unwrap();
         assert_eq!(incident.source_update(), Some(SourceUpdate::Cleanup));
+    }
+
+    #[test]
+    fn submit_cleanup_refuses_foreign_source() {
+        // Cleanup deletes the source on acceptance and the direct
+        // submit source is the per-submission home branch: a
+        // filing naming a devel project, another user's home
+        // branch, or a shared top-level home refuses instead of
+        // deleting that source (or masking a wrong source behind
+        // a silent no-cleanup filing).
+        for source in [
+            "devel:languages:python",
+            "home:someoneelse:branches:foo",
+            "home:alice",
+        ] {
+            let mut filing = submit_filing("tree".to_string());
+            filing.source_project = source.to_string();
+            let err = build_submit_payload(&filing, Some("home:alice")).unwrap_err();
+            assert!(err.contains("cleanup"), "{source}: {err}");
+        }
+    }
+
+    #[test]
+    fn maintenance_named_release_project_must_match_entry_target() {
+        // The release project derives from the entry target only:
+        // a filing naming a different one escalates on both
+        // maintenance arms instead of driving the definition
+        // re-verification and the 1:1 baseline from the named
+        // (wrong) project, and a kind that does not match the
+        // entry target's route escalates the same way.
+        let entry_for = |target: Target| {
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &target,
+                crate::queue::UpdateKind::Routine,
+            )
+        };
+        let leap16 = entry_for(Target::Leap {
+            version: "16.0".to_string(),
+        });
+        let mut filing = maintenance_gitea_filing("tree".to_string());
+        assert_eq!(
+            maintenance_release_project(&leap16, &filing).unwrap(),
+            "openSUSE:Leap:16.0"
+        );
+        filing.target_releaseproject = Some("openSUSE:Leap:16.0".to_string());
+        assert_eq!(
+            maintenance_release_project(&leap16, &filing).unwrap(),
+            "openSUSE:Leap:16.0"
+        );
+        filing.target_releaseproject = Some("openSUSE:Leap:15.6:Update".to_string());
+        let err = maintenance_release_project(&leap16, &filing).unwrap_err();
+        assert!(err.contains("openSUSE:Leap:15.6:Update"), "{err}");
+        assert!(err.contains("openSUSE:Leap:16.0"), "{err}");
+
+        let leap156 = entry_for(Target::Leap {
+            version: "15.6".to_string(),
+        });
+        let mut filing = maintenance_obs_filing("tree".to_string());
+        assert_eq!(
+            maintenance_release_project(&leap156, &filing).unwrap(),
+            "openSUSE:Leap:15.6:Update"
+        );
+        filing.target_releaseproject = Some("openSUSE:Leap:16.0".to_string());
+        assert!(maintenance_release_project(&leap156, &filing).is_err());
+        filing.target_releaseproject = None;
+        assert!(maintenance_release_project(&leap156, &filing).is_err());
+
+        // Kind/route mismatches and unmaintained targets name no
+        // baseline, whatever the filing names.
+        let factory = entry_for(Target::Factory);
+        let mut filing = maintenance_gitea_filing("tree".to_string());
+        filing.target_releaseproject = Some("openSUSE:Leap:15.6:Update".to_string());
+        assert!(maintenance_release_project(&factory, &filing).is_err());
+        assert!(
+            maintenance_release_project(&leap16, &maintenance_obs_filing("tree".into())).is_err()
+        );
+        assert!(
+            maintenance_release_project(&leap156, &maintenance_gitea_filing("tree".into()))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn maintenance_gitea_named_release_override_escalates() {
+        // Exact wrong-baseline shape: a Leap 16.0 entry whose
+        // maintenance-gitea filing names the 15.6 update project,
+        // with the definition and cells pinned for 15.6:Update.
+        // The named project must not drive the judgement: the
+        // filing escalates instead of filing on self-consistent
+        // wrong-baseline evidence.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_leap_entry(&mut queue);
+        let mut filing = maintenance_gitea_filing(tree);
+        filing.source_project = "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string();
+        filing.source_packages = vec!["foo.openSUSE_Leap_15.6_Update".to_string()];
+        filing.target_releaseproject = Some("openSUSE:Leap:15.6:Update".to_string());
+        queue
+            .record_pending_filing("foo", filing, &dry)
+            .expect("record filing");
+        let mut gateway = FakeObsGateway::new();
+        gateway.gitea_branch_files = Ok(gate_files());
+        gateway.file_maintenance_update = Ok(Some(geectl::pull_request::Submitted {
+            reference: geectl::pull_request::PullRequestRef::Gitea {
+                owner: "pool".to_string(),
+                repo: "foo".to_string(),
+                number: 7,
+            },
+            superseded: Vec::new(),
+            warnings: Vec::new(),
+            validator_findings: Vec::new(),
+            validator_skipped: Vec::new(),
+            provenance: None,
+            freshness: None,
+        }));
+        pin_maintenance_builds(&mut gateway);
+        let report = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
+            .expect("submitter run");
+        assert_eq!(report.direct_filed, 0, "{:?}", report.outcomes);
+        assert_eq!(report.escalated, 1, "{:?}", report.outcomes);
+        assert!(
+            report.outcomes[0]
+                .reason
+                .contains("openSUSE:Leap:15.6:Update"),
+            "{}",
+            report.outcomes[0].reason
+        );
+        assert!(queue.find("foo").unwrap().pending_filing.is_none());
     }
 
     #[test]
@@ -4683,7 +4896,17 @@ mod tests {
         // refuses instead of deleting someone else's branch.
         let mut filing = maintenance_obs_filing("tree".to_string());
         filing.source_project = "devel:languages:python".to_string();
-        let err = build_maintenance_payload(&filing).unwrap_err();
+        let entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Leap {
+                version: "15.6".to_string(),
+            },
+            crate::queue::UpdateKind::Routine,
+        );
+        let err = build_maintenance_payload(&entry, &filing).unwrap_err();
         assert!(err.contains("cleanup"), "{err}");
     }
 
@@ -5098,6 +5321,22 @@ mod tests {
 
     /// A stamped entry on the Leap 16.0 target, with the clean
     /// GO verdict recorded beside it.
+    /// A stamped entry on the Leap 15.6 target (the OBS
+    /// maintenance route), with the clean GO verdict recorded
+    /// beside it.
+    fn add_stamped_leap156_entry(queue: &mut Queue) -> String {
+        let mut entry = stamped_entry();
+        entry.target = Target::Leap {
+            version: "15.6".to_string(),
+        };
+        let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
+        queue
+            .add(entry, DedupChecks::none(), &live())
+            .expect("add entry");
+        record_go_verdict(queue, "foo", &tree, &live());
+        tree
+    }
+
     fn add_stamped_leap_entry(queue: &mut Queue) -> String {
         let mut entry = stamped_entry();
         entry.target = Target::Leap {
@@ -5188,7 +5427,7 @@ mod tests {
         for (ppc_code, filed) in [("unresolvable", 0), ("succeeded", 1)] {
             let dry = live();
             let mut queue = test_queue();
-            let tree = add_stamped_entry(&mut queue);
+            let tree = add_stamped_leap156_entry(&mut queue);
             queue
                 .record_pending_filing("foo", maintenance_obs_filing(tree), &dry)
                 .expect("record filing");
@@ -5346,7 +5585,7 @@ mod tests {
         {
             let dry = live();
             let mut queue = test_queue();
-            let tree = add_stamped_entry(&mut queue);
+            let tree = add_stamped_leap156_entry(&mut queue);
             queue
                 .record_pending_filing("foo", maintenance_obs_filing(tree), &dry)
                 .expect("record filing");
@@ -5378,7 +5617,7 @@ mod tests {
         {
             let dry = live();
             let mut queue = test_queue();
-            let tree = add_stamped_entry(&mut queue);
+            let tree = add_stamped_leap156_entry(&mut queue);
             queue
                 .record_pending_filing("foo", maintenance_obs_filing(tree), &dry)
                 .expect("record filing");
@@ -5481,7 +5720,7 @@ mod tests {
         for pin_baseline in [true, false] {
             let dry = live();
             let mut queue = test_queue();
-            let tree = add_stamped_entry(&mut queue);
+            let tree = add_stamped_leap156_entry(&mut queue);
             queue
                 .record_pending_filing("foo", maintenance_obs_filing(tree), &dry)
                 .expect("record filing");
@@ -5917,7 +6156,7 @@ mod tests {
         // even with the first package exact.
         let dry = live();
         let mut queue = test_queue();
-        let tree = add_stamped_entry(&mut queue);
+        let tree = add_stamped_leap156_entry(&mut queue);
         let mut filing = maintenance_obs_filing(tree);
         filing
             .source_packages
@@ -6617,7 +6856,15 @@ mod tests {
             matches!(
                 // No lock was taken for this direct call, so no
                 // attempt is owed back on a pre-failure Retryable.
-                file_submit(&mut queue, &gateway, &entry, &filing, false, &dry),
+                file_submit(
+                    &mut queue,
+                    &gateway,
+                    &entry,
+                    &filing,
+                    Some("home:alice"),
+                    false,
+                    &dry,
+                ),
                 FileOutcome::Duplicate { .. }
             ),
             "expected Duplicate"
@@ -6866,7 +7113,15 @@ mod tests {
         let filing = entry.pending_filing.clone().expect("filing");
         let mut gateway = FakeObsGateway::new();
         gateway.source_files = Ok(gate_files());
-        let outcome = file_pending_filing(&mut queue, &gateway, &entry, &filing, None, &dry);
+        let outcome = file_pending_filing(
+            &mut queue,
+            &gateway,
+            &config(None),
+            &entry,
+            &filing,
+            None,
+            &dry,
+        );
         assert!(
             matches!(outcome, FileOutcome::WaitNits { .. }),
             "expected WaitNits for a GO with nits"
@@ -6885,7 +7140,15 @@ mod tests {
         let filing = entry.pending_filing.clone().expect("filing");
         let mut gateway = FakeObsGateway::new();
         gateway.source_files = Err(GeectlError::new(ErrorKind::InternalError, "boom"));
-        let outcome = file_pending_filing(&mut queue, &gateway, &entry, &filing, None, &dry);
+        let outcome = file_pending_filing(
+            &mut queue,
+            &gateway,
+            &config(None),
+            &entry,
+            &filing,
+            None,
+            &dry,
+        );
         match outcome {
             FileOutcome::Retryable {
                 reason,
@@ -6915,7 +7178,15 @@ mod tests {
         let mut gateway = FakeObsGateway::new();
         gateway.source_files = Ok(gate_files());
         gateway.devel_version = Err(GeectlError::new(ErrorKind::NetworkError, "transport error"));
-        let outcome = file_pending_filing(&mut queue, &gateway, &entry, &filing, None, &dry);
+        let outcome = file_pending_filing(
+            &mut queue,
+            &gateway,
+            &config(None),
+            &entry,
+            &filing,
+            None,
+            &dry,
+        );
         match outcome {
             FileOutcome::Retryable {
                 reason,
@@ -6972,7 +7243,15 @@ mod tests {
         let filing = submit_filing(tree);
         assert!(
             matches!(
-                file_submit(&mut queue, &gateway, &entry, &filing, false, &dry),
+                file_submit(
+                    &mut queue,
+                    &gateway,
+                    &entry,
+                    &filing,
+                    Some("home:alice"),
+                    false,
+                    &dry,
+                ),
                 FileOutcome::Retryable { .. }
             ),
             "expected Retryable"
@@ -9091,7 +9370,15 @@ mod tests {
         gateway.source_files = Ok(gate_files());
         gateway.has_open_sr = Ok(true);
         gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
-        let outcome = file_pending_filing(&mut queue, &gateway, &entry, &filing, None, &dry);
+        let outcome = file_pending_filing(
+            &mut queue,
+            &gateway,
+            &config(None),
+            &entry,
+            &filing,
+            None,
+            &dry,
+        );
         assert!(
             matches!(outcome, FileOutcome::Duplicate { .. }),
             "expected Duplicate, got a filing attempt"
@@ -9162,7 +9449,15 @@ mod tests {
             ErrorKind::InternalError,
             "connection reset",
         ));
-        let outcome = file_pending_filing(&mut queue, &gateway, &entry, &filing, None, &dry);
+        let outcome = file_pending_filing(
+            &mut queue,
+            &gateway,
+            &config(None),
+            &entry,
+            &filing,
+            None,
+            &dry,
+        );
         assert!(
             matches!(outcome, FileOutcome::Retryable { .. }),
             "expected Retryable for a transient POST failure"
@@ -9533,7 +9828,15 @@ mod tests {
             posted_hook.set(true);
         }) as Rc<dyn Fn()>);
         std::fs::remove_dir_all(&dir).expect("remove temp dir");
-        let outcome = file_pending_filing(&mut queue, &gateway, &entry, &filing, None, &dry);
+        let outcome = file_pending_filing(
+            &mut queue,
+            &gateway,
+            &config(None),
+            &entry,
+            &filing,
+            None,
+            &dry,
+        );
         let FileOutcome::Retryable {
             reason,
             reached_post,
@@ -9558,7 +9861,7 @@ mod tests {
         let dry = live();
         let (dir, path) = temp_queue_dir("intent-unspend-maintenance-obs");
         let mut queue = Queue::open(&path).expect("open queue in temp dir");
-        let tree = add_stamped_entry(&mut queue);
+        let tree = add_stamped_leap156_entry(&mut queue);
         queue
             .record_pending_filing("foo", maintenance_obs_filing(tree), &dry)
             .expect("record filing");
@@ -9570,7 +9873,15 @@ mod tests {
         gateway.file_maintenance_update = Ok(None);
         pin_maintenance_builds(&mut gateway);
         std::fs::remove_dir_all(&dir).expect("remove temp dir");
-        let outcome = file_pending_filing(&mut queue, &gateway, &entry, &filing, None, &dry);
+        let outcome = file_pending_filing(
+            &mut queue,
+            &gateway,
+            &config(None),
+            &entry,
+            &filing,
+            None,
+            &dry,
+        );
         let FileOutcome::Retryable {
             reason,
             reached_post,
@@ -9611,7 +9922,15 @@ mod tests {
         gateway.file_maintenance_update = Ok(None);
         pin_gitea_builds(&mut gateway);
         std::fs::remove_dir_all(&dir).expect("remove temp dir");
-        let outcome = file_pending_filing(&mut queue, &gateway, &entry, &filing, None, &dry);
+        let outcome = file_pending_filing(
+            &mut queue,
+            &gateway,
+            &config(None),
+            &entry,
+            &filing,
+            None,
+            &dry,
+        );
         let FileOutcome::Retryable {
             reason,
             reached_post,
@@ -12133,7 +12452,7 @@ mod tests {
         // be another maintainer's or for a different CVE.
         let dry = live();
         let mut queue = test_queue();
-        let tree = add_stamped_entry(&mut queue);
+        let tree = add_stamped_leap156_entry(&mut queue);
         queue
             .record_pending_filing("foo", maintenance_obs_filing(tree), &dry)
             .expect("record filing");
@@ -12175,7 +12494,7 @@ mod tests {
         // kept and retried after an hour instead of escalated.
         let dry = live();
         let mut queue = test_queue();
-        let tree = add_stamped_entry(&mut queue);
+        let tree = add_stamped_leap156_entry(&mut queue);
         queue
             .record_pending_filing("foo", maintenance_obs_filing(tree), &dry)
             .expect("record filing");
@@ -12241,7 +12560,7 @@ mod tests {
         // would retry the same way.
         let dry = live();
         let mut queue = test_queue();
-        let tree = add_stamped_entry(&mut queue);
+        let tree = add_stamped_leap156_entry(&mut queue);
         queue
             .record_pending_filing("foo", maintenance_obs_filing(tree), &dry)
             .expect("record filing");
@@ -12385,7 +12704,7 @@ mod tests {
         // a duplicate: the filing is kept and retried after an hour.
         let dry = live();
         let mut queue = test_queue();
-        let tree = add_stamped_entry(&mut queue);
+        let tree = add_stamped_leap156_entry(&mut queue);
         queue
             .record_pending_filing("foo", maintenance_obs_filing(tree), &dry)
             .expect("record filing");
@@ -12422,7 +12741,10 @@ mod tests {
         queue
             .record_pending_filing("foo", submit_filing(tree), &dry)
             .expect("record foo filing");
-        let bar = stamped_entry_for("bar");
+        let mut bar = stamped_entry_for("bar");
+        bar.target = Target::Leap {
+            version: "15.6".to_string(),
+        };
         let bar_tree = bar.gate_stamp.as_ref().unwrap().tree.clone();
         queue.add(bar, DedupChecks::none(), &dry).expect("add bar");
         queue
