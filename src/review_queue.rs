@@ -2880,7 +2880,8 @@ fn default_unknown() -> String {
 /// build-status signal: the main package or one multibuild
 /// flavor. The project is part of the cell identity:
 /// `standard` is the Tumbleweed arm only in a Factory
-/// project.
+/// project or in `openSUSE:Tumbleweed` itself; a home, devel
+/// or subproject `standard` is its own repository.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildCell {
     /// The project the cell was read from. Empty for cells
@@ -32860,6 +32861,23 @@ mod tests {
             classify_build_parity(&candidate, &previous_green),
             "any_failed"
         );
+        // standard in openSUSE:Tumbleweed is the Tumbleweed
+        // arm for pass credit too: settled-green cells there
+        // plus Leap 16 green read all_green, not unknown.
+        let tumbleweed_standard = |arch: &str| {
+            let mut cell = cell("standard", arch, "succeeded");
+            cell.project = "openSUSE:Tumbleweed".to_string();
+            cell
+        };
+        assert_eq!(
+            classify_build(&[
+                tumbleweed_standard("x86_64"),
+                tumbleweed_standard("aarch64"),
+                cell("openSUSE_Leap_16.0", "x86_64", "succeeded"),
+                cell("openSUSE_Leap_16.0", "aarch64", "succeeded"),
+            ]),
+            "all_green"
+        );
     }
 
     #[test]
@@ -33044,6 +33062,7 @@ mod tests {
         assert!(repository_in_scope("devel:foo", "16.0"));
         assert!(repository_in_scope("devel:foo", "16.1"));
         assert!(repository_in_scope("openSUSE:Factory", "standard"));
+        assert!(repository_in_scope("openSUSE:Tumbleweed", "standard"));
         assert!(!repository_in_scope("home:alice", "standard"));
         assert!(!repository_in_scope("devel:foo", "openSUSE_Leap_15.6"));
         assert!(!repository_in_scope("devel:foo", "SLE_15_SP6"));

@@ -11,9 +11,10 @@
 //! compares 100% 1:1 across every arch, cell and multibuild
 //! flavor of its specified repository, exact settled status
 //! only ([`ValidationContext`], [`cell_is_settled_evidence`]):
-//! Factory repos (`openSUSE_(Factory|Tumbleweed)`, plus `standard` in
-//! `openSUSE:Factory*` projects) and Leap 16 repos (including
-//! `standard` in an `openSUSE:Leap:16.x` release project, which
+//! Factory repos (`openSUSE_(Factory|Tumbleweed)`, plus `standard`
+//! in `openSUSE:Factory*` projects and in `openSUSE:Tumbleweed`
+//! itself) and Leap 16 repos (including `standard` in an
+//! `openSUSE:Leap:16.x` release project, which
 //! is that release's repository), on x86_64 and aarch64.
 //! Repository identity is project-aware throughout: a
 //! project's `standard` repository is that project's own
@@ -21,7 +22,12 @@
 //! project's `standard` is its specified maintenance
 //! repository and a home or devel project's `standard` is
 //! neither the Tumbleweed cell nor any specified Leap
-//! repository. Widening takes optional extra repo/arch
+//! repository. Maintenance matching is exact-shape only
+//! ([`maintenance_repository_key`]): an alias spelling the
+//! canonical identity unifies for devel parity is a
+//! repository whose definition was never verified against
+//! the release `standard`, so it earns no 1:1 credit.
+//! Widening takes optional extra repo/arch
 //! patterns in this one place; any further freshcrab target
 //! is added here, never per-consumer.
 //!
@@ -172,7 +178,8 @@ pub enum RepositoryArm {
 /// differently by project shape: a home or branch project builds
 /// against `openSUSE_Tumbleweed` and `openSUSE_Leap_16.0`, a
 /// devel project against `openSUSE_Factory` and `16.0`,
-/// `openSUSE:Factory` itself against `standard`, and an
+/// `openSUSE:Factory` and `openSUSE:Tumbleweed` themselves
+/// against `standard`, and an
 /// `openSUSE:Leap:16.x` release project against its own
 /// `standard`. All Factory spellings are one cell identity,
 /// every Leap 16 spelling is one, and case folds. A suffixed
@@ -180,15 +187,19 @@ pub enum RepositoryArm {
 /// identity: it is a different repository from the Tumbleweed
 /// arm, never merged into it. Project-aware: `standard` is a
 /// judged arm only inside the project whose arm it is — a
-/// Factory project (including `openSUSE:Factory:*`) for
-/// Tumbleweed, a Leap 16 release project for Leap 16; in any
-/// other project it is no judged repository and keeps its own
+/// Factory project (including `openSUSE:Factory:*`) or
+/// `openSUSE:Tumbleweed` itself for Tumbleweed, a Leap 16
+/// release project for Leap 16; in any other project it is
+/// no judged repository and keeps its own
 /// project-derived identity under [`repository_identity`],
-/// never another arm's cell.
+/// never another arm's cell. This canonical identity is the
+/// devel parity and classify model; maintenance 1:1
+/// matching does not use it
+/// ([`maintenance_repository_key`]).
 pub fn canonical_repository(project: &str, repository: &str) -> Option<String> {
     let lower = repository.to_ascii_lowercase();
     if matches!(lower.as_str(), "opensuse_tumbleweed" | "opensuse_factory")
-        || (lower == "standard" && is_factory_project(project))
+        || (lower == "standard" && standard_is_factory_arm(project))
     {
         return Some("opensuse_tumbleweed".to_string());
     }
@@ -213,8 +224,9 @@ pub fn canonical_repository(project: &str, repository: &str) -> Option<String> {
 /// Which judged arm repository `repository` of project
 /// `project` belongs to, or `None` when it is out of scope:
 /// a Factory repository name, repo `standard` in an
-/// `openSUSE:Factory` project (including `openSUSE:Factory:*`),
-/// a Leap 16 repository name, or repo `standard` in an
+/// `openSUSE:Factory` project (including `openSUSE:Factory:*`)
+/// or in `openSUSE:Tumbleweed` itself, a Leap 16 repository
+/// name, or repo `standard` in an
 /// `openSUSE:Leap:16.x` release project. Project-aware,
 /// because `standard` is an arm only inside the project whose
 /// arm it is.
@@ -247,8 +259,8 @@ pub fn repository_in_scope(project: &str, repository: &str) -> bool {
     repository_arm(project, repository).is_some()
 }
 
-/// The identity of a repository name for cell keying and
-/// specified-repository matching: the canonical identity when
+/// The identity of a repository name for devel cell keying
+/// and alias matching: the canonical identity when
 /// the name is a judged repository (every spelling of one arm
 /// is one identity, see [`canonical_repository`]); else, for
 /// a project's `standard` repository, the project-derived
@@ -266,7 +278,8 @@ pub fn repository_in_scope(project: &str, repository: &str) -> bool {
 /// project's `standard`. A cell naming no project (written
 /// before the project field existed) keys its `standard` as
 /// `standard`: it earns no arm credit and matches no
-/// specified repository.
+/// specified repository. Maintenance 1:1 cells do not key
+/// by this identity ([`maintenance_repository_key`]).
 pub fn repository_identity(project: &str, repository: &str) -> String {
     if let Some(canonical) = canonical_repository(project, repository) {
         return canonical;
@@ -289,28 +302,77 @@ pub fn specified_repository(release_project: &str) -> String {
     release_project.replace(':', "_")
 }
 
-/// Whether repository `repository` of project `project` is
-/// the specified repository: one identity under
-/// [`repository_identity`] for that project, so every spelling
-/// of the specified repository matches and no other repository
-/// does. A release project's `standard` matches its own
-/// specified repository; a home project's `standard` never
-/// matches a specified Tumbleweed or Leap repository — the
-/// candidate branch project must carry the specified
-/// repository itself — and a Factory project's `standard`
-/// matches Tumbleweed.
-pub fn repository_matches(project: &str, repository: &str, specified: &str) -> bool {
-    repository_identity(project, repository) == repository_identity(project, specified)
+/// Which side of a maintenance 1:1 comparison a cell is on.
+/// The sides have different production repository shapes, so
+/// maintenance matching is side-aware: one exact shape per
+/// side, never an alias spelling of either.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaintenanceSide {
+    Candidate,
+    Previous,
+}
+
+/// The maintenance 1:1 key of repository `repository` of
+/// project `project`, or `None` when the cell earns no
+/// credit. With a specified repository, the candidate side
+/// counts only the exact specified name — the repository
+/// whose definition is verified at filing time against the
+/// release project's `standard` — and the previous side
+/// counts only `standard` in the release project whose
+/// [`specified_repository`] equals the specified name, the
+/// reference definition itself. Every alias spelling earns
+/// nothing on either side: the bare Leap spelling (`16.0`
+/// for `openSUSE_Leap_16.0`), a case variant, the
+/// Factory/Tumbleweed cross-spelling, the exact specified
+/// name inside the release project (a different repository
+/// from its `standard`), and a candidate `standard` in any
+/// project, the release project and a project whose name
+/// folds to the specified spelling included. Their
+/// definitions were never verified, so counting them would
+/// build the 1:1 set on unverified evidence. Canonical
+/// alias identity ([`repository_identity`]) stays the devel
+/// parity and classify model, where no exact-definition
+/// contract applies. With no specified repository, every
+/// repository compares by its exact name, except the
+/// previous side's `standard`, which keys as its project's
+/// specified spelling so the production pair (candidate
+/// specified name, release `standard`) is one cell and an
+/// alias keys apart from both.
+pub fn maintenance_repository_key(
+    side: MaintenanceSide,
+    project: &str,
+    repository: &str,
+    specified: Option<&str>,
+) -> Option<String> {
+    match specified {
+        Some(specified) => match side {
+            MaintenanceSide::Candidate if repository == specified => Some(specified.to_string()),
+            MaintenanceSide::Previous
+                if repository == "standard" && specified_repository(project) == specified =>
+            {
+                Some(specified.to_string())
+            }
+            _ => None,
+        },
+        None => Some(match side {
+            MaintenanceSide::Previous if repository == "standard" && !project.is_empty() => {
+                specified_repository(project)
+            }
+            _ => repository.to_string(),
+        }),
+    }
 }
 
 /// The identity a candidate cell shares with the previous
-/// version's cell: the project-aware repository identity of
+/// version's cell in the devel parity and classify judges:
+/// the project-aware repository identity of
 /// the cell's own project, arch and multibuild
 /// flavor suffix, so every spelling of one arm keys the same
 /// cell and a flavor never keys as the main package. An
 /// out-of-scope name keys by its lowercased spelling: it never
 /// earns credit, and two cells spelled alike still collide as
-/// duplicates.
+/// duplicates. Maintenance 1:1 cells key by
+/// [`maintenance_repository_key`] instead.
 pub fn cell_key(
     project: &str,
     repository: &str,
@@ -388,14 +450,26 @@ pub fn cell_is_settled_evidence(repository_code: &str, package_code: &str, dirty
 /// or in `openSUSE:Tumbleweed` itself.
 pub fn factory(project: &str, repo: &str) -> bool {
     FACTORY_REPO.is_match(repo)
-        || (repo.eq_ignore_ascii_case("standard")
-            && (is_factory_project(project) || project == "openSUSE:Tumbleweed"))
+        || (repo.eq_ignore_ascii_case("standard") && standard_is_factory_arm(project))
 }
 
 /// Whether `project` is `openSUSE:Factory` or a project under
 /// it.
 fn is_factory_project(project: &str) -> bool {
     project == "openSUSE:Factory" || project.starts_with("openSUSE:Factory:")
+}
+
+/// Whether a project's `standard` repository is the
+/// Tumbleweed/Factory arm: a Factory project (including
+/// `openSUSE:Factory:*`) or `openSUSE:Tumbleweed` itself,
+/// whose `standard` is that distribution's repository. One
+/// definition for the arm filter, the canonical identity,
+/// cell keys and classify credit, so the spellings cannot
+/// drift apart. A home, devel or Tumbleweed-subproject
+/// `standard` is that project's own repository, never this
+/// arm.
+fn standard_is_factory_arm(project: &str) -> bool {
+    is_factory_project(project) || project == "openSUSE:Tumbleweed"
 }
 
 /// Whether repo `repo` is a Leap 16 repository.
@@ -546,7 +620,7 @@ mod tests {
     }
 
     #[test]
-    fn standard_repo_counts_in_factory_projects() {
+    fn standard_repo_counts_in_factory_and_tumbleweed_projects() {
         assert!(factory("openSUSE:Factory", "standard"));
         assert!(factory("openSUSE:Factory:Staging:A", "standard"));
         assert!(factory("openSUSE:Factory:ARM", "standard"));
@@ -554,7 +628,7 @@ mod tests {
     }
 
     #[test]
-    fn standard_repo_does_not_count_outside_factory_projects() {
+    fn standard_repo_does_not_count_in_other_projects() {
         assert!(!factory("openSUSE:Leap:16.0", "standard"));
         assert!(!factory("home:foo", "standard"));
         // No colon: not `openSUSE:Factory` and not under it.
@@ -681,8 +755,9 @@ mod tests {
                 "{spelling}"
             );
         }
-        // standard is the Tumbleweed arm only in a Factory
-        // project; elsewhere it has no canonical identity.
+        // standard in a Factory project is the Tumbleweed
+        // arm; in a home or devel project it has no canonical
+        // identity.
         assert_eq!(
             canonical_repository("openSUSE:Factory", "standard").as_deref(),
             Some("opensuse_tumbleweed")
@@ -693,6 +768,17 @@ mod tests {
         );
         assert_eq!(canonical_repository("home:alice", "standard"), None);
         assert_eq!(canonical_repository("devel:foo", "standard"), None);
+        // standard in openSUSE:Tumbleweed itself is the
+        // Tumbleweed arm, one identity with every Factory
+        // spelling; a subproject's standard is its own.
+        assert_eq!(
+            canonical_repository("openSUSE:Tumbleweed", "standard").as_deref(),
+            Some("opensuse_tumbleweed")
+        );
+        assert_eq!(
+            canonical_repository("openSUSE:Tumbleweed:Staging", "standard"),
+            None
+        );
         for spelling in ["16.0", "openSUSE_Leap_16.0", "OPENSUSE_LEAP_16.0"] {
             assert_eq!(
                 canonical_repository("devel:foo", spelling).as_deref(),
@@ -742,6 +828,17 @@ mod tests {
         assert_ne!(
             cell_key("devel:foo", "openSUSE_Factory_ARM", "aarch64", ""),
             cell_key("home:alice", "openSUSE_Tumbleweed", "aarch64", "")
+        );
+        // standard in openSUSE:Tumbleweed keys as the
+        // Tumbleweed cell and matches the Tumbleweed
+        // repository, like standard in a Factory project.
+        assert_eq!(
+            cell_key("openSUSE:Tumbleweed", "standard", "x86_64", ""),
+            cell_key("home:alice", "openSUSE_Tumbleweed", "x86_64", "")
+        );
+        assert_eq!(
+            repository_identity("openSUSE:Tumbleweed", "standard"),
+            repository_identity("openSUSE:Tumbleweed", "openSUSE_Tumbleweed")
         );
     }
 
@@ -816,49 +913,53 @@ mod tests {
     }
 
     #[test]
-    fn repository_identity_matches_every_spelling_of_the_specified() {
-        assert!(repository_matches(
-            "devel:foo",
-            "16.0",
-            "openSUSE_Leap_16.0"
-        ));
-        assert!(repository_matches(
-            "home:alice",
-            "openSUSE_Leap_16.0",
-            "16.0"
-        ));
-        assert!(repository_matches(
-            "home:alice",
-            "opensuse_leap_15.6_update",
-            "openSUSE_Leap_15.6_Update"
-        ));
-        assert!(!repository_matches(
-            "devel:foo",
-            "16.1",
-            "openSUSE_Leap_16.0"
-        ));
-        assert!(!repository_matches(
-            "home:alice",
-            "15.6",
-            "openSUSE_Leap_15.6_Update"
-        ));
-        assert!(!repository_matches(
-            "home:alice",
-            "openSUSE_Leap_16.0_staging",
-            "openSUSE_Leap_16.0"
-        ));
-        // standard matches Tumbleweed only in a Factory project.
-        assert!(repository_matches(
-            "openSUSE:Factory",
-            "standard",
-            "openSUSE_Tumbleweed"
-        ));
-        assert!(!repository_matches(
-            "home:alice",
-            "standard",
-            "openSUSE_Tumbleweed"
-        ));
-        assert!(repository_matches("home:alice", "standard", "standard"));
+    fn repository_identity_unifies_every_spelling_of_the_specified() {
+        // Canonical alias identity, the devel parity and
+        // classify model. Maintenance 1:1 matching does not
+        // use it: see maintenance_repository_key.
+        assert_eq!(
+            repository_identity("devel:foo", "16.0"),
+            repository_identity("devel:foo", "openSUSE_Leap_16.0")
+        );
+        assert_eq!(
+            repository_identity("home:alice", "openSUSE_Leap_16.0"),
+            repository_identity("home:alice", "16.0")
+        );
+        assert_eq!(
+            repository_identity("home:alice", "opensuse_leap_15.6_update"),
+            repository_identity("home:alice", "openSUSE_Leap_15.6_Update")
+        );
+        assert_ne!(
+            repository_identity("devel:foo", "16.1"),
+            repository_identity("devel:foo", "openSUSE_Leap_16.0")
+        );
+        assert_ne!(
+            repository_identity("home:alice", "15.6"),
+            repository_identity("home:alice", "openSUSE_Leap_15.6_Update")
+        );
+        assert_ne!(
+            repository_identity("home:alice", "openSUSE_Leap_16.0_staging"),
+            repository_identity("home:alice", "openSUSE_Leap_16.0")
+        );
+        // standard is the Tumbleweed identity in a Factory
+        // project and in openSUSE:Tumbleweed itself, never in
+        // a home project.
+        assert_eq!(
+            repository_identity("openSUSE:Factory", "standard"),
+            repository_identity("openSUSE:Factory", "openSUSE_Tumbleweed")
+        );
+        assert_eq!(
+            repository_identity("openSUSE:Tumbleweed", "standard"),
+            repository_identity("openSUSE:Tumbleweed", "openSUSE_Tumbleweed")
+        );
+        assert_ne!(
+            repository_identity("home:alice", "standard"),
+            repository_identity("home:alice", "openSUSE_Tumbleweed")
+        );
+        assert_eq!(
+            repository_identity("home:alice", "standard"),
+            repository_identity("home:alice", "standard")
+        );
     }
 
     #[test]
@@ -866,26 +967,22 @@ mod tests {
         // A release project's `standard` is that project's
         // specified repository: the identity derives from the
         // project name generally, not from a spelling list.
-        assert!(repository_matches(
-            "openSUSE:Leap:16.0",
-            "standard",
-            "openSUSE_Leap_16.0"
-        ));
-        assert!(repository_matches(
-            "openSUSE:Leap:15.6:Update",
-            "standard",
-            "openSUSE_Leap_15.6_Update"
-        ));
-        assert!(repository_matches(
-            "openSUSE:Leap:16.1",
-            "standard",
-            "openSUSE_Leap_16.1"
-        ));
-        assert!(!repository_matches(
-            "openSUSE:Leap:15.6",
-            "standard",
-            "openSUSE_Leap_15.6_Update"
-        ));
+        assert_eq!(
+            repository_identity("openSUSE:Leap:16.0", "standard"),
+            repository_identity("openSUSE:Leap:16.0", "openSUSE_Leap_16.0")
+        );
+        assert_eq!(
+            repository_identity("openSUSE:Leap:15.6:Update", "standard"),
+            repository_identity("openSUSE:Leap:15.6:Update", "openSUSE_Leap_15.6_Update")
+        );
+        assert_eq!(
+            repository_identity("openSUSE:Leap:16.1", "standard"),
+            repository_identity("openSUSE:Leap:16.1", "openSUSE_Leap_16.1")
+        );
+        assert_ne!(
+            repository_identity("openSUSE:Leap:15.6", "standard"),
+            repository_identity("openSUSE:Leap:15.6", "openSUSE_Leap_15.6_Update")
+        );
         // The Leap 16 release standard is the Leap 16 arm, one
         // cell with every candidate spelling of it.
         assert_eq!(
@@ -905,27 +1002,25 @@ mod tests {
         // repository: never the Tumbleweed cell, never a
         // specified Leap repository, and two such projects'
         // standard cells never key alike.
-        assert!(!repository_matches(
-            "home:alice",
-            "standard",
-            "openSUSE_Leap_16.0"
-        ));
-        assert!(!repository_matches(
-            "devel:foo",
-            "standard",
-            "openSUSE_Tumbleweed"
-        ));
+        assert_ne!(
+            repository_identity("home:alice", "standard"),
+            repository_identity("home:alice", "openSUSE_Leap_16.0")
+        );
+        assert_ne!(
+            repository_identity("devel:foo", "standard"),
+            repository_identity("devel:foo", "openSUSE_Tumbleweed")
+        );
         assert_eq!(repository_arm("devel:foo", "standard"), None);
         assert_ne!(
             cell_key("home:alice", "standard", "x86_64", ""),
             cell_key("devel:foo", "standard", "x86_64", "")
         );
-        // Factory standard stays the Tumbleweed arm.
-        assert!(repository_matches(
-            "openSUSE:Factory",
-            "standard",
-            "openSUSE_Tumbleweed"
-        ));
+        // Factory and Tumbleweed standard stay the Tumbleweed
+        // arm.
+        assert_eq!(
+            repository_identity("openSUSE:Factory", "standard"),
+            repository_identity("openSUSE:Factory", "openSUSE_Tumbleweed")
+        );
         assert_eq!(
             specified_repository("openSUSE:Leap:15.6:Update"),
             "openSUSE_Leap_15.6_Update"
@@ -933,6 +1028,63 @@ mod tests {
         assert_eq!(
             specified_repository("openSUSE:Leap:16.0"),
             "openSUSE_Leap_16.0"
+        );
+    }
+
+    #[test]
+    fn maintenance_repository_key_is_exact_shape_per_side() {
+        use MaintenanceSide::{Candidate, Previous};
+        let specified = Some("openSUSE_Leap_16.0");
+        // Candidate: the exact specified name only.
+        assert_eq!(
+            maintenance_repository_key(
+                Candidate,
+                "home:alice:branches:foo",
+                "openSUSE_Leap_16.0",
+                specified
+            )
+            .as_deref(),
+            specified
+        );
+        for alias in ["16.0", "OPENSUSE_LEAP_16.0", "standard"] {
+            assert_eq!(
+                maintenance_repository_key(Candidate, "home:alice:branches:foo", alias, specified),
+                None,
+                "candidate {alias}"
+            );
+        }
+        // Previous: `standard` in the release project only.
+        assert_eq!(
+            maintenance_repository_key(Previous, "openSUSE:Leap:16.0", "standard", specified)
+                .as_deref(),
+            specified
+        );
+        for alias in ["16.0", "openSUSE_Leap_16.0", "Standard"] {
+            assert_eq!(
+                maintenance_repository_key(Previous, "openSUSE:Leap:16.0", alias, specified),
+                None,
+                "previous {alias}"
+            );
+        }
+        assert_eq!(
+            maintenance_repository_key(Previous, "openSUSE:Leap:16.1", "standard", specified),
+            None,
+            "another release project's standard"
+        );
+        // No specified repository: exact names, previous
+        // `standard` as its project's specified spelling.
+        assert_eq!(
+            maintenance_repository_key(Candidate, "home:alice", "16.0", None).as_deref(),
+            Some("16.0")
+        );
+        assert_eq!(
+            maintenance_repository_key(Previous, "openSUSE:Leap:16.0", "standard", None).as_deref(),
+            specified
+        );
+        assert_eq!(
+            maintenance_repository_key(Candidate, "openSUSE:Leap:16.0", "standard", None)
+                .as_deref(),
+            Some("standard")
         );
     }
 

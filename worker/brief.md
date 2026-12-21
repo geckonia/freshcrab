@@ -370,21 +370,26 @@ change, not in the gates:
   for the 15.6 update project) — against the release project's
   own `standard` repository. The Gitea maintenance branch copies
   no repositories, so a fresh candidate project builds nowhere
-  until this step runs; a candidate `standard` repository is
-  never that evidence. After branching, read both projects with
+  until this step runs; a candidate `standard` or
+  alias-spelled repository is never that evidence. After branching, read both projects with
   `geectl build list-repositories <project>`: the candidate must
   carry the specified repository building against
   `<release project>/standard` for exactly the architectures the
-  release project's `standard` carries. When it is absent, add
+  release project's `standard` carries, with no other
+  definition fields (no rebuild/block/linkedbuild mode,
+  download-on-demand source, release target or hostsystem).
+  When it is absent, add
   it with `geectl remote repo-add --live --arch <arch>... --path
   <release project>/standard <candidate project> <specified
   repository>` (one `--arch` per baseline architecture), then
   re-read and verify the definition. When a same-named
-  repository exists with another path or architecture set, or
-  the release project carries no `standard`, escalate — never
-  overwrite it and never file on a `standard`-only candidate.
-  The daemon verifies this definition again before handing the
-  filing to the submitter.
+  repository exists with any other definition, or the release
+  project carries no `standard`, escalate — never overwrite
+  it and never file on a `standard`-only candidate. The
+  daemon verifies this exact definition when the worker
+  finishes and the submitter re-verifies it at filing time:
+  drift or a missing repository escalates naming the gap
+  instead of filing on settled cells.
 - **The `.changes` entry must name the CVE.** Every security-fix
   changelog entry carries the CVE reference it fixes. This is the
   checkable rule the CVE validator enforces: if the changelog for

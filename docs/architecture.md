@@ -733,10 +733,16 @@ processes or machines.
    a plain branch, and ensures the candidate project carries the
    specified repository for the release (the release project name
    with `:` folded to `_`, building against the release project's
-   `standard` for its architectures — the Gitea branch copies no
-   repositories, and a candidate `standard` is not that evidence);
-   the daemon verifies the definition before the filing reaches
-   the submitter's 1:1 judge. The executor
+   `standard` for its architectures, with no other definition
+   fields — no rebuild/block/linkedbuild mode, download,
+   release target or hostsystem; the Gitea branch copies no
+   repositories, and a candidate `standard` or alias-spelled
+   repository is not that evidence);
+   the daemon verifies the exact definition when the worker
+   finishes and the submitter re-verifies it at filing time on
+   both maintenance arms, escalating drift or a missing
+   repository naming the gap however settled the cells read,
+   before the 1:1 judge. The executor
    is the `UpdateExecutor` trait: the dry-run executor logs the plan
    and returns `Planned`; the live executor performs the branch, bump,
    spec-cleaner, OBS build, rpmcrab and audit, following

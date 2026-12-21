@@ -1555,7 +1555,10 @@ fn maintenance_release_project(target: &Target) -> Option<String> {
 /// project must carry for `release_project`: named
 /// [`specified_repository`], building against the release
 /// project's `standard` repository, for exactly that
-/// repository's architectures. The architectures are read
+/// repository's architectures, with no other definition
+/// fields — no rebuild/block/linkedbuild mode, no
+/// download-on-demand source, no release target, no
+/// hostsystem. The architectures are read
 /// from the release project, never assumed: a release project
 /// with no `standard` repository, or one with no
 /// architectures, is no baseline to build a candidate
@@ -1598,26 +1601,51 @@ fn specified_repository_definition(
 }
 
 /// Whether `actual` is the specified-repository definition
-/// `expected`: the same rebuild path and the same
-/// architecture set (order is not identity). Any other
-/// definition builds against something else, or for other
-/// architectures than the baseline, and is not 1:1 evidence.
+/// `expected`, every field of it: the same name, the same
+/// architecture set (order is not identity, a duplicate is),
+/// the same rebuild paths, and the same rebuild, block and
+/// linkedbuild modes, downloads, release targets and
+/// hostsystem — all empty or unset in the expected
+/// definition. Any other definition builds in another
+/// environment than the baseline (a download-on-demand
+/// source can supply inputs the release standard lacks and
+/// mask a regression; a release target can auto-release
+/// candidate builds), or for other architectures, and is
+/// not 1:1 evidence.
 fn repository_definition_matches(actual: &Repository, expected: &Repository) -> bool {
-    fn arch_set(repository: &Repository) -> std::collections::BTreeSet<&str> {
-        repository.arch.iter().map(String::as_str).collect()
+    fn arch_set(repository: &Repository) -> Vec<&str> {
+        let mut arch: Vec<&str> = repository.arch.iter().map(String::as_str).collect();
+        arch.sort_unstable();
+        arch
     }
-    actual.paths == expected.paths && arch_set(actual) == arch_set(expected)
+    actual.name == expected.name
+        && arch_set(actual) == arch_set(expected)
+        && actual.paths == expected.paths
+        && actual.rebuild == expected.rebuild
+        && actual.block == expected.block
+        && actual.linkedbuild == expected.linkedbuild
+        && actual.downloads == expected.downloads
+        && actual.release_targets == expected.release_targets
+        && actual.hostsystem == expected.hostsystem
 }
 
 /// Verify the candidate branch project carries the specified
-/// repository for `release_project` with the exact path and architectures
-/// ([`specified_repository_definition`]). Missing, or present
-/// with another definition, fails closed naming the gap: a
-/// candidate carrying only `standard` (or nothing — the Gitea
-/// maintenance branch copies no repositories) has no
-/// specified-repository build evidence, and the submitter's
-/// 1:1 judge would defer it undetermined on every retry.
-fn verify_specified_repository(
+/// repository for `release_project` with the exact definition
+/// ([`specified_repository_definition`], every field).
+/// Missing, or present with another definition, fails closed
+/// naming the gap: a candidate carrying only `standard` (or
+/// nothing — the Gitea maintenance branch copies no
+/// repositories) has no specified-repository build evidence.
+/// The worker verifies it when the maintenance run finishes
+/// and the submitter re-verifies it at filing time, so a
+/// definition that drifted in between, or a legacy pending
+/// filing whose candidate never got the repository,
+/// escalates naming the gap instead of filing on
+/// wrong-baseline cells or deferring undetermined hourly
+/// forever. A definition gap is `InvalidInput`; a read
+/// failure propagates its own kind, so callers stop on auth
+/// and defer only a transient read.
+pub(crate) fn verify_specified_repository(
     gateway: &dyn ObsGateway,
     candidate_project: &str,
     release_project: &str,
@@ -1640,8 +1668,8 @@ fn verify_specified_repository(
         return Err(GeectlError::new(
             ErrorKind::InvalidInput,
             format!(
-                "candidate project {candidate_project} repository {} has paths {:?} and architectures {:?}, not {release_project}/standard for {:?}: it does not build against the baseline; determination required",
-                expected.name, actual.paths, actual.arch, expected.arch
+                "candidate project {candidate_project} repository {} definition {actual:?} is not the specified definition {expected:?} building against {release_project}/standard: it does not build in the baseline environment; determination required",
+                expected.name
             ),
         ));
     }
@@ -1681,8 +1709,8 @@ fn ensure_specified_repository(
         return Err(GeectlError::new(
             ErrorKind::InvalidInput,
             format!(
-                "candidate project {candidate_project} repository {} has paths {:?} and architectures {:?}, not {release_project}/standard for {:?}: refusing to overwrite it; determination required",
-                expected.name, actual.paths, actual.arch, expected.arch
+                "candidate project {candidate_project} repository {} definition {actual:?} is not the specified definition {expected:?} building against {release_project}/standard: refusing to overwrite it; determination required",
+                expected.name
             ),
         ));
     }
@@ -2825,7 +2853,7 @@ impl<'a> Worker<'a> {
             );
         }
         // The candidate project must carry the specified
-        // repository for the release with the exact path and architectures:
+        // repository for the release with the exact definition:
         // the submitter judges its cells 1:1 against the
         // release project's `standard`, and a candidate with
         // no such repository (the Gitea branch copies none) or
@@ -8001,6 +8029,88 @@ mod tests {
         )
         .expect_err("no baseline standard fails closed");
         assert!(err.to_string().contains("no standard repository"), "{err}");
+    }
+
+    #[test]
+    fn specified_repository_definition_compares_every_field() {
+        // Exact path and arch set is not the definition: an
+        // extra download, hostsystem, rebuild/block/linkedbuild
+        // mode, or release target builds in another
+        // environment (a download can mask a regression, a
+        // release target can auto-release) and fails verify
+        // and ensure closed, naming the field. Arch order is
+        // not identity; a duplicated arch is.
+        let exact = crate::test_support::repository(
+            "openSUSE_Leap_16.0",
+            &["x86_64", "aarch64", "ppc64le"],
+            &[("openSUSE:Leap:16.0", "standard")],
+        );
+        let mut reordered = exact.clone();
+        reordered.arch.reverse();
+        assert!(repository_definition_matches(&reordered, &exact));
+        let mut variants: Vec<(&str, Repository)> = Vec::new();
+        let mut variant = exact.clone();
+        variant.downloads.push(geectl::obs::RepositoryDownload {
+            arch: Some("x86_64".to_string()),
+            url: "https://example.com/repo".to_string(),
+            repotype: Some("rpmmd".to_string()),
+            archfilter: None,
+            pubkey: None,
+            master: None,
+        });
+        variants.push(("downloads", variant));
+        let mut variant = exact.clone();
+        variant.release_targets.push(geectl::obs::ReleaseTarget {
+            project: "openSUSE:Leap:16.0".to_string(),
+            repository: "standard".to_string(),
+            trigger: Some("manual".to_string()),
+        });
+        variants.push(("release_targets", variant));
+        let mut variant = exact.clone();
+        variant.hostsystem = vec![("openSUSE:Factory".to_string(), "standard".to_string())];
+        variants.push(("hostsystem", variant));
+        let mut variant = exact.clone();
+        variant.rebuild = Some("local".to_string());
+        variants.push(("rebuild", variant));
+        let mut variant = exact.clone();
+        variant.block = Some("all".to_string());
+        variants.push(("block", variant));
+        let mut variant = exact.clone();
+        variant.linkedbuild = Some("all".to_string());
+        variants.push(("linkedbuild", variant));
+        for (field, variant) in variants {
+            assert!(
+                !repository_definition_matches(&variant, &exact),
+                "{field} must not match"
+            );
+            let gateway = gateway_for_leap_16_foo();
+            gateway
+                .repositories_by_project
+                .borrow_mut()
+                .insert("home:alice:branches:foo-2.0".to_string(), Ok(vec![variant]));
+            let err = verify_specified_repository(
+                &gateway,
+                "home:alice:branches:foo-2.0",
+                "openSUSE:Leap:16.0",
+            )
+            .expect_err("extra definition field is not 1:1 evidence");
+            assert!(err.to_string().contains(field), "{field}: {err}");
+            let err = ensure_specified_repository(
+                &gateway,
+                "home:alice:branches:foo-2.0",
+                "openSUSE:Leap:16.0",
+                &DryRun::new(false),
+            )
+            .expect_err("extra definition field is never overwritten");
+            assert!(err.to_string().contains("refusing to overwrite"), "{err}");
+            assert!(gateway.add_repository_calls.borrow().is_empty());
+        }
+        let mut duplicated = exact.clone();
+        duplicated.arch.push("x86_64".to_string());
+        assert!(!repository_definition_matches(&duplicated, &exact));
+        let mut renamed = exact.clone();
+        renamed.name = "openSUSE_Leap_16.1".to_string();
+        assert!(!repository_definition_matches(&renamed, &exact));
     }
 
     #[test]
