@@ -2853,12 +2853,6 @@ pub const STATUS_ROW_LIMIT_DEFAULT: usize = 40;
 /// (`StatusOpts::max_detail_lookups`) still applies alongside it.
 pub const STATUS_DETAIL_DEADLINE_SECS: u64 = 80;
 
-/// A detail deadline so far out it is no deadline in practice:
-/// the `checked_add` fallback when the configured seconds would
-/// overflow `Instant` addition. A century of seconds adds cleanly
-/// to any monotonic clock reading.
-const STATUS_DETAIL_DEADLINE_FAR_FUTURE_SECS: u64 = 3600 * 24 * 365 * 100;
-
 /// The STALE state of one status row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StaleState {
@@ -2901,17 +2895,22 @@ pub struct StatusView {
 
 /// Options for the status view. `row_limit` is `Some(40)` by
 /// default; `None` (or `Some(0)`) removes the cap.
-/// `detail_deadline_secs` is the wall-clock bound on the detail
-/// phase (the script's 80 s deadline, gating per-item lookups);
+/// `detail_deadline` is the absolute wall-clock bound on the
+/// detail phase (the script's 80 s deadline, gating per-item
+/// lookups): an `Instant`, never a seconds count re-based at
+/// call time, so a caller sharing one deadline across instances
+/// (or collecting a detail thread against it) hands over the
+/// exact instant — no rounding can run detail work past it.
 /// `max_detail_lookups` caps the per-item `show` and source reads
 /// per sweep alongside it. Discovery itself (the search) is gated
 /// per leg by the search deadline in `run_status_on`, not by this
-/// struct.
+/// struct. The default deadline starts ticking when the options
+/// are built.
 #[derive(Debug, Clone)]
 pub struct StatusOpts {
     pub row_limit: Option<usize>,
     pub max_detail_lookups: usize,
-    pub detail_deadline_secs: u64,
+    pub detail_deadline: std::time::Instant,
 }
 
 impl Default for StatusOpts {
@@ -2919,7 +2918,8 @@ impl Default for StatusOpts {
         StatusOpts {
             row_limit: Some(STATUS_ROW_LIMIT_DEFAULT),
             max_detail_lookups: 100,
-            detail_deadline_secs: STATUS_DETAIL_DEADLINE_SECS,
+            detail_deadline: std::time::Instant::now()
+                + std::time::Duration::from_secs(STATUS_DETAIL_DEADLINE_SECS),
         }
     }
 }
@@ -2972,6 +2972,93 @@ impl SourceHead for ObsClient<'_> {
     }
 }
 
+pub(crate) fn is_decline(status: PullRequestStatus) -> bool {
+    matches!(
+        status,
+        PullRequestStatus::Declined | PullRequestStatus::Closed
+    )
+}
+
+/// The lookups one row's STALE check spends at most: the detail
+/// fetch, the current listing, and the pinned listing
+/// (`stale_for` spends one per read, each guarded by the budget
+/// and the deadline, so a row that fails early spends fewer).
+const STALE_LOOKUPS_PER_ROW: usize = 3;
+
+/// Select the rows the view shows under `limit` (0 = uncapped):
+/// declines first in server order, capped at half the limit so
+/// open rows always get a share (at least one decline when
+/// declines exist, so a limit of 1 still shows one), the rest
+/// fill the remaining slots, and leftover slots backfill from
+/// the declines the cap cut. Returns the selected summaries,
+/// whether the cap dropped rows, and the truncation warning
+/// announcing the cut. Shared by `status_view` and the status
+/// fallback rows rendered when the detail budget expires, so
+/// both select and announce identically.
+pub(crate) fn select_status_summaries(
+    summaries: &[PullRequestSummary],
+    limit: usize,
+) -> (Vec<&PullRequestSummary>, bool, Vec<String>) {
+    let total = summaries.len();
+    let mut declines: Vec<&PullRequestSummary> = Vec::new();
+    let mut rest: Vec<&PullRequestSummary> = Vec::new();
+    for summary in summaries {
+        if is_decline(summary.status) {
+            declines.push(summary);
+        } else {
+            rest.push(summary);
+        }
+    }
+    if limit == 0 || total <= limit {
+        declines.extend(rest);
+        return (declines, false, Vec::new());
+    }
+    // Declines are capped at half the limit: keeping every
+    // decline unconditionally lets closed history saturate the
+    // view and hide every open row. The cap guarantees open
+    // rows always get at least half the view when they exist.
+    // And the cap backfills: when the open rows are fewer
+    // than the remaining slots, the declines the cap cut fill
+    // the leftover slots instead of leaving the view short —
+    // declines are the most important rows.
+    let decline_cap = (limit / 2).max(1);
+    let mut declines = declines.into_iter();
+    let mut selected: Vec<&PullRequestSummary> = declines.by_ref().take(decline_cap).collect();
+    let remaining = limit.saturating_sub(selected.len());
+    selected.extend(rest.into_iter().take(remaining));
+    let leftover = limit.saturating_sub(selected.len());
+    selected.extend(declines.take(leftover));
+    let warning = format!(
+        "{} of {} shown \u{2014} row limit {} (uncapped with no limit)",
+        selected.len(),
+        total,
+        limit
+    );
+    (selected, true, vec![warning])
+}
+
+/// Why a row's STALE state is not checked, when the row kind
+/// alone decides it: a decline has no live source to go stale
+/// against, a Gitea row is not an OBS submit request, and a
+/// multi-action OBS request pins no single revision to compare.
+/// `None` for a single-action non-decline OBS row — the one kind
+/// whose STALE check can run, so its not-checked reason (detail
+/// budget, deadline, a failed read) comes from the check itself.
+/// Shared by `status_view` and the detail-budget fallback rows,
+/// so both label every unchecked kind identically instead of
+/// blaming the detail budget for every row.
+pub(crate) fn unchecked_stale_reason(summary: &PullRequestSummary) -> Option<String> {
+    if is_decline(summary.status) {
+        Some("declined".to_string())
+    } else if !matches!(summary.reference, PullRequestRef::Obs(_)) {
+        Some("not an OBS submit request".to_string())
+    } else if summary.action_count != 1 {
+        Some(format!("{} actions", summary.action_count))
+    } else {
+        None
+    }
+}
+
 /// Build the unified status view over `summaries`: declines first
 /// (where "bad" also covers STALE rows), then the rest in server
 /// order. A Gitea closed-not-merged row counts as a decline
@@ -3010,19 +3097,6 @@ impl SourceHead for ObsClient<'_> {
 /// spending the budget on rows the cap hides. STALE still orders
 /// the shown rows. When nothing is capped the result is identical
 /// to before: every row is shown in the same order.
-fn is_decline(status: PullRequestStatus) -> bool {
-    matches!(
-        status,
-        PullRequestStatus::Declined | PullRequestStatus::Closed
-    )
-}
-
-/// The lookups one row's STALE check spends at most: the detail
-/// fetch, the current listing, and the pinned listing
-/// (`stale_for` spends one per read, each guarded by the budget
-/// and the deadline, so a row that fails early spends fewer).
-const STALE_LOOKUPS_PER_ROW: usize = 3;
-
 pub fn status_view(
     source: &dyn PullRequestSource,
     heads: &dyn SourceHead,
@@ -3030,60 +3104,12 @@ pub fn status_view(
     opts: StatusOpts,
 ) -> StatusView {
     let total = summaries.len();
-    let detail_deadline = std::time::Instant::now()
-        .checked_add(std::time::Duration::from_secs(opts.detail_deadline_secs))
-        .unwrap_or_else(|| {
-            // Overflow means the caller asked for no practical
-            // deadline: saturate a century out instead of panicking
-            // (`Instant + Duration` panics on overflow).
-            std::time::Instant::now()
-                + std::time::Duration::from_secs(STATUS_DETAIL_DEADLINE_FAR_FUTURE_SECS)
-        });
+    let detail_deadline = opts.detail_deadline;
 
     // 1. Select: declines and the rest, each in server order. No
     // detail work happens here.
-    let mut declines: Vec<&PullRequestSummary> = Vec::new();
-    let mut rest: Vec<&PullRequestSummary> = Vec::new();
-    for summary in &summaries {
-        if is_decline(summary.status) {
-            declines.push(summary);
-        } else {
-            rest.push(summary);
-        }
-    }
-    let limit = opts.row_limit.unwrap_or(0);
-    let mut truncated = false;
-    let mut warnings = Vec::new();
-    let mut selected: Vec<&PullRequestSummary> = Vec::new();
-    if limit > 0 && total > limit {
-        // Declines are capped at half the limit: keeping every
-        // decline unconditionally lets closed history saturate the
-        // view and hide every open row. The cap guarantees open
-        // rows always get at least half the view when they exist.
-        // The cap is at least one when declines exist, so a limit
-        // of 1 still shows a decline instead of an empty view.
-        // And the cap backfills: when the open rows are fewer
-        // than the remaining slots, the declines the cap cut fill
-        // the leftover slots instead of leaving the view short —
-        // declines are the most important rows.
-        let decline_cap = (limit / 2).max(1);
-        let mut declines = declines.into_iter();
-        selected.extend(declines.by_ref().take(decline_cap));
-        let remaining = limit.saturating_sub(selected.len());
-        selected.extend(rest.into_iter().take(remaining));
-        let leftover = limit.saturating_sub(selected.len());
-        selected.extend(declines.take(leftover));
-        truncated = true;
-        warnings.push(format!(
-            "{} of {} shown — row limit {} (uncapped with no limit)",
-            selected.len(),
-            total,
-            limit
-        ));
-    } else {
-        selected.extend(declines);
-        selected.extend(rest);
-    }
+    let (selected, truncated, warnings) =
+        select_status_summaries(&summaries, opts.row_limit.unwrap_or(0));
 
     // 2. Detail: STALE only for the selected rows. The budget
     // follows from the selected set: a row's STALE check spends at
@@ -3092,9 +3118,7 @@ pub fn status_view(
     // row the cap hid or on a decline.
     let stale_candidates = selected
         .iter()
-        .filter(|summary| {
-            matches!(summary.reference, PullRequestRef::Obs(_)) && !is_decline(summary.status)
-        })
+        .filter(|summary| unchecked_stale_reason(summary).is_none())
         .count();
     let detail_budget = opts
         .max_detail_lookups
@@ -3102,30 +3126,23 @@ pub fn status_view(
     let mut lookups = 0usize;
     let mut rows: Vec<StatusRow> = Vec::new();
     for summary in selected {
-        let mut stale = StaleState::NotChecked {
-            reason: if is_decline(summary.status) {
-                "declined".to_string()
-            } else {
-                "not an OBS submit request".to_string()
-            },
-        };
-        let mut note = String::new();
         // STALE is meaningless on a decline — a closed request has
         // no live source to go stale against — and the detail
         // budget is shared, so checking declines would burn the
-        // lookups the open rows need. Declines read NotChecked.
-        if matches!(summary.reference, PullRequestRef::Obs(_)) && !is_decline(summary.status) {
-            let (state, row_note) = stale_for(
+        // lookups the open rows need. Declines and Gitea rows
+        // read NotChecked with their own reason; only a
+        // non-decline OBS row runs the check.
+        let (stale, note) = match unchecked_stale_reason(summary) {
+            Some(reason) => (StaleState::NotChecked { reason }, String::new()),
+            None => stale_for(
                 source,
                 heads,
                 summary,
                 &mut lookups,
                 detail_budget,
                 detail_deadline,
-            );
-            stale = state;
-            note = row_note;
-        }
+            ),
+        };
         rows.push(StatusRow {
             reference: summary.reference.to_string(),
             title: summary.title.clone(),
@@ -8683,7 +8700,8 @@ mod tests {
             StatusOpts {
                 row_limit: Some(40),
                 max_detail_lookups: 3,
-                detail_deadline_secs: STATUS_DETAIL_DEADLINE_SECS,
+                detail_deadline: std::time::Instant::now()
+                    + std::time::Duration::from_secs(STATUS_DETAIL_DEADLINE_SECS),
             },
         );
         assert_eq!(view.rows.len(), 1);
@@ -8826,7 +8844,8 @@ mod tests {
             StatusOpts {
                 row_limit: Some(40),
                 max_detail_lookups: 0,
-                detail_deadline_secs: STATUS_DETAIL_DEADLINE_SECS,
+                detail_deadline: std::time::Instant::now()
+                    + std::time::Duration::from_secs(STATUS_DETAIL_DEADLINE_SECS),
             },
         );
         assert!(matches!(view.rows[0].stale, StaleState::NotChecked { .. }));
@@ -8847,7 +8866,7 @@ mod tests {
             StatusOpts {
                 row_limit: Some(40),
                 max_detail_lookups: 100,
-                detail_deadline_secs: 0,
+                detail_deadline: std::time::Instant::now(),
             },
         );
         assert!(matches!(view.rows[0].stale, StaleState::NotChecked { .. }));
@@ -8856,10 +8875,10 @@ mod tests {
 
     #[test]
     fn status_view_huge_detail_deadline_does_not_panic() {
-        // `Instant + Duration` panics on overflow: a `u64::MAX`
-        // deadline must saturate to far-future, never crash the
-        // run. No CLI/config path feeds such a value today; the
-        // bound is on the pub function, not the input.
+        // The deadline is a caller-built `Instant`: a far-future
+        // one (a century out, no practical deadline) renders
+        // normally — `status_view` itself does no deadline
+        // arithmetic that could overflow or round past it.
         let source = FakeSource::new(vec![]);
         let heads = FakeHeads::new();
         let view = status_view(
@@ -8869,7 +8888,8 @@ mod tests {
             StatusOpts {
                 row_limit: Some(40),
                 max_detail_lookups: 100,
-                detail_deadline_secs: u64::MAX,
+                detail_deadline: std::time::Instant::now()
+                    + std::time::Duration::from_secs(3600 * 24 * 365 * 100),
             },
         );
         assert_eq!(view.total, 0);

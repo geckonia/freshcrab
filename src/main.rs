@@ -1246,17 +1246,17 @@ fn main() -> ExitCode {
                 return ExitCode::from(1);
             }
         };
-        return match freshcrab::status::run_status(
+        let stdout = std::io::stdout();
+        let mut writer = std::io::BufWriter::new(stdout.lock());
+        return match freshcrab::status::run_status_to(
             std::sync::Arc::new(geectl_http),
             packages.as_deref(),
             limit,
             &queue_path,
             &status_config_path,
+            &mut writer,
         ) {
-            Ok(view) => {
-                print!("{view}");
-                ExitCode::from(0)
-            }
+            Ok(()) => ExitCode::from(0),
             Err(e) => {
                 eprintln!("{e}");
                 ExitCode::from(1)
