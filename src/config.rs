@@ -232,7 +232,7 @@ pub struct PackageOverride {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Track {
     /// Only candidates from this collector count (`repology`,
-    /// `anitya`, `pypi`, or `distrowatch`).
+    /// `anitya`, `pypi`, `npm`, `crates`, or `distrowatch`).
     pub registry: Option<String>,
     /// The forge that confirms the candidate (`github` only — a
     /// GitLab checker is wired from the spec's `URL:`, not from a
@@ -2178,17 +2178,17 @@ const TRACK_KEYS: &[&str] = &[
     "subdirectory",
 ];
 
-/// The collectors a `track registry:` may name: Repology,
-/// Anitya, PyPI and Distrowatch — the collectors that can run
-/// without the spec's `Source0:` naming one, exactly as
-/// `Collector::name` reports them. PyPI only runs for
-/// Python-named packages, but it needs no `Source0:` to do so.
-/// npm and crates.io are deliberately excluded: their collector
-/// only runs when the spec's `Source0:` names one, in which case
-/// that registry already decides, so selecting it via track is
-/// redundant (and for any other package it would select an
-/// empty set).
-const TRACK_REGISTRIES: &[&str] = &["repology", "anitya", "pypi", "distrowatch"];
+/// The collectors a `track registry:` may name, exactly as
+/// `Collector::name` reports them. Repology, Anitya and
+/// Distrowatch run for every package. PyPI, npm and crates.io
+/// normally run only when the spec's `Source0:` names one, but a
+/// package whose `Source0:` is a local service-generated tarball
+/// — a `_service` tar_scm package — names no registry in the
+/// spec, so the track is how the operator names the registry
+/// that supplies its candidate; the watcher then runs that
+/// collector by package name. A track naming a different
+/// registry than `Source0:` routes around it.
+const TRACK_REGISTRIES: &[&str] = &["repology", "anitya", "pypi", "npm", "crates", "distrowatch"];
 
 /// Validate the `package_overrides` section at config load: one
 /// override per package, each a mapping of the known override
@@ -2428,7 +2428,7 @@ fn parse_track(
         && !TRACK_REGISTRIES.contains(&registry.as_str())
     {
         return Err(ConfigError(format!(
-            "package_overrides {package} track registry: unknown collector {registry:?} (expected repology, anitya, pypi, or distrowatch)"
+            "package_overrides {package} track registry: unknown collector {registry:?} (expected repology, anitya, pypi, npm, crates, or distrowatch)"
         )));
     }
     let forge = string_field("forge")?;
@@ -6011,7 +6011,7 @@ mod tests {
         let end = rest.find("\n```").expect("runbook example block end");
         let cfg = load_config_text(rest[..end].trim_start_matches('\n')).unwrap();
         assert_eq!(cfg.concurrency, 4);
-        assert_eq!(cfg.package_overrides.len(), 5);
+        assert_eq!(cfg.package_overrides.len(), 6);
     }
 
     #[test]

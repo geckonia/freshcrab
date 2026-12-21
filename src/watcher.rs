@@ -495,15 +495,53 @@ impl<'a> Watcher<'a> {
                 .note(&format!("would-skip {package}: {}", note.reason));
         };
 
+        // The registry collector that runs: a track naming pypi,
+        // npm or crates.io, else the spec's `Source0:` registry —
+        // a `_service` tar_scm package has a local
+        // `Source0:` naming no registry, so without the track no
+        // collector originates its candidate and the forge checker
+        // has nothing to confirm. The track registry is queried
+        // by package name; it selects the candidate below, it
+        // does not become the deciding registry (confirmation
+        // still needs corroboration or the forge checker).
+        let track_registry = match track.and_then(|track| track.registry.as_deref()) {
+            Some("crates") => Some(Forge::Crates {
+                name: package.to_string(),
+            }),
+            Some("npm") => Some(Forge::Npm {
+                name: package.to_string(),
+            }),
+            Some("pypi") => Some(Forge::Pypi {
+                name: crate::collectors::pypi_name(package).unwrap_or_else(|| package.to_string()),
+            }),
+            _ => None,
+        };
+        // A track naming a different registry than `Source0:`
+        // routes around it: the tracked collector must run, or
+        // the partition below keeps an always-empty set and the
+        // track is a silent no-op. Same registry: the `Source0:`
+        // name wins over the package-name guess.
+        let collect_registry = match (&registry, &track_registry) {
+            (Some(source0), Some(tracked)) if source0.kind_name() != tracked.kind_name() => {
+                Some(tracked.clone())
+            }
+            _ => registry.clone().or(track_registry),
+        };
         let (candidates, outcomes) = match self.http.for_parallel_gets() {
-            Some(http) => collect_parallel(http, &self.repology, package, sweep, registry.as_ref()),
+            Some(http) => collect_parallel(
+                http,
+                &self.repology,
+                package,
+                sweep,
+                collect_registry.as_ref(),
+            ),
             None => {
                 let collectors = collectors_with_distrowatch(
                     self.http,
                     package,
                     DistrowatchCollector::for_sweep(self.http, sweep),
                     &self.repology,
-                    registry.as_ref(),
+                    collect_registry.as_ref(),
                 );
                 crate::collectors::collect_outcomes(package, &collectors)
             }
@@ -3537,6 +3575,129 @@ mod tests {
         let (entries, coverage) = watcher.check_packages(&["foo"], &overrides);
         assert_eq!(entries.len(), 1);
         assert!(coverage.notes.is_empty());
+    }
+
+    #[test]
+    fn crates_track_originates_candidate_for_service_tarball_package() {
+        // A `_service` tar_scm Rust package: local `Source0:`
+        // naming no registry, GitHub `URL:`, no Anitya project,
+        // Repology empty. Without a track no collector originates
+        // a candidate and the GitHub checker has nothing to
+        // confirm; `track: {registry: crates}` runs the crates.io
+        // collector by package name and the checker confirms it.
+        let make_http = || {
+            sweep_http(&[("geectl", "0.4.4", "0.4.4")])
+            .with("https://repology.org/api/v1/project/geectl", "[]")
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/geectl/geectl.spec",
+                "Name: geectl\nVersion: 0.4.4\nURL: https://github.com/geckonia/geectl\nSource0: %{name}-%{version}.tar.zst\n",
+            )
+            .with(
+                "https://index.crates.io/ge/ec/geectl",
+                "{\"name\":\"geectl\",\"vers\":\"0.4.5\",\"yanked\":false}\n",
+            )
+            .with(
+                "https://api.github.com/repos/geckonia/geectl/releases?per_page=100",
+                r#"[{"tag_name": "v0.4.5", "draft": false, "prerelease": false}]"#,
+            )
+        };
+        let http: &'static FakeHttpClient = Box::leak(Box::new(make_http()));
+        let watcher = watcher_with_http(http, live());
+        let (entries, _) = watcher.check_packages(&["geectl"], &[]);
+        assert!(
+            entries.is_empty(),
+            "no track: nothing originates a candidate"
+        );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(make_http()));
+        let watcher = watcher_with_http(http, live());
+        let overrides =
+            overrides_for("package_overrides:\n  geectl:\n    track:\n      registry: crates\n");
+        let (entries, coverage) = watcher.check_packages(&["geectl"], &overrides);
+        assert_eq!(
+            entries.len(),
+            1,
+            "notes: {:?} verdict: {:?}",
+            coverage.notes,
+            coverage.verdict
+        );
+        assert_eq!(entries[0].upstream_version, "0.4.5");
+        assert_eq!(entries[0].source, "crates");
+        assert!(coverage.notes.is_empty());
+    }
+
+    #[test]
+    fn npm_track_originates_candidate_and_routes_around_source0_registry() {
+        // Track npm on a local-`Source0:` package originates the
+        // candidate; track crates differing from a PyPI
+        // `Source0:` runs the crates collector instead of
+        // partitioning an always-empty set.
+        let http = sweep_http(&[("foo", "1.9", "1.9")])
+            .with("https://repology.org/api/v1/project/foo", "[]")
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+                "Name: foo\nVersion: 1.9\nURL: https://github.com/owner/foo\nSource0: %{name}-%{version}.tar.zst\n",
+            )
+            .with(
+                "https://registry.npmjs.org/foo",
+                r#"{"name": "foo", "dist-tags": {"latest": "2.0.0"}, "versions": {"2.0.0": {}}, "time": {"2.0.0": "2024-01-15T10:30:00Z"}}"#,
+            )
+            .with(
+                "https://api.github.com/repos/owner/foo/releases?per_page=100",
+                r#"[{"tag_name": "v2.0.0", "draft": false, "prerelease": false}]"#,
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live());
+        let overrides =
+            overrides_for("package_overrides:\n  foo:\n    track:\n      registry: npm\n");
+        let (entries, _) = watcher.check_packages(&["foo"], &overrides);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].source, "npm");
+
+        let http = sweep_http(&[("geectl", "0.4.4", "0.4.4")])
+            .with("https://repology.org/api/v1/project/geectl", "[]")
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/geectl/geectl.spec",
+                "Name: geectl\nVersion: 0.4.4\nURL: https://github.com/geckonia/geectl\nSource0: https://files.pythonhosted.org/packages/geectl-0.4.4.tar.gz\n",
+            )
+            .with(
+                "https://index.crates.io/ge/ec/geectl",
+                "{\"name\":\"geectl\",\"vers\":\"0.4.5\",\"yanked\":false}\n",
+            )
+            .with(
+                "https://api.github.com/repos/geckonia/geectl/releases?per_page=100",
+                r#"[{"tag_name": "v0.4.5", "draft": false, "prerelease": false}]"#,
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live());
+        let overrides =
+            overrides_for("package_overrides:\n  geectl:\n    track:\n      registry: crates\n");
+        let (entries, _) = watcher.check_packages(&["geectl"], &overrides);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].source, "crates");
+
+        // Track pypi differing from a crates `Source0:` runs the
+        // PyPI collector by package name.
+        let http = sweep_http(&[("foo", "1.9", "1.9")])
+            .with("https://repology.org/api/v1/project/foo", "[]")
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+                "Name: foo\nVersion: 1.9\nURL: https://github.com/owner/foo\nSource0: https://crates.io/api/v1/crates/foo/%{version}/download\n",
+            )
+            .with(
+                "https://pypi.org/pypi/foo/json",
+                r#"{"info": {"name": "foo", "version": "2.0"}}"#,
+            )
+            .with(
+                "https://api.github.com/repos/owner/foo/releases?per_page=100",
+                r#"[{"tag_name": "v2.0", "draft": false, "prerelease": false}]"#,
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live());
+        let overrides =
+            overrides_for("package_overrides:\n  foo:\n    track:\n      registry: pypi\n");
+        let (entries, _) = watcher.check_packages(&["foo"], &overrides);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].source, "pypi");
     }
 
     #[test]
