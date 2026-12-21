@@ -434,14 +434,32 @@ podman compose logs -f freshcrab freshcrab-ui
 ```
 
 `docker compose` takes the same commands. The dashboard is at
-`http://127.0.0.1:8080`; sign-in is required from every peer,
-loopback included. The UI waits for the daemon healthcheck
-(`GET /api/state` answering) before starting. Scope,
-update-check and worker-control actions stay loopback-peer-only
-at both hops, so on this bridge deployment they answer 403 in
-the dashboard; priority and decide actions work signed in, with
-the bearer token held server-side by the UI, and a priority
-override persists in `config/config.yaml` across restarts.
+`http://127.0.0.1:8080`. The host-loopback dashboard is
+passwordless: the UI discovers the bridge hairpin peer
+(this container's own address on the default route under
+rootless podman, the default gateway under docker;
+`--discover-loopback-peers`, each peer logged at start)
+as the loopback-publish source,
+so a local browser needs no sign-in, while every other peer
+— the caddy profile included, whose forwarded headers void
+the attestation — still signs in with the UI password.
+Mutations from the loopback dashboard still require the
+CSRF token the page carries. The UI waits for the daemon
+healthcheck (`GET /api/state` answering) before starting.
+Scope, update-check and worker-control actions work from
+the loopback dashboard (the UI attests its validated
+loopback caller to the daemon server-side) and stay refused
+for signed-in remote peers; priority and decide actions
+work either way, and a priority override persists in
+`config/config.yaml` across restarts. Widening the
+published UI bind beyond host loopback voids the
+attestation: network clients would arrive from the attested
+hairpin peer, so disable the attestation before doing so by
+overriding `FRESHCRAB_UI_LOOPBACK_PEERS` to an explicit empty
+string. Unsetting it does not disable discovery; the
+UI discovers the hairpin peers again at start and logs
+them (or logs that none was found and the password will
+be required).
 
 Optional profiles:
 

@@ -18,10 +18,9 @@
 //! `/api/update-check`, `/api/item/cancel`, `/api/item/retry`,
 //! `/api/scope/preview`, `/api/scope/apply`)
 //! with their peer rules (loopback-or-bearer-token for
-//! priority/decide/review-decide, loopback-only for
-//! update-check, worker-control and scope), `application/json`
+//! priority/decide/review-decide, loopback-caller-only for update-check, worker-control and scope, attested by token plus protocol header across a bridge), `application/json`
 //! requirement, audit lines, and 503 while a cycle holds the
-//! queue lock. Every mutation parse rejects any
+//! queue lock. Every mutation parse rejects cross-site fetch metadata and any
 //! `Sec-Fetch-Site` other than `same-origin` and a browser
 //! `Origin` that is not the UI's own: a loopback peer must
 //! name this loopback UI, a non-loopback token mutation must
@@ -44,8 +43,7 @@
 //! `freshcrab-ui` process renders HTML from `/api/state` and
 //! proxies `/api/*` here, adding `Freshcrab-Update-Check: v1`
 //! after validating update-check callers and the worker-control
-//! protocol header after validating cancel/retry callers. It
-//! holds no credentials, queue file, or config file.
+//! protocol header after validating cancel/retry callers. It holds the daemon token server-side, no queue or config file.
 //!
 //! Reads render from the daemon-published snapshot, never the
 //! live queue: `ArcSwap<PublishedState>` seeded at startup,
@@ -159,6 +157,68 @@ pub fn sanitize_for_log(value: &str) -> String {
         }
     }
     out
+}
+
+/// Rate bound for audit lines an unauthenticated caller can
+/// trigger (credential failures, login refusals, mutation
+/// refusals): at most `AUDIT_LOG_PER_MINUTE` lines a minute
+/// print, the rest count into one suppressed summary when
+/// the window rolls. Per-line sanitizing alone left the
+/// rate unbounded, so a guessing burst could flood the
+/// journal faster than the lockout it was already hitting.
+pub const AUDIT_LOG_PER_MINUTE: usize = 60;
+
+#[derive(Default)]
+struct AuditLogLimiter {
+    window_start: Option<Instant>,
+    printed: usize,
+    suppressed: usize,
+}
+
+impl AuditLogLimiter {
+    /// Whether this line prints now; a rolled window first
+    /// reports how many lines the last window suppressed.
+    fn admit(&mut self, now: Instant) -> (bool, usize) {
+        let rolled = self
+            .window_start
+            .is_none_or(|start| now.duration_since(start) >= Duration::from_secs(60));
+        let suppressed = if rolled {
+            self.window_start = Some(now);
+            self.printed = 0;
+            std::mem::take(&mut self.suppressed)
+        } else {
+            0
+        };
+        if self.printed < AUDIT_LOG_PER_MINUTE {
+            self.printed += 1;
+            (true, suppressed)
+        } else {
+            self.suppressed += 1;
+            (false, suppressed)
+        }
+    }
+}
+
+/// Print one audit line through the shared rate bound.
+/// Callers pass a fully built line carrying only static
+/// outcomes, canonical peers and recognized route names —
+/// never a presented credential, token, or raw target.
+pub fn audit_log(line: String) {
+    static LIMITER: std::sync::Mutex<AuditLogLimiter> = std::sync::Mutex::new(AuditLogLimiter {
+        window_start: None,
+        printed: 0,
+        suppressed: 0,
+    });
+    let (admit, suppressed) = LIMITER
+        .lock()
+        .map(|mut limiter| limiter.admit(Instant::now()))
+        .unwrap_or((true, 0));
+    if suppressed > 0 {
+        eprintln!("freshcrab: audit log suppressed {suppressed} line(s) in the last minute");
+    }
+    if admit {
+        eprintln!("{line}");
+    }
 }
 
 /// An immutable copy of the queue store at one instant, taken by
@@ -847,7 +907,7 @@ fn tool_metrics(metrics: &Metrics) -> ToolMetricsDto {
 /// the route: POST bodies reach the mutations, and a body on a
 /// read route is ignored by the GET handler instead of leaving
 /// unread bytes on the connection.
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct HttpRequest {
     pub method: String,
     pub path: String,
@@ -861,6 +921,7 @@ pub struct HttpRequest {
     /// edge.
     pub content_type: Option<String>,
     pub update_check_v1: bool,
+    pub worker_protocol: bool,
     /// The `Authorization` header value, if one was sent
     /// (trimmed). Mutations read it for the bearer-token rule;
     /// the value is never logged.
@@ -885,6 +946,18 @@ pub struct HttpRequest {
     /// it to decide the session cookie `Secure` flag behind
     /// a TLS-terminating proxy.
     pub forwarded_proto: Option<String>,
+    /// The UI edge attests this request arrived from the
+    /// host loopback: a loopback peer, or an operator-listed
+    /// loopback-publish source peer, under a local Host
+    /// with no forwarded headers. Computed at parse time at
+    /// the UI boundary only; the daemon parse always leaves
+    /// it false, and forwarded headers never create it.
+    pub loopback_trusted: bool,
+    /// The browser sent `Origin: null` (webview / sandboxed
+    /// frame). The parser admits it only where a CSRF proof
+    /// or a read-only route decides; handlers that take a
+    /// credential without CSRF (Basic logout) refuse it.
+    pub origin_null: bool,
 }
 
 /// Redacted: the authorization value, the query values and
@@ -902,6 +975,7 @@ impl std::fmt::Debug for HttpRequest {
             .field("body_len", &self.body.len())
             .field("content_type", &self.content_type)
             .field("update_check_v1", &self.update_check_v1)
+            .field("worker_protocol", &self.worker_protocol)
             .field(
                 "authorization",
                 &self.authorization.as_ref().map(|_| "<redacted>"),
@@ -912,6 +986,8 @@ impl std::fmt::Debug for HttpRequest {
                 &self.csrf_token.as_ref().map(|_| "<redacted>"),
             )
             .field("forwarded_proto", &self.forwarded_proto)
+            .field("loopback_trusted", &self.loopback_trusted)
+            .field("origin_null", &self.origin_null)
             .finish()
     }
 }
@@ -1028,7 +1104,7 @@ pub fn read_request<R: Read>(
     deadline: Instant,
     peer: Option<SocketAddr>,
 ) -> Result<HttpRequest, ParseError> {
-    read_request_boundary(reader, deadline, peer, RequestBoundary::Daemon)
+    read_request_boundary(reader, deadline, peer, RequestBoundary::Daemon, &[])
 }
 
 /// `read_request` at the UI edge. With browser password auth
@@ -1052,13 +1128,14 @@ pub fn read_request_ui<R: Read>(
     deadline: Instant,
     peer: Option<SocketAddr>,
     browser_auth: bool,
+    loopback_peers: &[IpAddr],
 ) -> Result<HttpRequest, ParseError> {
     let boundary = if browser_auth {
         RequestBoundary::UiBrowserAuth
     } else {
         RequestBoundary::UiNoPassword
     };
-    read_request_boundary(reader, deadline, peer, boundary)
+    read_request_boundary(reader, deadline, peer, boundary, loopback_peers)
 }
 
 /// Which listener a request arrived at: the origin and Host
@@ -1082,8 +1159,10 @@ fn read_request_boundary<R: Read>(
     deadline: Instant,
     peer: Option<SocketAddr>,
     boundary: RequestBoundary,
+    loopback_peers: &[IpAddr],
 ) -> Result<HttpRequest, ParseError> {
-    let result = read_request_at(reader, deadline, boundary, peer).map(|(request, _)| request);
+    let result = read_request_at(reader, deadline, boundary, peer, loopback_peers)
+        .map(|(request, _)| request);
     // The refused-mutation audit line is the UI edge's: the
     // daemon names its own refusals in its handlers.
     if boundary != RequestBoundary::Daemon
@@ -1097,7 +1176,7 @@ fn read_request_boundary<R: Read>(
             .next()
             .filter(|path| is_mutation_path(path))
     {
-        eprintln!("freshcrab-ui: refused mutation {path}");
+        audit_log(format!("freshcrab-ui: refused mutation {path}"));
     }
     result
 }
@@ -1127,6 +1206,7 @@ fn read_request_at<R: Read>(
     deadline: Instant,
     boundary: RequestBoundary,
     peer: Option<SocketAddr>,
+    loopback_peers: &[IpAddr],
 ) -> Result<(HttpRequest, bool), ParseError> {
     let mut head: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -1157,12 +1237,15 @@ fn read_request_at<R: Read>(
         method,
         content_type,
         update_check_v1,
+        worker_protocol,
         scope_protocol,
         authorization,
         cookie,
         csrf_token,
         forwarded_proto,
-    } = parse_head(&head[..head_end], boundary, peer)?;
+        loopback_trusted,
+        origin_null,
+    } = parse_head(&head[..head_end], boundary, peer, loopback_peers)?;
 
     if content_length > MAX_BODY_BYTES {
         return Err(ParseError::Oversized(Some(target.clone())));
@@ -1195,10 +1278,13 @@ fn read_request_at<R: Read>(
             body,
             content_type,
             update_check_v1,
+            worker_protocol,
             authorization,
             cookie,
             csrf_token,
             forwarded_proto,
+            loopback_trusted,
+            origin_null,
         },
         scope_protocol,
     ))
@@ -1210,11 +1296,14 @@ struct RequestHead {
     content_length: usize,
     content_type: Option<String>,
     update_check_v1: bool,
+    worker_protocol: bool,
     scope_protocol: bool,
     authorization: Option<String>,
     cookie: Option<String>,
     csrf_token: Option<String>,
     forwarded_proto: Option<String>,
+    loopback_trusted: bool,
+    origin_null: bool,
 }
 
 #[cfg(test)]
@@ -1237,6 +1326,7 @@ fn parse_request_ui(mut bytes: &[u8]) -> Result<HttpRequest, ParseError> {
         Instant::now() + Duration::from_secs(60),
         Some("127.0.0.1:12345".parse().unwrap()),
         false,
+        &[],
     )
 }
 
@@ -1371,6 +1461,30 @@ fn same_origin(host: Option<&str>, origin: Option<&str>, site: Option<&str>) -> 
 /// reads state through the victim's browser. A non-loopback
 /// peer keeps the unauthenticated LAN/bridge read behaviour,
 /// and a headerless client (CLI, the UI's daemon fetch) passes.
+/// Read routes an `Origin: null` browser shape may reach
+/// under browser auth: the dashboard pages and their JSON
+/// reads. One set for the origin gate and the ambient-
+/// credential gate, so the two cannot drift. Loopback-only
+/// reads (scope) and mutations are not here: those need a
+/// CSRF proof or the loopback caller, never a null origin
+/// alone.
+fn origin_null_read_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/" | "/budget"
+            | "/item"
+            | "/activity"
+            | "/api/state"
+            | "/api/queue"
+            | "/api/item"
+            | "/api/budget"
+            | "/api/activity"
+            | "/api/entry-view"
+            | "/api/worker-log"
+            | "/api/metrics"
+    )
+}
+
 fn read_origin_allowed(
     host: Option<&str>,
     origin: Option<&str>,
@@ -1405,8 +1519,9 @@ pub fn is_mutation_path(path: &str) -> bool {
 }
 
 /// The loopback-only mutation paths: update-check, worker
-/// control and scope. A bearer <redacted> never opens them and is
-/// never forwarded to them. The one set both the UI edge check
+/// control and scope. A browser-presented bearer <redacted> never
+/// opens them; only the UI attestation forwards the
+/// server-side token. The one set both the UI edge check
 /// and its forwarding exclusion read, so the two cannot drift.
 pub fn is_loopback_only_mutation_path(path: &str) -> bool {
     matches!(
@@ -1439,10 +1554,12 @@ fn loopback_only_message(
     remote: Option<SocketAddr>,
     authorization: Option<&str>,
     browser_auth: bool,
+    loopback_trusted: bool,
+    require_attestation: bool,
 ) -> Option<&'static str> {
     if authorization.is_some() && !browser_auth {
         Some(LOOPBACK_ONLY_CREDENTIAL_MESSAGE)
-    } else if !is_loopback_peer(remote) {
+    } else if !loopback_trusted && (require_attestation || !is_loopback_peer(remote)) {
         Some(LOOPBACK_ONLY_MESSAGE)
     } else {
         None
@@ -1458,9 +1575,21 @@ pub fn loopback_only_refusal_message(
     remote: Option<SocketAddr>,
     authorization: Option<&str>,
     browser_auth: bool,
+    loopback_trusted: bool,
 ) -> Option<&'static str> {
     is_loopback_only_route(path)
-        .then(|| loopback_only_message(remote, authorization, browser_auth))
+        .then(|| {
+            loopback_only_message(
+                remote,
+                authorization,
+                browser_auth,
+                loopback_trusted,
+                // UI-edge callers: a raw loopback peer with
+                // forwarded/public shape is a proxy client,
+                // not the loopback caller.
+                true,
+            )
+        })
         .flatten()
 }
 
@@ -1481,6 +1610,7 @@ fn parse_head(
     bytes: &[u8],
     boundary: RequestBoundary,
     peer: Option<SocketAddr>,
+    loopback_peers: &[IpAddr],
 ) -> Result<RequestHead, ParseError> {
     let daemon = boundary == RequestBoundary::Daemon;
     let browser_auth = boundary.browser_auth();
@@ -1498,9 +1628,7 @@ fn parse_head(
     let mut parts = request_line.split(' ');
     let method = parts.next().ok_or(ParseError::Malformed(None))?;
     let target = parts.next().ok_or(ParseError::Malformed(None))?;
-    let update_check = target.split('?').next() == Some(update_check::PATH) && method == "POST";
-    let scope_post =
-        method == "POST" && scope::handles(target.split('?').next().unwrap_or_default());
+    let update_check = target.split('?').next() == Some(update_check::PATH);
     let scope_read = matches!(method, "GET" | "HEAD")
         && matches!(target.split('?').next(), Some("/api/scope" | "/scope"));
 
@@ -1583,6 +1711,7 @@ fn parse_head(
     let mut cookie: Option<String> = None;
     let mut csrf_token: Option<String> = None;
     let mut forwarded_proto: Option<String> = None;
+    let mut forwarded_present = false;
     let (mut host, mut origin, mut site) = (None, None, None);
     for line in lines {
         if line.is_empty() && !gated {
@@ -1595,7 +1724,7 @@ fn parse_head(
         if !token(name) || value.chars().any(|c| c.is_control() && c != '\t') {
             return Err(ParseError::Malformed(Some(target.to_string())));
         }
-        if scope_post
+        if scope::handles(path)
             && name.eq_ignore_ascii_case("x-freshcrab-scope")
             && scope_protocol.replace(value.trim()).is_some()
             && deferred.is_none()
@@ -1608,6 +1737,24 @@ fn parse_head(
         // daemon parse and the no-password UI ignore them
         // entirely, duplicates included, as before browser
         // auth existed.
+        if name.eq_ignore_ascii_case("forwarded")
+            || name.eq_ignore_ascii_case("via")
+            || name.eq_ignore_ascii_case("x-real-ip")
+            || name.eq_ignore_ascii_case("cf-connecting-ip")
+            || name.eq_ignore_ascii_case("true-client-ip")
+            || name.eq_ignore_ascii_case("x-client-ip")
+            || name.eq_ignore_ascii_case("x-original-forwarded-for")
+            || name.eq_ignore_ascii_case("x-envoy-external-address")
+            || name.eq_ignore_ascii_case("fastly-client-ip")
+            || name.eq_ignore_ascii_case("x-cluster-client-ip")
+            || name.eq_ignore_ascii_case("x-azure-clientip")
+            || name.eq_ignore_ascii_case("x-forwarded")
+            || name.eq_ignore_ascii_case("forwarded-for")
+            || name.eq_ignore_ascii_case("x-original-host")
+            || name.to_ascii_lowercase().starts_with("x-forwarded-")
+        {
+            forwarded_present = true;
+        }
         if name.eq_ignore_ascii_case("content-length") {
             if content_length.is_some() {
                 return Err(ParseError::Malformed(Some(target.to_string())));
@@ -1688,6 +1835,27 @@ fn parse_head(
             }
         }
     }
+    // Host-loopback attestation for this request: a loopback
+    // peer, or an operator-listed loopback-publish source
+    // peer (the bridge gateway / hairpin address a published
+    // 127.0.0.1 port presents as), under a local Host with
+    // no forwarded headers. A forwarded header means a proxy
+    // shape, whose client is not the peer, so it never
+    // attests; a non-local Host is the DNS-rebinding shape.
+    // A headerless same-host proxy is indistinguishable from
+    // a local client by construction: such a proxy must set
+    // forwarded headers (docs/runbook.md) or the attestation
+    // must be disabled.
+    let loopback_trusted = boundary != RequestBoundary::Daemon
+        && !forwarded_present
+        && local_host(host)
+        && peer.is_some_and(|addr| {
+            ip_is_loopback(addr.ip())
+                || loopback_peers
+                    .iter()
+                    .any(|listed| canonical_ip(*listed) == canonical_ip(addr.ip()))
+        });
+    let origin_null = origin == Some("null");
     // Scheme pin, every browser-auth route before any origin
     // branch: an Origin naming the other scheme for this
     // authority — a plain-HTTP page on the dashboard host
@@ -1696,6 +1864,7 @@ fn parse_head(
     // here, whichever branch below would have allowed it.
     // Headerless clients carry no Origin to pin.
     let scheme_allowed = !browser_auth
+        || origin_null
         || origin.is_none_or(|origin| {
             forwarded_scheme(forwarded_proto.as_deref()).is_some_and(|scheme| {
                 origin
@@ -1703,22 +1872,49 @@ fn parse_head(
                     .is_some_and(|(origin_scheme, _)| origin_scheme.eq_ignore_ascii_case(scheme))
             })
         });
-    let origin_allowed = if scope_read {
+    let origin_allowed = if loopback_trusted {
+        // The loopback caller: Origin absent, null (webview /
+        // sandboxed browser), or naming this local Host over
+        // http, and no cross-site fetch metadata. Mutations
+        // still carry the CSRF token check in the handler.
+        site.is_none_or(|value| matches!(value, "same-origin" | "none"))
+            && (origin.is_none()
+                || origin_null
+                || origin.is_some_and(|o| {
+                    host.is_some_and(|host| origin_matches_host(o, host, &["http"]))
+                }))
+    } else if scope_read {
         // Scope reads require a local Host even with no Origin:
         // a DNS-rebound site reaches loopback under its own name.
-        // Browser navigation carries Sec-Fetch-Site: none.
-        local_host(host)
-            && site.is_none_or(|value| matches!(value, "same-origin" | "none"))
-            && origin
-                .is_none_or(|o| host.is_some_and(|host| origin_matches_host(o, host, &["http"])))
+        // Browser navigation carries Sec-Fetch-Site: none. The
+        // daemon boundary headerless shape is the UI proxy hop
+        // under the daemon's own Host; the handler token
+        // attestation decides there.
+        (daemon
+            && authorization.is_some()
+            && scope_protocol == Some("1")
+            && origin.is_none()
+            && site.is_none())
+            || (local_host(host)
+                && site.is_none_or(|value| matches!(value, "same-origin" | "none"))
+                && origin.is_none_or(|o| {
+                    host.is_some_and(|host| origin_matches_host(o, host, &["http"]))
+                }))
     } else if scope_path {
         // Scope is loopback-only: no bearer token opens it, so
         // it never takes the token mutation origin allowance.
         // Under a public-Host reverse proxy (loopback peer,
         // public Host) the browser same-origin shape refuses
         // here, signed in or not; scope is a loopback-
-        // dashboard control.
-        local_host(host) && local_origin(host, origin, site)
+        // dashboard control. The daemon boundary headerless
+        // shape is the UI proxy hop; handler attestation
+        // decides there.
+        (daemon
+            && authorization.is_some()
+            && scope_protocol == Some("1")
+            && origin.is_none()
+            && site.is_none())
+            || (local_host(host) && local_origin(host, origin, site))
     } else if worker_control || update_check_path {
         // The same local-Host limit as scope for browser
         // requests: a public-Host proxy shape refuses. A
@@ -1739,16 +1935,34 @@ fn parse_head(
                     host.is_some_and(|host| origin_matches_host(origin, host, &["http"]))
                 }))
             || (browser_auth && same_origin(host, origin, site))
+            || (browser_auth
+                && origin_null
+                && csrf_token.is_some()
+                && site.is_none_or(|value| matches!(value, "same-origin" | "none")))
     } else if auth_post {
         // Same-origin browser POSTs and headerless clients
         // (curl exchanging Basic) pass; a cross-site or
         // same-site form POST, whose Origin/Sec-Fetch-Site
         // names another site, refuses. The credential and
-        // CSRF checks in the UI handler still decide.
+        // CSRF checks in the UI handler still decide. The
+        // login form additionally accepts Origin: null
+        // (webview / sandboxed browser): its signed CSRF
+        // double-submit in the handler is the proof a
+        // cross-site form cannot forge. Logout accepts it
+        // only on the same proof: the handler refuses a
+        // null-origin Basic logout, which carries no CSRF
+        // token. The Basic exchange keeps the strict shape.
         same_origin(host, origin, site)
+            || (matches!(path, "/login" | "/logout")
+                && origin_null
+                && site.is_none_or(|value| matches!(value, "same-origin" | "none")))
     } else if read {
         read_origin_allowed(host, origin, site, peer)
             || (browser_auth && same_origin(host, origin, site))
+            || (browser_auth
+                && origin_null
+                && origin_null_read_path(path)
+                && site.is_none_or(|value| matches!(value, "same-origin" | "none")))
     } else {
         true
     };
@@ -1765,8 +1979,13 @@ fn parse_head(
     // auth the parse is unchanged. The refusal defers like
     // the origin refusal, so the topology/credential
     // precedence below still names the actionable cause.
-    let authorization_allowed =
-        !browser_auth || authorization.is_none() || same_origin(host, origin, site);
+    let authorization_allowed = !browser_auth
+        || loopback_trusted
+        || authorization.is_none()
+        || same_origin(host, origin, site)
+        || (origin_null
+            && (auth_post || (read && origin_null_read_path(path)))
+            && site.is_none_or(|value| matches!(value, "same-origin" | "none")));
     // No password at the UI edge: a local Host on every
     // route, headerless requests included. The peer alone
     // cannot tell a local client from a same-host reverse
@@ -1784,15 +2003,6 @@ fn parse_head(
             ParseError::Malformed(Some(target.to_string()))
         });
     }
-    // The daemon sees a loopback proxy even when the browser peer was remote.
-    if daemon
-        && worker_control
-        && method == "POST"
-        && protocol != Some(crate::api_dto::WORKER_CONTROL_PROTOCOL)
-        && deferred.is_none()
-    {
-        deferred = Some(ParseError::Malformed(Some(target.to_string())));
-    }
     if let Some(refusal) = deferred {
         // Topology/credential precedence: protocol and
         // cross-origin advice cannot fix a refusal the peer
@@ -1800,8 +2010,17 @@ fn parse_head(
         // combined failure names that refusal instead. The
         // loopback, credential-free request keeps the
         // original refusal unchanged.
-        if let Some(message) =
-            loopback_only_refusal_message(path, peer, authorization.as_deref(), browser_auth)
+        if let Some(message) = is_loopback_only_route(path)
+            .then(|| {
+                loopback_only_message(
+                    peer,
+                    authorization.as_deref(),
+                    browser_auth,
+                    loopback_trusted,
+                    boundary != RequestBoundary::Daemon,
+                )
+            })
+            .flatten()
         {
             return Err(ParseError::Forbidden(message, Some(target.to_string())));
         }
@@ -1810,7 +2029,7 @@ fn parse_head(
             ParseError::Forbidden(message, _)
                 if *message == CROSS_ORIGIN_UPDATE_CHECK_MESSAGE
         ) {
-            eprintln!("refused cross-origin update check");
+            audit_log("refused cross-origin update check".to_string());
         }
         return Err(refusal);
     }
@@ -1820,11 +2039,14 @@ fn parse_head(
         content_length: content_length.unwrap_or(0),
         content_type,
         update_check_v1,
+        worker_protocol: protocol == Some(crate::api_dto::WORKER_CONTROL_PROTOCOL),
         scope_protocol: scope_protocol == Some("1"),
         authorization,
         cookie,
         csrf_token,
         forwarded_proto,
+        loopback_trusted,
+        origin_null,
     })
 }
 
@@ -1892,6 +2114,7 @@ pub struct Response {
     pub reason: &'static str,
     pub content_type: &'static str,
     pub body: String,
+    pub allow: Option<&'static str>,
 }
 
 impl Response {
@@ -1901,6 +2124,7 @@ impl Response {
             reason: "OK",
             content_type,
             body,
+            allow: None,
         }
     }
 
@@ -1972,6 +2196,7 @@ impl Response {
             reason,
             content_type,
             body,
+            allow: None,
         }
     }
 
@@ -2059,25 +2284,30 @@ impl Response {
     }
 
     pub fn method_not_allowed(json: bool) -> Self {
-        Self::error(
+        Self::method_not_allowed_with(json, "GET, HEAD", "method not allowed, use GET")
+    }
+
+    /// The one 405 constructor: status, body and `Allow`
+    /// are decided together here, never by a caller adding
+    /// its own `Allow` header beside this one. `allow` is
+    /// the route's method list; `message` names the same
+    /// methods in prose.
+    pub fn method_not_allowed_with(json: bool, allow: &'static str, message: &'static str) -> Self {
+        let mut response = Self::error(
             405,
             "Method Not Allowed",
             json,
-            &Self::json_error_body("method not allowed, use GET"),
-            || "method not allowed, use GET".into(),
-        )
+            &Self::json_error_body(message),
+            || message.into(),
+        );
+        response.allow = Some(allow);
+        response
     }
 
     /// A 405 for a POST-only route: the message names POST, so a
     /// GET against the mutation is never told to use GET.
     pub fn method_not_allowed_post(json: bool) -> Self {
-        Self::error(
-            405,
-            "Method Not Allowed",
-            json,
-            &Self::json_error_body("method not allowed, use POST"),
-            || "method not allowed, use POST".into(),
-        )
+        Self::method_not_allowed_with(json, "POST", "method not allowed, use POST")
     }
 
     /// A 415 for a mutation whose body is not JSON: the message
@@ -2112,22 +2342,6 @@ impl Response {
         )
     }
 
-    /// The loopback-only refusal for a non-loopback peer
-    /// (scope, update-check, worker-control). Names the
-    /// working topologies so a published container port or
-    /// LAN address is diagnosable from the page.
-    pub fn loopback_only_forbidden() -> Self {
-        Self::forbidden_message(true, LOOPBACK_ONLY_MESSAGE)
-    }
-
-    /// The loopback-only refusal for a presented credential:
-    /// those routes never accept one, from any peer, and the
-    /// body names that instead of the topology rule the
-    /// already-loopback operator would be misled by.
-    pub fn loopback_only_credential_forbidden() -> Self {
-        Self::forbidden_message(true, LOOPBACK_ONLY_CREDENTIAL_MESSAGE)
-    }
-
     /// The named loopback-only refusal for this peer and
     /// presented credential, or None when the request may
     /// proceed: a presented credential fails closed named as
@@ -2137,11 +2351,12 @@ impl Response {
     pub fn loopback_only_refusal(
         remote: Option<SocketAddr>,
         authorization: Option<&str>,
+        loopback_trusted: bool,
     ) -> Option<Self> {
         // The daemon handlers and the UI proxy edge: no
         // browser sign-in reaches here, so a presented
         // credential is named, as before.
-        loopback_only_message(remote, authorization, false)
+        loopback_only_message(remote, authorization, false, loopback_trusted, false)
             .map(|message| Self::forbidden_message(true, message))
     }
 
@@ -2179,21 +2394,34 @@ impl Response {
     }
 
     pub fn render(&self) -> String {
+        self.render_head_only(false)
+    }
+
+    /// Render with the body stripped for a HEAD request:
+    /// the GET `Content-Length` stays, no body bytes follow.
+    /// The one place the daemon strips, for routed answers
+    /// and parse refusals alike.
+    pub fn render_head_only(&self, head_only: bool) -> String {
+        let allow = self
+            .allow
+            .map(|allow| format!("Allow: {allow}\r\n"))
+            .unwrap_or_default();
+        let body = if head_only { "" } else { &self.body };
         format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{allow}Connection: close\r\n\r\n{}",
             self.status,
             self.reason,
             self.content_type,
             self.body.len(),
-            self.body
+            body
         )
     }
 }
 
 /// Write one response to a stream. Generic over `Write` so tests
 /// capture the bytes instead of binding a socket.
-fn respond<W: Write>(writer: &mut W, response: &Response) {
-    let _ = writer.write_all(response.render().as_bytes());
+fn respond<W: Write>(writer: &mut W, response: &Response, head_only: bool) {
+    let _ = writer.write_all(response.render_head_only(head_only).as_bytes());
     let _ = writer.flush();
 }
 
@@ -2307,11 +2535,21 @@ fn token_matches(presented: &str, configured: &str) -> bool {
 /// The loopback-only 403 body, shared by the daemon
 /// handlers and the UI proxy edge so both hops explain the
 /// same refusal the same way.
-pub const LOOPBACK_ONLY_MESSAGE: &str = "loopback only: this endpoint requires a loopback connection at both the UI and the daemon; use host networking or an SSH tunnel to the loopback bind instead of a published container port or LAN address";
+pub const LOOPBACK_ONLY_MESSAGE: &str = "loopback only: this endpoint requires a loopback connection to the UI (a host-loopback published container port counts); a signed-in remote or LAN connection does not open it; bridge deployments need the daemon token configured in both processes";
+
+/// Loopback caller attested at the UI edge, but no daemon
+/// token to attest it across the bridge hop.
+/// A generic mutation (priority/decide/review-decide) whose
+/// server-side token the daemon does not validate: a
+/// configuration mismatch, not a topology refusal, so it
+/// never borrows the loopback-only wording.
+pub const MUTATION_TOKEN_CONFIG_MESSAGE: &str = "mutation token mismatch: the daemon does not advertise token validation; set FRESHCRAB_API_TOKEN in both the daemon and UI processes or neither";
+
+pub const LOOPBACK_TOKEN_CONFIG_MESSAGE: &str = "loopback only: this endpoint needs the daemon token configured in both the daemon and UI processes to attest the loopback caller across the container bridge";
 
 /// The credential-presented loopback-only 403 body, shared
 /// by the daemon handlers and the UI proxy edge.
-pub const LOOPBACK_ONLY_CREDENTIAL_MESSAGE: &str = "loopback only: this endpoint does not accept a credential; remove the Authorization header and use a loopback connection at both the UI and the daemon (host networking or an SSH tunnel to the loopback bind instead of a published container port or LAN address)";
+pub const LOOPBACK_ONLY_CREDENTIAL_MESSAGE: &str = "loopback only: this endpoint does not accept a browser credential; remove the Authorization header and use a loopback connection to the UI (a host-loopback published container port counts)";
 
 /// A legacy UI proxy cannot send the update-check protocol
 /// header; name the upgrade instead of the topology rule.
@@ -2323,6 +2561,11 @@ pub const UPDATE_CHECK_PROTOCOL_MESSAGE: &str =
 pub const SCOPE_PROTOCOL_MESSAGE: &str =
     "scope protocol header missing or invalid: upgrade the UI proxy";
 
+/// Worker-control protocol counterpart of the scope
+/// protocol message.
+pub const WORKER_CONTROL_PROTOCOL_MESSAGE: &str =
+    "worker-control protocol header missing or invalid: upgrade the UI proxy";
+
 /// The cross-origin update-check parse refusal, named at
 /// both hops instead of a bare "forbidden".
 pub const CROSS_ORIGIN_UPDATE_CHECK_MESSAGE: &str = "cross-origin update check refused: update-check requires a same-origin request to the loopback UI";
@@ -2332,6 +2575,14 @@ pub const CROSS_ORIGIN_UPDATE_CHECK_MESSAGE: &str = "cross-origin update check r
 /// (`::ffff:127.0.0.1`): `IpAddr::is_loopback` is false for
 /// the mapped form, which would refuse a genuinely local
 /// browser as a remote peer.
+pub fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        v4 => v4,
+    }
+}
+
+/// Whether an IP is loopback, counting the IPv4-mapped form.
 pub fn ip_is_loopback(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(addr) => addr.is_loopback(),
@@ -2369,6 +2620,59 @@ pub fn mutation_authorized(
         return token_matches(presented, configured).then_some(MutationAuth::Token);
     }
     is_loopback_peer(remote).then_some(MutationAuth::Loopback)
+}
+
+/// Whether a loopback-only daemon route may proceed: a
+/// loopback peer presenting no credential (host-network
+/// shape), or the UI proxy attesting a loopback caller it
+/// already validated (loopback peer at the UI edge, CSRF on
+/// mutations) with the server-side bearer token plus the
+/// route protocol header (bridge shape, where neither hop
+/// peer is loopback). The token is the attestation
+/// credential: any holder is indistinguishable from the
+/// UI, so it stays server-side (daemon + UI) and never
+/// reaches a browser. A presented credential that is not
+/// that attestation fails closed in the handlers.
+pub fn loopback_only_attested(
+    remote: Option<SocketAddr>,
+    authorization: Option<&str>,
+    configured_token: Option<&str>,
+    protocol_ok: bool,
+) -> bool {
+    if authorization.is_none() {
+        return is_loopback_peer(remote);
+    }
+    protocol_ok
+        && matches!(
+            mutation_authorized(remote, authorization, configured_token),
+            Some(MutationAuth::Token)
+        )
+}
+
+/// The shared loopback-only attestation refusal ladder:
+/// None when attested, the protocol message when the
+/// configured token arrived without its route protocol
+/// header, otherwise the topology/credential refusal.
+/// Scope, update-check and worker-control all decide here.
+pub fn loopback_only_attestation_refusal(
+    remote: Option<SocketAddr>,
+    authorization: Option<&str>,
+    configured_token: Option<&str>,
+    protocol_ok: bool,
+    protocol_message: &'static str,
+) -> Option<Response> {
+    if loopback_only_attested(remote, authorization, configured_token, protocol_ok) {
+        return None;
+    }
+    if authorization.is_some()
+        && matches!(
+            mutation_authorized(remote, authorization, configured_token),
+            Some(MutationAuth::Token)
+        )
+    {
+        return Some(Response::forbidden_message(true, protocol_message));
+    }
+    Response::loopback_only_refusal(remote, authorization, false)
 }
 
 /// Parse one mutation body as its strict request struct — the
@@ -4762,7 +5066,7 @@ pub fn audit_scope_request(
         return;
     };
     let peer = remote.map_or_else(|| "unknown".into(), |addr| addr.to_string());
-    eprintln!("{boundary}: {path} from {peer}: {status}");
+    audit_log(format!("{boundary}: {path} from {peer}: {status}"));
 }
 
 /// One connection: read the request, snapshot the queue, reload
@@ -4782,13 +5086,24 @@ fn handle_connection(
 ) {
     let deadline = Instant::now() + Duration::from_secs(CONNECTION_TIMEOUT_SECS);
     let peer = stream.peer_addr().ok();
+    // HEAD is GET without a body, on parse refusals too:
+    // peek the request line before parsing consumes it,
+    // route the parsed request as GET, and strip the body
+    // at the one respond() below.
+    let mut peek = [0u8; 5];
+    let mut head_only = stream.peek(&mut peek).is_ok_and(|n| &peek[..n] == b"HEAD ");
     let response = match read_request_at(
         &mut DeadlineReader::new(stream, deadline),
         deadline,
         RequestBoundary::Daemon,
         peer,
+        &[],
     ) {
-        Ok((request, scope_protocol)) if scope::handles(&request.path) => {
+        Ok((mut request, scope_protocol)) if scope::handles(&request.path) => {
+            head_only = request.method == "HEAD";
+            if head_only {
+                request.method = "GET".to_string();
+            }
             let _request_timer = state.metrics.timer_quiet(crate::metrics::STAGE_API_REQUEST);
             let remote = peer;
             let mut replaced = false;
@@ -4799,6 +5114,7 @@ fn handle_connection(
                 remote,
                 &mut replaced,
                 scope_protocol,
+                state.mutation_token.as_deref(),
             );
             if request.method == "POST" || response.status >= 400 {
                 audit_scope_request(
@@ -4814,7 +5130,11 @@ fn handle_connection(
             }
             Some(response)
         }
-        Ok((request, _)) => {
+        Ok((mut request, _)) => {
+            head_only = request.method == "HEAD";
+            if head_only {
+                request.method = "GET".to_string();
+            }
             // Per-request stage timing: parsed request to routed
             // response, recorded quietly — the aggregates on the
             // cycle tab carry it, not a log line per request.
@@ -4871,7 +5191,7 @@ fn handle_connection(
         }
     };
     if let Some(response) = response {
-        respond(stream, &response);
+        respond(stream, &response, head_only);
     }
 }
 
@@ -4957,11 +5277,11 @@ fn refused_request(stream: &TcpStream, target: Option<&str>, response: Response)
     else {
         return response;
     };
-    eprintln!(
+    audit_log(format!(
         "freshcrab-api: refused mutation {path} peer={:?} status={}",
         stream.peer_addr().ok(),
         response.status
-    );
+    ));
     response
 }
 
@@ -5207,6 +5527,7 @@ pub fn route_api(
             config_path,
             dry_run_override,
             remote,
+            mutation_token,
         );
     }
     let snapshot = &dashboard.snapshot;
@@ -5221,6 +5542,7 @@ pub fn route_api(
             controls_enabled,
             config,
             remote,
+            mutation_token,
         );
     }
     if !matches!(
@@ -5735,6 +6057,7 @@ mod tests {
         };
         HttpRequest {
             update_check_v1: false,
+            worker_protocol: false,
             authorization: None,
             cookie: None,
             csrf_token: None,
@@ -5744,6 +6067,8 @@ mod tests {
             query: parse_query(query),
             body: Vec::new(),
             content_type: None,
+            loopback_trusted: false,
+            origin_null: false,
         }
     }
 
@@ -5753,6 +6078,7 @@ mod tests {
     fn post_priority(body: &str) -> HttpRequest {
         HttpRequest {
             update_check_v1: false,
+            worker_protocol: false,
             authorization: None,
             cookie: None,
             csrf_token: None,
@@ -5762,6 +6088,8 @@ mod tests {
             query: Vec::new(),
             body: body.as_bytes().to_vec(),
             content_type: Some("application/json".to_string()),
+            loopback_trusted: false,
+            origin_null: false,
         }
     }
 
@@ -5770,6 +6098,7 @@ mod tests {
     fn post_priority_content_type(body: &str, content_type: Option<&str>) -> HttpRequest {
         HttpRequest {
             update_check_v1: false,
+            worker_protocol: false,
             authorization: None,
             cookie: None,
             csrf_token: None,
@@ -5779,6 +6108,8 @@ mod tests {
             query: Vec::new(),
             body: body.as_bytes().to_vec(),
             content_type: content_type.map(str::to_string),
+            loopback_trusted: false,
+            origin_null: false,
         }
     }
 
@@ -6864,6 +7195,63 @@ mod tests {
     }
 
     #[test]
+    fn method_not_allowed_allow_and_head_render() {
+        // One constructor owns status, body and Allow; HEAD
+        // rendering strips the body and keeps the GET
+        // Content-Length, on 405s and reads alike.
+        let response = Response::method_not_allowed_with(
+            true,
+            "GET, HEAD, POST",
+            "method not allowed, use GET or POST",
+        );
+        assert_eq!(response.allow, Some("GET, HEAD, POST"));
+        let rendered = response.render();
+        assert_eq!(rendered.matches("Allow:").count(), 1, "{rendered}");
+        assert!(rendered.contains("Allow: GET, HEAD, POST\r\n"));
+        let head = response.render_head_only(true);
+        assert!(head.ends_with("\r\n\r\n"), "{head:?}");
+        assert!(
+            head.contains(&format!("Content-Length: {}", response.body.len())),
+            "{head}"
+        );
+        assert_eq!(Response::method_not_allowed(true).allow, Some("GET, HEAD"));
+        assert_eq!(Response::method_not_allowed_post(true).allow, Some("POST"));
+    }
+
+    #[test]
+    fn audit_log_limiter_bounds_unauthenticated_lines() {
+        let mut limiter = AuditLogLimiter::default();
+        let now = Instant::now();
+        for _ in 0..AUDIT_LOG_PER_MINUTE {
+            assert_eq!(limiter.admit(now), (true, 0));
+        }
+        assert_eq!(limiter.admit(now), (false, 0));
+        assert_eq!(limiter.admit(now), (false, 0));
+        // The next window prints again and reports the
+        // suppressed count once.
+        let later = now + Duration::from_secs(61);
+        assert_eq!(limiter.admit(later), (true, 2));
+        assert_eq!(limiter.admit(later), (true, 0));
+    }
+
+    #[test]
+    fn origin_null_read_set_excludes_loopback_only_and_mutations() {
+        for path in ["/", "/item", "/api/state", "/api/metrics"] {
+            assert!(origin_null_read_path(path), "{path}");
+        }
+        for path in [
+            "/scope",
+            "/api/scope",
+            "/api/priority",
+            "/api/update-check",
+            "/login",
+            "/logout",
+        ] {
+            assert!(!origin_null_read_path(path), "{path}");
+        }
+    }
+
+    #[test]
     fn budget_take_expires_reservations_at_the_publication_instant() {
         use crate::observer::{BudgetDecision, PinnedToday, RESERVATION_TTL_SECS};
 
@@ -7877,6 +8265,7 @@ mod tests {
     fn post_decide(path: &str, body: &str) -> HttpRequest {
         HttpRequest {
             update_check_v1: false,
+            worker_protocol: is_worker_control(path),
             authorization: None,
             cookie: None,
             csrf_token: None,
@@ -7886,6 +8275,8 @@ mod tests {
             query: Vec::new(),
             body: body.as_bytes().to_vec(),
             content_type: Some("application/json".to_string()),
+            loopback_trusted: false,
+            origin_null: false,
         }
     }
 
@@ -7894,6 +8285,7 @@ mod tests {
     fn post_decide_content_type(path: &str, body: &str, content_type: Option<&str>) -> HttpRequest {
         HttpRequest {
             update_check_v1: false,
+            worker_protocol: is_worker_control(path),
             authorization: None,
             cookie: None,
             csrf_token: None,
@@ -7903,6 +8295,8 @@ mod tests {
             query: Vec::new(),
             body: body.as_bytes().to_vec(),
             content_type: content_type.map(str::to_string),
+            loopback_trusted: false,
+            origin_null: false,
         }
     }
 
@@ -8132,7 +8526,7 @@ mod tests {
             "POST /api/scope/preview HTTP/1.1\r\nHost: localhost\r\nOrigin: http://LOCALHOST:80\r\n\r\n",
         ] {
             assert!(
-                parse_head(head.as_bytes(), RequestBoundary::Daemon, None).is_ok(),
+                parse_head(head.as_bytes(), RequestBoundary::Daemon, None, &[]).is_ok(),
                 "{head}"
             );
         }
@@ -8145,7 +8539,7 @@ mod tests {
             "GET / HTTP/1.1\r\nHost: EXAMPLE.com\r\nOrigin: https://example.com:443\r\nSec-Fetch-Site: same-origin\r\nX-Forwarded-Proto: https\r\n\r\n",
         ] {
             assert!(
-                parse_head(head.as_bytes(), RequestBoundary::UiBrowserAuth, None).is_ok(),
+                parse_head(head.as_bytes(), RequestBoundary::UiBrowserAuth, None, &[]).is_ok(),
                 "{head}"
             );
         }
@@ -8154,7 +8548,7 @@ mod tests {
         let remote: Option<SocketAddr> = Some("192.168.1.50:12345".parse().unwrap());
         let head = "POST /api/decide HTTP/1.1\r\nHost: EXAMPLE.com:80\r\nOrigin: http://example.com\r\nSec-Fetch-Site: same-origin\r\n\r\n";
         assert!(
-            parse_head(head.as_bytes(), RequestBoundary::Daemon, remote).is_ok(),
+            parse_head(head.as_bytes(), RequestBoundary::Daemon, remote, &[]).is_ok(),
             "{head}"
         );
         // Normalization widens nothing else: a default port
@@ -8170,7 +8564,7 @@ mod tests {
             "POST /api/decide HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost:8765\r\n\r\n",
         ] {
             assert!(
-                parse_head(head.as_bytes(), RequestBoundary::UiBrowserAuth, None).is_err(),
+                parse_head(head.as_bytes(), RequestBoundary::UiBrowserAuth, None, &[]).is_err(),
                 "{head}"
             );
         }
@@ -8202,7 +8596,7 @@ mod tests {
             "POST /login HTTP/1.1\r\nHost: example.com\r\nX-Forwarded-Proto: bogus\r\n\r\n",
         ] {
             assert!(
-                parse_head(head.as_bytes(), RequestBoundary::UiBrowserAuth, remote).is_ok(),
+                parse_head(head.as_bytes(), RequestBoundary::UiBrowserAuth, remote, &[]).is_ok(),
                 "{head}"
             );
         }
@@ -8229,7 +8623,7 @@ mod tests {
             "POST /login HTTP/1.1\r\nHost: example.com\r\nOrigin: https://example.com\r\nX-Forwarded-Proto: \r\n\r\n",
         ] {
             assert!(
-                parse_head(head.as_bytes(), RequestBoundary::UiBrowserAuth, remote).is_err(),
+                parse_head(head.as_bytes(), RequestBoundary::UiBrowserAuth, remote, &[]).is_err(),
                 "{head}"
             );
         }
@@ -8312,7 +8706,7 @@ mod tests {
                         "freshcrab-ui: refused mutation /api/item/{action}"
                     ))
                     .count(),
-                8,
+                7,
                 "{stderr}"
             );
         }
@@ -8332,7 +8726,9 @@ mod tests {
             };
             assert!(request("Origin: http://localhost:8765").is_ok());
             assert!(request("Origin: https://other.example").is_err());
-            assert!(request("Origin: null").is_err());
+            // Origin: null from a loopback caller parses;
+            // the handler CSRF gate decides the mutation.
+            assert!(request("Origin: null").is_ok());
             assert!(request("Sec-Fetch-Site: cross-site").is_err());
             assert!(request("hOsT: localhost:8765").is_err());
             assert!(request("Sec-Fetch-Site: same-origin\r\nsEc-FeTch-Site: same-origin").is_err());
@@ -9555,6 +9951,7 @@ mod tests {
         let get = route_decide_published_test(
             &HttpRequest {
                 update_check_v1: false,
+                worker_protocol: false,
                 authorization: None,
                 cookie: None,
                 csrf_token: None,
@@ -9564,6 +9961,8 @@ mod tests {
                 query: Vec::new(),
                 body: Vec::new(),
                 content_type: None,
+                loopback_trusted: false,
+                origin_null: false,
             },
             &state,
             &live_config(),
@@ -9605,6 +10004,7 @@ mod tests {
         let get = route_decide_published_test(
             &HttpRequest {
                 update_check_v1: false,
+                worker_protocol: false,
                 authorization: None,
                 cookie: None,
                 csrf_token: None,
@@ -9614,6 +10014,8 @@ mod tests {
                 query: Vec::new(),
                 body: Vec::new(),
                 content_type: None,
+                loopback_trusted: false,
+                origin_null: false,
             },
             &state,
             &live_config(),
@@ -9832,6 +10234,7 @@ mod tests {
         let get = route_decide_published_test(
             &HttpRequest {
                 update_check_v1: false,
+                worker_protocol: false,
                 authorization: None,
                 cookie: None,
                 csrf_token: None,
@@ -9841,6 +10244,8 @@ mod tests {
                 query: Vec::new(),
                 body: Vec::new(),
                 content_type: None,
+                loopback_trusted: false,
+                origin_null: false,
             },
             &state,
             &live_config(),
@@ -9902,6 +10307,7 @@ mod tests {
         let get = route_decide_published_test(
             &HttpRequest {
                 update_check_v1: false,
+                worker_protocol: false,
                 authorization: None,
                 cookie: None,
                 csrf_token: None,
@@ -9911,6 +10317,8 @@ mod tests {
                 query: Vec::new(),
                 body: Vec::new(),
                 content_type: None,
+                loopback_trusted: false,
+                origin_null: false,
             },
             &state,
             &live_config(),
@@ -12410,7 +12818,7 @@ mod tests {
             "GET /api/scope HTTP/1.1\r\nHost: localhost\r\nHost: evil.example\r\n\r\n",
         ] {
             assert!(
-                parse_head(head.as_bytes(), RequestBoundary::Daemon, None).is_err(),
+                parse_head(head.as_bytes(), RequestBoundary::Daemon, None, &[]).is_err(),
                 "{head}"
             );
         }
@@ -12420,7 +12828,7 @@ mod tests {
             "GET /scope HTTP/1.1\r\nHost: [::1]:8080\r\nSec-Fetch-Site: none\r\n\r\n",
         ] {
             assert!(
-                parse_head(head.as_bytes(), RequestBoundary::Daemon, None).is_ok(),
+                parse_head(head.as_bytes(), RequestBoundary::Daemon, None, &[]).is_ok(),
                 "{head}"
             );
         }

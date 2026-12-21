@@ -1,7 +1,6 @@
 //! `freshcrab-ui`: the standalone dashboard process. Renders
 //! HTML from the daemon's JSON API and proxies `/api/*` to it.
-//! Browser password auth and the daemon bearer token come
-//! from the environment (`FRESHCRAB_UI_PASSWORD_HASH[_FILE]`,
+//! Browser password auth, loopback peers and the daemon bearer token come from the environment (`FRESHCRAB_UI_PASSWORD_HASH[_FILE]`,
 //! `FRESHCRAB_API_TOKEN[_FILE]`); neither is ever sent to the
 //! browser. A non-loopback bind without a password refuses
 //! to start.
@@ -11,7 +10,9 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use freshcrab::cli::UiArgs;
-use freshcrab_ui::auth::{UiAuth, hash_password, validate_bind};
+use freshcrab_ui::auth::{
+    UiAuth, discover_loopback_peers, hash_password, loopback_peers_from_env, validate_bind,
+};
 use freshcrab_ui::{DaemonUrl, serve};
 
 fn main() -> ExitCode {
@@ -50,7 +51,7 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
     // The daemon bearer token, held server-side and forwarded
-    // on authorized mutations only. The same environment
+    // on authorized mutations and loopback attestation only. The same environment
     // names the daemon reads, so a bridge deployment sets the
     // one secret in both processes.
     let daemon_token = match freshcrab::api::mutation_token_from_env() {
@@ -60,7 +61,26 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    match serve(daemon, &args.bind, args.port, auth, daemon_token) {
+    // An operator-set peer list (empty = explicit disable)
+    // wins over discovery; discovery runs only when the
+    // variable is unset and the flag asks for it.
+    let loopback_peers = match loopback_peers_from_env() {
+        Ok(Some(peers)) => peers,
+        Ok(None) if args.discover_loopback_peers => discover_loopback_peers(),
+        Ok(None) => Vec::new(),
+        Err(e) => {
+            eprintln!("freshcrab-ui: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    match serve(
+        daemon,
+        &args.bind,
+        args.port,
+        auth,
+        daemon_token,
+        loopback_peers,
+    ) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!(

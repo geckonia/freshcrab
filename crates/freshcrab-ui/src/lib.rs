@@ -11,54 +11,59 @@
 //!
 //! Browser auth is opt-in on loopback and required off it:
 //! with an operator password configured
-//! (`FRESHCRAB_UI_PASSWORD_HASH[_FILE]`, argon2id PHC) every
-//! route requires a session cookie (login form, or HTTP
-//! Basic exchanged by POST at `/login/basic`) or a
-//! per-request Basic header, from any peer including
-//! loopback — a same-host reverse proxy must not bypass the
-//! password. The exceptions are the sign-in routes
-//! themselves (`/login`, `/login/basic`, which never mint a
-//! session on GET) and `POST /logout`, which answers
+//! (`FRESHCRAB_UI_PASSWORD_HASH[_FILE]`, argon2id PHC) a
+//! host-loopback caller is passwordless — a
+//! loopback peer, or an operator-listed loopback-publish
+//! source peer (`FRESHCRAB_UI_LOOPBACK_PEERS`, the bridge
+//! address a published 127.0.0.1 port presents as), under a
+//! local Host with no forwarded headers; a forwarded header
+//! is a proxy shape and never attests loopback, so a
+//! same-host reverse proxy still requires the password.
+//! Every other peer requires a session cookie (login form,
+//! or HTTP Basic exchanged by POST at `/login/basic`) or a
+//! per-request Basic header. The exceptions are the sign-in
+//! routes themselves (`/login`, `/login/basic`, which never
+//! mint a session on GET and bounce a loopback caller to
+//! the dashboard) and `POST /logout`, which answers
 //! unauthenticated as a no-op that clears nothing. Session
-//! mutations carry a CSRF token header; on guarded routes
-//! a live session takes precedence over any `Authorization`
-//! header riding along (cached Basic is ambient and may be
-//! stale), so the header is neither verified nor counted
-//! while the session lives, and the session CSRF rules
-//! still decide. The sign-in POSTs are the exception: they
-//! verify the credential they present (form password or
-//! Basic exchange) even beside a live session, rotating
-//! it. Login failures are rate-limited per peer and
-//! globally; a
-//! global lockout refuses even correct sign-ins from every
-//! peer until it expires, while live sessions keep
-//! working. Without a password the dashboard is
-//! loopback-only in effect: a
-//! non-loopback bind refuses to start, every route requires
-//! a local `Host` at this edge (a same-host reverse proxy
-//! must not turn a public headerless client into a loopback
-//! peer), reads and mutations keep the loopback-peer rules,
-//! and a presented `Authorization` header fails closed.
+//! and loopback mutations carry a CSRF token header; on
+//! guarded routes a live session takes precedence over any
+//! `Authorization` header riding along (cached Basic is
+//! ambient and may be stale), so the header is neither
+//! verified nor counted while the session lives, and the
+//! session CSRF rules still decide. The sign-in POSTs are
+//! the exception: they verify the credential they present
+//! (form password or Basic exchange) even beside a live
+//! session, rotating it. Login failures are rate-limited
+//! per peer and globally; a global lockout refuses even
+//! correct sign-ins from every peer until it expires, while
+//! live sessions and the loopback caller keep working.
+//! Without a password the dashboard is loopback-only in
+//! effect: a non-loopback bind refuses to start, every
+//! route requires a local Host at this edge (a same-host
+//! reverse proxy must not turn a public headerless client
+//! into a loopback peer), reads keep the loopback rules and mutations require the attested loopback caller, and a presented `Authorization`
+//! header fails closed.
 //!
 //! The daemon bearer token is held server-side
 //! (`FRESHCRAB_API_TOKEN[_FILE]`, the names the daemon reads)
 //! and forwarded only on authorized priority/decide/
-//! review-decide mutations, only to a daemon that advertises
+//! review-decide mutations and loopback-only attestation, only to a daemon that advertises
 //! token validation; it is never sent to the browser, and a
 //! browser-presented bearer token is refused on guarded
-//! routes (ignored only beside a live session there, which
-//! already authorizes the request), and never forwarded.
+//! routes (ignored only beside a live session or the loopback caller, which already authorize the request), and never forwarded.
 //! Update-check, worker-control and scope stay
-//! loopback-peer-only at both hops and never carry the
-//! token onward; under a public-Host reverse proxy their
+//! loopback-caller-only: the UI forwards them only for its
+//! validated loopback caller (CSRF on mutations), attesting
+//! that caller to the daemon with the server-side token
+//! plus the route protocol header; the token is sent whenever configured; under a public-Host reverse proxy their
 //! local-Host origin rules also refuse the browser shape,
 //! signed in or not, and a cross-site deep link through
 //! that proxy refuses at the parser. No `X-Forwarded-For`
 //! trust anywhere. `X-Forwarded-Proto` is the one forwarded
 //! header read: its first value pins the scheme a browser
 //! `Origin` may name (absent pins plain http, the direct
-//! listener's scheme; a malformed value refuses every
-//! Origin) and `https` sets the session cookie `Secure`
+//! listener scheme; a malformed value refuses every non-null Origin) and `https` sets the session cookie `Secure`
 //! flag, so a TLS proxy must overwrite it and a plain-HTTP
 //! page on the dashboard host cannot ride the TLS shape. When the daemon is unreachable, HTML routes
 //! render the last successful state under a stale banner, or
@@ -235,12 +240,24 @@ impl RawResponse {
             reason: response.reason.to_string(),
             content_type: response.content_type.to_string(),
             body: response.body.clone().into_bytes(),
-            headers: Vec::new(),
+            headers: response
+                .allow
+                .map(|allow| vec![("Allow".to_string(), allow.to_string())])
+                .unwrap_or_default(),
         }
     }
 
+    /// Add one header. Every header but `Set-Cookie` has a
+    /// single owner: setting it again replaces the earlier
+    /// value instead of rendering a duplicate (the 405
+    /// `Allow` duplication this replaces). `Set-Cookie`
+    /// legitimately repeats.
     fn with_header(mut self, name: &str, value: String) -> Self {
         debug_assert!(!value.chars().any(|c| c.is_control()));
+        if !name.eq_ignore_ascii_case("set-cookie") {
+            self.headers
+                .retain(|(existing, _)| !existing.eq_ignore_ascii_case(name));
+        }
         self.headers.push((name.to_string(), value));
         self
     }
@@ -271,7 +288,7 @@ impl RawResponse {
         }
     }
 
-    fn render(&self) -> Vec<u8> {
+    fn render(&self, head_only: bool) -> Vec<u8> {
         let frame_policy = if self.content_type.starts_with("text/html") {
             "X-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'\r\n"
         } else {
@@ -291,7 +308,9 @@ impl RawResponse {
             self.body.len()
         );
         let mut out = head.into_bytes();
-        out.extend_from_slice(&self.body);
+        if !head_only {
+            out.extend_from_slice(&self.body);
+        }
         out
     }
 }
@@ -330,7 +349,7 @@ fn daemon_request(
     if authorized_mutation {
         match target.split('?').next() {
             Some("/api/update-check") => head.push_str("Freshcrab-Update-Check: v1\r\n"),
-            Some("/api/scope/preview" | "/api/scope/apply") => {
+            Some("/api/scope" | "/api/scope/preview" | "/api/scope/apply") => {
                 head.push_str("X-Freshcrab-Scope: 1\r\n")
             }
             Some(path) if freshcrab::api::is_worker_control(path) => head.push_str(&format!(
@@ -414,6 +433,7 @@ fn parse_raw_response(raw: &[u8]) -> std::io::Result<RawResponse> {
     }
     let mut content_type: Option<String> = None;
     let mut content_length: Option<usize> = None;
+    let mut allow: Option<String> = None;
     for line in lines {
         let (name, value) = line
             .split_once(':')
@@ -447,6 +467,23 @@ fn parse_raw_response(raw: &[u8]) -> std::io::Result<RawResponse> {
                     .parse()
                     .map_err(|_| bad("daemon response Content-Length is malformed"))?,
             );
+        } else if name.eq_ignore_ascii_case("allow") {
+            // The daemon's 405 advice crosses the proxy hop:
+            // capture its single Allow, validated as a method
+            // list, instead of dropping it. A duplicate or a
+            // value outside the method-list shape is a daemon
+            // framing error like any other.
+            if allow.is_some() {
+                return Err(bad("daemon response has duplicate Allow"));
+            }
+            if value.is_empty()
+                || !value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b',' | b' ' | b'-' | b'_'))
+            {
+                return Err(bad("daemon response Allow is malformed"));
+            }
+            allow = Some(value.to_string());
         } else if name.eq_ignore_ascii_case("transfer-encoding") {
             return Err(bad("daemon response uses transfer encoding"));
         }
@@ -468,7 +505,9 @@ fn parse_raw_response(raw: &[u8]) -> std::io::Result<RawResponse> {
         reason,
         content_type,
         body: body.to_vec(),
-        headers: Vec::new(),
+        headers: allow
+            .map(|allow| vec![("Allow".to_string(), allow)])
+            .unwrap_or_default(),
     })
 }
 
@@ -711,11 +750,14 @@ pub fn fetch_entry_view(
     serde_json::from_slice(&response.body).ok().flatten()
 }
 
-/// Who is calling: nobody (no password configured), a
-/// session-cookie browser, or a per-request Basic header.
+/// Who is calling: nobody (no password configured), the
+/// host-loopback caller (passwordless, CSRF token on
+/// mutations), a session-cookie browser, or a per-request
+/// Basic header.
 #[derive(Clone, PartialEq, Eq)]
 enum Caller {
     Anonymous,
+    Loopback,
     Session { csrf_token: String },
     Basic,
 }
@@ -730,6 +772,7 @@ pub struct UiServer {
     cached_target: String,
     auth: Option<AuthState>,
     daemon_token: Option<String>,
+    loopback_peers: Vec<IpAddr>,
 }
 
 impl UiServer {
@@ -740,6 +783,7 @@ impl UiServer {
             cached_target: String::new(),
             auth: None,
             daemon_token: None,
+            loopback_peers: Vec::new(),
         }
     }
 
@@ -751,6 +795,43 @@ impl UiServer {
         self.auth = auth.map(AuthState::new);
         self.daemon_token = daemon_token;
         self
+    }
+
+    /// Operator-listed loopback-publish source peers; see
+    /// `auth::loopback_peers_from_env`.
+    pub fn with_loopback_peers(mut self, peers: Vec<IpAddr>) -> Self {
+        self.loopback_peers = peers;
+        self
+    }
+
+    /// The parser attestation, re-checked against the peer
+    /// this handler actually sees: the flag alone never
+    /// authorizes a different (or unknown) peer.
+    fn loopback_caller(&self, request: &HttpRequest, remote: Option<SocketAddr>) -> bool {
+        request.loopback_trusted
+            && request.forwarded_proto.is_none()
+            && remote.is_some_and(|addr| {
+                freshcrab::api::ip_is_loopback(addr.ip())
+                    || self.loopback_peers.iter().any(|peer| {
+                        freshcrab::api::canonical_ip(*peer)
+                            == freshcrab::api::canonical_ip(addr.ip())
+                    })
+            })
+    }
+
+    /// The validated loopback caller for loopback-only
+    /// routes: the passwordless loopback caller, or the
+    /// no-password anonymous caller the parser attested.
+    /// One expression for the scope page and the proxy
+    /// edge, so the two cannot drift.
+    fn attested_loopback(
+        &self,
+        caller: &Caller,
+        request: &HttpRequest,
+        remote: Option<SocketAddr>,
+    ) -> bool {
+        matches!(caller, Caller::Loopback)
+            || (matches!(caller, Caller::Anonymous) && self.loopback_caller(request, remote))
     }
 
     pub fn auth_enabled(&self) -> bool {
@@ -767,7 +848,9 @@ impl UiServer {
     /// this edge.
     pub fn handle(&mut self, request: &HttpRequest, remote: Option<SocketAddr>) -> RawResponse {
         let now = Instant::now();
-        let response = self.handle_at(request, remote, now);
+        let response = self
+            .handle_at(request, remote, now)
+            .with_header("X-Content-Type-Options", "nosniff".to_string());
         if self.auth_enabled() {
             response
                 .with_header("Cache-Control", "no-store".to_string())
@@ -783,6 +866,18 @@ impl UiServer {
         remote: Option<SocketAddr>,
         now: Instant,
     ) -> RawResponse {
+        // HEAD is GET without a body; the connection layer
+        // strips the body and keeps the GET Content-Length.
+        let head_request;
+        let request = if request.method == "HEAD" {
+            head_request = HttpRequest {
+                method: "GET".to_string(),
+                ..request.clone()
+            };
+            &head_request
+        } else {
+            request
+        };
         match request.path.as_str() {
             "/login" | "/login/basic" => return self.login(request, remote, now),
             "/logout" => return self.logout(request, remote, now),
@@ -792,6 +887,24 @@ impl UiServer {
             Ok(caller) => caller,
             Err(response) => return response,
         };
+        if request.path == "/scope"
+            && self.attested_loopback(&caller, request, remote)
+            && self.daemon_token.is_none()
+            && !freshcrab::api::is_loopback_peer(remote)
+        {
+            return RawResponse::from_response(&Response::forbidden_message(
+                false,
+                freshcrab::api::LOOPBACK_TOKEN_CONFIG_MESSAGE,
+            ));
+        }
+        if request.path == "/scope" && !self.attested_loopback(&caller, request, remote) {
+            // No dead shell whose data fetch 403s: name the
+            // topology rule on the page itself.
+            return RawResponse::from_response(&Response::forbidden_message(
+                false,
+                freshcrab::api::LOOPBACK_ONLY_MESSAGE,
+            ));
+        }
         if is_api_target(Some(&request.path)) {
             return self.proxy(request, remote, &caller);
         }
@@ -820,7 +933,7 @@ impl UiServer {
             Ok(state) => {
                 self.cached_target = target;
                 self.cached = Some(state.clone());
-                RawResponse::from_response(&self.render(request, &state, None))
+                RawResponse::from_response(&self.render(request, &state, None, &caller, remote))
             }
             // A version mismatch is never the stale cache: the
             // daemon answered, with a shape this build does not
@@ -842,12 +955,18 @@ impl UiServer {
                         escape_html(&error.to_string()),
                         state.snapshot.snapshot_at
                     );
-                    RawResponse::from_response(&self.render(request, state, Some(&banner)))
+                    RawResponse::from_response(&self.render(
+                        request,
+                        state,
+                        Some(&banner),
+                        &caller,
+                        remote,
+                    ))
                 }
                 None => RawResponse::from_response(&unreachable_page(&self.daemon, &error, None)),
             },
         };
-        self.inject_session_chrome(response, &caller)
+        self.inject_session_chrome(response, &caller, request.cookie.as_deref())
     }
 
     /// The auth guard for every route but login/logout. With
@@ -856,7 +975,8 @@ impl UiServer {
     /// gone, the token lives server-side — and the loopback
     /// rules downstream decide. With a password, a live
     /// session cookie or a valid Basic header is required
-    /// from every peer; anything else is a login redirect for
+    /// from every non-loopback peer (a loopback caller needs
+    /// no password); anything else is a login redirect for
     /// page reads and 401 for the API. A live session takes
     /// precedence over any `Authorization` header the
     /// request also carries: cached browser Basic is ambient
@@ -872,13 +992,18 @@ impl UiServer {
         remote: Option<SocketAddr>,
         now: Instant,
     ) -> Result<Caller, RawResponse> {
+        let loopback_caller = self.loopback_caller(request, remote);
         let Some(auth) = self.auth.as_mut() else {
             if request.authorization.is_some() {
-                eprintln!(
-                    "freshcrab-ui: refused {} {} (presented credential, no UI password configured)",
-                    request.method,
-                    sanitize_for_log(&request.path)
-                );
+                // Static outcome + peer only: nothing the
+                // caller presented (method, path, credential)
+                // rides an audit line.
+                freshcrab::api::audit_log(format!(
+                    "freshcrab-ui: refused presented credential, no UI password configured, from {}",
+                    remote
+                        .map(|addr| addr.to_string())
+                        .unwrap_or_else(|| "unknown".into())
+                ));
                 // Loopback-only routes never accept a
                 // credential; name that instead of the
                 // topology rule, matching the daemon. The
@@ -890,6 +1015,7 @@ impl UiServer {
                     remote,
                     request.authorization.as_deref(),
                     false,
+                    loopback_caller,
                 ) {
                     return Err(RawResponse::from_response(&Response::forbidden_message(
                         true, message,
@@ -901,6 +1027,14 @@ impl UiServer {
             }
             return Ok(Caller::Anonymous);
         };
+        // The host-loopback caller needs no password. The
+        // parser attested peer + local Host + no forwarded
+        // headers; a presented Authorization header is
+        // ambient cached Basic here, neither verified nor
+        // counted toward lockout.
+        if loopback_caller {
+            return Ok(Caller::Loopback);
+        }
         if let Some(Some(session_id)) =
             auth::cookie_value(request.cookie.as_deref(), auth::SESSION_COOKIE)
             && let Some(csrf_token) = auth.session_csrf(&session_id, now)
@@ -943,6 +1077,11 @@ impl UiServer {
         if self.auth.is_none() {
             return RawResponse::from_response(&Response::not_found_route(false));
         }
+        if self.loopback_caller(request, remote)
+            && matches!(request.method.as_str(), "GET" | "HEAD" | "POST")
+        {
+            return RawResponse::redirect("/");
+        }
         let secure = auth::forwarded_https(request.forwarded_proto.as_deref());
         match (request.path.as_str(), request.method.as_str()) {
             ("/login", "GET") => {
@@ -961,7 +1100,11 @@ impl UiServer {
             }
             ("/login/basic", "POST") => self.basic_exchange(request, remote, now, secure),
             ("/login", "POST") => self.login_submit(request, remote, now, secure),
-            _ => RawResponse::from_response(&Response::method_not_allowed(false)),
+            _ => RawResponse::from_response(&Response::method_not_allowed_with(
+                false,
+                "GET, HEAD, POST",
+                "method not allowed, use GET or POST",
+            )),
         }
     }
 
@@ -996,7 +1139,7 @@ impl UiServer {
             },
         };
         match verified {
-            Ok(()) => self.start_session(request, remote, now, secure, "/"),
+            Ok(()) => self.start_session(request, remote, now, secure, "/", None),
             Err(VerifyError::Locked(retry)) => locked(request, retry),
             Err(VerifyError::Invalid) => basic_challenge(),
         }
@@ -1017,6 +1160,13 @@ impl UiServer {
             // guidance instead of a bare bad-request dead
             // end. No session is minted and the password
             // is not checked.
+            freshcrab::api::audit_log(format!(
+                "freshcrab-ui: login form unreadable from {} (fields: {})",
+                remote
+                    .map(|a| a.to_string())
+                    .unwrap_or_else(|| "unknown".into()),
+                login_field_names(request)
+            ));
             return self
                 .login_form("/", Some("That sign-in submission could not be read. Open this page over the same scheme and address you sign in from, then try again."), secure, remote)
                 .with_status(400, "Bad Request");
@@ -1037,10 +1187,10 @@ impl UiServer {
             // issuance) or forged. Say so, with a fresh form
             // to retry from, instead of blaming the password;
             // the password is not checked either way.
-            eprintln!(
-                "{}",
-                auth::auth_audit_line(remote, "login refused (CSRF token mismatch)")
-            );
+            freshcrab::api::audit_log(auth::auth_audit_line(
+                remote,
+                "login refused (CSRF token mismatch)",
+            ));
             return self
                 .login_form(
                     &next,
@@ -1051,7 +1201,14 @@ impl UiServer {
                 .with_status(403, "Forbidden");
         }
         match auth.verify(&fields.username, fields.password.as_bytes(), remote, now) {
-            Ok(()) => self.start_session(request, remote, now, secure, &next),
+            Ok(()) => self.start_session(
+                request,
+                remote,
+                now,
+                secure,
+                &next,
+                Some(&fields.csrf_token),
+            ),
             Err(VerifyError::Locked(retry)) => locked(request, retry),
             Err(VerifyError::Invalid) => self
                 .login_form(&next, Some("Invalid username or password."), secure, remote)
@@ -1071,6 +1228,7 @@ impl UiServer {
         now: Instant,
         secure: bool,
         next: &str,
+        login_csrf: Option<&str>,
     ) -> RawResponse {
         let auth = self.auth.as_mut().expect("login checked auth");
         for old in auth::cookie_values(request.cookie.as_deref(), auth::SESSION_COOKIE) {
@@ -1078,16 +1236,24 @@ impl UiServer {
         }
         match auth.create_session(remote, now) {
             Ok((session_id, _csrf)) => {
-                eprintln!("{}", auth::auth_audit_line(remote, "login success"));
+                if let Some(token) = login_csrf {
+                    auth.consume_login_csrf(token, SystemTime::now());
+                }
+                freshcrab::api::audit_log(auth::auth_audit_line(remote, "login success"));
                 RawResponse::redirect(next)
                     .with_header("Set-Cookie", auth::session_cookie(&session_id, secure))
                     .with_header("Set-Cookie", auth::clear_login_csrf_cookie(secure))
             }
             Err(e) => {
-                eprintln!(
+                if e == "too many live sessions"
+                    && let Some(token) = login_csrf
+                {
+                    auth.consume_login_csrf(token, SystemTime::now());
+                }
+                freshcrab::api::audit_log(format!(
                     "{}: {e}",
                     auth::auth_audit_line(remote, "login success, session refused")
-                );
+                ));
                 RawResponse::from_response(&Response::service_unavailable(
                     false,
                     "cannot create session",
@@ -1167,6 +1333,13 @@ impl UiServer {
         // The auth response headers handle() adds to every
         // parsed request: this path bypasses handle(), and
         // the form carries a live login-CSRF token.
+        freshcrab::api::audit_log(format!(
+            "freshcrab-ui: login request refused at parse from {} (target {})",
+            remote
+                .map(|a| a.to_string())
+                .unwrap_or_else(|| "unknown".into()),
+            sanitize_for_log(path)
+        ));
         Some(
             self.login_form("/", Some("That sign-in submission could not be read. Open this page over the same scheme and address you sign in from, then try again."), false, remote)
                 .with_status(400, "Bad Request")
@@ -1199,6 +1372,11 @@ impl UiServer {
         if request.method != "POST" {
             return RawResponse::from_response(&Response::method_not_allowed_post(false));
         }
+        // The loopback caller stays signed in by topology,
+        // but a presented live session still ends here on
+        // proof of intent, so it cannot be replayed remotely
+        // until expiry.
+        let loopback = self.loopback_caller(request, remote);
         let secure = auth::forwarded_https(request.forwarded_proto.as_deref());
         // Every presented session id: a duplicated session
         // cookie ends both ids, on either proof of intent.
@@ -1215,14 +1393,20 @@ impl UiServer {
                         .is_some_and(|csrf_token| {
                             auth::constant_time_eq(presented.as_bytes(), csrf_token.as_bytes())
                         })
-                })
+                }) || (loopback
+                    && auth::cookie_value(request.cookie.as_deref(), auth::LOOPBACK_CSRF_COOKIE)
+                        .flatten()
+                        .is_some_and(|cookie| {
+                            auth::constant_time_eq(presented.as_bytes(), cookie.as_bytes())
+                                && auth.verify_loopback_csrf(presented, SystemTime::now())
+                        }))
             });
             if csrf_ok {
                 for session_id in &session_ids {
                     auth.invalidate_session(session_id);
                 }
-                eprintln!("{}", auth::auth_audit_line(remote, "logout"));
-                return RawResponse::redirect("/login")
+                freshcrab::api::audit_log(auth::auth_audit_line(remote, "logout"));
+                return RawResponse::redirect(if loopback { "/" } else { "/login" })
                     .with_header("Set-Cookie", auth::clear_session_cookie(secure));
             }
             // A live session with no matching CSRF token
@@ -1242,6 +1426,17 @@ impl UiServer {
                 return RawResponse::redirect("/");
             }
         }
+        if loopback {
+            return RawResponse::redirect("/");
+        }
+        // Origin: null reaches logout only on a CSRF proof
+        // (the session arm above). A Basic logout carries
+        // no CSRF token, so a null origin — a sandboxed
+        // cross-site form riding cached Basic — refuses
+        // here instead of clearing the session.
+        if request.origin_null {
+            return RawResponse::redirect("/");
+        }
         if request.authorization.is_some() {
             let auth = self.auth.as_mut().expect("logout checked auth");
             let verified = match auth::parse_basic(request.authorization.as_deref()) {
@@ -1256,7 +1451,7 @@ impl UiServer {
                     for session_id in &session_ids {
                         auth.invalidate_session(session_id);
                     }
-                    eprintln!("{}", auth::auth_audit_line(remote, "logout"));
+                    freshcrab::api::audit_log(auth::auth_audit_line(remote, "logout"));
                     RawResponse::redirect("/login")
                         .with_header("Set-Cookie", auth::clear_session_cookie(secure))
                 }
@@ -1267,20 +1462,58 @@ impl UiServer {
         RawResponse::redirect("/login")
     }
 
-    /// Add the CSRF meta tag and logout form to an HTML page
-    /// served to a session caller, at the shared layer so
-    /// every page — dashboard, item, scope, stale banner,
-    /// unreachable — carries them. The mutation scripts read
-    /// the meta tag and send `X-CSRF-Token`.
-    fn inject_session_chrome(&self, mut response: RawResponse, caller: &Caller) -> RawResponse {
-        let Caller::Session { csrf_token } = caller else {
-            return response;
-        };
+    /// Add the CSRF meta tag (and, for a session caller,
+    /// the logout form) to an HTML page, at the shared
+    /// layer so every page — dashboard, item, scope, stale
+    /// banner, unreachable — carries it. The mutation
+    /// scripts read the meta tag and send `X-CSRF-Token`.
+    /// The loopback caller gets a signed double-submit
+    /// token in the meta tag and its cookie, reusing a
+    /// still-valid presented one; there is no session to
+    /// log out of.
+    fn inject_session_chrome(
+        &mut self,
+        mut response: RawResponse,
+        caller: &Caller,
+        cookie: Option<&str>,
+    ) -> RawResponse {
         if !response.content_type.starts_with("text/html") {
             return response;
         }
+        let (csrf_token, logout_form) = match caller {
+            Caller::Session { csrf_token } => (csrf_token.clone(), true),
+            Caller::Loopback => {
+                let Some(auth) = self.auth.as_mut() else {
+                    return response;
+                };
+                // Reuse a still-valid presented token so a
+                // second tab does not invalidate the first
+                // tab's meta token.
+                let live_session = auth::cookie_values(cookie, auth::SESSION_COOKIE)
+                    .iter()
+                    .any(|id| auth.session_csrf(id, Instant::now()).is_some());
+                if let Some(Some(presented)) =
+                    auth::cookie_value(cookie, auth::LOOPBACK_CSRF_COOKIE)
+                    && auth.verify_loopback_csrf(&presented, SystemTime::now())
+                {
+                    (presented, live_session)
+                } else {
+                    match auth.issue_loopback_csrf(SystemTime::now()) {
+                        Ok(token) => (token, live_session),
+                        Err(e) => {
+                            eprintln!("freshcrab-ui: cannot issue loopback CSRF token: {e}");
+                            return response;
+                        }
+                    }
+                }
+            }
+            _ => return response,
+        };
         let mut body = String::from_utf8_lossy(&response.body).into_owned();
-        let meta = format!("<meta name=\"csrf-token\" content=\"{csrf_token}\">\n");
+        let meta = format!(
+            "<meta name=\"csrf-token\" content=\"{csrf_token}\">
+"
+        );
         let at = ["<head", "<html"]
             .iter()
             .find_map(|tag| {
@@ -1289,16 +1522,22 @@ impl UiServer {
             })
             .unwrap_or(0);
         body.insert_str(at, &meta);
-        let logout = format!(
-            "<form method=\"post\" action=\"/logout\" aria-label=\"Sign out\">\
-             <input type=\"hidden\" name=\"csrf_token\" value=\"{csrf_token}\">\
-             <button type=\"submit\">Log out</button></form>\n"
-        );
-        match body.rfind("</body>").or_else(|| body.rfind("</html>")) {
-            Some(pos) => body.insert_str(pos, &logout),
-            None => body.push_str(&logout),
+        if logout_form {
+            let logout = format!(
+                "<form method=\"post\" action=\"/logout\" aria-label=\"Sign out\">\
+                 <input type=\"hidden\" name=\"csrf_token\" value=\"{csrf_token}\">\
+                 <button type=\"submit\">Log out</button></form>
+"
+            );
+            match body.rfind("</body>").or_else(|| body.rfind("</html>")) {
+                Some(pos) => body.insert_str(pos, &logout),
+                None => body.push_str(&logout),
+            }
         }
         response.body = body.into_bytes();
+        if matches!(caller, Caller::Loopback) {
+            response = response.with_header("Set-Cookie", auth::loopback_csrf_cookie(&csrf_token));
+        }
         response
     }
 
@@ -1307,6 +1546,8 @@ impl UiServer {
         request: &HttpRequest,
         state: &StateDto,
         stale_banner: Option<&str>,
+        caller: &Caller,
+        remote: Option<SocketAddr>,
     ) -> Response {
         let (worker_log, entry_view) = if request.path == "/item" && stale_banner.is_none() {
             (
@@ -1316,8 +1557,13 @@ impl UiServer {
         } else {
             (None, None)
         };
-        let mut response =
-            webui::route_html(request, state, worker_log.as_ref(), entry_view.as_ref());
+        let mut response = webui::route_html(
+            request,
+            state,
+            worker_log.as_ref(),
+            entry_view.as_ref(),
+            self.attested_loopback(caller, request, remote),
+        );
         if let Some(banner) = stale_banner {
             // Every render carries the banner, including the
             // 404/400 item pages: a stale page must never
@@ -1380,6 +1626,39 @@ impl UiServer {
         )
     }
 
+    /// The server-side token is forwarded only to a daemon
+    /// that advertises token validation. An older daemon
+    /// ignores `Authorization` and trusts this process as
+    /// its loopback peer; a current daemon with no token
+    /// configured refuses any presented token. Either way a
+    /// token configured here but not there is a
+    /// misconfiguration that fails closed at this edge
+    /// instead of silently mutating under loopback trust,
+    /// named by route class. A state that cannot be read
+    /// at all is the usual daemon-unreachable 503. `None`
+    /// means the token may ride; the one check both the
+    /// mutation arm and the loopback-attestation arm share.
+    fn token_advertised_refusal(&self, loopback_only: bool) -> Option<RawResponse> {
+        if self.daemon_token.is_none() {
+            return None;
+        }
+        match fetch_state(&self.daemon) {
+            Ok(state) if state.mutation_token_configured => None,
+            Ok(_) => Some(RawResponse::from_response(&Response::forbidden_message(
+                true,
+                if loopback_only {
+                    freshcrab::api::LOOPBACK_TOKEN_CONFIG_MESSAGE
+                } else {
+                    freshcrab::api::MUTATION_TOKEN_CONFIG_MESSAGE
+                },
+            ))),
+            Err(error) => Some(RawResponse::from_response(&Response::service_unavailable(
+                true,
+                &format!("daemon unreachable: {error}"),
+            ))),
+        }
+    }
+
     fn proxy(
         &self,
         request: &HttpRequest,
@@ -1390,13 +1669,12 @@ impl UiServer {
             request.path.as_str(),
             "/api/scope" | "/api/scope/preview" | "/api/scope/apply"
         );
-        let loopback_peer = freshcrab::api::is_loopback_peer(remote);
         // Loopback-only routes gate at this edge for every
         // method, not only POST: forwarding a wrong-method
         // request would let the daemon see this process as
         // its loopback peer and answer method advice for a
         // refusal fixing the method cannot cure. Scope is
-        // loopback-peer-only for reads too, even for an
+        // loopback-caller-only for reads too, even for an
         // authenticated caller: the password widens who may
         // read and decide, not who may rewrite scope. The
         // auth guard already consumed any presented
@@ -1405,7 +1683,20 @@ impl UiServer {
         // naming the credential), so only the topology
         // refusal remains to name here.
         let loopback_only_path = freshcrab::api::is_loopback_only_route(&request.path);
-        if loopback_only_path && let Some(refusal) = Response::loopback_only_refusal(remote, None) {
+        // A raw loopback peer is not enough: a signed-in
+        // remote caller arriving through a same-host proxy
+        // presents a loopback peer with forwarded/public
+        // shape, and the password does not widen scope.
+        // Only the validated loopback caller, or the
+        // no-password anonymous loopback peer, attests.
+        let attested = self.attested_loopback(caller, request, remote);
+        if loopback_only_path
+            && let Some(refusal) = Response::loopback_only_refusal(
+                attested.then_some(remote).flatten(),
+                None,
+                attested,
+            )
+        {
             if scope {
                 freshcrab::api::audit_scope_request(
                     "freshcrab-ui",
@@ -1417,12 +1708,32 @@ impl UiServer {
                 let remote_str = remote
                     .map(|addr| addr.to_string())
                     .unwrap_or_else(|| "unknown".to_string());
-                eprintln!(
+                freshcrab::api::audit_log(format!(
                     "freshcrab-ui: refused mutation {} from {remote_str} (mutation not authorized)",
                     sanitize_for_log(&request.path)
-                );
+                ));
             }
             return RawResponse::from_response(&refusal);
+        }
+        if loopback_only_path && attested {
+            let allowed = if request.path == "/api/scope" {
+                matches!(request.method.as_str(), "GET" | "HEAD")
+            } else {
+                request.method == "POST"
+            };
+            if !allowed {
+                return RawResponse::from_response(&if request.path == "/api/scope" {
+                    Response::method_not_allowed(true)
+                } else {
+                    Response::method_not_allowed_post(true)
+                });
+            }
+            if self.daemon_token.is_none() && !freshcrab::api::is_loopback_peer(remote) {
+                return RawResponse::from_response(&Response::forbidden_message(
+                    true,
+                    freshcrab::api::LOOPBACK_TOKEN_CONFIG_MESSAGE,
+                ));
+            }
         }
         let mutation = request.method == "POST" && freshcrab::api::is_mutation_path(&request.path);
         let loopback_only = freshcrab::api::is_loopback_only_mutation_path(&request.path);
@@ -1438,41 +1749,67 @@ impl UiServer {
             // credentials cannot be ridden either. The
             // no-password loopback path keeps its origin and
             // JSON gates.
-            if let Caller::Session { csrf_token } = caller {
-                let csrf_ok = request.csrf_token.as_deref().is_some_and(|presented| {
-                    auth::constant_time_eq(presented.as_bytes(), csrf_token.as_bytes())
-                });
-                if !csrf_ok {
-                    eprintln!(
-                        "freshcrab-ui: refused mutation {} from {remote_str} (CSRF token missing or forged)",
-                        sanitize_for_log(&request.path)
-                    );
-                    return RawResponse::from_response(&Response::forbidden(true));
+            let csrf_ok = match caller {
+                Caller::Session { csrf_token } => {
+                    request.csrf_token.as_deref().is_some_and(|presented| {
+                        auth::constant_time_eq(presented.as_bytes(), csrf_token.as_bytes())
+                    })
                 }
+                // Loopback mutations prove intent with the
+                // signed double-submit token: header and
+                // cookie agree and the signature verifies.
+                Caller::Loopback => {
+                    let cookie_token =
+                        auth::cookie_value(request.cookie.as_deref(), auth::LOOPBACK_CSRF_COOKIE)
+                            .flatten();
+                    match (request.csrf_token.as_deref(), cookie_token.as_deref()) {
+                        (Some(presented), Some(cookie)) => {
+                            auth::constant_time_eq(presented.as_bytes(), cookie.as_bytes())
+                                && self.auth.as_ref().is_some_and(|auth| {
+                                    auth.verify_loopback_csrf(presented, SystemTime::now())
+                                })
+                        }
+                        _ => false,
+                    }
+                }
+                _ => true,
+            };
+            if matches!(caller, Caller::Session { .. } | Caller::Loopback) && !csrf_ok {
+                freshcrab::api::audit_log(format!(
+                    "freshcrab-ui: refused mutation {} from {remote_str} (CSRF token missing or forged)",
+                    sanitize_for_log(&request.path)
+                ));
+                return RawResponse::from_response(&Response::forbidden(true));
             }
             // Update-check, worker-control and scope stay
-            // loopback-peer-only at this edge even when
+            // loopback-caller-only at this edge even when
             // authenticated. Priority/decide/review-decide
-            // take an authenticated caller from any peer, or a
-            // loopback peer when no password is configured.
+            // take an authenticated caller from any peer, or
+            // the attested loopback caller when no password
+            // is configured. A raw loopback peer with
+            // forwarded shape is a same-host proxy client.
             // A loopback-only refusal names the topology, as
             // on the scope read above; the credential arm is
             // the auth guard's, already decided.
             let edge_authorized = if loopback_only {
-                loopback_peer
+                attested
             } else {
                 match caller {
-                    Caller::Session { .. } | Caller::Basic => true,
-                    Caller::Anonymous => loopback_peer,
+                    Caller::Session { .. } | Caller::Basic | Caller::Loopback => true,
+                    Caller::Anonymous => attested,
                 }
             };
             if !edge_authorized {
-                eprintln!(
+                freshcrab::api::audit_log(format!(
                     "freshcrab-ui: refused mutation {} from {remote_str} (mutation not authorized)",
                     sanitize_for_log(&request.path)
-                );
+                ));
                 if loopback_only
-                    && let Some(refusal) = Response::loopback_only_refusal(remote, None)
+                    && let Some(refusal) = Response::loopback_only_refusal(
+                        attested.then_some(remote).flatten(),
+                        None,
+                        attested,
+                    )
                 {
                     return RawResponse::from_response(&refusal);
                 }
@@ -1487,50 +1824,39 @@ impl UiServer {
                         415,
                     );
                 } else {
-                    eprintln!(
+                    freshcrab::api::audit_log(format!(
                         "freshcrab-ui: refused mutation {} from {remote_str} (content type is not application/json)",
                         sanitize_for_log(&request.path)
-                    );
+                    ));
                 }
                 return RawResponse::from_response(&Response::unsupported_media_type(true));
             }
-            // The server-side token is forwarded only to a
-            // daemon that advertises token validation. An
-            // older daemon ignores `Authorization` and trusts
-            // this process as its loopback peer; a current
-            // daemon with no token configured refuses any
-            // presented token. Either way a token configured
-            // here but not there is a misconfiguration that
-            // fails closed at this edge instead of silently
-            // mutating under loopback trust. A state that
-            // cannot be read at all is the usual
-            // daemon-unreachable 503, and the mutation is
-            // never forwarded either way.
-            if !loopback_only && self.daemon_token.is_some() {
-                match fetch_state(&self.daemon) {
-                    Ok(state) if state.mutation_token_configured => {}
-                    Ok(_) => {
-                        eprintln!(
-                            "freshcrab-ui: refused mutation {} from {remote_str} (daemon does not advertise token validation; set FRESHCRAB_API_TOKEN in both processes or neither)",
-                            sanitize_for_log(&request.path)
-                        );
-                        return RawResponse::from_response(&Response::forbidden(true));
-                    }
-                    Err(error) => {
-                        return RawResponse::from_response(&Response::service_unavailable(
-                            true,
-                            &format!("daemon unreachable: {error}"),
-                        ));
-                    }
-                }
+            if (!loopback_only || attested)
+                && let Some(refusal) = self.token_advertised_refusal(loopback_only)
+            {
+                freshcrab::api::audit_log(format!(
+                    "freshcrab-ui: refused mutation {} from {remote_str} (daemon token not advertised)",
+                    sanitize_for_log(&request.path)
+                ));
+                return refusal;
             }
         }
         let target = request_target(request);
-        // Only authorized non-loopback-only mutations carry
-        // the server-side token onward; reads and the
-        // loopback-only routes never do, and no browser
-        // credential is ever forwarded.
-        let authorization = (mutation && !loopback_only)
+        // Authorized mutations carry the server-side token
+        // onward, and so do loopback-only routes for the
+        // validated loopback caller: the token plus the
+        // route protocol header attest that caller to a
+        // daemon whose bridge hop peer is not loopback. No
+        // browser credential is ever forwarded.
+        let attest_loopback = attested
+            && (loopback_only || (scope && matches!(request.method.as_str(), "GET" | "HEAD")));
+        if attest_loopback
+            && !mutation
+            && let Some(refusal) = self.token_advertised_refusal(true)
+        {
+            return refusal;
+        }
+        let authorization = ((mutation && !loopback_only) || attest_loopback)
             .then(|| {
                 self.daemon_token
                     .as_ref()
@@ -1543,7 +1869,7 @@ impl UiServer {
             &target,
             request.content_type.as_deref(),
             &request.body,
-            mutation,
+            mutation || attest_loopback,
             authorization.as_deref(),
         ) {
             Ok(response) => response,
@@ -1619,6 +1945,37 @@ struct LoginForm {
     password: String,
     csrf_token: String,
     next: Option<String>,
+}
+
+/// Field names of an unreadable login form for the audit
+/// line: known names verbatim, anything else counted as
+/// unknown. Values never log.
+fn login_field_names(request: &HttpRequest) -> String {
+    let Some(fields) = form_fields(request) else {
+        return format!(
+            "unparsable body, content-type {}",
+            sanitize_for_log(request.content_type.as_deref().unwrap_or("absent"))
+        );
+    };
+    let total = fields.len();
+    let mut names: Vec<String> = fields
+        .iter()
+        .take(16)
+        .map(|(name, _)| {
+            if matches!(
+                name.as_str(),
+                "username" | "password" | "csrf_token" | "next"
+            ) {
+                name.clone()
+            } else {
+                "unknown".to_string()
+            }
+        })
+        .collect();
+    if total > names.len() {
+        names.push(format!("+{} more", total - names.len()));
+    }
+    names.join(",")
 }
 
 /// Parse the login form body strictly: form content type,
@@ -1810,6 +2167,7 @@ pub fn unreachable_page(
         reason: "Service Unavailable",
         content_type: "text/html; charset=utf-8",
         body: format!("{body}\n"),
+        allow: None,
     }
 }
 
@@ -1824,6 +2182,7 @@ pub fn serve(
     port: u16,
     auth: Option<UiAuth>,
     daemon_token: Option<String>,
+    loopback_peers: Vec<IpAddr>,
 ) -> std::io::Result<()> {
     let ip: IpAddr = bind
         .parse()
@@ -1848,7 +2207,15 @@ pub fn serve(
             ""
         }
     );
-    let mut server = UiServer::new(daemon).with_auth(auth, daemon_token);
+    if !loopback_peers.is_empty() {
+        eprintln!(
+            "freshcrab-ui: {} loopback-publish source peer(s) attested passwordless; the published port must stay host-loopback only",
+            loopback_peers.len()
+        );
+    }
+    let mut server = UiServer::new(daemon)
+        .with_auth(auth, daemon_token)
+        .with_loopback_peers(loopback_peers);
     let mut last_accept_log: Option<Instant> = None;
     for stream in listener.incoming() {
         let mut stream = match stream {
@@ -1880,13 +2247,21 @@ pub fn serve(
 fn handle_connection(stream: &mut TcpStream, server: &mut UiServer) {
     let deadline = Instant::now() + Duration::from_secs(CONNECTION_TIMEOUT_SECS);
     let peer = stream.peer_addr().ok();
+    // HEAD semantics hold on parse refusals too: peek the
+    // request line before parsing consumes it.
+    let mut peek = [0u8; 5];
+    let mut head_only = stream.peek(&mut peek).is_ok_and(|n| &peek[..n] == b"HEAD ");
     let response = match read_request_ui(
         &mut DeadlineReader::new(stream, deadline),
         deadline,
         peer,
         server.auth_enabled(),
+        &server.loopback_peers,
     ) {
-        Ok(request) => server.handle(&request, stream.peer_addr().ok()),
+        Ok(request) => {
+            head_only = request.method == "HEAD";
+            server.handle(&request, stream.peer_addr().ok())
+        }
         Err(ParseError::Oversized(target)) => {
             freshcrab::api::audit_scope_request(
                 "freshcrab-ui",
@@ -1927,7 +2302,18 @@ fn handle_connection(stream: &mut TcpStream, server: &mut UiServer) {
             RawResponse::from_response(&Response::forbidden_message(true, message))
         }
     };
-    let _ = stream.write_all(&response.render());
+    // handle() already sets nosniff; parse-refusal responses
+    // built here get it exactly once.
+    let response = if response
+        .headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("x-content-type-options"))
+    {
+        response
+    } else {
+        response.with_header("X-Content-Type-Options", "nosniff".to_string())
+    };
+    let _ = stream.write_all(&response.render(head_only));
     let _ = stream.flush();
 }
 

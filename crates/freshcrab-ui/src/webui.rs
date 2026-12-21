@@ -102,6 +102,7 @@ pub fn route_html(
     state: &StateDto,
     worker_log: Option<&WorkerLogPageDto>,
     entry_view: Option<&EntryViewDto>,
+    loopback_caller: bool,
 ) -> Response {
     let dashboard = dashboard_from_state(state);
     let config = config_from_view(&state.config_view);
@@ -149,6 +150,7 @@ pub fn route_html(
                     dashboard.poll.as_ref(),
                     &dashboard.tool_metrics,
                     &dashboard.efficiency_metrics,
+                    loopback_caller,
                 ),
             )
         }
@@ -179,7 +181,14 @@ pub fn route_html(
                 };
                 Response::ok(
                     "text/html; charset=utf-8",
-                    render_item(snapshot, &config, item, entry_view, worker_log),
+                    render_item(
+                        snapshot,
+                        &config,
+                        item,
+                        entry_view,
+                        worker_log,
+                        loopback_caller,
+                    ),
                 )
             }
             Ok(None) => Response::not_found(false),
@@ -305,6 +314,7 @@ pub fn render_dashboard(
     poll: Option<&PollState>,
     tool_metrics: &ToolMetricsDto,
     efficiency_metrics: &EfficiencyMetricsDto,
+    loopback_caller: bool,
 ) -> String {
     let tab = query.tab.unwrap_or("queue");
     let mut out = page_start(tab);
@@ -381,7 +391,7 @@ pub fn render_dashboard(
             };
             out.push_str(&render_orphaned_section(snapshot, present));
         }
-        _ => render_queue(&mut out, snapshot, config, query),
+        _ => render_queue(&mut out, snapshot, config, query, loopback_caller),
     }
     out.push_str("</section>");
     out.push_str(include_str!("dashboard.html"));
@@ -583,7 +593,13 @@ fn render_tool_metrics(tool_metrics: &ToolMetricsDto) -> String {
     out
 }
 
-fn render_queue(out: &mut String, snapshot: &QueueSnapshot, config: &Config, query: &ListQuery) {
+fn render_queue(
+    out: &mut String,
+    snapshot: &QueueSnapshot,
+    config: &Config,
+    query: &ListQuery,
+    loopback_caller: bool,
+) {
     // One captured instant for the row builders and the age
     // formatting below: ages are derived per visible row after
     // filtering and pagination, from this same `now`, so they
@@ -591,7 +607,7 @@ fn render_queue(out: &mut String, snapshot: &QueueSnapshot, config: &Config, que
     let now = now_unix();
     let mut rows = dashboard_rows(snapshot, config, query, now);
     out.push_str("<h2>Update Queue</h2>");
-    update_check::render(out, snapshot);
+    update_check::render(out, snapshot, loopback_caller);
     out.push_str(&status_summary(&rows, query));
     apply_status_and_sort(&mut rows, query);
     let total = rows.len();
@@ -1218,6 +1234,7 @@ pub fn render_item(
     item: Item<'_>,
     entry_view: Option<&EntryViewDto>,
     worker_log: Option<&WorkerLogPageDto>,
+    loopback_caller: bool,
 ) -> String {
     let mut out = page_start("item");
     out.push_str(&format!(
@@ -1237,6 +1254,7 @@ pub fn render_item(
                 &mut out,
                 entry,
                 entry_view.and_then(|v| v.worker_control.as_ref()),
+                loopback_caller,
             );
             out.push_str("<dl>\n");
             item_field(
@@ -1423,11 +1441,11 @@ pub fn render_item(
 /// The auth explanation every mutation form carries. The
 /// daemon token is server-side and never reaches the
 /// browser. With a password configured, sign-in applies to
-/// every peer, loopback included; loopback alone suffices
-/// only when no password is configured.
+/// every non-loopback peer; the loopback caller is
+/// passwordless whether or not a password is configured.
 fn mutation_auth_html(action: &str) -> String {
     format!(
-        "<p>{action} needs dashboard sign-in when a password is configured, loopback included; with no password configured, a loopback connection suffices. The daemon token stays on the server and is never entered here.</p>\n"
+        "<p>{action} needs the loopback dashboard, or dashboard sign-in when a password is configured; a signed-in remote connection opens it, scope, update-check and worker controls stay loopback-only. The daemon token stays on the server and is never entered here.</p>\n"
     )
 }
 

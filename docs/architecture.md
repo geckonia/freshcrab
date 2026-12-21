@@ -1201,8 +1201,7 @@ deployment, the daemon bearer token server-side (see Auth).
   /scope` as HTML, `GET`/`POST /login` plus `GET
   /login/basic` and `POST /logout` for browser auth, and
   proxies `/api/*` (see Auth for the update-check header).
-  There is no unauthenticated health route; the login page
-  is the liveness surface when a password is configured.
+  There is no unauthenticated health route; the login page (remote) or dashboard bounce (loopback) is the liveness surface when a password is configured.
   The daemon serves `GET /api/state`,
   `GET /api/entry-view`, `GET /api/worker-log`, `GET /api/queue`
   (the list as JSON),
@@ -1309,9 +1308,19 @@ deployment, the daemon bearer token server-side (see Auth).
   `FRESHCRAB_UI_USER` overrides the default username
   `freshcrab`), every UI route requires a session cookie
   — login form, or HTTP Basic exchanged by POST at
-  `/login/basic` — or a per-request Basic header, from any
-  peer including loopback, so a same-host TLS reverse
-  proxy cannot bypass it. The exceptions are the sign-in
+  `/login/basic` — or a per-request Basic header, except a
+  loopback caller, who is passwordless: a loopback peer or
+  an operator-listed loopback-publish source peer
+  (`FRESHCRAB_UI_LOOPBACK_PEERS`, the bridge hairpin a
+  host-loopback published port arrives from; the compose
+  UI discovers the default-route peers with
+  `--discover-loopback-peers`), with a local `Host` and no
+  forwarded headers. Forwarded headers void the
+  attestation and never create it, so a same-host TLS
+  reverse proxy cannot bypass the password. Loopback
+  mutations still require the signed double-submit CSRF
+  token the page carries; ambient `Authorization` beside a
+  loopback caller is ignored, never verified or counted. The exceptions are the sign-in
   routes themselves (`/login`, `/login/basic`; GET never
   mints a session, so cached Basic credentials cannot be
   ridden cross-site) and `POST /logout`, which answers
@@ -1330,9 +1339,9 @@ deployment, the daemon bearer token server-side (see Auth).
   evict only the minting peer's own oldest session and
   refuse at the global cap rather than evicting another
   peer's. Session mutations require the per-session CSRF
-  token header (login itself is a stateless signed
-  double-submit token, so issuing login forms keeps no
-  server state to evict); Basic needs no CSRF token
+  token header (login itself is a signed double-submit
+  token consumed on successful sign-in, so a replayed
+  form cannot mint a second session); Basic needs no CSRF token
   because the parser origin gate refuses cross-site
   mutation POSTs.
   On guarded routes a live session takes precedence over
@@ -1370,22 +1379,37 @@ deployment, the daemon bearer token server-side (see Auth).
   whitespace; malformed refuses startup) is also configured
   in the UI environment on bridge deployments and held
   server-side: the UI forwards it only on authorized
-  priority/decide/review-decide mutations, only to a daemon
+  priority/decide/review-decide mutations and loopback-only attestation, only to a daemon
   advertising token validation
   (`mutation_token_configured`), and never sends it to the
   browser; a browser-presented bearer token is refused
-  on guarded routes (ignored only beside a live session
+  on guarded routes (ignored only beside a live session or the loopback caller
   there, which already authorizes the request), and
   never forwarded. The
   daemon validates it in constant time; a presented
-  token must validate even over the loopback hop. `POST /api/update-check`, worker-control
-  cancel/retry and scope stay loopback-peer-only at both
-  hops, signed in or not, and never carry the token onward.
+  token must validate even over the loopback hop.
+  `POST /api/update-check`, worker-control cancel/retry
+  and scope are loopback-only: a loopback peer with no
+  credential, or the UI attesting a loopback caller it
+  already validated (CSRF on mutations) with the
+  server-side token plus the route protocol header, so
+  the bridge deployment works without host networking.
+  The daemon token is therefore also the loopback-
+  attestation credential: any holder presenting it with a
+  route protocol header is indistinguishable from the UI
+  attesting a validated loopback caller. It is held only
+  by the daemon and the UI server-side, never reaches a
+  browser, and already authorizes decide/priority
+  mutations — treat disclosure as full dashboard control
+  including scope. A
+  signed-in remote peer never reaches them; the scope
+  page names the topology rule instead of rendering a
+  shell whose data fetch would refuse.
   No forwarded-for header is trusted anywhere.
   `X-Forwarded-Proto` is the one forwarded header read: its
   first value pins the scheme a browser `Origin` may name
   (absent pins plain `http`, the direct listener's scheme; a
-  malformed value refuses every `Origin`), and `https` sets
+  malformed value refuses every non-null `Origin`), and `https` sets
   the cookie `Secure` flag — the proxy must overwrite it, so
   a plain-HTTP page on the dashboard host cannot ride the
   TLS shape, nor an unattested `https` claim the plain one.
@@ -1424,9 +1448,9 @@ deployment, the daemon bearer token server-side (see Auth).
   After validating the caller, the UI adds
   `Freshcrab-Update-Check: v1` for update checks and the
   worker-control protocol header for cancel/retry. The daemon
-  requires exactly one such header on each of those routes,
+  requires exactly one such header on loopback-only mutations,
   including from direct clients, so older proxies cannot skip
-  the UI checks.
+  the UI checks; wrong-method and scope-read shapes answer first.
 - The notification link: with `ui_base_url` configured,
   notifications carry a second link line to the item's dashboard
   page after the forge link; unset means no UI line. The UI link

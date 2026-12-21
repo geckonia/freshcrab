@@ -23,7 +23,7 @@ _freshcrab__ui() {
 
     case "${cmd}" in
         freshcrab__ui)
-            opts="-h -V --daemon-url --bind --port --hash-password --help --version"
+            opts="-h -V --daemon-url --bind --port --hash-password --discover-loopback-peers --help --version"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 1 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0

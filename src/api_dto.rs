@@ -30,13 +30,16 @@
 //! bearer token (`FRESHCRAB_API_TOKEN[_FILE]`, unset means
 //! loopback-only; an unknown peer is non-loopback) for
 //! priority/decide/review-decide; update-check, worker-control
-//! cancel/retry and scope read/preview/apply are loopback-only
-//! and a bearer credential does not open them. The UI
-//! enforces the edge half before proxying a mutation: with a dashboard password configured,
-//! sign-in applies to every peer, loopback included; with
-//! none, a loopback peer authorizes. The daemon credential is
-//! held server-side by the UI and forwarded only on authorized
-//! priority/decide/review-decide mutations, and the daemon
+//! cancel/retry and scope read/preview/apply are loopback-only:
+//! a loopback peer with no credential, or the UI attesting a
+//! validated loopback caller with the server-side token plus
+//! the route protocol header. The UI enforces the edge half
+//! before proxying a mutation: a loopback caller (local Host,
+//! no forwarded headers) needs no password, every other peer
+//! signs in when a password is configured. The daemon
+//! credential is held server-side by the UI and forwarded only
+//! on authorized mutations and loopback attestations, and the
+//! daemon
 //! validates a presented credential against its own
 //! configuration even on a loopback peer, so the UI's
 //! loopback hop never launders a wrong one; no

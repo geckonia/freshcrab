@@ -2,7 +2,12 @@ use super::*;
 use freshcrab::queue::{CancelPhase, QueueEntry};
 use freshcrab_api::WorkerControlDto;
 
-pub(super) fn render(out: &mut String, entry: &QueueEntry, control: Option<&WorkerControlDto>) {
+pub(super) fn render(
+    out: &mut String,
+    entry: &QueueEntry,
+    control: Option<&WorkerControlDto>,
+    loopback_caller: bool,
+) {
     if let Some(c) = &entry.cancellation {
         out.push_str("<dl>");
         item_field(out, "Run", &c.run_id);
@@ -62,10 +67,16 @@ pub(super) fn render(out: &mut String, entry: &QueueEntry, control: Option<&Work
     let Ok(payload) = serde_json::to_string(body) else {
         return;
     };
+    let disabled = if loopback_caller { "" } else { " disabled" };
+    let note = if loopback_caller {
+        "Loopback dashboard only."
+    } else {
+        "Loopback dashboard only — disabled on this connection."
+    };
     out.push_str(&format!(
         r#"<section id="worker-control" aria-label="Worker control">
-            <button type="button" data-action="{path}" data-request="{}">{label}</button>
-            <code>{}</code> <span role="status" aria-live="polite"></span></section>"#,
+            <button type="button" data-action="{path}" data-request="{}"{disabled}>{label}</button>
+            <code>{}</code> {note} <span role="status" aria-live="polite"></span></section>"#,
         escape_html(&payload),
         escape_html(&body.expected_run_id)
     ));
