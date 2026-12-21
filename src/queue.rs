@@ -2753,12 +2753,37 @@ pub fn now_unix() -> u64 {
 
 /// Maps a package to the devel project's version of it (or None when the
 /// devel project is unknown). Used by `Queue::add` for deduplication.
-pub type DevelVersionCheck<'a> = dyn Fn(&str) -> Option<String> + 'a;
+/// An error means the check could not run: `Queue::add` fails closed
+/// when no credential may be presented to the devel index — none
+/// configured (`MissingCredentials`), or the configured token
+/// belongs to another Gitea host and is never forwarded
+/// (`CredentialsNotForwarded`) — because an unchecked candidate
+/// must not queue as a false update. A host mismatch is not an
+/// ordinary lookup miss. The caller maps transient failures to
+/// `Ok(None)` itself.
+pub type DevelVersionCheck<'a> = dyn Fn(&str) -> Result<Option<String>, GeectlError> + 'a;
 /// Maps a package to the devel project's name for it (or None when
 /// the devel project is unknown). Used by `Queue::add` for
 /// deduplication: the open-SR check names the devel package, since
 /// the submit request targets the devel project under the devel name.
-pub type DevelPackageCheck<'a> = dyn Fn(&str) -> Option<String> + 'a;
+/// Same error contract as [`DevelVersionCheck`]: both
+/// `MissingCredentials` and `CredentialsNotForwarded` fail closed
+/// instead of falling back to the Factory name unchecked.
+pub type DevelPackageCheck<'a> = dyn Fn(&str) -> Result<Option<String>, GeectlError> + 'a;
+
+/// True when a devel-index read refused because no credential may
+/// be presented to it: none configured (`MissingCredentials`), or
+/// the configured token belongs to another Gitea host and is never
+/// forwarded (`CredentialsNotForwarded`). Both leave the devel
+/// state unchecked, so dedup fails closed on either; every other
+/// failure is the caller's transient case. One predicate for the
+/// pipeline closures and both `Queue::add` arms.
+pub fn devel_credentials_unavailable(error: &GeectlError) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::MissingCredentials | ErrorKind::CredentialsNotForwarded
+    )
+}
 /// Reports whether an open submit request targets a package. Used by
 /// `Queue::add` for deduplication. Returns an error when the check
 /// itself fails: a non-auth failure (e.g. a transport error) is
@@ -5659,9 +5684,14 @@ impl Queue {
     /// package. Any may be None (that check is skipped). Returns the
     /// entry, or None when the package was skipped.
     ///
-    /// When the open-SR check itself errors with anything but an auth
-    /// failure, the package is skipped (fail-closed) rather than
-    /// queued on an unchecked dedup. An auth failure
+    /// When a devel check errors because no credential may be
+    /// presented to the devel index (`MissingCredentials`, or
+    /// `CredentialsNotForwarded` when the configured token belongs
+    /// to another Gitea host), the package is skipped
+    /// (fail-closed) rather than queued on an unchecked dedup; a
+    /// host mismatch is not an ordinary lookup miss. When the
+    /// open-SR check itself errors with anything but an auth
+    /// failure, the package is likewise skipped. An auth failure
     /// ([`ErrorKind::AuthFailed`]) is returned as an error instead:
     /// with rotated or expired credentials every candidate would
     /// otherwise be skipped one by one and the run would exit 0 with
@@ -5775,15 +5805,33 @@ impl Queue {
         if let Some(error) = auth_guard() {
             return Err(error);
         }
-        if let Some(check) = dedup.devel_version
-            && let Some(current) = check(&entry.package)
-            && !is_newer(&entry.upstream_version, &current)
-        {
-            dry_run.note(&format!(
-                "would-skip {}: devel already has {current}",
-                entry.package
-            ));
-            return Ok(None);
+        if let Some(check) = dedup.devel_version {
+            match check(&entry.package) {
+                Ok(Some(current)) if !is_newer(&entry.upstream_version, &current) => {
+                    dry_run.note(&format!(
+                        "would-skip {}: devel already has {current}",
+                        entry.package
+                    ));
+                    return Ok(None);
+                }
+                Ok(_) => {}
+                Err(e) if devel_credentials_unavailable(&e) => {
+                    // Fail closed: without the devel-index
+                    // credentials the devel version is unchecked,
+                    // and queueing anyway manufactures a false
+                    // update for a package devel already carries.
+                    eprintln!(
+                        "warning: devel version check failed for {}: {e}; skipping (fail-closed)",
+                        entry.package
+                    );
+                    dry_run.note(&format!(
+                        "would-skip {}: devel version unchecked (credentials unavailable)",
+                        entry.package
+                    ));
+                    return Ok(None);
+                }
+                Err(e) => return Err(e),
+            }
         }
         if let Some(error) = auth_guard() {
             return Err(error);
@@ -5794,10 +5842,24 @@ impl Queue {
             // Factory name misses an open SR for a renamed target.
             // Without a devel lookup the Factory name is queried, as
             // before.
-            let sr_package = dedup
-                .devel_package
-                .and_then(|lookup| lookup(&entry.package))
-                .unwrap_or_else(|| entry.package.clone());
+            let sr_package = match dedup.devel_package {
+                Some(lookup) => match lookup(&entry.package) {
+                    Ok(name) => name.unwrap_or_else(|| entry.package.clone()),
+                    Err(e) if devel_credentials_unavailable(&e) => {
+                        eprintln!(
+                            "warning: devel package lookup failed for {}: {e}; skipping (fail-closed)",
+                            entry.package
+                        );
+                        dry_run.note(&format!(
+                            "would-skip {}: devel package unchecked (credentials unavailable)",
+                            entry.package
+                        ));
+                        return Ok(None);
+                    }
+                    Err(e) => return Err(e),
+                },
+                None => entry.package.clone(),
+            };
             if let Some(error) = auth_guard() {
                 return Err(error);
             }
@@ -12155,7 +12217,7 @@ mod tests {
     fn devel_already_new_is_skipped() {
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
-        let devel = |_pkg: &str| Some("2.0".to_string());
+        let devel = |_pkg: &str| Ok(Some("2.0".to_string()));
         assert!(
             q.add(
                 QueueEntry::new(
@@ -12176,7 +12238,7 @@ mod tests {
             .unwrap()
             .is_none()
         );
-        let devel_newer = |_pkg: &str| Some("2.1".to_string());
+        let devel_newer = |_pkg: &str| Ok(Some("2.1".to_string()));
         assert!(
             q.add(
                 QueueEntry::new(
@@ -12204,7 +12266,7 @@ mod tests {
     fn devel_behind_is_queued() {
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
-        let devel = |_pkg: &str| Some("1.9".to_string());
+        let devel = |_pkg: &str| Ok(Some("1.9".to_string()));
         assert!(
             q.add(
                 QueueEntry::new(
@@ -12232,7 +12294,7 @@ mod tests {
     fn devel_version_unknown_is_queued() {
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
-        let devel = |_pkg: &str| None;
+        let devel = |_pkg: &str| Ok(None);
         assert!(
             q.add(
                 QueueEntry::new(
@@ -12253,6 +12315,68 @@ mod tests {
             .unwrap()
             .is_some()
         );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn devel_missing_credentials_is_skipped_fail_closed() {
+        for kind in [
+            ErrorKind::MissingCredentials,
+            ErrorKind::CredentialsNotForwarded,
+        ] {
+            devel_unavailable_credentials_is_skipped_fail_closed(kind);
+        }
+    }
+
+    fn devel_unavailable_credentials_is_skipped_fail_closed(kind: ErrorKind) {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        let missing = |_pkg: &str| Err(GeectlError::new(kind, "no usable Gitea token"));
+        assert!(
+            q.add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks {
+                    devel_version: Some(&missing),
+                    devel_package: None,
+                    has_open_sr: None,
+                },
+                &live(),
+            )
+            .unwrap()
+            .is_none(),
+            "an unchecked devel version must not queue"
+        );
+        let devel = |_pkg: &str| Ok(Some("1.9".to_string()));
+        let has_sr = |_pkg: &str| Ok(false);
+        assert!(
+            q.add(
+                QueueEntry::new(
+                    "bar",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks {
+                    devel_version: Some(&devel),
+                    devel_package: Some(&missing),
+                    has_open_sr: Some(&has_sr),
+                },
+                &live(),
+            )
+            .unwrap()
+            .is_none(),
+            "an unchecked devel package name must not queue"
+        );
+        assert!(q.entries().is_empty());
         let _ = fs::remove_file(&path);
     }
 
@@ -12295,11 +12419,11 @@ mod tests {
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
         let devel_package = |pkg: &str| {
-            if pkg == "foo" {
+            Ok(if pkg == "foo" {
                 Some("foo-renamed".to_string())
             } else {
                 None
-            }
+            })
         };
         let has_sr = |pkg: &str| Ok(pkg == "foo-renamed");
         assert!(
@@ -12332,7 +12456,7 @@ mod tests {
         // lookup returning None falls back to it.
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
-        let devel_package = |_pkg: &str| None;
+        let devel_package = |_pkg: &str| Ok(None);
         let has_sr = |pkg: &str| Ok(pkg == "foo");
         assert!(
             q.add(
@@ -14357,7 +14481,7 @@ mod tests {
             vec!["[dry-run] would: enqueue foo 1.9 -> 2.0 (source: repology)"]
         );
         // Would-skip (devel already new): the reason is printed.
-        let devel = |_pkg: &str| Some("2.0".to_string());
+        let devel = |_pkg: &str| Ok(Some("2.0".to_string()));
         assert!(
             q.add(
                 QueueEntry::new(
@@ -14746,13 +14870,13 @@ mod tests {
         let mut q = Queue::open(&path).unwrap();
         let devel_calls = std::cell::Cell::new(0usize);
         let sr_calls = std::cell::Cell::new(0usize);
-        let devel_version = |_pkg: &str| -> Option<String> {
+        let devel_version = |_pkg: &str| -> Result<Option<String>, GeectlError> {
             crate::error::note_auth_rejection("rejected".to_string());
-            None
+            Ok(None)
         };
-        let devel_package = |_pkg: &str| -> Option<String> {
+        let devel_package = |_pkg: &str| -> Result<Option<String>, GeectlError> {
             devel_calls.set(devel_calls.get() + 1);
-            None
+            Ok(None)
         };
         let has_sr = |_pkg: &str| -> Result<bool, GeectlError> {
             sr_calls.set(sr_calls.get() + 1);
@@ -18815,7 +18939,7 @@ mod tests {
         let called = Cell::new(false);
         let devel = |_pkg: &str| {
             called.set(true);
-            Some("1.9".to_string())
+            Ok(Some("1.9".to_string()))
         };
         let has_open_sr = |_pkg: &str| -> Result<bool, GeectlError> {
             called.set(true);
@@ -18874,7 +18998,7 @@ mod tests {
         let called = Cell::new(false);
         let devel = |_pkg: &str| {
             called.set(true);
-            Some("1.0".to_string())
+            Ok(Some("1.0".to_string()))
         };
         let has_open_sr = |_pkg: &str| -> Result<bool, GeectlError> {
             called.set(true);

@@ -2979,8 +2979,14 @@ fn cycle(
         let pool_host = (!config.maintenance_gitea_host.is_empty())
             .then_some(config.maintenance_gitea_host.as_str());
         let selection = crate::pipeline::maintenance_gitea_client(geectl_http, pool_host);
+        // The wake presents the filing instance's credentials,
+        // like scheduled discovery: the raw default client
+        // lacks the enumerated devel-packages token, so an
+        // alias-only token would skip valid candidates here
+        // while the scheduled pass queues them.
+        let filing_client = crate::pipeline::filing_obs_client(geectl_http);
         if let Err(e) = crate::pipeline::discover_updates(
-            obs,
+            filing_client.as_ref().unwrap_or(obs),
             factory,
             watcher,
             config,

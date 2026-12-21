@@ -127,7 +127,7 @@ fn add_and_deduplicate() {
         .is_none()
     );
     // Devel already new: skipped.
-    let devel = |_pkg: &str| Some("2.0".to_string());
+    let devel = |_pkg: &str| Ok(Some("2.0".to_string()));
     assert!(
         q.add(
             QueueEntry::new(
@@ -171,7 +171,7 @@ fn add_and_deduplicate() {
         .is_none()
     );
     // Devel behind and no open SR: queued.
-    let devel_behind = |_pkg: &str| Some("1.9".to_string());
+    let devel_behind = |_pkg: &str| Ok(Some("1.9".to_string()));
     let no_sr = |_pkg: &str| Ok(false);
     assert!(
         q.add(

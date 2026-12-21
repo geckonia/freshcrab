@@ -2080,9 +2080,13 @@ fn main() -> ExitCode {
         let selection = freshcrab::pipeline::maintenance_gitea_client(&geectl_http, pool_host);
         let gitea_error = selection.error;
         let gitea = selection.client.map(|(_, client)| client);
+        // The git leg reads the devel-packages index: present
+        // the filing instance's credentials, like discovery,
+        // not the raw default client's.
+        let filing_client = freshcrab::pipeline::filing_obs_client(&geectl_http);
         match freshcrab::feed::resolve_maintainer_scope(
             &factory,
-            &obs,
+            filing_client.as_ref().unwrap_or(&obs),
             gitea.as_ref(),
             gitea_error.as_deref(),
             login,
@@ -2453,13 +2457,22 @@ fn run_forward_check_cli(package: String, instance: Option<String>, json: bool) 
     // credentials.
     let (label, obs) = match &instance {
         None => match obs_credentials_for_default() {
-            Ok((url, credentials)) => match obs_client(&geectl_http, &url, &credentials) {
-                Ok(obs) => ("default".to_string(), obs),
-                Err(e) => {
-                    eprintln!("cannot build the OBS client: {e}");
-                    return ExitCode::from(1);
+            // The default reads through the filing client when
+            // one enumerates, like a named instance:
+            // the raw default client lacks the enumerated
+            // devel-packages token an alias-only setup records.
+            Ok((url, credentials)) => {
+                match freshcrab::pipeline::filing_obs_client_from_scan(&geectl_http, &scan, &url)
+                    .map(Ok)
+                    .unwrap_or_else(|| obs_client(&geectl_http, &url, &credentials))
+                {
+                    Ok(obs) => ("default".to_string(), obs),
+                    Err(e) => {
+                        eprintln!("cannot build the OBS client: {e}");
+                        return ExitCode::from(1);
+                    }
                 }
-            },
+            }
             Err(e) => {
                 eprintln!("invalid OBS credentials ({OBS_CREDENTIAL_SOURCES}): {e}");
                 return ExitCode::from(1);
