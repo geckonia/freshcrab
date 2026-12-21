@@ -1890,6 +1890,20 @@ impl<'a> Dispatcher<'a> {
                     // stranded/landed legs, never the build leg, so
                     // the filing must not reach it — the worker
                     // rebuilds it next cycle if the gate passes then.
+                    // Landed is terminal, not a wait: devel is at
+                    // the upstream version, so the candidate is
+                    // pruned from the pending set instead of
+                    // re-gating every cycle. An in-flight duplicate
+                    // (STOP) is not pruned: it may be declined, and
+                    // then this candidate is the one that files.
+                    let outcome = if kind == GateKind::LandedStop
+                        && (queue.retire_landed_for(&entry.package, &entry.instance, self.dry_run)
+                            || !self.dry_run.live())
+                    {
+                        "landed"
+                    } else {
+                        "gated"
+                    };
                     self.skip_entry(
                         queue,
                         &mut report,
@@ -1897,7 +1911,7 @@ impl<'a> Dispatcher<'a> {
                         Skip {
                             forge: ForgeKind::Obs.as_str(),
                             instance: &entry.instance,
-                            outcome: "gated",
+                            outcome,
                             reason,
                             persist: true,
                         },
