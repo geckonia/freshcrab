@@ -1,6 +1,6 @@
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
-.TH freshcrab-event 1  "freshcrab-event 0.2.0" 
+.TH freshcrab-event 1  "freshcrab-event 0.2.1" 
 .SH NAME
 freshcrab\-event \- record one board event for a queue entry, from an external orchestrator: the phase transition lands in the per\-entry event journal; dry\-run by default, pass \-\-live before event to write (\-\-live is a top\-level flag, not an event flag). A queued event for an unknown item creates the entry (needs \-\-factory\-version and \-\-upstream\-version); \-\-ask opens a decision (waiting\-user only) and the notification carries the ask and its options; resolution goes through decide, not \-\-resolve
 .SH SYNOPSIS
