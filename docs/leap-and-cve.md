@@ -241,8 +241,10 @@ change, not in the gates:
   update project when known (`15.6` → `openSUSE:Leap:15.6:Update`)
   and otherwise omitted (geectl documents the server stores a
   filing-time-resolved value when none is filed; what it resolves
-  from is unverified). No cleanup opt-in: the incident source is
-  the maintenance working area, which the maintainer may reuse. For
+  from is unverified). Cleanup is opted in: OBS deletes the branch
+  package (and its project when it was the last package) when the
+  incident is accepted; cleanup applies to home sources only, so a
+  filing naming a foreign source refuses. For
   a git-maintained release (16.0/16.1, no `:Update` project) it
   files a Gitea pull request instead: the pool repo
   (`pool/<package>`) and codestream branch (e.g. `slfo-1.2` for
