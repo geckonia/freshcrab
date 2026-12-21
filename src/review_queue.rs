@@ -2903,8 +2903,10 @@ pub struct BuildCell {
     #[serde(default)]
     pub dirty: bool,
     /// The repository's own state (`published`, `broken`, ...):
-    /// only `published` and `unpublished` are settled evidence
-    /// for the package code in the cell; a `broken` or
+    /// `published`, `unpublished`, `building` and `publishing`
+    /// are settled evidence for the package code in the cell
+    /// (the shared allowlist; building/publishing are aggregate
+    /// activity from other packages); a `broken` or
     /// `excluded` repository is OBS-side state and carries no
     /// build evidence either way. Empty for cells written
     /// before the field existed, which is unsettled evidence.
@@ -9059,8 +9061,8 @@ fn build_cells_for(
 /// flavor. All green needs a settled pass (green or
 /// parity-broken) of the main package on Tumbleweed and on
 /// Leap 16, on BOTH required arches: a dirty cell is stale
-/// evidence, not a pass, and a cell in a repository that is
-/// not published or unpublished earns no credit either. A
+/// evidence, not a pass, and a cell in a repository outside
+/// the settled allowlist earns no credit either. A
 /// candidate cell with an unknown outcome — an unknown or
 /// unrecognized package code, main or flavor — blocks
 /// all_green and reads unknown; excluded, disabled and
@@ -9077,8 +9079,8 @@ fn cell_state(cell: &BuildCell) -> CellBuildState {
     if crate::scope::repository_carries_no_evidence(&cell.repository_code) {
         return CellBuildState::Unknown;
     }
-    // A settled package code in a repository that is not
-    // published or unpublished may be stale: no green credit
+    // A settled package code in a repository outside the
+    // settled allowlist may be stale: no green credit
     // and no failure, Unknown. An in-flight package code is a
     // build in flight whatever the repository state.
     let settled_repository = crate::scope::repository_is_settled_evidence(&cell.repository_code);
@@ -32957,14 +32959,14 @@ mod tests {
             cell("openSUSE_Leap_16.0", "aarch64", "", "succeeded"),
         ];
         // A stale succeeded in a repository whose state is not
-        // known and final earns no arm credit: unknown, locked,
-        // disabled, publishing, empty and unrecognized
+        // known earns no arm credit: unknown, locked,
+        // dispatching, disabled, empty and unrecognized
         // repository codes read unknown, never all_green.
         for repository_code in [
             "unknown",
             "locked",
+            "dispatching",
             "disabled",
-            "publishing",
             "frobnicate",
             "",
         ] {
@@ -32981,6 +32983,30 @@ mod tests {
                 "raw candidate repository {repository_code:?}"
             );
         }
+        // Building and publishing repositories are settled
+        // evidence: aggregate activity from other packages does
+        // not stale a non-dirty terminal status, so the arm
+        // credit stands, by parity and raw. A dirty cell in a
+        // building repository is stale and earns no credit.
+        for repository_code in ["building", "publishing"] {
+            let mut candidate = main_green.to_vec();
+            candidate[0].repository_code = repository_code.to_string();
+            assert_eq!(
+                classify_build_parity(&candidate, &main_green),
+                "all_green",
+                "candidate repository {repository_code:?}"
+            );
+            assert_eq!(
+                classify_build_raw(&candidate),
+                "all_green",
+                "raw candidate repository {repository_code:?}"
+            );
+        }
+        let mut candidate = main_green.to_vec();
+        candidate[0].repository_code = "building".to_string();
+        candidate[0].dirty = true;
+        assert_eq!(classify_build_parity(&candidate, &main_green), "unknown");
+        assert_eq!(classify_build_raw(&candidate), "unknown");
         // An unknown flavor cell is unsettled evidence: mains
         // green plus a flavor unknown against the previous
         // flavor green reads unknown, by parity and raw.

@@ -157,9 +157,9 @@ struct JudgeCell<'a> {
 /// never settled evidence: a dirty green or broken code reads
 /// Building/Unknown, not a verdict for either version. The
 /// same holds for a repository that is neither settled
-/// (published or unpublished,
+/// (published, unpublished, building or publishing,
 /// [`repository_is_settled_evidence`]) nor off/skipped above
-/// (unknown, locked, publishing, empty, unrecognized): its
+/// (unknown, locked, empty, unrecognized): its
 /// package statuses may be stale, so a succeeded or failed
 /// code there reads Building and the wait defers Pending —
 /// never Green, and the cell is retained, so it does not
@@ -525,8 +525,8 @@ fn maintenance_cells(
 /// parity-by-pre-existing-breakage shortcut beyond exact
 /// settled equality, and a flavor is a cell like any other.
 /// A cell unsettled on either side (dirty, pending, locked,
-/// unknown, unrecognized, or in a repository that is not
-/// published or unpublished — including a broken, excluded or
+/// unknown, unrecognized, or in a repository outside the
+/// settled allowlist — including a broken, excluded or
 /// disabled repository: maintenance skips no repository
 /// state, unlike the devel judge) defers as Pending until it
 /// settles: equality
@@ -827,6 +827,65 @@ mod tests {
             judge_build_parity(&candidate, Some(&previous), "foo", None, 1000).0,
             BuildWaitVerdict::Green
         );
+    }
+
+    #[test]
+    fn building_repository_terminal_cells_are_parity_evidence() {
+        // A busy devel repository reads `building` while
+        // unrelated packages are scheduled, and `publishing`
+        // while binaries publish; a non-dirty terminal package
+        // status there is settled evidence. Leap unresolvable
+        // in both versions moves instead of waiting on the
+        // repository aggregate state. A dirty cell there is
+        // stale and defers.
+        for repository_code in ["building", "publishing"] {
+            let matrix = results(vec![
+                cell(
+                    "devel:foo",
+                    "openSUSE_Tumbleweed",
+                    "x86_64",
+                    "published",
+                    false,
+                    vec![status("foo", "succeeded")],
+                ),
+                cell(
+                    "devel:foo",
+                    "16.1",
+                    "aarch64",
+                    repository_code,
+                    false,
+                    vec![status("foo", "unresolvable")],
+                ),
+            ]);
+            assert_eq!(
+                judge_build_parity(&matrix, Some(&matrix), "foo", None, 1000).0,
+                BuildWaitVerdict::Green,
+                "repository {repository_code:?}"
+            );
+            let dirty = results(vec![
+                cell(
+                    "devel:foo",
+                    "openSUSE_Tumbleweed",
+                    "x86_64",
+                    "published",
+                    false,
+                    vec![status("foo", "succeeded")],
+                ),
+                cell(
+                    "devel:foo",
+                    "16.1",
+                    "aarch64",
+                    repository_code,
+                    true,
+                    vec![status("foo", "unresolvable")],
+                ),
+            ]);
+            assert_eq!(
+                judge_build_parity(&dirty, Some(&matrix), "foo", None, 1000).0,
+                BuildWaitVerdict::Pending,
+                "dirty repository {repository_code:?}"
+            );
+        }
     }
 
     #[test]
@@ -1802,9 +1861,9 @@ mod tests {
                 "settled vs previous {code}"
             );
         }
-        // A repository cell that is not published or
-        // unpublished carries no settled evidence, whatever
-        // package code it reports.
+        // A repository cell outside the settled allowlist
+        // carries no settled evidence, whatever package code
+        // it reports.
         let settled = flavor_matrix(
             "openSUSE:Leap:15.6:Update",
             "standard",
@@ -1812,7 +1871,7 @@ mod tests {
             false,
             vec![("foo", "succeeded")],
         );
-        for repository_code in ["broken", "excluded", "building", "dispatching"] {
+        for repository_code in ["broken", "excluded", "dispatching"] {
             let matrix = flavor_matrix(
                 "home:alice:branches:foo",
                 "openSUSE_Leap_15.6_Update",
@@ -1887,11 +1946,10 @@ mod tests {
     fn maintenance_unsettled_repository_codes_defer_pending() {
         let repo = Some("openSUSE_Leap_15.6_Update");
         // A stale succeeded in a repository whose state is not
-        // known and final is no evidence: unknown, locked,
-        // disabled, publishing, empty and unrecognized
-        // repository codes defer against a published baseline,
-        // in either direction, and equality of two such cells
-        // defers too.
+        // known is no evidence: unknown, locked, dispatching,
+        // disabled, empty and unrecognized repository codes
+        // defer against a published baseline, in either
+        // direction, and equality of two such cells defers too.
         let settled = flavor_matrix(
             "openSUSE:Leap:15.6:Update",
             "standard",
@@ -1902,8 +1960,8 @@ mod tests {
         for repository_code in [
             "unknown",
             "locked",
+            "dispatching",
             "disabled",
-            "publishing",
             "frobnicate",
             "",
         ] {
@@ -1944,29 +2002,45 @@ mod tests {
                 "repository {repository_code:?} on both sides"
             );
         }
-        // Published and unpublished are the settled repository
-        // states: the same settled package status across them
-        // is an exact 1:1 match.
-        let unpublished = flavor_matrix(
+        // Published, unpublished, building and publishing are
+        // the settled repository states: the same settled
+        // package status across them is an exact 1:1 match,
+        // and a dirty cell in a building repository defers.
+        for repository_code in ["unpublished", "building", "publishing"] {
+            let matrix = flavor_matrix(
+                "home:alice:branches:foo",
+                "openSUSE_Leap_15.6_Update",
+                repository_code,
+                false,
+                vec![("foo", "succeeded")],
+            );
+            assert_eq!(
+                judge_maintenance(&matrix, Some(&settled), "foo", "foo", repo).0,
+                BuildWaitVerdict::Green,
+                "candidate repository {repository_code:?}"
+            );
+        }
+        let dirty = flavor_matrix(
             "home:alice:branches:foo",
             "openSUSE_Leap_15.6_Update",
-            "unpublished",
-            false,
+            "building",
+            true,
             vec![("foo", "succeeded")],
         );
         assert_eq!(
-            judge_maintenance(&unpublished, Some(&settled), "foo", "foo", repo).0,
-            BuildWaitVerdict::Green
+            judge_maintenance(&dirty, Some(&settled), "foo", "foo", repo).0,
+            BuildWaitVerdict::Pending
         );
     }
 
     #[test]
     fn devel_unsettled_repository_defers_not_green() {
-        // A stale succeeded in an unknown, locked, publishing,
-        // empty or unrecognized repository is unsettled
-        // evidence: the wait defers Pending against a green
-        // previous version, never Green, and never NoAnswer
-        // (NoAnswer proceeds past a build nobody judged).
+        // A stale succeeded in an unknown, locked,
+        // dispatching, empty or unrecognized repository is
+        // unsettled evidence: the wait defers Pending against
+        // a green previous version, never Green, and never
+        // NoAnswer (NoAnswer proceeds past a build nobody
+        // judged).
         let previous = results(vec![cell(
             "devel:foo",
             "openSUSE_Factory",
@@ -1975,7 +2049,7 @@ mod tests {
             false,
             vec![status("foo", "succeeded")],
         )]);
-        for repository_code in ["unknown", "locked", "publishing", "frobnicate", ""] {
+        for repository_code in ["unknown", "locked", "dispatching", "frobnicate", ""] {
             let candidate = results(vec![cell(
                 "home:alice:branches:foo",
                 "openSUSE_Tumbleweed",

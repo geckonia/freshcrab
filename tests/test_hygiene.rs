@@ -903,18 +903,58 @@ fn dirty_cell_vetoes_long_broken() {
 }
 
 #[test]
-fn waiting_cell_vetoes_long_broken() {
-    // foo fails, but the cell carrying the failure is still
-    // building: a waiting cell is not settled failure evidence.
-    let listed = sweep_one_package(&results_xml_full(&[(
-        "openSUSE_Leap_15.6",
-        "x86_64",
-        PROJECT,
-        "building",
-        false,
-        &[("foo", "failed")],
-    )]));
-    assert!(listed.is_empty());
+fn unsettled_repository_cell_vetoes_long_broken() {
+    // foo fails, but the repository carrying the failure is
+    // unsettled (unknown, locked, dispatching, scheduling): its
+    // statuses may be stale, so it is not settled failure
+    // evidence and the sweep never reaches history or search.
+    for repository_code in ["unknown", "locked", "dispatching", "scheduling"] {
+        let listed = sweep_one_package(&results_xml_full(&[(
+            "openSUSE_Leap_15.6",
+            "x86_64",
+            PROJECT,
+            repository_code,
+            false,
+            &[("foo", "failed")],
+        )]));
+        assert!(listed.is_empty(), "repository {repository_code:?}");
+    }
+}
+
+#[test]
+fn building_repository_settled_failure_lists_long_broken() {
+    // The repository code is aggregate scheduler activity: a
+    // busy project reads building or publishing while unrelated
+    // packages are scheduled or publish. A non-dirty terminal
+    // failure there is settled failure evidence, so a sustained
+    // never-integrated failure lists instead of vetoing.
+    for repository_code in ["building", "publishing"] {
+        let http = FakeHttpClient::new()
+            .with(&list_url(PROJECT), &directory_xml(&["foo"]))
+            .with(&meta_url(PROJECT), &single_leap_meta())
+            .with(
+                &results_url(PROJECT),
+                &results_xml_full(&[(
+                    "openSUSE_Leap_15.6",
+                    "x86_64",
+                    PROJECT,
+                    repository_code,
+                    false,
+                    &[("foo", "failed")],
+                )]),
+            )
+            .with(
+                &jobhist_url(PROJECT, "openSUSE_Leap_15.6", "x86_64", "foo"),
+                &jobhist_xml(&[("failed", CUTOFF - 1000)]),
+            )
+            .with(&search_url_for("foo"), &empty_collection());
+        let obs = obs_with_creds(&http);
+        let broken = sweep_long_broken(&obs, PROJECT, &factory_set(&[]), NOW).unwrap();
+        assert_eq!(broken.len(), 1, "repository {repository_code:?}");
+        assert_eq!(broken[0].package, "foo");
+        assert_eq!(broken[0].failures[0].codes, vec!["failed"]);
+        assert!(http.posted().is_empty());
+    }
 }
 
 #[test]

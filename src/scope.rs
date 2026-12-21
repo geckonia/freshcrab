@@ -43,11 +43,15 @@
 //! * `OFF` is `{"disabled"}` only: an `excluded` repo/arch still counts
 //!   as judged, because exclusion follows the spec the change may edit.
 //! * Settled repository evidence is an allowlist
-//!   (`repository_is_settled_evidence`): only `published` and
-//!   `unpublished` prove the repository state is known and final
-//!   for build-status purposes. Every other repository code —
-//!   `publishing`, `unknown`, `locked`, `disabled`, pending,
-//!   empty, unrecognized — is unsettled, so a stale package
+//!   (`repository_is_settled_evidence`): `published`,
+//!   `unpublished`, `building` and `publishing` prove the
+//!   repository state is known for build-status purposes. The
+//!   repository code is aggregate activity (other packages
+//!   building or publishing in a busy devel project); a
+//!   non-dirty terminal package status is final for that
+//!   package, and the dirty flag is the stale marker. Every
+//!   other repository code — `unknown`, `locked`, `disabled`,
+//!   pending, empty, unrecognized — is unsettled, so a package
 //!   status it carries is no evidence. Separately, a repository
 //!   cell whose own state is `broken` or `excluded` is OBS-side
 //!   state (`repository_carries_no_evidence`): the devel,
@@ -410,18 +414,24 @@ pub fn flavor_suffix<'a>(status_package: &'a str, package: &str) -> Option<&'a s
 }
 
 /// Whether a repository code proves the repository state is
-/// known and final for build-status purposes: `published` or
-/// `unpublished`, the OBS repository scheduler states where
-/// publishing is done or off and the package statuses in the
-/// cell are final. An allowlist, like the settled package
-/// codes: `publishing` is still moving, `unknown` is a
-/// repository the scheduler has not seen (its package states
-/// are not yet updated), and `locked`, `disabled`, `broken`,
+/// known for build-status purposes: `published`,
+/// `unpublished`, `building` or `publishing`. The repository
+/// code is aggregate scheduler activity — in a busy devel
+/// project it reads `building` while unrelated packages are
+/// scheduled, and `publishing` while binaries publish — so
+/// it does not stale a non-dirty terminal package status;
+/// the cell dirty flag is the stale marker. An allowlist,
+/// like the settled package codes: `unknown` is a repository
+/// the scheduler has not seen (its package states are not
+/// yet updated), and `locked`, `disabled`, `broken`,
 /// `excluded`, pending, empty and unrecognized codes prove
 /// nothing about the package statuses they carry. Every
 /// settle judge reads this one vocabulary.
 pub fn repository_is_settled_evidence(code: &str) -> bool {
-    matches!(code, "published" | "unpublished")
+    matches!(
+        code,
+        "published" | "unpublished" | "building" | "publishing"
+    )
 }
 
 /// Whether one build cell is settled evidence: not dirty, the
@@ -432,9 +442,12 @@ pub fn repository_is_settled_evidence(code: &str) -> bool {
 /// cells, pending package codes (geectl's waiting set:
 /// blocked, scheduled, scheduling, dispatching, building,
 /// signing, finished), `locked`, `unknown`, any unrecognized
-/// package code, and a repository that is not published or
-/// unpublished are unsettled: equality of two unsettled cells
-/// is no evidence, never a 1:1 match.
+/// package code, and a repository outside the settled
+/// allowlist are unsettled: equality of two unsettled cells
+/// is no evidence, never a 1:1 match. A `building` or
+/// `publishing` repository is settled: that code is aggregate
+/// activity from other packages, and a non-dirty terminal
+/// package status is final for this package.
 pub fn cell_is_settled_evidence(repository_code: &str, package_code: &str, dirty: bool) -> bool {
     !dirty
         && repository_is_settled_evidence(repository_code)
@@ -502,7 +515,7 @@ pub fn is_off(code: &str) -> bool {
 /// vocabulary is distinct from settled evidence
 /// ([`repository_is_settled_evidence`]): a repository that is
 /// neither skipped/off nor settled (unknown, locked,
-/// publishing, pending, unrecognized) defers the devel and
+/// pending, unrecognized) defers the devel and
 /// maintenance judges Pending and reads unknown in review; it
 /// does not vanish.
 pub fn repository_carries_no_evidence(code: &str) -> bool {
@@ -1119,20 +1132,28 @@ mod tests {
             );
         }
         // Dirty unsettles even a settled package code. The
-        // repository side is an allowlist: only published and
-        // unpublished prove the repository state is known and
-        // final for build-status purposes; every other
-        // repository code unsettles, whatever package code it
-        // carries.
+        // repository side is an allowlist: published,
+        // unpublished, building and publishing prove the
+        // repository state is known for build-status purposes
+        // (building/publishing are aggregate activity from
+        // other packages; a non-dirty terminal package status
+        // is final for this package); every other repository
+        // code unsettles, whatever package code it carries.
         assert!(!cell_is_settled_evidence("published", "succeeded", true));
+        // Dirty unsettles a building/publishing repository too:
+        // the dirty flag, not the aggregate code, is the stale
+        // marker.
+        assert!(!cell_is_settled_evidence("building", "succeeded", true));
+        assert!(!cell_is_settled_evidence("publishing", "failed", true));
         assert!(cell_is_settled_evidence("unpublished", "succeeded", false));
+        assert!(cell_is_settled_evidence("building", "unresolvable", false));
+        assert!(cell_is_settled_evidence("publishing", "succeeded", false));
         for repository_code in [
             "broken",
             "excluded",
-            "building",
             "dispatching",
+            "scheduling",
             "scheduled",
-            "publishing",
             "unknown",
             "locked",
             "disabled",

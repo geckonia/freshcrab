@@ -105,12 +105,14 @@ fn base_package(name: &str) -> &str {
 
 /// A results cell is settled evidence for one package when the cell
 /// belongs to the swept project, is not marked dirty, and its
-/// repository state is known and final (published or unpublished,
-/// the shared settled-repository vocabulary). A cell from another
-/// project is not evidence about this project at all, and a cell
-/// in any other repository state — waiting, unknown, locked,
-/// disabled, broken, excluded, unrecognized — carries no settled
-/// build evidence.
+/// repository state is known (published, unpublished, building
+/// or publishing, the shared settled-repository vocabulary).
+/// A cell from another project is not evidence about this
+/// project at all, and a cell in any other repository state —
+/// unknown, locked, dispatching, scheduling, disabled, broken,
+/// excluded, unrecognized — carries no settled build evidence.
+/// A building/publishing repository is aggregate activity from
+/// other packages; the dirty flag is the stale marker.
 fn cell_is_settled(cell: &BuildResult, project: &str) -> bool {
     cell.project == project
         && !cell.dirty
@@ -2122,7 +2124,6 @@ mod tests {
         let project = "devel:languages:python";
         assert!(cell_is_settled(&cell(project, "published", false), project));
         assert!(!cell_is_settled(&cell(project, "published", true), project));
-        assert!(!cell_is_settled(&cell(project, "building", false), project));
         // A scheduling cell still carries the previous build's
         // statuses, so it is not settled evidence either.
         assert!(!cell_is_settled(
@@ -2137,19 +2138,26 @@ mod tests {
         // never settled failure evidence, however clean.
         assert!(!cell_is_settled(&cell(project, "broken", false), project));
         assert!(!cell_is_settled(&cell(project, "excluded", false), project));
-        // Only published and unpublished prove the repository
-        // state is known and final: unknown, locked, disabled,
-        // publishing, empty and unrecognized repository codes
-        // are unsettled, however clean the cell.
+        // Published, unpublished, building and publishing prove
+        // the repository state is known: unknown, locked,
+        // dispatching, disabled, empty and unrecognized
+        // repository codes are unsettled, however clean the
+        // cell. Dirty unsettles a building repository too.
+        assert!(!cell_is_settled(&cell(project, "building", true), project));
         assert!(cell_is_settled(
             &cell(project, "unpublished", false),
+            project
+        ));
+        assert!(cell_is_settled(&cell(project, "building", false), project));
+        assert!(cell_is_settled(
+            &cell(project, "publishing", false),
             project
         ));
         for code in [
             "unknown",
             "locked",
+            "dispatching",
             "disabled",
-            "publishing",
             "frobnicate",
             "",
         ] {
