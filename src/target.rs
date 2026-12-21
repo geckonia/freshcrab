@@ -57,6 +57,15 @@ impl Target {
         matches!(self, Target::Factory)
     }
 
+    /// The Leap release version (`"16.0"`), or `None` for
+    /// Factory.
+    pub fn leap_version(&self) -> Option<&str> {
+        match self {
+            Target::Leap { version } => Some(version),
+            Target::Factory => None,
+        }
+    }
+
     /// True for Leap targets.
     pub fn is_leap(&self) -> bool {
         matches!(self, Target::Leap { .. })

@@ -13,7 +13,19 @@
 //!   stranded and landed gate legs still pass, re-checked live
 //!   before filing: a forward that is DUE now, or a devel already
 //!   at the entry's upstream version, drops the filing instead of
-//!   filing over it. The daily SR cap
+//!   filing over it. The candidate build is also judged by
+//!   parity against the target (previous-version) build before
+//!   filing: a cell broken in both versions moves, a cell the
+//!   candidate broke is a regression that defers the filing for
+//!   determination, and a broken candidate cell with no settled
+//!   previous-version evidence defers it undetermined. A
+//!   maintenance incident is stricter: 100% 1:1 old/new across
+//!   every arch, cell and multibuild flavor of the specified
+//!   repository, exact same settled build status, zero
+//!   regression — the devel subset sampling never applies
+//!   there, on any maintenance arm: a filing with no candidate
+//!   or baseline build matrix to compare defers undetermined
+//!   instead of filing on the gate stamp alone. The daily SR cap
 //!   bounds the run; a filed SR is marked and saved immediately so
 //!   a crash after filing cannot lose the id and file the same change
 //!   twice next cycle.
@@ -54,8 +66,10 @@ use crate::queue::{
     VerdictProof, graduation_releases, now_iso, now_unix, testing_hold_withholds,
 };
 use crate::review_queue::{ReviewQueue, ReviewRecord};
+use crate::scope::{ValidationContext, specified_repository};
 use crate::sources::ForgeKind;
 use crate::version::is_newer;
+use crate::waits::{BuildMatrix, BuildWaitVerdict, judge_build_parity, judge_maintenance};
 use crate::worker::{MAINTENANCE_PROJECT, OcrVerdict};
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::gitea::PrCreateOptions;
@@ -1185,6 +1199,41 @@ fn file_pending_filing(
             };
         }
     }
+    // The parity re-check: the candidate build judged against
+    // the target (previous-version) build, live, before filing.
+    // Regression and undetermined defer the filing hourly for
+    // determination; a build still in flight defers it until
+    // it settles. The filing itself is kept, like a transient
+    // refusal: the baseline may settle, the target may break
+    // the same way (parity), or the branch may be rebuilt.
+    match candidate_parity(gateway, entry, filing) {
+        Ok(None) => {}
+        Ok(Some(reason)) => {
+            let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
+            restore_attempt_on_pre_failure(queue, entry, lock_fresh, dry_run);
+            return FileOutcome::Retryable {
+                reason,
+                validator_refusal_rule: None,
+                reached_post: false,
+            };
+        }
+        Err(err) => {
+            if is_auth_error(&err) {
+                let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
+                return FileOutcome::AuthFailed { forge: "OBS" };
+            }
+            let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
+            restore_attempt_on_pre_failure(queue, entry, lock_fresh, dry_run);
+            return FileOutcome::Retryable {
+                reason: format!(
+                    "cannot judge the candidate build parity for {}: {err}",
+                    entry.package
+                ),
+                validator_refusal_rule: None,
+                reached_post: false,
+            };
+        }
+    }
     // The dispatch: each `file_*` validates first, then records
     // the filing intent and persists it immediately before its
     // POST (see `record_filing_intent`) — a validation failure
@@ -1284,9 +1333,10 @@ fn stamp_proves_tree(
     let Some(package) = filing.source_packages.first() else {
         return Ok(unproved());
     };
-    // The Gitea arm has no OBS branch project: the tree is the
-    // fork's fix branch, read through the gateway like the worker
-    // read it when it stamped the run.
+    // The Gitea arm's tree is the fork's fix branch, read
+    // through the gateway like the worker read it when it
+    // stamped the run; its source project names the candidate
+    // build project, not the gated tree.
     let mut files = match filing.kind.as_str() {
         "maintenance-gitea" => {
             let Some((login, branch)) = filing
@@ -2095,6 +2145,207 @@ fn decide_forward_live(
         acting_login,
     );
     Ok(Some((decision, read.original, read.factory_package)))
+}
+
+/// The pre-filing build judgement for a pending direct
+/// filing: `Ok(Some(reason))` when the filing must defer,
+/// `Ok(None)` when it may file, `Err` when a build matrix
+/// cannot be read (auth stops the run; a candidate read
+/// failure defers through the caller). The filing kind
+/// decides the validation context at the shared layer
+/// ([`ValidationContext::for_filing_kind`]):
+///
+/// * `submit` (devel): parity per cell over the judged
+///   subset, multibuild flavors included. The candidate is
+///   the filing's source project package, the baseline the
+///   target project package of the same name. A baseline read
+///   that fails (auth aside) is no evidence, not a pass: a
+///   broken candidate cell reads undetermined and defers, a
+///   green candidate still files. A candidate with no
+///   in-scope cells reads NoAnswer and files: nothing builds
+///   it in scope (the exact-tree gate stamp already proved
+///   the tree).
+/// * Every maintenance kind, `maintenance-gitea` and unknown
+///   kinds included: 100% 1:1 old/new across every arch, cell
+///   and multibuild flavor of the specified repository, exact
+///   same settled build status, zero regression — no subset
+///   sampling, and equality of unsettled cells is no
+///   evidence. Every source package judges; no source package
+///   at all defers undetermined. The baseline derives from
+///   the filing shape. A target release project names the
+///   specified repository (the project name with `:` folded
+///   to `_`, [`specified_repository`]) and the baseline
+///   project; the candidate is the branch package carrying
+///   the repository suffix in the specified repository, the
+///   baseline the release project's plain package building
+///   in that project's `standard` repository — the two
+///   spellings are one identity at the shared scope layer.
+///   `maintenance-gitea` with no release project compares
+///   against the entry target's Leap project the same way
+///   (candidate in `openSUSE_Leap_16.0`, baseline
+///   `openSUSE:Leap:16.0` in `standard`). A candidate project
+///   carrying only `standard` is not specified-repository
+///   evidence and defers undetermined: the worker route adds
+///   the specified repository to the candidate project (see
+///   `worker/brief.md`), it never reads a branch `standard`
+///   as the release repository.
+///   Any other maintenance filing with no release project
+///   compares every repository against the target project.
+///   The baseline matrix reads first: an auth failure stops
+///   the run, any other baseline read failure defers
+///   undetermined. A filing naming no candidate source
+///   project has no candidate build matrix to compare, and a
+///   `maintenance-gitea` filing whose entry target is not
+///   Leap names no baseline project: both defer undetermined
+///   naming the missing evidence. The exact-tree gate stamp
+///   alone never files a maintenance update.
+fn candidate_parity(
+    gateway: &dyn ObsGateway,
+    entry: &QueueEntry,
+    filing: &PendingFiling,
+) -> Result<Option<String>, GeectlError> {
+    match ValidationContext::for_filing_kind(&filing.kind) {
+        ValidationContext::Devel => {
+            for package in &filing.source_packages {
+                if let Some(reason) = candidate_package_parity(gateway, entry, filing, package)? {
+                    return Ok(Some(reason));
+                }
+            }
+            Ok(None)
+        }
+        ValidationContext::Maintenance => {
+            if filing.source_packages.is_empty() {
+                return Ok(Some(format!(
+                    "candidate build parity defers filing for {}: maintenance 1:1 undetermined: no source package names candidate build evidence; determination required",
+                    entry.package
+                )));
+            }
+            for package in &filing.source_packages {
+                if let Some(reason) = maintenance_package_parity(gateway, entry, filing, package)? {
+                    return Ok(Some(reason));
+                }
+            }
+            Ok(None)
+        }
+    }
+}
+
+/// One source package's devel parity judgement; see
+/// [`candidate_parity`] for the two validation contexts.
+fn candidate_package_parity(
+    gateway: &dyn ObsGateway,
+    entry: &QueueEntry,
+    filing: &PendingFiling,
+    package: &str,
+) -> Result<Option<String>, GeectlError> {
+    let candidate = BuildMatrix::new(
+        filing.source_project.clone(),
+        gateway.build_results(&filing.source_project, package)?,
+    );
+    let baseline = match gateway.build_results(&filing.target_project, package) {
+        Ok(results) => Some(BuildMatrix::new(filing.target_project.clone(), results)),
+        Err(err) if is_auth_error(&err) => return Err(err),
+        Err(_) => None,
+    };
+    let (verdict, reason) = judge_build_parity(
+        &candidate,
+        baseline.as_ref(),
+        package,
+        entry.wait.as_ref(),
+        now_unix(),
+    );
+    Ok(match verdict {
+        BuildWaitVerdict::Green | BuildWaitVerdict::NoAnswer => None,
+        _ => Some(format!(
+            "candidate build parity defers filing for {}: {reason}",
+            entry.package
+        )),
+    })
+}
+
+/// One source package's maintenance 1:1 judgement; see
+/// [`candidate_parity`] for the baseline derivation and the
+/// missing-evidence defers.
+fn maintenance_package_parity(
+    gateway: &dyn ObsGateway,
+    entry: &QueueEntry,
+    filing: &PendingFiling,
+    package: &str,
+) -> Result<Option<String>, GeectlError> {
+    let defer = |reason: String| {
+        Ok(Some(format!(
+            "candidate build parity defers filing for {}: {reason}",
+            entry.package
+        )))
+    };
+    let (repository, baseline_project, baseline_package) = if let Some(release_project) =
+        filing.target_releaseproject.as_deref()
+    {
+        let repository = specified_repository(release_project);
+        let baseline_package = package
+            .strip_suffix(&format!(".{repository}"))
+            .unwrap_or(package)
+            .to_string();
+        (
+            Some(repository),
+            release_project.to_string(),
+            baseline_package,
+        )
+    } else if filing.kind == "maintenance-gitea" {
+        let Some(version) = entry.target.leap_version() else {
+            return defer(format!(
+                "maintenance 1:1 undetermined for {package}: missing baseline build evidence: entry target {} names no Leap baseline project; determination required",
+                entry.target
+            ));
+        };
+        let repository = specified_repository(&entry.target.obs_project());
+        let baseline_package = package
+            .strip_suffix(&format!(".{repository}"))
+            .or_else(|| package.strip_suffix(&format!(".{version}")))
+            .unwrap_or(package)
+            .to_string();
+        (
+            Some(repository),
+            entry.target.obs_project(),
+            baseline_package,
+        )
+    } else {
+        (None, filing.target_project.clone(), package.to_string())
+    };
+    // The baseline reads first: auth stops the run, any other
+    // read failure is undetermined, never a pass.
+    let baseline = match gateway.build_results(&baseline_project, &baseline_package) {
+        Ok(results) => BuildMatrix::new(baseline_project.clone(), results),
+        Err(err) if is_auth_error(&err) => return Err(err),
+        Err(err) => {
+            return defer(format!(
+                "maintenance 1:1 undetermined for {package}: baseline build evidence could not be read ({err}); determination required"
+            ));
+        }
+    };
+    if filing.source_project.is_empty() {
+        return defer(format!(
+            "maintenance 1:1 undetermined for {package}: missing candidate build evidence: the filing names no candidate source project; determination required"
+        ));
+    }
+    let candidate = BuildMatrix::new(
+        filing.source_project.clone(),
+        gateway.build_results(&filing.source_project, package)?,
+    );
+    let (verdict, reason) = judge_maintenance(
+        &candidate,
+        Some(&baseline),
+        package,
+        &baseline_package,
+        repository.as_deref(),
+    );
+    Ok(match verdict {
+        BuildWaitVerdict::Green => None,
+        _ => Some(format!(
+            "candidate build parity defers filing for {}: {reason}",
+            entry.package
+        )),
+    })
 }
 
 /// The stranded/landed re-check for a pending direct filing:
@@ -4331,7 +4582,7 @@ mod tests {
     fn maintenance_gitea_filing(tree: String) -> PendingFiling {
         PendingFiling {
             kind: "maintenance-gitea".to_string(),
-            source_project: String::new(),
+            source_project: "home:scarabeus_iv:branches:openSUSE:Leap:16.0:foo".to_string(),
             source_packages: vec!["foo".to_string()],
             target_project: "pool/foo".to_string(),
             target_releaseproject: None,
@@ -4506,6 +4757,896 @@ mod tests {
         );
         let report = run_submitter(&mut queue, &gateway, &cfg, None, &dry, false).unwrap();
         assert_eq!(report.direct_filed, 1);
+    }
+
+    fn parity_matrix(project: &str, cells: Vec<(&str, &str, &str)>) -> geectl::obs::BuildResults {
+        geectl::obs::BuildResults {
+            state: None,
+            results: cells
+                .into_iter()
+                .map(|(repository, arch, code)| geectl::obs::BuildResult {
+                    project: project.to_string(),
+                    repository: repository.to_string(),
+                    arch: arch.to_string(),
+                    code: "published".to_string(),
+                    state: "published".to_string(),
+                    dirty: false,
+                    details: None,
+                    statuses: vec![geectl::obs::PackageBuildStatus {
+                        package: "foo".to_string(),
+                        code: code.to_string(),
+                        details: None,
+                    }],
+                })
+                .collect(),
+        }
+    }
+
+    fn parity_gateway(
+        candidate: geectl::obs::BuildResults,
+        baseline: geectl::obs::BuildResults,
+    ) -> FakeObsGateway {
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        gateway.build_results_by_key.insert(
+            (
+                "home:alice:branches:devel:languages:python".to_string(),
+                "foo".to_string(),
+            ),
+            Ok(candidate),
+        );
+        gateway.build_results_by_key.insert(
+            ("devel:languages:python".to_string(), "foo".to_string()),
+            Ok(baseline),
+        );
+        gateway
+    }
+
+    #[test]
+    fn candidate_regression_defers_filing_for_determination() {
+        // Candidate Leap unresolvable, previous version built
+        // there: the filing defers hourly instead of filing,
+        // and the pending filing is kept for the retry.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record filing");
+        let gateway = parity_gateway(
+            parity_matrix(
+                "home:alice:branches:devel:languages:python",
+                vec![
+                    ("openSUSE_Tumbleweed", "x86_64", "succeeded"),
+                    ("openSUSE_Leap_16.0", "x86_64", "unresolvable"),
+                ],
+            ),
+            parity_matrix(
+                "devel:languages:python",
+                vec![
+                    ("openSUSE_Factory", "x86_64", "succeeded"),
+                    ("16.0", "x86_64", "succeeded"),
+                ],
+            ),
+        );
+        let report = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
+            .expect("submitter run");
+        assert_eq!(report.direct_filed, 0);
+        assert!(
+            report.outcomes[0].reason.contains("build regression"),
+            "{}",
+            report.outcomes[0].reason
+        );
+        assert!(queue.find("foo").unwrap().pending_filing.is_some());
+    }
+
+    #[test]
+    fn candidate_parity_broken_both_versions_files() {
+        // Leap unresolvable in both versions is parity: the
+        // filing files.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record filing");
+        let gateway = parity_gateway(
+            parity_matrix(
+                "home:alice:branches:devel:languages:python",
+                vec![
+                    ("openSUSE_Tumbleweed", "x86_64", "succeeded"),
+                    ("openSUSE_Leap_16.0", "x86_64", "unresolvable"),
+                ],
+            ),
+            parity_matrix(
+                "devel:languages:python",
+                vec![
+                    ("openSUSE_Factory", "x86_64", "succeeded"),
+                    ("16.0", "x86_64", "unresolvable"),
+                ],
+            ),
+        );
+        let report = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
+            .expect("submitter run");
+        assert_eq!(report.direct_filed, 1);
+    }
+
+    #[test]
+    fn candidate_undetermined_and_pending_defer_filing() {
+        // Broken candidate with no baseline evidence defers
+        // undetermined; a candidate still building defers
+        // until it settles. Neither files.
+        for (candidate_code, baseline_cells, needle) in [
+            (
+                "unresolvable",
+                vec![("openSUSE_Factory", "x86_64", "succeeded")],
+                "parity undetermined",
+            ),
+            (
+                "building",
+                vec![
+                    ("openSUSE_Factory", "x86_64", "succeeded"),
+                    ("16.0", "x86_64", "succeeded"),
+                ],
+                "build in flight",
+            ),
+        ] {
+            let dry = live();
+            let mut queue = test_queue();
+            let tree = add_stamped_entry(&mut queue);
+            queue
+                .record_pending_filing("foo", submit_filing(tree), &dry)
+                .expect("record filing");
+            let gateway = parity_gateway(
+                parity_matrix(
+                    "home:alice:branches:devel:languages:python",
+                    vec![
+                        ("openSUSE_Tumbleweed", "x86_64", "succeeded"),
+                        ("openSUSE_Leap_16.0", "x86_64", candidate_code),
+                    ],
+                ),
+                parity_matrix("devel:languages:python", baseline_cells),
+            );
+            let report = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
+                .expect("submitter run");
+            assert_eq!(report.direct_filed, 0, "{candidate_code}");
+            assert!(
+                report.outcomes[0].reason.contains(needle),
+                "{}",
+                report.outcomes[0].reason
+            );
+            assert!(queue.find("foo").unwrap().pending_filing.is_some());
+        }
+    }
+
+    fn maintenance_build_matrix(
+        project: &str,
+        package: &str,
+        cells: Vec<(&str, &str)>,
+    ) -> geectl::obs::BuildResults {
+        // Production shape: the candidate branch project
+        // carries the specified repository, the release
+        // (update) project builds in `standard`.
+        let repository = if project == "openSUSE:Leap:15.6:Update" {
+            "standard"
+        } else {
+            "openSUSE_Leap_15.6_Update"
+        };
+        geectl::obs::BuildResults {
+            state: None,
+            results: cells
+                .into_iter()
+                .map(|(arch, code)| geectl::obs::BuildResult {
+                    project: project.to_string(),
+                    repository: repository.to_string(),
+                    arch: arch.to_string(),
+                    code: "published".to_string(),
+                    state: "published".to_string(),
+                    dirty: false,
+                    details: None,
+                    statuses: vec![geectl::obs::PackageBuildStatus {
+                        package: package.to_string(),
+                        code: code.to_string(),
+                        details: None,
+                    }],
+                })
+                .collect(),
+        }
+    }
+
+    /// Pin identical 1:1 maintenance build matrices (candidate
+    /// branch package against release-project package, every
+    /// arch succeeded) so a maintenance filing test exercises
+    /// its own leg, not the parity leg.
+    fn pin_maintenance_builds(gateway: &mut FakeObsGateway) {
+        let archs = vec![
+            ("x86_64", "succeeded"),
+            ("aarch64", "succeeded"),
+            ("ppc64le", "succeeded"),
+            ("s390x", "succeeded"),
+        ];
+        gateway.build_results_by_key.insert(
+            (
+                "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
+                "foo.openSUSE_Leap_15.6_Update".to_string(),
+            ),
+            Ok(maintenance_build_matrix(
+                "home:scarabeus_iv:branches:OBS_Maintained:foo",
+                "foo.openSUSE_Leap_15.6_Update",
+                archs.clone(),
+            )),
+        );
+        gateway.build_results_by_key.insert(
+            ("openSUSE:Leap:15.6:Update".to_string(), "foo".to_string()),
+            Ok(maintenance_build_matrix(
+                "openSUSE:Leap:15.6:Update",
+                "foo",
+                archs,
+            )),
+        );
+    }
+
+    /// A stamped entry on the Leap 16.0 target, with the clean
+    /// GO verdict recorded beside it.
+    fn add_stamped_leap_entry(queue: &mut Queue) -> String {
+        let mut entry = stamped_entry();
+        entry.target = Target::Leap {
+            version: "16.0".to_string(),
+        };
+        let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
+        queue
+            .add(entry, DedupChecks::none(), &live())
+            .expect("add entry");
+        record_go_verdict(queue, "foo", &tree, &live());
+        tree
+    }
+
+    fn gitea_build_matrix(
+        project: &str,
+        repository: &str,
+        cells: Vec<(&str, Vec<(&str, &str)>)>,
+    ) -> geectl::obs::BuildResults {
+        geectl::obs::BuildResults {
+            state: None,
+            results: cells
+                .into_iter()
+                .map(|(arch, statuses)| geectl::obs::BuildResult {
+                    project: project.to_string(),
+                    repository: repository.to_string(),
+                    arch: arch.to_string(),
+                    code: "published".to_string(),
+                    state: "published".to_string(),
+                    dirty: false,
+                    details: None,
+                    statuses: statuses
+                        .into_iter()
+                        .map(|(package, code)| geectl::obs::PackageBuildStatus {
+                            package: package.to_string(),
+                            code: code.to_string(),
+                            details: None,
+                        })
+                        .collect(),
+                })
+                .collect(),
+        }
+    }
+
+    /// Pin identical 1:1 Leap 16.0 build matrices for the
+    /// maintenance-gitea leg: candidate branch package against
+    /// the Leap project package, main and flavor succeeded on
+    /// x86_64, aarch64 and ppc64le, in production shape: the
+    /// candidate in the specified repository, the Leap
+    /// release project in `standard`.
+    fn pin_gitea_builds(gateway: &mut FakeObsGateway) {
+        let cells = vec![
+            (
+                "x86_64",
+                vec![("foo", "succeeded"), ("foo:flavor", "succeeded")],
+            ),
+            (
+                "aarch64",
+                vec![("foo", "succeeded"), ("foo:flavor", "succeeded")],
+            ),
+            (
+                "ppc64le",
+                vec![("foo", "succeeded"), ("foo:flavor", "succeeded")],
+            ),
+        ];
+        gateway.build_results_by_key.insert(
+            (
+                "home:scarabeus_iv:branches:openSUSE:Leap:16.0:foo".to_string(),
+                "foo".to_string(),
+            ),
+            Ok(gitea_build_matrix(
+                "home:scarabeus_iv:branches:openSUSE:Leap:16.0:foo",
+                "openSUSE_Leap_16.0",
+                cells.clone(),
+            )),
+        );
+        gateway.build_results_by_key.insert(
+            ("openSUSE:Leap:16.0".to_string(), "foo".to_string()),
+            Ok(gitea_build_matrix("openSUSE:Leap:16.0", "standard", cells)),
+        );
+    }
+
+    #[test]
+    fn maintenance_regression_on_unsampled_arch_defers_filing() {
+        // Maintenance is 100% 1:1: ppc64le breaking blocks the
+        // incident even with x86_64/aarch64 green. Exact 1:1
+        // files.
+        for (ppc_code, filed) in [("unresolvable", 0), ("succeeded", 1)] {
+            let dry = live();
+            let mut queue = test_queue();
+            let tree = add_stamped_entry(&mut queue);
+            queue
+                .record_pending_filing("foo", maintenance_obs_filing(tree), &dry)
+                .expect("record filing");
+            let mut gateway = FakeObsGateway::new();
+            gateway.source_files = Ok(gate_files());
+            gateway.file_maintenance_update = Ok(Some(geectl::pull_request::Submitted {
+                reference: geectl::pull_request::PullRequestRef::Obs(1400002),
+                superseded: Vec::new(),
+                warnings: Vec::new(),
+                validator_findings: Vec::new(),
+                validator_skipped: Vec::new(),
+                provenance: None,
+                freshness: None,
+            }));
+            pin_maintenance_builds(&mut gateway);
+            gateway.build_results_by_key.insert(
+                (
+                    "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
+                    "foo.openSUSE_Leap_15.6_Update".to_string(),
+                ),
+                Ok(maintenance_build_matrix(
+                    "home:scarabeus_iv:branches:OBS_Maintained:foo",
+                    "foo.openSUSE_Leap_15.6_Update",
+                    vec![
+                        ("x86_64", "succeeded"),
+                        ("aarch64", "succeeded"),
+                        ("ppc64le", ppc_code),
+                        ("s390x", "succeeded"),
+                    ],
+                )),
+            );
+            let report = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
+                .expect("submitter run");
+            assert_eq!(
+                report.direct_filed,
+                filed,
+                "{ppc_code}: {:?}",
+                report
+                    .outcomes
+                    .iter()
+                    .map(|o| o.reason.clone())
+                    .collect::<Vec<_>>()
+            );
+            if filed == 0 {
+                assert!(
+                    report.outcomes[0].reason.contains("maintenance regression"),
+                    "{}",
+                    report.outcomes[0].reason
+                );
+                assert!(queue.find("foo").unwrap().pending_filing.is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn maintenance_missing_cell_and_no_baseline_defer_filing() {
+        // A missing candidate arch and a missing baseline both
+        // defer: maintenance never files without exact 1:1.
+        for pin_baseline in [true, false] {
+            let dry = live();
+            let mut queue = test_queue();
+            let tree = add_stamped_entry(&mut queue);
+            queue
+                .record_pending_filing("foo", maintenance_obs_filing(tree), &dry)
+                .expect("record filing");
+            let mut gateway = FakeObsGateway::new();
+            gateway.source_files = Ok(gate_files());
+            pin_maintenance_builds(&mut gateway);
+            if pin_baseline {
+                // Candidate missing s390x.
+                gateway.build_results_by_key.insert(
+                    (
+                        "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
+                        "foo.openSUSE_Leap_15.6_Update".to_string(),
+                    ),
+                    Ok(maintenance_build_matrix(
+                        "home:scarabeus_iv:branches:OBS_Maintained:foo",
+                        "foo.openSUSE_Leap_15.6_Update",
+                        vec![
+                            ("x86_64", "succeeded"),
+                            ("aarch64", "succeeded"),
+                            ("ppc64le", "succeeded"),
+                        ],
+                    )),
+                );
+            } else {
+                gateway
+                    .build_results_by_key
+                    .remove(&("openSUSE:Leap:15.6:Update".to_string(), "foo".to_string()));
+            }
+            let report = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
+                .expect("submitter run");
+            assert_eq!(report.direct_filed, 0, "pin_baseline={pin_baseline}");
+            assert!(queue.find("foo").unwrap().pending_filing.is_some());
+        }
+    }
+
+    #[test]
+    fn maintenance_gitea_without_candidate_source_defers() {
+        // No candidate OBS build matrix exists for the filing:
+        // the baseline is read, then the filing defers naming
+        // the missing candidate evidence. The gate stamp alone
+        // never files a maintenance update.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_leap_entry(&mut queue);
+        let mut filing = maintenance_gitea_filing(tree);
+        filing.source_project = String::new();
+        queue
+            .record_pending_filing("foo", filing, &dry)
+            .expect("record filing");
+        let mut gateway = FakeObsGateway::new();
+        gateway.gitea_branch_files = Ok(gate_files());
+        gateway.file_maintenance_update = Ok(None);
+        pin_gitea_builds(&mut gateway);
+        let report = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
+            .expect("submitter run");
+        assert_eq!(report.direct_filed, 0);
+        assert_eq!(report.direct_planned, 0);
+        assert!(
+            report.outcomes[0]
+                .reason
+                .contains("missing candidate build evidence"),
+            "{}",
+            report.outcomes[0].reason
+        );
+        assert!(
+            gateway
+                .build_results_calls
+                .borrow()
+                .contains(&("openSUSE:Leap:16.0".to_string(), "foo".to_string())),
+            "the baseline matrix is read: {:?}",
+            gateway.build_results_calls.borrow()
+        );
+        assert!(queue.find("foo").unwrap().pending_filing.is_some());
+    }
+
+    #[test]
+    fn maintenance_gitea_without_leap_baseline_defers() {
+        // A maintenance-gitea filing whose entry target is not
+        // Leap names no baseline project to compare against:
+        // defer undetermined, read nothing, never file on the
+        // stamp alone.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", maintenance_gitea_filing(tree), &dry)
+            .expect("record filing");
+        let mut gateway = FakeObsGateway::new();
+        gateway.gitea_branch_files = Ok(gate_files());
+        gateway.file_maintenance_update = Ok(None);
+        pin_gitea_builds(&mut gateway);
+        let report = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
+            .expect("submitter run");
+        assert_eq!(report.direct_filed, 0);
+        assert_eq!(report.direct_planned, 0);
+        assert!(
+            report.outcomes[0]
+                .reason
+                .contains("missing baseline build evidence"),
+            "{}",
+            report.outcomes[0].reason
+        );
+        assert!(gateway.build_results_calls.borrow().is_empty());
+        assert!(queue.find("foo").unwrap().pending_filing.is_some());
+    }
+
+    #[test]
+    fn maintenance_gitea_judged_exact_1to1_files_and_plans() {
+        // Exact 1:1 candidate/baseline matrices, flavor
+        // included: the live run files the pull request, the
+        // dry run plans it.
+        for dry_run in [false, true] {
+            let dry = live();
+            let mut queue = test_queue();
+            let tree = add_stamped_leap_entry(&mut queue);
+            queue
+                .record_pending_filing("foo", maintenance_gitea_filing(tree), &dry)
+                .expect("record filing");
+            let mut gateway = FakeObsGateway::new();
+            gateway.gitea_branch_files = Ok(gate_files());
+            gateway.file_maintenance_update = Ok(Some(geectl::pull_request::Submitted {
+                reference: geectl::pull_request::PullRequestRef::Gitea {
+                    owner: "pool".to_string(),
+                    repo: "foo".to_string(),
+                    number: 7,
+                },
+                superseded: Vec::new(),
+                warnings: Vec::new(),
+                validator_findings: Vec::new(),
+                validator_skipped: Vec::new(),
+                provenance: None,
+                freshness: None,
+            }));
+            pin_gitea_builds(&mut gateway);
+            if dry_run {
+                gateway.file_maintenance_update = Ok(None);
+            }
+            let run_dry = DryRun::new(dry_run);
+            let report = run_submitter(
+                &mut queue,
+                &gateway,
+                &config(Some(10)),
+                None,
+                &run_dry,
+                false,
+            )
+            .expect("submitter run");
+            if dry_run {
+                assert_eq!(report.direct_filed, 0);
+                assert_eq!(report.direct_planned, 1);
+            } else {
+                assert_eq!(report.direct_filed, 1, "{:?}", report.outcomes);
+                assert_eq!(report.direct_planned, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn worker_produced_maintenance_gitea_filing_files_through_submission() {
+        // The worker resolves the candidate build project for
+        // the Gitea route and carries it in the filing, so the
+        // submitter can read the candidate matrix and judge it
+        // 1:1 against the Leap baseline instead of deferring
+        // forever on missing candidate evidence.
+        struct CompletedExecutor;
+        impl crate::worker::UpdateExecutor for CompletedExecutor {
+            fn execute(
+                &self,
+                _plan: &crate::worker::UpdatePlan,
+                _gateway: &dyn ObsGateway,
+                _dry_run: &DryRun,
+                _report: &mut dyn FnMut(&str, crate::queue::HandoffProgress) -> Result<(), String>,
+                _handoff: Option<&HandoffRecord>,
+                _handoff_decision: Option<&crate::queue::HandoffDecision>,
+            ) -> Result<crate::worker::Execution, String> {
+                Ok(crate::worker::Execution::Completed(
+                    crate::worker::CompletedSteps::all(),
+                    OcrVerdict::go(
+                        "abc123".to_string(),
+                        "ocr-run-1".to_string(),
+                        Some("ocr-model".to_string()),
+                        "2026-12-09T17:30:00Z".to_string(),
+                    )
+                    .expect("grader names the OCR run"),
+                ))
+            }
+        }
+        let dry = live();
+        let mut queue = test_queue();
+        let mut entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Leap {
+                version: "16.0".to_string(),
+            },
+            crate::queue::UpdateKind::Security,
+        );
+        entry.cves = vec!["CVE-2026-12345".to_string()];
+        queue
+            .add(entry.clone(), DedupChecks::none(), &dry)
+            .expect("queue add");
+        let mut gateway = crate::test_support::gateway_for_leap_16_foo();
+        let spec = "Name:           foo\nVersion:        1.9\nRelease:        0\nSummary:        Foo test package\nLicense:        MIT\nSource0:        foo-1.9.tar.gz\n\n%description\nFoo test package.\n\n%changelog\n".to_string();
+        let branch_changes = "-------------------------------------------------------------------\nSun Dec  6 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>\n\n- Backport the upstream fix (Release bump, no version change).\n  * Fix CVE-2026-12345.\n\n-------------------------------------------------------------------\nTue Dec  1 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>\n\n- Update to 1.9.\n".to_string();
+        let target_changes = "-------------------------------------------------------------------\nTue Dec  1 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>\n\n- Update to 1.9.\n".to_string();
+        for (owner, branch, changes) in [
+            ("scarabeus_iv", "foo-leap-16.0", branch_changes.clone()),
+            ("pool", "slfo-1.2", target_changes),
+        ] {
+            gateway.gitea_file_by_key.insert(
+                (
+                    owner.to_string(),
+                    "foo".to_string(),
+                    branch.to_string(),
+                    "foo.spec".to_string(),
+                ),
+                spec.clone(),
+            );
+            gateway.gitea_file_by_key.insert(
+                (
+                    owner.to_string(),
+                    "foo".to_string(),
+                    branch.to_string(),
+                    "foo.changes".to_string(),
+                ),
+                changes,
+            );
+        }
+        gateway.gitea_branch_files = Ok(BTreeMap::from([
+            ("foo.spec".to_string(), crate::worker::gitea_blob_sha(&spec)),
+            (
+                "foo.changes".to_string(),
+                crate::worker::gitea_blob_sha(&branch_changes),
+            ),
+        ]));
+        let executor = CompletedExecutor;
+        let worker = crate::worker::Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        let filing = match worker.run(&entry, &mut queue) {
+            crate::worker::WorkerOutcome::ReadyToFile { plan, filing, .. } => {
+                assert_eq!(
+                    plan.branch_project.as_deref(),
+                    Some("home:scarabeus_iv:branches:foo-2.0")
+                );
+                *filing
+            }
+            other => panic!("expected ReadyToFile, got {other:?}"),
+        };
+        assert_eq!(filing.kind, "maintenance-gitea");
+        assert_eq!(
+            filing.source_project, "home:scarabeus_iv:branches:foo-2.0",
+            "the filing carries the candidate build project"
+        );
+        let tree = filing.tree.clone();
+        queue
+            .record_pending_filing("foo", filing, &dry)
+            .expect("record filing");
+        record_go_verdict(&mut queue, "foo", &tree, &dry);
+        let cells = vec![
+            (
+                "x86_64",
+                vec![("foo", "succeeded"), ("foo:flavor", "succeeded")],
+            ),
+            (
+                "aarch64",
+                vec![("foo", "succeeded"), ("foo:flavor", "succeeded")],
+            ),
+            (
+                "ppc64le",
+                vec![("foo", "succeeded"), ("foo:flavor", "succeeded")],
+            ),
+        ];
+        gateway.build_results_by_key.insert(
+            (
+                "home:scarabeus_iv:branches:foo-2.0".to_string(),
+                "foo".to_string(),
+            ),
+            Ok(gitea_build_matrix(
+                "home:scarabeus_iv:branches:foo-2.0",
+                "openSUSE_Leap_16.0",
+                cells.clone(),
+            )),
+        );
+        gateway.build_results_by_key.insert(
+            ("openSUSE:Leap:16.0".to_string(), "foo".to_string()),
+            Ok(gitea_build_matrix("openSUSE:Leap:16.0", "standard", cells)),
+        );
+        gateway.file_maintenance_update = Ok(Some(geectl::pull_request::Submitted {
+            reference: geectl::pull_request::PullRequestRef::Gitea {
+                owner: "pool".to_string(),
+                repo: "foo".to_string(),
+                number: 7,
+            },
+            superseded: Vec::new(),
+            warnings: Vec::new(),
+            validator_findings: Vec::new(),
+            validator_skipped: Vec::new(),
+            provenance: None,
+            freshness: None,
+        }));
+        let report = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
+            .expect("submitter run");
+        assert_eq!(report.direct_filed, 1, "{:?}", report.outcomes);
+        assert!(
+            gateway.build_results_calls.borrow().contains(&(
+                "home:scarabeus_iv:branches:foo-2.0".to_string(),
+                "foo".to_string()
+            )),
+            "candidate matrix read from the carried project: {:?}",
+            gateway.build_results_calls.borrow()
+        );
+    }
+
+    #[test]
+    fn maintenance_gitea_flavor_and_arch_regression_defers() {
+        // A flavor regression and an unsampled-arch regression
+        // both defer the pull request: maintenance is 100% 1:1
+        // on the Gitea arm too.
+        for (arch, package) in [("aarch64", "foo:flavor"), ("ppc64le", "foo")] {
+            let dry = live();
+            let mut queue = test_queue();
+            let tree = add_stamped_leap_entry(&mut queue);
+            queue
+                .record_pending_filing("foo", maintenance_gitea_filing(tree), &dry)
+                .expect("record filing");
+            let mut gateway = FakeObsGateway::new();
+            gateway.gitea_branch_files = Ok(gate_files());
+            gateway.file_maintenance_update = Ok(None);
+            pin_gitea_builds(&mut gateway);
+            let mut cells = vec![
+                (
+                    "x86_64",
+                    vec![("foo", "succeeded"), ("foo:flavor", "succeeded")],
+                ),
+                (
+                    "aarch64",
+                    vec![("foo", "succeeded"), ("foo:flavor", "succeeded")],
+                ),
+                (
+                    "ppc64le",
+                    vec![("foo", "succeeded"), ("foo:flavor", "succeeded")],
+                ),
+            ];
+            for (cell_arch, statuses) in &mut cells {
+                if *cell_arch == arch {
+                    for (status_package, code) in statuses.iter_mut() {
+                        if *status_package == package {
+                            *code = "failed";
+                        }
+                    }
+                }
+            }
+            gateway.build_results_by_key.insert(
+                (
+                    "home:scarabeus_iv:branches:openSUSE:Leap:16.0:foo".to_string(),
+                    "foo".to_string(),
+                ),
+                Ok(gitea_build_matrix(
+                    "home:scarabeus_iv:branches:openSUSE:Leap:16.0:foo",
+                    "openSUSE_Leap_16.0",
+                    cells,
+                )),
+            );
+            let report = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
+                .expect("submitter run");
+            assert_eq!(report.direct_filed, 0, "{arch} {package}");
+            assert_eq!(report.direct_planned, 0, "{arch} {package}");
+            assert!(
+                report.outcomes[0].reason.contains("maintenance regression"),
+                "{arch} {package}: {}",
+                report.outcomes[0].reason
+            );
+            assert!(queue.find("foo").unwrap().pending_filing.is_some());
+        }
+    }
+
+    #[test]
+    fn maintenance_baseline_and_candidate_read_failures() {
+        // Baseline auth stops the run; a baseline read failure
+        // defers undetermined; a candidate read failure defers;
+        // candidate auth stops the run. None files.
+        for (leg, kind, stops) in [
+            ("baseline", ErrorKind::AuthFailed, true),
+            ("baseline", ErrorKind::InternalError, false),
+            ("candidate", ErrorKind::InternalError, false),
+            ("candidate", ErrorKind::AuthFailed, true),
+        ] {
+            // Each leg is its own cycle: drain the auth circuit
+            // breaker a stopping leg notes.
+            let _ = crate::error::take_auth_rejection();
+            let dry = live();
+            let mut queue = test_queue();
+            let tree = add_stamped_leap_entry(&mut queue);
+            queue
+                .record_pending_filing("foo", maintenance_gitea_filing(tree), &dry)
+                .expect("record filing");
+            let mut gateway = FakeObsGateway::new();
+            gateway.gitea_branch_files = Ok(gate_files());
+            gateway.file_maintenance_update = Ok(None);
+            pin_gitea_builds(&mut gateway);
+            let key = if leg == "baseline" {
+                ("openSUSE:Leap:16.0".to_string(), "foo".to_string())
+            } else {
+                (
+                    "home:scarabeus_iv:branches:openSUSE:Leap:16.0:foo".to_string(),
+                    "foo".to_string(),
+                )
+            };
+            gateway
+                .build_results_by_key
+                .insert(key, Err(GeectlError::new(kind, "read failed")));
+            let result = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false);
+            if stops {
+                let err = result.expect_err("an auth failure must fail the run");
+                assert_eq!(err.kind(), ErrorKind::AuthFailed, "{leg}");
+            } else {
+                let report = result.expect("submitter run");
+                assert_eq!(report.direct_filed, 0, "{leg}");
+                assert_eq!(report.direct_planned, 0, "{leg}");
+                assert!(
+                    queue.find("foo").unwrap().pending_filing.is_some(),
+                    "{leg} filing kept"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn maintenance_second_source_package_regression_defers() {
+        // Every source package judges 1:1: the second package
+        // regressing on an unsampled arch defers the incident
+        // even with the first package exact.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        let mut filing = maintenance_obs_filing(tree);
+        filing
+            .source_packages
+            .push("bar.openSUSE_Leap_15.6_Update".to_string());
+        queue
+            .record_pending_filing("foo", filing, &dry)
+            .expect("record filing");
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.file_maintenance_update = Ok(None);
+        pin_maintenance_builds(&mut gateway);
+        gateway.build_results_by_key.insert(
+            (
+                "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
+                "bar.openSUSE_Leap_15.6_Update".to_string(),
+            ),
+            Ok(maintenance_build_matrix(
+                "home:scarabeus_iv:branches:OBS_Maintained:foo",
+                "bar.openSUSE_Leap_15.6_Update",
+                vec![
+                    ("x86_64", "succeeded"),
+                    ("aarch64", "succeeded"),
+                    ("ppc64le", "unresolvable"),
+                    ("s390x", "succeeded"),
+                ],
+            )),
+        );
+        gateway.build_results_by_key.insert(
+            ("openSUSE:Leap:15.6:Update".to_string(), "bar".to_string()),
+            Ok(maintenance_build_matrix(
+                "openSUSE:Leap:15.6:Update",
+                "bar",
+                vec![
+                    ("x86_64", "succeeded"),
+                    ("aarch64", "succeeded"),
+                    ("ppc64le", "succeeded"),
+                    ("s390x", "succeeded"),
+                ],
+            )),
+        );
+        let report = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
+            .expect("submitter run");
+        assert_eq!(report.direct_filed, 0);
+        assert!(
+            report.outcomes[0].reason.contains("maintenance regression"),
+            "{}",
+            report.outcomes[0].reason
+        );
+        assert!(queue.find("foo").unwrap().pending_filing.is_some());
+    }
+
+    #[test]
+    fn maintenance_empty_source_packages_defers_undetermined() {
+        // No source package names no candidate matrix to judge:
+        // the maintenance context defers undetermined. The
+        // devel context keeps its NoAnswer shape.
+        let entry = stamped_entry();
+        let gateway = FakeObsGateway::new();
+        let mut filing = maintenance_obs_filing("tree".to_string());
+        filing.source_packages.clear();
+        let reason = candidate_parity(&gateway, &entry, &filing)
+            .expect("parity judgement")
+            .expect("maintenance defers");
+        assert!(reason.contains("undetermined"), "{reason}");
+        let mut filing = submit_filing("tree".to_string());
+        filing.source_packages.clear();
+        assert_eq!(
+            candidate_parity(&gateway, &entry, &filing).expect("parity judgement"),
+            None
+        );
     }
 
     #[test]
@@ -8083,6 +9224,7 @@ mod tests {
         let mut gateway = FakeObsGateway::new();
         gateway.source_files = Ok(gate_files());
         gateway.file_maintenance_update = Ok(None);
+        pin_maintenance_builds(&mut gateway);
         std::fs::remove_dir_all(&dir).expect("remove temp dir");
         let outcome = file_pending_filing(&mut queue, &gateway, &entry, &filing, None, &dry);
         let FileOutcome::Retryable {
@@ -8112,7 +9254,7 @@ mod tests {
         let dry = live();
         let (dir, path) = temp_queue_dir("intent-unspend-maintenance-gitea");
         let mut queue = Queue::open(&path).expect("open queue in temp dir");
-        let tree = add_stamped_entry(&mut queue);
+        let tree = add_stamped_leap_entry(&mut queue);
         queue
             .record_pending_filing("foo", maintenance_gitea_filing(tree), &dry)
             .expect("record filing");
@@ -8123,6 +9265,7 @@ mod tests {
         gateway.source_files = Ok(gate_files());
         gateway.gitea_branch_files = Ok(gate_files());
         gateway.file_maintenance_update = Ok(None);
+        pin_gitea_builds(&mut gateway);
         std::fs::remove_dir_all(&dir).expect("remove temp dir");
         let outcome = file_pending_filing(&mut queue, &gateway, &entry, &filing, None, &dry);
         let FileOutcome::Retryable {
@@ -10652,6 +11795,7 @@ mod tests {
             .expect("record filing");
         let mut gateway = FakeObsGateway::new();
         gateway.source_files = Ok(gate_files());
+        pin_maintenance_builds(&mut gateway);
         gateway.file_maintenance_update = Err(GeectlError::new(
             ErrorKind::AlreadyExists,
             "an open maintenance_incident request already targets openSUSE:Maintenance for foo.openSUSE_Leap_15.6_Update (1399001); not filing a duplicate",
@@ -10693,6 +11837,7 @@ mod tests {
             .expect("record filing");
         let mut gateway = FakeObsGateway::new();
         gateway.source_files = Ok(gate_files());
+        pin_maintenance_builds(&mut gateway);
         gateway.file_maintenance_update = Err(GeectlError::new(
             ErrorKind::AlreadyExists,
             "quota exceeded for openSUSE:Maintenance",
@@ -10718,12 +11863,13 @@ mod tests {
         // drop the filing and escalate, as on the OBS arm.
         let dry = live();
         let mut queue = test_queue();
-        let tree = add_stamped_entry(&mut queue);
+        let tree = add_stamped_leap_entry(&mut queue);
         queue
             .record_pending_filing("foo", maintenance_gitea_filing(tree), &dry)
             .expect("record filing");
         let mut gateway = FakeObsGateway::new();
         gateway.gitea_branch_files = Ok(gate_files());
+        pin_gitea_builds(&mut gateway);
         gateway.file_maintenance_update = Err(GeectlError::new(
             ErrorKind::AlreadyExists,
             "https://src.opensuse.org/api/v1/repos/pool/foo/pulls returned 409: a pull request already exists for scarabeus_iv:foo-leap-16.0",
@@ -10757,6 +11903,7 @@ mod tests {
             .expect("record filing");
         let mut gateway = FakeObsGateway::new();
         gateway.source_files = Ok(gate_files());
+        pin_maintenance_builds(&mut gateway);
         gateway.file_maintenance_update =
             Err(GeectlError::new(ErrorKind::NetworkError, "transport error"));
         let report = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
@@ -10819,13 +11966,14 @@ mod tests {
         // Stale.
         let live_dry = live();
         let mut queue = test_queue();
-        let tree = add_stamped_entry(&mut queue);
+        let tree = add_stamped_leap_entry(&mut queue);
         queue
             .record_pending_filing("foo", maintenance_gitea_filing(tree), &live_dry)
             .expect("record filing");
         let mut gateway = FakeObsGateway::new();
         gateway.gitea_branch_files = Ok(gate_files());
         gateway.file_maintenance_update = Ok(None);
+        pin_gitea_builds(&mut gateway);
         let dry = DryRun::new(true);
         let report = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
             .expect("submitter run");
@@ -10847,7 +11995,7 @@ mod tests {
         // filing is never attempted.
         let dry = live();
         let mut queue = test_queue();
-        let tree = add_stamped_entry(&mut queue);
+        let tree = add_stamped_leap_entry(&mut queue);
         queue
             .record_pending_filing("foo", maintenance_gitea_filing(tree), &dry)
             .expect("record filing");
@@ -10861,6 +12009,7 @@ mod tests {
         let mut gateway = FakeObsGateway::new();
         gateway.gitea_branch_files = Ok(gate_files());
         gateway.source_files = Ok(gate_files());
+        pin_gitea_builds(&mut gateway);
         gateway.file_maintenance_update =
             Err(GeectlError::new(ErrorKind::AuthFailed, "unauthorized"));
         gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
@@ -10898,6 +12047,7 @@ mod tests {
             .expect("record filing");
         let mut gateway = FakeObsGateway::new();
         gateway.source_files = Ok(gate_files());
+        pin_maintenance_builds(&mut gateway);
         gateway.file_maintenance_update = Err(GeectlError::new(
             ErrorKind::InvalidInput,
             "maintenance incident payload failed validation: unknown field",
@@ -10937,6 +12087,7 @@ mod tests {
         record_go_verdict(&mut queue, "bar", &bar_tree, &dry);
         let mut gateway = FakeObsGateway::new();
         gateway.source_files = Ok(gate_files());
+        pin_maintenance_builds(&mut gateway);
         gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
         gateway.file_maintenance_update = Err(GeectlError::new(
             ErrorKind::AlreadyExists,

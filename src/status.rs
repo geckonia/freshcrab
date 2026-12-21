@@ -1496,9 +1496,9 @@ fn held_gate_verdict(entry: &QueueEntry, filing: &PendingFiling) -> &'static str
 /// project name would forge rows in the operator view.
 fn held_row(entry: &QueueEntry, filing: &PendingFiling) -> String {
     let tree = filing.tree.get(..12).unwrap_or(&filing.tree);
-    // The branch project names the branch for OBS filings; a
-    // Gitea filing has no branch project, so the fork head label
-    // names the branch instead. A filing with neither renders the
+    // The branch project names the branch; a filing recorded
+    // without one falls back to the fork head label. A filing
+    // with neither renders the
     // branch as unknown, never as an empty field.
     let branch = if filing.source_project.is_empty() {
         filing.gitea_head.as_deref().unwrap_or("—")

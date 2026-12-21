@@ -17,9 +17,10 @@ use geectl::gitea::{
 };
 use geectl::maintainership::Maintainership;
 use geectl::obs::{
-    ChangeDevelPayload, DeletePayload, FiledRequest, HistoryEntry, MaintainedInstance,
-    MaintenanceBranchOptions, MaintenanceBranchResult, NamedRole, ObsClient, Owner, Request,
-    RequestSearch, RevisionSpec, SrFiling, SrPayload,
+    AddRepositoryOutcome, BuildResults, ChangeDevelPayload, DeletePayload, FiledRequest,
+    HistoryEntry, MaintainedInstance, MaintenanceBranchOptions, MaintenanceBranchResult, NamedRole,
+    ObsClient, Owner, Repository, Request, RequestSearch, ResultsQuery, RevisionSpec, SrFiling,
+    SrPayload,
 };
 use geectl::pull_request::{MaintenanceTarget, PullRequestClient, Submitted};
 use std::collections::BTreeMap;
@@ -326,6 +327,15 @@ pub trait ObsGateway {
         package: &str,
         devel: Option<(&str, &str)>,
     ) -> Result<Option<(String, String)>, GeectlError>;
+    /// The build-results matrix for one package in one
+    /// project, multibuild flavors included. The submitter
+    /// judges the candidate branch package against the
+    /// previous version before filing: parity over the judged
+    /// subset for a devel update, 100% 1:1 across every arch,
+    /// cell and flavor of the specified repository for a
+    /// maintenance incident. A failed read is an error: the
+    /// caller fails closed instead of filing unjudged.
+    fn build_results(&self, project: &str, package: &str) -> Result<BuildResults, GeectlError>;
     fn devel_version(&self, package: &str) -> Result<Option<String>, GeectlError>;
     fn has_open_sr(&self, package: &str) -> Result<bool, GeectlError>;
     /// The owner entries geectl's `owners` reads for a package
@@ -542,6 +552,27 @@ pub trait ObsGateway {
         options: &GiteaMaintenanceBranchOptions,
         dry_run: &DryRun,
     ) -> Result<Option<GiteaMaintenanceBranchResult>, GeectlError>;
+    /// The repositories of one project: names, architectures
+    /// and rebuild paths (geectl's `list_repositories`). The
+    /// maintenance worker route reads the release project's
+    /// `standard` architectures and verifies the candidate
+    /// branch project carries the specified repository
+    /// building against it. A failed read is an error: an
+    /// unread repository set proves nothing.
+    fn list_repositories(&self, project: &str) -> Result<Vec<Repository>, GeectlError>;
+    /// Add one repository to a project (geectl's
+    /// `add_repository`, publishing left enabled). The
+    /// maintenance worker route adds the specified repository
+    /// to the candidate branch project when the branch step
+    /// created none — the Gitea maintenance branch copies no
+    /// repositories. Dry-run records the plan and adds
+    /// nothing.
+    fn add_repository(
+        &self,
+        project: &str,
+        repository: &Repository,
+        dry_run: &DryRun,
+    ) -> Result<AddRepositoryOutcome, GeectlError>;
     /// File `payload` as a change-devel request: move the devel
     /// project of a package. Returns the new request id in live mode,
     /// None in dry-run. The admin operation has no
@@ -1359,6 +1390,19 @@ impl ObsGateway for GeectlObsGateway<'_> {
         })
     }
 
+    fn build_results(&self, project: &str, package: &str) -> Result<BuildResults, GeectlError> {
+        crate::error::guarded_geectl(|| {
+            self.obs.results(
+                project,
+                &ResultsQuery {
+                    package: Some(package.to_string()),
+                    multibuild: true,
+                    ..ResultsQuery::default()
+                },
+            )
+        })
+    }
+
     fn devel_version(&self, package: &str) -> Result<Option<String>, GeectlError> {
         crate::error::guarded_geectl(|| self.obs.devel_version(package))
     }
@@ -1710,6 +1754,26 @@ impl ObsGateway for GeectlObsGateway<'_> {
             let result = gitea.maintenance_branch(self.obs, package, release, options, &geectl_dry);
             dry_run.merge_plan(&geectl_dry.plan());
             result
+        })
+    }
+
+    fn list_repositories(&self, project: &str) -> Result<Vec<Repository>, GeectlError> {
+        crate::error::guarded_geectl(|| self.obs.list_repositories(project))
+    }
+
+    fn add_repository(
+        &self,
+        project: &str,
+        repository: &Repository,
+        dry_run: &DryRun,
+    ) -> Result<AddRepositoryOutcome, GeectlError> {
+        crate::error::guarded_geectl(|| {
+            let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
+            let outcome = self
+                .obs
+                .add_repository(project, repository, false, &geectl_dry);
+            dry_run.merge_plan(&geectl_dry.plan());
+            outcome
         })
     }
 

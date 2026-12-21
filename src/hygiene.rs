@@ -104,15 +104,17 @@ fn base_package(name: &str) -> &str {
 }
 
 /// A results cell is settled evidence for one package when the cell
-/// belongs to the swept project, is not marked dirty, and its state
-/// is not a waiting state. A cell from another project is not
-/// evidence about this project at all, and a broken or excluded
-/// repository cell is OBS-side state carrying no build evidence.
+/// belongs to the swept project, is not marked dirty, and its
+/// repository state is known and final (published or unpublished,
+/// the shared settled-repository vocabulary). A cell from another
+/// project is not evidence about this project at all, and a cell
+/// in any other repository state — waiting, unknown, locked,
+/// disabled, broken, excluded, unrecognized — carries no settled
+/// build evidence.
 fn cell_is_settled(cell: &BuildResult, project: &str) -> bool {
     cell.project == project
         && !cell.dirty
-        && !geectl::obs::is_pending_code(&cell.code)
-        && !crate::scope::repository_carries_no_evidence(&cell.code)
+        && crate::scope::repository_is_settled_evidence(&cell.code)
 }
 
 /// One build-matrix entry: the architecture, whether the cell
@@ -615,8 +617,10 @@ fn sweep_long_broken_with_meta(
     // broken/excluded repository cells (OBS-side state, no build
     // evidence either way — skipping, not unsettled, so a healthy
     // cell in the same repository still judges alone, while a
-    // repository with only such cells stays unproven). Multibuild
-    // flavors travel as `pkg:flavor` and belong to `pkg`; the full
+    // repository with only such cells stays unproven). Cells in
+    // any other unsettled repository state stay in the matrix as
+    // unsettled entries and veto settled failure evidence.
+    // Multibuild flavors travel as `pkg:flavor` and belong to `pkg`; the full
     // flavor name stays on the status for the history lookup.
     let mut by_repo_package: BuildMatrix = HashMap::new();
     for cell in &results.results {
@@ -2133,6 +2137,27 @@ mod tests {
         // never settled failure evidence, however clean.
         assert!(!cell_is_settled(&cell(project, "broken", false), project));
         assert!(!cell_is_settled(&cell(project, "excluded", false), project));
+        // Only published and unpublished prove the repository
+        // state is known and final: unknown, locked, disabled,
+        // publishing, empty and unrecognized repository codes
+        // are unsettled, however clean the cell.
+        assert!(cell_is_settled(
+            &cell(project, "unpublished", false),
+            project
+        ));
+        for code in [
+            "unknown",
+            "locked",
+            "disabled",
+            "publishing",
+            "frobnicate",
+            "",
+        ] {
+            assert!(
+                !cell_is_settled(&cell(project, code, false), project),
+                "{code:?}"
+            );
+        }
     }
 
     #[test]

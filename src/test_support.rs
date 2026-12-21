@@ -2232,6 +2232,32 @@ pub struct FakeObsGateway {
     /// the changed mapping last.
     pub devel_project_staged:
         std::cell::RefCell<std::collections::VecDeque<Option<(String, String)>>>,
+    /// Build-results matrices by (project, package) for the
+    /// pre-filing parity leg. Default: an empty matrix for
+    /// every pair (no in-scope cells, nothing to judge), so an
+    /// unpinned devel filing reads NoAnswer and files as
+    /// before, while an unpinned maintenance filing defers
+    /// undetermined: maintenance never files without the 1:1
+    /// evidence. A test that needs a regression, parity or
+    /// undetermined leg pins the candidate and baseline
+    /// matrices here.
+    pub build_results_by_key:
+        BTreeMap<(String, String), Result<geectl::obs::BuildResults, GeectlError>>,
+    /// (project, package) pairs `build_results` was called
+    /// for, in call order.
+    pub build_results_calls: std::cell::RefCell<Vec<(String, String)>>,
+    /// Repositories by project for `list_repositories` /
+    /// `add_repository`: the maintenance candidate-repository
+    /// route reads and mutates this map, so a test pins the
+    /// release project's `standard` and the candidate's
+    /// specified repository here. Default: no repositories
+    /// anywhere — a candidate with none fails the route's
+    /// verification closed, like production.
+    pub repositories_by_project:
+        std::cell::RefCell<BTreeMap<String, Result<Vec<geectl::obs::Repository>, GeectlError>>>,
+    /// (project, repository) pairs `add_repository` was called
+    /// with, in call order.
+    pub add_repository_calls: std::cell::RefCell<Vec<(String, geectl::obs::Repository)>>,
     pub devel_version: Result<Option<String>, GeectlError>,
     /// The canned resolve_changelog_target_server answer: the
     /// server-side changelog target, or the canned error. The
@@ -2354,7 +2380,7 @@ pub struct FakeObsGateway {
     /// (package, release) pairs `maintenance_branch_gitea` was called
     /// for, in call order (test pin: the executor Gitea branch step
     /// must request the branch for the plan package on the plan release — a wrong-codestream bug must fail the test).
-    pub maintenance_branch_gitea_calls: std::cell::RefCell<Vec<(String, String)>>,
+    pub maintenance_branch_gitea_calls: std::cell::RefCell<Vec<(String, String, Option<String>)>>,
     /// (package, release) pairs `maintenance_pool` was called for, in
     /// call order (test pin: the pool resolution must be requested
     /// for the plan package on the plan release).
@@ -2421,6 +2447,10 @@ impl FakeObsGateway {
             devel_project_by_key: BTreeMap::new(),
             devel_project_calls: Default::default(),
             devel_project_staged: std::cell::RefCell::new(std::collections::VecDeque::new()),
+            build_results_by_key: BTreeMap::new(),
+            build_results_calls: Default::default(),
+            repositories_by_project: Default::default(),
+            add_repository_calls: Default::default(),
             devel_version: Ok(None),
             resolve_changelog_target_server: Ok(None),
             resolve_changelog_target_server_calls: std::cell::RefCell::new(Vec::new()),
@@ -2559,8 +2589,9 @@ impl FakeObsGateway {
         self.maintenance_branch_calls.borrow().clone()
     }
 
-    /// (package, release) pairs `maintenance_branch_gitea` was called for, in call order.
-    pub fn maintenance_branch_gitea_calls(&self) -> Vec<(String, String)> {
+    /// (package, release, target project) triples
+    /// `maintenance_branch_gitea` was called for, in call order.
+    pub fn maintenance_branch_gitea_calls(&self) -> Vec<(String, String, Option<String>)> {
         self.maintenance_branch_gitea_calls.borrow().clone()
     }
 
@@ -2759,6 +2790,60 @@ impl ObsGateway for FakeObsGateway {
         self.resolve_changelog_target_server.clone()
     }
 
+    fn build_results(
+        &self,
+        project: &str,
+        package: &str,
+    ) -> Result<geectl::obs::BuildResults, GeectlError> {
+        self.build_results_calls
+            .borrow_mut()
+            .push((project.to_string(), package.to_string()));
+        match self
+            .build_results_by_key
+            .get(&(project.to_string(), package.to_string()))
+        {
+            Some(canned) => canned.clone(),
+            None => Ok(geectl::obs::BuildResults {
+                state: None,
+                results: Vec::new(),
+            }),
+        }
+    }
+    fn list_repositories(
+        &self,
+        project: &str,
+    ) -> Result<Vec<geectl::obs::Repository>, GeectlError> {
+        match self.repositories_by_project.borrow().get(project) {
+            Some(canned) => canned.clone(),
+            None => Ok(Vec::new()),
+        }
+    }
+    fn add_repository(
+        &self,
+        project: &str,
+        repository: &geectl::obs::Repository,
+        dry_run: &DryRun,
+    ) -> Result<geectl::obs::AddRepositoryOutcome, GeectlError> {
+        self.add_repository_calls
+            .borrow_mut()
+            .push((project.to_string(), repository.clone()));
+        if !dry_run.live() {
+            return Ok(geectl::obs::AddRepositoryOutcome::Unchanged);
+        }
+        let mut by_project = self.repositories_by_project.borrow_mut();
+        let entry = by_project
+            .entry(project.to_string())
+            .or_insert_with(|| Ok(Vec::new()));
+        let repositories = entry.as_mut().map_err(|e| e.clone())?;
+        if repositories.iter().any(|r| r.name == repository.name) {
+            return Err(GeectlError::new(
+                ErrorKind::AlreadyExists,
+                format!("repository {:?} already exists", repository.name),
+            ));
+        }
+        repositories.push(repository.clone());
+        Ok(geectl::obs::AddRepositoryOutcome::Added)
+    }
     fn devel_version(&self, _package: &str) -> Result<Option<String>, GeectlError> {
         self.devel_version.clone()
     }
@@ -3063,12 +3148,14 @@ impl ObsGateway for FakeObsGateway {
         &self,
         package: &str,
         release: &str,
-        _options: &GiteaMaintenanceBranchOptions,
+        options: &GiteaMaintenanceBranchOptions,
         _dry_run: &DryRun,
     ) -> Result<Option<GiteaMaintenanceBranchResult>, GeectlError> {
-        self.maintenance_branch_gitea_calls
-            .borrow_mut()
-            .push((package.to_string(), release.to_string()));
+        self.maintenance_branch_gitea_calls.borrow_mut().push((
+            package.to_string(),
+            release.to_string(),
+            options.target_project.clone(),
+        ));
         self.maintenance_branch_gitea.clone()
     }
 
@@ -4138,12 +4225,55 @@ pub(crate) fn leap_15_5_instance() -> MaintainedInstance {
     }
 }
 
+/// One project repository definition for the canned Leap
+/// gateways: name, architectures, rebuild paths.
+#[cfg(test)]
+pub(crate) fn repository(
+    name: &str,
+    arch: &[&str],
+    paths: &[(&str, &str)],
+) -> geectl::obs::Repository {
+    geectl::obs::Repository {
+        name: name.to_string(),
+        arch: arch.iter().map(|a| a.to_string()).collect(),
+        paths: paths
+            .iter()
+            .map(|(project, repository)| (project.to_string(), repository.to_string()))
+            .collect(),
+        rebuild: None,
+        block: None,
+        linkedbuild: None,
+        downloads: Vec::new(),
+        release_targets: Vec::new(),
+        hostsystem: Vec::new(),
+    }
+}
+
 /// A canned gateway for a Leap 16.0 `foo`: the pool resolution
 /// and Gitea login the Gitea arm reads, and no OBS instances
 /// (a git-maintained release has none).
 #[cfg(test)]
 pub(crate) fn gateway_for_leap_16_foo() -> FakeObsGateway {
     let mut gateway = FakeObsGateway::new();
+    // Production repository shape: the Leap release project
+    // builds in `standard`; the candidate branch project
+    // carries the specified repository against it.
+    gateway.repositories_by_project.borrow_mut().insert(
+        "openSUSE:Leap:16.0".to_string(),
+        Ok(vec![repository(
+            "standard",
+            &["x86_64", "aarch64", "ppc64le"],
+            &[("openSUSE:Leap:16.0", "standard")],
+        )]),
+    );
+    gateway.repositories_by_project.borrow_mut().insert(
+        "home:scarabeus_iv:branches:foo-2.0".to_string(),
+        Ok(vec![repository(
+            "openSUSE_Leap_16.0",
+            &["x86_64", "aarch64", "ppc64le"],
+            &[("openSUSE:Leap:16.0", "standard")],
+        )]),
+    );
     gateway.maintenance_pool = Ok(PoolResolution {
         owner: "pool".to_string(),
         repo: "foo".to_string(),
@@ -4160,6 +4290,25 @@ pub(crate) fn gateway_for_leap_16_foo() -> FakeObsGateway {
 #[cfg(test)]
 pub(crate) fn gateway_for_leap_foo() -> FakeObsGateway {
     let mut gateway = FakeObsGateway::new();
+    // Production repository shape: the update project builds
+    // in `standard`; the maintenance branch project carries
+    // the specified repository against it.
+    gateway.repositories_by_project.borrow_mut().insert(
+        "openSUSE:Leap:15.6:Update".to_string(),
+        Ok(vec![repository(
+            "standard",
+            &["x86_64", "aarch64", "ppc64le", "s390x"],
+            &[("openSUSE:Leap:15.6:Update", "standard")],
+        )]),
+    );
+    gateway.repositories_by_project.borrow_mut().insert(
+        "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
+        Ok(vec![repository(
+            "openSUSE_Leap_15.6_Update",
+            &["x86_64", "aarch64", "ppc64le", "s390x"],
+            &[("openSUSE:Leap:15.6:Update", "standard")],
+        )]),
+    );
     gateway.maintained_instances = Ok(vec![leap_15_6_instance(), leap_15_5_instance()]);
     // The server-side target for the fixture: the branch
     // package's link origin is the maintained source.

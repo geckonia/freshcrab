@@ -66,13 +66,15 @@ use crate::queue::{
     HandoffDecision, HandoffKind, HandoffProgress, HandoffRecord, OCR_REVIEW_STEP, PendingFiling,
     Queue, QueueEntry, SpawnRecord, UpdateKind, now_unix,
 };
+use crate::scope::specified_repository;
 use crate::target::{MaintenanceRoute, Target};
 use crate::version::is_newer;
 use geectl::changelog::{ExpectedRefs, PackageSnapshot, ValidateOptions};
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::gitea::{GiteaMaintenanceBranchOptions, PrCreateOptions};
 use geectl::obs::{
-    CveId, MaintainedInstance, MaintenanceBranchOptions, MaintenanceIncidentPayload, SrPayload,
+    CveId, MaintainedInstance, MaintenanceBranchOptions, MaintenanceIncidentPayload, Repository,
+    SrPayload,
 };
 use geectl::pull_request::MaintenanceTarget;
 use serde::{Deserialize, Serialize};
@@ -117,7 +119,11 @@ pub struct UpdatePlan {
     /// The per-submission branch subproject the branch lives in
     /// (`home:{login}:branches:<package>-<upstream version>` — one
     /// subproject per submission, holding only that one package; see
-    /// `resolve_branch_project`). None when it could not be resolved
+    /// `resolve_branch_project`). For a git-maintained Leap plan
+    /// this is the candidate build project: the executor lands
+    /// the scmsync package there and the filing carries it as
+    /// its source project, so the submitter reads the candidate
+    /// build matrix from it. None when it could not be resolved
     /// (no `home_project` in config and no acting login): the plan is
     /// still built and logged, but no SR payload can be built from it
     /// — an unresolved branch project is an error (see
@@ -1496,9 +1502,20 @@ pub trait UpdateExecutor {
     /// a Leap plan does not have — or, for a git-maintained Leap
     /// release, with the gateway's `maintenance_branch_gitea`, which
     /// forks the pool repo and sets up the OBS package behind it.
-    /// Land it in `plan.branch_project`:
-    /// pass `MaintenanceBranchOptions::with_target_project` for it,
-    /// or verify `MaintenanceBranchResult.target_project` equals it.
+    /// Land it in `plan.branch_project` either way: pass
+    /// `MaintenanceBranchOptions::with_target_project` (OBS arm)
+    /// or `GiteaMaintenanceBranchOptions.target_project` (Gitea
+    /// arm) for it, or verify the result's `target_project`
+    /// equals it. The Gitea arm's branch project is the
+    /// candidate build project the submitter judges, so landing
+    /// the package anywhere else leaves the filing without
+    /// candidate build evidence. The branch step also ensures
+    /// the candidate project carries the specified repository
+    /// for the release ([`ensure_specified_repository`]): the
+    /// Gitea maintenance branch copies no repositories, so
+    /// without this step the candidate builds nowhere and the
+    /// submitter's 1:1 judge has no candidate cells; a branch
+    /// `standard` repository is not that evidence.
     /// The gateway is passed in so the branch step goes through the
     /// gateway seam (`ObsGateway`), never through geectl's clients
     /// directly.
@@ -1518,6 +1535,159 @@ pub trait UpdateExecutor {
     /// container is already gone, failures are logged by the
     /// implementor and never propagated.
     fn stop_spawn(&self, _spawn: &SpawnRecord) {}
+}
+
+/// The release project a maintenance target's baseline builds
+/// in: the update project on the OBS arm, the Leap project
+/// itself on the Gitea arm, `None` for a target with no
+/// maintenance route. The candidate's specified repository
+/// derives from it ([`specified_repository`]) and builds
+/// against its `standard` repository.
+fn maintenance_release_project(target: &Target) -> Option<String> {
+    match target.maintenance_route() {
+        MaintenanceRoute::Obs { update_project } => Some(update_project),
+        MaintenanceRoute::Gitea => Some(target.obs_project()),
+        MaintenanceRoute::NotMaintained => None,
+    }
+}
+
+/// The specified-repository definition the candidate branch
+/// project must carry for `release_project`: named
+/// [`specified_repository`], building against the release
+/// project's `standard` repository, for exactly that
+/// repository's architectures. The architectures are read
+/// from the release project, never assumed: a release project
+/// with no `standard` repository, or one with no
+/// architectures, is no baseline to build a candidate
+/// against and fails closed.
+fn specified_repository_definition(
+    gateway: &dyn ObsGateway,
+    release_project: &str,
+) -> Result<Repository, GeectlError> {
+    let repositories = gateway.list_repositories(release_project)?;
+    let standard = repositories
+        .iter()
+        .find(|repository| repository.name == "standard")
+        .ok_or_else(|| {
+            GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "release project {release_project} carries no standard repository: no baseline architectures to build the candidate against; determination required"
+                ),
+            )
+        })?;
+    if standard.arch.is_empty() {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "release project {release_project} standard repository carries no architectures: no baseline cells to compare 1:1; determination required"
+            ),
+        ));
+    }
+    Ok(Repository {
+        name: specified_repository(release_project),
+        arch: standard.arch.clone(),
+        paths: vec![(release_project.to_string(), "standard".to_string())],
+        rebuild: None,
+        block: None,
+        linkedbuild: None,
+        downloads: Vec::new(),
+        release_targets: Vec::new(),
+        hostsystem: Vec::new(),
+    })
+}
+
+/// Whether `actual` is the specified-repository definition
+/// `expected`: the same rebuild path and the same
+/// architecture set (order is not identity). Any other
+/// definition builds against something else, or for other
+/// architectures than the baseline, and is not 1:1 evidence.
+fn repository_definition_matches(actual: &Repository, expected: &Repository) -> bool {
+    fn arch_set(repository: &Repository) -> std::collections::BTreeSet<&str> {
+        repository.arch.iter().map(String::as_str).collect()
+    }
+    actual.paths == expected.paths && arch_set(actual) == arch_set(expected)
+}
+
+/// Verify the candidate branch project carries the specified
+/// repository for `release_project` with the exact path and architectures
+/// ([`specified_repository_definition`]). Missing, or present
+/// with another definition, fails closed naming the gap: a
+/// candidate carrying only `standard` (or nothing — the Gitea
+/// maintenance branch copies no repositories) has no
+/// specified-repository build evidence, and the submitter's
+/// 1:1 judge would defer it undetermined on every retry.
+fn verify_specified_repository(
+    gateway: &dyn ObsGateway,
+    candidate_project: &str,
+    release_project: &str,
+) -> Result<(), GeectlError> {
+    let expected = specified_repository_definition(gateway, release_project)?;
+    let repositories = gateway.list_repositories(candidate_project)?;
+    let Some(actual) = repositories
+        .iter()
+        .find(|repository| repository.name == expected.name)
+    else {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "candidate project {candidate_project} carries no {} repository building against {release_project}/standard: the worker route must add it (geectl remote repo-add) before filing; a standard repository there is not specified-repository evidence; determination required",
+                expected.name
+            ),
+        ));
+    };
+    if !repository_definition_matches(actual, &expected) {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "candidate project {candidate_project} repository {} has paths {:?} and architectures {:?}, not {release_project}/standard for {:?}: it does not build against the baseline; determination required",
+                expected.name, actual.paths, actual.arch, expected.arch
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Ensure the candidate branch project carries the specified
+/// repository for `release_project`: verify the exact
+/// definition when present, add it through the gateway
+/// (geectl's typed `add_repository`) when absent, then verify
+/// what landed. A same-named repository with another
+/// definition fails closed, never overwritten. In dry-run
+/// the step is planned and nothing is read or added: the
+/// branch project itself may not exist yet.
+fn ensure_specified_repository(
+    gateway: &dyn ObsGateway,
+    candidate_project: &str,
+    release_project: &str,
+    dry_run: &DryRun,
+) -> Result<(), GeectlError> {
+    if !dry_run.live() {
+        dry_run.note(&format!(
+            "would ensure repository {} in {candidate_project} building against {release_project}/standard with the release standard architectures",
+            specified_repository(release_project)
+        ));
+        return Ok(());
+    }
+    let expected = specified_repository_definition(gateway, release_project)?;
+    let repositories = gateway.list_repositories(candidate_project)?;
+    if let Some(actual) = repositories
+        .iter()
+        .find(|repository| repository.name == expected.name)
+    {
+        if repository_definition_matches(actual, &expected) {
+            return Ok(());
+        }
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "candidate project {candidate_project} repository {} has paths {:?} and architectures {:?}, not {release_project}/standard for {:?}: refusing to overwrite it; determination required",
+                expected.name, actual.paths, actual.arch, expected.arch
+            ),
+        ));
+    }
+    gateway.add_repository(candidate_project, &expected, dry_run)?;
+    verify_specified_repository(gateway, candidate_project, release_project)
 }
 
 /// The shipped executor: in dry-run it logs the would-do
@@ -1611,12 +1781,29 @@ impl UpdateExecutor for DryRunExecutor {
                     // instead of escalating a dry-run that has
                     // nothing to execute. Any other branch failure
                     // propagates like the OBS arm's.
+                    let options = GiteaMaintenanceBranchOptions {
+                        target_project: plan.branch_project.clone(),
+                        ..GiteaMaintenanceBranchOptions::default()
+                    };
                     match gateway.maintenance_branch_gitea(
                         &plan.package,
                         &plan.target.to_string(),
-                        &GiteaMaintenanceBranchOptions::default(),
+                        &options,
                         dry_run,
                     ) {
+                        Ok(Some(result))
+                            if plan
+                                .branch_project
+                                .as_deref()
+                                .is_some_and(|branch| result.target_project != branch) =>
+                        {
+                            return Err(format!(
+                                "maintenance branch for {} landed in {}, not the plan's branch project {}",
+                                plan.package,
+                                result.target_project,
+                                plan.branch_project.as_deref().unwrap_or_default()
+                            ));
+                        }
                         Ok(_) => {}
                         Err(e) if is_missing_gitea_arm(&e) => {
                             dry_run.note(&format!(
@@ -1635,6 +1822,21 @@ impl UpdateExecutor for DryRunExecutor {
                         "{} is not a maintained Leap release: no maintenance branch can be requested for it",
                         plan.target
                     ));
+                }
+                // The candidate project must carry the
+                // specified repository for the release, building
+                // against the release project's `standard` with
+                // its architectures: the OBS maintenance branch
+                // creates it server-side, the Gitea branch
+                // copies no repositories at all. Verify, and
+                // add it when absent; a same-named repository
+                // with another definition fails closed.
+                if let (Some(branch_project), Some(release_project)) = (
+                    plan.branch_project.as_deref(),
+                    maintenance_release_project(&plan.target),
+                ) {
+                    ensure_specified_repository(gateway, branch_project, &release_project, dry_run)
+                        .map_err(|e| e.to_string())?;
                 }
                 report("branch", branch_progress())?;
                 dry_run.note(&format!(
@@ -2343,8 +2545,7 @@ impl<'a> Worker<'a> {
                 (Some(update_project), instances)
             }
             // No known update project: the Gitea arm, which reads
-            // the pool, not the OBS listing — no network round-trip
-            // spent here.
+            // the pool, not the OBS listing.
             MaintenanceRoute::Gitea => (None, Vec::new()),
             MaintenanceRoute::NotMaintained => {
                 return Err(WorkerOutcome::NotMaintained {
@@ -2376,7 +2577,28 @@ impl<'a> Worker<'a> {
             }
             None => None,
         };
-        let branch_project = instance.map(|i| i.target_project.clone());
+        // The candidate build project: the OBS arm's matched
+        // instance names it; the Gitea arm resolves the
+        // per-submission branch subproject the executor lands
+        // the scmsync package in, so the filing carries it and
+        // the submitter can read the candidate matrix. A failed
+        // resolution escalates like the Factory path's.
+        let branch_project = match instance {
+            Some(instance) => Some(instance.target_project.clone()),
+            None => match self.resolve_branch_project(gateway, entry, &entry.package) {
+                Ok(project) => project,
+                Err(e) => {
+                    return Err(self.escalate_failure(
+                        entry,
+                        &e,
+                        &format!("branch project resolution failed for {}", entry.package),
+                        AuthForge::Obs,
+                        "branch-project",
+                        None,
+                    ));
+                }
+            },
+        };
         // 3. Build the plan (validates the CVE changelog rule for
         // security entries). A Leap plan has no devel project.
         let plan = match self.build_plan(entry, None, None, branch_project.clone()) {
@@ -2587,6 +2809,72 @@ impl<'a> Worker<'a> {
         verdict: OcrVerdict,
         completion: Option<&CompletionFile>,
     ) -> WorkerOutcome {
+        // A Gitea filing without a candidate build project can
+        // never acquire candidate build evidence: escalate
+        // instead of handing the submitter a filing it defers
+        // on every retry.
+        if matches!(target, MaintenanceTarget::Gitea { .. }) && plan.branch_project.is_none() {
+            return self.escalate(
+                entry,
+                "branch-project",
+                format!(
+                    "no candidate build project resolved for {} on {}: no home project or acting login names one",
+                    entry.package, entry.target
+                ),
+                None,
+            );
+        }
+        // The candidate project must carry the specified
+        // repository for the release with the exact path and architectures:
+        // the submitter judges its cells 1:1 against the
+        // release project's `standard`, and a candidate with
+        // no such repository (the Gitea branch copies none) or
+        // only a `standard` repository defers undetermined on
+        // every retry. Verify before recording the gate, so a
+        // completion that skipped the repository step
+        // escalates naming the gap instead of handing the
+        // submitter a filing it can never judge.
+        {
+            let candidate_project = plan
+                .branch_project
+                .clone()
+                .or_else(|| instance.map(|instance| instance.target_project.clone()));
+            let release_project = maintenance_release_project(&plan.target);
+            match (candidate_project, release_project) {
+                (Some(candidate_project), Some(release_project)) => {
+                    let gateway = match self.gateway_for(entry) {
+                        Ok(gateway) => gateway,
+                        Err(outcome) => return outcome,
+                    };
+                    if let Err(e) =
+                        verify_specified_repository(gateway, &candidate_project, &release_project)
+                    {
+                        return self.escalate_failure(
+                            entry,
+                            &e,
+                            &format!(
+                                "specified-repository verification failed for {}",
+                                plan.package
+                            ),
+                            AuthForge::Obs,
+                            "branch-repository",
+                            plan.branch_project.as_deref(),
+                        );
+                    }
+                }
+                _ => {
+                    return self.escalate(
+                        entry,
+                        "branch-repository",
+                        format!(
+                            "no candidate or release project names the specified repository for {} on {}",
+                            entry.package, entry.target
+                        ),
+                        plan.branch_project.as_deref(),
+                    );
+                }
+            }
+        }
         // Record the gate run for the completed plan first: the
         // pool gate below reads the stamp, and the filing carries
         // its tree. The changelog target comes from the server for
@@ -3018,8 +3306,10 @@ impl<'a> Worker<'a> {
     /// `ObsClient::maintenance_branch` before executing the steps
     /// (see `UpdateExecutor`); for the Gitea arm the executor forks
     /// the pool repo with the gateway's `maintenance_branch_gitea`
-    /// and the fix branch is created by the live executor's apply
-    /// step under the conventional name before filing.
+    /// into the plan's branch project — the candidate build
+    /// project the filing carries — and the fix branch is
+    /// created by the live executor's apply step under the
+    /// conventional name before filing.
     fn run_maintenance(&self, entry: &QueueEntry, queue: &mut Queue) -> WorkerOutcome {
         let MaintenancePlan {
             instance,
@@ -3284,7 +3574,9 @@ impl<'a> Worker<'a> {
         let gateway = self.gateway.for_instance(&plan.instance)?;
         // The branch source: an OBS branch project for the Factory
         // and OBS-maintenance arms; the fork's fix branch for the
-        // Gitea arm, which has no OBS branch to read. The tree and
+        // Gitea arm, whose tree lives in the fork (its OBS
+        // candidate build project carries build evidence, not
+        // the gated tree). The tree and
         // the changelog snapshot both come from that source. The
         // tree listing and the changelog snapshot both address the
         // branch package: for the OBS maintenance arm that is the
@@ -4306,7 +4598,10 @@ fn filing_for_maintenance_obs(
 
 /// Build the pending Gitea maintenance filing for a completed Leap
 /// plan: the pool target the submitter recreates the pull request
-/// in, bound to the gate stamp's tree.
+/// in, bound to the gate stamp's tree. The source project is
+/// the plan's candidate build project, where the executor
+/// landed the scmsync package: the submitter reads the
+/// candidate build matrix from it.
 fn filing_for_maintenance_gitea(
     plan: &UpdatePlan,
     owner: &str,
@@ -7600,6 +7895,115 @@ mod tests {
     }
 
     #[test]
+    fn ensure_specified_repository_adds_missing_and_verifies() {
+        // Production Gitea shape: the maintenance branch
+        // created the candidate project with no repositories.
+        // The route adds the specified repository building
+        // against the release project's `standard`, for exactly
+        // its architectures, and verifies what landed.
+        let gateway = gateway_for_leap_16_foo();
+        gateway
+            .repositories_by_project
+            .borrow_mut()
+            .insert("home:alice:branches:foo-2.0".to_string(), Ok(Vec::new()));
+        ensure_specified_repository(
+            &gateway,
+            "home:alice:branches:foo-2.0",
+            "openSUSE:Leap:16.0",
+            &DryRun::new(false),
+        )
+        .expect("ensure adds the specified repository");
+        let calls = gateway.add_repository_calls.borrow();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "home:alice:branches:foo-2.0");
+        assert_eq!(calls[0].1.name, "openSUSE_Leap_16.0");
+        assert_eq!(
+            calls[0].1.paths,
+            vec![("openSUSE:Leap:16.0".to_string(), "standard".to_string())]
+        );
+        assert_eq!(calls[0].1.arch, vec!["x86_64", "aarch64", "ppc64le"]);
+        drop(calls);
+        // Already exact: verify passes, nothing re-added.
+        ensure_specified_repository(
+            &gateway,
+            "home:alice:branches:foo-2.0",
+            "openSUSE:Leap:16.0",
+            &DryRun::new(false),
+        )
+        .expect("ensure verifies the exact repository");
+        assert_eq!(gateway.add_repository_calls.borrow().len(), 1);
+        // Dry-run plans the step and reads/adds nothing.
+        let dry = DryRun::new(true);
+        ensure_specified_repository(
+            &gateway,
+            "home:alice:branches:foo-2.0",
+            "openSUSE:Leap:16.0",
+            &dry,
+        )
+        .expect("dry-run ensure plans");
+        assert!(
+            dry.plan()
+                .iter()
+                .any(|line| line.contains("openSUSE_Leap_16.0")),
+            "{:?}",
+            dry.plan()
+        );
+        assert_eq!(gateway.add_repository_calls.borrow().len(), 1);
+    }
+
+    #[test]
+    fn specified_repository_verification_fails_closed() {
+        // A candidate carrying only `standard`, a same-named
+        // repository building against something else, and a
+        // release project with no `standard` all fail closed
+        // naming the gap; nothing is overwritten.
+        let gateway = gateway_for_leap_16_foo();
+        gateway.repositories_by_project.borrow_mut().insert(
+            "home:alice:branches:foo-2.0".to_string(),
+            Ok(vec![crate::test_support::repository(
+                "standard",
+                &["x86_64"],
+                &[("openSUSE:Leap:16.0", "standard")],
+            )]),
+        );
+        let err = verify_specified_repository(
+            &gateway,
+            "home:alice:branches:foo-2.0",
+            "openSUSE:Leap:16.0",
+        )
+        .expect_err("standard-only candidate is not evidence");
+        assert!(err.to_string().contains("openSUSE_Leap_16.0"), "{err}");
+        gateway.repositories_by_project.borrow_mut().insert(
+            "home:alice:branches:foo-2.0".to_string(),
+            Ok(vec![crate::test_support::repository(
+                "openSUSE_Leap_16.0",
+                &["x86_64"],
+                &[("openSUSE:Factory", "standard")],
+            )]),
+        );
+        let err = ensure_specified_repository(
+            &gateway,
+            "home:alice:branches:foo-2.0",
+            "openSUSE:Leap:16.0",
+            &DryRun::new(false),
+        )
+        .expect_err("wrong definition is never overwritten");
+        assert!(err.to_string().contains("refusing to overwrite"), "{err}");
+        assert!(gateway.add_repository_calls.borrow().is_empty());
+        gateway
+            .repositories_by_project
+            .borrow_mut()
+            .insert("openSUSE:Leap:16.0".to_string(), Ok(Vec::new()));
+        let err = verify_specified_repository(
+            &gateway,
+            "home:alice:branches:foo-2.0",
+            "openSUSE:Leap:16.0",
+        )
+        .expect_err("no baseline standard fails closed");
+        assert!(err.to_string().contains("no standard repository"), "{err}");
+    }
+
+    #[test]
     fn run_maintenance_gitea_live_ready_to_file() {
         // A completed Leap 16.0 executor in live mode files: the
         // pool base gives the Gitea changelog check its target,
@@ -7668,7 +8072,15 @@ mod tests {
                 ocr_verdict,
             } => {
                 assert_eq!(plan.package, "foo");
+                assert_eq!(
+                    plan.branch_project.as_deref(),
+                    Some("home:scarabeus_iv:branches:foo-2.0")
+                );
                 assert_eq!(filing.kind, "maintenance-gitea");
+                assert_eq!(
+                    filing.source_project, "home:scarabeus_iv:branches:foo-2.0",
+                    "the filing carries the candidate build project"
+                );
                 assert_eq!(
                     filing.tree,
                     QueueEntry::gate_tree_key(&listing),
@@ -7720,7 +8132,11 @@ mod tests {
         }
         assert_eq!(
             gateway.maintenance_branch_gitea_calls(),
-            vec![("foo".to_string(), "leap-16.0".to_string())]
+            vec![(
+                "foo".to_string(),
+                "leap-16.0".to_string(),
+                Some("home:scarabeus_iv:branches:foo-2.0".to_string())
+            )]
         );
         assert_eq!(
             gateway.maintenance_pool_calls(),
@@ -7911,6 +8327,42 @@ mod tests {
     }
 
     #[test]
+    fn run_maintenance_gitea_without_candidate_project_escalates_live() {
+        // No home project and no acting login: no candidate
+        // build project resolves, so a completed live run
+        // escalates instead of handing over a filing with an
+        // empty source project the submitter would defer on
+        // every retry.
+        struct CompletedExecutor;
+        impl UpdateExecutor for CompletedExecutor {
+            fn execute(
+                &self,
+                _plan: &UpdatePlan,
+                _gateway: &dyn ObsGateway,
+                _dry_run: &DryRun,
+                _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
+                _handoff: Option<&HandoffRecord>,
+                _handoff_decision: Option<&HandoffDecision>,
+            ) -> Result<Execution, String> {
+                Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
+            }
+        }
+        let dry = DryRun::new(false);
+        let gateway = gateway_for_leap_16_foo();
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, "", &dry);
+        match worker.run(&leap_16_entry("foo"), &mut test_queue()) {
+            WorkerOutcome::Escalated { reason, .. } => {
+                assert!(
+                    reason.contains("no candidate build project resolved for foo"),
+                    "escalation names the missing candidate project: {reason}"
+                );
+            }
+            other => panic!("expected Escalated, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn run_maintenance_gitea_incomplete_tree_escalates_without_filing() {
         // The worker caller boundary for an incomplete tree:
         // geectl's complete tree read refuses a partial listing,
@@ -8020,7 +8472,11 @@ mod tests {
         // Gitea reads fail closed), so this pins the real path.
         assert_eq!(
             gateway.maintenance_branch_gitea_calls(),
-            vec![("foo".to_string(), "leap-16.0".to_string())]
+            vec![(
+                "foo".to_string(),
+                "leap-16.0".to_string(),
+                Some("home:scarabeus_iv:branches:foo-2.0".to_string())
+            )]
         );
     }
 
