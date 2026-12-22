@@ -370,7 +370,7 @@ mod tests {
         impl HttpClient for Flaky {
             fn get(&self, _url: &str) -> Result<String, HttpError> {
                 if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
-                    return Err(HttpError::Other("io: Peer disconnected".to_string()));
+                    return Err(HttpError::Transient("io: Peer disconnected".to_string()));
                 }
                 Ok(
                     r#"{"items": [{"name": "foo", "stable_versions": ["2.0"]}], "total_items": 1}"#

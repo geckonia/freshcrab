@@ -26,6 +26,16 @@
 //! same list, so the second scan reuses the pages the first read.
 //! The request bound for one check is the page cap in total, not
 //! the cap per scan.
+//!
+//! A credential answer settles at sweep scope:
+//! [`CredentialSettle`] is shared by every checker one sweep
+//! builds, keyed per forge/host/token, so a dead (401) or
+//! throttled (429) token is presented once per sweep — never
+//! once per package. A 403 is a permission denial for one
+//! repository, so it settles only that repository: an
+//! unrelated accessible repository sharing the host and
+//! token still confirms. A checker built without a shared
+//! handle settles its own check only.
 
 use crate::http::{HttpClient, HttpError};
 use crate::validate::{is_gitlab_host, is_gitlab_project, is_owner_repo};
@@ -123,6 +133,98 @@ impl TagFilter {
         };
         compare_versions(strip_version_prefix(rest), strip_version_prefix(version))
             == Ordering::Equal
+    }
+}
+
+/// Sweep-scoped credential settle: the first credential
+/// answer for a forge/host/token is recorded and read back
+/// by every later checker in the sweep, so a dead token or
+/// an exhausted quota is presented once per sweep, not once
+/// per package. A 403 records against its repository only
+/// (the last key part): a permission denial says nothing
+/// about unrelated repositories on the same host and token,
+/// while a 401/429 records with no repository and settles
+/// the credential itself. Host and repository key parts
+/// are lowercased: forge paths are case-insensitive, so
+/// `Owner/Foo` and `owner/foo` are one denial. The watcher
+/// builds one handle
+/// per sweep (a rotated token or a reset quota lands next
+/// sweep); a checker built without one gets a private
+/// handle settling its own check only.
+/// No `Debug`: keys carry token values.
+type SettledAnswers =
+    std::collections::HashMap<(&'static str, String, Option<String>, Option<String>), HttpError>;
+
+/// One settle key: host and repository lowercased (forge
+/// paths are case-insensitive), token verbatim.
+fn settle_key(
+    forge: &'static str,
+    host: &str,
+    token: Option<&str>,
+    repository: Option<&str>,
+) -> (&'static str, String, Option<String>, Option<String>) {
+    (
+        forge,
+        host.to_ascii_lowercase(),
+        token.map(str::to_string),
+        repository.map(str::to_ascii_lowercase),
+    )
+}
+
+#[derive(Clone, Default)]
+pub struct CredentialSettle {
+    settled: std::sync::Arc<std::sync::Mutex<SettledAnswers>>,
+}
+
+impl CredentialSettle {
+    pub fn new() -> Self {
+        CredentialSettle::default()
+    }
+
+    /// The settled credential answer for this
+    /// forge/host/token/repository: a credential-wide
+    /// answer (401/429) first, then this repository's own
+    /// permission denial (403).
+    fn get(
+        &self,
+        forge: &'static str,
+        host: &str,
+        token: Option<&str>,
+        repository: &str,
+    ) -> Option<HttpError> {
+        let settled = self
+            .settled
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        settled
+            .get(&settle_key(forge, host, token, None))
+            .or_else(|| settled.get(&settle_key(forge, host, token, Some(repository))))
+            .cloned()
+    }
+
+    /// Record a credential answer; the first one wins. A
+    /// 403 is recorded against `repository` only; a
+    /// 401/429 against the credential itself.
+    fn record(
+        &self,
+        forge: &'static str,
+        host: &str,
+        token: Option<&str>,
+        repository: &str,
+        error: &HttpError,
+    ) {
+        let scope = if error.is_forbidden() {
+            Some(repository)
+        } else if error.is_auth_rejected() || error.is_rate_limited() {
+            None
+        } else {
+            return;
+        };
+        self.settled
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(settle_key(forge, host, token, scope))
+            .or_insert_with(|| error.clone());
     }
 }
 
@@ -299,12 +401,12 @@ pub struct GithubReleasesChecker<'a> {
     token: Option<String>,
     /// Pause before the one transient retry on a page read.
     retry_delay: std::time::Duration,
-    /// The credential answer (401/403/429) that settled this
-    /// checker, when one arrived: it cannot change inside
-    /// one package check, so later candidates and the date
-    /// veto read it back instead of re-presenting the token
-    /// per candidate.
-    credential_error: std::cell::RefCell<Option<HttpError>>,
+    /// Sweep-scoped credential settle (see
+    /// [`CredentialSettle`]): a 401/429 answer is read back
+    /// by later candidates, the date veto, and every later
+    /// package in the sweep instead of re-presenting the
+    /// token; a 403 is read back for this repository only.
+    settle: CredentialSettle,
     /// Pages read so far in this check, in page order: the
     /// date scan reuses the confirmation scan's pages instead
     /// of re-reading the forge.
@@ -318,7 +420,7 @@ impl<'a> GithubReleasesChecker<'a> {
             repo: repo.to_string(),
             token: None,
             retry_delay: crate::http::TRANSIENT_RETRY_DELAY,
-            credential_error: std::cell::RefCell::new(None),
+            settle: CredentialSettle::new(),
             pages: std::cell::RefCell::new(Vec::new()),
         }
     }
@@ -326,6 +428,13 @@ impl<'a> GithubReleasesChecker<'a> {
     /// Present `token` on the releases read (see the field).
     pub fn with_token(mut self, token: Option<String>) -> Self {
         self.token = token;
+        self
+    }
+
+    /// Settle credential answers in the sweep's shared
+    /// handle instead of this check alone.
+    pub fn with_credential_settle(mut self, settle: CredentialSettle) -> Self {
+        self.settle = settle;
         self
     }
 
@@ -368,9 +477,14 @@ impl<'a> GithubReleasesChecker<'a> {
         // A page already read still serves from cache; the
         // settled credential answer only stops new reads.
         if (self.pages.borrow().len() as u32) < page
-            && let Some(error) = self.credential_error.borrow().as_ref()
+            && let Some(error) = self.settle.get(
+                "github",
+                "api.github.com",
+                self.token.as_deref(),
+                &self.repo,
+            )
         {
-            return Err(error.clone());
+            return Err(error);
         }
         while (self.pages.borrow().len() as u32) < page {
             let next = self.pages.borrow().len() as u32 + 1;
@@ -378,20 +492,23 @@ impl<'a> GithubReleasesChecker<'a> {
             // One transient retry: a disconnect confirming a
             // candidate loses it the same way a collector
             // disconnect loses a source.
-            let body = match crate::http::retry_transient_once(self.retry_delay, || {
-                match &self.token {
+            let body =
+                match crate::http::retry_transient_once(self.retry_delay, || match &self.token {
                     Some(token) => self.http.get_bearer(&url, token),
                     None => self.http.get(&url),
-                }
-            }) {
-                Ok(body) => body,
-                Err(error) => {
-                    if error.is_auth_rejected() || error.is_forbidden() || error.is_rate_limited() {
-                        *self.credential_error.borrow_mut() = Some(error.clone());
+                }) {
+                    Ok(body) => body,
+                    Err(error) => {
+                        self.settle.record(
+                            "github",
+                            "api.github.com",
+                            self.token.as_deref(),
+                            &self.repo,
+                            &error,
+                        );
+                        return Err(error);
                     }
-                    return Err(error);
-                }
-            };
+                };
             let releases = parse_github_releases(&body)?;
             self.pages.borrow_mut().push(releases);
         }
@@ -607,17 +724,16 @@ pub struct GitlabTagsChecker<'a> {
     host: String,
     project: String,
     /// The forge token for this host, when configured: sent
-    /// as `PRIVATE-TOKEN`, like the GitLab source poll.
-    /// Absent reads unauthenticated, as before.
+    /// as a bearer token, like the GitLab source poll —
+    /// `PRIVATE-TOKEN` is not interchangeable for OAuth
+    /// access tokens. Absent reads unauthenticated, as
+    /// before.
     token: Option<String>,
     /// Pause before the one transient retry on a page read.
     retry_delay: std::time::Duration,
-    /// The credential answer (401/403/429) that settled this
-    /// checker, when one arrived: it cannot change inside
-    /// one package check, so later candidates and the date
-    /// veto read it back instead of re-presenting the token
-    /// per candidate.
-    credential_error: std::cell::RefCell<Option<HttpError>>,
+    /// Sweep-scoped credential settle (see
+    /// [`CredentialSettle`]), keyed by this host.
+    settle: CredentialSettle,
     /// Pages read so far in this check, in page order: the
     /// date scan reuses the confirmation scan's pages instead
     /// of re-reading the forge.
@@ -632,7 +748,7 @@ impl<'a> GitlabTagsChecker<'a> {
             project: project.to_string(),
             token: None,
             retry_delay: crate::http::TRANSIENT_RETRY_DELAY,
-            credential_error: std::cell::RefCell::new(None),
+            settle: CredentialSettle::new(),
             pages: std::cell::RefCell::new(Vec::new()),
         }
     }
@@ -640,6 +756,13 @@ impl<'a> GitlabTagsChecker<'a> {
     /// Present `token` on the tags read (see the field).
     pub fn with_token(mut self, token: Option<String>) -> Self {
         self.token = token;
+        self
+    }
+
+    /// Settle credential answers in the sweep's shared
+    /// handle instead of this check alone.
+    pub fn with_credential_settle(mut self, settle: CredentialSettle) -> Self {
+        self.settle = settle;
         self
     }
 
@@ -682,27 +805,32 @@ impl<'a> GitlabTagsChecker<'a> {
         // A page already read still serves from cache; the
         // settled credential answer only stops new reads.
         if (self.pages.borrow().len() as u32) < page
-            && let Some(error) = self.credential_error.borrow().as_ref()
+            && let Some(error) =
+                self.settle
+                    .get("gitlab", &self.host, self.token.as_deref(), &self.project)
         {
-            return Err(error.clone());
+            return Err(error);
         }
         while (self.pages.borrow().len() as u32) < page {
             let next = self.pages.borrow().len() as u32 + 1;
             let url = self.tags_url(next)?;
-            let body = match crate::http::retry_transient_once(self.retry_delay, || {
-                match &self.token {
-                    Some(token) => self.http.get_header(&url, "PRIVATE-TOKEN", token),
+            let body =
+                match crate::http::retry_transient_once(self.retry_delay, || match &self.token {
+                    Some(token) => self.http.get_bearer(&url, token),
                     None => self.http.get(&url),
-                }
-            }) {
-                Ok(body) => body,
-                Err(error) => {
-                    if error.is_auth_rejected() || error.is_forbidden() || error.is_rate_limited() {
-                        *self.credential_error.borrow_mut() = Some(error.clone());
+                }) {
+                    Ok(body) => body,
+                    Err(error) => {
+                        self.settle.record(
+                            "gitlab",
+                            &self.host,
+                            self.token.as_deref(),
+                            &self.project,
+                            &error,
+                        );
+                        return Err(error);
                     }
-                    return Err(error);
-                }
-            };
+                };
             let tags = parse_gitlab_tags(&body)?;
             self.pages.borrow_mut().push(tags);
         }
@@ -859,16 +987,21 @@ mod tests {
     #[test]
     fn gitlab_confirm_presents_the_token_when_one_is_configured() {
         use crate::http::FakeHttpClient;
-        let http = FakeHttpClient::new().with_header(
+        // The poll presents this token as a bearer token;
+        // PRIVATE-TOKEN is not interchangeable for OAuth
+        // access tokens, so confirmation must use the same
+        // bearer presentation or polling can work while
+        // confirmation fails.
+        let http = FakeHttpClient::new().with_bearer(
             "https://gitlab.com/api/v4/projects/group%2Ffoo/repository/tags?per_page=100",
-            "PRIVATE-TOKEN",
             "tok-fixture",
             r#"[{"name": "v2.0", "commit": {"committed_date": "2026-01-01T00:00:00Z"}}]"#,
         );
         let checker = GitlabTagsChecker::new(&http, "gitlab.com", "group/foo")
             .with_token(Some("tok-fixture".to_string()));
         assert!(checker.confirm("foo", "2.0").unwrap());
-        assert_eq!(http.header_gets().len(), 1);
+        assert_eq!(http.bearer_gets().len(), 1);
+        assert!(http.header_gets().is_empty());
         assert!(http.gets().is_empty());
     }
 
@@ -881,7 +1014,7 @@ mod tests {
         impl HttpClient for Flaky {
             fn get(&self, _url: &str) -> Result<String, HttpError> {
                 if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
-                    return Err(HttpError::Other("io: Peer disconnected".to_string()));
+                    return Err(HttpError::Transient("io: Peer disconnected".to_string()));
                 }
                 Ok(r#"[{"tag_name": "v2.0", "draft": false, "prerelease": false}]"#.to_string())
             }
@@ -956,11 +1089,12 @@ mod tests {
                 .unwrap_err()
                 .is_auth_rejected()
         );
-        assert_eq!(http.header_gets().len(), 1, "dead token re-presented");
-        // A 403 (quota or permission) is the same shape: an
-        // answer about the credential that cannot change
-        // inside one package check, so it settles the
-        // checker too instead of re-asking per candidate.
+        assert_eq!(http.bearer_gets().len(), 1, "dead token re-presented");
+        // A 403 is a permission denial for this repository:
+        // it cannot change inside one package check, so it
+        // settles the checker too instead of re-asking per
+        // candidate (other repositories still ask — see
+        // `forbidden_settles_only_its_repository_in_one_sweep`).
         let http = FakeHttpClient::new().with_status(
             "https://api.github.com/repos/owner/foo/releases?per_page=100",
             403,
@@ -971,6 +1105,205 @@ mod tests {
         assert!(checker.confirm("foo", "2.0").unwrap_err().is_forbidden());
         assert!(checker.confirm("foo", "1.9").unwrap_err().is_forbidden());
         assert_eq!(http.bearer_gets().len(), 1, "403 re-asked per candidate");
+    }
+
+    #[test]
+    fn unauthenticated_quota_403_settles_the_whole_host() {
+        // GitHub answers an exhausted unauthenticated quota
+        // with a corroborated 403, not 429: that is a
+        // host-wide rate limit, settled once for the sweep,
+        // never re-asked per repository like a plain
+        // repository-local denial.
+        use crate::http::FakeHttpClient;
+        let http = FakeHttpClient::new().with_status_headers(
+            "https://api.github.com/repos/owner/foo/releases?per_page=100",
+            403,
+            &[("x-ratelimit-remaining", "0")],
+            r#"{"message":"API rate limit exceeded"}"#,
+        );
+        let settle = CredentialSettle::new();
+        let first =
+            GithubReleasesChecker::new(&http, "owner/foo").with_credential_settle(settle.clone());
+        assert!(first.confirm("foo", "2.0").unwrap_err().is_rate_limited());
+        let second = GithubReleasesChecker::new(&http, "owner/bar").with_credential_settle(settle);
+        assert!(second.confirm("bar", "2.0").unwrap_err().is_rate_limited());
+        assert_eq!(http.gets().len(), 1, "{:?}", http.gets());
+    }
+
+    #[test]
+    fn forbidden_settles_only_its_repository_in_one_sweep() {
+        // A 403 is a permission denial for one repository:
+        // it settles that repository for the sweep (never
+        // re-asked per package) but an unrelated accessible
+        // repository sharing the host and token still
+        // confirms. GitLab projects are the same shape.
+        use crate::http::FakeHttpClient;
+        let http = FakeHttpClient::new()
+            .with_status(
+                "https://api.github.com/repos/owner/restricted/releases?per_page=100",
+                403,
+                "forbidden",
+            )
+            .with_bearer(
+                "https://api.github.com/repos/owner/open/releases?per_page=100",
+                "tok-fixture",
+                r#"[{"tag_name": "v2.0", "draft": false, "prerelease": false}]"#,
+            );
+        let settle = CredentialSettle::new();
+        let denied = GithubReleasesChecker::new(&http, "owner/restricted")
+            .with_token(Some("tok-fixture".to_string()))
+            .with_credential_settle(settle.clone());
+        assert!(
+            denied
+                .confirm("restricted", "2.0")
+                .unwrap_err()
+                .is_forbidden()
+        );
+        let accessible = GithubReleasesChecker::new(&http, "owner/open")
+            .with_token(Some("tok-fixture".to_string()))
+            .with_credential_settle(settle.clone());
+        assert!(
+            accessible.confirm("open", "2.0").unwrap(),
+            "one restricted repository blocked an accessible one"
+        );
+        // The denied repository itself is not re-asked.
+        let denied_again = GithubReleasesChecker::new(&http, "owner/restricted")
+            .with_token(Some("tok-fixture".to_string()))
+            .with_credential_settle(settle.clone());
+        assert!(
+            denied_again
+                .confirm("restricted", "1.9")
+                .unwrap_err()
+                .is_forbidden()
+        );
+        assert!(
+            denied_again
+                .newer_by_date("restricted", "2.0", "1.9")
+                .is_err()
+        );
+        // Repository paths are case-insensitive: the same
+        // repository spelled differently is the same denial,
+        // not a fresh presentation.
+        let denied_case = GithubReleasesChecker::new(&http, "Owner/Restricted")
+            .with_token(Some("tok-fixture".to_string()))
+            .with_credential_settle(settle);
+        assert!(
+            denied_case
+                .confirm("restricted", "2.0")
+                .unwrap_err()
+                .is_forbidden()
+        );
+        assert_eq!(http.bearer_gets().len(), 2, "{:?}", http.bearer_gets());
+
+        let http = FakeHttpClient::new()
+            .with_status(
+                "https://gitlab.com/api/v4/projects/group%2Frestricted/repository/tags?per_page=100",
+                403,
+                "forbidden",
+            )
+            .with_bearer(
+                "https://gitlab.com/api/v4/projects/group%2Fopen/repository/tags?per_page=100",
+                "tok-fixture",
+                r#"[{"name": "v2.0"}]"#,
+            );
+        let settle = CredentialSettle::new();
+        let denied = GitlabTagsChecker::new(&http, "gitlab.com", "group/restricted")
+            .with_token(Some("tok-fixture".to_string()))
+            .with_credential_settle(settle.clone());
+        assert!(
+            denied
+                .confirm("restricted", "2.0")
+                .unwrap_err()
+                .is_forbidden()
+        );
+        let accessible = GitlabTagsChecker::new(&http, "gitlab.com", "group/open")
+            .with_token(Some("tok-fixture".to_string()))
+            .with_credential_settle(settle.clone());
+        assert!(
+            accessible.confirm("open", "2.0").unwrap(),
+            "one restricted project blocked an accessible one"
+        );
+        let denied_case = GitlabTagsChecker::new(&http, "GitLab.com", "Group/Restricted")
+            .with_token(Some("tok-fixture".to_string()))
+            .with_credential_settle(settle);
+        assert!(
+            denied_case
+                .confirm("restricted", "2.0")
+                .unwrap_err()
+                .is_forbidden()
+        );
+        assert_eq!(http.bearer_gets().len(), 2, "{:?}", http.bearer_gets());
+    }
+
+    #[test]
+    fn credential_answer_settles_across_checkers_in_one_sweep() {
+        // Production builds a checker per package: a 429
+        // answer (quota, not one repository's permission)
+        // must settle the sweep's shared handle, so the
+        // next package reads it back instead of
+        // re-presenting the token. A different token or host
+        // is a different credential and still asks.
+        use crate::http::FakeHttpClient;
+        let http = FakeHttpClient::new()
+            .with_status(
+                "https://api.github.com/repos/owner/foo/releases?per_page=100",
+                429,
+                "no",
+            )
+            .with_status(
+                "https://api.github.com/repos/owner/bar/releases?per_page=100",
+                429,
+                "no",
+            );
+        let settle = CredentialSettle::new();
+        let first = GithubReleasesChecker::new(&http, "owner/foo")
+            .with_token(Some("tok-fixture".to_string()))
+            .with_credential_settle(settle.clone());
+        assert!(first.confirm("foo", "2.0").is_err());
+        let second = GithubReleasesChecker::new(&http, "owner/bar")
+            .with_token(Some("tok-fixture".to_string()))
+            .with_credential_settle(settle.clone());
+        assert!(second.confirm("bar", "2.0").is_err());
+        assert!(second.newer_by_date("bar", "2.0", "1.9").is_err());
+        assert_eq!(
+            http.bearer_gets().len(),
+            1,
+            "429 re-asked for the next package"
+        );
+        // A different token is not settled by this answer.
+        let other = GithubReleasesChecker::new(&http, "owner/bar")
+            .with_token(Some("tok-other".to_string()))
+            .with_credential_settle(settle);
+        assert!(other.confirm("bar", "2.0").is_err());
+        assert_eq!(http.bearer_gets().len(), 2);
+        // GitLab settles per host: one host's answer does
+        // not silence another host with the same token.
+        let http = FakeHttpClient::new()
+            .with_status(
+                "https://gitlab.com/api/v4/projects/group%2Ffoo/repository/tags?per_page=100",
+                429,
+                "no",
+            )
+            .with_status(
+                "https://gitlab.example/api/v4/projects/group%2Ffoo/repository/tags?per_page=100",
+                429,
+                "no",
+            );
+        let settle = CredentialSettle::new();
+        let first = GitlabTagsChecker::new(&http, "gitlab.com", "group/foo")
+            .with_token(Some("tok-fixture".to_string()))
+            .with_credential_settle(settle.clone());
+        assert!(first.confirm("foo", "2.0").is_err());
+        let again = GitlabTagsChecker::new(&http, "gitlab.com", "group/bar")
+            .with_token(Some("tok-fixture".to_string()))
+            .with_credential_settle(settle.clone());
+        assert!(again.confirm("bar", "2.0").is_err());
+        assert_eq!(http.bearer_gets().len(), 1, "429 re-asked on same host");
+        let other_host = GitlabTagsChecker::new(&http, "gitlab.example", "group/foo")
+            .with_token(Some("tok-fixture".to_string()))
+            .with_credential_settle(settle);
+        assert!(other_host.confirm("foo", "2.0").is_err());
+        assert_eq!(http.bearer_gets().len(), 2);
     }
 
     #[test]

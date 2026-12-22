@@ -36,8 +36,10 @@ pub const USER_AGENT: &str = concat!(
 /// the run going — while a 403 is [`HttpError::Forbidden`]
 /// credentialed or not: the status is the fact, and a caller
 /// facing a client-name block (Repology) must tell it from a
-/// 500 without parsing error text. Forbidden never stops a
-/// run the way an auth rejection does. A 404 is a distinct variant too
+/// 500 without parsing error text. What a Forbidden stops is
+/// the caller's decision: a credentialed denial escaping a
+/// poll is loud, a public read's 403 stays local to its
+/// source. A 404 is a distinct variant too
 /// ([`HttpError::NotFound`]): the status, not the error text, decides
 /// it, so a mapping matches a missing resource only by its status.
 /// A 429 is a distinct variant as well ([`HttpError::RateLimited`]):
@@ -45,8 +47,15 @@ pub const USER_AGENT: &str = concat!(
 /// text, so a reworded message cannot silently break it. A timeout
 /// is a distinct variant as well ([`HttpError::Timeout`]): a timeout
 /// is transient and worth retrying, so the retry decision keys on
-/// the variant, never on the error text. Any other failure is
-/// [`HttpError::Other`].
+/// the variant, never on the error text. A socket read timeout
+/// surfaces as a timed-out or would-block io kind and reads
+/// [`HttpError::Timeout`] either way. A transport failure
+/// before an answer arrived (DNS, routing, refused/reset/
+/// aborted, broken pipe, truncated stream, interrupted
+/// socket) is [`HttpError::Transient`], classified
+/// at the mapper from the typed ureq variant / io `ErrorKind`
+/// — never from error-text phrases, which miss spellings.
+/// Any other failure is [`HttpError::Other`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HttpError {
     /// The server rejected the credentials (HTTP 401: bad or
@@ -77,12 +86,21 @@ pub enum HttpError {
     /// The server rate-limited the call (HTTP 429). Carries the
     /// underlying error text (e.g. `http status: 429`).
     RateLimited(String),
-    /// The call timed out. Carries the underlying error text. A
-    /// caller that needs the distinction — a timeout is transient
+    /// The call timed out. Carries the underlying error text.
+    /// A socket read timeout surfaces as a timed-out or
+    /// would-block io kind; both read this variant. A caller
+    /// that needs the distinction — a timeout is transient
     /// and worth retrying, unlike a bad request — reads this
     /// variant, not the error text.
     Timeout(String),
-    /// Any other HTTP or transport failure (other statuses, DNS,
+    /// A transport failure before an answer arrived: DNS or
+    /// routing failure, refused/reset/aborted connection,
+    /// broken pipe, truncated stream, interrupted socket.
+    /// Classified typed at the mapper (ureq variant /
+    /// io `ErrorKind`); worth one retry, like a timeout.
+    /// Carries the underlying error text.
+    Transient(String),
+    /// Any other HTTP or transport failure (other statuses,
     /// unreadable bodies). Carries the underlying error text.
     Other(String),
 }
@@ -122,42 +140,10 @@ impl HttpError {
     /// timeout, or a disconnect/reset before an answer
     /// arrived. Status answers (403/404/429/5xx) are
     /// answers, never retried — retrying a throttle only
-    /// deepens it.
+    /// deepens it. The classification happened typed at
+    /// the mapper; this reads the variant only.
     pub fn is_transient_transport(&self) -> bool {
-        // The transport error text is all that survives into
-        // `Other`, so the disconnect spellings ureq and the OS
-        // produce are matched here, case-insensitively: ureq's
-        // own peer-disconnect, and the io errors a reset,
-        // aborted, or broken-pipe socket and a truncated TLS
-        // stream surface as. Status answers carry none of
-        // these phrases.
-        self.is_timeout()
-            || matches!(self, HttpError::Other(message) if {
-                let message = message.to_lowercase();
-                [
-                    "peer disconnected",
-                    "connection reset",
-                    "connection closed",
-                    "connection aborted",
-                    "connection refused",
-                    "connection timed out",
-                    "connection failed",
-                    "broken pipe",
-                    "unexpected end of file",
-                    // A truncated TLS stream surfaces as the
-                    // io UnexpectedEof display, not the phrase
-                    // above.
-                    "failed to fill whole buffer",
-                    // DNS and routing hiccups: ureq's
-                    // HostNotFound and the io unreachable
-                    // spellings.
-                    "host not found",
-                    "network is unreachable",
-                    "no route to host",
-                ]
-                .iter()
-                .any(|phrase| message.contains(phrase))
-            })
+        matches!(self, HttpError::Timeout(_) | HttpError::Transient(_))
     }
 }
 
@@ -192,6 +178,7 @@ impl fmt::Display for HttpError {
             HttpError::NotFound(msg) => write!(f, "http error (not found): {msg}"),
             HttpError::RateLimited(msg) => write!(f, "http error (rate limited): {msg}"),
             HttpError::Timeout(msg) => write!(f, "http error (timed out): {msg}"),
+            HttpError::Transient(msg) => write!(f, "http error (transient): {msg}"),
             HttpError::Other(msg) => write!(f, "http error: {msg}"),
         }
     }
@@ -330,20 +317,84 @@ fn stream_identity(
         })
 }
 
+/// True when an io error kind is a transport failure worth
+/// one retry: the socket/DNS/routing kinds that mean no
+/// answer arrived. `TimedOut`/`WouldBlock` read as a timeout
+/// at the mapper (a socket read timeout surfaces as either),
+/// so they are not listed here.
+fn io_kind_is_transient(kind: std::io::ErrorKind) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        kind,
+        ErrorKind::ConnectionRefused
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::NotConnected
+            | ErrorKind::BrokenPipe
+            | ErrorKind::Interrupted
+            | ErrorKind::UnexpectedEof
+            | ErrorKind::AddrNotAvailable
+            | ErrorKind::NetworkDown
+            | ErrorKind::NetworkUnreachable
+            | ErrorKind::HostUnreachable
+    )
+}
+
+/// Classify a ureq error typed: `Some` when the variant
+/// itself decides the [`HttpError`] — a status (401 only on
+/// a credentialed call), a timeout, or a transient transport
+/// failure (DNS, connection failure, proxy connect failure,
+/// a stalled body, or an io kind above, including one inside
+/// a decompression failure). `None` for everything else,
+/// which the caller maps to `Other` with its own text
+/// handling (the webhook mapper scrubs its secret URL).
+/// One classification for every mapper, so no path can drift
+/// into text-phrase matching.
+fn classify_ureq_error(e: &ureq::Error, credentialed: bool) -> Option<HttpError> {
+    let text = e.to_string();
+    Some(match e {
+        ureq::Error::StatusCode(400) => HttpError::BadRequest(text),
+        ureq::Error::StatusCode(401) if credentialed => HttpError::AuthRejected(text),
+        ureq::Error::StatusCode(403) => HttpError::Forbidden(text),
+        ureq::Error::StatusCode(404) => HttpError::NotFound(text),
+        ureq::Error::StatusCode(429) => HttpError::RateLimited(text),
+        ureq::Error::Timeout(_) => HttpError::Timeout(text),
+        ureq::Error::HostNotFound
+        | ureq::Error::ConnectionFailed
+        | ureq::Error::ConnectProxyFailed(_)
+        | ureq::Error::BodyStalled => HttpError::Transient(text),
+        // One io-kind classification for both wrappers: a
+        // gzip body whose socket read times out surfaces as
+        // Decompress(TimedOut), and must retry like the
+        // bare Io(TimedOut) it is.
+        ureq::Error::Io(io) | ureq::Error::Decompress(_, io)
+            if matches!(
+                io.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            ) =>
+        {
+            HttpError::Timeout(text)
+        }
+        ureq::Error::Io(io) | ureq::Error::Decompress(_, io) if io_kind_is_transient(io.kind()) => {
+            HttpError::Transient(text)
+        }
+        _ => return None,
+    })
+}
+
 /// Map a ureq error to [`HttpError`] for an unauthenticated read:
 /// a 401 is a plain failure, a 403 is a forbidden, a 429 is a
-/// rate limit, and a timeout is its own variant: the status —
-/// or the error kind — decides it here, so a caller that keys
-/// on the variant never reads the error text.
+/// rate limit, a timeout/transient transport failure is its
+/// own variant: the status — or the error kind — decides it
+/// here, so a caller that keys on the variant never reads
+/// the error text. This is the transport-error fallback only:
+/// the unauthenticated call sites read error responses
+/// themselves (see `map_error_response`), because a 403 that
+/// carries a rate-limit signal is a rate limit, never a
+/// forbidden — GitHub answers an exhausted unauthenticated
+/// quota that way, and the signal lives in the response.
 fn map_ureq_error(e: ureq::Error) -> HttpError {
-    match e {
-        ureq::Error::StatusCode(400) => HttpError::BadRequest(e.to_string()),
-        ureq::Error::StatusCode(403) => HttpError::Forbidden(e.to_string()),
-        ureq::Error::StatusCode(404) => HttpError::NotFound(e.to_string()),
-        ureq::Error::StatusCode(429) => HttpError::RateLimited(e.to_string()),
-        ureq::Error::Timeout(_) => HttpError::Timeout(e.to_string()),
-        other => HttpError::Other(other.to_string()),
-    }
+    classify_ureq_error(&e, false).unwrap_or_else(|| HttpError::Other(e.to_string()))
 }
 
 /// Scrub a webhook URL out of an error message: the URL carries
@@ -368,68 +419,48 @@ pub(crate) fn scrub_webhook_url(url: &str, msg: &str) -> String {
 /// miss a normalized or encoded spelling of it); every other error
 /// has the configured URL scrubbed out of its text. The mapped
 /// message never carries the URL; the channel (named by the caller)
-/// is the only identifier a send failure gets. A 403 is a
-/// forbidden and a 429 is a rate limit, like on the other
-/// mappers: the status decides it, and the text is scrubbed
-/// like any other error. A timeout is its own variant too: the
-/// error kind decides it, scrubbed the same way.
+/// is the only identifier a send failure gets. Classification is
+/// the shared typed one (403 forbidden, 429 rate limit, timeout
+/// and transient transport their own variants), scrubbed.
 fn map_ureq_webhook_error(url: &str, e: ureq::Error) -> HttpError {
-    let text = e.to_string();
-    match e {
-        ureq::Error::BadUri(_) => HttpError::Other("bad webhook uri".to_string()),
-        ureq::Error::StatusCode(400) => HttpError::BadRequest(scrub_webhook_url(url, &text)),
-        ureq::Error::StatusCode(403) => HttpError::Forbidden(scrub_webhook_url(url, &text)),
-        ureq::Error::StatusCode(404) => HttpError::NotFound(scrub_webhook_url(url, &text)),
-        ureq::Error::StatusCode(429) => HttpError::RateLimited(scrub_webhook_url(url, &text)),
-        ureq::Error::Timeout(_) => HttpError::Timeout(scrub_webhook_url(url, &text)),
-        _ => HttpError::Other(scrub_webhook_url(url, &text)),
+    if matches!(e, ureq::Error::BadUri(_)) {
+        return HttpError::Other("bad webhook uri".to_string());
+    }
+    let scrub = |msg: String| scrub_webhook_url(url, &msg);
+    match classify_ureq_error(&e, false) {
+        Some(HttpError::BadRequest(msg)) => HttpError::BadRequest(scrub(msg)),
+        Some(HttpError::Forbidden(msg)) => HttpError::Forbidden(scrub(msg)),
+        Some(HttpError::NotFound(msg)) => HttpError::NotFound(scrub(msg)),
+        Some(HttpError::RateLimited(msg)) => HttpError::RateLimited(scrub(msg)),
+        Some(HttpError::Timeout(msg)) => HttpError::Timeout(scrub(msg)),
+        Some(HttpError::Transient(msg)) => HttpError::Transient(scrub(msg)),
+        _ => HttpError::Other(scrub(e.to_string())),
     }
 }
 
 /// Map a ureq error to [`HttpError`] for a credentialed call
 /// (`get_auth`, `get_bearer`, `post` with credentials): 401 is an
 /// auth rejection, 403 is a forbidden, 429 is a rate limit,
-/// everything else is a plain failure. This is the transport-error
+/// timeout/transient transport their own variants, everything
+/// else is a plain failure. This is the transport-error
 /// fallback only: the credentialed call sites read error responses
-/// themselves (see `map_credentialed_error_response`), because a
+/// themselves (see `map_error_response`), because a
 /// 403 that carries a rate-limit signal is a rate limit, never a
 /// forbidden — and that signal lives in the response, which a bare
 /// `Error::StatusCode` does not carry. The status arms below are a
 /// defensive fallback for a caller that maps a bare status.
 fn map_ureq_auth_error(e: ureq::Error) -> HttpError {
-    match e {
-        ureq::Error::StatusCode(400) => HttpError::BadRequest(e.to_string()),
-        ureq::Error::StatusCode(401) => HttpError::AuthRejected(e.to_string()),
-        ureq::Error::StatusCode(403) => HttpError::Forbidden(e.to_string()),
-        ureq::Error::StatusCode(404) => HttpError::NotFound(e.to_string()),
-        ureq::Error::StatusCode(429) => HttpError::RateLimited(e.to_string()),
-        ureq::Error::Timeout(_) => HttpError::Timeout(e.to_string()),
-        other => HttpError::Other(other.to_string()),
-    }
+    classify_ureq_error(&e, true).unwrap_or_else(|| HttpError::Other(e.to_string()))
 }
 
 /// Map a ureq error from reading a response body to [`HttpError`]:
-/// a timeout after the headers is a timeout, not a plain failure.
-/// The body read returns `ureq::Error` directly (not an io
-/// error), so a stalled body surfaces as `Error::Timeout` — the
-/// same variant the request phase maps — and the retry decision
-/// keys on it. A raw io timeout (`Error::Io` with a TimedOut or
-/// WouldBlock kind, the kinds a socket read timeout surfaces
-/// as) maps the same way. Any other read failure — a truncated
-/// body, a reset connection — is a plain failure.
+/// the same typed classification as the request phase — a
+/// timeout after the headers is a timeout, a reset/truncated
+/// body is transient, a status is its status variant — so
+/// the retry decision keys on the variant wherever the
+/// failure surfaced.
 fn map_body_read_error(e: ureq::Error) -> HttpError {
-    match &e {
-        ureq::Error::Timeout(_) => HttpError::Timeout(e.to_string()),
-        ureq::Error::Io(io)
-            if matches!(
-                io.kind(),
-                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-            ) =>
-        {
-            HttpError::Timeout(e.to_string())
-        }
-        _ => HttpError::Other(e.to_string()),
-    }
+    classify_ureq_error(&e, false).unwrap_or_else(|| HttpError::Other(e.to_string()))
 }
 
 /// How much of an error body the rate-limit check reads: a
@@ -697,7 +728,7 @@ fn rate_limit_body_signal(body: &str) -> bool {
     error_body_message(body).is_some_and(|message| message.to_lowercase().contains("rate limit"))
 }
 
-/// Whether a credentialed 403 is a rate limit under
+/// Whether a 403 is a rate limit under
 /// freshcrab's own mapping: the header signal, or a body
 /// whose error message names the limit. One rule for the
 /// real client and the fake's freshcrab domain, so a canned
@@ -706,7 +737,7 @@ fn rate_limit_body_signal(body: &str) -> bool {
 /// maps a 403 as an auth failure, so the rule must not leak
 /// there.
 #[cfg(any(test, feature = "test-support"))]
-fn credentialed_403_is_rate_limited<'a>(
+fn forbidden_403_is_rate_limited<'a>(
     headers: impl Iterator<Item = (&'a str, Option<&'a str>)>,
     body: &str,
 ) -> bool {
@@ -758,20 +789,27 @@ fn response_is_rate_limited(resp: &mut ureq::http::Response<ureq::Body>) -> bool
     rate_limit_body_signal(&body)
 }
 
-/// Map a credentialed error response to [`HttpError`]: the status
-/// decides, except a 403 that carries a rate-limit signal, which
-/// is a rate limit, never a forbidden (see
-/// `response_is_rate_limited`). The message is a fixed string,
-/// never the body text: server text never reaches an error
-/// message.
-fn map_credentialed_error_response(resp: &mut ureq::http::Response<ureq::Body>) -> HttpError {
+/// Map an error response to [`HttpError`]: the status decides,
+/// except a 403 that carries a rate-limit signal, which is a
+/// rate limit, never a forbidden (see
+/// `response_is_rate_limited`) — on either path, because an
+/// exhausted unauthenticated quota is the same host-wide
+/// throttle as a credentialed one, while a plain 403 stays a
+/// forbidden the caller may keep local. A 401 is an auth
+/// rejection only on a credentialed call; unauthenticated it
+/// is a plain failure. The message is a fixed string, never
+/// the body text: server text never reaches an error message.
+fn map_error_response(
+    resp: &mut ureq::http::Response<ureq::Body>,
+    credentialed: bool,
+) -> HttpError {
     let status = resp.status().as_u16();
     if status == 403 && response_is_rate_limited(resp) {
         return HttpError::RateLimited("http status: 403 (rate limited)".to_string());
     }
     match status {
         400 => HttpError::BadRequest("http status: 400".to_string()),
-        401 => HttpError::AuthRejected(format!("http status: {status}")),
+        401 if credentialed => HttpError::AuthRejected(format!("http status: {status}")),
         403 => HttpError::Forbidden(format!("http status: {status}")),
         404 => HttpError::NotFound("http status: 404".to_string()),
         429 => HttpError::RateLimited("http status: 429".to_string()),
@@ -787,11 +825,40 @@ fn map_credentialed_error_response(resp: &mut ureq::http::Response<ureq::Body>) 
 fn credentialed_body(resp: ureq::http::Response<ureq::Body>) -> Result<String, HttpError> {
     let mut resp = resp;
     if !resp.status().is_success() {
-        return Err(map_credentialed_error_response(&mut resp));
+        return Err(map_error_response(&mut resp, true));
     }
     resp.body_mut()
         .read_to_string()
         .map_err(map_body_read_error)
+}
+
+/// The body of an unauthenticated response: a 2xx reads as the
+/// body (capped at `max_bytes` when given, erroring instead of
+/// truncating); any other status maps through the shared error
+/// mapper, so a corroborated quota 403 reads rate-limited and
+/// a plain 403 stays forbidden. Callers build the request with
+/// `http_status_as_error(false)` so the response survives for
+/// the rate-limit check.
+fn public_body(
+    resp: ureq::http::Response<ureq::Body>,
+    max_bytes: Option<usize>,
+) -> Result<String, HttpError> {
+    let mut resp = resp;
+    if !resp.status().is_success() {
+        return Err(map_error_response(&mut resp, false));
+    }
+    match max_bytes {
+        Some(max_bytes) => resp
+            .body_mut()
+            .with_config()
+            .limit(max_bytes as u64)
+            .read_to_string()
+            .map_err(map_body_read_error),
+        None => resp
+            .body_mut()
+            .read_to_string()
+            .map_err(map_body_read_error),
+    }
 }
 
 /// The body of a webhook response: a 2xx reads as the body; any
@@ -804,6 +871,7 @@ fn webhook_body(resp: ureq::http::Response<ureq::Body>) -> Result<String, HttpEr
     if !resp.status().is_success() {
         return Err(match status {
             400 => HttpError::BadRequest("http status: 400".to_string()),
+            403 => HttpError::Forbidden("http status: 403".to_string()),
             404 => HttpError::NotFound("http status: 404".to_string()),
             429 => HttpError::RateLimited("http status: 429".to_string()),
             _ => HttpError::Other(format!("http status: {status}")),
@@ -1158,6 +1226,7 @@ impl UreqClient {
             request()
                 .config()
                 .save_redirect_history(true)
+                .http_status_as_error(false)
                 .build()
                 .call()
                 .map_err(map_ureq_error)
@@ -1173,6 +1242,7 @@ impl UreqClient {
                 .header(entry.header, entry.validator.as_str())
                 .config()
                 .max_redirects(0)
+                .http_status_as_error(false)
                 .build()
                 .call()
             {
@@ -1197,13 +1267,13 @@ impl UreqClient {
                     self.remember(url, entry);
                     return Ok(body);
                 }
-                Ok(r) if !r.status().is_redirection() => {
-                    stale_pending = true;
-                    r
-                }
-                Ok(_) | Err(ureq::Error::StatusCode(412)) => {
+                Ok(r) if r.status() == 412 || r.status().is_redirection() => {
                     self.stats.lock().unwrap().retries += 1;
                     unconditional()?
+                }
+                Ok(r) => {
+                    stale_pending = true;
+                    r
                 }
                 Err(e) => return Err(map_ureq_error(e)),
             }
@@ -1213,6 +1283,9 @@ impl UreqClient {
         };
         if response.status() == 304 {
             return Err(HttpError::Other("unexpected 304".into()));
+        }
+        if !response.status().is_success() {
+            return Err(map_error_response(&mut response, false));
         }
         // The read itself is capped at the caller's bound: a body
         // past it errors during the read, never loads whole and
@@ -1270,15 +1343,16 @@ impl HttpClient for UreqClient {
         if public_pypi(url) {
             return self.get_pypi(url, DEFAULT_BODY_LIMIT);
         }
-        let mut resp = self
+        let resp = self
             .agent
             .get(url)
             .header("User-Agent", USER_AGENT)
+            .config()
+            .http_status_as_error(false)
+            .build()
             .call()
             .map_err(map_ureq_error)?;
-        resp.body_mut()
-            .read_to_string()
-            .map_err(map_body_read_error)
+        public_body(resp, None)
     }
 
     fn get_bounded(&self, url: &str, max_bytes: usize) -> Result<String, HttpError> {
@@ -1292,17 +1366,16 @@ impl HttpClient for UreqClient {
         // a bounded collector read, not a streamed transfer, so it
         // does not take the stream budget. The cap counts decoded
         // bytes and a body past it errors instead of truncating.
-        let mut resp = self
+        let resp = self
             .agent
             .get(url)
             .header("User-Agent", USER_AGENT)
+            .config()
+            .http_status_as_error(false)
+            .build()
             .call()
             .map_err(map_ureq_error)?;
-        resp.body_mut()
-            .with_config()
-            .limit(max_bytes as u64)
-            .read_to_string()
-            .map_err(map_body_read_error)
+        public_body(resp, Some(max_bytes))
     }
 
     fn get_keyed(&self, url: &str) -> Result<String, HttpError> {
@@ -1334,13 +1407,17 @@ impl HttpClient for UreqClient {
         // budget, and each transport read is bounded by the stall
         // cap — a slow progressing body completes, a stalled one
         // fails as a timeout instead of hanging the sweep.
-        let response = request
+        let mut response = request
             .config()
             .timeout_global(Some(self.stream_transfer_budget))
             .timeout_per_read(Some(self.stream_stall_cap))
+            .http_status_as_error(false)
             .build()
             .call()
             .map_err(map_ureq_error)?;
+        if !response.status().is_success() {
+            return Err(map_error_response(&mut response, false));
+        }
         let status = response.status().as_u16();
         let total = total_size(response.headers(), range_from.is_some());
         let identity = stream_identity(&response, url);
@@ -1409,8 +1486,9 @@ impl HttpClient for UreqClient {
             req = req.header("Authorization", basic_auth_header(username, password));
         }
         // Only a credentialed POST can be an auth rejection: without
-        // credentials a 401/403 is a plain failure (the same split as
-        // `get` vs `get_auth`). A credentialed POST reads the error
+        // credentials a 401 is a plain failure and a 403 a forbidden
+        // (the same split as `get` vs `get_auth`). A credentialed
+        // POST reads the error
         // response, like the credentialed GETs, so a 403 that carries
         // a rate-limit signal maps to a rate limit, never an auth
         // rejection.
@@ -1424,10 +1502,13 @@ impl HttpClient for UreqClient {
                 .map_err(map_ureq_auth_error)?;
             return credentialed_body(resp);
         }
-        let mut resp = req.send(body).map_err(map_ureq_error)?;
-        resp.body_mut()
-            .read_to_string()
-            .map_err(map_body_read_error)
+        let resp = req
+            .config()
+            .http_status_as_error(false)
+            .build()
+            .send(body)
+            .map_err(map_ureq_error)?;
+        public_body(resp, None)
     }
 
     fn post_json(&self, url: &str, body: &str) -> Result<String, HttpError> {
@@ -1454,8 +1535,10 @@ impl HttpClient for UreqClient {
 /// A fake client for tests: maps URLs to canned (status, body)
 /// responses, and records the POSTs made (url + body) so tests can
 /// assert on them. `with` / `with_post` mean a 200; `with_status` /
-/// `with_post_status` can any status, so 401/403 (auth rejection),
-/// 404, 429 and 500 are representable instead of only bodies.
+/// `with_post_status` can any status, so 401 (an auth rejection
+/// only on a credentialed call), 403 (forbidden, or a
+/// corroborated rate limit), 404, 429 and 500 are
+/// representable instead of only bodies.
 /// JSON POSTs are recorded separately (`posted_json`), so tests can
 /// assert a send took the `post_json` path (`Content-Type:
 /// application/json` on the real client) instead of the XML `post`
@@ -1541,9 +1624,9 @@ impl FakeHttpClient {
     }
 
     /// Add a canned GET response with response headers: a 403
-    /// carrying the GitHub throttle headers reads rate-limited
-    /// on a credentialed call, exactly as production maps it;
-    /// a bare `Retry-After` stays forbidden.
+    /// carrying the GitHub throttle headers reads rate-limited,
+    /// credentialed or not, exactly as production maps it; a
+    /// bare `Retry-After` stays forbidden.
     pub fn with_status_headers(
         self,
         url: &str,
@@ -1717,9 +1800,9 @@ impl FakeHttpClient {
     /// Record a POST and serve its canned response:
     /// `credentialed` decides the status mapping, so a canned
     /// 401/403 on a credentialed POST is an auth failure, and
-    /// `freshcrab_403_rule` decides whether a credentialed
-    /// 403 may read as a corroborated throttle — freshcrab's
-    /// own POSTs yes, the geectl domain's never.
+    /// `freshcrab_403_rule` decides whether a 403 may read
+    /// as a corroborated throttle — freshcrab's own POSTs
+    /// yes, the geectl domain's and the webhook's never.
     fn post_canned(
         &self,
         url: &str,
@@ -1832,6 +1915,25 @@ impl FakeHttpClient {
     /// Tests assert on this; production never calls it.
     pub fn deletes(&self) -> Vec<String> {
         self.deletes.lock().unwrap().clone()
+    }
+
+    /// Serve one unauthenticated canned GET:
+    /// `freshcrab_403_rule` decides whether a corroborated
+    /// quota 403 reads rate-limited — freshcrab's own reads
+    /// yes, the geectl domain's never.
+    fn get_canned(&self, url: &str, freshcrab_403_rule: bool) -> Result<String, HttpError> {
+        self.stall_if_stalled(url);
+        self.gets.lock().unwrap().push(url.to_string());
+        self.check_header_required(url, None)?;
+        self.check_bearer_required(url, None, false)?;
+        canned(
+            &self.responses,
+            Some(&self.response_headers),
+            url,
+            "no canned response",
+            false,
+            freshcrab_403_rule,
+        )
     }
 
     /// Serve one credentialed canned GET: record the URL in
@@ -1980,10 +2082,12 @@ fn geectl_credentialed(
 /// Turn a canned (status, body) pair into the `HttpClient` result:
 /// 2xx is the body, 404 is a not-found, 429 is a rate limit, and any
 /// other status is a plain failure — except a 403, which is a
-/// forbidden on either path, and on a credentialed call
-/// (`auth` true) a 401 is an auth rejection and a 403 may be a
-/// rate limit when `freshcrab_403_rule` applies
-/// freshcrab's corroborated-throttle rule. The geectl domain
+/// forbidden on either path unless `freshcrab_403_rule` applies
+/// freshcrab's corroborated-throttle rule and the signal is
+/// present (an exhausted unauthenticated quota is the same
+/// host-wide throttle as a credentialed one), and on a
+/// credentialed call (`auth` true) a 401 is an auth rejection.
+/// The geectl domain
 /// passes the rule off: geectl's transport reads a 403 as an
 /// auth failure, and freshcrab's rule must not leak there. A
 /// missing canned response is a plain failure. The status
@@ -2009,11 +2113,8 @@ fn canned(
         401 if auth => Err(HttpError::AuthRejected(format!(
             "http status: {status} for {url}"
         ))),
-        403 if !auth => Err(HttpError::Forbidden(format!(
-            "http status: {status} for {url}"
-        ))),
-        403 if auth => {
-            // The credentialed 403 mapping is production's: a
+        403 => {
+            // The 403 mapping is production's, either path: a
             // corroborated throttle signal (headers or the
             // error message) reads rate-limited, a bare
             // Retry-After or a plain denial reads forbidden.
@@ -2022,7 +2123,7 @@ fn canned(
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
             if freshcrab_403_rule
-                && credentialed_403_is_rate_limited(
+                && forbidden_403_is_rate_limited(
                     canned_headers
                         .iter()
                         .map(|(name, value)| (name.as_str(), Some(value.as_str()))),
@@ -2110,22 +2211,14 @@ impl HttpClient for FakeHttpClient {
             .lock()
             .unwrap()
             .push((url.to_string(), body.to_string()));
-        self.post(url, body, None)
+        // The webhook mapping carries no quota rule: a 403
+        // stays forbidden however it is corroborated, like
+        // `webhook_body` on the real client.
+        self.post_canned(url, body, false, false)
     }
 
     fn get(&self, url: &str) -> Result<String, HttpError> {
-        self.stall_if_stalled(url);
-        self.gets.lock().unwrap().push(url.to_string());
-        self.check_header_required(url, None)?;
-        self.check_bearer_required(url, None, false)?;
-        canned(
-            &self.responses,
-            Some(&self.response_headers),
-            url,
-            "no canned response",
-            false,
-            true,
-        )
+        self.get_canned(url, true)
     }
 
     fn get_keyed(&self, url: &str) -> Result<String, HttpError> {
@@ -2182,6 +2275,27 @@ impl HttpClient for FakeHttpClient {
             400 => Err(HttpError::BadRequest(format!(
                 "http status: {status} for {url}"
             ))),
+            403 => {
+                let canned_headers: &[(String, String)] = self
+                    .response_headers
+                    .get(url)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                if forbidden_403_is_rate_limited(
+                    canned_headers
+                        .iter()
+                        .map(|(name, value)| (name.as_str(), Some(value.as_str()))),
+                    &String::from_utf8_lossy(bytes),
+                ) {
+                    Err(HttpError::RateLimited(format!(
+                        "http status: {status} (rate limited) for {url}"
+                    )))
+                } else {
+                    Err(HttpError::Forbidden(format!(
+                        "http status: {status} for {url}"
+                    )))
+                }
+            }
             404 => Err(HttpError::NotFound(format!(
                 "http status: {status} for {url}"
             ))),
@@ -2245,7 +2359,8 @@ impl HttpClient for FakeHttpClient {
 #[cfg(any(test, feature = "test-support"))]
 impl geectl::http::HttpClient for FakeHttpClient {
     fn get(&self, url: &str) -> Result<String, geectl::error::GeectlError> {
-        <Self as HttpClient>::get(self, url).map_err(|e| crate::error::http_to_geectl(&e))
+        self.get_canned(url, false)
+            .map_err(|e| crate::error::http_to_geectl(&e))
     }
 
     fn get_with(
@@ -2277,9 +2392,9 @@ impl geectl::http::HttpClient for FakeHttpClient {
             // no-credentials MissingCredentials refusal is raised
             // by `ObsClient` methods before any HTTP call, so
             // the fake leaves it unproduced.
-            geectl::auth::Credentials::None => {
-                <Self as HttpClient>::get(self, url).map_err(|e| crate::error::http_to_geectl(&e))
-            }
+            geectl::auth::Credentials::None => self
+                .get_canned(url, false)
+                .map_err(|e| crate::error::http_to_geectl(&e)),
             // Signature credentials authenticate the request
             // (the transport signs the server's challenge), so
             // the fake records an authed get and models a
@@ -2970,6 +3085,33 @@ mod tests {
         assert!(requests[3].contains("if-modified-since: sun, 06 nov 1994 08:49:37 gmt"));
         assert!(!requests[4].contains("if-"));
         assert!(!requests[5].contains("if-"));
+    }
+
+    #[test]
+    fn unauthenticated_quota_403_reads_rate_limited_plain_stays_forbidden() {
+        // The real client reads the error response on the
+        // unauthenticated path too: a corroborated quota 403
+        // (exhausted remaining, rate-limit message) is a rate
+        // limit, a plain 403 stays forbidden, and a 401 stays
+        // a plain failure — never an auth rejection.
+        let body = r#"{"message":"API rate limit exceeded"}"#;
+        scripted_gets(
+            &[
+                &format!(
+                    "403 Forbidden\r\nX-RateLimit-Remaining: 0\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                ),
+                "403 Forbidden\r\nContent-Length: 0\r\n\r\n",
+                "401 Unauthorized\r\nContent-Length: 0\r\n\r\n",
+            ],
+            |client, url| {
+                assert!(client.get(url).unwrap_err().is_rate_limited());
+                assert!(client.get(url).unwrap_err().is_forbidden());
+                let denied = client.get(url).unwrap_err();
+                assert!(!denied.is_auth_rejected());
+                assert!(!denied.is_forbidden());
+            },
+        );
     }
 
     #[test]
@@ -4253,8 +4395,9 @@ mod tests {
             http.get("https://example.invalid/ok").unwrap(),
             "body".to_string()
         );
-        // A 401/403 on an unauthenticated read is a plain failure,
-        // not an auth rejection: there are no credentials to reject.
+        // A 401 on an unauthenticated read is a plain failure and
+        // a 403 a forbidden, neither an auth rejection: there are
+        // no credentials to reject.
         let denied = http.get("https://example.invalid/denied").unwrap_err();
         assert!(!denied.is_auth_rejected());
         assert!(
@@ -4505,31 +4648,94 @@ mod tests {
     }
 
     #[test]
-    fn transient_spellings_retry_and_webhook_403_is_forbidden() {
-        // Real ureq/io disconnect spellings retry; a webhook
-        // 403 is Forbidden like every other mapper, with the
-        // secret URL scrubbed.
+    fn transient_typed_classification_and_webhook_403_is_forbidden() {
+        // Transient is classified typed at the mapper from
+        // the ureq variant / io ErrorKind — including the
+        // routing/interrupted kinds a phrase list
+        // missed — on every mapper; error text alone never
+        // retries. A webhook 403 is Forbidden like every
+        // other mapper, with the secret URL scrubbed.
+        use std::io::ErrorKind;
+        for kind in [
+            ErrorKind::ConnectionRefused,
+            ErrorKind::ConnectionReset,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::NotConnected,
+            ErrorKind::BrokenPipe,
+            ErrorKind::Interrupted,
+            ErrorKind::UnexpectedEof,
+            ErrorKind::AddrNotAvailable,
+            ErrorKind::NetworkDown,
+            ErrorKind::NetworkUnreachable,
+            ErrorKind::HostUnreachable,
+        ] {
+            for err in [
+                map_ureq_error(ureq::Error::Io(std::io::Error::new(kind, "x"))),
+                map_ureq_auth_error(ureq::Error::Io(std::io::Error::new(kind, "x"))),
+                map_body_read_error(ureq::Error::Io(std::io::Error::new(kind, "x"))),
+                map_ureq_webhook_error(
+                    "https://discord.example/hook/SECRET-TOKEN",
+                    ureq::Error::Io(std::io::Error::new(kind, "x")),
+                ),
+            ] {
+                assert!(err.is_transient_transport(), "{kind:?} must retry: {err:?}");
+                assert!(!err.to_string().contains("SECRET-TOKEN"));
+            }
+        }
+        for err in [
+            map_ureq_error(ureq::Error::HostNotFound),
+            map_ureq_error(ureq::Error::ConnectionFailed),
+            map_ureq_auth_error(ureq::Error::HostNotFound),
+        ] {
+            assert!(err.is_transient_transport(), "{err:?} must retry");
+        }
+        // WouldBlock/TimedOut read as a timeout, still retried
+        // — bare or inside a decompression failure alike.
+        for kind in [ErrorKind::WouldBlock, ErrorKind::TimedOut] {
+            for err in [
+                map_ureq_error(ureq::Error::Io(std::io::Error::new(kind, "x"))),
+                map_ureq_error(ureq::Error::Decompress(
+                    "gzip",
+                    std::io::Error::new(kind, "x"),
+                )),
+                map_body_read_error(ureq::Error::Decompress(
+                    "gzip",
+                    std::io::Error::new(kind, "x"),
+                )),
+            ] {
+                assert!(err.is_timeout() && err.is_transient_transport(), "{err:?}");
+            }
+        }
+        // The fake's stream read maps 403 Forbidden like
+        // production and the canned fake.
+        let fake =
+            FakeHttpClient::new().with_status("https://example.invalid/dump", 403, "forbidden");
+        let err = match fake.get_stream("https://example.invalid/dump", None) {
+            Ok(_) => panic!("canned 403 must not stream"),
+            Err(err) => err,
+        };
+        assert!(err.is_forbidden(), "{err:?}");
+        // Text phrases alone never classify: a status answer
+        // or a parse failure carrying disconnect words is not
+        // retried.
         for message in [
+            "http status: 500",
             "io: Peer disconnected",
-            "io: Connection reset by peer (os error 104)",
-            "io: Broken pipe (os error 32)",
-            "io: unexpected end of file",
-            "io: Connection aborted (os error 103)",
-            "connection closed",
-            "Connection closed",
-            "host not found",
-            "connection failed",
-            "io: Connection refused (os error 111)",
-            "io: Connection timed out (os error 110)",
-            "io: failed to fill whole buffer",
-            "io: Network is unreachable (os error 101)",
+            "invalid response: connection reset",
         ] {
             assert!(
-                HttpError::Other(message.to_string()).is_transient_transport(),
-                "{message} must retry"
+                !HttpError::Other(message.to_string()).is_transient_transport(),
+                "{message} must not retry on text alone"
             );
         }
-        assert!(!HttpError::Other("http status: 500".to_string()).is_transient_transport());
+        assert!(!map_ureq_error(ureq::Error::StatusCode(500)).is_transient_transport());
+        assert!(
+            !map_ureq_error(ureq::Error::Io(std::io::Error::new(
+                ErrorKind::InvalidData,
+                "x"
+            )))
+            .is_transient_transport()
+        );
         let err = map_ureq_webhook_error(
             "https://discord.example/hook/SECRET-TOKEN",
             ureq::Error::StatusCode(403),

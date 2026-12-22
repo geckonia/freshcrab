@@ -324,7 +324,7 @@ impl<'a> Collector for RepologyCollector<'a> {
             Err(error)
                 if error.is_rate_limited()
                     || error.is_forbidden()
-                    || error.is_timeout()
+                    || error.is_transient_transport()
                     || matches!(error, HttpError::Other(_)) =>
             {
                 match self.dump.lookup(package) {

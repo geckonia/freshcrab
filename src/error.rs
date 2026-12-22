@@ -220,6 +220,7 @@ pub(crate) fn http_to_geectl(e: &HttpError) -> geectl::error::GeectlError {
             GeectlError::new(ErrorKind::RateLimited, msg.clone()).with_status(429)
         }
         HttpError::Timeout(msg) => GeectlError::new(ErrorKind::Timeout, msg.clone()),
+        HttpError::Transient(msg) => GeectlError::new(ErrorKind::NetworkError, msg.clone()),
         HttpError::Other(msg) => GeectlError::new(ErrorKind::NetworkError, msg.clone()),
     }
 }
