@@ -114,7 +114,7 @@ use crate::notify::submission_url;
 use crate::observer::{BudgetSnapshot, Observer};
 use crate::queue::{
     DAY_SECS, HandoffDecision, LastCycleDispatch, Queue, QueueEntry, UpdateKind, day_key,
-    day_of_epoch, day_start, now_unix, parse_day, sr_filed_in_range,
+    day_of_epoch, day_start, instance_key, now_unix, parse_day, sr_filed_in_range,
     testing_graduation_fingerprint_for, ts_in_range,
 };
 use crate::review_queue::{
@@ -4591,23 +4591,15 @@ pub fn activity_stats(
     // Entry escalations in range count too, like the dashboard
     // escalated section (which counts entries and records).
     // Request ids are per-instance, like the cap count: the
-    // same numeric id on two instances is two filings.
-    // An unlabeled entry filed on the default instance:
-    // "" and "default" are one instance in the key.
-    fn instance_key(instance: &str) -> String {
-        if instance.is_empty() {
-            "default".to_string()
-        } else {
-            instance.to_string()
-        }
-    }
+    // same numeric id on two instances is two filings, keyed
+    // on (instance_key, id) like the cap.
     let mut filed_ids: std::collections::BTreeSet<(String, String)> =
         std::collections::BTreeSet::new();
     for entry in &snapshot.entries {
         if let Some(id) = &entry.sr_id
             && sr_filed_in_range(id, entry.filed_at.as_deref(), from, to)
         {
-            filed_ids.insert((instance_key(&entry.instance), id.clone()));
+            filed_ids.insert((instance_key(&entry.instance).to_string(), id.clone()));
         }
         if let Some(ts) = ts_secs(entry.escalated_at.as_deref())
             && in_range(ts)
@@ -4621,7 +4613,7 @@ pub fn activity_stats(
         if let (Some(id), Some(at)) = (&record.self_filed_id, &record.self_filed_at)
             && sr_filed_in_range(id, Some(at.as_str()), from, to)
         {
-            filed_ids.insert((instance_key(&record.instance), id.clone()));
+            filed_ids.insert((instance_key(&record.instance).to_string(), id.clone()));
         }
     }
     let srs_filed: u64 = filed_ids.len() as u64;

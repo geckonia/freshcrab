@@ -79,7 +79,7 @@ use crate::ident::split_repository;
 use crate::obs_gateway::{FilingError, ObsGateway};
 use crate::queue::{
     DecisionRecord, HandoffKind, HandoffRecord, OCR_REVIEW_STEP, PendingFiling, Queue, QueueEntry,
-    VerdictProof, graduation_releases, now_iso, now_unix, testing_hold_withholds,
+    VerdictProof, graduation_releases, instance_key, now_iso, now_unix, testing_hold_withholds,
 };
 use crate::review_queue::{FORWARD_INTENT_PREFIX, ReviewQueue, ReviewRecord, is_forward_intent};
 use crate::scope::{ValidationContext, specified_repository};
@@ -5119,7 +5119,7 @@ fn escalate_forward(
 /// Record the filed decision for a reconciled exact forward:
 /// the audit trail of what landed where, and a cap-count leg
 /// beside the review record's durable mark. A decision for the
-/// same (instance, id) already in the ledger is not recorded
+/// same (instance_key, id) already in the ledger is not recorded
 /// again: the DUE reconcile can re-read the same exact filing
 /// on a later cycle (the re-POST cap-stopped, the intent still
 /// standing), and re-recording would re-date the filing into
@@ -5134,7 +5134,7 @@ fn record_forward_filed_decision(
     let recorded = queue.decisions().iter().any(|decision| {
         decision.decision == "filed"
             && decision.landed_id.as_deref() == Some(id)
-            && (decision.instance.is_empty() || decision.instance == candidate.instance)
+            && instance_key(&decision.instance) == instance_key(&candidate.instance)
     });
     if recorded {
         return Ok(());
@@ -14848,6 +14848,63 @@ mod tests {
         record.pending_action_intent = Some("file forward for foo".to_string());
         queue.reviews_mut().push(record);
         queue
+    }
+
+    #[test]
+    fn forward_filed_decision_dedup_normalizes_instance_both_sides() {
+        // "" and "default" are one instance in the (instance, id)
+        // key, on both sides of the dedup: a legacy empty-instance
+        // decision is the default instance's filing, never a
+        // wildcard matching any candidate instance, and a
+        // "default" decision dedups an unlabeled candidate
+        // instead of re-dating a duplicate into today's cap.
+        let dry = live();
+        let yesterday = (now_unix() - 86_400).to_string();
+        let seed = |queue: &mut Queue, instance: &str| {
+            queue.record_decision(
+                DecisionRecord {
+                    package: "foo".to_string(),
+                    decision: "filed".to_string(),
+                    landed_id: Some("1005".to_string()),
+                    at: yesterday.clone(),
+                    instance: instance.to_string(),
+                },
+                &dry,
+            );
+        };
+        // Legacy "" decision, candidate on another instance:
+        // distinct (instance, id), so the decision records and
+        // the cap counts it today.
+        let mut queue = test_queue();
+        seed(&mut queue, "");
+        let mut candidate = refusal_candidate();
+        candidate.instance = "other".to_string();
+        record_forward_filed_decision(&mut queue, &candidate, "1005", &dry)
+            .expect("record decision");
+        assert_eq!(queue.decisions().len(), 2, "other instance records its own");
+        assert_eq!(queue.srs_filed_today(), 1, "the cap counts it today");
+        // "default" decision, unlabeled candidate: the same
+        // (instance, id), so nothing re-records or re-dates.
+        let mut queue = test_queue();
+        seed(&mut queue, "default");
+        let mut candidate = refusal_candidate();
+        candidate.instance = String::new();
+        record_forward_filed_decision(&mut queue, &candidate, "1005", &dry)
+            .expect("record decision");
+        assert_eq!(queue.decisions().len(), 1, "same instance dedups");
+        assert_eq!(queue.srs_filed_today(), 0, "no re-dated duplicate");
+        // Legacy "" decision, "default" candidate: the same
+        // (instance, id) the other way round.
+        let mut queue = test_queue();
+        seed(&mut queue, "");
+        record_forward_filed_decision(&mut queue, &refusal_candidate(), "1005", &dry)
+            .expect("record decision");
+        assert_eq!(
+            queue.decisions().len(),
+            1,
+            "legacy row is the default filing"
+        );
+        assert_eq!(queue.srs_filed_today(), 0, "no re-dated duplicate");
     }
 
     #[test]
