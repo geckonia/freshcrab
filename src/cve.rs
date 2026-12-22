@@ -100,6 +100,21 @@ mod tests {
     }
 
     #[test]
+    fn changelog_names_cve_collision_then_standalone() {
+        // A longer-token collision first must not stop the scan:
+        // the standalone id later in the text still matches.
+        let cve = CveId::parse("CVE-2026-12345").unwrap();
+        assert!(changelog_names_cve(
+            "- Mention CVE-2026-123456 first.\n- Fix CVE-2026-12345.\n",
+            &cve
+        ));
+        assert!(!changelog_names_cve(
+            "- Mention CVE-2026-123456 only.\n",
+            &cve
+        ));
+    }
+
+    #[test]
     fn changelog_names_cve_no_trailing_letter() {
         let cve = CveId::parse("CVE-2026-12345").unwrap();
         assert!(!changelog_names_cve("- Fix CVE-2026-12345a.\n", &cve));

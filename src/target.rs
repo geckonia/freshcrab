@@ -205,6 +205,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn leap_version_is_some_only_for_leap() {
+        assert_eq!(Target::Factory.leap_version(), None);
+        assert_eq!(
+            Target::Leap {
+                version: "16.0".to_string()
+            }
+            .leap_version(),
+            Some("16.0")
+        );
+    }
+
+    #[test]
     fn parse_factory() {
         assert_eq!(Target::parse("factory").unwrap(), Target::Factory);
     }

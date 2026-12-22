@@ -967,6 +967,16 @@ mod tests {
     }
 
     #[test]
+    fn verdict_as_str_spellings() {
+        assert_eq!(GateVerdict::Green.as_str(), "GREEN");
+        assert_eq!(GateVerdict::Red { failed: vec![] }.as_str(), "RED");
+        assert_eq!(
+            GateVerdict::NotProven { unproven: vec![] }.as_str(),
+            "NOT-PROVEN"
+        );
+    }
+
+    #[test]
     fn all_pass_is_green_and_proven() {
         let run = evaluate_gate(all_pass());
         assert_eq!(run.verdict, GateVerdict::Green);
