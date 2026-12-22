@@ -228,7 +228,7 @@ pub fn audit_request_end() {
 /// suppress the peer/status summary. Detail recorded
 /// outside a request scope is dropped at the next reset
 /// rather than leaking into another request's entry.
-pub(crate) fn audit_detail(detail: String) {
+pub fn audit_detail(detail: String) {
     AUDIT_DETAIL.with(|slot| {
         let mut slot = slot.borrow_mut();
         match slot.as_mut() {
@@ -239,6 +239,23 @@ pub(crate) fn audit_detail(detail: String) {
             None => *slot = Some(detail),
         }
     });
+}
+
+fn audit_detail_pending() -> bool {
+    AUDIT_DETAIL.with(|detail| detail.borrow().is_some())
+}
+
+/// The connection layer's final outcome line: printed once,
+/// when no handler line already audited this request, for
+/// every refusal — and for a success-status response that
+/// carries deferred failure detail (a page served without
+/// its CSRF chrome), so recorded detail is never dropped
+/// silently. The line carries peer and status; deferred
+/// detail rides it (see `audit_detail`).
+pub fn audit_final_outcome(line: String, status: u16) {
+    if !audit_request_seen() && (status >= 400 || audit_detail_pending()) {
+        audit_log(line);
+    }
 }
 
 pub fn audit_request_seen() -> bool {
@@ -3282,8 +3299,8 @@ fn handle_priority(
     let stored = match set_priority_override(std::path::Path::new(config_path), &handle, priority) {
         Ok(stored) => stored,
         Err(e) => {
-            audit_log(format!(
-                "freshcrab-api: priority update failed for {}: {}",
+            audit_detail(format!(
+                "priority update failed for {}: {}",
                 sanitize_for_log(&handle),
                 sanitize_for_log(&e.to_string())
             ));
@@ -3663,8 +3680,8 @@ fn handle_decide(
                 }
             }
             Err(e) => {
-                audit_log(format!(
-                    "freshcrab-api: decide failed for {}: {}",
+                audit_detail(format!(
+                    "decide failed for {}: {}",
                     sanitize_for_log(&package),
                     sanitize_for_log(&e.to_string())
                 ));
@@ -3686,8 +3703,8 @@ fn handle_decide(
                 }
             }
             Err(e) => {
-                audit_log(format!(
-                    "freshcrab-api: decide failed for {}: {}",
+                audit_detail(format!(
+                    "decide failed for {}: {}",
                     sanitize_for_log(&package),
                     sanitize_for_log(&e.to_string())
                 ));
@@ -3702,8 +3719,8 @@ fn handle_decide(
         if let Some(rollback) = rollback {
             rollback(&mut locked);
         }
-        audit_log(format!(
-            "freshcrab-api: decide save failed for {}: {}",
+        audit_detail(format!(
+            "decide save failed for {}: {}",
             sanitize_for_log(&package),
             sanitize_for_log(&e.to_string())
         ));
@@ -3864,8 +3881,8 @@ fn handle_review_decide(
         // must exist — a would-do for a missing record errors
         // like the live path.
         if !HUMAN_DECISIONS.contains(&decision.as_str()) {
-            audit_log(format!(
-                "freshcrab-api: review-decide failed for {} on {}: invalid human decision {} (expected one of {})",
+            audit_detail(format!(
+                "review-decide failed for {} on {}: invalid human decision {} (expected one of {})",
                 sanitize_for_log(&reference),
                 sanitize_for_log(&instance),
                 sanitize_for_log(&decision),
@@ -3908,8 +3925,8 @@ fn handle_review_decide(
             drop(records);
             if let Err(e) = saved {
                 rollback(&mut locked);
-                audit_log(format!(
-                    "freshcrab-api: review-decide save failed for {} on {}: {}",
+                audit_detail(format!(
+                    "review-decide save failed for {} on {}: {}",
                     sanitize_for_log(&reference),
                     sanitize_for_log(&instance),
                     sanitize_for_log(&e.to_string())
@@ -3936,8 +3953,8 @@ fn handle_review_decide(
         }
         Ok(false) => Response::not_found(true),
         Err(e) => {
-            audit_log(format!(
-                "freshcrab-api: review-decide failed for {} on {}: {}",
+            audit_detail(format!(
+                "review-decide failed for {} on {}: {}",
                 sanitize_for_log(&reference),
                 sanitize_for_log(&instance),
                 sanitize_for_log(&e.to_string())
@@ -5655,18 +5672,20 @@ fn handle_connection(
     if let Some(response) = response {
         // Every daemon refusal routes through the bounded
         // audit log at this construction layer, recognized
-        // routes only, never the raw target.
-        if response.status >= 400 && !audit_request_seen() {
-            let path = audit_path
-                .as_deref()
-                .filter(|path| route_class(path).is_some())
-                .unwrap_or("<unrecognized>");
-            audit_log(format!(
+        // routes only, never the raw target; deferred
+        // handler detail rides this peer/status line.
+        let path = audit_path
+            .as_deref()
+            .filter(|path| route_class(path).is_some())
+            .unwrap_or("<unrecognized>");
+        audit_final_outcome(
+            format!(
                 "freshcrab-api: {path} from {}: {}",
                 peer.map_or_else(|| "unknown".to_string(), |addr| addr.to_string()),
                 response.status
-            ));
-        }
+            ),
+            response.status,
+        );
         respond(stream, &response, head_only);
         if audit_path.as_deref() != Some("/api/item/log") || response.status >= 400 {
             drain_after_response(stream);
@@ -8068,6 +8087,136 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn audit_lines_name_the_peer_or_defer_as_detail() {
+        // Grep gate for the audit-slot rule: a handler audit
+        // line either names the peer itself or is recorded
+        // as deferred detail for the final peer/status
+        // outcome line. A detail-only audit line consumes
+        // the per-request slot and suppresses that outcome
+        // line, losing peer and status.
+        let needles = [
+            ["audit", "log("].join("_"),
+            ["audit", "log", "success("].join("_"),
+            ["audit", "log", "outcome("].join("_"),
+        ];
+        for (name, source) in [
+            ("api.rs", include_str!("api.rs")),
+            ("run_controls.rs", include_str!("api/run_controls.rs")),
+            ("scope.rs", include_str!("api/scope.rs")),
+            ("update_check.rs", include_str!("api/update_check.rs")),
+        ] {
+            let lines: Vec<&str> = source.lines().collect();
+            for (index, line) in lines.iter().enumerate() {
+                // The shared final-outcome helper prints the
+                // caller-built peer/status line; the callers
+                // are the sites this gate checks.
+                if line.contains("fn ")
+                    || line.contains("contains(")
+                    || line.trim() == "audit_log(line);"
+                {
+                    continue;
+                }
+                if needles.iter().any(|needle| line.contains(needle.as_str())) {
+                    let context = lines[index..(index + 9).min(lines.len())].join(" ");
+                    assert!(
+                        context.contains("remote")
+                            || context.contains("peer")
+                            || context.contains("auth_audit_line"),
+                        "{name}:{} audit line names no peer and is not deferred detail: {line}",
+                        index + 1
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mutation_failure_audits_once_with_peer_status_and_detail() {
+        let output =
+            crate::test_support::run_child_test("api::tests::mutation_failure_audit_child");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        for (path, status, detail) in [
+            ("/api/priority", ": 500;", "priority update failed"),
+            ("/api/decide", ": 500;", "decide save failed"),
+            ("/api/review-decide", ": 400;", "review-decide failed"),
+        ] {
+            let lines: Vec<_> = stderr.lines().filter(|l| l.contains(detail)).collect();
+            assert_eq!(lines.len(), 1, "{detail}: {stderr}");
+            assert!(
+                lines[0].contains(path)
+                    && lines[0].contains("from 127.0.0.1:54321")
+                    && lines[0].contains(status),
+                "{}",
+                lines[0]
+            );
+        }
+    }
+
+    #[test]
+    fn mutation_failure_audit_child() {
+        // Priority store failure: the config file is missing.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let missing = dir.path().join("missing.yaml");
+        audit_request_reset();
+        let response = route_priority_test(
+            &post_priority(r#"{"handle":"alpha","priority":"security"}"#),
+            &canned_snapshot(),
+            &canned_config(),
+            missing.to_str().unwrap(),
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 500);
+        audit_final_outcome(
+            format!(
+                "freshcrab-api: /api/priority from {}: {}",
+                loopback_addr(),
+                response.status
+            ),
+            response.status,
+        );
+        audit_request_end();
+        // Decide save failure: the queue store path is a
+        // directory. Review-decide failure: an invalid
+        // decision word the recorder refuses.
+        let (queue, _dir, queue_path) = decide_test_queue();
+        std::fs::remove_file(&queue_path).unwrap();
+        std::fs::create_dir(&queue_path).unwrap();
+        for (path, body, dry_run_override, status) in [
+            (
+                "/api/decide",
+                r#"{"package":"esc-pkg","fingerprint":"build:why?","decision":"retry","decided_by":"tom"}"#,
+                None,
+                500,
+            ),
+            (
+                "/api/review-decide",
+                r#"{"instance":"default","reference":"obs:9","decision":"bogus"}"#,
+                Some(true),
+                400,
+            ),
+        ] {
+            audit_request_reset();
+            let response = route_decide_test(
+                &post_decide(path, body),
+                &queue,
+                &live_config(),
+                dry_run_override,
+                Some(loopback_addr()),
+            );
+            assert_eq!(response.status, status, "{path}: {}", response.body);
+            audit_final_outcome(
+                format!(
+                    "freshcrab-api: {path} from {}: {}",
+                    loopback_addr(),
+                    response.status
+                ),
+                response.status,
+            );
+            audit_request_end();
         }
     }
 

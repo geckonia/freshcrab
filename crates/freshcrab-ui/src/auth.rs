@@ -355,7 +355,10 @@ fn discovery_candidate(peer: IpAddr, ack: bool) -> bool {
 
 /// Default-route gateways from `/proc/net/route` text:
 /// destination and mask both zero, gateway nonzero, with
-/// the interface and metric for the discovery log.
+/// the interface and metric for the discovery log. Dedup
+/// is by (gateway, interface), lowest metric per pair:
+/// the same gateway on two interfaces is two routes, and
+/// each interface's own address attests.
 fn default_gateways_v4(routes: &str) -> Vec<(std::net::Ipv4Addr, String, u32)> {
     let mut gateways = Vec::new();
     for line in routes.lines().skip(1) {
@@ -368,7 +371,10 @@ fn default_gateways_v4(routes: &str) -> Vec<(std::net::Ipv4Addr, String, u32)> {
         {
             let gateway = std::net::Ipv4Addr::from(raw.to_le_bytes());
             let metric = fields[6].parse().unwrap_or(u32::MAX);
-            match gateways.iter_mut().find(|(seen, _, _)| *seen == gateway) {
+            match gateways
+                .iter_mut()
+                .find(|(seen, iface, _)| *seen == gateway && iface == fields[0])
+            {
                 Some(entry) if metric < entry.2 => {
                     *entry = (gateway, fields[0].to_string(), metric)
                 }
@@ -384,7 +390,10 @@ fn default_gateways_v4(routes: &str) -> Vec<(std::net::Ipv4Addr, String, u32)> {
 /// text: destination and prefix length both zero, gateway
 /// nonzero. Link-local gateways count: a bridge gateway
 /// is commonly `fe80::1`, and the peer address the socket
-/// reports for it is that same link-local address.
+/// reports for it is that same link-local address. Dedup
+/// is by (gateway, interface) like IPv4: `fe80::1` on
+/// both compose networks attests each route's own
+/// address.
 fn default_gateways_v6(routes: &str) -> Vec<(std::net::Ipv6Addr, String, u32)> {
     let mut gateways = Vec::new();
     for line in routes.lines() {
@@ -407,7 +416,10 @@ fn default_gateways_v6(routes: &str) -> Vec<(std::net::Ipv6Addr, String, u32)> {
         let gateway = std::net::Ipv6Addr::from(octets);
         let metric = u32::from_str_radix(fields[5], 16).unwrap_or(u32::MAX);
         if !gateway.is_unspecified() {
-            match gateways.iter_mut().find(|(seen, _, _)| *seen == gateway) {
+            match gateways
+                .iter_mut()
+                .find(|(seen, iface, _)| *seen == gateway && iface == fields[9])
+            {
                 Some(entry) if metric < entry.2 => {
                     *entry = (gateway, fields[9].to_string(), metric)
                 }
@@ -1515,6 +1527,49 @@ mod tests {
         );
         assert!(default_gateways_v6("garbage\n").is_empty());
         assert!(default_gateways_v4("garbage\n").is_empty());
+        // The same gateway on two interfaces is two routes:
+        // each interface's own address attests, so dedup is
+        // by (gateway, interface), keeping the lowest metric
+        // per pair. Canonical for fe80::1 on both compose
+        // networks.
+        let routes = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\n\
+            eth0\t00000000\t010011AC\t0003\t0\t0\t100\t00000000\n\
+            eth1\t00000000\t010011AC\t0003\t0\t0\t0\t00000000\n\
+            eth1\t00000000\t010011AC\t0003\t0\t0\t50\t00000000\n\
+            eth0\t00000000\t010011AC\t0003\t0\t0\t200\t00000000\n";
+        assert_eq!(
+            default_gateways_v4(routes),
+            [
+                (
+                    std::net::Ipv4Addr::new(172, 17, 0, 1),
+                    "eth0".to_string(),
+                    100
+                ),
+                (
+                    std::net::Ipv4Addr::new(172, 17, 0, 1),
+                    "eth1".to_string(),
+                    0
+                ),
+            ]
+        );
+        let v6 = "00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000001 00000400 00000000 00000000 00000003 eth0\n\
+            00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000001 00000200 00000000 00000000 00000003 eth1\n\
+            00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000001 00000800 00000000 00000000 00000003 eth1\n";
+        assert_eq!(
+            default_gateways_v6(v6),
+            [
+                (
+                    "fe80::1".parse::<std::net::Ipv6Addr>().unwrap(),
+                    "eth0".to_string(),
+                    1024
+                ),
+                (
+                    "fe80::1".parse::<std::net::Ipv6Addr>().unwrap(),
+                    "eth1".to_string(),
+                    512
+                ),
+            ]
+        );
     }
 
     #[test]
