@@ -533,7 +533,11 @@ disabled), delete head branches on merge, auto-merge allowed.
   acting login maintains, except `exclusions`; set
   `watch_all_packages: true` for all of Factory except `exclusions`.
 - `exclusions`: packages outside auto-update (hand-maintained or special).
-- `concurrency`: the per-run batch — how many queued entries one dispatch run handles.
+- `concurrency`: the live-worker bound — how many dispatched workers
+  (including entries parked with an unfinished spawn record from an
+  earlier cycle; a proven-finished cap/settlement park holds no slot)
+  may be live at once; one dispatch run handles only the slots that
+  remain.
 - `daily_sr_cap`: maximum submit requests filed per day.
 - `kill_switch`: when `true`, the pipeline pauses entirely.
 - `report_only` / `dry_run` / `testing`: the mode gates — report-only

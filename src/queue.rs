@@ -1464,6 +1464,13 @@ pub struct SpawnRecord {
     pub(crate) dispatch_charge: Option<Box<crate::observer::DispatchCharge>>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) settlement_deferred: bool,
+    /// The worker provably finished (an outcome was collected)
+    /// but routing parked the entry — cap-stopped awaiting
+    /// filing, or settlement deferred. The spawn stays as
+    /// filing evidence; it is not a live worker and holds no
+    /// dispatcher concurrency slot.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) finished: bool,
     /// The run id: the agent session id, shared by the brief file,
     /// the completion file, and the container name.
     pub run_id: String,
@@ -1501,6 +1508,7 @@ impl SpawnRecord {
             build_target: None,
             dispatch_charge: None,
             settlement_deferred: false,
+            finished: false,
             run_id: run_id.to_string(),
             backend: AgentBackend::Opencode,
             container_id: Some(container_id.to_string()),
@@ -1518,6 +1526,7 @@ impl SpawnRecord {
             build_target: None,
             dispatch_charge: None,
             settlement_deferred: false,
+            finished: false,
             run_id: run_id.to_string(),
             backend: AgentBackend::Muse,
             container_id: None,
@@ -1536,6 +1545,7 @@ impl SpawnRecord {
             build_target: None,
             dispatch_charge: None,
             settlement_deferred: false,
+            finished: false,
             run_id: run_id.to_string(),
             backend: AgentBackend::External,
             container_id: None,
@@ -6703,10 +6713,10 @@ impl Queue {
         eligible: impl Fn(&QueueEntry) -> bool,
     ) -> (Vec<&QueueEntry>, Option<String>) {
         // A zero cap would invert urgency: every urgent entry
-        // would trail Routine (see the split below). The only
-        // caller passes a batch size clamped to at least 1;
-        // clamp here too so a future zero-cap caller cannot
-        // invert.
+        // would trail Routine (see the split below). The
+        // dispatcher passes a zero batch when live parked workers
+        // fill the concurrency bound; clamp here so that zero
+        // cannot invert the scan order.
         let urgent_cap = urgent_cap.max(1);
         let is_urgent = |e: &QueueEntry| {
             config
@@ -7683,6 +7693,34 @@ impl Queue {
         Ok(())
     }
 
+    /// Record that the spawn's worker provably finished: an
+    /// outcome was collected, so any park routing leaves behind
+    /// (cap-stopped, settlement deferred) is awaiting filing,
+    /// not a live worker. Persisted so the dispatcher frees
+    /// the concurrency slot across cycles; the spawn record
+    /// itself stays as filing evidence.
+    pub(crate) fn mark_spawn_finished(
+        &mut self,
+        original: &QueueEntry,
+        dry: &DryRun,
+    ) -> Result<(), QueueError> {
+        if dry.live()
+            && let Some(spawn) = self
+                .entries
+                .iter_mut()
+                .find(|e| {
+                    e.matches_identity(&original.package, &original.instance)
+                        && e.spawn_record == original.spawn_record
+                })
+                .and_then(|e| e.spawn_record.as_mut())
+            && !spawn.finished
+        {
+            spawn.finished = true;
+            self.save(dry)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn defer_settlement(
         &mut self,
         original: &QueueEntry,
@@ -7698,10 +7736,15 @@ impl Queue {
                         && e.spawn_record == original.spawn_record
                 })
                 .and_then(|e| e.spawn_record.as_mut())
-            && !spawn.backend.is_handover()
-            && !spawn.settlement_deferred
+            && (!spawn.finished || (!spawn.backend.is_handover() && !spawn.settlement_deferred))
         {
-            spawn.settlement_deferred = true;
+            // The collected outcome proves the worker finished;
+            // the deferred park is awaiting settlement, not a
+            // live worker holding a concurrency slot.
+            spawn.finished = true;
+            if !spawn.backend.is_handover() {
+                spawn.settlement_deferred = true;
+            }
             self.save(dry)?;
         }
         Ok(())
@@ -22442,6 +22485,41 @@ third"
     }
 
     #[test]
+    fn defer_settlement_stamps_finished_and_deferred_for_non_handover() {
+        let tmp = crate::test_support::test_tempdir().unwrap();
+        let path = tmp.path().join("queue.json");
+        let mut q = Queue::open(path.to_str().unwrap()).unwrap();
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new("run-1", "cid-1", "freshcrab-worker-run-1", "/tmp/run-1"),
+            &live(),
+        )
+        .unwrap();
+        let entry = q.find("foo").unwrap().clone();
+        q.defer_settlement(&entry, &live()).unwrap();
+        let spawn = q.find("foo").unwrap().spawn_record.as_ref().unwrap();
+        assert!(spawn.finished && spawn.settlement_deferred);
+        drop(q);
+        let q = Queue::open(path.to_str().unwrap()).unwrap();
+        let spawn = q.find("foo").unwrap().spawn_record.as_ref().unwrap();
+        assert!(spawn.finished && spawn.settlement_deferred);
+    }
+
+    #[test]
     fn clear_spawn_for_keeps_target_for_muse_spawn_without_handover_path() {
         // Fail closed: a Muse spawn with no handover path cannot
         // be confirmed terminal — there is no file to re-check —
@@ -22472,6 +22550,7 @@ third"
                 build_target: None,
                 dispatch_charge: None,
                 settlement_deferred: false,
+                finished: false,
                 run_id: "run-1".to_string(),
                 backend: AgentBackend::Muse,
                 container_id: None,

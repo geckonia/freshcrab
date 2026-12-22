@@ -36,8 +36,10 @@ exclusions:
   - python3
   - perl
 
-# How many workers run at once (the dispatcher takes at most this many
-# queued entries per run).
+# How many workers may be live at once, unfinished parked spawn
+# records from earlier cycles included (a proven-finished
+# cap/settlement park holds no slot; one dispatch run takes only
+# the slots that remain).
 concurrency: 4
 
 # Maximum submit requests filed per day (the dispatcher stops when

@@ -825,24 +825,141 @@ fn heartbeat_parked_log(queue: &mut Queue, entry: &QueueEntry, now: u64, dry_run
     false
 }
 
-/// Heartbeat a parked entry and fold a save failure into the
-/// report: the one parked-tail the four park paths in
-/// `collect_finished_runs` share (a backend with no collector
-/// yet, no container id or name, an inspect error, a kill
-/// failure) — see `heartbeat_parked_log`. A heartbeat that never
-/// lands protects nothing, so the failure rides the report's
-/// `save_failed` to the cycle-end rescue save instead of the
-/// flush shortcut.
-fn park_with_heartbeat(
+/// Keep a pre-routing park stamp's save failure local to its
+/// entry: the stamp (cap-stopped finished, settlement
+/// deferred) lands in memory before its save, and propagating
+/// the error would abort collection before the entry's
+/// heartbeat and outcome save — or, for a deferred settlement,
+/// before every entry behind it in snapshot order. Nothing
+/// has filed or routed yet, so the park stands in memory, the
+/// failure rides the report's `save_failed` to the cycle-end
+/// rescue save (see `finish_cycle`), and collection continues:
+/// a later save in the cycle (or the rescue) persists the
+/// stamp, and a crash before either re-collects the
+/// un-stamped spawn next cycle.
+fn park_stamp_save_or_log<E: std::fmt::Display>(
+    report: &mut DispatchReport,
+    entry: &QueueEntry,
+    what: &str,
+    result: Result<(), E>,
+) {
+    if let Err(e) = result {
+        eprintln!(
+            "collect: {}: {what} save failed: {e}; continuing collection",
+            entry.package
+        );
+        report.save_failed = true;
+    }
+}
+
+/// How a spawn's `started_at` stands against the run
+/// backstop. An unparsable, zero, or future start cannot prove
+/// the run
+/// fresh, so it fails closed like an overrun — but it is
+/// reported as invalid, never as a measured overrun.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpawnStart {
+    Fresh,
+    OverBackstop,
+    Invalid,
+}
+
+fn spawn_start(spawn: &SpawnRecord, now: u64, max_run_secs: u64) -> SpawnStart {
+    match spawn.started_at.parse::<u64>() {
+        Ok(started) if started != 0 && started <= now => {
+            if now - started > max_run_secs {
+                SpawnStart::OverBackstop
+            } else {
+                SpawnStart::Fresh
+            }
+        }
+        _ => SpawnStart::Invalid,
+    }
+}
+
+/// Why a still-running worker is being crashed: stale lock,
+/// measured backstop overrun, and invalid start stay distinct
+/// in the operator-facing reason.
+fn still_running_why(stale: bool, start: SpawnStart) -> &'static str {
+    match (stale, start) {
+        (true, SpawnStart::OverBackstop) => "stale and over max_run_secs",
+        (true, SpawnStart::Invalid) => "stale and invalid or unknown started_at",
+        (true, SpawnStart::Fresh) => "stale (no progress for the worker limit)",
+        (false, SpawnStart::OverBackstop) => "over max_run_secs",
+        (false, SpawnStart::Invalid) => "invalid or unknown started_at",
+        (false, SpawnStart::Fresh) => unreachable!(),
+    }
+}
+
+/// Park a spawned entry whose run state cannot be proven, or
+/// escalate it once the park outlives the run backstop. Inside
+/// `max_run_secs` the entry heartbeats (see
+/// `heartbeat_parked_log`) so reclaim does not clear the spawn
+/// while the run may still mutate the branch. Past the backstop
+/// — or with an unparsable `started_at`, which cannot prove the
+/// run fresh — heartbeating would defer reclaim forever, so the
+/// entry escalates for triage instead: the spawn record stays
+/// as evidence (an escalated entry is outside the collect and
+/// reclaim scopes), the lock drops with the escalation, and the
+/// reason names the park class, the run, and the backstop.
+/// Returns `Ok(true)` when the entry escalated. A failed
+/// escalation save rides the report's `save_failed` to the
+/// cycle-end rescue save, like a failed heartbeat save; a failed
+/// escalation itself aborts loudly.
+#[allow(clippy::too_many_arguments)]
+fn park_or_escalate(
     queue: &mut Queue,
     entry: &QueueEntry,
+    spawn: &SpawnRecord,
     report: &mut DispatchReport,
     now: u64,
     dry_run: &DryRun,
-) {
-    if heartbeat_parked_log(queue, entry, now, dry_run) {
+    max_run_secs: u64,
+    park_reason: &str,
+) -> Result<bool, String> {
+    let start = spawn_start(spawn, now, max_run_secs);
+    if start == SpawnStart::Fresh {
+        if heartbeat_parked_log(queue, entry, now, dry_run) {
+            report.save_failed = true;
+        }
+        return Ok(false);
+    }
+    let bound = match start {
+        SpawnStart::OverBackstop => format!("parked past max_run_secs ({max_run_secs}s)"),
+        SpawnStart::Invalid => "parked with an invalid or unknown started_at".to_string(),
+        SpawnStart::Fresh => unreachable!(),
+    };
+    let reason = format!(
+        "collect {bound}: {park_reason}; \
+         run {} started_at {} — verify the worker before resuming",
+        spawn.run_id, spawn.started_at
+    );
+    eprintln!("collect: {}: {reason}", entry.package);
+    queue
+        .escalate_for(&entry.package, &entry.instance, &reason, dry_run)
+        .map_err(|e| format!("collect: {}: park escalation failed: {e}", entry.package))?;
+    report.escalated += 1;
+    report.outcomes.push(DispatchEntryOutcome {
+        package: entry.package.clone(),
+        forge: ForgeKind::Obs.as_str().to_string(),
+        instance: entry.instance.clone(),
+        outcome: "escalated".to_string(),
+        reason,
+        sr_id: None,
+        forward: false,
+    });
+    if let Err(e) = record_dispatch_outcome(
+        queue,
+        dry_run,
+        report.outcomes.last().expect("outcome just pushed"),
+    ) {
+        eprintln!(
+            "collect: {}: park escalation save failed: {e}; continuing with the next entry",
+            entry.package
+        );
         report.save_failed = true;
     }
+    Ok(true)
 }
 
 /// Collect finished live-executor runs:
@@ -875,12 +992,17 @@ fn park_with_heartbeat(
 ///   a stale lock or over the backstop takes the crash path — unless the handover is a live, unclaimed request (still `requested` with a fresh watcher marker), which parks like the fresh case: the watcher is about to claim it, and the reclaim that follows preserves it the same way.
 /// - inspect error: leave parked, log loudly, and heartbeat
 ///   the lock so reclaim does not clear the spawn while the
-///   container may still mutate the branch; a running container
-///   that is fresh and within its backstop: leave parked.
+///   container may still mutate the branch — only inside the
+///   `max_run_secs` backstop; past it the park escalates for
+///   triage with the spawn kept (see `park_or_escalate`, which
+///   bounds every heartbeat park the same way); a running
+///   container that is fresh and within its backstop: leave
+///   parked.
 /// - running + stale (no progress for the worker limit) or over
 ///   `max_run_secs`: kill, then the crash path; a kill failure
 ///   leaves the entry parked, heartbeating the lock like the
-///   inspect error.
+///   inspect error — bounded by the same backstop, past which
+///   the park escalates instead.
 /// - exited non-zero: the crash path directly.
 /// - exited 0, or gone (`--rm` already removed the container):
 ///   read + validate the completion file; a valid completion
@@ -1114,11 +1236,21 @@ fn collect_runs(
                 entry.package, spawn.backend
             );
             // No collector exists for this backend yet, so the
-            // entry stays parked — but a stale lock would let
-            // reclaim clear the spawn and requeue it while the run
-            // may still mutate the branch: heartbeat first, like
-            // the inspect-error and kill-failure paths.
-            park_with_heartbeat(queue, entry, &mut report, now, dry_run);
+            // entry parks — but a stale lock would let reclaim
+            // clear the spawn and requeue it while the run may
+            // still mutate the branch: heartbeat inside the
+            // `max_run_secs` backstop, escalate past it, like the
+            // inspect-error and kill-failure paths.
+            cleared_any |= park_or_escalate(
+                queue,
+                entry,
+                spawn,
+                &mut report,
+                now,
+                dry_run,
+                max_run_secs,
+                "backend has no collector",
+            )?;
             continue;
         }
         let Some(container) = spawn.container() else {
@@ -1127,10 +1259,20 @@ fn collect_runs(
                 entry.package
             );
             // Same hazard as the backend path above: the container
-            // is unknown, so its state cannot be proven — heartbeat
-            // before parking so reclaim does not clear the spawn
-            // while the run may still be alive.
-            park_with_heartbeat(queue, entry, &mut report, now, dry_run);
+            // is unknown, so its state cannot be proven — park
+            // with a heartbeat inside the backstop (escalate past
+            // it) so reclaim does not clear the spawn while the
+            // run may still be alive.
+            cleared_any |= park_or_escalate(
+                queue,
+                entry,
+                spawn,
+                &mut report,
+                now,
+                dry_run,
+                max_run_secs,
+                "spawn record carries no container id or name",
+            )?;
             continue;
         };
         let state = match inspector.inspect(container) {
@@ -1143,8 +1285,18 @@ fn collect_runs(
                 // The entry stays spawned with a stale lock, and
                 // reclaim (later this run) would clear the spawn
                 // and requeue it while the container may still
-                // mutate the branch: heartbeat before parking.
-                park_with_heartbeat(queue, entry, &mut report, now, dry_run);
+                // mutate the branch: park with a heartbeat inside
+                // the backstop, escalate past it.
+                cleared_any |= park_or_escalate(
+                    queue,
+                    entry,
+                    spawn,
+                    &mut report,
+                    now,
+                    dry_run,
+                    max_run_secs,
+                    "podman inspect failed",
+                )?;
                 continue;
             }
         };
@@ -1153,22 +1305,16 @@ fn collect_runs(
         let crash_reason = match state {
             ContainerState::Running => {
                 let stale = entry.lock.as_ref().is_some_and(|lock| lock.is_stale(now));
-                let started = spawn.started_at.parse::<u64>().unwrap_or(0);
                 // An unparsable started_at cannot prove the run
-                // fresh: fail closed and treat it as over the
-                // backstop. A record our own spawner wrote always
-                // parses — a malformed one is corruption, not a
-                // fresh run.
-                let over_backstop = started == 0 || now.saturating_sub(started) > max_run_secs;
-                if !stale && !over_backstop {
+                // fresh: fail closed like an overrun, reported
+                // as invalid. A record our own spawner wrote
+                // always parses — a malformed one is corruption,
+                // not a fresh run.
+                let start = spawn_start(spawn, now, max_run_secs);
+                if !stale && start == SpawnStart::Fresh {
                     continue;
                 }
-                let why = match (stale, over_backstop) {
-                    (true, true) => "stale and over max_run_secs",
-                    (true, false) => "stale (no progress for the worker limit)",
-                    (false, true) => "over max_run_secs",
-                    (false, false) => unreachable!(),
-                };
+                let why = still_running_why(stale, start);
                 match inspector.kill_force(container) {
                     Ok(()) => Some(format!("container still running: {why}")),
                     Err(e) => {
@@ -1177,9 +1323,19 @@ fn collect_runs(
                             entry.package
                         );
                         // The kill failed, so the container may
-                        // still be alive: heartbeat before parking,
+                        // still be alive: park with a heartbeat
+                        // inside the backstop (escalate past it),
                         // like the inspect-error path above.
-                        park_with_heartbeat(queue, entry, &mut report, now, dry_run);
+                        cleared_any |= park_or_escalate(
+                            queue,
+                            entry,
+                            spawn,
+                            &mut report,
+                            now,
+                            dry_run,
+                            max_run_secs,
+                            "podman kill failed",
+                        )?;
                         continue;
                     }
                 }
@@ -1494,27 +1650,35 @@ fn collect_handover_entry(
     max_run_secs: u64,
 ) -> Result<bool, String> {
     // The handover file is the run's liveness signal: the
-    // watcher transitions it, the daemon reads it. An unreadable
-    // file proves nothing, so the entry parks with a heartbeat
-    // like the opencode inspect-error path — reclaim must not
-    // clear the spawn while the run may still mutate the branch.
+    // watcher transitions it, the daemon reads it. No handover
+    // path proves nothing, so the entry parks with a heartbeat
+    // inside the backstop (escalates past it) like the opencode
+    // inspect-error path — reclaim must not clear the spawn
+    // while the run may still mutate the branch.
     let Some(handover_path) = spawn.handover_path.as_deref() else {
         eprintln!(
             "collect: {}: handover spawn record carries no handover path, leaving parked",
             entry.package
         );
-        if heartbeat_parked_log(queue, entry, now, dry_run) {
-            report.save_failed = true;
-        }
-        return Ok(false);
+        return park_or_escalate(
+            queue,
+            entry,
+            spawn,
+            report,
+            now,
+            dry_run,
+            max_run_secs,
+            "handover spawn record carries no handover path",
+        );
     };
     // The handover is read at its live path: the watcher claims
     // by renaming, so the recorded path is gone after claim and
     // reading it directly strands every claimed run parked.
-    // Absence of both variants parks with a
-    // heartbeat — the run has no state to prove — but any other
-    // read failure is corruption, not absence, and takes the
-    // crash path like an unreadable completion.
+    // Absence of both variants parks without a heartbeat — the
+    // run has no state to prove and will never progress, so
+    // reclaim clears the spawn (see the absent arm below) — but
+    // any other read failure is corruption, not absence, and
+    // takes the crash path like an unreadable completion.
     let mut handover = match HandoverFile::read_live(std::path::Path::new(handover_path)) {
         Ok(handover)
             if entry.needs_cancel_collection()
@@ -1809,12 +1973,11 @@ fn collect_handover_entry(
             return Ok(true);
         }
         let stale = entry.lock.as_ref().is_some_and(|lock| lock.is_stale(now));
-        let started = spawn.started_at.parse::<u64>().unwrap_or(0);
         // An unparsable started_at cannot prove the run fresh:
-        // fail closed and treat it as over the backstop, like
-        // the opencode path.
-        let over_backstop = started == 0 || now.saturating_sub(started) > max_run_secs;
-        if !stale && !over_backstop {
+        // fail closed like an overrun, reported as invalid,
+        // like the opencode path.
+        let start = spawn_start(spawn, now, max_run_secs);
+        if !stale && start == SpawnStart::Fresh {
             return Ok(false);
         }
         // A live, unclaimed request is preserved, never crashed:
@@ -1846,12 +2009,7 @@ fn collect_handover_entry(
             }
             return Ok(false);
         }
-        let why = match (stale, over_backstop) {
-            (true, true) => "stale and over max_run_secs",
-            (true, false) => "stale (no progress for the worker limit)",
-            (false, true) => "over max_run_secs",
-            (false, false) => unreachable!(),
-        };
+        let why = still_running_why(stale, start);
         // The crash reason names the backend that is still
         // running: the Muse wording is frozen (it is a handoff
         // fingerprint), and the external worker gets its own
@@ -1941,7 +2099,8 @@ fn collect_handover_entry(
     // The sidecar is only trusted once the watcher attested the
     // pair (handover state `completed`): the delegate is spawned
     // by the watcher, so a verdict present while the run is still
-    // `working` may be the worker's own forgery — it parks until
+    // `working` may be the worker's own forgery — it parks
+    // (heartbeat inside the backstop, escalation past it) until
     // the watcher marks the pair complete. The grader binding in
     // the merge is the second half of that boundary.
     if sidecar.is_some() && handover.state != HANDOVER_STATE_COMPLETED {
@@ -1949,10 +2108,16 @@ fn collect_handover_entry(
             "collect: {}: verdict sidecar present but handover state is {}, leaving parked until the watcher attests the pair",
             entry.package, handover.state
         );
-        if heartbeat_parked_log(queue, entry, now, dry_run) {
-            report.save_failed = true;
-        }
-        return Ok(false);
+        return park_or_escalate(
+            queue,
+            entry,
+            spawn,
+            report,
+            now,
+            dry_run,
+            max_run_secs,
+            "verdict sidecar present but unattested",
+        );
     }
     // The grader binding is the run's, not the handover
     // file's: the file's grader is only a record of what the
@@ -1994,10 +2159,16 @@ fn collect_handover_entry(
     };
     let (outcome, converted) = match merge {
         MuseVerdictMerge::Parked => {
-            if heartbeat_parked_log(queue, entry, now, dry_run) {
-                report.save_failed = true;
-            }
-            return Ok(false);
+            return park_or_escalate(
+                queue,
+                entry,
+                spawn,
+                report,
+                now,
+                dry_run,
+                max_run_secs,
+                "handover merge parked",
+            );
         }
         MuseVerdictMerge::Escalated {
             reason: _,
@@ -2370,18 +2541,25 @@ fn route_collected_outcome(
     let journal = dry_run.live() && (entry.needs_cancel_collection() || tokens.is_some());
     // One-shot collection may have inherited the daemon's single settlement slot.
     if journal && (queue.pending_collection.is_some() || queue.retire_charge.is_some()) {
-        queue
-            .defer_settlement(entry, dry_run)
-            .map_err(|e| e.to_string())?;
+        park_stamp_save_or_log(
+            report,
+            entry,
+            "settlement deferral",
+            queue.defer_settlement(entry, dry_run),
+        );
         return Ok(false);
     }
     let mut settlement = None;
     if let Some(split) = tokens.filter(|_| journal || dispatch.is_some()) {
-        // A one-shot pipeline has no ledger. Leave the spawn for the daemon.
+        // No observer: no ledger to settle against. Defer the
+        // settlement, leaving the spawn for a run that carries one.
         let Some(observer) = observer.as_deref_mut() else {
-            queue
-                .defer_settlement(entry, dry_run)
-                .map_err(|e| e.to_string())?;
+            park_stamp_save_or_log(
+                report,
+                entry,
+                "settlement deferral",
+                queue.defer_settlement(entry, dry_run),
+            );
             return Ok(false);
         };
         if dispatch.is_none() {
@@ -2393,9 +2571,12 @@ fn route_collected_outcome(
             Ok(bound) => settlement = Some(bound),
             Err(error) => {
                 eprintln!("collect: {}: deferring settlement: {error}", entry.package);
-                queue
-                    .defer_settlement(entry, dry_run)
-                    .map_err(|e| e.to_string())?;
+                park_stamp_save_or_log(
+                    report,
+                    entry,
+                    "settlement deferral",
+                    queue.defer_settlement(entry, dry_run),
+                );
                 return Ok(false);
             }
         }
@@ -2415,6 +2596,16 @@ fn route_collected_outcome(
         && Queue::sr_bound(entry)
         && !entry.testing_hold_applies(testing)
     {
+        // The ReadyToFile outcome proves the worker finished:
+        // stamp the spawn so the cap park keeps its filing
+        // evidence without holding a dispatcher concurrency
+        // slot as a live worker.
+        park_stamp_save_or_log(
+            report,
+            entry,
+            "finished stamp for cap-stopped entry",
+            queue.mark_spawn_finished(entry, dry_run),
+        );
         report.count_cap_stopped(ForgeKind::Obs.as_str(), &entry.instance);
         report.outcomes.push(DispatchEntryOutcome {
             package: entry.package.clone(),
@@ -3117,7 +3308,7 @@ fn opencode_executor(agent: &AgentSettings) -> Box<dyn UpdateExecutor> {
 /// built once by the caller and shared across passes; `packages`
 /// scopes the watcher (`None` means the config's packages, or the
 /// broad Factory default). `observer` is the daemon's budget
-/// observer (`Some`) or `None` on the one-shot path: with one, each
+/// observer (`Some` on the daemon and one-shot paths): with one, each
 /// dispatched action unit reserves budget before the worker runs and
 /// commits its estimated spend after the outcome (see
 /// `crate::dispatcher`). The review stages run before the
@@ -3337,6 +3528,7 @@ pub fn run_pipeline_once(
     dry_run: &DryRun,
     testing: &Testing,
     mut observer: Option<&mut Observer>,
+    sweep: Sweep,
     down_set: DownSet,
     metrics: &Metrics,
     // `scope_git_failures` carries the `--maintainer` scope's
@@ -3440,11 +3632,10 @@ pub fn run_pipeline_once(
     let collect_worker =
         Worker::new(&gateway, &DryRunExecutor, &config.home_project, dry_run).with_metrics(metrics);
     queue.retry_scope.clear();
-    let sweep = if observer.is_some() {
-        Sweep::Scheduled
-    } else {
-        Sweep::OneShot
-    };
+    // The sweep is the caller's, never inferred from the
+    // observer: both paths carry a budget observer now, and a
+    // one-shot run must not consume the daemon's pending update
+    // checks the way a scheduled cycle does.
     let UpdateDiscovery {
         entries,
         coverage,
@@ -7160,8 +7351,11 @@ fn poll_in_scope<'a>(
         .collect()
 }
 
+/// Which discovery sweep a pipeline pass runs: the daemon's
+/// scheduled cycle (consumes pending update checks), the
+/// one-shot CLI pass (never consumes them), or a requested wake.
 #[derive(Clone, Copy, PartialEq)]
-pub(crate) enum Sweep {
+pub enum Sweep {
     Scheduled,
     OneShot,
     Requested,
@@ -12780,6 +12974,7 @@ mod discovery_tests {
                     &live,
                     &Testing::new(false),
                     Some(&mut observer),
+                    Sweep::Scheduled,
                     DownSet::default(),
                     &Metrics::new(),
                     &[],
@@ -21426,6 +21621,7 @@ pub(crate) mod tests {
             &dry_run,
             &Testing::new(false),
             None,
+            Sweep::OneShot,
             DownSet::default(),
             &metrics,
             &[],
@@ -21472,6 +21668,7 @@ pub(crate) mod tests {
             &dry_run,
             &Testing::new(false),
             None,
+            Sweep::OneShot,
             DownSet::default(),
             &metrics,
             &[],
@@ -21531,6 +21728,7 @@ pub(crate) mod tests {
             &dry_run,
             &Testing::new(false),
             None,
+            Sweep::OneShot,
             DownSet::default(),
             &metrics,
             &[],
@@ -23878,10 +24076,11 @@ pub(crate) mod tests {
             drop(queue);
             queue = Queue::open(store).unwrap();
             assert_eq!(queue.pending_dispatch.as_ref().unwrap().key, key);
-            assert_eq!(
-                queue.find("foo").unwrap().spawn_record,
-                parked.find("foo").unwrap().spawn_record
-            );
+            // Spawn evidence unchanged apart from the finished
+            // stamp the deferred park records.
+            let mut expected = parked.find("foo").unwrap().spawn_record.clone();
+            expected.as_mut().unwrap().finished = true;
+            assert_eq!(queue.find("foo").unwrap().spawn_record, expected);
             assert!(queue.find("foo").unwrap().pending_filing.is_none());
         } else {
             request_cancel(&mut queue, &dry);
@@ -24226,9 +24425,11 @@ pub(crate) mod tests {
             queue = Queue::open(&store).unwrap();
             assert!(queue.pending_collection.is_none());
             assert!(queue.find("next").unwrap().spawn_record.is_none());
+            let mut expected = spawn.clone();
+            expected.finished = true;
             assert_eq!(
                 queue.find("foo").unwrap().spawn_record.as_ref(),
-                Some(&spawn)
+                Some(&expected)
             );
             assert!(queue.find("foo").unwrap().pending_filing.is_none());
             assert_eq!(std::fs::read(path).unwrap(), evidence);
@@ -24270,9 +24471,11 @@ pub(crate) mod tests {
         muse_collect(&mut queue, &dry, &mut None);
         drop(queue);
         let mut queue = Queue::open(&store).unwrap();
+        let mut expected = spawn.clone();
+        expected.finished = true;
         assert_eq!(
             queue.find("foo").unwrap().spawn_record.as_ref(),
-            Some(&spawn)
+            Some(&expected)
         );
         assert_eq!(std::fs::read(path).unwrap(), before);
         let mut settings = ObserverSettings {
@@ -25004,6 +25207,10 @@ pub(crate) mod tests {
             crate::queue::CancelPhase::Completed
         );
         assert!(capped.spawn_record.is_some() && capped.pending_filing.is_none());
+        assert!(
+            capped.spawn_record.as_ref().is_some_and(|s| s.finished),
+            "cap-stopped ReadyToFile park is proven finished"
+        );
         let mut replaced = capped.clone();
         replaced.run_generation += 1;
         assert!(!replaced.needs_cancel_collection());
@@ -30299,6 +30506,191 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Two proven-finished ReadyToFile entries (instances
+    /// "first"/"second", containers c1/c2) with completions
+    /// written, ready to collect. The first completion carries
+    /// metered tokens when `first_tokens` — with no observer
+    /// that defers its settlement instead of cap-stopping.
+    fn two_finished_entries(tag: &str, first_tokens: bool) -> (std::path::PathBuf, Queue, DryRun) {
+        let dir = test_dir(tag);
+        let workdir = dir.join("run-1");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let mut queue = tmp_queue(&dir);
+        let dry = DryRun::new(false);
+        let mut gateway = leap_gateway();
+        gateway
+            .by_instance
+            .insert("first".to_string(), leap_gateway());
+        gateway
+            .by_instance
+            .insert("second".to_string(), leap_gateway());
+        let executor = CompletedExecutor;
+        let run_worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        let mut entry = leap_entry();
+        entry.instance = "first".to_string();
+        entry.spawn_record = Some(SpawnRecord::new(
+            "run-1",
+            "c1",
+            "c1",
+            workdir.to_str().unwrap(),
+        ));
+        queue
+            .add(entry.clone(), DedupChecks::none(), &dry)
+            .expect("queue add");
+        let run_outcome = run_worker.run(&entry, &mut queue);
+        let WorkerOutcome::ReadyToFile { filing, .. } = run_outcome else {
+            panic!("expected run() to reach ReadyToFile, got {run_outcome:?}");
+        };
+        let verdict = OcrVerdict::go(
+            filing.tree.clone(),
+            "ocr-run-1".to_string(),
+            Some("ocr-model".to_string()),
+            "2026-12-09T17:30:00Z".to_string(),
+        )
+        .unwrap();
+        let mut completion = collect_completion(
+            (*filing).clone(),
+            verdict,
+            filing.tree.clone(),
+            filing.source_project.clone(),
+        );
+        if first_tokens {
+            completion.tokens_input = Some(100);
+            completion.tokens_cache_read = Some(0);
+            completion.tokens_cache_write = Some(0);
+            completion.tokens_out = Some(50);
+            completion.model = Some("anthropic/claude-opus-4-1".to_string());
+        }
+        write_completion(&workdir, &completion);
+        let workdir2 = dir.join("run-2");
+        std::fs::create_dir_all(&workdir2).unwrap();
+        let mut second = leap_entry();
+        second.instance = "second".to_string();
+        second.status = "in_progress".to_string();
+        second.lock = Some(ItemLock::new("worker", now_unix()));
+        second.spawn_record = Some(SpawnRecord::new(
+            "run-2",
+            "c2",
+            "c2",
+            workdir2.to_str().unwrap(),
+        ));
+        queue
+            .add(second, DedupChecks::none(), &dry)
+            .expect("queue add");
+        let mut completion2 = completion.clone();
+        completion2.run_id = "run-2".to_string();
+        completion2.tokens_input = None;
+        completion2.tokens_cache_read = None;
+        completion2.tokens_cache_write = None;
+        completion2.tokens_out = None;
+        completion2.model = None;
+        write_completion(&workdir2, &completion2);
+        queue.save(&dry).unwrap();
+        (dir, queue, dry)
+    }
+
+    fn collect_two_finished(queue: &mut Queue, dry: &DryRun) -> Result<DispatchReport, String> {
+        let mut gateway = leap_gateway();
+        gateway
+            .by_instance
+            .insert("first".to_string(), leap_gateway());
+        gateway
+            .by_instance
+            .insert("second".to_string(), leap_gateway());
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", dry);
+        let inspector = FakeInspector::new();
+        inspector.state("c1", ContainerState::Exited { exit_code: 0 });
+        inspector.state("c2", ContainerState::Exited { exit_code: 0 });
+        let mut config = test_config();
+        config.daily_sr_cap = Some(0);
+        collect_finished_runs(
+            queue,
+            &mut None,
+            &config,
+            dry,
+            false,
+            &worker,
+            &inspector,
+            now_unix(),
+        )
+    }
+
+    #[test]
+    fn collect_cap_stop_save_failure_stays_local_to_the_entry() {
+        // The finished stamp's save fails for the first
+        // cap-stopped entry: collection must not abort before
+        // its heartbeat and outcome save, stranding the finished
+        // entry behind it. The failure rides `save_failed`, both
+        // entries cap-stop, and the later saves persist both
+        // finished stamps.
+        let (dir, mut queue, dry) = two_finished_entries("cap-save-fail", false);
+        crate::atomic::FAIL_RENAME.set(Some(queue.path().into()));
+        let report = collect_two_finished(&mut queue, &dry).unwrap();
+        assert!(crate::atomic::FAIL_RENAME.take().is_none());
+        assert!(report.save_failed, "failed stamp save is reported");
+        assert_eq!(report.cap_stopped, 2);
+        assert_eq!(
+            report
+                .outcomes
+                .iter()
+                .filter(|o| o.outcome == "cap-stopped")
+                .count(),
+            2
+        );
+        let disk = Queue::open_read(queue.path()).unwrap();
+        for instance in ["first", "second"] {
+            let stored = disk
+                .entries()
+                .iter()
+                .find(|e| e.instance == instance)
+                .expect("stored entry");
+            assert!(stored.pending_filing.is_none());
+            assert!(
+                stored.spawn_record.as_ref().is_some_and(|s| s.finished),
+                "{instance} cap park is proven finished on disk"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_deferred_settlement_save_failure_stays_local_to_the_entry() {
+        // Same park-stamp class as the cap stop: deferring the
+        // first entry's settlement stamps finished in memory
+        // before saving, and a failed save must not abort
+        // collection before the finished entry behind it.
+        let (dir, mut queue, dry) = two_finished_entries("defer-save-fail", true);
+        crate::atomic::FAIL_RENAME.set(Some(queue.path().into()));
+        let report = collect_two_finished(&mut queue, &dry).unwrap();
+        assert!(crate::atomic::FAIL_RENAME.take().is_none());
+        assert!(report.save_failed, "failed deferral save is reported");
+        assert_eq!(report.cap_stopped, 1, "second entry still collects");
+        let disk = Queue::open_read(queue.path()).unwrap();
+        let first = disk
+            .entries()
+            .iter()
+            .find(|e| e.instance == "first")
+            .expect("first entry");
+        assert!(
+            first
+                .spawn_record
+                .as_ref()
+                .is_some_and(|s| s.finished && s.settlement_deferred),
+            "deferred park is proven finished on disk"
+        );
+        let second = disk
+            .entries()
+            .iter()
+            .find(|e| e.instance == "second")
+            .expect("second entry");
+        assert!(
+            second.spawn_record.as_ref().is_some_and(|s| s.finished),
+            "second cap park is proven finished on disk"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn collect_records_one_worker_run_across_capped_cycles() {
         // Two capped cycles and one release count one execution
@@ -30694,6 +31086,127 @@ pub(crate) mod tests {
         let kept = reloaded.find("foo").unwrap();
         assert!(kept.spawn_record.is_some());
         assert!(kept.lock.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spawn_start_and_still_running_why_keep_invalid_distinct() {
+        let now = 1_000_000;
+        let at = |started: &str| {
+            let mut spawn = SpawnRecord::new("run-1", "c1", "c1", "/srv/work/run-1");
+            spawn.started_at = started.to_string();
+            spawn_start(&spawn, now, 3600)
+        };
+        assert!(at(&(now - 60).to_string()) == SpawnStart::Fresh);
+        assert!(at(&(now - 7200).to_string()) == SpawnStart::OverBackstop);
+        for invalid in ["bogus", "0", &(now + 60).to_string()] {
+            assert!(at(invalid) == SpawnStart::Invalid, "{invalid}");
+        }
+        assert_eq!(
+            still_running_why(true, SpawnStart::Invalid),
+            "stale and invalid or unknown started_at"
+        );
+        assert_eq!(
+            still_running_why(false, SpawnStart::Invalid),
+            "invalid or unknown started_at"
+        );
+        assert_eq!(
+            still_running_why(true, SpawnStart::OverBackstop),
+            "stale and over max_run_secs"
+        );
+        assert_eq!(
+            still_running_why(false, SpawnStart::OverBackstop),
+            "over max_run_secs"
+        );
+    }
+
+    #[test]
+    fn collect_park_past_backstop_escalates_instead_of_heartbeating() {
+        // A park that cannot prove the run stopped heartbeats
+        // only inside the run backstop: past max_run_secs the
+        // entry escalates for triage (spawn kept as evidence)
+        // instead of heartbeating forever. Every park reason
+        // shares the bound: inspect error, no container, and a
+        // backend with no collector.
+        let dir = test_dir("park-past-backstop");
+        let workdir = dir.join("run-1");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let mut queue = tmp_queue(&dir);
+        let dry = DryRun::new(false);
+        let now = now_unix();
+        let past = now - 7 * 60 * 60;
+        let mut spawns = Vec::new();
+        let mut inspect_spawn = SpawnRecord::new("run-1", "c1", "c1", workdir.to_str().unwrap());
+        inspect_spawn.started_at = past.to_string();
+        spawns.push(("foo", inspect_spawn));
+        let mut no_container = SpawnRecord::new("run-2", "c2", "c2", workdir.to_str().unwrap());
+        no_container.container_id = None;
+        no_container.container_name = None;
+        no_container.started_at = past.to_string();
+        spawns.push(("bar", no_container));
+        let mut no_collector = SpawnRecord::new("run-3", "c3", "c3", workdir.to_str().unwrap());
+        no_collector.backend = AgentBackend::Auto;
+        no_collector.started_at = past.to_string();
+        spawns.push(("baz", no_collector));
+        let mut invalid = SpawnRecord::new("run-4", "c4", "c4", workdir.to_str().unwrap());
+        invalid.started_at = "bogus".to_string();
+        spawns.push(("qux", invalid));
+        let mut zero = SpawnRecord::new("run-5", "c5", "c5", workdir.to_str().unwrap());
+        zero.started_at = "0".to_string();
+        spawns.push(("quux", zero));
+        let mut future = SpawnRecord::new("run-6", "c6", "c6", workdir.to_str().unwrap());
+        future.started_at = (now + 3600).to_string();
+        spawns.push(("corge", future));
+        for (package, spawn) in spawns {
+            let mut entry = leap_entry();
+            entry.package = package.to_string();
+            let mut lock = ItemLock::new("worker", now);
+            lock.locked_at = (now - 7200).to_string();
+            lock.last_progress_at = (now - 3600).to_string();
+            entry.lock = Some(lock);
+            entry.spawn_record = Some(spawn);
+            queue
+                .add(entry, DedupChecks::none(), &dry)
+                .expect("queue add");
+        }
+        let gateway = gateway_for_leap_foo();
+        let executor = DryRunExecutor;
+        let worker = crash_worker(&gateway, &executor, &dry);
+        let inspector = FakeInspector::new();
+        inspector.fail_inspect("podman inspect failed: boom");
+        let report = collect_finished_runs(
+            &mut queue,
+            &mut None,
+            &test_config(),
+            &dry,
+            false,
+            &worker,
+            &inspector,
+            now,
+        )
+        .unwrap();
+        assert_eq!(report.escalated, 6);
+        for package in ["foo", "bar", "baz", "qux", "quux", "corge"] {
+            let stored = queue.find(package).unwrap();
+            assert_eq!(stored.status, "escalated", "{package}");
+            assert!(
+                stored.spawn_record.is_some(),
+                "{package} keeps spawn evidence"
+            );
+            assert!(stored.lock.is_none(), "{package}");
+            let reason = stored.escalation_reason.as_deref().unwrap_or("");
+            if ["qux", "quux", "corge"].contains(&package) {
+                // Invalid/zero start: reported as invalid, never
+                // as a measured max_run_secs overrun.
+                assert!(
+                    reason.contains("invalid or unknown started_at")
+                        && !reason.contains("past max_run_secs"),
+                    "{package}: {reason}"
+                );
+            } else {
+                assert!(reason.contains("max_run_secs"), "{package}: {reason}");
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
