@@ -4411,7 +4411,8 @@ impl<'a> ReviewQueue<'a> {
                             || existing.grace_tier.is_some()
                             || existing.grace_fingerprint.is_some()
                             || existing.grace_started.is_some()
-                            || existing.pending_action_intent.is_some()
+                            || (existing.pending_action_intent.is_some()
+                                && !is_forward_intent(existing.pending_action_intent.as_deref()))
                             || existing.approval_approver.is_some())
                     {
                         existing.grace_until = None;
@@ -5197,9 +5198,41 @@ impl<'a> ReviewQueue<'a> {
     /// Clear the forward filing intent: the POST proved nothing
     /// landed, or live re-evaluation reconciled it. Clears in
     /// this view and the store behind it, like
-    /// `clear_action_intent`.
+    /// `clear_action_intent`. Only a forward intent clears: a
+    /// standing follow-up write is another action's evidence,
+    /// and erasing it here would let the forward file over it
+    /// — the caller's `record_forward_intent` then refuses
+    /// first-wins and the forward defers.
     pub fn clear_forward_intent(&mut self, instance: &str, reference: &str) {
-        self.clear_action_intent(instance, reference);
+        if is_forward_intent(self.action_intent(instance, reference).as_deref()) {
+            self.clear_action_intent(instance, reference);
+        }
+    }
+
+    /// Record the foreign-duplicate condition on the standing
+    /// forward intent: the forward landed beside a foreign
+    /// duplicate and its exact id is not yet reconciled, so
+    /// adoption must escalate instead of reconciling clean.
+    /// View and store, like `clear_action_intent`, so a save
+    /// through either carries the marker.
+    pub fn note_forward_foreign_duplicate(&mut self, instance: &str, reference: &str) {
+        if let Some(i) = self.position(instance, reference)
+            && let Some(intent) = &self.records[i].pending_action_intent
+            && is_forward_intent(Some(intent))
+        {
+            self.records[i].pending_action_intent =
+                Some(crate::queue::mark_intent_foreign_duplicate(intent));
+        }
+        for record in self.store.reviews_mut() {
+            if record.instance == instance
+                && record.reference == reference
+                && let Some(intent) = &record.pending_action_intent
+                && is_forward_intent(Some(intent))
+            {
+                record.pending_action_intent =
+                    Some(crate::queue::mark_intent_foreign_duplicate(intent));
+            }
+        }
     }
 
     /// Reclaim locks that are old and stale (see
@@ -45826,6 +45859,51 @@ mod tests {
         let record = queue.find("default", "obs:123").unwrap();
         assert_eq!(record.grace_until.as_deref(), Some("606800"));
         assert_eq!(record.grace_tier.as_deref(), Some("package"));
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn set_classification_forward_intent_alone_drops_no_grace_repeatedly() {
+        // A retained forward intent alone must not keep the
+        // grace-drop trigger true: reclassifying the same
+        // non-accept record appends no "grace dropped" audit
+        // line when nothing was cleared, and the intent stands.
+        let path = tmp_path("classify-forward-intent-grace");
+        let live_run = live();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let mut record = ReviewRecord::new(
+            "obs:123",
+            "default",
+            "obs",
+            "bump foo",
+            "someone",
+            Some(fake_pr_binding()),
+        );
+        record.pending_action_intent = Some("file forward for foo".to_string());
+        queue.upsert(record);
+        for _ in 0..2 {
+            assert!(queue.set_classification(
+                "default",
+                "obs:123",
+                "auto",
+                "comment",
+                Some("clean-bump"),
+                "1"
+            ));
+        }
+        let record = queue.find("default", "obs:123").unwrap();
+        assert_eq!(
+            record.pending_action_intent.as_deref(),
+            Some("file forward for foo")
+        );
+        assert!(
+            !record.audit_log.iter().any(|l| l.contains("grace dropped")),
+            "no grace was dropped: {:?}",
+            record.audit_log
+        );
         queue.save(&live_run).unwrap();
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));

@@ -79,7 +79,8 @@ use crate::ident::split_repository;
 use crate::obs_gateway::{FilingError, ObsGateway};
 use crate::queue::{
     DecisionRecord, HandoffKind, HandoffRecord, OCR_REVIEW_STEP, PendingFiling, Queue, QueueEntry,
-    VerdictProof, graduation_releases, instance_key, now_iso, now_unix, testing_hold_withholds,
+    VerdictProof, graduation_releases, instance_key, intent_escalates_on_reconcile, now_iso,
+    now_unix, testing_hold_withholds,
 };
 use crate::review_queue::{FORWARD_INTENT_PREFIX, ReviewQueue, ReviewRecord, is_forward_intent};
 use crate::scope::{ValidationContext, specified_repository};
@@ -398,8 +399,115 @@ enum FileOutcome {
     /// the filing, the lock, or any backoff — the owner rebuilds
     /// the filing when its worker hands one over.
     Skipped { reason: String },
-    /// Authentication failed: stop the whole run.
-    AuthFailed { forge: &'static str },
+    /// Authentication failed: stop the whole run. `unresolved`
+    /// marks an auth failure during the exact lookup after a
+    /// known filing (filed-foreign): the filing landed, so the
+    /// durable intent stands marked for reconciliation. A POST
+    /// auth refusal or a pre-POST auth failure proves nothing
+    /// landed and is not unresolved: the intent clears.
+    AuthFailed {
+        forge: &'static str,
+        unresolved: bool,
+    },
+}
+
+/// Record a landed direct filing and persist it immediately:
+/// the filed mark (sr_id, filed evidence, baseline handle), the
+/// outcomes-ledger submit row for a submit filing, and the
+/// filed decision (the daily-cap count), saved before the next
+/// entry — a crash after filing must not lose the id, the cap
+/// count or the ledger row and file the same change twice next
+/// cycle. The one recording rule the Filed and FiledForeign
+/// arms share; `escalate_reason` escalates the entry for the
+/// foreign duplicate beside the landed filing instead of
+/// marking it done. Both writes propagate: a lost save fails
+/// the run loudly instead of refiling next cycle. The open-SR
+/// dedup is the backstop, not the plan.
+#[allow(clippy::too_many_arguments)]
+fn record_direct_filed(
+    queue: &mut Queue,
+    gateway: &dyn ObsGateway,
+    package: &str,
+    instance: &str,
+    filing: &PendingFiling,
+    filing_instance: Option<&str>,
+    id: &str,
+    escalate_reason: Option<&str>,
+    dry_run: &DryRun,
+) -> Result<(), GeectlError> {
+    // An unresolvable filing alias records "": the delta watch
+    // only observes enumerated instances, so a decline on an
+    // unlisted URL is never seen on any instance — "" matches
+    // no real alias (fail-closed, never a wrong match). The
+    // package name as filed is the SR source package (the
+    // devel name when renamed).
+    let filed_package = filing
+        .source_packages
+        .first()
+        .map(String::as_str)
+        .unwrap_or(package);
+    match escalate_reason {
+        Some(reason) => queue
+            .mark_filed_escalated_for(
+                package,
+                instance,
+                id,
+                filing_instance.unwrap_or(""),
+                filed_package,
+                reason,
+                dry_run,
+            )
+            .map_err(|err| {
+                store_error(&format!(
+                    "cannot record filed-foreign {package} as {id}: {err}"
+                ))
+            })?,
+        None => queue
+            .mark_filed_for(
+                package,
+                instance,
+                id,
+                filing_instance.unwrap_or(""),
+                filed_package,
+                dry_run,
+            )
+            .map_err(|err| store_error(&format!("cannot mark {package} filed as {id}: {err}")))?,
+    }
+    if filing.kind == "submit" && dry_run.live() {
+        // Pin only round-trippable aliases: a synthetic "default" may name another client.
+        let resolved = gateway.resolve_instance(instance).ok();
+        let alias = resolved
+            .as_ref()
+            .filter(|target| {
+                gateway
+                    .resolve_instance(&target.alias)
+                    .is_ok_and(|route| route.url == target.url)
+            })
+            .map_or(instance, |r| r.alias.as_str());
+        if let Some(at) = queue
+            .find_for(package, instance)
+            .and_then(|e| e.filed_at.as_deref())
+            .and_then(|s| s.parse().ok())
+        {
+            let url = resolved.as_ref().map_or("", |r| r.url.as_str());
+            queue.outcomes.submitted(package, alias, id, at, url);
+        }
+    }
+    queue.record_decision(
+        DecisionRecord {
+            package: package.to_string(),
+            decision: "filed".to_string(),
+            landed_id: Some(id.to_string()),
+            at: now_iso(),
+            instance: instance.to_string(),
+        },
+        dry_run,
+    );
+    queue.save(dry_run).map_err(|err| {
+        store_error(&format!(
+            "cannot save the queue after filing {package}: {err}"
+        ))
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -613,72 +721,17 @@ fn run_direct_filings(
                     sr_id: Some(id.clone()),
                     forward: false,
                 });
-                // The filed id is marked and saved immediately: a
-                // crash after filing must not lose the id and file
-                // the same change twice next cycle. Both writes
-                // propagate: a lost save loses the filed decision
-                // (and the daily-cap count with it), so the run
-                // fails loudly instead of refiling next cycle. The
-                // open-SR dedup is the backstop, not the plan.
-                queue
-                    .mark_filed_for(
-                        &package,
-                        &instance,
-                        &id,
-                        // An unresolvable filing alias records "":
-                        // the delta watch only observes enumerated
-                        // instances, so a decline on an unlisted
-                        // URL is never seen on any instance — ""
-                        // matches no real alias (fail-closed, never
-                        // a wrong match).
-                        filing_instance.unwrap_or(""),
-                        // The package name as filed: the SR source
-                        // package (the devel name when renamed).
-                        filing
-                            .source_packages
-                            .first()
-                            .map(String::as_str)
-                            .unwrap_or(&package),
-                        dry_run,
-                    )
-                    .map_err(|err| {
-                        store_error(&format!("cannot mark {package} filed as {id}: {err}"))
-                    })?;
-                if filing.kind == "submit" && dry_run.live() {
-                    // Pin only round-trippable aliases: a synthetic "default" may name another client.
-                    let resolved = gateway.resolve_instance(&instance).ok();
-                    let alias = resolved
-                        .as_ref()
-                        .filter(|target| {
-                            gateway
-                                .resolve_instance(&target.alias)
-                                .is_ok_and(|route| route.url == target.url)
-                        })
-                        .map_or(instance.as_str(), |r| r.alias.as_str());
-                    if let Some(at) = queue
-                        .find_for(&package, &instance)
-                        .and_then(|e| e.filed_at.as_deref())
-                        .and_then(|s| s.parse().ok())
-                    {
-                        let url = resolved.as_ref().map_or("", |r| r.url.as_str());
-                        queue.outcomes.submitted(&package, alias, &id, at, url);
-                    }
-                }
-                queue.record_decision(
-                    DecisionRecord {
-                        package: package.clone(),
-                        decision: "filed".to_string(),
-                        landed_id: Some(id),
-                        at: now_iso(),
-                        instance: instance.clone(),
-                    },
+                record_direct_filed(
+                    queue,
+                    gateway,
+                    &package,
+                    &instance,
+                    &filing,
+                    filing_instance,
+                    &id,
+                    None,
                     dry_run,
-                );
-                queue.save(dry_run).map_err(|err| {
-                    store_error(&format!(
-                        "cannot save the queue after filing {package}: {err}"
-                    ))
-                })?;
+                )?;
             }
             FileOutcome::Planned => {
                 report.direct_planned += 1;
@@ -717,46 +770,38 @@ fn run_direct_filings(
             FileOutcome::FiledForeign { reason, filed_id } => {
                 // The filing landed: record the id like a filed
                 // outcome (cap count, filed evidence, baseline
-                // handle) and escalate for the foreign duplicate
-                // beside it. Without an id (no exact lookup for
+                // handle, outcomes ledger) and persist before
+                // the next entry, escalating for the foreign
+                // duplicate beside it. A crash before the save
+                // would leave only the generic intent on disk,
+                // which could later reconcile as an ordinary
+                // success. Without an id (no exact lookup for
                 // the arm) the escalation alone records it, with
-                // the filing error in the reason.
+                // the filing error in the reason, likewise saved
+                // immediately.
                 queue.clear_pending_filing_for(&package, &instance, dry_run);
                 if let Some(id) = &filed_id {
-                    queue
-                        .mark_filed_escalated_for(
-                            &package,
-                            &instance,
-                            id,
-                            filing_instance.unwrap_or(""),
-                            filing
-                                .source_packages
-                                .first()
-                                .map(String::as_str)
-                                .unwrap_or(&package),
-                            &reason,
-                            dry_run,
-                        )
-                        .map_err(|err| {
-                            store_error(&format!(
-                                "cannot record filed-foreign {package} as {id}: {err}"
-                            ))
-                        })?;
-                    queue.record_decision(
-                        DecisionRecord {
-                            package: package.clone(),
-                            decision: "filed".to_string(),
-                            landed_id: Some(id.clone()),
-                            at: now_iso(),
-                            instance: instance.clone(),
-                        },
+                    record_direct_filed(
+                        queue,
+                        gateway,
+                        &package,
+                        &instance,
+                        &filing,
+                        filing_instance,
+                        id,
+                        Some(&reason),
                         dry_run,
-                    );
+                    )?;
                     report.direct_filed += 1;
                 } else {
                     queue
                         .escalate_for(&package, &instance, &reason, dry_run)
                         .map_err(|err| store_error(&format!("cannot escalate {package}: {err}")))?;
+                    queue.save(dry_run).map_err(|err| {
+                        store_error(&format!(
+                            "cannot save the queue after escalating {package}: {err}"
+                        ))
+                    })?;
                 }
                 report.escalated += 1;
                 report.outcomes.push(SubmitterEntryOutcome {
@@ -984,7 +1029,7 @@ fn run_direct_filings(
                     });
                 }
             }
-            FileOutcome::AuthFailed { forge } => {
+            FileOutcome::AuthFailed { forge, .. } => {
                 // Auth stops the whole run with an error: every
                 // further filing would fail the same way, and the
                 // token needs a human. The pending filings stay
@@ -1224,7 +1269,9 @@ fn file_pending_filing(
     if dry_run.live()
         && let Some(intent) = entry.action_intent.clone()
     {
-        return reconcile_residue_intent(queue, gateway, entry, filing, &intent, dry_run);
+        return reconcile_residue_intent(
+            queue, gateway, entry, filing, &intent, lock_fresh, dry_run,
+        );
     }
     // The exact-tree check: the entry's gate stamp exists, names
     // the filing's tree, and carries a GREEN build + PASS review —
@@ -1257,7 +1304,10 @@ fn file_pending_filing(
                     "OBS"
                 };
                 let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
-                return FileOutcome::AuthFailed { forge };
+                return FileOutcome::AuthFailed {
+                    forge,
+                    unresolved: false,
+                };
             }
             if err.kind() == ErrorKind::NotFound {
                 // The branch is gone (deleted branch project or
@@ -1298,7 +1348,10 @@ fn file_pending_filing(
         Err(err) => {
             if is_auth_error(&err) {
                 let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
-                return FileOutcome::AuthFailed { forge: "OBS" };
+                return FileOutcome::AuthFailed {
+                    forge: "OBS",
+                    unresolved: false,
+                };
             }
             let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
             restore_attempt_on_pre_failure(queue, entry, lock_fresh, dry_run);
@@ -1345,7 +1398,10 @@ fn file_pending_filing(
         Err(err) => {
             if is_auth_error(&err) {
                 let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
-                return FileOutcome::AuthFailed { forge: "OBS" };
+                return FileOutcome::AuthFailed {
+                    forge: "OBS",
+                    unresolved: false,
+                };
             }
             let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
             restore_attempt_on_pre_failure(queue, entry, lock_fresh, dry_run);
@@ -1405,6 +1461,9 @@ fn file_pending_filing(
         // a crash cannot resurrect a cleared intent. The next
         // cycle's residue check reconciles before any re-POST.
         FileOutcome::Retryable {
+            unresolved: true, ..
+        }
+        | FileOutcome::AuthFailed {
             unresolved: true, ..
         }
         | FileOutcome::FiledForeign { .. } => {
@@ -1610,6 +1669,7 @@ fn reconcile_residue_intent(
     entry: &QueueEntry,
     filing: &PendingFiling,
     intent: &str,
+    lock_fresh: bool,
     dry_run: &DryRun,
 ) -> FileOutcome {
     let exact = match filing.kind.as_str() {
@@ -1630,6 +1690,20 @@ fn reconcile_residue_intent(
         }
     };
     match exact {
+        Ok(ExactOpenSr::Adopted(id)) if intent_escalates_on_reconcile(intent) => {
+            // The intent carries the foreign-duplicate
+            // condition: adoption records the exact id and
+            // escalates for the duplicate beside it instead of
+            // filing clean.
+            let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
+            FileOutcome::FiledForeign {
+                reason: format!(
+                    "filed for {} as {id} but a foreign duplicate stands next to it; unreconciled action intent: {intent}",
+                    entry.package
+                ),
+                filed_id: Some(id),
+            }
+        }
         Ok(ExactOpenSr::Adopted(id)) => FileOutcome::Filed(id),
         Ok(ExactOpenSr::Ambiguous(ids)) => {
             // One of the exact requests is the possibly-landed
@@ -1659,15 +1733,23 @@ fn reconcile_residue_intent(
         Err(err) => {
             let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
             if is_auth_error(&err) {
-                return FileOutcome::AuthFailed { forge: "OBS" };
+                return FileOutcome::AuthFailed {
+                    forge: "OBS",
+                    unresolved: true,
+                };
             }
+            // A read-only reconciliation failure before any new
+            // POST: restore the fresh lock attempt and report
+            // reached_post false, so the validator-refusal
+            // streak stands. The intent stays unresolved.
+            restore_attempt_on_pre_failure(queue, entry, lock_fresh, dry_run);
             FileOutcome::Retryable {
                 reason: format!(
                     "cannot reconcile the unreconciled filing intent for {}: {err}",
                     entry.package
                 ),
                 validator_refusal_rule: None,
-                reached_post: true,
+                reached_post: false,
                 unresolved: true,
             }
         }
@@ -1790,6 +1872,8 @@ fn recorded_exact_id(ids: &[String]) -> String {
 /// Multiple exact open requests record one exact id
 /// ([`recorded_exact_id`]) and escalate naming them all.
 fn filed_foreign_outcome(
+    queue: &mut Queue,
+    entry: &QueueEntry,
     exact: Result<ExactOpenSr, GeectlError>,
     package: &str,
     what: &str,
@@ -1816,17 +1900,26 @@ fn filed_foreign_outcome(
                 filed_id: Some(recorded),
             }
         }
-        Ok(ExactOpenSr::None) => FileOutcome::Retryable {
-            reason: format!(
-                "{what} filed for {package} but a foreign duplicate stands next to it and no exact open request could be reconciled yet: {err}"
-            ),
-            validator_refusal_rule: None,
-            reached_post: true,
-            unresolved: true,
-        },
+        Ok(ExactOpenSr::None) => {
+            // The duplicate condition rides the retained intent
+            // until adoption records the id and escalates.
+            queue.note_foreign_duplicate_intent_for(&entry.package, &entry.instance);
+            FileOutcome::Retryable {
+                reason: format!(
+                    "{what} filed for {package} but a foreign duplicate stands next to it and no exact open request could be reconciled yet: {err}"
+                ),
+                validator_refusal_rule: None,
+                reached_post: true,
+                unresolved: true,
+            }
+        }
         Err(lookup_err) => {
+            queue.note_foreign_duplicate_intent_for(&entry.package, &entry.instance);
             if is_auth_error(&lookup_err) {
-                return FileOutcome::AuthFailed { forge: "OBS" };
+                return FileOutcome::AuthFailed {
+                    forge: "OBS",
+                    unresolved: true,
+                };
             }
             FileOutcome::Retryable {
                 reason: format!(
@@ -1889,7 +1982,10 @@ fn file_submit(
                     Ok(ExactOpenSr::None) => {}
                     Err(err) => {
                         if is_auth_error(&err) {
-                            return FileOutcome::AuthFailed { forge: "OBS" };
+                            return FileOutcome::AuthFailed {
+                                forge: "OBS",
+                                unresolved: false,
+                            };
                         }
                         restore_attempt_on_pre_failure(queue, entry, lock_fresh, dry_run);
                         return FileOutcome::Retryable {
@@ -1911,7 +2007,10 @@ fn file_submit(
         Ok(false) => {}
         Err(err) => {
             if is_auth_error(&err) {
-                return FileOutcome::AuthFailed { forge: "OBS" };
+                return FileOutcome::AuthFailed {
+                    forge: "OBS",
+                    unresolved: false,
+                };
             }
             // The check runs before the POST: nothing was
             // attempted, so give back the attempt the lock take
@@ -1942,6 +2041,8 @@ fn file_submit(
         Err(err) => {
             if dry_run.live() && is_filed_foreign_duplicate(&err.error().error) {
                 return filed_foreign_outcome(
+                    queue,
+                    entry,
                     exact_open_submit_request(gateway, filing, package),
                     &entry.package,
                     "submit request",
@@ -1971,7 +2072,10 @@ fn file_submit(
                     Ok(ExactOpenSr::None) => {}
                     Err(lookup_err) => {
                         if is_auth_error(&lookup_err) {
-                            return FileOutcome::AuthFailed { forge: "OBS" };
+                            return FileOutcome::AuthFailed {
+                                forge: "OBS",
+                                unresolved: false,
+                            };
                         }
                         // The POST was attempted and refused; the
                         // filing stays and the pre-check adopts
@@ -2268,6 +2372,8 @@ fn file_maintenance_obs(
         Err(err) => {
             if dry_run.live() && is_filed_foreign_duplicate(&err.error().error) {
                 return filed_foreign_outcome(
+                    queue,
+                    entry,
                     exact_open_maintenance_incident(gateway, filing),
                     &entry.package,
                     "maintenance incident",
@@ -2515,7 +2621,10 @@ fn map_filing_error(
 ) -> FileOutcome {
     let err = err.error();
     if is_auth_error(&err.error) {
-        return FileOutcome::AuthFailed { forge };
+        return FileOutcome::AuthFailed {
+            forge,
+            unresolved: false,
+        };
     }
     if is_filed_foreign_duplicate(&err.error) {
         // The arms intercept this before the map to reconcile
@@ -4045,7 +4154,8 @@ fn evaluate_forward_for_record(
             states,
         ) {
             Ok(ExactOpenSr::Adopted(id)) => {
-                if decision.filing == ForwardFiling::File {
+                let marked = intent_escalates_on_reconcile(&intent);
+                if decision.filing == ForwardFiling::File && !marked {
                     // DUE re-files the changed tree: the landed
                     // exact filing records its filed decision
                     // (the cap count `file_forward`'s cap check
@@ -4056,6 +4166,27 @@ fn evaluate_forward_for_record(
                     record_forward_filed_decision(queue, candidate, &id, dry_run)?;
                 } else {
                     record_reconciled_forward(queue, candidate, &id, dry_run)?;
+                }
+                if marked {
+                    // The intent carries the foreign-duplicate
+                    // condition: the exact id and cap count
+                    // recorded above, and the duplicate beside
+                    // it escalates instead of reconciling clean
+                    // or re-filing over it.
+                    let reason = format!(
+                        "forward for {} filed as {id} but a foreign duplicate stands next to it; unreconciled action intent: {intent}",
+                        candidate.package
+                    );
+                    let mut reviews = ReviewQueue::new(queue);
+                    reviews.escalate(
+                        &candidate.instance,
+                        &candidate.reference,
+                        &reason,
+                        None,
+                        &candidate.fingerprint,
+                    );
+                    save_reviews(&mut reviews, dry_run)?;
+                    return Ok(ForwardOutcome::Escalated(reason));
                 }
                 reconciled_note = Some(format!(
                     "unreconciled action intent reconciled as exact forward {id}: {intent}"
@@ -4092,6 +4223,25 @@ fn evaluate_forward_for_record(
                 return Ok(ForwardOutcome::Escalated(reason));
             }
             Ok(ExactOpenSr::None) => {
+                if intent_escalates_on_reconcile(&intent) {
+                    // Known foreign duplicate, exact id still
+                    // unreconciled: never clear the marker on a
+                    // detection, InFactory, Ask or DUE re-file.
+                    let reason = format!(
+                        "forward for {} filed but a foreign duplicate stands next to it and no exact forward could be reconciled; unreconciled action intent: {intent}",
+                        candidate.package
+                    );
+                    let mut reviews = ReviewQueue::new(queue);
+                    reviews.escalate(
+                        &candidate.instance,
+                        &candidate.reference,
+                        &reason,
+                        None,
+                        &candidate.fingerprint,
+                    );
+                    save_reviews(&mut reviews, dry_run)?;
+                    return Ok(ForwardOutcome::Escalated(reason));
+                }
                 let mut reviews = ReviewQueue::new(queue);
                 if matches!(
                     decision.verdict,
@@ -5182,15 +5332,95 @@ fn record_reconciled_forward(
 }
 
 /// The forward that is exactly this filing in one of `states`,
-/// if one stands: a request from the devel project/package to
-/// Factory under the judged Factory name, created by the acting
-/// login (when known), carrying the filing's description, not
-/// superseded. The filed-foreign arm judges the open states;
-/// the ambiguous reconcile judges the states its verdict can
-/// mask. More than one exact match is ambiguous:
+/// if one stands: a single submit action matching the generated
+/// forward payload — source the devel project itself (never a
+/// branch of it) and package, target Factory under the judged
+/// Factory name, no cleanup or other accept option the payload
+/// never sets — created by the acting login (when known),
+/// carrying the filing's description, no title/priority/
+/// accept-at metadata, not superseded. The general
+/// `is_forward_to_factory` verdict detection stays loose (a
+/// hand-filed branch forward still reads as a forward); exact
+/// adoption does not. The filed-foreign arm judges the open
+/// states; the ambiguous reconcile judges the states its
+/// verdict can mask. More than one exact match is ambiguous:
 /// which one this POST landed is undecidable, but one filing
 /// landed, so the caller records one exact id for the cap and
 /// escalates naming them all.
+/// Whether `request` is exactly the forward filing the payload
+/// generates: every `Request` and `RequestAction::Submit` field
+/// judged or named — creator (when known), description, no
+/// title/priority/accept-at, state in `states` and not
+/// superseded (who/when/approver/comment and reviews/history
+/// are post-filing evolution, the id is the adopted output),
+/// and the one submit action: source the devel project and
+/// package exactly, target Factory and the judged Factory
+/// package, sourceupdate unset or update (the payload files
+/// without cleanup), neither updatelink nor makeoriginolder,
+/// no acceptinfo. The pinned source revision is the server's
+/// pin, not an action option, and is not judged here.
+fn exact_forward_request(
+    request: &Request,
+    devel_project: &str,
+    devel_package: &str,
+    factory_package: &str,
+    description: &str,
+    acting_login: Option<&str>,
+    states: &[RequestState],
+) -> bool {
+    let Request {
+        id: _,
+        creator,
+        title,
+        description: request_description,
+        actions,
+        priority,
+        state,
+        reviews: _,
+        history: _,
+        accept_at,
+    } = request;
+    if title.is_some()
+        || priority.is_some()
+        || accept_at.is_some()
+        || request_description != description
+        || !states.contains(&state.name)
+        || state.superseded_by.is_some()
+    {
+        return false;
+    }
+    if let Some(acting_login) = acting_login
+        && creator != acting_login
+    {
+        return false;
+    }
+    let [action] = actions.as_slice() else {
+        return false;
+    };
+    let RequestAction::Submit {
+        source_project,
+        source_package,
+        source_rev: _,
+        target_project,
+        target_package,
+        sourceupdate,
+        updatelink,
+        makeoriginolder,
+        acceptinfo,
+    } = action
+    else {
+        return false;
+    };
+    source_project == devel_project
+        && source_package == devel_package
+        && target_project.as_deref() == Some(FACTORY_PROJECT)
+        && target_package.as_deref() == Some(factory_package)
+        && matches!(sourceupdate, None | Some(SourceUpdate::Update))
+        && !*updatelink
+        && !*makeoriginolder
+        && acceptinfo.is_none()
+}
+
 fn exact_forward(
     gateway: &dyn ObsGateway,
     candidate: &ForwardCandidate,
@@ -5227,17 +5457,15 @@ fn exact_forward(
     }
     let mut exact: Vec<String> = Vec::new();
     for request in &found {
-        if !states.contains(&request.state.name)
-            || request.state.superseded_by.is_some()
-            || request.description != description
-            || acting_login.is_some_and(|login| request.creator != login)
-            || !is_forward_to_factory(
-                request,
-                &candidate.devel_project,
-                &candidate.package,
-                factory_package,
-            )
-        {
+        if !exact_forward_request(
+            request,
+            &candidate.devel_project,
+            &candidate.package,
+            factory_package,
+            description,
+            acting_login,
+            states,
+        ) {
             continue;
         }
         let exact_id = request.id.to_string();
@@ -5363,6 +5591,13 @@ fn file_forward(
         Err(err) => {
             let geectl_err = &err.error;
             if is_auth_error(geectl_err) {
+                // A definite POST auth rejection proves nothing
+                // landed: clear and save the forward intent
+                // before stopping. An auth failure during the
+                // post-filing lookup below retains it marked.
+                let mut reviews = ReviewQueue::new(queue);
+                reviews.clear_forward_intent(&candidate.instance, &candidate.reference);
+                save_reviews(&mut reviews, dry_run)?;
                 return Err(auth_error("OBS"));
             }
             if is_filed_foreign_duplicate(geectl_err) {
@@ -5413,6 +5648,13 @@ fn file_forward(
                                     "forward for {} filed but a foreign duplicate stands next to it and no exact open forward could be reconciled yet: {geectl_err}",
                                     candidate.package
                                 );
+                                // The duplicate condition rides the
+                                // retained intent until adoption
+                                // records the id and escalates.
+                                ReviewQueue::new(queue).note_forward_foreign_duplicate(
+                                    &candidate.instance,
+                                    &candidate.reference,
+                                );
                                 set_submitter_retry(queue, candidate, &reason, dry_run)?;
                                 return Ok(ForwardOutcome::Skipped(reason));
                             }
@@ -5445,9 +5687,16 @@ fn file_forward(
                         return escalate_forward(queue, candidate, reason, dry_run);
                     }
                     Err(lookup_err) => {
+                        let mut reviews = ReviewQueue::new(queue);
+                        reviews.note_forward_foreign_duplicate(
+                            &candidate.instance,
+                            &candidate.reference,
+                        );
                         if is_auth_error(&lookup_err) {
+                            save_reviews(&mut reviews, dry_run)?;
                             return Err(auth_error("OBS"));
                         }
+                        drop(reviews);
                         let reason = format!(
                             "cannot reconcile the filed forward for {}: {lookup_err} (filing error: {geectl_err})",
                             candidate.package
@@ -5456,6 +5705,14 @@ fn file_forward(
                         return Ok(ForwardOutcome::Skipped(reason));
                     }
                 }
+            }
+            if is_foreign_open_forward(geectl_err) || is_open_submit_duplicate(geectl_err) {
+                // Proven POST refusals: nothing landed, so the
+                // forward intent clears before the escalation
+                // instead of standing as unresolved evidence.
+                let mut reviews = ReviewQueue::new(queue);
+                reviews.clear_forward_intent(&candidate.instance, &candidate.reference);
+                save_reviews(&mut reviews, dry_run)?;
             }
             if is_foreign_open_forward(geectl_err) {
                 // The filing-time guard refused: a foreign forward
@@ -8707,7 +8964,10 @@ mod tests {
                 "submit request",
                 is_open_submit_duplicate
             ),
-            FileOutcome::AuthFailed { forge: "OBS" }
+            FileOutcome::AuthFailed {
+                forge: "OBS",
+                unresolved: false,
+            }
         ));
         let dup = GeectlError::new(ErrorKind::AlreadyExists, "already exists");
         match map_filing_error(
@@ -14558,6 +14818,145 @@ mod tests {
     }
 
     #[test]
+    fn filed_foreign_lookup_miss_persists_duplicate_until_adoption_escalates() {
+        // Cycle 1: filed-foreign, exact lookup misses. The
+        // retained intent must carry the foreign-duplicate
+        // condition, not a generic unresolved marker. Cycle 2:
+        // one exact request is visible; adoption records the id
+        // and escalates for the duplicate instead of filing
+        // clean.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree.clone()), &dry)
+            .expect("record filing");
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.acting_login = Some("alice".to_string());
+        gateway.file_submit = Err(GeectlError::new(
+            ErrorKind::FiledForeignDuplicate,
+            "filed submit request 1407813: duplicates foreign open submit request 1407000 for the same hop; the duplicate stands, do not retry",
+        ));
+        let report = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
+            .expect("submitter run");
+        assert_eq!(report.direct_filed, 0, "{:?}", report.outcomes);
+        let intent = queue
+            .find("foo")
+            .expect("entry")
+            .action_intent
+            .clone()
+            .expect("intent retained");
+        assert!(
+            intent.contains("foreign duplicate"),
+            "intent carries the duplicate condition: {intent}"
+        );
+        let mut filing = submit_filing(tree);
+        filing.retry_after = Some("1".to_string());
+        queue
+            .record_pending_filing("foo", filing, &dry)
+            .expect("re-record filing");
+        gateway.open_requests_for_package = Ok(vec!["1407813".to_string()]);
+        gateway.show_request = Ok(exact_open_submit_request("1407813"));
+        gateway.file_submit = Ok(Some(("9999999".to_string(), Vec::new())));
+        let report = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
+            .expect("submitter run");
+        assert_eq!(report.direct_filed, 1, "{:?}", report.outcomes);
+        assert_eq!(report.escalated, 1, "{:?}", report.outcomes);
+        assert_eq!(report.outcomes[0].sr_id.as_deref(), Some("1407813"));
+        assert!(
+            report.outcomes[0].reason.contains("foreign duplicate"),
+            "{}",
+            report.outcomes[0].reason
+        );
+        let entry = queue.find("foo").expect("entry");
+        assert_eq!(entry.status, "escalated");
+        assert_eq!(entry.sr_id.as_deref(), Some("1407813"));
+        assert_eq!(queue.srs_filed_today(), 1);
+        assert!(
+            queue
+                .outcomes
+                .obs_submits
+                .iter()
+                .any(|row| row.id == "1407813"),
+            "outcomes ledger records the landed SR"
+        );
+    }
+
+    #[test]
+    fn filed_foreign_lookup_auth_retains_marked_intent() {
+        // The auth error is from the lookup after a known
+        // filing, not a refused POST: stop for auth while
+        // retaining the durable marker.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record filing");
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.acting_login = Some("alice".to_string());
+        gateway.open_requests_for_package =
+            Err(GeectlError::new(ErrorKind::AuthFailed, "unauthorized"));
+        gateway.file_submit = Err(GeectlError::new(
+            ErrorKind::FiledForeignDuplicate,
+            "filed submit request 1407813: duplicates foreign open submit request 1407000 for the same hop; the duplicate stands, do not retry",
+        ));
+        let err = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
+            .expect_err("auth stops the run");
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        let intent = queue
+            .find("foo")
+            .expect("entry")
+            .action_intent
+            .clone()
+            .expect("intent retained through auth stop");
+        assert!(intent.contains("foreign duplicate"), "{intent}");
+    }
+
+    #[test]
+    fn residue_reconcile_read_failure_preserves_streak_and_attempt() {
+        // Read-only reconciliation failure before any new POST:
+        // the validator-refusal streak stands and the fresh
+        // lock attempt is restored.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        let mut filing = submit_filing(tree);
+        filing.validator_refusal_rule = Some("version-downgrade".to_string());
+        filing.validator_refusal_count = 2;
+        queue
+            .record_pending_filing("foo", filing, &dry)
+            .expect("record filing");
+        queue
+            .lock_entry("foo", "submitter", now_unix(), &dry)
+            .unwrap();
+        queue
+            .record_action_intent("foo", "file SR for foo", &dry)
+            .unwrap();
+        queue.unlock_entry("foo", &dry).unwrap();
+        let attempts_before = queue.find("foo").expect("entry").attempts;
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.acting_login = Some("alice".to_string());
+        gateway.open_requests_for_package =
+            Err(GeectlError::new(ErrorKind::NetworkError, "transport error"));
+        let report = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
+            .expect("submitter run");
+        assert_eq!(report.escalated, 0, "{:?}", report.outcomes);
+        let entry = queue.find("foo").expect("entry");
+        assert!(entry.action_intent.is_some(), "intent retained");
+        assert_eq!(entry.attempts, attempts_before, "fresh attempt restored");
+        let filing = entry.pending_filing.as_ref().expect("filing kept");
+        assert_eq!(filing.validator_refusal_count, 2, "streak preserved");
+        assert_eq!(
+            filing.validator_refusal_rule.as_deref(),
+            Some("version-downgrade")
+        );
+    }
+
+    #[test]
     fn post_failure_ambiguous_kinds_retain_intent() {
         // Every kind that can surface after the POST may have
         // landed — transport, timeout, 5xx, redirect, internal,
@@ -14811,6 +15210,234 @@ mod tests {
         assert!(matches!(outcome, ForwardOutcome::Skipped(_)));
         let record = queue.find_review("default", "obs:1001").expect("record");
         assert!(record.pending_action_intent.is_none());
+    }
+
+    #[test]
+    fn forward_filed_foreign_miss_persists_duplicate_until_reconcile_escalates() {
+        let dry = live();
+        let original = parse_request(accepted_request_xml()).expect("parse request");
+        let candidate = refusal_candidate();
+        let mut queue = test_queue();
+        queue.reviews_mut().push(forward_record());
+        let mut gateway = forward_filing_gateway();
+        gateway.file_forward = Err(GeectlError::new(
+            ErrorKind::FiledForeignDuplicate,
+            "filed submit request 1005: duplicates foreign open submit request 1003 for the same hop; the duplicate stands, do not retry",
+        ));
+        gateway.search_requests = Ok(Vec::new());
+        let outcome = file_forward(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            &candidate,
+            &original,
+            &candidate.package,
+            &dry,
+        )
+        .expect("forward call");
+        assert!(matches!(outcome, ForwardOutcome::Skipped(_)));
+        let intent = queue
+            .find_review("default", "obs:1001")
+            .expect("record")
+            .pending_action_intent
+            .clone()
+            .expect("intent retained");
+        assert!(intent.contains("foreign duplicate"), "{intent}");
+        // Later live evaluation: one exact MineOpen forward.
+        // Adoption records the id and escalates for the
+        // duplicate instead of a normal reconciliation.
+        let mut gateway = forward_filing_gateway();
+        gateway.open_requests_for_package = Ok(vec!["1005".to_string()]);
+        gateway
+            .show_request_by_id
+            .insert("1005".to_string(), Ok(exact_forward_request("1005", "new")));
+        gateway.search_requests = Ok(vec![exact_forward_request("1005", "new")]);
+        let outcome =
+            evaluate_forward_for_record(&mut queue, &gateway, &config(Some(10)), &candidate, &dry)
+                .expect("forward evaluation");
+        let ForwardOutcome::Escalated(reason) = outcome else {
+            panic!("marked reconcile escalates");
+        };
+        assert!(reason.contains("foreign duplicate"), "{reason}");
+        assert!(reason.contains("1005"), "{reason}");
+        let record = queue.find_review("default", "obs:1001").expect("record");
+        assert_eq!(record.self_filed_id.as_deref(), Some("1005"));
+        assert_eq!(queue.srs_filed_today(), 1);
+    }
+
+    #[test]
+    fn forward_post_auth_clears_intent_lookup_auth_retains_marked() {
+        let dry = live();
+        let original = parse_request(accepted_request_xml()).expect("parse request");
+        let candidate = refusal_candidate();
+        // Definite POST auth rejection: proven refusal, clear.
+        let mut queue = test_queue();
+        queue.reviews_mut().push(forward_record());
+        let mut gateway = forward_filing_gateway();
+        gateway.file_forward = Err(GeectlError::new(ErrorKind::AuthFailed, "unauthorized"));
+        let err = file_forward(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            &candidate,
+            &original,
+            &candidate.package,
+            &dry,
+        )
+        .err()
+        .expect("auth stops");
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        assert!(
+            queue
+                .find_review("default", "obs:1001")
+                .expect("record")
+                .pending_action_intent
+                .is_none(),
+            "POST auth refusal clears the forward intent"
+        );
+        // Auth during the post-filing exact lookup: retain marked.
+        let mut queue = test_queue();
+        queue.reviews_mut().push(forward_record());
+        let mut gateway = forward_filing_gateway();
+        gateway.file_forward = Err(GeectlError::new(
+            ErrorKind::FiledForeignDuplicate,
+            "filed submit request 1005: duplicates foreign open submit request 1003 for the same hop; the duplicate stands, do not retry",
+        ));
+        gateway.search_requests = Err(GeectlError::new(ErrorKind::AuthFailed, "unauthorized"));
+        let err = file_forward(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            &candidate,
+            &original,
+            &candidate.package,
+            &dry,
+        )
+        .err()
+        .expect("auth stops");
+        assert_eq!(err.kind(), ErrorKind::AuthFailed);
+        let intent = queue
+            .find_review("default", "obs:1001")
+            .expect("record")
+            .pending_action_intent
+            .clone()
+            .expect("intent retained");
+        assert!(intent.contains("foreign duplicate"), "{intent}");
+    }
+
+    #[test]
+    fn forward_with_foreign_intent_defers_without_erasing_it() {
+        let dry = live();
+        let original = parse_request(accepted_request_xml()).expect("parse request");
+        let candidate = refusal_candidate();
+        let mut queue = test_queue();
+        let mut record = forward_record();
+        record.pending_action_intent = Some("follow-up write on obs:1001".to_string());
+        queue.reviews_mut().push(record);
+        let gateway = forward_filing_gateway();
+        let outcome = file_forward(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            &candidate,
+            &original,
+            &candidate.package,
+            &dry,
+        )
+        .expect("forward call");
+        assert!(matches!(outcome, ForwardOutcome::Skipped(_)));
+        assert!(gateway.file_forward_payloads().is_empty(), "no POST");
+        assert_eq!(
+            queue
+                .find_review("default", "obs:1001")
+                .expect("record")
+                .pending_action_intent
+                .as_deref(),
+            Some("follow-up write on obs:1001")
+        );
+    }
+
+    #[test]
+    fn exact_forward_rejects_multi_action_branch_and_metadata() {
+        let dry = live();
+        let candidate = refusal_candidate();
+        let description = "Forwarded request #1001 from alice\n\nUpdate foo to 2.0";
+        for (label, xml) in [
+            (
+                "multi-action",
+                format!(
+                    r#"<request id="1005" creator="alice">
+  <action type="submit">
+    <source project="devel:languages:python" package="foo" />
+    <target project="openSUSE:Factory" package="foo" />
+  </action>
+  <action type="submit">
+    <source project="devel:languages:python" package="bar" />
+    <target project="openSUSE:Factory" package="bar" />
+  </action>
+  <state name="new" who="alice" when="2026-12-02T00:00:00" />
+  <description>{description}</description>
+</request>"#
+                ),
+            ),
+            (
+                "branch source",
+                format!(
+                    r#"<request id="1005" creator="alice">
+  <action type="submit">
+    <source project="home:alice:branches:devel:languages:python" package="foo" />
+    <target project="openSUSE:Factory" package="foo" />
+  </action>
+  <state name="new" who="alice" when="2026-12-02T00:00:00" />
+  <description>{description}</description>
+</request>"#
+                ),
+            ),
+            (
+                "cleanup option",
+                format!(
+                    r#"<request id="1005" creator="alice">
+  <action type="submit">
+    <source project="devel:languages:python" package="foo" />
+    <target project="openSUSE:Factory" package="foo" />
+    <options><sourceupdate>cleanup</sourceupdate></options>
+  </action>
+  <state name="new" who="alice" when="2026-12-02T00:00:00" />
+  <description>{description}</description>
+</request>"#
+                ),
+            ),
+            (
+                "title metadata",
+                format!(
+                    r#"<request id="1005" creator="alice">
+  <action type="submit">
+    <source project="devel:languages:python" package="foo" />
+    <target project="openSUSE:Factory" package="foo" />
+  </action>
+  <state name="new" who="alice" when="2026-12-02T00:00:00" />
+  <title>hand shaped</title>
+  <description>{description}</description>
+</request>"#
+                ),
+            ),
+        ] {
+            let mut gateway = forward_filing_gateway();
+            gateway.search_requests = Ok(vec![parse_request(&xml).expect("parse request")]);
+            let exact = exact_forward(
+                &gateway,
+                &candidate,
+                "foo",
+                description,
+                &[RequestState::New, RequestState::Review],
+            )
+            .expect("exact read");
+            assert!(
+                matches!(exact, ExactOpenSr::None),
+                "{label} must not adopt as exact"
+            );
+        }
+        let _ = dry;
     }
 
     /// One forward request to Factory for foo, in `state`, by

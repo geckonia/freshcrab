@@ -1906,11 +1906,66 @@ impl<'a> Dispatcher<'a> {
                     // lock — never falls through to the gated
                     // skip below: that skip clears the pending
                     // filing, the very evidence reconciliation
-                    // needs. The intent escalates with its text
-                    // in the reason (the escalation consumes it);
-                    // the live lock re-gates next cycle with the
-                    // filing intact.
-                    if kind == GateKind::LandedStop && self.dry_run.live() {
+                    // needs. The live lock is judged first: a
+                    // pending filing can carry both while the
+                    // submitter is posting, and escalating would
+                    // clear the lock, filing and intent under it.
+                    // Intent alone escalates with its text in the
+                    // reason and the intent retained; the live
+                    // lock re-gates next cycle with the filing
+                    // intact. Dry-run still calls the retire so
+                    // the plan previews the retirement.
+                    if kind == GateKind::LandedStop {
+                        let (intent, live_lock) = queue
+                            .find_for(&entry.package, &entry.instance)
+                            .map(|e| {
+                                (
+                                    e.action_intent.clone(),
+                                    e.lock
+                                        .as_ref()
+                                        .is_some_and(|lock| !lock.reclaimable(now_unix())),
+                                )
+                            })
+                            .unwrap_or_default();
+                        if !self.dry_run.live() && (live_lock || intent.is_some()) {
+                            // Dry-run mirrors the live refusal:
+                            // no retirement preview for an entry
+                            // the live run would hold or escalate.
+                            let (outcome, reason) = if live_lock {
+                                ("gated", format!("{reason}; entry held by a live lock"))
+                            } else {
+                                (
+                                    "escalated",
+                                    format!(
+                                        "{reason}; unreconciled action intent: {}",
+                                        intent.as_deref().unwrap_or_default()
+                                    ),
+                                )
+                            };
+                            self.dry_run.note(&format!(
+                                "would {outcome} landed entry for {}: {reason}",
+                                entry.package
+                            ));
+                            if outcome == "gated" {
+                                report.count_skipped(ForgeKind::Obs.as_str(), &entry.instance);
+                            } else {
+                                report.escalated += 1;
+                            }
+                            report.outcomes.push(DispatchEntryOutcome {
+                                package: entry.package.clone(),
+                                forge: ForgeKind::Obs.as_str().to_string(),
+                                instance: entry.instance.clone(),
+                                outcome: outcome.to_string(),
+                                reason,
+                                sr_id: None,
+                                forward: false,
+                            });
+                            self.record_outcome(
+                                queue,
+                                report.outcomes.last().expect("outcome just pushed"),
+                            )?;
+                            continue;
+                        }
                         if queue.retire_landed_for(&entry.package, &entry.instance, self.dry_run) {
                             self.skip_entry(
                                 queue,
@@ -1926,49 +1981,50 @@ impl<'a> Dispatcher<'a> {
                             )?;
                             continue;
                         }
-                        let current = queue.find_for(&entry.package, &entry.instance).cloned();
-                        if let Some(intent) = current.as_ref().and_then(|e| e.action_intent.clone())
-                        {
-                            let reason = format!("{reason}; unreconciled action intent: {intent}");
-                            queue.escalate_for(
-                                &entry.package,
-                                &entry.instance,
-                                &reason,
-                                self.dry_run,
-                            )?;
-                            report.escalated += 1;
-                            report.outcomes.push(DispatchEntryOutcome {
-                                package: entry.package.clone(),
-                                forge: ForgeKind::Obs.as_str().to_string(),
-                                instance: entry.instance.clone(),
-                                outcome: "escalated".to_string(),
-                                reason,
-                                sr_id: None,
-                                forward: false,
-                            });
-                            self.record_outcome(
-                                queue,
-                                report.outcomes.last().expect("outcome just pushed"),
-                            )?;
-                            continue;
-                        }
-                        if current.as_ref().is_some_and(|e| e.lock.is_some()) {
-                            let reason = format!("{reason}; entry held by a live lock");
-                            report.count_skipped(ForgeKind::Obs.as_str(), &entry.instance);
-                            report.outcomes.push(DispatchEntryOutcome {
-                                package: entry.package.clone(),
-                                forge: ForgeKind::Obs.as_str().to_string(),
-                                instance: entry.instance.clone(),
-                                outcome: "gated".to_string(),
-                                reason,
-                                sr_id: None,
-                                forward: false,
-                            });
-                            self.record_outcome(
-                                queue,
-                                report.outcomes.last().expect("outcome just pushed"),
-                            )?;
-                            continue;
+                        if self.dry_run.live() {
+                            if live_lock {
+                                let reason = format!("{reason}; entry held by a live lock");
+                                report.count_skipped(ForgeKind::Obs.as_str(), &entry.instance);
+                                report.outcomes.push(DispatchEntryOutcome {
+                                    package: entry.package.clone(),
+                                    forge: ForgeKind::Obs.as_str().to_string(),
+                                    instance: entry.instance.clone(),
+                                    outcome: "gated".to_string(),
+                                    reason,
+                                    sr_id: None,
+                                    forward: false,
+                                });
+                                self.record_outcome(
+                                    queue,
+                                    report.outcomes.last().expect("outcome just pushed"),
+                                )?;
+                                continue;
+                            }
+                            if let Some(intent) = intent {
+                                let reason =
+                                    format!("{reason}; unreconciled action intent: {intent}");
+                                queue.escalate_for(
+                                    &entry.package,
+                                    &entry.instance,
+                                    &reason,
+                                    self.dry_run,
+                                )?;
+                                report.escalated += 1;
+                                report.outcomes.push(DispatchEntryOutcome {
+                                    package: entry.package.clone(),
+                                    forge: ForgeKind::Obs.as_str().to_string(),
+                                    instance: entry.instance.clone(),
+                                    outcome: "escalated".to_string(),
+                                    reason,
+                                    sr_id: None,
+                                    forward: false,
+                                });
+                                self.record_outcome(
+                                    queue,
+                                    report.outcomes.last().expect("outcome just pushed"),
+                                )?;
+                                continue;
+                            }
                         }
                     }
                     let outcome = if kind == GateKind::LandedStop && !self.dry_run.live() {
@@ -5550,6 +5606,152 @@ pub(crate) mod tests {
             "an auth failure must abort loudly, got: {err}"
         );
         assert_eq!(queue.find("foo").unwrap().status, "pending");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn landed_gate_lock_and_intent_matrix() {
+        // Retire refuses over a live lock or an unreconciled
+        // intent. Both together: the lock wins — escalating
+        // would clear the lock, pending filing and intent while
+        // the submitter may be posting. Intent only escalates
+        // (intent retained); lock only gates with filing intact.
+        for (lock, intent, outcome) in [
+            (true, true, "gated"),
+            (false, true, "escalated"),
+            (true, false, "gated"),
+        ] {
+            let path = tmp_path();
+            let mut queue = Queue::open(&path).unwrap();
+            let live = DryRun::new(false);
+            queue
+                .add(
+                    entry("foo", UpdateKind::Routine),
+                    DedupChecks::none(),
+                    &live,
+                )
+                .unwrap();
+            queue
+                .record_pending_filing("foo", pending_filing("foo"), &live)
+                .unwrap();
+            if lock || intent {
+                queue
+                    .lock_entry("foo", "submitter", now_unix(), &live)
+                    .unwrap();
+            }
+            if intent {
+                queue
+                    .record_action_intent("foo", "file SR for foo", &live)
+                    .unwrap();
+            }
+            if !lock {
+                queue.unlock_entry("foo", &live).unwrap();
+            }
+            queue.save(&live).unwrap();
+            drop(queue);
+            let mut queue = Queue::open(&path).unwrap();
+            let gateway = gateway_for_foo("1.9", false);
+            let executor = CompletedExecutor;
+            let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &live);
+            let gate = FakeGateSource {
+                input: GateInput {
+                    landed: true,
+                    ..proceed_input("foo")
+                },
+                results: empty_results(),
+                results_package: "foo".to_string(),
+                fail_gate_for: None,
+                stop_for: None,
+            };
+            let report = Dispatcher::new(&worker, &config(4, Some(20)), &live, false, &gate)
+                .dispatch(&mut queue, None)
+                .unwrap();
+            assert_eq!(report.outcomes.len(), 1, "lock={lock} intent={intent}");
+            assert_eq!(
+                report.outcomes[0].outcome, outcome,
+                "lock={lock} intent={intent}"
+            );
+            let found = queue.find("foo").unwrap();
+            if lock {
+                assert!(found.lock.is_some(), "live lock stands");
+                assert!(found.pending_filing.is_some(), "pending filing stands");
+                assert_eq!(found.status, "pending");
+            }
+            if intent {
+                assert_eq!(found.action_intent.as_deref(), Some("file SR for foo"));
+            }
+            let _ = fs::remove_file(&path);
+            let _ = fs::remove_file(format!("{path}.lock"));
+        }
+    }
+
+    #[test]
+    fn landed_gate_dry_run_previews_retirement() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+        let mut queue = Queue::open(&path).unwrap();
+        let dry = DryRun::new(true);
+        let gateway = gateway_for_foo("1.9", false);
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        let gate = FakeGateSource {
+            input: GateInput {
+                landed: true,
+                ..proceed_input("foo")
+            },
+            results: empty_results(),
+            results_package: "foo".to_string(),
+            fail_gate_for: None,
+            stop_for: None,
+        };
+        let report = Dispatcher::new(&worker, &config(4, Some(20)), &dry, false, &gate)
+            .dispatch(&mut queue, None)
+            .unwrap();
+        assert_eq!(report.outcomes[0].outcome, "landed");
+        assert!(
+            dry.plan()
+                .iter()
+                .any(|line| line.contains("retire landed entry for foo")),
+            "dry-run previews the retirement: {:?}",
+            dry.plan()
+        );
+        assert_eq!(queue.find("foo").unwrap().status, "pending");
+        // With an unreconciled intent the dry-run mirrors the
+        // live escalation instead of previewing a retirement.
+        queue
+            .lock_entry("foo", "submitter", now_unix(), &live)
+            .unwrap();
+        queue
+            .record_action_intent("foo", "file SR for foo", &live)
+            .unwrap();
+        queue.unlock_entry("foo", &live).unwrap();
+        let dry = DryRun::new(true);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        let report = Dispatcher::new(&worker, &config(4, Some(20)), &dry, false, &gate)
+            .dispatch(&mut queue, None)
+            .unwrap();
+        assert_eq!(report.outcomes[0].outcome, "escalated");
+        assert!(
+            !dry.plan()
+                .iter()
+                .any(|line| line.contains("retire landed entry for foo")),
+            "no retirement preview over an intent: {:?}",
+            dry.plan()
+        );
+        let found = queue.find("foo").unwrap();
+        assert_eq!(found.status, "pending");
+        assert_eq!(found.action_intent.as_deref(), Some("file SR for foo"));
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }

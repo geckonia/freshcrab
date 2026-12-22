@@ -64,6 +64,32 @@ pub const STATUSES: &[&str] = &[
     "cancelled",
 ];
 
+/// The suffix a filing intent carries once the filing is known
+/// to have landed beside a foreign duplicate whose exact id is
+/// not yet reconciled: the duplicate condition is durable
+/// evidence, so it rides the intent itself through retries,
+/// refreshes and restarts until adoption records the id and
+/// escalates. One spelling, shared by the direct and forward
+/// arms.
+pub(crate) const FOREIGN_DUPLICATE_INTENT_MARKER: &str =
+    " (foreign duplicate stands; escalate on reconcile)";
+
+/// Whether `intent` carries the foreign-duplicate condition
+/// ([`FOREIGN_DUPLICATE_INTENT_MARKER`]).
+pub(crate) fn intent_escalates_on_reconcile(intent: &str) -> bool {
+    intent.ends_with(FOREIGN_DUPLICATE_INTENT_MARKER)
+}
+
+/// `intent` with the foreign-duplicate condition recorded;
+/// already-marked intents stand unchanged.
+pub(crate) fn mark_intent_foreign_duplicate(intent: &str) -> String {
+    if intent_escalates_on_reconcile(intent) {
+        intent.to_string()
+    } else {
+        format!("{intent}{FOREIGN_DUPLICATE_INTENT_MARKER}")
+    }
+}
+
 mod cancellation;
 pub(crate) use crate::api_dto::RunRequest;
 pub use cancellation::{CancelPhase, Cancellation};
@@ -5989,7 +6015,10 @@ impl Queue {
                         handoff.decision_revision = new_decision_revision();
                     }
                     existing.lock = None;
-                    existing.action_intent = None;
+                    // The intent stands: escalation never erases
+                    // unresolved filing evidence, or a newer
+                    // refresh would overwrite this escalation
+                    // with the intent already gone.
                     existing.updated_at = now_iso();
                     // Notify and journal, mirroring
                     // `escalate_with_handoff_for`: one notification
@@ -6593,7 +6622,7 @@ impl Queue {
             let reason =
                 "Hotfix review provenance missing or stale; recheck the review before retrying";
             if let Some(intent) = intent {
-                // Escalation consumes the intent. Keep the routed grade: the action may have landed.
+                // Escalation retains the intent and names it. Keep the routed grade: the action may have landed.
                 self.escalate_for(
                     package,
                     instance,
@@ -8168,7 +8197,9 @@ impl Queue {
             handoff.decision_revision = new_decision_revision();
         }
         entry.lock = None;
-        entry.action_intent = None;
+        // The intent stands through the park: the next poll's
+        // identical newer candidate misses the equal-version
+        // park, and the retained intent parks it again.
         entry.updated_at = now_iso();
         let event = NotifyEvent::blocked_package(entry, reason);
         let marker = event.escalation_marker();
@@ -8731,10 +8762,14 @@ impl Queue {
             handoff.decision_revision = new_decision_revision();
         }
         entry.lock = None;
-        // The human owns the entry now: the intent is consumed by
-        // this escalation, so a later run never re-escalates over
-        // the residue (see `ReviewQueue::escalate`).
-        entry.action_intent = None;
+        // The intent stands: escalation hands the entry to a
+        // human, it does not reconcile a possibly-landed write.
+        // Clearing it here let the next refresh overwrite the
+        // escalation with the only record of the filing gone;
+        // retained, the refresh parks on it and an unparked
+        // entry reconciles exactly before any re-POST. Only a
+        // reconciled filing (`mark_filed_for`) or a proven
+        // refusal clears it.
         entry.updated_at = now_iso();
         let event = NotifyEvent::blocked_package(entry, reason);
         // One notification per decision, durably: the pending
@@ -10524,6 +10559,24 @@ impl Queue {
             .find(|e| e.matches_identity(package, instance))
         {
             entry.action_intent = None;
+        }
+    }
+
+    /// Record the foreign-duplicate condition on the standing
+    /// intent for the (package, instance) pair: the filing
+    /// landed beside a foreign duplicate and its exact id is
+    /// not yet reconciled, so adoption must escalate instead
+    /// of filing clean. In memory only, like
+    /// `clear_action_intent_for` — the caller's outcome save
+    /// persists it with the retained intent.
+    pub fn note_foreign_duplicate_intent_for(&mut self, package: &str, instance: &str) {
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.matches_identity(package, instance))
+            && let Some(intent) = &entry.action_intent
+        {
+            entry.action_intent = Some(mark_intent_foreign_duplicate(intent));
         }
     }
 
@@ -12964,11 +13017,12 @@ mod tests {
     }
 
     #[test]
-    fn escalate_clears_action_intent() {
-        // An escalated entry keeps no action intent: the human
-        // owns the triage now, and the residue would make the next
-        // submitter pass return Duplicate and re-escalate without
-        // ever filing (see `ReviewQueue::escalate`).
+    fn escalate_preserves_action_intent() {
+        // An escalated entry keeps its action intent: escalation
+        // does not reconcile a possibly-landed write, and
+        // clearing it let a newer refresh overwrite the
+        // escalation with the evidence gone. Retained, the
+        // refresh parks and an unpark reconciles first.
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
         add_foo(&mut q);
@@ -12984,7 +13038,10 @@ mod tests {
             .unwrap();
         let entry = q.find("foo").unwrap();
         assert_eq!(entry.status, "escalated");
-        assert_eq!(entry.action_intent, None);
+        assert_eq!(
+            entry.action_intent.as_deref(),
+            Some("file SR 1401757 for foo")
+        );
         let _ = fs::remove_file(&path);
     }
 
@@ -14563,7 +14620,10 @@ mod tests {
         assert_eq!(q.escalate_stale_fixes(&live()).unwrap(), 1);
         let entry = q.find("foo").unwrap();
         assert_eq!(entry.status, "escalated");
-        assert!(entry.action_intent.is_none());
+        assert!(
+            entry.action_intent.is_some(),
+            "escalation retains the unresolved intent"
+        );
         assert!(entry.pending_filing.is_none());
     }
 
@@ -16012,6 +16072,40 @@ mod tests {
         assert!(
             reason.contains("file SR 1401757 for foo"),
             "the escalation names the intent: {reason}"
+        );
+        assert_eq!(
+            entry.action_intent.as_deref(),
+            Some("file SR 1401757 for foo"),
+            "the park keeps the unresolved intent durable"
+        );
+        // Second poll with the identical newer candidate: the
+        // escalated entry still carries the old version, so the
+        // equal-version park misses — the retained intent parks
+        // the refresh again instead of overwriting the escalation.
+        q.save(&live()).unwrap();
+        drop(q);
+        let mut q = Queue::open(&path).unwrap();
+        let refreshed = q
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "2.0",
+                    "2.1",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &live(),
+            )
+            .unwrap();
+        assert!(refreshed.is_none(), "the second poll parks too");
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        assert_ne!(entry.upstream_version, "2.1");
+        assert_eq!(
+            entry.action_intent.as_deref(),
+            Some("file SR 1401757 for foo")
         );
         let _ = fs::remove_file(&path);
     }

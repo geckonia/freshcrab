@@ -20152,9 +20152,6 @@ mod gate_tests {
         assert_eq!(dispatch_gate(input).unwrap().kind, GateKind::LandedStop);
     }
 
-    /// The normal pre-update state — devel at 1.0, Factory at 1.0,
-    /// upstream at 2.0 — has not landed: comparing against the
-    /// Factory version would STOP every package.
     #[test]
     fn gate_landed_when_devel_is_newer_than_candidate() {
         // Devel spec is 1.0 (gate_obs), candidate upstream is
@@ -20175,6 +20172,9 @@ mod gate_tests {
         assert!(input.landed, "devel newer than candidate must read landed");
     }
 
+    /// The normal pre-update state — devel at 1.0, Factory at 1.0,
+    /// upstream at 2.0 — has not landed: comparing against the
+    /// Factory version would STOP every package.
     #[test]
     fn gate_not_landed_when_devel_matches_factory_only() {
         let path = tmp_path();
