@@ -68,7 +68,7 @@ use crate::obs_gateway::{ObsGateway, is_missing_gitea_arm};
 use crate::provenance::EvidenceProvenance;
 use crate::queue::{
     HandoffDecision, HandoffKind, HandoffProgress, HandoffRecord, OCR_REVIEW_STEP, PendingFiling,
-    Queue, QueueEntry, SpawnRecord, UpdateKind, now_unix,
+    Queue, QueueEntry, SpawnRecord, StampIdentity, UpdateKind, now_unix,
 };
 use crate::scope::{ValidationContext, specified_repository};
 use crate::target::{MaintenanceRoute, Target};
@@ -2370,6 +2370,34 @@ impl<'a> Worker<'a> {
                 Some(completion.branch_project.as_str()),
             );
         }
+        // The stamp identity the heartbeat reported when the
+        // gate stamp was known and the identity the completion
+        // carries are the same evidence: a disagreement is
+        // contradictory stamp provenance and escalates instead
+        // of filing on either telling. An unreported heartbeat
+        // identity proves nothing either way — the completion
+        // identity is judged against the daemon capture below.
+        if let Some(lock) = &entry.lock {
+            let reported = StampIdentity {
+                source_revs: lock.progress.gate_stamp_source_revs.clone(),
+                gitea_head_sha: lock.progress.gate_stamp_gitea_head_sha.clone(),
+            };
+            let carried = StampIdentity {
+                source_revs: completion.gate_stamp_source_revs.clone(),
+                gitea_head_sha: completion.gate_stamp_gitea_head_sha.clone(),
+            };
+            if !reported.is_empty() && !reported.agrees_with(&carried) {
+                return self.escalate(
+                    entry,
+                    "collect",
+                    format!(
+                        "gate stamp identity reported by heartbeat disagrees with the completion gate stamp identity for {}",
+                        entry.package
+                    ),
+                    Some(completion.branch_project.as_str()),
+                );
+            }
+        }
         // A filing and a verdict are mandatory for the opencode
         // contract: without a filing there is nothing to file,
         // without a verdict nothing graded the tree.
@@ -2828,7 +2856,7 @@ impl<'a> Worker<'a> {
                 );
             }
         };
-        let tree = match self.record_gate_for_completed(
+        let (tree, pin) = match self.record_gate_for_completed(
             queue,
             &plan,
             steps,
@@ -2836,8 +2864,9 @@ impl<'a> Worker<'a> {
                 .as_ref()
                 .map(|(project, package)| (project.as_str(), package.as_str())),
             None,
+            completion.map(stamp_identity_of),
         ) {
-            Ok(tree) => tree,
+            Ok(recorded) => recorded,
             Err(e) => {
                 return self.escalate_failure(
                     entry,
@@ -2871,7 +2900,18 @@ impl<'a> Worker<'a> {
         // unresolved, so a missing payload here is unreachable);
         // the filing carries the same parts and the submitter
         // rebuilds the payload from them.
-        let filing = filing_for_submit(&plan, &branch_project, &devel_project, tree);
+        let Some(pin) = pin.obs() else {
+            return self.escalate(
+                entry,
+                "gate",
+                format!(
+                    "gate stamped a Gitea head pin for the OBS submit filing of {}",
+                    plan.package
+                ),
+                plan.branch_project.as_deref(),
+            );
+        };
+        let filing = filing_for_submit(&plan, &branch_project, &devel_project, tree, pin);
         // Collect only: the completion's pending filing must be
         // exactly the filing the daemon rebuilds from the plan —
         // the agent files what the daemon would file, field for
@@ -3043,14 +3083,15 @@ impl<'a> Worker<'a> {
         let changelog_target = resolved_target
             .as_ref()
             .map(|(project, package)| (project.as_str(), package.as_str()));
-        let tree = match self.record_gate_for_completed(
+        let (tree, pin) = match self.record_gate_for_completed(
             queue,
             &plan,
             steps,
             changelog_target,
             Some(&target),
+            completion.map(stamp_identity_of),
         ) {
-            Ok(tree) => tree,
+            Ok(recorded) => recorded,
             Err(e) => {
                 // The forge follows the arm: the Gitea arm reads
                 // ran against Gitea, the OBS arm reads against
@@ -3194,9 +3235,20 @@ impl<'a> Worker<'a> {
         // for an open submission before filing and backs off on a
         // failed filing instead of filing twice.
         let filing = match (&target, instance) {
-            (MaintenanceTarget::Obs(_), Some(instance)) => {
-                filing_for_maintenance_obs(&plan, instance, tree)
-            }
+            (MaintenanceTarget::Obs(_), Some(instance)) => match pin.obs() {
+                Some(pin) => filing_for_maintenance_obs(&plan, instance, tree, pin),
+                None => {
+                    return self.escalate(
+                        entry,
+                        "gate",
+                        format!(
+                            "gate stamped a Gitea head pin for the OBS maintenance filing of {}",
+                            plan.package
+                        ),
+                        plan.branch_project.as_deref(),
+                    );
+                }
+            },
             (
                 MaintenanceTarget::Gitea {
                     owner,
@@ -3204,7 +3256,20 @@ impl<'a> Worker<'a> {
                     options,
                 },
                 _,
-            ) => filing_for_maintenance_gitea(&plan, owner, repo, options, tree),
+            ) => match pin.gitea() {
+                Some(pin) => filing_for_maintenance_gitea(&plan, owner, repo, options, tree, pin),
+                None => {
+                    return self.escalate(
+                        entry,
+                        "gate",
+                        format!(
+                            "gate stamped an OBS revision pin for the Gitea maintenance filing of {}",
+                            plan.package
+                        ),
+                        plan.branch_project.as_deref(),
+                    );
+                }
+            },
             _ => {
                 return self.escalate(
                     entry,
@@ -3567,7 +3632,8 @@ impl<'a> Worker<'a> {
         steps: &CompletedSteps,
         changelog_target: Option<(&str, &str)>,
         maintenance_target: Option<&MaintenanceTarget>,
-    ) -> Result<String, GeectlError> {
+        stamp_identity: Option<StampIdentity>,
+    ) -> Result<(String, CheckedPin), GeectlError> {
         // The gate tree and changelog reads go through the plan's
         // instance client; the Gitea arm reads through the same
         // view and fails closed when it carries no Gitea client.
@@ -3628,7 +3694,7 @@ impl<'a> Worker<'a> {
         // the branch snapshot (see `changelog_outcome`): the
         // executor generates the real entry from upstream, so no
         // plan-entry match is asked for.
-        let (files, changelog, local_snapshot, target_snapshot) = match maintenance_target {
+        let (files, changelog, local_snapshot, target_snapshot, pin) = match maintenance_target {
             Some(MaintenanceTarget::Gitea {
                 owner,
                 repo,
@@ -3644,14 +3710,25 @@ impl<'a> Worker<'a> {
                         ),
                     ));
                 };
-                let files = gateway
-                    .gitea_branch_files(login, repo, branch)
+                let branch_tree = gateway
+                    .gitea_branch_tree(login, repo, branch)
                     .map_err(|e| {
                         GeectlError::new(
                             e.kind(),
                             format!("gate tree read failed for {}: {e}", plan.package),
                         )
                     })?;
+                if !crate::obs_gateway::is_commit_sha(&branch_tree.head_sha) {
+                    return Err(GeectlError::new(
+                        ErrorKind::InternalError,
+                        format!(
+                            "cannot record the gate run for {}: the fork branch head {:?} is not a commit SHA to pin",
+                            plan.package, branch_tree.head_sha
+                        ),
+                    ));
+                }
+                let pin = CheckedPin::Gitea(branch_tree.head_sha.clone());
+                let files = branch_tree.files;
                 let (changelog, local_snapshot, target_snapshot) = self.gitea_changelog_outcome(
                     plan,
                     gateway,
@@ -3662,7 +3739,7 @@ impl<'a> Worker<'a> {
                     &options.base,
                     &files,
                 )?;
-                (files, changelog, local_snapshot, target_snapshot)
+                (files, changelog, local_snapshot, target_snapshot, pin)
             }
             _ => {
                 let branch_project = plan.branch_project.as_deref().ok_or_else(|| {
@@ -3674,14 +3751,34 @@ impl<'a> Worker<'a> {
                         ),
                     )
                 })?;
-                let files = gateway
-                    .source_files(branch_project, branch_package)
+                let source_tree = gateway
+                    .source_tree(branch_project, branch_package)
                     .map_err(|e| {
                         GeectlError::new(
                             e.kind(),
                             format!("gate tree read failed for {}: {e}", plan.package),
                         )
                     })?;
+                // The pin comes from the same listing that stamps
+                // the tree: a listing with no expanded srcmd5
+                // cannot name the checked revision, so the gate
+                // cannot stamp a filing that would file unpinned.
+                let pin = CheckedPin::Obs(
+                    source_tree
+                        .srcmd5
+                        .clone()
+                        .filter(|srcmd5| crate::obs_gateway::is_srcmd5_digest(srcmd5))
+                        .ok_or_else(|| {
+                            GeectlError::new(
+                                ErrorKind::InternalError,
+                                format!(
+                                    "cannot record the gate run for {}: the source listing for {branch_project}/{branch_package} carries no expanded srcmd5 to pin the checked tree",
+                                    plan.package
+                                ),
+                            )
+                        })?,
+                );
+                let files = source_tree.files;
                 let baseline = maintenance_target.is_none().then(|| {
                     crate::filing_diff::pin(gateway, plan, changelog_target, branch_package)
                 });
@@ -3695,8 +3792,64 @@ impl<'a> Worker<'a> {
                     &files,
                 )?;
                 comparison = baseline.map(|pin| (pin, target_snapshot.clone()));
-                (files, changelog, local_snapshot, target_snapshot)
+                (files, changelog, local_snapshot, target_snapshot, pin)
             }
+        };
+        // Bind the captured pin to the gate stamp's identity
+        // before stamping: on the collect path the completion
+        // carries the identity the gate evidence judged, and
+        // the daemon capture must name that same expansion —
+        // a retarget between the gate stamp and the freeze is
+        // captured by both the agent and the daemon, so
+        // freeze/daemon agreement alone would file the moved
+        // tree. Missing, malformed, cross-arm, extra-package,
+        // or disagreeing stamp identity escalates for a
+        // re-check; a legacy completion without identity is
+        // unknown provenance and never files on the freeze pin
+        // alone. On the run path there is no completion and no
+        // separate freeze: the daemon gate judged the evidence
+        // at this capture, so the stamp identity is the
+        // capture itself and the window is zero by
+        // construction.
+        let identity = match stamp_identity {
+            Some(identity) => {
+                let expected = match &pin {
+                    CheckedPin::Obs(srcmd5) => StampIdentity::obs(branch_package, srcmd5),
+                    CheckedPin::Gitea(head) => StampIdentity::gitea(head),
+                };
+                if identity.is_empty() {
+                    return Err(GeectlError::new(
+                        ErrorKind::InternalError,
+                        format!(
+                            "gate stamp identity missing for {}: the completion carries no gate stamp identity, so the checked expansion is unknown provenance",
+                            plan.package
+                        ),
+                    ));
+                }
+                if !identity.agrees_with(&expected)
+                    || identity
+                        .source_revs
+                        .values()
+                        .any(|pin| !crate::obs_gateway::is_srcmd5_digest(pin))
+                    || identity
+                        .gitea_head_sha
+                        .as_deref()
+                        .is_some_and(|head| !crate::obs_gateway::is_commit_sha(head))
+                {
+                    return Err(GeectlError::new(
+                        ErrorKind::InternalError,
+                        format!(
+                            "gate stamp identity for {} does not match the captured checked identity: the expansion moved between the gate stamp and the freeze",
+                            plan.package
+                        ),
+                    ));
+                }
+                identity
+            }
+            None => match &pin {
+                CheckedPin::Obs(srcmd5) => StampIdentity::obs(branch_package, srcmd5),
+                CheckedPin::Gitea(head) => StampIdentity::gitea(head),
+            },
         };
         // Daemon-computed gate: the build leg reads OBS build
         // state through the gateway (candidate project for the
@@ -3780,7 +3933,8 @@ impl<'a> Worker<'a> {
             steps.adversarial_audit,
             steps.rpmcrab,
         );
-        let run = evaluate_gate(outcomes);
+        let mut run = evaluate_gate(outcomes);
+        run.identity = identity;
         let record = queue.stamp_gate_run_for(
             &plan.package,
             &plan.instance,
@@ -3805,12 +3959,13 @@ impl<'a> Worker<'a> {
                         local_snapshot.as_ref(),
                     );
                 }
-                tree.ok_or_else(|| {
+                let tree = tree.ok_or_else(|| {
                     GeectlError::new(
                         ErrorKind::InternalError,
                         format!("gate stamped for {} but no stamp reads back", plan.package),
                     )
-                })
+                })?;
+                Ok((tree, pin))
             }
             _ => Err(GeectlError::new(
                 ErrorKind::InternalError,
@@ -4666,7 +4821,7 @@ fn payload_from_plan(plan: &UpdatePlan, own_home: Option<&str>) -> Result<SrPayl
 /// of the package and target, so the filing step and the live
 /// executor's apply step agree on the branch name: the target
 /// names it, the executor creates it before filing.
-fn gitea_fix_branch_name(package: &str, target: &Target) -> String {
+pub(crate) fn gitea_fix_branch_name(package: &str, target: &Target) -> String {
     format!("{package}-{target}")
 }
 
@@ -4704,6 +4859,16 @@ fn maintenance_incident_payload_from_plan(
     Ok(payload)
 }
 
+/// The gate stamp identity a completion carries: the expanded
+/// identity its gate evidence judged, read from the stamp at
+/// gate time and carried unchanged to collect.
+fn stamp_identity_of(completion: &CompletionFile) -> StampIdentity {
+    StampIdentity {
+        source_revs: completion.gate_stamp_source_revs.clone(),
+        gitea_head_sha: completion.gate_stamp_gitea_head_sha.clone(),
+    }
+}
+
 /// The first field where a completion's pending filing differs
 /// from the filing the daemon rebuilt from the plan, or `None`
 /// when they agree field for field.
@@ -4737,7 +4902,15 @@ fn pending_filing_mismatch(
     // generate`, TODO filled in) — the two are expected to
     // differ, and the validator already judged the branch
     // entry, so a body difference here proves nothing about
-    // the filing. Every other field still compares.
+    // the filing. Every other field compares, the
+    // checked-revision pins included: the completion's pin is
+    // the identity the agent checked at the freeze, the
+    // daemon's is captured at collect, and the gate tree key
+    // drops `_link` and `_service:*` — a link retarget, a
+    // service rerun, or a fork head move inside that window
+    // leaves the tree equal while the captured pin names a
+    // tree nobody checked. A completion carrying no pin binds
+    // nothing and mismatches the same way.
     if expected.cves != actual.cves {
         return Some("cves");
     }
@@ -4768,7 +4941,62 @@ fn pending_filing_mismatch(
     if expected.tree != actual.tree {
         return Some("tree");
     }
+    // Pin case proves nothing: every later leg compares
+    // digests case-insensitively, so the collect compare does
+    // too — an agent carrying an uppercase pin agrees with
+    // the daemon capture instead of escalating on spelling.
+    // The package keys still compare exactly.
+    let pins_agree = expected.source_revs.len() == actual.source_revs.len()
+        && expected.source_revs.iter().all(|(package, pin)| {
+            actual
+                .source_revs
+                .get(package)
+                .is_some_and(|actual_pin| pin.eq_ignore_ascii_case(actual_pin))
+        });
+    if !pins_agree {
+        return Some("source_revs");
+    }
+    let head_agrees = match (&expected.gitea_head_sha, &actual.gitea_head_sha) {
+        (Some(expected_sha), Some(actual_sha)) => expected_sha.eq_ignore_ascii_case(actual_sha),
+        (None, None) => true,
+        _ => false,
+    };
+    if !head_agrees {
+        return Some("gitea_head_sha");
+    }
     None
+}
+
+/// The checked revision a completed plan's gate stamped: the
+/// expanded source md5 for the OBS arms, the fork head commit
+/// for the Gitea arm. Captured from the same listing that
+/// stamped the gate tree, carried on the pending filing, and
+/// pinned by the submitter so the filing files the checked
+/// tree or refuses — never whatever is current at POST time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CheckedPin {
+    Obs(String),
+    Gitea(String),
+}
+
+impl CheckedPin {
+    /// The expanded srcmd5, when this is an OBS pin. A filing
+    /// builder for one arm never receives the other arm's pin
+    /// and silently files unpinned: the caller escalates.
+    fn obs(&self) -> Option<&str> {
+        match self {
+            CheckedPin::Obs(srcmd5) => Some(srcmd5),
+            CheckedPin::Gitea(_) => None,
+        }
+    }
+
+    /// The checked head commit, when this is a Gitea pin.
+    fn gitea(&self) -> Option<&str> {
+        match self {
+            CheckedPin::Gitea(sha) => Some(sha),
+            CheckedPin::Obs(_) => None,
+        }
+    }
 }
 
 /// Build the pending submit filing for a completed Factory plan:
@@ -4779,21 +5007,27 @@ fn filing_for_submit(
     branch_project: &str,
     devel_project: &str,
     tree: String,
+    pin: &str,
 ) -> PendingFiling {
+    let source_package = plan
+        .devel_package
+        .clone()
+        .unwrap_or_else(|| plan.package.clone());
+    let source_revs = [(source_package.clone(), pin.to_string())]
+        .into_iter()
+        .collect();
     PendingFiling {
         kind: "submit".to_string(),
         source_project: branch_project.to_string(),
-        source_packages: vec![
-            plan.devel_package
-                .clone()
-                .unwrap_or_else(|| plan.package.clone()),
-        ],
+        source_packages: vec![source_package],
         target_project: devel_project.to_string(),
         target_releaseproject: None,
         description: plan.description.clone(),
         changes_entry: plan.changes_entry.clone(),
         cves: plan.cves.iter().map(|c| c.as_str().to_string()).collect(),
         tree,
+        source_revs,
+        gitea_head_sha: None,
         gitea_owner: None,
         gitea_repo: None,
         gitea_head: None,
@@ -4812,7 +5046,11 @@ fn filing_for_maintenance_obs(
     plan: &UpdatePlan,
     instance: &MaintainedInstance,
     tree: String,
+    pin: &str,
 ) -> PendingFiling {
+    let source_revs = [(instance.target_package.clone(), pin.to_string())]
+        .into_iter()
+        .collect();
     PendingFiling {
         kind: "maintenance-obs".to_string(),
         source_project: plan
@@ -4826,6 +5064,8 @@ fn filing_for_maintenance_obs(
         changes_entry: String::new(),
         cves: Vec::new(),
         tree,
+        source_revs,
+        gitea_head_sha: None,
         gitea_owner: None,
         gitea_repo: None,
         gitea_head: None,
@@ -4849,7 +5089,9 @@ fn filing_for_maintenance_gitea(
     repo: &str,
     options: &PrCreateOptions,
     tree: String,
+    pin: &str,
 ) -> PendingFiling {
+    let gitea_head_sha = Some(pin.to_string());
     PendingFiling {
         kind: "maintenance-gitea".to_string(),
         source_project: plan.branch_project.clone().unwrap_or_default(),
@@ -4860,6 +5102,8 @@ fn filing_for_maintenance_gitea(
         changes_entry: String::new(),
         cves: Vec::new(),
         tree,
+        source_revs: Default::default(),
+        gitea_head_sha,
         gitea_owner: Some(owner.to_string()),
         gitea_repo: Some(repo.to_string()),
         gitea_head: Some(options.head.clone()),
@@ -7869,9 +8113,72 @@ mod tests {
             "home:scarabeus_iv",
             "devel:languages:python",
             "tree".to_string(),
+            "0123456789abcdef0123456789abcdef",
         );
         assert_eq!(filing.source_packages, vec!["foo-renamed".to_string()]);
+        assert_eq!(
+            filing.source_revs.get("foo-renamed").map(String::as_str),
+            Some("0123456789abcdef0123456789abcdef")
+        );
         assert_eq!(filing.target_project, "devel:languages:python");
+    }
+
+    #[test]
+    fn filing_for_maintenance_arms_carry_only_their_own_pin() {
+        // Each maintenance filing carries the pin its arm
+        // files by and nothing from the other arm: the OBS
+        // incident pins the expanded srcmd5 per source
+        // package, the Gitea filing pins the checked head.
+        // A cross-arm pin would drop the filing at the
+        // submitter's shape judgement.
+        let dry = DryRun::new(true);
+        let gateway = FakeObsGateway::new();
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        let plan = worker
+            .build_plan(
+                &entry("foo"),
+                Some("devel:languages:python"),
+                None,
+                Some("home:scarabeus_iv".to_string()),
+            )
+            .unwrap();
+        let instance = leap_15_6_instance();
+        let filing = filing_for_maintenance_obs(
+            &plan,
+            &instance,
+            "tree".to_string(),
+            "0123456789abcdef0123456789abcdef",
+        );
+        assert_eq!(
+            filing
+                .source_revs
+                .get("foo.openSUSE_Leap_15.6_Update")
+                .map(String::as_str),
+            Some("0123456789abcdef0123456789abcdef")
+        );
+        assert_eq!(filing.source_revs.len(), 1);
+        assert!(filing.gitea_head_sha.is_none());
+
+        let options = PrCreateOptions::new(
+            "scarabeus_iv:foo-leap-16.0",
+            "slfo-1.2",
+            "Update foo to 2.0",
+        )
+        .unwrap();
+        let filing = filing_for_maintenance_gitea(
+            &plan,
+            "pool",
+            "foo",
+            &options,
+            "tree".to_string(),
+            "0123456789abcdef0123456789abcdef01234567",
+        );
+        assert_eq!(
+            filing.gitea_head_sha.as_deref(),
+            Some("0123456789abcdef0123456789abcdef01234567")
+        );
+        assert!(filing.source_revs.is_empty());
     }
 
     #[test]
@@ -9767,6 +10074,8 @@ mod tests {
             package: "foo".to_string(),
             steps: CompletedSteps::all(),
             gate_stamp_tree: tree,
+            gate_stamp_source_revs: filing.source_revs.clone(),
+            gate_stamp_gitea_head_sha: filing.gitea_head_sha.clone(),
             branch_project,
             pending_filing: Some(filing),
             verdict: Some(verdict),
@@ -9799,6 +10108,8 @@ mod tests {
                 changes_entry: "- update to 2.0".to_string(),
                 cves: vec![],
                 tree: "tree-abc".to_string(),
+                source_revs: Default::default(),
+                gitea_head_sha: None,
                 gitea_owner: None,
                 gitea_repo: None,
                 gitea_head: None,
@@ -9848,6 +10159,8 @@ mod tests {
                 changes_entry: "- update to 2.0".to_string(),
                 cves: vec![],
                 tree: "tree-abc".to_string(),
+                source_revs: Default::default(),
+                gitea_head_sha: None,
                 gitea_owner: None,
                 gitea_repo: None,
                 gitea_head: None,
@@ -9890,6 +10203,8 @@ mod tests {
                 changes_entry: "- update to 2.0".to_string(),
                 cves: vec![],
                 tree: "tree-abc".to_string(),
+                source_revs: Default::default(),
+                gitea_head_sha: None,
                 gitea_owner: None,
                 gitea_repo: None,
                 gitea_head: None,
@@ -9932,6 +10247,8 @@ mod tests {
                 changes_entry: "- update to 2.0".to_string(),
                 cves: vec![],
                 tree: "tree-abc".to_string(),
+                source_revs: Default::default(),
+                gitea_head_sha: None,
                 gitea_owner: None,
                 gitea_repo: None,
                 gitea_head: None,
@@ -9986,6 +10303,8 @@ mod tests {
                 changes_entry: "- update to 2.0".to_string(),
                 cves: vec![],
                 tree: "tree-abc".to_string(),
+                source_revs: Default::default(),
+                gitea_head_sha: None,
                 gitea_owner: None,
                 gitea_repo: None,
                 gitea_head: None,
@@ -10181,6 +10500,188 @@ mod tests {
         // recorded once, from `run()`.
         let spawn = metrics.stage(STAGE_SPAWN).expect("spawn recorded");
         assert_eq!(spawn.count, 1);
+    }
+
+    #[test]
+    fn collect_escalates_when_the_checked_pin_moved() {
+        // The agent checked one expanded identity at the
+        // freeze and carried it on the completion's filing;
+        // by collect the source expanded to another identity
+        // while the gate tree key (which drops `_link` and
+        // `_service:*`) stood still. The daemon's captured pin
+        // names a tree nobody checked: collect escalates on
+        // the pin instead of filing it.
+        let _clock = pin_collect_round_trip_clock();
+        let mut gateway = gateway_for_leap_foo();
+        can_leap_branch_files(&mut gateway);
+        let dry = DryRun::new(false);
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        let entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Leap {
+                version: "15.6".to_string(),
+            },
+            UpdateKind::Routine,
+        );
+        let mut queue = test_queue();
+        queue
+            .add(entry.clone(), DedupChecks::none(), &dry)
+            .expect("queue add");
+        let WorkerOutcome::ReadyToFile { filing, .. } = worker.run(&entry, &mut queue) else {
+            panic!("expected run() to reach ReadyToFile");
+        };
+        assert!(
+            !filing.source_revs.is_empty(),
+            "the run filing carries the captured pin"
+        );
+        let verdict = OcrVerdict::go(
+            filing.tree.clone(),
+            "ocr-run-1".to_string(),
+            Some("ocr-model".to_string()),
+            "2026-12-09T17:30:00Z".to_string(),
+        )
+        .unwrap();
+        // The completion's checked identity is not the one
+        // the daemon captures now: the expansion moved in the
+        // window, the tree key did not.
+        let mut checked = (*filing).clone();
+        for pin in checked.source_revs.values_mut() {
+            *pin = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_string();
+        }
+        let mut completion = collect_completion(
+            checked,
+            verdict,
+            filing.tree.clone(),
+            filing.source_project.clone(),
+        );
+        // The gate stamp judged the identity the daemon still
+        // captures; only the freeze pin moved, so the pin leg
+        // is the one that escalates.
+        completion.gate_stamp_source_revs = filing.source_revs.clone();
+        match worker.collect(&entry, &mut queue, &completion) {
+            WorkerOutcome::Escalated { reason, .. } => {
+                assert!(
+                    reason.contains("source_revs"),
+                    "collect must escalate on the moved pin: {reason}"
+                );
+            }
+            other => panic!("expected Escalated, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn collect_escalates_when_stamp_identity_moved_before_freeze() {
+        // Retarget between gate stamp and freeze: the stamp
+        // judged one expanded identity, the freeze capture and
+        // the daemon capture both take the moved identity and
+        // agree, and the tree key stands still. Collect must
+        // escalate on the stamp identity, never file the moved
+        // tree on agreeing freeze/daemon pins.
+        let _clock = pin_collect_round_trip_clock();
+        let mut gateway = gateway_for_leap_foo();
+        can_leap_branch_files(&mut gateway);
+        let dry = DryRun::new(false);
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        let entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Leap {
+                version: "15.6".to_string(),
+            },
+            UpdateKind::Routine,
+        );
+        let mut queue = test_queue();
+        queue
+            .add(entry.clone(), DedupChecks::none(), &dry)
+            .expect("queue add");
+        let WorkerOutcome::ReadyToFile { filing, .. } = worker.run(&entry, &mut queue) else {
+            panic!("expected run() to reach ReadyToFile");
+        };
+        let verdict = OcrVerdict::go(
+            filing.tree.clone(),
+            "ocr-run-1".to_string(),
+            Some("ocr-model".to_string()),
+            "2026-12-09T17:30:00Z".to_string(),
+        )
+        .unwrap();
+        let mut completion = collect_completion(
+            (*filing).clone(),
+            verdict,
+            filing.tree.clone(),
+            filing.source_project.clone(),
+        );
+        for pin in completion.gate_stamp_source_revs.values_mut() {
+            *pin = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_string();
+        }
+        match worker.collect(&entry, &mut queue, &completion) {
+            WorkerOutcome::Escalated { reason, .. } => {
+                assert!(
+                    reason.contains("gate stamp"),
+                    "collect must escalate on the moved stamp identity: {reason}"
+                );
+            }
+            other => panic!("expected Escalated, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn collect_escalates_without_stamp_identity() {
+        // Legacy completion: no stamp identity, unknown
+        // provenance. The freeze pin agreeing with the daemon
+        // capture proves nothing about the gate-time expansion.
+        let _clock = pin_collect_round_trip_clock();
+        let mut gateway = gateway_for_leap_foo();
+        can_leap_branch_files(&mut gateway);
+        let dry = DryRun::new(false);
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        let entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Leap {
+                version: "15.6".to_string(),
+            },
+            UpdateKind::Routine,
+        );
+        let mut queue = test_queue();
+        queue
+            .add(entry.clone(), DedupChecks::none(), &dry)
+            .expect("queue add");
+        let WorkerOutcome::ReadyToFile { filing, .. } = worker.run(&entry, &mut queue) else {
+            panic!("expected run() to reach ReadyToFile");
+        };
+        let verdict = OcrVerdict::go(
+            filing.tree.clone(),
+            "ocr-run-1".to_string(),
+            Some("ocr-model".to_string()),
+            "2026-12-09T17:30:00Z".to_string(),
+        )
+        .unwrap();
+        let mut completion = collect_completion(
+            (*filing).clone(),
+            verdict,
+            filing.tree.clone(),
+            filing.source_project.clone(),
+        );
+        completion.gate_stamp_source_revs.clear();
+        match worker.collect(&entry, &mut queue, &completion) {
+            WorkerOutcome::Escalated { reason, .. } => {
+                assert!(
+                    reason.contains("gate stamp"),
+                    "collect must escalate on missing stamp identity: {reason}"
+                );
+            }
+            other => panic!("expected Escalated, got {other:?}"),
+        }
     }
 
     #[test]
@@ -10461,6 +10962,8 @@ mod tests {
             package: "foo".to_string(),
             steps: CompletedSteps::all(),
             gate_stamp_tree: "abc123".to_string(),
+            gate_stamp_source_revs: Default::default(),
+            gate_stamp_gitea_head_sha: None,
             branch_project: "home:scarabeus_iv".to_string(),
             pending_filing: None,
             verdict: None,
@@ -10482,6 +10985,8 @@ mod tests {
             "package": "foo",
             "steps": {"branch": true, "bump": true, "spec_cleaner": true, "obs_build": true, "rpmcrab": true, "adversarial_audit": true},
             "gate_stamp_tree": "abc123",
+            "gate_stamp_source_revs": {},
+            "gate_stamp_gitea_head_sha": null,
             "branch_project": "home:scarabeus_iv",
             "pending_filing": null,
             "verdict": null,
@@ -12335,6 +12840,8 @@ mod tests {
             changes_entry: changes_entry.to_string(),
             cves: vec![],
             tree: "abc123".to_string(),
+            source_revs: Default::default(),
+            gitea_head_sha: None,
             gitea_owner: None,
             gitea_repo: None,
             gitea_head: None,
@@ -12361,6 +12868,71 @@ mod tests {
             pending_filing_mismatch(&expected, &test_filing(generated)),
             None
         );
+    }
+
+    #[test]
+    fn pending_filing_mismatch_binds_the_checked_pin() {
+        // The completion's pin is the identity the agent
+        // checked at the freeze; the daemon's rebuilt pin is
+        // captured at collect. The gate tree key drops `_link`
+        // and `_service:*`, so a link retarget, a service
+        // rerun, or a fork head move between the freeze and
+        // collect leaves the tree equal while the captured pin
+        // names a tree nobody checked. The pins compare like
+        // every other field, on both arms, and a completion
+        // carrying no pin binds nothing.
+        let entry = "-------------------------------------------------------------------\nWed Dec 2 07:00:00 UTC 2026 - alice@example.com\n\n- Update to 2.0\n";
+        let mut expected = test_filing(entry);
+        expected.source_revs.insert(
+            "foo".to_string(),
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+        );
+        let mut moved = test_filing(entry);
+        moved.source_revs.insert(
+            "foo".to_string(),
+            "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_string(),
+        );
+        assert_eq!(
+            pending_filing_mismatch(&expected, &moved),
+            Some("source_revs")
+        );
+        assert_eq!(
+            pending_filing_mismatch(&expected, &test_filing(entry)),
+            Some("source_revs"),
+            "a completion with no pin binds nothing"
+        );
+        let mut expected = test_filing(entry);
+        expected.gitea_head_sha = Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string());
+        let mut moved = test_filing(entry);
+        moved.gitea_head_sha = Some("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_string());
+        assert_eq!(
+            pending_filing_mismatch(&expected, &moved),
+            Some("gitea_head_sha")
+        );
+        assert_eq!(
+            pending_filing_mismatch(&expected, &test_filing(entry)),
+            Some("gitea_head_sha")
+        );
+        // Pin case proves nothing: every later leg compares
+        // digests case-insensitively, so an agent carrying an
+        // uppercase pin agrees with the daemon capture instead
+        // of escalating on spelling.
+        let mut expected = test_filing(entry);
+        expected.source_revs.insert(
+            "foo".to_string(),
+            "abcdefabcdefabcdefabcdefabcdefab".to_string(),
+        );
+        let mut upper = test_filing(entry);
+        upper.source_revs.insert(
+            "foo".to_string(),
+            "ABCDEFABCDEFABCDEFABCDEFABCDEFAB".to_string(),
+        );
+        assert_eq!(pending_filing_mismatch(&expected, &upper), None);
+        let mut expected = test_filing(entry);
+        expected.gitea_head_sha = Some("abcdefabcdefabcdefabcdefabcdefabcdefabcd".to_string());
+        let mut upper = test_filing(entry);
+        upper.gitea_head_sha = Some("ABCDEFABCDEFABCDEFABCDEFABCDEFABCDEFABCD".to_string());
+        assert_eq!(pending_filing_mismatch(&expected, &upper), None);
     }
 
     #[test]

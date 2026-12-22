@@ -3,7 +3,7 @@ use crate::api::lock_queue;
 use crate::credential_policy::SshObsClient;
 use crate::error::guarded_geectl;
 use crate::live_executor::read_workdir_file;
-use crate::obs_gateway::ResolvedInstance;
+use crate::obs_gateway::{ResolvedInstance, service_settled};
 use crate::queue::{Queue, QueueEntry, SpawnRecord};
 use crate::review_queue::{enumerate_instances, instance_clients};
 use crate::scope::flavor_suffix;
@@ -142,8 +142,7 @@ impl Submission {
     pub(crate) fn valid_for(&self, spawn: Option<&SpawnRecord>) -> bool {
         spawn.is_some_and(|s| s.build_target.is_some() && self.run_id == s.run_id)
             && valid_label(&self.run_id)
-            && self.revision.len() == 32
-            && self.revision.bytes().all(|b| b.is_ascii_hexdigit())
+            && crate::obs_gateway::is_srcmd5_digest(&self.revision)
     }
 }
 
@@ -504,8 +503,7 @@ fn valid_identity(run: &str, instance: &str, project: &str, package: &str, revis
     [run, instance, project, package]
         .iter()
         .all(|s| valid_label(s))
-        && revision.len() == 32
-        && revision.bytes().all(|b| b.is_ascii_hexdigit())
+        && crate::obs_gateway::is_srcmd5_digest(revision)
 }
 
 impl Row {
@@ -851,18 +849,29 @@ pub(crate) fn stored<'de, D: serde::Deserializer<'de>>(
 /// The expanded srcmd5 a linked package's jobs must match,
 /// through geectl's expanded listing at `revision`: the
 /// listing must bind to that exact unexpanded revision
-/// (`link_lsrcmd5`), and its expanded `srcmd5` must be a
-/// digest. Anything else proves nothing and answers `None`.
+/// (`link_lsrcmd5`, compared case-insensitively like every
+/// other digest leg), a link identity it carries
+/// (`link_xsrcmd5`) must name the same expanded revision,
+/// and its expanded `srcmd5` must be a digest. Anything
+/// else proves nothing and answers `None`.
 fn expanded_md5(client: &SshObsClient, target: &Target, revision: &str) -> Option<String> {
     let rev = RevisionSpec::parse(revision).ok()?;
     let listing =
         guarded_geectl(|| client.list_files_expanded(&target.project, &target.package, Some(&rev)))
             .ok()?;
+    let settled = service_settled(&listing);
     let md5 = listing.srcmd5?;
     (listing.link_error.is_none()
-        && listing.link_lsrcmd5.as_deref() == Some(revision)
-        && md5.len() == 32
-        && md5.bytes().all(|b| b.is_ascii_hexdigit()))
+        && settled
+        && listing
+            .link_lsrcmd5
+            .as_deref()
+            .is_some_and(|binding| binding.eq_ignore_ascii_case(revision))
+        && listing
+            .link_xsrcmd5
+            .as_deref()
+            .is_none_or(|identity| identity.eq_ignore_ascii_case(&md5))
+        && crate::obs_gateway::is_srcmd5_digest(&md5))
     .then_some(md5)
 }
 
@@ -895,7 +904,11 @@ fn inspect(
     let head =
         || guarded_geectl(|| client.list_files(&target.project, &target.package, None, false)).ok();
     let source = head()?;
-    if source.srcmd5.as_deref() != Some(revision) {
+    if !source
+        .srcmd5
+        .as_deref()
+        .is_some_and(|head| head.eq_ignore_ascii_case(revision))
+    {
         return None;
     }
     let linked = source.link_present
@@ -1008,7 +1021,10 @@ fn inspect(
                 let [job] = jobs.as_slice() else { return None };
                 (job.package == status.package
                     && job.code == status.code
-                    && job.srcmd5.as_deref() == Some(build_source)
+                    && job
+                        .srcmd5
+                        .as_deref()
+                        .is_some_and(|srcmd5| srcmd5.eq_ignore_ascii_case(build_source))
                     && job
                         .repository
                         .as_ref()
@@ -1037,7 +1053,11 @@ fn inspect(
             Some(row)
         })
         .collect();
-    if head()?.srcmd5.as_deref() != Some(revision) {
+    if !head()?
+        .srcmd5
+        .as_deref()
+        .is_some_and(|head| head.eq_ignore_ascii_case(revision))
+    {
         return None;
     }
     inspection.next_job = resume;
@@ -2816,6 +2836,83 @@ mod tests {
                 if i == 4 { 4 } else { 5 }
             );
         }
+    }
+
+    #[test]
+    fn expanded_md5_binds_case_insensitively_and_rejects_two_identities() {
+        // The binding compare matches geectl's own pin proof:
+        // an uppercase revision binds the lowercase lsrcmd5.
+        // A link identity naming another expanded revision
+        // than the listing srcmd5 proves neither.
+        let target = Target {
+            instance: "default".to_string(),
+            project: "home:me:branches:foo".to_string(),
+            package: "renamed".to_string(),
+            server: "https://api.opensuse.org".to_string(),
+        };
+        let http = crate::http::FakeHttpClient::new().with(
+            "https://api.opensuse.org/source/home:me:branches:foo/renamed?expand=1&rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            r#"<directory name="renamed" rev="3" srcmd5="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"><linkinfo project="devel:foo" package="renamed" lsrcmd5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" xsrcmd5="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"/><entry name="renamed.spec" md5="eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" size="1710" mtime="1770000000"/></directory>"#,
+        );
+        let client = crate::test_support::test_obs_client(&http);
+        assert_eq!(
+            expanded_md5(&client, &target, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA").as_deref(),
+            Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        );
+        let http = crate::http::FakeHttpClient::new().with(
+            "https://api.opensuse.org/source/home:me:branches:foo/renamed?expand=1&rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            r#"<directory name="renamed" rev="3" srcmd5="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"><linkinfo project="devel:foo" package="renamed" lsrcmd5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" xsrcmd5="eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"/><entry name="renamed.spec" md5="eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" size="1710" mtime="1770000000"/></directory>"#,
+        );
+        let client = crate::test_support::test_obs_client(&http);
+        assert_eq!(
+            expanded_md5(&client, &target, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            None
+        );
+    }
+
+    #[test]
+    fn inspect_binds_head_and_job_srcmd5_case_insensitively() {
+        // Every identity leg compares case-insensitively, like
+        // the expanded binding: an uppercase revision binds the
+        // server's lowercase head srcmd5 at both head reads, and
+        // an uppercase job srcmd5 binds the expanded identity.
+        // A case-sensitive leg anywhere in the chain rejects
+        // the whole inspection or leaves the cell unbound.
+        let target = Target {
+            instance: "default".to_string(),
+            project: "home:me:branches:foo".to_string(),
+            package: "renamed".to_string(),
+            server: server(geectl::obs::OBS_API_BASE),
+        };
+        let http = crate::http::FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/source/home:me:branches:foo/renamed",
+                r#"<directory name="renamed" rev="3" srcmd5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"><linkinfo project="devel:foo" package="renamed" xsrcmd5="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" lsrcmd5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"/><entry name="_link" md5="dddddddddddddddddddddddddddddddd" size="87" mtime="1770000000"/></directory>"#,
+            )
+            .with(
+                "https://api.opensuse.org/source/home:me:branches:foo/renamed?expand=1&rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                r#"<directory name="renamed" rev="3" srcmd5="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"><linkinfo project="devel:foo" package="renamed" lsrcmd5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" xsrcmd5="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"/><entry name="renamed.spec" md5="eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" size="1710" mtime="1770000000"/></directory>"#,
+            )
+            .with(
+                "https://api.opensuse.org/build/home:me:branches:foo/_result?package=renamed&multibuild=1",
+                r#"<resultlist state="token"><result project="home:me:branches:foo" repository="standard" arch="x86_64" code="published"><status package="renamed" code="succeeded"/></result></resultlist>"#,
+            )
+            .with(
+                "https://api.opensuse.org/build/home:me:branches:foo/standard/x86_64/_jobhistory?package=renamed&limit=1",
+                r#"<jobhistlist><jobhist package="renamed" rev="3" code="succeeded" srcmd5="BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB" starttime="1770000000" endtime="1770000070"/></jobhistlist>"#,
+            );
+        let client = crate::test_support::test_obs_client(&http);
+        let rows = inspect(
+            geectl::obs::OBS_API_BASE,
+            &client,
+            &target,
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            &mut Inspection::new(&|| 120, 0),
+        )
+        .expect("uppercase revision binds the lowercase head");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].state, "succeeded");
+        assert!(rows[0].revision_bound, "uppercase job srcmd5 binds");
     }
 
     #[test]

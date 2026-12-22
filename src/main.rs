@@ -62,15 +62,18 @@ type DecideArgs = (
     Option<String>,
 );
 
-/// The `heartbeat` subcommand's args (target, step, branch project,
-/// gate-stamp tree key, pending filing, instance, watcher backend),
-/// carried from detection — before the hygiene branch moves
-/// `cli.command` — to the heartbeat arm below, after the config
-/// load and dry-run resolve.
+/// The `heartbeat` subcommand's args (target, step, branch
+/// project, gate-stamp tree key, gate-stamp source revs,
+/// gate-stamp Gitea head, pending filing, instance, watcher
+/// backend), carried from detection — before the hygiene
+/// branch moves `cli.command` — to the heartbeat arm below,
+/// after the config load and dry-run resolve.
 type HeartbeatArgs = (
     Option<String>,
     Option<String>,
     Option<String>,
+    Option<String>,
+    Vec<String>,
     Option<String>,
     bool,
     Option<String>,
@@ -111,6 +114,20 @@ type RecordTokensArgs = (String, String, String, String, u64, u64, u64, u64);
 /// moves `cli.command` — to the forward-check arm below, after
 /// the config path resolves.
 type ForwardCheckArgs = (String, Option<String>, bool);
+
+/// The `gate-stamp-identity` subcommand args (project, package,
+/// tree, gitea owner, gitea repo, gitea branch, instance),
+/// carried the same way: exactly one arm is complete, enforced
+/// by the clap groups.
+type GateStampIdentityArgs = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
 /// The `record-verdict` subcommand's args (instance, reference,
 /// role, verdict, grader, grade, touches-secrets, touches-auth,
 /// touches-secrecy, borderline, stamp key), carried from detection
@@ -446,6 +463,9 @@ fn run_worker_obs(op: &freshcrab::cli::WorkerObsOp) -> ExitCode {
         WorkerObsOp::SourceFiles { project: role } => BrokerOp::SourceFiles {
             project: project(role),
         },
+        WorkerObsOp::GateStampIdentity { tree } => {
+            BrokerOp::GateStampIdentity { tree: tree.clone() }
+        }
     };
     match freshcrab::worker_broker::call(&broker_op) {
         Ok(result) => {
@@ -453,6 +473,15 @@ fn run_worker_obs(op: &freshcrab::cli::WorkerObsOp) -> ExitCode {
                 "{}",
                 serde_json::to_string_pretty(&result).unwrap_or_else(|_| "null".to_string())
             );
+            // The stamp identity capture mirrors the leaf:
+            // the document prints either way, and an unproven
+            // identity (a non-null reason) exits 3 so the
+            // worker escalates instead of carrying it.
+            if matches!(op, WorkerObsOp::GateStampIdentity { .. })
+                && result.get("reason").is_some_and(|reason| !reason.is_null())
+            {
+                return ExitCode::from(3);
+            }
             ExitCode::SUCCESS
         }
         Err(error) => {
@@ -689,6 +718,69 @@ fn main() -> ExitCode {
         }
         forward_check_args = Some((package.clone(), instance.clone(), *json));
     }
+    // The gate-stamp-identity leaf is detected the same way: live
+    // and read-only, it reads no freshcrab config, no queue
+    // store, and no ruleset — the worker runs it at stamp time
+    // and at the freeze to capture the checked identity typed,
+    // instead of bracket-reading listings by hand.
+    let mut gate_stamp_identity_args: Option<GateStampIdentityArgs> = None;
+    if let Some(freshcrab::cli::Commands::GateStampIdentity {
+        project,
+        package,
+        tree,
+        gitea_owner,
+        gitea_repo,
+        gitea_branch,
+        instance,
+    }) = &cli.command
+    {
+        if let Some(code) = refuse_unused(
+            cli.live,
+            "live",
+            "gate-stamp-identity",
+            "the capture is read-only",
+        ) {
+            return code;
+        }
+        if let Some(code) = refuse_unused_flag(
+            &matches,
+            "config",
+            "gate-stamp-identity",
+            "gate-stamp-identity reads no freshcrab config",
+        )
+        .or_else(|| {
+            refuse_scope_flags(
+                &matches,
+                "gate-stamp-identity",
+                "the capture answers one package",
+            )
+        })
+        .or_else(|| {
+            refuse_unused_flags(
+                &matches,
+                "gate-stamp-identity",
+                &[
+                    ("queue", "the capture reads no queue store"),
+                    ("review_ruleset", "the capture reads no ruleset"),
+                    ("review_decide", "the capture records no human decision"),
+                    ("dry_run", "the capture is read-only"),
+                    ("testing", "the capture files nothing"),
+                    ("no_testing", "the capture files nothing"),
+                ],
+            )
+        }) {
+            return code;
+        }
+        gate_stamp_identity_args = Some((
+            project.clone(),
+            package.clone(),
+            tree.clone(),
+            gitea_owner.clone(),
+            gitea_repo.clone(),
+            gitea_branch.clone(),
+            instance.clone(),
+        ));
+    }
     // The clear-backoff subcommand is detected before the hygiene
     // branch (which moves `cli.command`): it is an operator action
     // on the queue store, like --review-decide below, so only its
@@ -763,6 +855,8 @@ fn main() -> ExitCode {
         step,
         branch_project,
         gate_stamp_tree,
+        gate_stamp_source_revs,
+        gate_stamp_gitea_head_sha,
         pending_filing,
         instance,
         watcher,
@@ -797,6 +891,8 @@ fn main() -> ExitCode {
             step.clone(),
             branch_project.clone(),
             gate_stamp_tree.clone(),
+            gate_stamp_source_revs.clone(),
+            gate_stamp_gitea_head_sha.clone(),
             *pending_filing,
             instance.clone(),
             watcher.clone(),
@@ -1252,6 +1348,14 @@ fn main() -> ExitCode {
         return run_forward_check_cli(package, instance, json);
     }
 
+    if let Some(args) = gate_stamp_identity_args {
+        // Live and read-only like forward-check: it captures the
+        // stamp identity from forge reads and prints it, touching
+        // no state, so it runs before the config load. The kill
+        // switch never blocks it: it neither queues nor files.
+        return run_gate_stamp_identity_cli(args);
+    }
+
     let config = match load_config(&config_path) {
         Ok(config) => config,
         Err(e) => {
@@ -1693,6 +1797,8 @@ fn main() -> ExitCode {
         step,
         branch_project,
         gate_stamp_tree,
+        gate_stamp_source_revs,
+        gate_stamp_gitea_head_sha,
         pending_filing,
         instance,
         watcher,
@@ -1750,9 +1856,28 @@ fn main() -> ExitCode {
         if dry_run.live() {
             freshcrab::worker_log::report(step.as_deref());
         }
+        // The stamp identity refs parse into the progress map
+        // here: the CLI already judged each ref's shape, and a
+        // duplicated source package is contradictory evidence,
+        // refused as a usage error instead of stored.
+        let mut gate_stamp_source_rev_map = std::collections::BTreeMap::new();
+        for rev in &gate_stamp_source_revs {
+            let (package, srcmd5) = rev
+                .split_once('=')
+                .expect("CLI parser judged the gate stamp source rev shape");
+            if gate_stamp_source_rev_map
+                .insert(package.to_string(), srcmd5.to_string())
+                .is_some()
+            {
+                eprintln!("--gate-stamp-source-rev names source package {package} twice");
+                return ExitCode::from(2);
+            }
+        }
         let progress = HandoffProgress {
             branch_project,
             gate_stamp_tree,
+            gate_stamp_source_revs: gate_stamp_source_rev_map,
+            gate_stamp_gitea_head_sha,
             pending_filing,
         };
         match Queue::open_read(&queue_path) {
@@ -2499,6 +2624,67 @@ fn maintenance_client_for_scan<'a>(
         .map(|(_alias, client)| client)
 }
 
+/// Resolve an instance alias (or the default instance) to its
+/// OBS client, with the label reports name it by: no flag means
+/// the default instance, like the one-shot path; a named alias
+/// must be a scannable instance from geectl enumeration, so a
+/// read never goes through another instance's credentials. The
+/// error carries the exit code and message the caller prints:
+/// an unknown alias is usage (2), every other failure is 1.
+/// Shared by the read-only leaves (forward-check and
+/// gate-stamp-identity), which resolve credentials the same
+/// way the daemon does.
+fn resolve_instance_obs_client<'a>(
+    http: &'a dyn geectl::http::HttpClient,
+    scan: &InstanceScan,
+    instance: &Option<String>,
+) -> Result<(String, freshcrab::credential_policy::SshObsClient<'a>), (u8, String)> {
+    match instance {
+        None => match obs_credentials_for_default() {
+            // The default reads through the filing client when
+            // one enumerates, like a named instance: the raw
+            // default client lacks the enumerated devel-packages
+            // token an alias-only setup records.
+            Ok((url, credentials)) => {
+                match freshcrab::pipeline::filing_obs_client_from_scan(http, scan, &url)
+                    .map(Ok)
+                    .unwrap_or_else(|| obs_client(http, &url, &credentials))
+                {
+                    Ok(obs) => Ok(("default".to_string(), obs)),
+                    Err(e) => Err((1, format!("cannot build the OBS client: {e}"))),
+                }
+            }
+            Err(e) => Err((
+                1,
+                format!("invalid OBS credentials ({OBS_CREDENTIAL_SOURCES}): {e}"),
+            )),
+        },
+        Some(alias) => {
+            if let Some(found) = scan.instances.iter().find(|found| found.alias == *alias) {
+                match &found.obs_credentials {
+                    Some(credentials) => match forward_check_obs_client(http, found, credentials) {
+                        Ok(obs) => Ok((found.alias.clone(), obs)),
+                        Err(e) => Err((1, format!("cannot build the OBS client for {alias}: {e}"))),
+                    },
+                    None => Err((
+                        1,
+                        format!("instance {alias} has no OBS credentials configured"),
+                    )),
+                }
+            } else if let Some((_, reason)) =
+                scan.unscannable.iter().find(|(name, _)| name == alias)
+            {
+                Err((1, format!("instance {alias} is unscannable ({reason})")))
+            } else {
+                Err((
+                    2,
+                    format!("unknown instance {alias:?}: no such geectl instance"),
+                ))
+            }
+        }
+    }
+}
+
 fn run_forward_check_cli(package: String, instance: Option<String>, json: bool) -> ExitCode {
     if !valid_obs_name(&package) {
         eprintln!("invalid package {package:?}: expected a valid OBS package name");
@@ -2520,60 +2706,11 @@ fn run_forward_check_cli(package: String, instance: Option<String>, json: bool) 
             return ExitCode::from(1);
         }
     };
-    // Resolve the instance to its client: no flag means the
-    // default instance, like the one-shot path; a named alias
-    // must be a scannable instance from geectl's enumeration, so
-    // the check never reads through another instance's
-    // credentials.
-    let (label, obs) = match &instance {
-        None => match obs_credentials_for_default() {
-            // The default reads through the filing client when
-            // one enumerates, like a named instance:
-            // the raw default client lacks the enumerated
-            // devel-packages token an alias-only setup records.
-            Ok((url, credentials)) => {
-                match freshcrab::pipeline::filing_obs_client_from_scan(&geectl_http, &scan, &url)
-                    .map(Ok)
-                    .unwrap_or_else(|| obs_client(&geectl_http, &url, &credentials))
-                {
-                    Ok(obs) => ("default".to_string(), obs),
-                    Err(e) => {
-                        eprintln!("cannot build the OBS client: {e}");
-                        return ExitCode::from(1);
-                    }
-                }
-            }
-            Err(e) => {
-                eprintln!("invalid OBS credentials ({OBS_CREDENTIAL_SOURCES}): {e}");
-                return ExitCode::from(1);
-            }
-        },
-        Some(alias) => {
-            if let Some(found) = scan.instances.iter().find(|found| found.alias == *alias) {
-                match &found.obs_credentials {
-                    Some(credentials) => {
-                        match forward_check_obs_client(&geectl_http, found, credentials) {
-                            Ok(obs) => (found.alias.clone(), obs),
-                            Err(e) => {
-                                eprintln!("cannot build the OBS client for {alias}: {e}");
-                                return ExitCode::from(1);
-                            }
-                        }
-                    }
-                    None => {
-                        eprintln!("instance {alias} has no OBS credentials configured");
-                        return ExitCode::from(1);
-                    }
-                }
-            } else if let Some((_, reason)) =
-                scan.unscannable.iter().find(|(name, _)| name == alias)
-            {
-                eprintln!("instance {alias} is unscannable ({reason})");
-                return ExitCode::from(1);
-            } else {
-                eprintln!("unknown instance {alias:?}: no such geectl instance");
-                return ExitCode::from(2);
-            }
+    let (label, obs) = match resolve_instance_obs_client(&geectl_http, &scan, &instance) {
+        Ok(resolved) => resolved,
+        Err((code, message)) => {
+            eprintln!("{message}");
+            return ExitCode::from(code);
         }
     };
     // The maintenance client: the daemon's scan-wide selection,
@@ -2589,6 +2726,167 @@ fn run_forward_check_cli(package: String, instance: Option<String>, json: bool) 
         print!("{}", report.to_text());
     }
     ExitCode::from(report.exit_code())
+}
+
+/// The `gate-stamp-identity` leaf outcome: a capture document
+/// (proven or `{}` plus the reason) or a usage refusal. The
+/// exit code follows the outcome: 0 proven, 3 unproven, 2
+/// usage.
+enum GateStampIdentityOutcome {
+    Capture(freshcrab::gate_identity::StampIdentityCapture),
+    Usage(String),
+}
+
+impl GateStampIdentityOutcome {
+    fn exit_code(&self) -> u8 {
+        match self {
+            GateStampIdentityOutcome::Capture(capture) if capture.proven() => 0,
+            GateStampIdentityOutcome::Capture(_) => 3,
+            GateStampIdentityOutcome::Usage(_) => 2,
+        }
+    }
+}
+
+/// The leaf's capture over one instance scan: each arm
+/// resolves only its own client. The OBS arm reads through
+/// the `--instance` OBS client (the default instance without
+/// one); the maintenance-gitea arm never resolves OBS
+/// credentials — `--instance` names the Gitea instance to
+/// read the fork head through, the pool-host selection the
+/// daemon resolves from `maintenance_gitea_host`, so a setup
+/// with two buildable Gitea instances (or no OBS credentials
+/// at all) captures through the named one instead of
+/// escalating. Without `--instance` the one buildable Gitea
+/// instance selects; zero or ambiguous proves nothing with
+/// the selection's reason. An unknown `--instance` is usage
+/// on either arm.
+fn gate_stamp_identity_outcome(
+    args: GateStampIdentityArgs,
+    http: &dyn geectl::http::HttpClient,
+    scan: &InstanceScan,
+) -> GateStampIdentityOutcome {
+    use freshcrab::gate_identity::{
+        StampIdentityCapture, capture_gitea_stamp_identity, capture_obs_stamp_identity,
+    };
+    let (project, package, tree, gitea_owner, gitea_repo, gitea_branch, instance) = args;
+    if let Some(package) = &package
+        && !valid_obs_name(package)
+    {
+        return GateStampIdentityOutcome::Usage(format!(
+            "invalid package {package:?}: expected a valid OBS package name"
+        ));
+    }
+    let capture = match (
+        project,
+        package,
+        tree,
+        gitea_owner,
+        gitea_repo,
+        gitea_branch,
+    ) {
+        (Some(project), Some(package), Some(tree), None, None, None) => {
+            let (_label, obs) = match resolve_instance_obs_client(http, scan, &instance) {
+                Ok(resolved) => resolved,
+                Err((2, message)) => return GateStampIdentityOutcome::Usage(message),
+                Err((_code, message)) => {
+                    return GateStampIdentityOutcome::Capture(StampIdentityCapture::unproven(
+                        message,
+                    ));
+                }
+            };
+            capture_obs_stamp_identity(&project, &package, &tree, &mut |expand| {
+                if expand {
+                    obs.list_files_expanded(&project, &package, None)
+                } else {
+                    obs.list_files(&project, &package, None, false)
+                }
+            })
+        }
+        (None, None, None, Some(owner), Some(repo), Some(branch)) => {
+            if let Some(alias) = &instance
+                && !scan
+                    .instances
+                    .iter()
+                    .any(|found| found.alias.eq_ignore_ascii_case(alias))
+                && !scan
+                    .unscannable
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case(alias))
+            {
+                return GateStampIdentityOutcome::Usage(format!(
+                    "unknown instance {alias:?}: no such geectl instance"
+                ));
+            }
+            let selection = freshcrab::pipeline::select_maintenance_gitea_client(
+                scan,
+                http,
+                instance.as_deref(),
+            );
+            match selection.client {
+                Some((_alias, gitea)) => {
+                    capture_gitea_stamp_identity(&owner, &repo, &branch, &mut || {
+                        gitea.branch_head(&owner, &repo, &branch)
+                    })
+                }
+                None => StampIdentityCapture::unproven(selection.error.unwrap_or_else(|| {
+                    "no maintenance Gitea instance enumerates to read the fork head through"
+                        .to_string()
+                })),
+            }
+        }
+        // The clap groups enforce exactly one complete arm.
+        _ => {
+            return GateStampIdentityOutcome::Usage(
+                "gate-stamp-identity needs one complete arm: --project/--package/--tree or --gitea-owner/--gitea-repo/--gitea-branch"
+                    .to_string(),
+            );
+        }
+    };
+    GateStampIdentityOutcome::Capture(capture)
+}
+
+/// The `gate-stamp-identity` leaf: capture the expanded identity
+/// a stamped gate tree judged and print it as one JSON document
+/// (`source_revs` / `gitea_head_sha` / `reason`). Read-only: it
+/// builds the arm's one client, bracket-reads the branch
+/// package or reads the fork head, and prints — it files
+/// nothing and writes nothing. Exit 0 when an identity is
+/// proven, 3 when none could be (the document carries `{}`
+/// plus the reason, never a guessed identity), 2 usage. The
+/// first failed read stops the capture; nothing is retried.
+fn run_gate_stamp_identity_cli(args: GateStampIdentityArgs) -> ExitCode {
+    use freshcrab::gate_identity::StampIdentityCapture;
+    let print_capture = |capture: StampIdentityCapture| {
+        println!("{}", capture.to_json());
+        if capture.proven() {
+            ExitCode::from(0)
+        } else {
+            ExitCode::from(3)
+        }
+    };
+    let geectl_http = match build_geectl_http() {
+        Ok(client) => client,
+        Err(e) => {
+            return print_capture(StampIdentityCapture::unproven(format!(
+                "cannot build the HTTP client: {e}"
+            )));
+        }
+    };
+    let scan = match enumerate_instances() {
+        Ok(scan) => scan,
+        Err(e) => {
+            return print_capture(StampIdentityCapture::unproven(format!(
+                "cannot enumerate geectl instances: {e}"
+            )));
+        }
+    };
+    let outcome = gate_stamp_identity_outcome(args, &geectl_http, &scan);
+    let code = outcome.exit_code();
+    match outcome {
+        GateStampIdentityOutcome::Capture(capture) => println!("{}", capture.to_json()),
+        GateStampIdentityOutcome::Usage(message) => eprintln!("{message}"),
+    }
+    ExitCode::from(code)
 }
 
 /// Split the CLI arguments into a prioritize invocation or not.
@@ -3332,6 +3630,260 @@ mod tests {
         assert!(entry.events.iter().any(|e| e.event == "claimed"));
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{path}.lock"));
+    }
+
+    fn leaf_instance(alias: &str, url: &str, obs: bool, gitea: bool) -> Instance {
+        Instance {
+            alias: alias.to_string(),
+            alias_configured: true,
+            url: url.to_string(),
+            // SSH Signature: the only OBS credential form the
+            // SSH-only policy presents.
+            obs_credentials: obs.then(|| Credentials::Signature {
+                username: "alice".to_string(),
+                key: geectl::auth::SignatureKey::File("id_ed25519".into()),
+            }),
+            gitea_credentials: gitea.then(|| Credentials::Bearer {
+                token: "dummy".to_string(),
+            }),
+            obs_descriptor: None,
+            gitea_descriptor: None,
+            obs_error: None,
+            devel_gitea_credentials: None,
+            gitea_error: None,
+        }
+    }
+
+    fn leaf_gitea_args(instance: Option<&str>) -> GateStampIdentityArgs {
+        (
+            None,
+            None,
+            None,
+            Some("alice".to_string()),
+            Some("foo".to_string()),
+            Some("fix".to_string()),
+            instance.map(str::to_string),
+        )
+    }
+
+    #[test]
+    fn gate_stamp_identity_gitea_arm_resolves_no_obs_client() {
+        // No OBS credentials anywhere: the fork head still
+        // captures through the one buildable Gitea instance,
+        // exit 0, the head in the JSON document.
+        let head = "0123456789abcdef0123456789abcdef01234567";
+        let http = freshcrab::http::FakeHttpClient::new().with(
+            "https://src.example/api/v1/repos/alice/foo/branches/fix",
+            &format!(r#"{{"name": "fix", "commit": {{"id": "{head}"}}, "protected": false}}"#),
+        );
+        let scan = InstanceScan {
+            instances: vec![leaf_instance("pool", "https://src.example", false, true)],
+            unscannable: Vec::new(),
+        };
+        let outcome = gate_stamp_identity_outcome(leaf_gitea_args(None), &http, &scan);
+        assert_eq!(outcome.exit_code(), 0);
+        match outcome {
+            GateStampIdentityOutcome::Capture(capture) => {
+                assert_eq!(capture.gitea_head_sha.as_deref(), Some(head));
+                assert!(capture.source_revs.is_empty());
+                assert_eq!(capture.reason, None);
+                assert!(capture.to_json().contains(head));
+            }
+            GateStampIdentityOutcome::Usage(message) => panic!("usage: {message}"),
+        }
+    }
+
+    #[test]
+    fn gate_stamp_identity_gitea_instance_names_the_pool_host() {
+        // Two buildable Gitea instances: unnamed refuses with
+        // the selection reason (exit 3, never a guess), and
+        // `--instance` selects the named one — the pool-host
+        // selection the daemon resolves from config. An
+        // unknown name is usage (exit 2).
+        let head = "0123456789abcdef0123456789abcdef01234567";
+        let http = freshcrab::http::FakeHttpClient::new().with(
+            "https://other.example/api/v1/repos/alice/foo/branches/fix",
+            &format!(r#"{{"name": "fix", "commit": {{"id": "{head}"}}, "protected": false}}"#),
+        );
+        let scan = InstanceScan {
+            instances: vec![
+                leaf_instance("pool", "https://src.example", false, true),
+                leaf_instance("other", "https://other.example", false, true),
+            ],
+            unscannable: Vec::new(),
+        };
+        let outcome = gate_stamp_identity_outcome(leaf_gitea_args(None), &http, &scan);
+        assert_eq!(outcome.exit_code(), 3);
+        match outcome {
+            GateStampIdentityOutcome::Capture(capture) => {
+                assert!(!capture.proven());
+                assert!(
+                    capture
+                        .reason
+                        .as_deref()
+                        .is_some_and(|reason| reason.contains("maintenance_gitea_host")),
+                    "{:?}",
+                    capture.reason
+                );
+            }
+            GateStampIdentityOutcome::Usage(message) => panic!("usage: {message}"),
+        }
+        let outcome = gate_stamp_identity_outcome(leaf_gitea_args(Some("other")), &http, &scan);
+        assert_eq!(outcome.exit_code(), 0);
+        match outcome {
+            GateStampIdentityOutcome::Capture(capture) => {
+                assert_eq!(capture.gitea_head_sha.as_deref(), Some(head));
+            }
+            GateStampIdentityOutcome::Usage(message) => panic!("usage: {message}"),
+        }
+        let outcome = gate_stamp_identity_outcome(leaf_gitea_args(Some("nope")), &http, &scan);
+        assert_eq!(outcome.exit_code(), 2);
+        match outcome {
+            GateStampIdentityOutcome::Usage(message) => {
+                assert!(message.contains("unknown instance"), "{message}");
+            }
+            GateStampIdentityOutcome::Capture(capture) => {
+                panic!("capture: {:?}", capture.reason)
+            }
+        }
+    }
+
+    #[test]
+    fn gate_stamp_identity_obs_arm_brackets_through_the_named_instance() {
+        // The OBS arm reads plain, expanded, plain, expanded
+        // through the named instance's client and proves the
+        // expanded identity for the stamped tree, exit 0.
+        let plain = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let body = format!(
+            "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"{plain}\"><entry name=\"foo.spec\" md5=\"cccccccccccccccccccccccccccccccc\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"dddddddddddddddddddddddddddddddd\" size=\"100\" mtime=\"1700000000\"/></directory>"
+        );
+        let http = freshcrab::http::FakeHttpClient::new()
+            .with("https://api.opensuse.org/source/home:alice/foo", &body)
+            .with(
+                "https://api.opensuse.org/source/home:alice/foo?expand=1",
+                &body,
+            );
+        let scan = InstanceScan {
+            instances: vec![leaf_instance(
+                "staging",
+                "https://api.opensuse.org",
+                true,
+                false,
+            )],
+            unscannable: Vec::new(),
+        };
+        let tree = freshcrab::queue::QueueEntry::gate_tree_key(
+            &[
+                (
+                    "foo.spec".to_string(),
+                    "cccccccccccccccccccccccccccccccc".to_string(),
+                ),
+                (
+                    "foo.changes".to_string(),
+                    "dddddddddddddddddddddddddddddddd".to_string(),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let outcome = gate_stamp_identity_outcome(
+            (
+                Some("home:alice".to_string()),
+                Some("foo".to_string()),
+                Some(tree),
+                None,
+                None,
+                None,
+                Some("staging".to_string()),
+            ),
+            &http,
+            &scan,
+        );
+        assert_eq!(outcome.exit_code(), 0);
+        match outcome {
+            GateStampIdentityOutcome::Capture(capture) => {
+                assert_eq!(
+                    capture.source_revs.get("foo").map(String::as_str),
+                    Some(plain)
+                );
+                assert_eq!(capture.gitea_head_sha, None);
+            }
+            GateStampIdentityOutcome::Usage(message) => panic!("usage: {message}"),
+        }
+    }
+
+    #[test]
+    fn gate_stamp_identity_arms_do_not_gate_each_other() {
+        // One scan, a Gitea-only instance: the OBS arm naming
+        // it proves nothing (no OBS credentials, exit 3) while
+        // the Gitea arm captures — and an invalid package or
+        // an incomplete arm is usage (exit 2) before any read.
+        let head = "0123456789abcdef0123456789abcdef01234567";
+        let http = freshcrab::http::FakeHttpClient::new().with(
+            "https://src.example/api/v1/repos/alice/foo/branches/fix",
+            &format!(r#"{{"name": "fix", "commit": {{"id": "{head}"}}, "protected": false}}"#),
+        );
+        let scan = InstanceScan {
+            instances: vec![leaf_instance("pool", "https://src.example", false, true)],
+            unscannable: Vec::new(),
+        };
+        let outcome = gate_stamp_identity_outcome(
+            (
+                Some("home:alice".to_string()),
+                Some("foo".to_string()),
+                Some("0".repeat(64)),
+                None,
+                None,
+                None,
+                Some("pool".to_string()),
+            ),
+            &http,
+            &scan,
+        );
+        assert_eq!(outcome.exit_code(), 3);
+        match outcome {
+            GateStampIdentityOutcome::Capture(capture) => {
+                assert!(
+                    capture
+                        .reason
+                        .as_deref()
+                        .is_some_and(|reason| reason.contains("no OBS credentials")),
+                    "{:?}",
+                    capture.reason
+                );
+            }
+            GateStampIdentityOutcome::Usage(message) => panic!("usage: {message}"),
+        }
+        assert_eq!(
+            gate_stamp_identity_outcome(leaf_gitea_args(Some("pool")), &http, &scan).exit_code(),
+            0
+        );
+        for args in [
+            (
+                Some("home:alice".to_string()),
+                Some("bad/name".to_string()),
+                Some("0".repeat(64)),
+                None,
+                None,
+                None,
+                None,
+            ),
+            (None, None, None, None, None, None, None),
+            (
+                Some("home:alice".to_string()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
+        ] {
+            assert_eq!(
+                gate_stamp_identity_outcome(args, &http, &scan).exit_code(),
+                2
+            );
+        }
     }
 
     #[test]

@@ -187,8 +187,7 @@ impl PublicDisplayFile {
         limit: usize,
     ) -> Option<Self> {
         if !(1..=Self::MAX_BYTES).contains(&limit)
-            || revision.len() != 32
-            || !revision.bytes().all(|b| b.is_ascii_hexdigit())
+            || !is_srcmd5_digest(revision)
             || [project, package, name].iter().any(|s| {
                 matches!(*s, "" | "." | "..")
                     || s.contains(['/', '\\', '%', '#'])
@@ -215,6 +214,65 @@ impl PublicDisplayFile {
     pub fn limit(&self) -> usize {
         self.limit
     }
+}
+
+/// One OBS package listing with its expanded identity: the
+/// plain listing's files by name with their source md5s, and
+/// the expanded source md5 of the revision they belong to.
+/// The plain listing's own `srcmd5` is the unexpanded
+/// revision — a link target move or a service rerun leaves
+/// it unchanged — so `srcmd5` here is read from the expanded
+/// listing bound to that unexpanded revision, never copied
+/// from the plain listing. `None` when no expanded identity
+/// can be proved (a broken link, an unsettled service, a
+/// listing carrying no digest): no pin can be captured or
+/// proved from it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceTree {
+    pub files: BTreeMap<String, String>,
+    pub srcmd5: Option<String>,
+    /// True when the package is linked or serviced: its
+    /// expanded identity floats with the link target or the
+    /// service result, so only a binding naming the expanded
+    /// digest itself freezes the reviewed expansion. A
+    /// numeric revision or the unexpanded digest names the
+    /// plain revision, whose expansion is recomputed
+    /// whenever it is read.
+    pub expansion_floats: bool,
+}
+
+/// One Gitea branch listing with its head identity: the files
+/// by path with their blob SHAs, read at `head_sha`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GiteaBranchTree {
+    pub files: BTreeMap<String, String>,
+    pub head_sha: String,
+}
+
+/// True when `value` is a source md5 digest: exactly 32 hex
+/// digits. A pin that is not a digest proves nothing.
+pub(crate) fn is_srcmd5_digest(value: &str) -> bool {
+    value.len() == 32 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// True when `value` is a git commit SHA: exactly 40
+/// (SHA-1) or 64 (SHA-256) hex digits, the shapes geectl's
+/// forge reads accept. A pin that is neither proves nothing.
+pub(crate) fn is_commit_sha(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// True when a listing's service state is settled: no
+/// serviceinfo (no run recorded), or a `succeeded` code with
+/// no error text. A contradictory listing — `succeeded`
+/// beside an error — is not settled and names no expanded
+/// identity. One rule for the stamp identity producer, the
+/// daemon capture, and the build display expansion, so no
+/// leg pins what another refuses.
+pub(crate) fn service_settled(listing: &geectl::obs::DirectoryListing) -> bool {
+    listing.serviceinfo.as_ref().is_none_or(|service| {
+        service.code == geectl::obs::ServiceCode::Succeeded && service.error.is_none()
+    })
 }
 
 /// The credential-presenting seam. The production gateway
@@ -440,6 +498,15 @@ pub trait ObsGateway {
         project: &str,
         package: &str,
     ) -> Result<BTreeMap<String, String>, GeectlError>;
+    /// The plain files of a package plus its expanded source
+    /// md5: the checked revision a filing pins, captured with
+    /// the listing that stamps the gate tree. The expanded
+    /// identity moves on a `_link` retarget or a service rerun
+    /// even when the gate tree key (which drops `_link` and
+    /// `_service:*`) does not change. `srcmd5` is `None` when
+    /// no expanded identity can be proved: no pin can be
+    /// captured or proved.
+    fn source_tree(&self, project: &str, package: &str) -> Result<SourceTree, GeectlError>;
     /// The files of a package at a revision, by name, with their
     /// source md5s — the rev-aware form of [`source_files`]. The
     /// submitter re-lists the devel tree at the reviewed revision
@@ -451,6 +518,17 @@ pub trait ObsGateway {
         package: &str,
         rev: &RevisionSpec,
     ) -> Result<BTreeMap<String, String>, GeectlError>;
+    /// The rev-aware form of [`source_tree`]: the plain files
+    /// at a revision plus that revision's expanded source md5.
+    /// The submitter compares a forward's current expanded
+    /// identity against the reviewed revision's: the plain
+    /// listings alone cannot see a link target move.
+    fn source_tree_at_rev(
+        &self,
+        project: &str,
+        package: &str,
+        rev: &RevisionSpec,
+    ) -> Result<SourceTree, GeectlError>;
     fn maintained_instances(
         &self,
         package: &str,
@@ -511,6 +589,17 @@ pub trait ObsGateway {
         repo: &str,
         branch: &str,
     ) -> Result<BTreeMap<String, String>, GeectlError>;
+    /// The files of a Gitea branch plus the head commit they
+    /// were read at: the checked head a maintenance filing
+    /// pins, captured from the same read that stamps the gate
+    /// tree. The tree is read at the head commit, so the files
+    /// are that commit's even when the branch moves mid-read.
+    fn gitea_branch_tree(
+        &self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+    ) -> Result<GiteaBranchTree, GeectlError>;
     /// One file's content from a Gitea branch, for the changelog
     /// snapshot of a pool pull request. Needs the Gitea arm; without
     /// one it fails closed.
@@ -776,6 +865,224 @@ impl<'a> GeectlObsGateway<'a> {
             .map(|file| (file.name, file.md5.unwrap_or_else(|| "-".to_string())))
             .collect())
     }
+
+    fn list_source_tree(
+        &self,
+        project: &str,
+        package: &str,
+        rev: Option<&RevisionSpec>,
+    ) -> Result<SourceTree, GeectlError> {
+        let mut listing = self.obs.list_files(project, package, rev, false)?;
+        let expansion_floats = listing_expansion_floats(&listing);
+        let mut srcmd5 = self.expanded_srcmd5(project, package, &listing)?;
+        if expansion_floats && srcmd5.is_some() {
+            // Bracket the capture: the expanded identity floats
+            // with the link target or the service result while
+            // the plain listing stands still, so one expanded
+            // read after the plain read can pin an expansion
+            // the stamped listing was never captured against.
+            // Re-read the plain listing and the expansion, and
+            // return the re-read listing: the files this capture
+            // reports sit between the two expanded reads, and
+            // the pin stands only when the listing re-reads
+            // unchanged and the expansion re-reads as the same
+            // identity on both sides of it. A move inside the
+            // window carries no pin (fail closed), never the
+            // moved identity.
+            let reread = self.obs.list_files(project, package, rev, false)?;
+            let again = if reread == listing {
+                self.expanded_srcmd5(project, package, &reread)?
+            } else {
+                None
+            };
+            if !matches!(
+                (&srcmd5, &again),
+                (Some(first), Some(second)) if first.eq_ignore_ascii_case(second)
+            ) {
+                srcmd5 = None;
+            }
+            listing = reread;
+        }
+        Ok(SourceTree {
+            srcmd5,
+            expansion_floats,
+            files: listing
+                .entries
+                .into_iter()
+                .map(|file| (file.name, file.md5.unwrap_or_else(|| "-".to_string())))
+                .collect(),
+        })
+    }
+
+    /// The expanded source md5 of a plain listing, or `None`
+    /// when it cannot be proved. The plain listing's `srcmd5`
+    /// is the unexpanded revision: for a package with no link
+    /// and no service that is also the expanded identity. A
+    /// linked or serviced package reads its expanded identity
+    /// from the expanded listing pinned at the unexpanded
+    /// revision, so the expansion judged is that revision's —
+    /// a link target move or service rerun since the gate
+    /// stamped moves the expanded md5 even though the plain
+    /// listing (and the gate tree key over it) stands still.
+    /// A broken link or an unsettled service proves nothing.
+    fn expanded_srcmd5(
+        &self,
+        project: &str,
+        package: &str,
+        listing: &geectl::obs::DirectoryListing,
+    ) -> Result<Option<String>, GeectlError> {
+        let Some(plain) = listing
+            .srcmd5
+            .as_deref()
+            .filter(|srcmd5| is_srcmd5_digest(srcmd5))
+        else {
+            return Ok(None);
+        };
+        if listing.link_error.is_some() {
+            return Ok(None);
+        }
+        if !service_settled(listing) {
+            return Ok(None);
+        }
+        // Every binding the plain listing carries must name
+        // its own revision: a link or service binding naming
+        // another revision means this listing's expansion
+        // belongs to that revision, not the one whose files
+        // stamp the tree — whatever the expanded listing
+        // later binds to.
+        let plain_bindings = [
+            listing.link_lsrcmd5.as_deref(),
+            listing
+                .serviceinfo
+                .as_ref()
+                .and_then(|service| service.lsrcmd5.as_deref()),
+        ];
+        if plain_bindings
+            .into_iter()
+            .flatten()
+            .any(|digest| !digest.eq_ignore_ascii_case(plain))
+        {
+            return Ok(None);
+        }
+        if !listing_expansion_floats(listing) {
+            return Ok(Some(plain.to_string()));
+        }
+        // The plain listing itself must name the expanded
+        // identity it is captured against: a `_link` with no
+        // `<linkinfo>`, a `_service` with no `<serviceinfo>`,
+        // or a `<linkinfo>` without `xsrcmd5` names none, and
+        // an unnamed identity vacuously agrees with whatever
+        // the expanded reads return — a retarget or rerun
+        // before the first expanded read would pin the moved
+        // tree with every leg standing still. No named
+        // identity, no pin.
+        let plain_named = [
+            listing.link_xsrcmd5.as_deref(),
+            listing
+                .serviceinfo
+                .as_ref()
+                .and_then(|service| service.xsrcmd5.as_deref()),
+        ];
+        if !plain_named.into_iter().flatten().any(is_srcmd5_digest) {
+            return Ok(None);
+        }
+        let Ok(rev) = RevisionSpec::parse(plain) else {
+            return Ok(None);
+        };
+        let expanded = match self.obs.list_files_expanded(project, package, Some(&rev)) {
+            Ok(expanded) => expanded,
+            // An unresolved link has no expanded identity to
+            // pin, and an expanded listing whose binding names
+            // another revision (or none) permanently contradicts
+            // the pinned revision: both carry no pin, told by
+            // geectl's typed signals. Every other failure (auth,
+            // transport, a transient 5xx) is a failed read the
+            // caller defers on, not a proof.
+            Err(err) if err.unresolved_link() || err.expansion_binding_mismatch() => {
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        };
+        if expanded.link_error.is_some() {
+            return Ok(None);
+        }
+        // An unsettled service in the expanded listing proves no
+        // expanded identity, exactly like one in the plain
+        // listing: its srcmd5 is not the settled tree's.
+        if !service_settled(&expanded) {
+            return Ok(None);
+        }
+        // The expanded listing must bind to the plain listing's
+        // revision: every link/service binding it carries names
+        // that revision, or it expanded some other revision than
+        // the one whose files stamp the tree — one matching field
+        // does not excuse a contradicting binding. A listing
+        // carrying no binding evidences the revision only by its
+        // expanded identity equalling it.
+        let service = expanded.serviceinfo.as_ref();
+        let bindings = [
+            expanded.link_lsrcmd5.as_deref(),
+            service.and_then(|service| service.lsrcmd5.as_deref()),
+        ];
+        let bound = bindings
+            .into_iter()
+            .flatten()
+            .all(|digest| digest.eq_ignore_ascii_case(plain))
+            && (bindings.into_iter().flatten().next().is_some()
+                || expanded
+                    .srcmd5
+                    .as_deref()
+                    .is_some_and(|digest| digest.eq_ignore_ascii_case(plain)));
+        if !bound {
+            return Ok(None);
+        }
+        let expanded_srcmd5 = expanded.srcmd5.filter(|srcmd5| is_srcmd5_digest(srcmd5));
+        // Every expanded identity either listing carries —
+        // the link's and the service's, plain and expanded —
+        // must agree with the expanded identity: listings
+        // naming two expanded identities prove neither, and a
+        // link retarget or service rerun between the plain
+        // and expanded reads must not let the pin capture an
+        // identity the plain listing never named — the plain
+        // listing names one by the check above, and that named
+        // identity is the only leg that sees a retarget before
+        // the first expanded read: the plain re-read stands
+        // still and both expanded reads return the moved
+        // identity.
+        let expanded_identities = [
+            listing.link_xsrcmd5.as_deref(),
+            expanded.link_xsrcmd5.as_deref(),
+            listing
+                .serviceinfo
+                .as_ref()
+                .and_then(|service| service.xsrcmd5.as_deref()),
+            service.and_then(|service| service.xsrcmd5.as_deref()),
+        ];
+        if expanded_identities.into_iter().flatten().any(|xsrcmd5| {
+            expanded_srcmd5
+                .as_deref()
+                .is_some_and(|srcmd5| !srcmd5.eq_ignore_ascii_case(xsrcmd5))
+        }) {
+            return Ok(None);
+        }
+        Ok(expanded_srcmd5)
+    }
+}
+
+/// True when a plain listing is linked or serviced, so its
+/// expanded identity floats with the link target or the
+/// service result instead of being frozen by the plain
+/// revision: a `<linkinfo>` or a `_link` entry, a
+/// `<serviceinfo>` or a `_service` / `_service:*` entry. A
+/// `_service` entry is a serviced package even when the
+/// listing carries no `<serviceinfo>` yet.
+fn listing_expansion_floats(listing: &geectl::obs::DirectoryListing) -> bool {
+    listing.link_present
+        || listing.linkinfo.is_some()
+        || listing.serviceinfo.is_some()
+        || listing.entries.iter().any(|entry| {
+            entry.name == "_link" || entry.name == "_service" || entry.name.starts_with("_service:")
+        })
 }
 
 /// The failure a Gitea-arm operation returns when no Gitea client
@@ -1580,6 +1887,19 @@ impl ObsGateway for GeectlObsGateway<'_> {
         crate::error::guarded_geectl(|| self.list_source_files(project, package, Some(rev)))
     }
 
+    fn source_tree(&self, project: &str, package: &str) -> Result<SourceTree, GeectlError> {
+        crate::error::guarded_geectl(|| self.list_source_tree(project, package, None))
+    }
+
+    fn source_tree_at_rev(
+        &self,
+        project: &str,
+        package: &str,
+        rev: &RevisionSpec,
+    ) -> Result<SourceTree, GeectlError> {
+        crate::error::guarded_geectl(|| self.list_source_tree(project, package, Some(rev)))
+    }
+
     fn maintained_instances(
         &self,
         package: &str,
@@ -1695,18 +2015,41 @@ impl ObsGateway for GeectlObsGateway<'_> {
         repo: &str,
         branch: &str,
     ) -> Result<BTreeMap<String, String>, GeectlError> {
+        // The one branch read: files and head validation are
+        // shared with `gitea_branch_tree`, so a head that
+        // reader rejects never slips through here.
+        Ok(self.gitea_branch_tree(owner, repo, branch)?.files)
+    }
+
+    fn gitea_branch_tree(
+        &self,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+    ) -> Result<GiteaBranchTree, GeectlError> {
         crate::error::guarded_geectl(|| {
             let Some(gitea) = self.gitea else {
                 return Err(missing_gitea_arm());
             };
             let head = gitea.branch_head(owner, repo, branch)?;
+            if !is_commit_sha(&head) {
+                return Err(GeectlError::new(
+                    ErrorKind::ServerError,
+                    format!(
+                        "the fork branch {owner}/{repo}@{branch} head {head:?} is not a commit SHA to pin"
+                    ),
+                ));
+            }
             let tree = gitea.repo_tree_complete(owner, repo, &head, true)?;
-            Ok(tree
-                .entries
-                .into_iter()
-                .filter(|entry| entry.entry_type == "blob")
-                .map(|entry| (entry.path, entry.sha))
-                .collect())
+            Ok(GiteaBranchTree {
+                head_sha: head,
+                files: tree
+                    .entries
+                    .into_iter()
+                    .filter(|entry| entry.entry_type == "blob")
+                    .map(|entry| (entry.path, entry.sha))
+                    .collect(),
+            })
         })
     }
 
@@ -2405,6 +2748,642 @@ mod tests {
     }
 
     #[test]
+    fn source_tree_pin_is_the_expanded_srcmd5_not_the_plain_listing() {
+        // The plain listing's srcmd5 is the unexpanded revision:
+        // a link target move leaves it (and the `_link` entry)
+        // unchanged. The pin must be the expanded identity from
+        // the expanded listing bound to that unexpanded revision,
+        // for a link and for a server-side service alike, while
+        // the files stay the plain listing's (the gate tree key
+        // hashes those).
+        let plain = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let expanded = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        for (label, plain_body, expanded_body) in [
+            (
+                "link",
+                format!(
+                    "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"{plain}\"><entry name=\"_link\" md5=\"cccccccccccccccccccccccccccccccc\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"dddddddddddddddddddddddddddddddd\" size=\"100\" mtime=\"1700000000\"/><linkinfo project=\"devel:example\" package=\"foo\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" baserev=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" xsrcmd5=\"{expanded}\" lsrcmd5=\"{plain}\"/></directory>"
+                ),
+                format!(
+                    "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"{expanded}\"><entry name=\"foo.spec\" md5=\"ffffffffffffffffffffffffffffffff\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"dddddddddddddddddddddddddddddddd\" size=\"100\" mtime=\"1700000000\"/><linkinfo project=\"devel:example\" package=\"foo\" srcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" baserev=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" xsrcmd5=\"{expanded}\" lsrcmd5=\"{plain}\"/></directory>"
+                ),
+            ),
+            (
+                "service",
+                format!(
+                    "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"{plain}\"><entry name=\"_service\" md5=\"cccccccccccccccccccccccccccccccc\" size=\"100\" mtime=\"1700000000\"/><entry name=\"_service:tar_scm:foo.tar.gz\" md5=\"dddddddddddddddddddddddddddddddd\" size=\"100\" mtime=\"1700000000\"/><serviceinfo code=\"succeeded\" xsrcmd5=\"{expanded}\" lsrcmd5=\"{plain}\"/></directory>"
+                ),
+                format!(
+                    "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"{expanded}\"><entry name=\"_service\" md5=\"cccccccccccccccccccccccccccccccc\" size=\"100\" mtime=\"1700000000\"/><entry name=\"_service:tar_scm:foo.tar.gz\" md5=\"dddddddddddddddddddddddddddddddd\" size=\"100\" mtime=\"1700000000\"/><serviceinfo code=\"succeeded\" xsrcmd5=\"{expanded}\" lsrcmd5=\"{plain}\"/></directory>"
+                ),
+            ),
+        ] {
+            let http = FakeHttpClient::new()
+                .with(
+                    "https://api.opensuse.org/source/home:alice/foo",
+                    &plain_body,
+                )
+                .with(
+                    &format!("https://api.opensuse.org/source/home:alice/foo?expand=1&rev={plain}"),
+                    &expanded_body,
+                );
+            let obs = crate::test_support::test_obs_client(&http);
+            let gateway = GeectlObsGateway::new(&obs);
+            let tree = gateway.source_tree("home:alice", "foo").unwrap();
+            assert_eq!(tree.srcmd5.as_deref(), Some(expanded), "{label}");
+            assert!(tree.expansion_floats, "{label}");
+            assert!(
+                tree.files.contains_key("_link") || tree.files.contains_key("_service"),
+                "{label}: files stay the plain listing's: {:?}",
+                tree.files
+            );
+        }
+    }
+
+    #[test]
+    fn source_tree_pin_is_none_when_expansion_cannot_be_proved() {
+        // A broken link, a running service, and a plain listing
+        // whose srcmd5 is not a digest carry no expanded identity
+        // a filing may pin: the pin is None (fail closed), never
+        // the unexpanded srcmd5 dressed as expanded.
+        let plain = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        for (label, body) in [
+            (
+                "broken link",
+                format!(
+                    "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"{plain}\"><entry name=\"_link\" md5=\"cccccccccccccccccccccccccccccccc\" size=\"100\" mtime=\"1700000000\"/><linkinfo project=\"devel:example\" package=\"foo\" error=\"patch failed\"/></directory>"
+                ),
+            ),
+            (
+                "running service",
+                format!(
+                    "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"{plain}\"><entry name=\"_service\" md5=\"cccccccccccccccccccccccccccccccc\" size=\"100\" mtime=\"1700000000\"/><serviceinfo code=\"running\" xsrcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" lsrcmd5=\"{plain}\"/></directory>"
+                ),
+            ),
+            (
+                "garbage srcmd5",
+                "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"not-a-digest\"><entry name=\"foo.spec\" md5=\"cccccccccccccccccccccccccccccccc\" size=\"100\" mtime=\"1700000000\"/></directory>"
+                    .to_string(),
+            ),
+        ] {
+            let http = FakeHttpClient::new().with(
+                "https://api.opensuse.org/source/home:alice/foo",
+                &body,
+            );
+            let obs = crate::test_support::test_obs_client(&http);
+            let gateway = GeectlObsGateway::new(&obs);
+            if label == "garbage srcmd5" {
+                // Geectl's parser already refuses a non-digest
+                // srcmd5 as a malformed listing: fail closed at
+                // the read, never a pin.
+                assert!(gateway.source_tree("home:alice", "foo").is_err());
+                continue;
+            }
+            let tree = gateway.source_tree("home:alice", "foo").unwrap();
+            assert_eq!(tree.srcmd5, None, "{label}");
+            assert!(!tree.files.is_empty(), "{label}");
+        }
+    }
+
+    #[test]
+    fn source_tree_service_error_with_succeeded_code_carries_no_pin() {
+        // A contradictory listing — service code `succeeded`
+        // beside an error text — is not a settled service: the
+        // stamp identity producer refuses it, so the daemon
+        // capture must refuse it too, on the plain listing and
+        // on the expanded one, or that shape appearing after
+        // the stamp pins and files instead of escalating.
+        let plain = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let expanded = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let settled = format!(
+            "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"{plain}\"><entry name=\"_service\" md5=\"cccccccccccccccccccccccccccccccc\" size=\"100\" mtime=\"1700000000\"/><serviceinfo code=\"succeeded\" xsrcmd5=\"{expanded}\" lsrcmd5=\"{plain}\"/></directory>"
+        );
+        let errored_plain = format!(
+            "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"{plain}\"><entry name=\"_service\" md5=\"cccccccccccccccccccccccccccccccc\" size=\"100\" mtime=\"1700000000\"/><serviceinfo code=\"succeeded\" xsrcmd5=\"{expanded}\" lsrcmd5=\"{plain}\"><error>boom</error></serviceinfo></directory>"
+        );
+        let expanded_body = |error: &str| {
+            format!(
+                "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"{expanded}\"><entry name=\"foo.spec\" md5=\"ffffffffffffffffffffffffffffffff\" size=\"100\" mtime=\"1700000000\"/><serviceinfo code=\"succeeded\" xsrcmd5=\"{expanded}\" lsrcmd5=\"{plain}\">{error}</serviceinfo></directory>"
+            )
+        };
+        for (label, plain_body, expanded_body) in [
+            ("plain error", errored_plain, expanded_body("")),
+            (
+                "expanded error",
+                settled,
+                expanded_body("<error>boom</error>"),
+            ),
+        ] {
+            let http = FakeHttpClient::new()
+                .with(
+                    "https://api.opensuse.org/source/home:alice/foo",
+                    &plain_body,
+                )
+                .with(
+                    &format!("https://api.opensuse.org/source/home:alice/foo?expand=1&rev={plain}"),
+                    &expanded_body,
+                );
+            let obs = crate::test_support::test_obs_client(&http);
+            let gateway = GeectlObsGateway::new(&obs);
+            let tree = gateway.source_tree("home:alice", "foo").unwrap();
+            assert_eq!(tree.srcmd5, None, "{label}: no pin");
+        }
+    }
+
+    #[test]
+    fn source_tree_service_entries_without_serviceinfo_read_expanded() {
+        // A `_service` entry with no `<serviceinfo>` is still a
+        // serviced package: the plain srcmd5 is the unexpanded
+        // revision, never the pin. The plain listing names no
+        // expanded identity, so even a settled expanded listing
+        // bound to it proves no pin — a rerun before the first
+        // expanded read is invisible to every leg.
+        let plain = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let expanded = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let plain_body = format!(
+            "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"{plain}\"><entry name=\"_service\" md5=\"cccccccccccccccccccccccccccccccc\" size=\"100\" mtime=\"1700000000\"/><entry name=\"_service:tar_scm:foo.tar.gz\" md5=\"dddddddddddddddddddddddddddddddd\" size=\"100\" mtime=\"1700000000\"/></directory>"
+        );
+        for (label, expanded_body, want) in [
+            (
+                "settled",
+                format!(
+                    "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"{expanded}\"><entry name=\"_service\" md5=\"cccccccccccccccccccccccccccccccc\" size=\"100\" mtime=\"1700000000\"/><serviceinfo code=\"succeeded\" xsrcmd5=\"{expanded}\" lsrcmd5=\"{plain}\"/></directory>"
+                ),
+                None,
+            ),
+            (
+                "running",
+                format!(
+                    "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"{expanded}\"><entry name=\"_service\" md5=\"cccccccccccccccccccccccccccccccc\" size=\"100\" mtime=\"1700000000\"/><serviceinfo code=\"running\" xsrcmd5=\"{expanded}\" lsrcmd5=\"{plain}\"/></directory>"
+                ),
+                None,
+            ),
+            (
+                "inconsistent",
+                format!(
+                    "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"{expanded}\"><entry name=\"_service\" md5=\"cccccccccccccccccccccccccccccccc\" size=\"100\" mtime=\"1700000000\"/><serviceinfo code=\"succeeded\" xsrcmd5=\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\" lsrcmd5=\"{plain}\"/></directory>"
+                ),
+                None,
+            ),
+        ] {
+            let http = FakeHttpClient::new()
+                .with(
+                    "https://api.opensuse.org/source/home:alice/foo",
+                    &plain_body,
+                )
+                .with(
+                    &format!("https://api.opensuse.org/source/home:alice/foo?expand=1&rev={plain}"),
+                    &expanded_body,
+                );
+            let obs = crate::test_support::test_obs_client(&http);
+            let gateway = GeectlObsGateway::new(&obs);
+            let tree = gateway.source_tree("home:alice", "foo").unwrap();
+            assert_eq!(tree.srcmd5.as_deref(), want, "{label}");
+        }
+    }
+
+    #[test]
+    fn source_tree_pin_is_none_when_expanded_binding_contradicts() {
+        // The expanded listing must bind to the plain listing's
+        // revision in every binding it carries: one field naming
+        // the plain revision does not excuse another naming a
+        // different one — that listing expanded some other
+        // revision, whatever its expanded identity happens to
+        // equal. No pin, fail closed.
+        let plain = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let expanded = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let other = "cccccccccccccccccccccccccccccccc";
+        let link_plain = format!(
+            "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"{plain}\"><entry name=\"_link\" md5=\"{other}\" size=\"100\" mtime=\"1700000000\"/><linkinfo project=\"devel:example\" package=\"foo\" xsrcmd5=\"{expanded}\" lsrcmd5=\"{plain}\"/></directory>"
+        );
+        let service_plain = format!(
+            "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"{plain}\"><entry name=\"_service\" md5=\"{other}\" size=\"100\" mtime=\"1700000000\"/></directory>"
+        );
+        for (label, plain_body, expanded_body) in [
+            (
+                // Link binding names another revision; the
+                // expanded identity equalling the plain revision
+                // does not bind it.
+                "link binding contradicts identity match",
+                link_plain.clone(),
+                format!(
+                    "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"{plain}\"><entry name=\"foo.spec\" md5=\"{other}\" size=\"100\" mtime=\"1700000000\"/><linkinfo project=\"devel:example\" package=\"foo\" xsrcmd5=\"{plain}\" lsrcmd5=\"{other}\"/></directory>"
+                ),
+            ),
+            (
+                // Service binding names another revision; its
+                // expanded identity equalling the plain revision
+                // does not bind it.
+                "service binding contradicts identity match",
+                service_plain.clone(),
+                format!(
+                    "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"{plain}\"><entry name=\"_service\" md5=\"{other}\" size=\"100\" mtime=\"1700000000\"/><serviceinfo code=\"succeeded\" xsrcmd5=\"{plain}\" lsrcmd5=\"{other}\"/></directory>"
+                ),
+            ),
+            (
+                // Link and service bindings disagree with each
+                // other: the matching one does not excuse the
+                // contradicting one.
+                "link and service bindings disagree",
+                link_plain,
+                format!(
+                    "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"{expanded}\"><entry name=\"foo.spec\" md5=\"{other}\" size=\"100\" mtime=\"1700000000\"/><linkinfo project=\"devel:example\" package=\"foo\" xsrcmd5=\"{expanded}\" lsrcmd5=\"{plain}\"/><serviceinfo code=\"succeeded\" xsrcmd5=\"{expanded}\" lsrcmd5=\"{other}\"/></directory>"
+                ),
+            ),
+        ] {
+            let http = FakeHttpClient::new()
+                .with(
+                    "https://api.opensuse.org/source/home:alice/foo",
+                    &plain_body,
+                )
+                .with(
+                    &format!("https://api.opensuse.org/source/home:alice/foo?expand=1&rev={plain}"),
+                    &expanded_body,
+                );
+            let obs = crate::test_support::test_obs_client(&http);
+            let gateway = GeectlObsGateway::new(&obs);
+            let tree = gateway.source_tree("home:alice", "foo").unwrap();
+            assert_eq!(tree.srcmd5, None, "{label}");
+        }
+    }
+
+    #[test]
+    fn source_tree_pin_is_none_when_plain_binding_contradicts() {
+        // Every binding the plain listing carries must name
+        // its own revision: a link or service binding naming
+        // another revision means the listing's expansion
+        // belongs to that revision, not the one whose files
+        // stamp the tree. No pin, fail closed.
+        let plain = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let expanded = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let other = "cccccccccccccccccccccccccccccccc";
+        for (label, plain_body, expanded_body) in [
+            (
+                "link binding contradicts",
+                format!(
+                    "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"{plain}\"><entry name=\"_link\" md5=\"{other}\" size=\"100\" mtime=\"1700000000\"/><linkinfo project=\"devel:example\" package=\"foo\" xsrcmd5=\"{expanded}\" lsrcmd5=\"{other}\"/></directory>"
+                ),
+                format!(
+                    "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"{expanded}\"><entry name=\"foo.spec\" md5=\"{other}\" size=\"100\" mtime=\"1700000000\"/><linkinfo project=\"devel:example\" package=\"foo\" xsrcmd5=\"{expanded}\" lsrcmd5=\"{plain}\"/></directory>"
+                ),
+            ),
+            (
+                "service binding contradicts",
+                format!(
+                    "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"{plain}\"><entry name=\"_service\" md5=\"{other}\" size=\"100\" mtime=\"1700000000\"/><serviceinfo code=\"succeeded\" xsrcmd5=\"{expanded}\" lsrcmd5=\"{other}\"/></directory>"
+                ),
+                format!(
+                    "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"{expanded}\"><entry name=\"_service\" md5=\"{other}\" size=\"100\" mtime=\"1700000000\"/><serviceinfo code=\"succeeded\" xsrcmd5=\"{expanded}\" lsrcmd5=\"{plain}\"/></directory>"
+                ),
+            ),
+        ] {
+            let http = FakeHttpClient::new()
+                .with(
+                    "https://api.opensuse.org/source/home:alice/foo",
+                    &plain_body,
+                )
+                .with(
+                    &format!("https://api.opensuse.org/source/home:alice/foo?expand=1&rev={plain}"),
+                    &expanded_body,
+                );
+            let obs = crate::test_support::test_obs_client(&http);
+            let gateway = GeectlObsGateway::new(&obs);
+            let tree = gateway.source_tree("home:alice", "foo").unwrap();
+            assert_eq!(tree.srcmd5, None, "{label}");
+            assert!(tree.expansion_floats, "{label}");
+        }
+    }
+
+    #[test]
+    fn source_tree_pin_is_none_when_expansion_moves_during_capture() {
+        // The pin must name the expansion the stamped plain
+        // listing was captured against: a link target move or
+        // service rerun between the plain read and the expanded
+        // read leaves the plain listing (and the gate tree key
+        // over it) unchanged, so an unbracketed capture pins an
+        // expanded tree nobody checked. The expanded identity
+        // is read on both sides of the stamped listing and the
+        // two must agree, or there is no pin.
+        let plain = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let checked = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let moved = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        let plain_body = format!(
+            "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"{plain}\"><entry name=\"_link\" md5=\"cccccccccccccccccccccccccccccccc\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"dddddddddddddddddddddddddddddddd\" size=\"100\" mtime=\"1700000000\"/><linkinfo project=\"devel:example\" package=\"foo\" xsrcmd5=\"{checked}\" lsrcmd5=\"{plain}\"/></directory>"
+        );
+        let expanded_body = |identity: &str| {
+            format!(
+                "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"{identity}\"><entry name=\"foo.spec\" md5=\"ffffffffffffffffffffffffffffffff\" size=\"100\" mtime=\"1700000000\"/><linkinfo project=\"devel:example\" package=\"foo\" xsrcmd5=\"{identity}\" lsrcmd5=\"{plain}\"/></directory>"
+            )
+        };
+        let expanded_url =
+            format!("https://api.opensuse.org/source/home:alice/foo?expand=1&rev={plain}");
+        // Expansion moves during capture: no pin.
+        let http = FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/source/home:alice/foo",
+                &plain_body,
+            )
+            .with_sequence(
+                &expanded_url,
+                &[&expanded_body(checked), &expanded_body(moved)],
+            );
+        let obs = crate::test_support::test_obs_client(&http);
+        let gateway = GeectlObsGateway::new(&obs);
+        let tree = gateway.source_tree("home:alice", "foo").unwrap();
+        assert_eq!(tree.srcmd5, None, "moved expansion carries no pin");
+        assert!(tree.files.contains_key("_link"));
+        // Expansion moves before the first expanded read: the
+        // plain listing's linkinfo names the checked identity,
+        // both expanded reads return the moved one, and the
+        // plain re-read stands still — the bracket alone sees
+        // no move, so the plain listing's link identity must
+        // agree with the captured pin or there is no pin.
+        let http = FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/source/home:alice/foo",
+                &plain_body,
+            )
+            .with(&expanded_url, &expanded_body(moved));
+        let obs = crate::test_support::test_obs_client(&http);
+        let gateway = GeectlObsGateway::new(&obs);
+        let tree = gateway.source_tree("home:alice", "foo").unwrap();
+        assert_eq!(
+            tree.srcmd5, None,
+            "expansion moved before the first expanded read carries no pin"
+        );
+        // The expanded listing's own link identity contradicts
+        // its srcmd5: two expanded identities prove neither.
+        let contradicting = format!(
+            "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"{checked}\"><entry name=\"foo.spec\" md5=\"ffffffffffffffffffffffffffffffff\" size=\"100\" mtime=\"1700000000\"/><linkinfo project=\"devel:example\" package=\"foo\" xsrcmd5=\"{moved}\" lsrcmd5=\"{plain}\"/></directory>"
+        );
+        let http = FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/source/home:alice/foo",
+                &plain_body,
+            )
+            .with(&expanded_url, &contradicting);
+        let obs = crate::test_support::test_obs_client(&http);
+        let gateway = GeectlObsGateway::new(&obs);
+        let tree = gateway.source_tree("home:alice", "foo").unwrap();
+        assert_eq!(
+            tree.srcmd5, None,
+            "expanded listing naming two identities carries no pin"
+        );
+        // Expansion stable across capture: the pin is that
+        // identity.
+        let http = FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/source/home:alice/foo",
+                &plain_body,
+            )
+            .with(&expanded_url, &expanded_body(checked));
+        let obs = crate::test_support::test_obs_client(&http);
+        let gateway = GeectlObsGateway::new(&obs);
+        let tree = gateway.source_tree("home:alice", "foo").unwrap();
+        assert_eq!(tree.srcmd5.as_deref(), Some(checked));
+        // Plain listing moves during capture: no pin, even
+        // when the expansion stands still.
+        let moved_plain = format!(
+            "<directory name=\"foo\" rev=\"6\" vrev=\"1\" srcmd5=\"{moved}\"><entry name=\"_link\" md5=\"cccccccccccccccccccccccccccccccc\" size=\"100\" mtime=\"1700000000\"/><linkinfo project=\"devel:example\" package=\"foo\" xsrcmd5=\"{checked}\" lsrcmd5=\"{moved}\"/></directory>"
+        );
+        let http = FakeHttpClient::new()
+            .with_sequence(
+                "https://api.opensuse.org/source/home:alice/foo",
+                &[&plain_body, &moved_plain],
+            )
+            .with(&expanded_url, &expanded_body(checked));
+        let obs = crate::test_support::test_obs_client(&http);
+        let gateway = GeectlObsGateway::new(&obs);
+        let tree = gateway.source_tree("home:alice", "foo").unwrap();
+        assert_eq!(tree.srcmd5, None, "moved plain listing carries no pin");
+    }
+
+    #[test]
+    fn source_tree_pin_is_none_when_plain_listing_names_no_identity() {
+        // A floating expansion pins only when the plain listing
+        // itself names the expanded identity: a `_link` with no
+        // `<linkinfo>`, a `_service` with no `<serviceinfo>`, and
+        // a `<linkinfo>` without `xsrcmd5` name none, so a
+        // retarget or rerun before the first expanded read is
+        // invisible to every leg — both expanded reads return
+        // the moved identity and the plain re-read stands still.
+        // No pin, fail closed, never the moved identity.
+        let plain = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let moved = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        for (label, plain_body, expanded_body) in [
+            (
+                "link without linkinfo",
+                format!(
+                    "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"{plain}\"><entry name=\"_link\" md5=\"cccccccccccccccccccccccccccccccc\" size=\"100\" mtime=\"1700000000\"/></directory>"
+                ),
+                format!(
+                    "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"{moved}\"><entry name=\"foo.spec\" md5=\"ffffffffffffffffffffffffffffffff\" size=\"100\" mtime=\"1700000000\"/><linkinfo project=\"devel:example\" package=\"foo\" xsrcmd5=\"{moved}\" lsrcmd5=\"{plain}\"/></directory>"
+                ),
+            ),
+            (
+                "service without serviceinfo",
+                format!(
+                    "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"{plain}\"><entry name=\"_service\" md5=\"cccccccccccccccccccccccccccccccc\" size=\"100\" mtime=\"1700000000\"/><entry name=\"_service:tar_scm:foo.tar.gz\" md5=\"dddddddddddddddddddddddddddddddd\" size=\"100\" mtime=\"1700000000\"/></directory>"
+                ),
+                format!(
+                    "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"{moved}\"><entry name=\"_service\" md5=\"cccccccccccccccccccccccccccccccc\" size=\"100\" mtime=\"1700000000\"/><serviceinfo code=\"succeeded\" xsrcmd5=\"{moved}\" lsrcmd5=\"{plain}\"/></directory>"
+                ),
+            ),
+            (
+                "linkinfo without xsrcmd5",
+                format!(
+                    "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"{plain}\"><entry name=\"_link\" md5=\"cccccccccccccccccccccccccccccccc\" size=\"100\" mtime=\"1700000000\"/><linkinfo project=\"devel:example\" package=\"foo\" lsrcmd5=\"{plain}\"/></directory>"
+                ),
+                format!(
+                    "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"{moved}\"><entry name=\"foo.spec\" md5=\"ffffffffffffffffffffffffffffffff\" size=\"100\" mtime=\"1700000000\"/><linkinfo project=\"devel:example\" package=\"foo\" xsrcmd5=\"{moved}\" lsrcmd5=\"{plain}\"/></directory>"
+                ),
+            ),
+        ] {
+            let http = FakeHttpClient::new()
+                .with(
+                    "https://api.opensuse.org/source/home:alice/foo",
+                    &plain_body,
+                )
+                .with(
+                    &format!("https://api.opensuse.org/source/home:alice/foo?expand=1&rev={plain}"),
+                    &expanded_body,
+                );
+            let obs = crate::test_support::test_obs_client(&http);
+            let gateway = GeectlObsGateway::new(&obs);
+            let tree = gateway.source_tree("home:alice", "foo").unwrap();
+            assert_eq!(tree.srcmd5, None, "{label}");
+            assert!(tree.expansion_floats, "{label}");
+            assert!(!tree.files.is_empty(), "{label}");
+        }
+    }
+
+    #[test]
+    fn source_tree_binding_mismatch_carries_no_pin_but_transient_errors() {
+        // Geectl rejects an expanded listing whose binding names
+        // another revision, or carries no binding, before the
+        // gateway sees it: that permanent contradiction carries
+        // no pin (the submitter drops stale), told by geectl's
+        // typed signal. A transient 5xx on the same read is a
+        // failed read the caller defers on, never a no-pin.
+        let plain = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let moved = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        let other = "cccccccccccccccccccccccccccccccc";
+        let plain_body = format!(
+            "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"{plain}\"><entry name=\"_link\" md5=\"{other}\" size=\"100\" mtime=\"1700000000\"/><linkinfo project=\"devel:example\" package=\"foo\" xsrcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" lsrcmd5=\"{plain}\"/></directory>"
+        );
+        let expanded_url =
+            format!("https://api.opensuse.org/source/home:alice/foo?expand=1&rev={plain}");
+        for (label, expanded_body) in [
+            (
+                "contradicting binding",
+                format!(
+                    "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"{moved}\"><entry name=\"foo.spec\" md5=\"{other}\" size=\"100\" mtime=\"1700000000\"/><linkinfo project=\"devel:example\" package=\"foo\" xsrcmd5=\"{moved}\" lsrcmd5=\"{other}\"/></directory>"
+                ),
+            ),
+            (
+                "no binding",
+                format!(
+                    "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"{moved}\"><entry name=\"foo.spec\" md5=\"{other}\" size=\"100\" mtime=\"1700000000\"/></directory>"
+                ),
+            ),
+        ] {
+            let http = FakeHttpClient::new()
+                .with(
+                    "https://api.opensuse.org/source/home:alice/foo",
+                    &plain_body,
+                )
+                .with(&expanded_url, &expanded_body);
+            let obs = crate::test_support::test_obs_client(&http);
+            let gateway = GeectlObsGateway::new(&obs);
+            let tree = gateway.source_tree("home:alice", "foo").unwrap();
+            assert_eq!(tree.srcmd5, None, "{label}");
+        }
+        let http = FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/source/home:alice/foo",
+                &plain_body,
+            )
+            .with_status(&expanded_url, 500, "server error");
+        let obs = crate::test_support::test_obs_client(&http);
+        let gateway = GeectlObsGateway::new(&obs);
+        assert!(
+            gateway.source_tree("home:alice", "foo").is_err(),
+            "transient 5xx defers, never no-pin"
+        );
+    }
+
+    #[test]
+    fn pin_digest_shapes_are_exact_hex_lengths() {
+        // A pin proves a tree only in its exact digest shape:
+        // 32 hex digits for an expanded srcmd5, 40 for a head
+        // commit. Short, long, and non-hex values prove
+        // nothing, whatever a listing echoes.
+        assert!(is_srcmd5_digest("0123456789abcdef0123456789abcdef"));
+        assert!(is_srcmd5_digest("0123456789ABCDEF0123456789ABCDEF"));
+        assert!(!is_srcmd5_digest("0123456789abcdef0123456789abcde"));
+        assert!(!is_srcmd5_digest("0123456789abcdef0123456789abcdef0"));
+        assert!(!is_srcmd5_digest("0123456789abcdef0123456789abcdeg"));
+        assert!(!is_srcmd5_digest(""));
+        assert!(is_commit_sha("0123456789abcdef0123456789abcdef01234567"));
+        assert!(is_commit_sha(
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        ));
+        assert!(!is_commit_sha("0123456789abcdef0123456789abcdef"));
+        assert!(!is_commit_sha("0123456789abcdef0123456789abcdef012345678"));
+        assert!(!is_commit_sha("not-a-sha"));
+    }
+
+    #[test]
+    fn source_tree_plain_package_pins_its_own_srcmd5() {
+        // No link, no service: the plain listing's srcmd5 is
+        // the expanded identity, the pin is that digest, and
+        // the expansion does not float — a numeric binding
+        // freezes this tree.
+        let plain = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let body = format!(
+            "<directory name=\"foo\" rev=\"5\" vrev=\"1\" srcmd5=\"{plain}\"><entry name=\"foo.spec\" md5=\"cccccccccccccccccccccccccccccccc\" size=\"100\" mtime=\"1700000000\"/><entry name=\"foo.changes\" md5=\"dddddddddddddddddddddddddddddddd\" size=\"100\" mtime=\"1700000000\"/></directory>"
+        );
+        let http =
+            FakeHttpClient::new().with("https://api.opensuse.org/source/home:alice/foo", &body);
+        let obs = crate::test_support::test_obs_client(&http);
+        let gateway = GeectlObsGateway::new(&obs);
+        let tree = gateway.source_tree("home:alice", "foo").unwrap();
+        assert_eq!(tree.srcmd5.as_deref(), Some(plain));
+        assert!(!tree.expansion_floats);
+        assert_eq!(tree.files.len(), 2);
+    }
+
+    #[test]
+    fn gitea_branch_tree_reads_files_at_the_head_it_reports() {
+        // The files and the head come from one read: the tree
+        // is read at the head commit, non-blob entries are not
+        // files, and the reported head is the commit the
+        // filing pins. A head that is not a commit SHA, and a
+        // gateway with no Gitea arm, refuse instead of
+        // reporting a pin nothing can judge.
+        let head = crate::test_support::TEST_GITEA_HEAD_SHA;
+        let blob = "e9d88efa9ba08b057d39be1afbb3a08e1f0d448f";
+        let http = FakeHttpClient::new()
+            .with(
+                "https://src.opensuse.org/api/v1/repos/pool/foo/branches/factory",
+                &format!(
+                    r#"{{"name": "factory", "commit": {{"id": "{head}"}}, "protected": false}}"#
+                ),
+            )
+            .with(
+                &format!(
+                    "https://src.opensuse.org/api/v1/repos/pool/foo/git/trees/{head}?recursive=1"
+                ),
+                &format!(
+                    r#"{{"sha": "{head}", "tree": [{{"path": "foo.spec", "mode": "100644", "type": "blob", "size": 1, "sha": "{blob}"}}, {{"path": "sub", "mode": "040000", "type": "tree", "sha": "{blob}"}}], "truncated": false, "total_count": 2}}"#
+                ),
+            );
+        let obs = crate::test_support::test_obs_client(&http);
+        let gitea = GiteaClient::with_base(
+            &http,
+            "https://src.opensuse.org",
+            geectl::auth::Credentials::Bearer {
+                token: "test-token".to_string(),
+            },
+        )
+        .expect("gitea client");
+        let gateway = GeectlObsGateway::new(&obs).with_gitea(&gitea);
+        let tree = gateway.gitea_branch_tree("pool", "foo", "factory").unwrap();
+        assert_eq!(tree.head_sha, head);
+        assert_eq!(
+            tree.files,
+            BTreeMap::from([("foo.spec".to_string(), blob.to_string())])
+        );
+
+        let http = FakeHttpClient::new().with(
+            "https://src.opensuse.org/api/v1/repos/pool/foo/branches/factory",
+            r#"{"name": "factory", "commit": {"id": "not-a-sha"}, "protected": false}"#,
+        );
+        let obs = crate::test_support::test_obs_client(&http);
+        let gitea = GiteaClient::with_base(
+            &http,
+            "https://src.opensuse.org",
+            geectl::auth::Credentials::Bearer {
+                token: "test-token".to_string(),
+            },
+        )
+        .expect("gitea client");
+        let gateway = GeectlObsGateway::new(&obs).with_gitea(&gitea);
+        let err = gateway
+            .gitea_branch_tree("pool", "foo", "factory")
+            .unwrap_err();
+        assert!(err.to_string().contains("not a commit SHA"), "{err}");
+
+        let http = FakeHttpClient::new();
+        let obs = crate::test_support::test_obs_client(&http);
+        let gateway = GeectlObsGateway::new(&obs);
+        assert!(
+            gateway.gitea_branch_tree("pool", "foo", "factory").is_err(),
+            "no Gitea arm, no head pin"
+        );
+    }
+
+    #[test]
     fn for_instance_routes_reads_through_the_instance_client() {
         let http = FakeHttpClient::new()
             .with(
@@ -2579,6 +3558,31 @@ mod tests {
             gateway.for_instance("suse").unwrap().gitea_login().unwrap(),
             "scarabeus_iv"
         );
+    }
+
+    #[test]
+    fn gitea_branch_files_rejects_a_head_that_is_not_a_commit_sha() {
+        // The files-only reader shares the tree reader's head
+        // validation: a head `gitea_branch_tree` rejects must
+        // not slip through `gitea_branch_files`.
+        let http = FakeHttpClient::new().with(
+            "https://src.opensuse.org/api/v1/repos/pool/foo/branches/factory",
+            r#"{"name": "factory", "commit": {"id": "not-a-sha"}, "protected": false}"#,
+        );
+        let obs = crate::test_support::test_obs_client(&http);
+        let gitea = GiteaClient::with_base(
+            &http,
+            "https://src.opensuse.org",
+            geectl::auth::Credentials::Bearer {
+                token: "tok".to_string(),
+            },
+        )
+        .expect("gitea client");
+        let gateway = GeectlObsGateway::new(&obs).with_gitea(&gitea);
+        let err = gateway
+            .gitea_branch_files("pool", "foo", "factory")
+            .unwrap_err();
+        assert!(err.to_string().contains("not a commit SHA"), "{err}");
     }
 
     #[test]

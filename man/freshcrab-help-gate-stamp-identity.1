@@ -1,0 +1,9 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH freshcrab-help-gate-stamp-identity 1  "freshcrab-help-gate-stamp-identity 0.2.2" 
+.SH NAME
+freshcrab\-help\-gate\-stamp\-identity \- capture the gate stamp identity for a stamped tree and print it as one JSON document ({"source_revs": {<package>: <expanded srcmd5>}, "gitea_head_sha": <sha|null>, "reason": <why|null>}): the OBS arms bracket the branch package with plain, expanded, plain, expanded listing reads and prove the expanded files hash to \-\-tree, the maintenance\-gitea arm reads the fork branch head; exit 0 when an identity is proven, 3 when none could be ({} plus the reason, never a guessed identity), 2 usage; read\-only, it files nothing and writes nothing
+.SH SYNOPSIS
+\fBfreshcrab help gate\-stamp\-identity\fR 
+.SH DESCRIPTION
+capture the gate stamp identity for a stamped tree and print it as one JSON document ({"source_revs": {<package>: <expanded srcmd5>}, "gitea_head_sha": <sha|null>, "reason": <why|null>}): the OBS arms bracket the branch package with plain, expanded, plain, expanded listing reads and prove the expanded files hash to \-\-tree, the maintenance\-gitea arm reads the fork branch head; exit 0 when an identity is proven, 3 when none could be ({} plus the reason, never a guessed identity), 2 usage; read\-only, it files nothing and writes nothing

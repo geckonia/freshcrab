@@ -450,6 +450,14 @@ mod tests {
         );
         for name in &pages {
             let page = fs::read_to_string(man_dir.join(name)).unwrap();
+            // Every page names its own command in the title
+            // line: an empty or mislabelled page fails here,
+            // whichever command it was generated for.
+            let stem = name.strip_suffix(".1").unwrap();
+            assert!(
+                page.contains(&format!(".TH {stem} ")),
+                "page {name} does not title itself {stem}"
+            );
             for line in page.lines() {
                 let line = line.trim();
                 if let Some(target) = line.strip_suffix("(1)")
@@ -473,15 +481,16 @@ mod tests {
         // The walk recurses into the automatic `help` subcommand, so
         // its `hygiene`, `daemon`, `status`, `clear-backoff` and `help`
         // children get pages too, and `decide`, `record-verdict`,
-        // `heartbeat`, `event`, `claim`, `forward-check` and
-        // `record-tokens` each add their own page plus a help page:
-        // twenty-five, plus the freshcrab-ui page: twenty-six.
-        // `worker-obs` adds its page, its help page, the
-        // `help worker-obs` page, and per operation (thirteen) an
-        // operation page, a `help worker-obs <op>` page and a
-        // `worker-obs help <op>` page, plus `worker-obs help help`:
-        // forty-three more, sixty-nine in all.
-        assert_eq!(fs::read_dir(root.join("man")).unwrap().count(), 69);
+        // `heartbeat`, `event`, `claim`, `forward-check`,
+        // `gate-stamp-identity` and `record-tokens` each add their
+        // own page plus a help page: twenty-seven, plus the
+        // freshcrab-ui page: twenty-eight. `worker-obs` adds its
+        // page, its help page, the `help worker-obs` page, and
+        // per operation (fourteen) an operation page, a
+        // `help worker-obs <op>` page and a
+        // `worker-obs help <op>` page, plus `worker-obs help
+        // help`: forty-six more, seventy-four in all.
+        assert_eq!(fs::read_dir(root.join("man")).unwrap().count(), 74);
         assert_eq!(fs::read_dir(root.join("completions")).unwrap().count(), 4);
         assert!(root.join("man").join("freshcrab-ui.1").exists());
         assert!(root.join("completions").join("freshcrab-ui.bash").exists());
@@ -529,6 +538,14 @@ mod tests {
                 "freshcrab-help-forward-check.1",
                 "freshcrab-help-forward-check",
             ),
+            (
+                "freshcrab-gate-stamp-identity.1",
+                "freshcrab-gate-stamp-identity",
+            ),
+            (
+                "freshcrab-help-gate-stamp-identity.1",
+                "freshcrab-help-gate-stamp-identity",
+            ),
         ] {
             let page = fs::read_to_string(root.join("man").join(name)).unwrap();
             assert!(page.contains(needle), "page {name} misses {needle}");
@@ -547,6 +564,7 @@ mod tests {
             "freshcrab-event.1",
             "freshcrab-claim.1",
             "freshcrab-forward-check.1",
+            "freshcrab-gate-stamp-identity.1",
             "freshcrab-record-tokens.1",
             "freshcrab-help-hygiene.1",
             "freshcrab-help-daemon.1",
@@ -559,6 +577,7 @@ mod tests {
             "freshcrab-help-event.1",
             "freshcrab-help-claim.1",
             "freshcrab-help-forward-check.1",
+            "freshcrab-help-gate-stamp-identity.1",
             "freshcrab-help-record-tokens.1",
             "freshcrab-help-worker-obs-branch.1",
             "freshcrab-help-worker-obs-build-display.1",
@@ -567,6 +586,7 @@ mod tests {
             "freshcrab-help-worker-obs-commit.1",
             "freshcrab-help-worker-obs-download-rpms.1",
             "freshcrab-help-worker-obs-ensure-specified-repository.1",
+            "freshcrab-help-worker-obs-gate-stamp-identity.1",
             "freshcrab-help-worker-obs-list-repositories.1",
             "freshcrab-help-worker-obs-maintenance-branch.1",
             "freshcrab-help-worker-obs-prjconf-set.1",
@@ -581,6 +601,7 @@ mod tests {
             "freshcrab-worker-obs-commit.1",
             "freshcrab-worker-obs-download-rpms.1",
             "freshcrab-worker-obs-ensure-specified-repository.1",
+            "freshcrab-worker-obs-gate-stamp-identity.1",
             "freshcrab-worker-obs-help-branch.1",
             "freshcrab-worker-obs-help-build-display.1",
             "freshcrab-worker-obs-help-build-log.1",
@@ -588,6 +609,7 @@ mod tests {
             "freshcrab-worker-obs-help-commit.1",
             "freshcrab-worker-obs-help-download-rpms.1",
             "freshcrab-worker-obs-help-ensure-specified-repository.1",
+            "freshcrab-worker-obs-help-gate-stamp-identity.1",
             "freshcrab-worker-obs-help-help.1",
             "freshcrab-worker-obs-help-list-repositories.1",
             "freshcrab-worker-obs-help-maintenance-branch.1",
@@ -613,7 +635,7 @@ mod tests {
         run(root.clone()).unwrap();
         assert!(!root.join("man").join("freshcrab-old.1").exists());
         assert!(!root.join("completions").join("freshcrab.old.bash").exists());
-        assert_eq!(fs::read_dir(root.join("man")).unwrap().count(), 69);
+        assert_eq!(fs::read_dir(root.join("man")).unwrap().count(), 74);
         assert_eq!(fs::read_dir(root.join("completions")).unwrap().count(), 4);
     }
 }

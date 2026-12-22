@@ -8437,6 +8437,8 @@ mod tests {
                 crate::queue::HandoffProgress {
                     branch_project: Some("home:foo:branches:bar".to_string()),
                     gate_stamp_tree: Some("deadbeef".to_string()),
+                    gate_stamp_source_revs: Default::default(),
+                    gate_stamp_gitea_head_sha: None,
                     pending_filing: false,
                 },
                 1000,

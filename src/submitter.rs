@@ -22,8 +22,8 @@
 //!   settled previous-version evidence, a NoAnswer candidate, or
 //!   an unread baseline defers it undetermined: none files. An open
 //!   submit request that is exactly the filing — same source
-//!   project and package pinned to a revision carrying the
-//!   current source tree, same target project and package,
+//!   project and package pinned to the filing's checked
+//!   revision, same target project and package,
 //!   cleanup on accept with no other accept option, the filing's
 //!   description, and the acting login as creator (no proven
 //!   acting login, no adoption) —
@@ -1559,9 +1559,83 @@ enum StampProof {
     NoGo(String),
 }
 
+/// Why a filing's checked-revision pins prove nothing by
+/// shape alone, or `None` when they are well-formed: no
+/// duplicated or unfiled source package, every pin present
+/// an expanded srcmd5 digest on the OBS arms or a commit
+/// SHA on the Gitea arm, and no pin from the other arm. A
+/// missing pin is not judged here: the caller drops the
+/// filing for it beside the listing it would pin.
+fn pin_shape_refusal(entry: &QueueEntry, filing: &PendingFiling) -> Option<String> {
+    // The submit and Gitea payloads file one source package: a
+    // filing naming more would silently drop the rest at payload
+    // build, however well pinned they are.
+    if matches!(filing.kind.as_str(), "submit" | "maintenance-gitea")
+        && filing.source_packages.len() != 1
+    {
+        return Some(format!(
+            "the {} filing for {} names {} source packages: dropping it to be rebuilt pinned",
+            filing.kind,
+            entry.package,
+            filing.source_packages.len()
+        ));
+    }
+    if filing.kind == "maintenance-gitea" {
+        if !filing.source_revs.is_empty() {
+            return Some(format!(
+                "the maintenance-gitea filing for {} carries OBS revision pins: dropping it to be rebuilt pinned",
+                entry.package
+            ));
+        }
+        return match filing.gitea_head_sha.as_deref() {
+            Some(pin) if crate::obs_gateway::is_commit_sha(pin) => None,
+            Some(pin) => Some(format!(
+                "the filing for {} carries a malformed checked head pin {pin:?}: dropping it to be rebuilt pinned",
+                entry.package
+            )),
+            None => None,
+        };
+    }
+    if filing.gitea_head_sha.is_some() {
+        return Some(format!(
+            "the filing for {} carries a Gitea head pin on an OBS filing: dropping it to be rebuilt pinned",
+            entry.package
+        ));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for package in &filing.source_packages {
+        if !seen.insert(package.as_str()) {
+            return Some(format!(
+                "the filing for {} names source package {package} twice: dropping it to be rebuilt pinned",
+                entry.package
+            ));
+        }
+    }
+    for (package, pin) in &filing.source_revs {
+        if !filing
+            .source_packages
+            .iter()
+            .any(|source| source == package)
+        {
+            return Some(format!(
+                "the filing for {} carries a checked revision pin for {package}, which it does not file: dropping it to be rebuilt pinned",
+                entry.package
+            ));
+        }
+        if !crate::obs_gateway::is_srcmd5_digest(pin) {
+            return Some(format!(
+                "the filing for {} carries a malformed checked revision pin {pin:?} for {package}: dropping it to be rebuilt pinned",
+                entry.package
+            ));
+        }
+    }
+    None
+}
+
 /// The exact-tree check for a pending filing: the stored legs
 /// (`QueueEntry::stored_stamp_proves_tree`) plus the branch tree
-/// as it stands now still hashing to the filing's tree, and the
+/// as it stands now still hashing to the filing's tree, the
+/// checked-revision pins still naming that tree, and the
 /// recorded OCR verdict is a clean GO for this tree.
 ///
 /// A stale stamp returns `Unproved` (drop the filing); a failed
@@ -1576,9 +1650,14 @@ fn stamp_proves_tree(
     entry: &QueueEntry,
     filing: &PendingFiling,
 ) -> Result<StampProof, GeectlError> {
-    // The stored legs first: a stamp that does not prove the
-    // filing's tree in the store cannot prove it live either.
-    if !entry.stored_stamp_proves_tree(filing) {
+    // The pin shape first, so a malformed, cross-arm, extra, or
+    // duplicated pin names its own refusal; then the stored
+    // legs: a stamp that does not prove the filing's tree in
+    // the store cannot prove it live either.
+    if let Some(reason) = pin_shape_refusal(entry, filing) {
+        return Ok(StampProof::Unproved(reason));
+    }
+    if !entry.stored_stamp_legs_prove_tree(filing) {
         // A provenance gap names the leg actually at fault; any
         // other stored-leg failure (missing sub-record, wrong
         // tree, invalid kind) is the generic stale reason — a
@@ -1594,12 +1673,46 @@ fn stamp_proves_tree(
         }
         return Ok(unproved());
     }
+    // The stamp identity leg: the expansion the gate evidence
+    // was stamped against must be the filing's checked pin. A
+    // legacy stamp carrying no identity, or an identity that
+    // moved before the freeze, drops to be rebuilt stamped —
+    // never files. A filing carrying no pin falls through to
+    // the live pin leg, which names the missing pin.
+    let filing_pinned = if filing.kind == "maintenance-gitea" {
+        filing.gitea_head_sha.is_some()
+    } else {
+        !filing.source_packages.is_empty()
+            && filing
+                .source_packages
+                .iter()
+                .all(|package| filing.source_revs.contains_key(package))
+    };
+    if filing_pinned
+        && !entry
+            .gate_stamp
+            .as_ref()
+            .is_some_and(|stamp| stamp.identity().matches_filing(filing))
+    {
+        return Ok(StampProof::Unproved(format!(
+            "the gate stamp identity for {} does not match the filing's checked pin: dropping it to be rebuilt stamped",
+            entry.package
+        )));
+    }
     // The branch tree as it stands now: a branch change after the
     // worker recorded the filing drops it, so the worker rebuilds it
-    // next cycle instead of filing a tree nobody gated.
-    let Some(package) = filing.source_packages.first() else {
+    // next cycle instead of filing a tree nobody gated. The
+    // checked-revision pin is judged with it: the gate tree key
+    // drops `_link` and `_service:*`, so a link retarget or a
+    // service rerun leaves the key unchanged — the expanded
+    // srcmd5 (OBS) or head commit (Gitea) the worker captured
+    // from the stamped listing is what proves the checked tree
+    // is still the tree that would file. A filing with no pin
+    // (recorded before pins existed) is stale: the worker
+    // rebuilds it pinned, it never files unpinned.
+    if filing.source_packages.is_empty() {
         return Ok(unproved());
-    };
+    }
     // The Gitea arm's tree is the fork's fix branch, read
     // through the gateway like the worker read it when it
     // stamped the run; its source project names the candidate
@@ -1619,9 +1732,59 @@ fn stamp_proves_tree(
             let Some(repo) = filing.gitea_repo.as_deref() else {
                 return Ok(unproved());
             };
-            gateway.gitea_branch_files(login, repo, branch)?
+            let Some(pin) = filing.gitea_head_sha.as_deref() else {
+                return Ok(StampProof::Unproved(format!(
+                    "the filing for {} carries no checked head pin: dropping it to be rebuilt pinned",
+                    entry.package
+                )));
+            };
+            let branch_tree = gateway.gitea_branch_tree(login, repo, branch)?;
+            if !branch_tree.head_sha.eq_ignore_ascii_case(pin) {
+                return Ok(StampProof::Unproved(format!(
+                    "the fork branch for {} moved past the checked head {pin} (now {}): dropping the filing to be rebuilt on the current tree",
+                    entry.package, branch_tree.head_sha
+                )));
+            }
+            branch_tree.files
         }
-        _ => gateway.source_files(&filing.source_project, package)?,
+        _ => {
+            // Every source package's pin is judged, not only the
+            // first: a multi-package incident files every named
+            // package, so an unchecked second package is an
+            // unchecked tree in the filing.
+            let mut first_files: Option<BTreeMap<String, String>> = None;
+            for source_package in &filing.source_packages {
+                let Some(pin) = filing.source_revs.get(source_package) else {
+                    return Ok(StampProof::Unproved(format!(
+                        "the filing for {} carries no checked revision pin for {source_package}: dropping it to be rebuilt pinned",
+                        entry.package
+                    )));
+                };
+                let source_tree = gateway.source_tree(&filing.source_project, source_package)?;
+                match &source_tree.srcmd5 {
+                    Some(current) if current.eq_ignore_ascii_case(pin) => {}
+                    Some(current) => {
+                        return Ok(StampProof::Unproved(format!(
+                            "the source {}/{source_package} moved past the checked revision {pin} (now {current}): dropping the filing to be rebuilt on the current tree",
+                            filing.source_project
+                        )));
+                    }
+                    None => {
+                        return Ok(StampProof::Unproved(format!(
+                            "the source {}/{source_package} listing carries no expanded srcmd5 to prove the checked revision {pin}: dropping the filing",
+                            filing.source_project
+                        )));
+                    }
+                }
+                if first_files.is_none() {
+                    first_files = Some(source_tree.files);
+                }
+            }
+            match first_files {
+                Some(files) => files,
+                None => return Ok(unproved()),
+            }
+        }
     };
     files.retain(|name, _| name != "_link" && !name.starts_with("_service:"));
     if QueueEntry::gate_tree_key(&files) != filing.tree {
@@ -2199,11 +2362,11 @@ enum ExactOpenSr {
 /// The open submit request that is exactly this filing, if one
 /// stands: every leg `exact_submit_source_rev` judges equal, and
 /// the pinned source revision still carrying the current source
-/// tree. The filing POST pins the current source
-/// (`addrevision=1`), so a request pinned to an older tree is
-/// not this filing's content — adopting it would mark the
-/// stamped update done while cleanup on acceptance deletes the
-/// branch package carrying it. An unpinned or non-carrying
+/// tree. The filing pins the checked revision, so a request
+/// pinned to any other tree is not this filing's content —
+/// adopting it would mark the stamped update done while
+/// cleanup on acceptance deletes the branch package
+/// carrying it. An unpinned or non-carrying
 /// revision is foreign; a failed carries read is an error, so
 /// the caller defers (or stops on auth) instead of adopting
 /// blind, exactly like a failed lookup read. Only an
@@ -2359,7 +2522,50 @@ fn exact_submit_source_rev<'a>(
     {
         return None;
     }
-    source_rev.as_deref().filter(|rev| !rev.is_empty())
+    // The pinned revision must be the filing's checked
+    // revision: a request pinned elsewhere froze a tree the
+    // gate did not stamp, however exact its other legs are.
+    let pin = filing.source_revs.get(package)?;
+    source_rev
+        .as_deref()
+        .filter(|rev| rev.eq_ignore_ascii_case(pin))
+}
+
+/// The filing's checked revision pin for one OBS source
+/// package: the expanded srcmd5 digest, or why it proves
+/// nothing. A missing entry and a malformed digest are
+/// different records to repair, so the refusal names which
+/// one it is; filtering before matching would turn the
+/// second into the first.
+fn checked_source_pin<'a>(
+    filing: &'a PendingFiling,
+    package: &str,
+    filing_kind: &str,
+) -> Result<&'a str, String> {
+    match filing.source_revs.get(package) {
+        None => Err(format!(
+            "{filing_kind} filing for {package} carries no checked revision pin: refusing to file unpinned"
+        )),
+        Some(pin) if crate::obs_gateway::is_srcmd5_digest(pin) => Ok(pin),
+        Some(pin) => Err(format!(
+            "{filing_kind} filing for {package} carries a malformed checked revision pin {pin:?}: refusing to file unpinned"
+        )),
+    }
+}
+
+/// The filing's checked head pin on the Gitea arm: the fork
+/// head commit SHA, or why it proves nothing — missing and
+/// malformed named apart, like [`checked_source_pin`].
+fn checked_head_pin<'a>(filing: &'a PendingFiling, package: &str) -> Result<&'a str, String> {
+    match filing.gitea_head_sha.as_deref() {
+        None => Err(format!(
+            "maintenance-gitea filing for {package} carries no checked head pin: refusing to file unpinned"
+        )),
+        Some(pin) if crate::obs_gateway::is_commit_sha(pin) => Ok(pin),
+        Some(pin) => Err(format!(
+            "maintenance-gitea filing for {package} carries a malformed checked head pin {pin:?}: refusing to file unpinned"
+        )),
+    }
 }
 
 fn build_submit_payload(
@@ -2404,6 +2610,11 @@ fn build_submit_payload(
             "cannot build the submit payload for {package}: {refusal}"
         ));
     }
+    // The checked revision pins the filing: the POST files
+    // exactly the tree the gate stamped, and geectl refuses
+    // when the source moved past it instead of pinning whatever
+    // is current at POST time. No pin, no payload.
+    let pin = checked_source_pin(filing, package, "submit")?;
     let payload = SrPayload::new(
         &filing.source_project,
         package,
@@ -2413,6 +2624,7 @@ fn build_submit_payload(
         &filing.changes_entry,
         &cves,
     )
+    .and_then(|payload| payload.with_source_rev(pin))
     .map_err(|err| format!("cannot build the submit payload for {package}: {err}"))?;
     payload
         .check_cleanup_scope()
@@ -2497,6 +2709,14 @@ fn build_maintenance_payload(
     // different one refuses instead of filing the incident
     // against the named release.
     let release_project = maintenance_release_project(entry, filing)?;
+    // Every package pins its checked revision, all-or-none:
+    // the incident files the trees the gate stamped or refuses.
+    let pins: Vec<(&str, &str)> = packages
+        .iter()
+        .map(|package| {
+            checked_source_pin(filing, package, "maintenance").map(|pin| (*package, pin))
+        })
+        .collect::<Result<_, _>>()?;
     MaintenanceIncidentPayload::new(
         &filing.source_project,
         &packages,
@@ -2505,6 +2725,7 @@ fn build_maintenance_payload(
     )
     .and_then(|payload| payload.with_cleanup())
     .and_then(|payload| payload.with_release_project(&release_project))
+    .and_then(|payload| payload.with_source_revs(&pins))
     .map_err(|err| {
         format!(
             "cannot build the maintenance incident payload for {}: {err}",
@@ -2599,12 +2820,30 @@ fn file_maintenance_gitea(
             }
         }
     }
-    let mut options = match PrCreateOptions::new(head, base, title) {
+    let options = match PrCreateOptions::new(head, base, title) {
         Ok(options) => options,
         Err(err) => {
             return FileOutcome::Fatal {
                 reason: format!(
                     "cannot build the pull-request options for {}: {err}",
+                    entry.package
+                ),
+            };
+        }
+    };
+    // The checked head pins the pull request: geectl refuses
+    // when the fork branch moved past it instead of opening
+    // the PR on an unchecked tree. No pin, no filing.
+    let pin = match checked_head_pin(filing, &entry.package) {
+        Ok(pin) => pin,
+        Err(reason) => return FileOutcome::Fatal { reason },
+    };
+    let mut options = match options.with_expected_head_sha(pin) {
+        Ok(options) => options,
+        Err(err) => {
+            return FileOutcome::Fatal {
+                reason: format!(
+                    "cannot pin the pull request for {} to the checked head: {err}",
                     entry.package
                 ),
             };
@@ -2685,7 +2924,9 @@ mod post_error {
 /// `post_once` can produce by running the POST, so the retryable it
 /// returns always reached the POST. An auth error stops the whole run;
 /// a filed-foreign-duplicate (the filing landed next to a foreign
-/// open duplicate) is FiledForeign, never a retry — the arms
+/// open duplicate) and a filed-unchecked-head (the pull
+/// request stands open on an unchecked tree) are FiledForeign,
+/// never a retry — the arms
 /// intercept it to record the exact filed id, so reaching the
 /// map records none (the Gitea arm); a filed-unchecked-head
 /// (the pull request stands open on an unchecked tree) is
@@ -6044,7 +6285,7 @@ fn build_forward_payload(
     // failed listing defers (retryable); a moved tree escalates
     // (the binding is stale for this revision, and a human or a
     // new review decides).
-    let current = match gateway.source_files(&candidate.devel_project, &candidate.package) {
+    let current = match gateway.source_tree(&candidate.devel_project, &candidate.package) {
         Ok(files) => files,
         Err(err) => {
             if is_auth_error(&err) {
@@ -6056,7 +6297,7 @@ fn build_forward_payload(
             )));
         }
     };
-    let pinned = match gateway.source_files_at_rev(
+    let pinned = match gateway.source_tree_at_rev(
         &candidate.devel_project,
         &candidate.package,
         &rev,
@@ -6082,7 +6323,60 @@ fn build_forward_payload(
             )));
         }
     };
-    if !trees_equal(&current, &pinned) {
+    // The plain listings cannot see a link target move (the
+    // `_link` entry stands still) or a service rerun the tree
+    // key drops: the expanded identities must also agree, and
+    // both must be provable, or the approval does not cover
+    // the tree that would file.
+    let expanded_pin = match (&current.srcmd5, &pinned.srcmd5) {
+        (Some(current), Some(pinned))
+            if current.eq_ignore_ascii_case(pinned)
+                && crate::obs_gateway::is_srcmd5_digest(pinned) =>
+        {
+            pinned.clone()
+        }
+        (Some(_), Some(_)) => {
+            return Err(ForwardBuildError::Fatal(format!(
+                "cannot build the forward for {}: the devel tree moved since the reviewed revision {head} — the approval no longer covers the current tree",
+                candidate.package
+            )));
+        }
+        // No expanded identity to judge (a broken link, an
+        // unsettled service, a listing with no digest) is not a
+        // moved tree: the state can settle, so the forward
+        // defers instead of escalating on it.
+        _ => {
+            return Err(ForwardBuildError::Retryable(format!(
+                "cannot build the forward for {}: the devel tree in {} carries no expanded srcmd5 to prove the reviewed revision {head}",
+                candidate.package, candidate.devel_project
+            )));
+        }
+    };
+    // The binding itself must prove the reviewed expansion,
+    // not only the two listings agreeing today: a linked or
+    // serviced package's expansion is recomputed whenever it
+    // is read, so the current and pinned expanded identities
+    // agree even when the link target moved since the
+    // review. A digest binding proves the tree only when it
+    // names the expanded identity being filed — the
+    // unexpanded digest and a stale expanded digest both
+    // name another tree. A numeric binding freezes the
+    // plain revision alone, so it proves the tree only when
+    // neither listing is linked or serviced. Anything else
+    // escalates: the binding is immutable, so retrying
+    // proves nothing new.
+    let binding_proves = match &rev {
+        RevisionSpec::Md5(_) => head.eq_ignore_ascii_case(&expanded_pin),
+        RevisionSpec::Rev(_) => !current.expansion_floats && !pinned.expansion_floats,
+        RevisionSpec::Sha(_) => false,
+    };
+    if !binding_proves {
+        return Err(ForwardBuildError::Fatal(format!(
+            "cannot build the forward for {}: the binding revision {head} does not prove the expanded devel tree {expanded_pin} — a linked or serviced devel package's expansion floats with its target, so only a binding naming the expanded digest proves the reviewed tree",
+            candidate.package
+        )));
+    }
+    if !trees_equal(&current.files, &pinned.files) {
         return Err(ForwardBuildError::Fatal(format!(
             "cannot build the forward for {}: the devel tree moved since the reviewed revision {head} — the approval no longer covers the current tree",
             candidate.package
@@ -6091,12 +6385,21 @@ fn build_forward_payload(
     // The devel `.changes` read goes through geectl's retry
     // layer like the two listings above it; a failure past
     // that layer defers the forward on the `Retryable`
-    // backoff instead of re-issuing inline here.
+    // backoff instead of re-issuing inline here. It reads at
+    // the pinned expanded revision, not the unexpanded binding
+    // revision: the entry and CVEs the forward claims come
+    // from exactly the tree the POST pins.
+    let expanded_rev = RevisionSpec::parse(&expanded_pin).map_err(|err| {
+        ForwardBuildError::Fatal(format!(
+            "cannot build the forward for {}: the expanded identity {expanded_pin:?} does not parse: {err}",
+            candidate.package
+        ))
+    })?;
     let changes = match gateway.source_file(
         &candidate.devel_project,
         &candidate.package,
         &format!("{}.changes", candidate.package),
-        Some(rev.clone()),
+        Some(expanded_rev),
     ) {
         Ok(changes) => changes,
         Err(err) if err.kind() == ErrorKind::NotFound => {
@@ -6110,7 +6413,7 @@ fn build_forward_payload(
                 return Err(ForwardBuildError::AuthFailed);
             }
             return Err(ForwardBuildError::Retryable(format!(
-                "cannot build the forward for {}: cannot read the devel .changes file in {} at the reviewed revision {head}: {err}",
+                "cannot build the forward for {}: cannot read the devel .changes file in {} at the pinned expanded revision {expanded_pin}: {err}",
                 candidate.package, candidate.devel_project
             )));
         }
@@ -6137,7 +6440,12 @@ fn build_forward_payload(
         &entry,
         &cves,
     )
-    .map(|payload| payload.without_cleanup())
+    // The reviewed tree's expanded identity pins the forward:
+    // the POST files exactly that tree even when the devel
+    // tree moves between the tree check above and the POST.
+    // Pinning the binding revision alone would file whatever
+    // a link target move expanded it to by POST time.
+    .and_then(|payload| payload.without_cleanup().with_source_rev(&expanded_pin))
     .map_err(|err| {
         ForwardBuildError::Fatal(format!(
             "cannot build the forward payload for {}: {err}",
@@ -6168,15 +6476,13 @@ fn set_submitter_retry(
     save_reviews(&mut reviews, dry_run)
 }
 
-/// True when two devel listings name the same tree: the gate
-/// tree key over both, with `_link` and `_service:*` dropped like
-/// the direct path's exact-tree check.
+/// True when two devel listings name the same plain tree:
+/// every entry equal, `_link` and `_service:*` included. The
+/// expanded identities are judged beside this in
+/// `build_forward_payload`: a link target move leaves the
+/// `_link` entry itself unchanged.
 fn trees_equal(current: &BTreeMap<String, String>, pinned: &BTreeMap<String, String>) -> bool {
-    let mut current = current.clone();
-    current.retain(|name, _| name != "_link" && !name.starts_with("_service:"));
-    let mut pinned = pinned.clone();
-    pinned.retain(|name, _| name != "_link" && !name.starts_with("_service:"));
-    QueueEntry::gate_tree_key(&current) == QueueEntry::gate_tree_key(&pinned)
+    current == pinned
 }
 
 /// The latest entry of a `.changes` file: the first block, from its
@@ -6358,6 +6664,12 @@ mod tests {
             crate::provenance::EvidenceProvenance::Attested,
             crate::test_support::attested_gate_checks()
         ));
+        assert!(
+            entry.record_gate_identity(&crate::queue::StampIdentity::obs(
+                "foo",
+                crate::test_support::TEST_SOURCE_SRCMD5,
+            ))
+        );
         let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
         assert!(
             entry.record_gate_build_stamped("obs", crate::provenance::EvidenceProvenance::Attested)
@@ -6385,6 +6697,13 @@ mod tests {
             changes_entry: "- Update to 2.0".to_string(),
             cves: Vec::new(),
             tree,
+            source_revs: [(
+                package.to_string(),
+                crate::test_support::TEST_SOURCE_SRCMD5.to_string(),
+            )]
+            .into_iter()
+            .collect(),
+            gitea_head_sha: None,
             gitea_owner: None,
             gitea_repo: None,
             gitea_head: None,
@@ -6407,6 +6726,13 @@ mod tests {
             changes_entry: "- Update to 2.0".to_string(),
             cves: vec!["CVE-2026-12345".to_string()],
             tree,
+            source_revs: [(
+                "foo.openSUSE_Leap_15.6_Update".to_string(),
+                crate::test_support::TEST_SOURCE_SRCMD5.to_string(),
+            )]
+            .into_iter()
+            .collect(),
+            gitea_head_sha: None,
             gitea_owner: None,
             gitea_repo: None,
             gitea_head: None,
@@ -6605,6 +6931,8 @@ mod tests {
             changes_entry: "- Update to 2.0".to_string(),
             cves: vec!["CVE-2026-12345".to_string()],
             tree,
+            source_revs: Default::default(),
+            gitea_head_sha: Some(crate::test_support::TEST_GITEA_HEAD_SHA.to_string()),
             gitea_owner: Some("pool".to_string()),
             gitea_repo: Some("foo".to_string()),
             gitea_head: Some("scarabeus_iv:foo-leap-16.0".to_string()),
@@ -6631,6 +6959,12 @@ mod tests {
             crate::provenance::EvidenceProvenance::Attested,
             crate::test_support::attested_gate_checks()
         ));
+        assert!(
+            entry.record_gate_identity(&crate::queue::StampIdentity::obs(
+                package,
+                crate::test_support::TEST_SOURCE_SRCMD5,
+            ))
+        );
         let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
         assert!(
             entry.record_gate_build_stamped("obs", crate::provenance::EvidenceProvenance::Attested)
@@ -7078,6 +7412,12 @@ mod tests {
         entry.target = Target::Leap {
             version: "15.6".to_string(),
         };
+        assert!(
+            entry.record_gate_identity(&crate::queue::StampIdentity::obs(
+                "foo.openSUSE_Leap_15.6_Update",
+                crate::test_support::TEST_SOURCE_SRCMD5,
+            ))
+        );
         let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
         queue
             .add(entry, DedupChecks::none(), &live())
@@ -7091,6 +7431,11 @@ mod tests {
         entry.target = Target::Leap {
             version: "16.0".to_string(),
         };
+        assert!(
+            entry.record_gate_identity(&crate::queue::StampIdentity::gitea(
+                crate::test_support::TEST_GITEA_HEAD_SHA,
+            ))
+        );
         let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
         queue
             .add(entry, DedupChecks::none(), &live())
@@ -7552,7 +7897,15 @@ mod tests {
         // on the stamp alone or defer undetermined forever.
         let dry = live();
         let mut queue = test_queue();
-        let tree = add_stamped_entry(&mut queue);
+        let mut entry = stamped_entry();
+        assert!(
+            entry.record_gate_identity(&crate::queue::StampIdentity::gitea(
+                crate::test_support::TEST_GITEA_HEAD_SHA,
+            ))
+        );
+        let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
+        queue.add(entry, DedupChecks::none(), &dry).expect("add");
+        record_go_verdict(&mut queue, "foo", &tree, &dry);
         queue
             .record_pending_filing("foo", maintenance_gitea_filing(tree), &dry)
             .expect("record filing");
@@ -7623,6 +7976,20 @@ mod tests {
             } else {
                 assert_eq!(report.direct_filed, 1, "{:?}", report.outcomes);
                 assert_eq!(report.direct_planned, 0);
+                // The pull request pins the checked head: the
+                // options the gateway received carry it, so
+                // geectl refuses a fork branch that moved past
+                // the stamped tree instead of opening the PR
+                // on it.
+                let calls = gateway.file_maintenance_update_calls();
+                assert_eq!(calls.len(), 1);
+                match &calls[0] {
+                    MaintenanceTarget::Gitea { options, .. } => assert_eq!(
+                        options.expected_head_sha.as_deref(),
+                        Some(crate::test_support::TEST_GITEA_HEAD_SHA)
+                    ),
+                    other => panic!("expected a Gitea target, got {other:?}"),
+                }
             }
         }
     }
@@ -7909,11 +8276,38 @@ mod tests {
         // even with the first package exact.
         let dry = live();
         let mut queue = test_queue();
-        let tree = add_stamped_leap156_entry(&mut queue);
+        let mut entry = stamped_entry();
+        entry.target = Target::Leap {
+            version: "15.6".to_string(),
+        };
+        assert!(
+            entry.record_gate_identity(&crate::queue::StampIdentity {
+                source_revs: [
+                    (
+                        "foo.openSUSE_Leap_15.6_Update".to_string(),
+                        crate::test_support::TEST_SOURCE_SRCMD5.to_string(),
+                    ),
+                    (
+                        "bar.openSUSE_Leap_15.6_Update".to_string(),
+                        crate::test_support::TEST_SOURCE_SRCMD5.to_string(),
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+                gitea_head_sha: None,
+            })
+        );
+        let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
+        queue.add(entry, DedupChecks::none(), &dry).expect("add");
+        record_go_verdict(&mut queue, "foo", &tree, &dry);
         let mut filing = maintenance_obs_filing(tree);
         filing
             .source_packages
             .push("bar.openSUSE_Leap_15.6_Update".to_string());
+        filing.source_revs.insert(
+            "bar.openSUSE_Leap_15.6_Update".to_string(),
+            crate::test_support::TEST_SOURCE_SRCMD5.to_string(),
+        );
         queue
             .record_pending_filing("foo", filing, &dry)
             .expect("record filing");
@@ -8530,6 +8924,347 @@ mod tests {
     }
 
     #[test]
+    fn direct_submit_payload_pins_the_checked_revision() {
+        // The filing POST pins the checked revision: the payload
+        // the gateway receives carries it, so the server files
+        // exactly the stamped tree.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record filing");
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        let report = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
+            .expect("submitter run");
+        assert_eq!(report.direct_filed, 1);
+        let payloads = gateway.file_submit_payloads.borrow();
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(
+            payloads[0].source_rev(),
+            Some(crate::test_support::TEST_SOURCE_SRCMD5)
+        );
+    }
+
+    #[test]
+    fn direct_submit_without_a_pin_drops_as_stale() {
+        // A filing recorded before pins existed carries none:
+        // it drops as Stale to be rebuilt pinned, never files
+        // unpinned.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        let mut filing = submit_filing(tree);
+        filing.source_revs.clear();
+        queue
+            .record_pending_filing("foo", filing, &dry)
+            .expect("record filing");
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        let report = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
+            .expect("submitter run");
+        assert_eq!(report.direct_filed, 0);
+        assert_eq!(report.direct_skipped, 1);
+        assert!(
+            report.outcomes[0]
+                .reason
+                .contains("no checked revision pin"),
+            "{}",
+            report.outcomes[0].reason
+        );
+        assert!(gateway.file_submit_payloads.borrow().is_empty());
+        let entry = queue.find("foo").expect("entry");
+        assert!(entry.pending_filing.is_none());
+    }
+
+    #[test]
+    fn direct_submit_moved_source_drops_as_stale_even_when_tree_key_holds() {
+        // A `_link` retarget leaves the gate tree key unchanged
+        // (the key drops `_link`) but moves the expanded
+        // srcmd5: the pin leg drops the filing instead of
+        // filing the retargeted tree nobody gated.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record filing");
+        let mut gateway = FakeObsGateway::new();
+        let mut files = gate_files();
+        files.insert(
+            "_link".to_string(),
+            "ffffffffffffffffffffffffffffffff".to_string(),
+        );
+        gateway.source_files = Ok(files);
+        gateway.source_srcmd5 = Some("ffffffffffffffffffffffffffffffff".to_string());
+        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        let report = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
+            .expect("submitter run");
+        assert_eq!(report.direct_filed, 0);
+        assert_eq!(report.direct_skipped, 1);
+        assert!(
+            report.outcomes[0]
+                .reason
+                .contains("moved past the checked revision"),
+            "{}",
+            report.outcomes[0].reason
+        );
+        assert!(gateway.file_submit_payloads.borrow().is_empty());
+    }
+
+    #[test]
+    fn direct_submit_malformed_or_extra_pin_drops_as_stale() {
+        // A stored pin that is not an expanded srcmd5 digest —
+        // or a pin naming a package the filing does not carry —
+        // proves nothing, even when the listing echoes the same
+        // malformed value: the filing drops to be rebuilt, it
+        // never files on a pin nobody can judge.
+        for (label, mutate) in [
+            ("malformed", 0),
+            ("extra", 1),
+            ("cross-arm", 2),
+            ("extra-package", 3),
+        ] {
+            let dry = live();
+            let mut queue = test_queue();
+            let tree = add_stamped_entry(&mut queue);
+            let mut filing = submit_filing(tree);
+            let mut gateway = FakeObsGateway::new();
+            gateway.source_files = Ok(gate_files());
+            gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+            match mutate {
+                0 => {
+                    filing
+                        .source_revs
+                        .insert("foo".to_string(), "not-a-digest".to_string());
+                    gateway.source_srcmd5 = Some("not-a-digest".to_string());
+                }
+                1 => {
+                    filing.source_revs.insert(
+                        "bar".to_string(),
+                        crate::test_support::TEST_SOURCE_SRCMD5.to_string(),
+                    );
+                }
+                2 => {
+                    filing.gitea_head_sha =
+                        Some(crate::test_support::TEST_GITEA_HEAD_SHA.to_string());
+                }
+                _ => {
+                    // A submit payload files one source package:
+                    // a second named package would be silently
+                    // ignored by the payload builder.
+                    filing.source_packages.push("bar".to_string());
+                    filing.source_revs.insert(
+                        "bar".to_string(),
+                        crate::test_support::TEST_SOURCE_SRCMD5.to_string(),
+                    );
+                }
+            }
+            queue
+                .record_pending_filing("foo", filing, &dry)
+                .expect("record filing");
+            let report = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
+                .expect("submitter run");
+            assert_eq!(report.direct_filed, 0, "{label}");
+            assert_eq!(report.direct_skipped, 1, "{label}");
+            assert!(gateway.file_submit_payloads.borrow().is_empty(), "{label}");
+        }
+    }
+
+    #[test]
+    fn maintenance_payloads_pin_the_checked_revisions() {
+        // The incident payload carries the checked revision
+        // per package and refuses without one, like the
+        // submit payload. The Gitea options' checked head is
+        // asserted where the filing files
+        // (`maintenance_gitea_judged_exact_1to1_files_and_plans`).
+        let entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Leap {
+                version: "15.6".to_string(),
+            },
+            crate::queue::UpdateKind::Routine,
+        );
+        let incident =
+            build_maintenance_payload(&entry, &maintenance_obs_filing("tree".to_string())).unwrap();
+        assert_eq!(
+            incident.source_revs(),
+            [(
+                "foo.openSUSE_Leap_15.6_Update".to_string(),
+                crate::test_support::TEST_SOURCE_SRCMD5.to_string()
+            )]
+            .as_slice()
+        );
+        let mut filing = maintenance_obs_filing("tree".to_string());
+        filing.source_revs.clear();
+        let err = build_maintenance_payload(&entry, &filing).unwrap_err();
+        assert!(err.contains("no checked revision pin"), "{err}");
+        let mut filing = submit_filing("tree".to_string());
+        filing.source_revs.clear();
+        let err = build_submit_payload(&filing, Some("home:alice")).unwrap_err();
+        assert!(err.contains("no checked revision pin"), "{err}");
+        // A malformed pin is not a missing pin: the refusal
+        // names the invalid digest so the operator can tell
+        // which record needs repair.
+        let mut filing = submit_filing("tree".to_string());
+        filing
+            .source_revs
+            .insert("foo".to_string(), "not-a-digest".to_string());
+        let err = build_submit_payload(&filing, Some("home:alice")).unwrap_err();
+        assert!(err.contains("malformed checked revision pin"), "{err}");
+        assert!(!err.contains("no checked revision pin"), "{err}");
+        let mut filing = maintenance_obs_filing("tree".to_string());
+        filing.source_revs.insert(
+            "foo.openSUSE_Leap_15.6_Update".to_string(),
+            "not-a-digest".to_string(),
+        );
+        let err = build_maintenance_payload(&entry, &filing).unwrap_err();
+        assert!(err.contains("malformed checked revision pin"), "{err}");
+        assert!(!err.contains("no checked revision pin"), "{err}");
+    }
+
+    #[test]
+    fn stamp_proves_tree_judges_the_gitea_head_pin() {
+        // The Gitea arm's pin leg, directly: no pin, a malformed
+        // pin, an OBS pin on a Gitea filing, a second source
+        // package, and a fork branch that moved past the
+        // checked head all leave the tree unproved — the filing
+        // drops to be rebuilt pinned, never files on an
+        // unchecked head. The matching pin proves the tree.
+        let mut queue = test_queue();
+        let tree = add_stamped_leap_entry(&mut queue);
+        let entry = queue.find("foo").expect("entry").clone();
+        for (label, mutate, needle) in [
+            ("matching", 0, ""),
+            ("no pin", 1, "no checked head pin"),
+            ("malformed", 2, "malformed checked head pin"),
+            ("cross-arm", 3, "carries OBS revision pins"),
+            ("extra package", 4, "names 2 source packages"),
+            ("moved head", 5, "moved past the checked head"),
+        ] {
+            let mut filing = maintenance_gitea_filing(tree.clone());
+            let mut gateway = FakeObsGateway::new();
+            gateway.gitea_branch_files = Ok(gate_files());
+            match mutate {
+                0 => {}
+                1 => filing.gitea_head_sha = None,
+                2 => filing.gitea_head_sha = Some("not-a-sha".to_string()),
+                3 => {
+                    filing.source_revs.insert(
+                        "foo".to_string(),
+                        crate::test_support::TEST_SOURCE_SRCMD5.to_string(),
+                    );
+                }
+                4 => filing.source_packages.push("bar".to_string()),
+                _ => gateway.gitea_head_sha = "f".repeat(40),
+            }
+            match stamp_proves_tree(&gateway, &entry, &filing).expect("proof") {
+                StampProof::Proved => assert_eq!(label, "matching"),
+                StampProof::Unproved(reason) => {
+                    assert_ne!(label, "matching", "the matching pin must prove");
+                    assert!(reason.contains(needle), "{label}: {reason}");
+                }
+                StampProof::WaitNits(reason) | StampProof::NoGo(reason) => {
+                    panic!("{label}: verdict leg answered a pin case: {reason}")
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stamp_proves_tree_judges_every_obs_pin() {
+        // Every source package's pin is judged, not only the
+        // first: a second package with no pin, a duplicated
+        // source package, and a listing carrying no expanded
+        // srcmd5 all leave the tree unproved. Pin digests
+        // compare case-insensitively, like the listings that
+        // carry them.
+        let mut queue = test_queue();
+        let mut stamped = stamped_entry();
+        assert!(
+            stamped.record_gate_identity(&crate::queue::StampIdentity {
+                source_revs: [
+                    (
+                        "foo.openSUSE_Leap_15.6_Update".to_string(),
+                        crate::test_support::TEST_SOURCE_SRCMD5.to_string(),
+                    ),
+                    (
+                        "bar.openSUSE_Leap_15.6_Update".to_string(),
+                        crate::test_support::TEST_SOURCE_SRCMD5.to_string(),
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+                gitea_head_sha: None,
+            })
+        );
+        let tree = stamped.gate_stamp.as_ref().unwrap().tree.clone();
+        queue
+            .add(stamped, DedupChecks::none(), &live())
+            .expect("add");
+        record_go_verdict(&mut queue, "foo", &tree, &live());
+        let entry = queue.find("foo").expect("entry").clone();
+        let two_package_filing = |tree: String| {
+            let mut filing = maintenance_obs_filing(tree);
+            filing
+                .source_packages
+                .push("bar.openSUSE_Leap_15.6_Update".to_string());
+            filing.source_revs.insert(
+                "bar.openSUSE_Leap_15.6_Update".to_string(),
+                crate::test_support::TEST_SOURCE_SRCMD5.to_string(),
+            );
+            filing
+        };
+        for (label, mutate, needle) in [
+            ("matching", 0, ""),
+            ("uppercase pins", 1, ""),
+            ("second pin missing", 2, "no checked revision pin for bar"),
+            ("duplicated package", 3, "twice: dropping it"),
+            ("no expanded srcmd5", 4, "no expanded srcmd5"),
+        ] {
+            let mut filing = two_package_filing(tree.clone());
+            let mut gateway = FakeObsGateway::new();
+            gateway.source_files = Ok(gate_files());
+            match mutate {
+                0 => {}
+                1 => {
+                    for pin in filing.source_revs.values_mut() {
+                        *pin = pin.to_uppercase();
+                    }
+                }
+                2 => {
+                    filing.source_revs.remove("bar.openSUSE_Leap_15.6_Update");
+                }
+                3 => filing
+                    .source_packages
+                    .push("foo.openSUSE_Leap_15.6_Update".to_string()),
+                _ => gateway.source_srcmd5 = None,
+            }
+            match stamp_proves_tree(&gateway, &entry, &filing).expect("proof") {
+                StampProof::Proved => {
+                    assert!(matches!(label, "matching" | "uppercase pins"), "{label}")
+                }
+                StampProof::Unproved(reason) => {
+                    assert!(
+                        !matches!(label, "matching" | "uppercase pins"),
+                        "{label}: {reason}"
+                    );
+                    assert!(reason.contains(needle), "{label}: {reason}");
+                }
+                StampProof::WaitNits(reason) | StampProof::NoGo(reason) => {
+                    panic!("{label}: verdict leg answered a pin case: {reason}")
+                }
+            }
+        }
+    }
+
+    #[test]
     fn direct_verdict_on_other_tree_refuses_as_stale() {
         // The verdict judged another tree: it never binds this
         // filing, so the filing drops as Stale.
@@ -8569,7 +9304,15 @@ mod tests {
         // way, before any maintenance call.
         let dry = live();
         let mut queue = test_queue();
-        let tree = add_unjudged_entry(&mut queue);
+        let mut entry = stamped_entry();
+        assert!(
+            entry.record_gate_identity(&crate::queue::StampIdentity::obs(
+                "foo.openSUSE_Leap_15.6_Update",
+                crate::test_support::TEST_SOURCE_SRCMD5,
+            ))
+        );
+        let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
+        queue.add(entry, DedupChecks::none(), &dry).expect("add");
         let verdict = OcrVerdict::no_go(
             tree.clone(),
             "ocr-run-1".to_string(),
@@ -8657,7 +9400,7 @@ mod tests {
         parse_request(&format!(
             "<request id=\"{id}\" creator=\"alice\">\
                <action type=\"submit\">\
-                 <source project=\"{source_project}\" package=\"foo\" rev=\"currentrev123\" />\
+                 <source project=\"{source_project}\" package=\"foo\" rev=\"0123456789abcdef0123456789abcdef\" />\
                  <target project=\"{target_project}\" package=\"foo\" />\
                  {options}\
                </action>\
@@ -8754,7 +9497,7 @@ mod tests {
             vec![(
                 "home:alice:branches:devel:languages:python".to_string(),
                 "foo".to_string(),
-                Some("currentrev123".to_string())
+                Some("0123456789abcdef0123456789abcdef".to_string())
             )],
             "the pinned revision is judged against the filing source"
         );
@@ -8899,7 +9642,7 @@ mod tests {
             varied("acceptinfo", |request| {
                 if let RequestAction::Submit { acceptinfo, .. } = action(request) {
                     *acceptinfo = Some(geectl::obs::AcceptInfo {
-                        rev: "currentrev123".to_string(),
+                        rev: "0123456789abcdef0123456789abcdef".to_string(),
                         srcmd5: "a".repeat(32),
                         oproject: None,
                         opackage: None,
@@ -9207,7 +9950,7 @@ mod tests {
         let request = parse_request(
             "<request id=\"1407816\" creator=\"alice\">\
                <action type=\"submit\">\
-                 <source project=\"home:alice:branches:devel:languages:python\" package=\"foo\" rev=\"currentrev123\" />\
+                 <source project=\"home:alice:branches:devel:languages:python\" package=\"foo\" rev=\"0123456789abcdef0123456789abcdef\" />\
                  <target project=\"devel:languages:python\" package=\"foo\" />\
                  <options><sourceupdate>cleanup</sourceupdate></options>\
                </action>\
@@ -9232,9 +9975,18 @@ mod tests {
         let filing = submit_filing("tree".to_string());
         assert_eq!(
             exact_submit_source_rev(&exact, &filing, "foo", "alice"),
-            Some("currentrev123")
+            Some("0123456789abcdef0123456789abcdef")
         );
         assert!(exact_submit_source_rev(&exact, &filing, "foo", "mallory").is_none());
+        // A request pinned to any revision but the filing's
+        // checked one is foreign, however exact its other legs
+        // are, and a filing carrying no pin adopts nothing.
+        let mut moved = submit_filing("tree".to_string());
+        moved.source_revs.insert("foo".to_string(), "f".repeat(32));
+        assert!(exact_submit_source_rev(&exact, &moved, "foo", "alice").is_none());
+        let mut unpinned = submit_filing("tree".to_string());
+        unpinned.source_revs.clear();
+        assert!(exact_submit_source_rev(&exact, &unpinned, "foo", "alice").is_none());
     }
 
     #[test]
@@ -10646,6 +11398,12 @@ mod tests {
         assert_eq!(payload.source_package(), "bar");
         assert_eq!(payload.target_project(), "openSUSE:Factory");
         assert_eq!(payload.target_package(), "bar");
+        // The forward pins the reviewed tree's expanded
+        // identity, not the binding revision alone.
+        assert_eq!(
+            payload.source_rev(),
+            Some(crate::test_support::TEST_SOURCE_SRCMD5)
+        );
     }
 
     /// A renamed package with no same-name Factory package files
@@ -12103,7 +12861,15 @@ mod tests {
         // pagination itself is pinned in geectl, not here.
         let dry = live();
         let mut queue = test_queue();
-        let tree = add_stamped_entry(&mut queue);
+        let mut entry = stamped_entry();
+        assert!(
+            entry.record_gate_identity(&crate::queue::StampIdentity::gitea(
+                crate::test_support::TEST_GITEA_HEAD_SHA,
+            ))
+        );
+        let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
+        queue.add(entry, DedupChecks::none(), &dry).expect("add");
+        record_go_verdict(&mut queue, "foo", &tree, &dry);
         queue
             .record_pending_filing("foo", maintenance_gitea_filing(tree), &dry)
             .expect("record filing");
@@ -16400,6 +17166,10 @@ mod tests {
         bar.target = Target::Leap {
             version: "15.6".to_string(),
         };
+        assert!(bar.record_gate_identity(&crate::queue::StampIdentity::obs(
+            "foo.openSUSE_Leap_15.6_Update",
+            crate::test_support::TEST_SOURCE_SRCMD5,
+        )));
         let bar_tree = bar.gate_stamp.as_ref().unwrap().tree.clone();
         queue.add(bar, DedupChecks::none(), &dry).expect("add bar");
         queue
@@ -19451,6 +20221,150 @@ Update foo to 2.0</description>
         ));
         // The injected failure was consumed by the single read.
         assert_eq!(*gateway.source_file_failures.borrow(), 0);
+    }
+
+    #[test]
+    fn forward_expanded_move_refuses_and_expanded_identity_pins() {
+        // The plain listings agree (a link target move leaves
+        // the `_link` entry standing) but the expanded identity
+        // moved since the reviewed revision: the forward
+        // refuses instead of filing the retargeted tree. When
+        // the expanded identities agree, the payload pins the
+        // expanded identity, not the binding revision.
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.source_file = Ok(
+            "-------------------------------------------------------------------\nWed Dec 2 07:00:00 UTC 2026 - alice@example.com\n\n- Update to 2.0\n"
+                .to_string(),
+        );
+        gateway.source_srcmd5 = Some("ffffffffffffffffffffffffffffffff".to_string());
+        gateway.source_srcmd5_by_rev.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo".to_string(),
+                "1".to_string(),
+            ),
+            Some(crate::test_support::TEST_SOURCE_SRCMD5.to_string()),
+        );
+        let candidate = ForwardCandidate {
+            factory_package: "foo".into(),
+            mapping: MappingCheck::Unconfirmed,
+            instance: "default".to_string(),
+            reference: "obs:1001".to_string(),
+            package: "foo".to_string(),
+            devel_project: "devel:languages:python".to_string(),
+            binding_head: Some("1".to_string()),
+            fingerprint: String::new(),
+            hold: false,
+            approver: None,
+            review_id: None,
+            snapshot: None,
+            head: None,
+        };
+        let original = parse_request(accepted_request_xml()).expect("parse request");
+        assert!(matches!(
+            build_forward_payload(&gateway, &candidate, &original, &candidate.package),
+            Err(ForwardBuildError::Fatal(_))
+        ));
+        gateway.source_srcmd5 = Some(crate::test_support::TEST_SOURCE_SRCMD5.to_string());
+        let Ok(payload) =
+            build_forward_payload(&gateway, &candidate, &original, &candidate.package)
+        else {
+            panic!("forward payload");
+        };
+        assert_eq!(
+            payload.source_rev(),
+            Some(crate::test_support::TEST_SOURCE_SRCMD5)
+        );
+        // The `.changes` entry and CVEs come from the pinned
+        // expanded tree, not the unexpanded binding revision.
+        assert_eq!(
+            gateway.source_file_revs.borrow().as_slice(),
+            [Some(crate::test_support::TEST_SOURCE_SRCMD5.to_string())]
+        );
+        // A linked devel package under a numeric binding: the
+        // expansion floats with the link target, and both
+        // expanded identities are recomputed now, so their
+        // agreement does not prove the reviewed expansion.
+        // Fail closed instead of filing today's expansion
+        // under the old approval.
+        gateway.source_files = Ok(BTreeMap::from([
+            (
+                "_link".to_string(),
+                "cccccccccccccccccccccccccccccccc".to_string(),
+            ),
+            (
+                "foo.changes".to_string(),
+                "dddddddddddddddddddddddddddddddd".to_string(),
+            ),
+        ]));
+        gateway.source_expansion_floats = true;
+        assert!(
+            matches!(
+                build_forward_payload(&gateway, &candidate, &original, &candidate.package),
+                Err(ForwardBuildError::Fatal(_))
+            ),
+            "numeric binding on a linked devel package must refuse"
+        );
+        // A digest binding naming a different tree than the
+        // expanded identity being filed (the unexpanded
+        // revision, or a stale expanded one) refuses the same
+        // way, linked or not.
+        gateway.source_expansion_floats = false;
+        gateway.source_files = Ok(gate_files());
+        let mut digest_candidate = ForwardCandidate {
+            factory_package: candidate.factory_package.clone(),
+            mapping: candidate.mapping,
+            instance: candidate.instance.clone(),
+            reference: candidate.reference.clone(),
+            package: candidate.package.clone(),
+            devel_project: candidate.devel_project.clone(),
+            binding_head: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
+            fingerprint: candidate.fingerprint.clone(),
+            hold: candidate.hold,
+            approver: candidate.approver.clone(),
+            review_id: candidate.review_id.clone(),
+            snapshot: candidate.snapshot.clone(),
+            head: candidate.head.clone(),
+        };
+        assert!(
+            matches!(
+                build_forward_payload(
+                    &gateway,
+                    &digest_candidate,
+                    &original,
+                    &digest_candidate.package
+                ),
+                Err(ForwardBuildError::Fatal(_))
+            ),
+            "digest binding naming another tree must refuse"
+        );
+        // The digest binding naming exactly the expanded
+        // identity being filed proves the reviewed expansion,
+        // even on a linked devel package.
+        gateway.source_expansion_floats = true;
+        digest_candidate.binding_head = Some(crate::test_support::TEST_SOURCE_SRCMD5.to_string());
+        let Ok(payload) = build_forward_payload(
+            &gateway,
+            &digest_candidate,
+            &original,
+            &digest_candidate.package,
+        ) else {
+            panic!("forward payload on an expanded-digest binding");
+        };
+        assert_eq!(
+            payload.source_rev(),
+            Some(crate::test_support::TEST_SOURCE_SRCMD5)
+        );
+        gateway.source_expansion_floats = false;
+        // An unprovable expanded identity (an unsettled service,
+        // a broken link) is not a moved tree: the forward defers
+        // instead of escalating on a transient state.
+        gateway.source_srcmd5 = None;
+        assert!(matches!(
+            build_forward_payload(&gateway, &candidate, &original, &candidate.package),
+            Err(ForwardBuildError::Retryable(_))
+        ));
     }
 
     #[test]

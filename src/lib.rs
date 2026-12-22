@@ -37,6 +37,7 @@ pub mod feed;
 pub mod filing_diff;
 pub mod forward;
 pub mod forward_check;
+pub mod gate_identity;
 pub(crate) mod gates;
 pub mod handover;
 pub mod http;

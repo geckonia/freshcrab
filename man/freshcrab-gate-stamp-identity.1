@@ -1,0 +1,43 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH freshcrab-gate-stamp-identity 1  "freshcrab-gate-stamp-identity 0.2.2" 
+.SH NAME
+freshcrab\-gate\-stamp\-identity \- capture the gate stamp identity for a stamped tree and print it as one JSON document ({"source_revs": {<package>: <expanded srcmd5>}, "gitea_head_sha": <sha|null>, "reason": <why|null>}): the OBS arms bracket the branch package with plain, expanded, plain, expanded listing reads and prove the expanded files hash to \-\-tree, the maintenance\-gitea arm reads the fork branch head; exit 0 when an identity is proven, 3 when none could be ({} plus the reason, never a guessed identity), 2 usage; read\-only, it files nothing and writes nothing
+.SH SYNOPSIS
+\fBfreshcrab gate\-stamp\-identity\fR [\fB\-\-package\fR] [\fB\-\-packages\fR] [\fB\-\-packages\-file\fR] [\fB\-\-tree\fR] [\fB\-\-maintainer\fR] [\fB\-\-gitea\-repo\fR] [\fB\-\-gitea\-branch\fR] [\fB\-\-instance\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-project\fR|\fB\-\-gitea\-owner\fR> 
+.SH DESCRIPTION
+capture the gate stamp identity for a stamped tree and print it as one JSON document ({"source_revs": {<package>: <expanded srcmd5>}, "gitea_head_sha": <sha|null>, "reason": <why|null>}): the OBS arms bracket the branch package with plain, expanded, plain, expanded listing reads and prove the expanded files hash to \-\-tree, the maintenance\-gitea arm reads the fork branch head; exit 0 when an identity is proven, 3 when none could be ({} plus the reason, never a guessed identity), 2 usage; read\-only, it files nothing and writes nothing
+.SH OPTIONS
+.TP
+\fB\-\-project\fR \fI<project>\fR
+the branch project the stamped package lives in (OBS arms; with \-\-package and \-\-tree)
+.TP
+\fB\-\-package\fR \fI<package>\fR
+the stamped package (OBS arms)
+.TP
+\fB\-\-packages\fR \fI<pkg>\fR
+check only these packages (overrides the config list). Repeatable; each use takes one package. Global: available after a subcommand too (`status \-\-packages foo`)
+.TP
+\fB\-\-packages\-file\fR \fI<path>\fR
+check only the packages listed in the file (one per line, `#` comments, blank lines skipped). Combines with \-\-packages; conflicts with \-\-maintainer. Global: available after a subcommand too
+.TP
+\fB\-\-tree\fR \fI<tree>\fR
+the stamped gate tree key the expanded files must hash to (OBS arms)
+.TP
+\fB\-\-gitea\-owner\fR \fI<owner>\fR
+the fork owner (maintenance\-gitea; with \-\-gitea\-repo and \-\-gitea\-branch)
+.TP
+\fB\-\-maintainer\fR \fI<login>\fR
+check only the packages LOGIN maintains on OBS (membership search, role maintainer). Conflicts with \-\-packages and \-\-packages\-file. Global: available after a subcommand too
+.TP
+\fB\-\-gitea\-repo\fR \fI<repo>\fR
+the fork repository (maintenance\-gitea)
+.TP
+\fB\-\-gitea\-branch\fR \fI<branch>\fR
+the fork branch whose head is the stamp identity (maintenance\-gitea)
+.TP
+\fB\-\-instance\fR \fI<instance>\fR
+the instance to read on: the OBS instance on the OBS arms, the Gitea instance on maintenance\-gitea (default: the default instance / the one buildable Gitea instance)
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help

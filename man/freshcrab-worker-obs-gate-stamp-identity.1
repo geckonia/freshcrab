@@ -1,0 +1,25 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH freshcrab-worker-obs-gate-stamp-identity 1  "freshcrab-worker-obs-gate-stamp-identity 0.2.2" 
+.SH NAME
+freshcrab\-worker\-obs\-gate\-stamp\-identity \- capture the gate stamp identity for the stamped tree through the broker and print it as one JSON document; exit 3 when no identity could be proven
+.SH SYNOPSIS
+\fBfreshcrab worker\-obs gate\-stamp\-identity\fR [\fB\-\-packages\fR] [\fB\-\-packages\-file\fR] [\fB\-\-maintainer\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-tree\fR> 
+.SH DESCRIPTION
+capture the gate stamp identity for the stamped tree through the broker and print it as one JSON document; exit 3 when no identity could be proven
+.SH OPTIONS
+.TP
+\fB\-\-tree\fR \fI<tree>\fR
+the gate tree key the stamp judged
+.TP
+\fB\-\-packages\fR \fI<pkg>\fR
+check only these packages (overrides the config list). Repeatable; each use takes one package. Global: available after a subcommand too (`status \-\-packages foo`)
+.TP
+\fB\-\-packages\-file\fR \fI<path>\fR
+check only the packages listed in the file (one per line, `#` comments, blank lines skipped). Combines with \-\-packages; conflicts with \-\-maintainer. Global: available after a subcommand too
+.TP
+\fB\-\-maintainer\fR \fI<login>\fR
+check only the packages LOGIN maintains on OBS (membership search, role maintainer). Conflicts with \-\-packages and \-\-packages\-file. Global: available after a subcommand too
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help

@@ -1197,7 +1197,9 @@ The live executor reports progress on the item it holds while it
 works it: `freshcrab heartbeat <package-or-reference>` with
 `--step` (one of `branch`, `bump`, `build`, `validate`, `file`,
 `comment`, `request-changes`, `accept`, `follow-up`),
-`--branch-project`, `--gate-stamp-tree`, `--pending-filing`, and
+`--branch-project`, `--gate-stamp-tree`,
+`--gate-stamp-source-rev` (repeatable, `<package>=<srcmd5>`),
+`--gate-stamp-gitea-head-sha`, `--pending-filing`, and
 `--instance`. Report at every step boundary and at least every 10
 minutes inside a long step; a bare heartbeat with no flags is a
 keep-alive that refreshes the progress timestamp only. Heartbeat
