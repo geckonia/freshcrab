@@ -173,14 +173,15 @@ pub enum Execution {
     /// Completed, it errors instead — so a filing built from a Completed
     /// always carries a verdict. A verdict-less filing persisted from
     /// before verdicts became mandatory still reaches the submitter
-    /// and drops as Stale for want of a verdict. The gate
-    /// stamps a check Pass only for an attested step, and reads every
-    /// other executor-bound check Unknown — a bare Completed with no
-    /// attested steps proves nothing, so the run stays NOT-PROVEN.
-    /// Branch and the adversarial audit gate their own attestation
-    /// checks (BranchAttestation, AdversarialAudit), not the
-    /// changelog check: an unattested branch or audit leaves its
-    /// attestation check Unknown.
+    /// and drops as Stale for want of a verdict. The completion is
+    /// a claim, not evidence: the gate recomputes every
+    /// daemon-judgeable leg from the exact checked tree, and the
+    /// claimed steps decide only the two attested legs
+    /// (adversarial audit, rpmcrab spec notices) — a bare
+    /// Completed with no attested steps leaves those Unknown, so
+    /// the run stays NOT-PROVEN however clean the daemon legs
+    /// read, and a forged GREEN claim recomputes RED or
+    /// NOT-PROVEN on daemon evidence.
     Completed(CompletedSteps, OcrVerdict),
     /// Live: the update was handed to an agent backend, which
     /// runs the steps asynchronously. The spawn record carries
@@ -191,12 +192,14 @@ pub enum Execution {
     Started { spawn: crate::queue::SpawnRecord },
 }
 
-/// The update steps an executor attests it performed, for the gate
-/// (see [`Execution::Completed`]): branch, bump, spec-cleaner, OBS
+/// The update steps an executor attests it performed (see
+/// [`Execution::Completed`]): branch, bump, spec-cleaner, OBS
 /// build, rpmcrab, and the adversarial audit — the step list the
-/// [`UpdateExecutor`] trait promises. A step the executor does not
-/// attest leaves its checks Unknown, never Pass: branch gates
-/// BranchAttestation and the adversarial audit gates AdversarialAudit.
+/// [`UpdateExecutor`] trait promises. The claim decides only
+/// the two attested gate legs (adversarial audit gates
+/// AdversarialAudit, rpmcrab gates SpecNotices); every other
+/// leg is daemon-computed from the exact tree, so an unattested
+/// or forged step neither proves nor blocks those legs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CompletedSteps {
@@ -1482,8 +1485,11 @@ fn ocr_no_go_evidence(verdict: &OcrVerdict) -> String {
 /// performed and the OCR verdict it reported for the exact final diff
 /// (see [`CompletedSteps`], [`OcrVerdict`]): the verdict is mandatory
 /// in Completed — an executor that ran no grader reports no
-/// Completed, it errors instead. The gate stamps a check Pass only for
-/// an attested step. A plan alone files nothing.
+/// Completed, it errors instead. The completion is a claim: the
+/// gate recomputes every daemon-judgeable leg from the exact
+/// tree and reads the claim only for the two attested legs
+/// (adversarial audit, rpmcrab spec notices). A plan alone
+/// files nothing.
 pub trait UpdateExecutor {
     /// Execute the update steps for `plan`. Returns [`Execution::Planned`]
     /// in dry-run (steps logged, nothing executed) or
@@ -1580,6 +1586,26 @@ fn maintenance_release_project(target: &Target) -> Option<String> {
         MaintenanceRoute::Obs { update_project } => Some(update_project),
         MaintenanceRoute::Gitea => Some(target.obs_project()),
         MaintenanceRoute::NotMaintained => None,
+    }
+}
+
+/// The filing target project the daemon gate's
+/// version-downgrade rule classifies by: the resolved changelog
+/// target's project when one exists; on the Gitea arm, which
+/// resolves no OBS changelog target, the Leap release project
+/// — a release kind, so the downgrade rule judges the branch
+/// spec against the pool base snapshot. `None` otherwise: the
+/// source leg then reads Unknown rather than stamping a proven
+/// Pass over an unjudged downgrade.
+fn gate_target_project(
+    changelog_project: Option<&str>,
+    gitea_arm: bool,
+    target: &Target,
+) -> Option<String> {
+    match changelog_project {
+        Some(project) => Some(project.to_string()),
+        None if gitea_arm => maintenance_release_project(target),
+        None => None,
     }
 }
 
@@ -3513,12 +3539,14 @@ impl<'a> Worker<'a> {
     /// escalates the package.
     ///
     /// The outcomes and their provenance are
-    /// [`completed_gate_outcomes`]: a check reads Pass only on
-    /// evidence the worker holds — the plan it built, the
-    /// executor's attested steps, or the real changelog validation
-    /// over the OBS snapshots. A check with no evidence reads
-    /// Unknown, never Pass: the run stays NOT-PROVEN until the
-    /// executor reports what it did.
+    /// [`daemon_gate_outcomes`]: a check reads Pass only on
+    /// evidence the daemon computed itself from the exact tree —
+    /// the expanded listing view, the hash-verified snapshot of
+    /// every spec/changes in it, the pinned spec-cleaner, the
+    /// OBS build-state read — except the two named attested legs
+    /// (adversarial audit, rpmcrab spec notices), which read the
+    /// executor's claim. A check with no daemon evidence reads
+    /// Unknown, never Pass.
     fn record_gate_for_completed(
         &self,
         queue: &mut Queue,
@@ -3686,12 +3714,22 @@ impl<'a> Worker<'a> {
                 ),
             },
         };
+        // The downgrade rule's target kind: the changelog
+        // target's project, or — on the Gitea arm, which has no
+        // OBS changelog target — the Leap release project, so
+        // the rule judges the branch spec against the pool base
+        // snapshot instead of skipping inside a proven leg.
+        let gate_target_project = gate_target_project(
+            changelog_target.map(|(project, _)| project),
+            matches!(maintenance_target, Some(MaintenanceTarget::Gitea { .. })),
+            &plan.target,
+        );
         let outcomes = daemon_gate_outcomes(
             DaemonGateEvidence {
                 listing: &files,
                 local: local_snapshot.as_ref(),
                 target: target_snapshot.as_ref(),
-                target_project: changelog_target.map(|(project, _)| project),
+                target_project: gate_target_project.as_deref(),
                 changelog,
                 build,
                 spec_cleaner: spec_cleaner_outcome(self.spec_cleaner, local_snapshot.as_ref()),
@@ -3807,12 +3845,14 @@ impl<'a> Worker<'a> {
         ),
         GeectlError,
     > {
+        let text_files = listing_text_files(listing);
         let local = match self.read_gitea_changelog_snapshot(
             gateway,
             owner,
             repo,
             branch,
             &plan.package,
+            &text_files,
         )? {
             Some(snapshot) => snapshot,
             None => {
@@ -3830,15 +3870,7 @@ impl<'a> Worker<'a> {
         // stamped hashes before judging them, so a branch that
         // moved between the reads cannot stamp one tree while
         // validating another's.
-        if let Some(moved) = snapshot_mismatch(
-            &local,
-            &[
-                format!("{}.spec", plan.package),
-                format!("{}.changes", plan.package),
-            ],
-            listing,
-            gitea_blob_sha,
-        ) {
+        if let Some(moved) = snapshot_mismatch(&local, &text_files, listing, gitea_blob_sha) {
             return Ok((
                 CheckOutcome::Unknown {
                     reason: format!(
@@ -3861,12 +3893,17 @@ impl<'a> Worker<'a> {
         // is advisory for validation, like the OBS arm's: its
         // movement cannot misbind the stamp, which binds the
         // fix branch tree alone.
+        // The base snapshot carries the same names the branch
+        // snapshot read, so a second spec's changelog,
+        // downgrade, and copyright comparisons judge too.
+        let target_names: Vec<String> = local.files.keys().cloned().collect();
         let target = self.read_gitea_changelog_snapshot(
             gateway,
             base_owner,
             repo,
             base_branch,
             &plan.package,
+            &target_names,
         )?;
         // The claimed CVEs ride into the validator as expected
         // refs, so the rewritten branch entry must name each one:
@@ -3880,11 +3917,13 @@ impl<'a> Worker<'a> {
             },
             bugs: None,
         };
+        let spec_name = format!("{}.spec", plan.package);
         let outcome = validate_changelog_snapshots(
             &local,
             target.as_ref(),
             &Self::changelog_validate_options(),
             Self::planned_spec_version(plan),
+            &spec_name,
             &expected,
         );
         Ok((outcome, Some(local), target))
@@ -3897,9 +3936,10 @@ impl<'a> Worker<'a> {
         repo: &str,
         branch: &str,
         package: &str,
+        names: &[String],
     ) -> Result<Option<PackageSnapshot>, GeectlError> {
         let mut files: BTreeMap<String, String> = BTreeMap::new();
-        for name in [format!("{package}.spec"), format!("{package}.changes")] {
+        for name in snapshot_read_names(package, names) {
             match gateway.gitea_file(owner, repo, branch, &name) {
                 Ok(text) => {
                     files.insert(name, text);
@@ -3934,11 +3974,13 @@ impl<'a> Worker<'a> {
         ),
         GeectlError,
     > {
+        let text_files = listing_text_files(listing);
         let local = match self.read_changelog_snapshot(
             gateway,
             branch_project,
             branch_package,
             file_stem,
+            &text_files,
         )? {
             Some(snapshot) => snapshot,
             None => {
@@ -3957,12 +3999,7 @@ impl<'a> Worker<'a> {
         // between the reads cannot stamp one tree while validating
         // another's. The target snapshot is not stamp-bound, so
         // its movement cannot misbind the stamp.
-        if let Some(moved) = snapshot_mismatch(
-            &local,
-            &[format!("{file_stem}.spec"), format!("{file_stem}.changes")],
-            listing,
-            obs_content_md5,
-        ) {
+        if let Some(moved) = snapshot_mismatch(&local, &text_files, listing, obs_content_md5) {
             return Ok((
                 CheckOutcome::Unknown {
                     reason: format!(
@@ -3974,10 +4011,14 @@ impl<'a> Worker<'a> {
                 None,
             ));
         }
+        // The target snapshot carries the same names the branch
+        // snapshot read, so a second spec's changelog,
+        // downgrade, and copyright comparisons judge too.
+        let target_names: Vec<String> = local.files.keys().cloned().collect();
         let target_snapshot = match target {
             None => None,
             Some((project, package)) => {
-                self.read_changelog_snapshot(gateway, project, package, package)?
+                self.read_changelog_snapshot(gateway, project, package, package, &target_names)?
             }
         };
         // The claimed CVEs ride into the validator as expected
@@ -3992,12 +4033,14 @@ impl<'a> Worker<'a> {
             },
             bugs: None,
         };
+        let spec_name = format!("{file_stem}.spec");
         Ok((
             validate_changelog_snapshots(
                 &local,
                 target_snapshot.as_ref(),
                 &Self::changelog_validate_options(),
                 Self::planned_spec_version(plan),
+                &spec_name,
                 &expected,
             ),
             Some(local),
@@ -4006,11 +4049,17 @@ impl<'a> Worker<'a> {
     }
 
     /// Read a package's spec + changes files into a snapshot for
-    /// changelog validation. A file the server has no copy of
-    /// (404) is skipped; any other failed read is an error. None
-    /// when the package carries no `.changes` file at all (a new
-    /// package, or a target with nothing to compare against). The
-    /// files are named after `file_stem`, not `package`: after
+    /// changelog validation: the stem pair plus every other name
+    /// in `names` (every spec/changes in the branch listing for
+    /// the local snapshot, the local snapshot's names for the
+    /// target), so a multi-spec package is judged whole, never
+    /// stem-only. A file the server has no copy of (404) is
+    /// skipped — the listing hash verification then reads the
+    /// branch as moved for a local file the listing carries; any
+    /// other failed read is an error. None when the package
+    /// carries no stem `.changes` file at all (a new package, or
+    /// a target with nothing to compare against). The stem files
+    /// are named after `file_stem`, not `package`: after
     /// branching the package is renamed (the maintenance arm's
     /// dotted name) but the files keep the source package's names.
     fn read_changelog_snapshot(
@@ -4019,9 +4068,10 @@ impl<'a> Worker<'a> {
         project: &str,
         package: &str,
         file_stem: &str,
+        names: &[String],
     ) -> Result<Option<PackageSnapshot>, GeectlError> {
         let mut files: BTreeMap<String, String> = BTreeMap::new();
-        for name in [format!("{file_stem}.spec"), format!("{file_stem}.changes")] {
+        for name in snapshot_read_names(file_stem, names) {
             match gateway.source_file(project, package, &name, None) {
                 Ok(text) => {
                     files.insert(name, text);
@@ -4746,6 +4796,38 @@ pub(crate) fn gitea_blob_sha(content: &str) -> String {
 /// bytes match and reads as a mismatch; for any other snapshot file
 /// it is skipped. None when every validated byte matches the
 /// stamped hashes.
+/// The plain spec/changes names in a branch listing: every
+/// text file the daemon snapshot must carry for the gate view
+/// to be complete. Service-generated entries stay out — a
+/// generated spec/changes has no committed bytes to read, and
+/// the gate reads Unknown over it rather than judging a
+/// namesake.
+fn listing_text_files(listing: &BTreeMap<String, String>) -> Vec<String> {
+    listing
+        .keys()
+        .filter(|name| {
+            let lower = name.to_ascii_lowercase();
+            !name.starts_with("_service:")
+                && (lower.ends_with(".spec") || lower.ends_with(".changes"))
+        })
+        .cloned()
+        .collect()
+}
+
+/// The names one snapshot read fetches: the stem spec/changes
+/// pair plus `names`, deduplicated. The stem pair always reads
+/// even when the listing does not carry it (the read then
+/// proves absence, and the hash verification decides).
+fn snapshot_read_names(stem: &str, names: &[String]) -> Vec<String> {
+    let mut read: Vec<String> = vec![format!("{stem}.spec"), format!("{stem}.changes")];
+    for name in names {
+        if !read.contains(name) {
+            read.push(name.clone());
+        }
+    }
+    read
+}
+
 fn snapshot_mismatch(
     snapshot: &PackageSnapshot,
     expected: &[String],
@@ -5040,6 +5122,7 @@ mod tests {
                 Some(&target),
                 &Worker::changelog_validate_options(),
                 "1.1",
+                "foo.spec",
                 &ExpectedRefs::default()
             ),
             CheckOutcome::Pass
@@ -5054,6 +5137,7 @@ mod tests {
             Some(&target),
             &Worker::changelog_validate_options(),
             "1.1",
+            "foo.spec",
             &ExpectedRefs::default(),
         ) {
             CheckOutcome::Fail { reason } => {
@@ -5541,6 +5625,226 @@ mod tests {
             Ok((CheckOutcome::Pass, _, _)) => (),
             other => panic!("expected Pass on a clean backport, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn gate_target_project_names_the_leap_kind_on_the_gitea_arm() {
+        // The Gitea arm resolves no OBS changelog target: the
+        // downgrade rule classifies by the Leap release project
+        // instead of skipping. A resolved changelog target wins;
+        // no target off the Gitea arm stays None (source leg
+        // Unknown, never a proven Pass over an unjudged rule).
+        let leap = Target::Leap {
+            version: "16.0".to_string(),
+        };
+        assert_eq!(
+            gate_target_project(None, true, &leap).as_deref(),
+            Some("openSUSE:Leap:16.0")
+        );
+        assert_eq!(
+            gate_target_project(Some("devel:languages:python"), true, &leap).as_deref(),
+            Some("devel:languages:python")
+        );
+        assert_eq!(gate_target_project(None, false, &leap), None);
+        assert_eq!(gate_target_project(None, false, &Target::Factory), None);
+    }
+
+    #[test]
+    fn changelog_outcome_reads_every_spec_in_the_listing() {
+        // Multi-spec package: the snapshot the daemon judges
+        // carries every spec/changes in the exact listing, not
+        // only the stem pair, and the target snapshot carries
+        // the same names so the second spec's downgrade and
+        // copyright comparisons judge too.
+        let dry = DryRun::new(true);
+        let mut gateway = gateway_for_foo("1.9", false);
+        let branch_spec = changelog_spec("2.0");
+        let branch_changes = changelog_branch_changes(None);
+        let bar_spec = "Name:           bar\nVersion:        1.0\nRelease:        0\nSummary:        Bar\nLicense:        MIT\nSource0:        bar-1.0.tar.gz\n\n%description\nBar.\n\n%changelog\n".to_string();
+        let bar_changes = changelog_target_changes();
+        let mut listing = gate_tree_files_for(&branch_spec, &branch_changes);
+        listing.insert("bar.spec".to_string(), obs_content_md5(&bar_spec));
+        listing.insert("bar.changes".to_string(), obs_content_md5(&bar_changes));
+        listing.insert(
+            "bar-1.0.tar.gz".to_string(),
+            obs_content_md5("tarball:bar-1.0.tar.gz"),
+        );
+        for (project, package, name, text) in [
+            (
+                "home:scarabeus_iv:branches:foo-2.0",
+                "foo",
+                "foo.spec",
+                branch_spec.clone(),
+            ),
+            (
+                "home:scarabeus_iv:branches:foo-2.0",
+                "foo",
+                "foo.changes",
+                branch_changes.clone(),
+            ),
+            (
+                "home:scarabeus_iv:branches:foo-2.0",
+                "foo",
+                "bar.spec",
+                bar_spec.clone(),
+            ),
+            (
+                "home:scarabeus_iv:branches:foo-2.0",
+                "foo",
+                "bar.changes",
+                bar_changes.clone(),
+            ),
+            (
+                "devel:languages:python",
+                "foo",
+                "foo.spec",
+                changelog_spec("1.9"),
+            ),
+            (
+                "devel:languages:python",
+                "foo",
+                "foo.changes",
+                changelog_target_changes(),
+            ),
+            (
+                "devel:languages:python",
+                "foo",
+                "bar.spec",
+                bar_spec.clone(),
+            ),
+            (
+                "devel:languages:python",
+                "foo",
+                "bar.changes",
+                bar_changes.clone(),
+            ),
+        ] {
+            gateway.source_file_by_key.insert(
+                (project.to_string(), package.to_string(), name.to_string()),
+                text,
+            );
+        }
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        let plan = worker
+            .build_plan(
+                &entry("foo"),
+                Some("devel:languages:python"),
+                None,
+                Some("home:scarabeus_iv:branches:foo-2.0".to_string()),
+            )
+            .unwrap();
+        let (_, local, target) = worker
+            .changelog_outcome(
+                &plan,
+                &gateway,
+                "home:scarabeus_iv:branches:foo-2.0",
+                "foo",
+                "foo",
+                Some(("devel:languages:python", "foo")),
+                &listing,
+            )
+            .unwrap();
+        let local = local.expect("local snapshot");
+        assert_eq!(local.files.get("bar.spec"), Some(&bar_spec), "{local:?}");
+        assert_eq!(
+            local.files.get("bar.changes"),
+            Some(&bar_changes),
+            "{local:?}"
+        );
+        let target = target.expect("target snapshot");
+        assert_eq!(target.files.get("bar.spec"), Some(&bar_spec), "{target:?}");
+    }
+
+    #[test]
+    fn gitea_changelog_outcome_reads_every_spec_in_the_listing() {
+        // Gitea arm, same shape: every spec/changes in the fix
+        // branch listing is read and hash-verified, and the pool
+        // base snapshot carries the same names.
+        let dry = DryRun::new(true);
+        let mut gateway = gateway_for_leap_16_foo();
+        let branch_spec = changelog_spec("1.9");
+        let branch_changes = changelog_branch_changes_backport_cve("CVE-2026-12345");
+        let bar_spec = "Name:           bar\nVersion:        1.0\nRelease:        0\nSummary:        Bar\nLicense:        MIT\nSource0:        bar-1.0.tar.gz\n\n%description\nBar.\n\n%changelog\n".to_string();
+        let bar_changes = changelog_target_changes();
+        let mut listing = gitea_tree_files_for(&branch_spec, &branch_changes);
+        listing.insert("bar.spec".to_string(), gitea_blob_sha(&bar_spec));
+        listing.insert("bar.changes".to_string(), gitea_blob_sha(&bar_changes));
+        listing.insert(
+            "bar-1.0.tar.gz".to_string(),
+            gitea_blob_sha("tarball:bar-1.0.tar.gz"),
+        );
+        for (owner, branch, name, text) in [
+            (
+                "scarabeus_iv",
+                "foo-leap-16.0",
+                "foo.spec",
+                branch_spec.clone(),
+            ),
+            (
+                "scarabeus_iv",
+                "foo-leap-16.0",
+                "foo.changes",
+                branch_changes.clone(),
+            ),
+            (
+                "scarabeus_iv",
+                "foo-leap-16.0",
+                "bar.spec",
+                bar_spec.clone(),
+            ),
+            (
+                "scarabeus_iv",
+                "foo-leap-16.0",
+                "bar.changes",
+                bar_changes.clone(),
+            ),
+            ("pool", "slfo-1.2", "foo.spec", changelog_spec("1.9")),
+            (
+                "pool",
+                "slfo-1.2",
+                "foo.changes",
+                changelog_target_changes(),
+            ),
+            ("pool", "slfo-1.2", "bar.spec", bar_spec.clone()),
+            ("pool", "slfo-1.2", "bar.changes", bar_changes.clone()),
+        ] {
+            gateway.gitea_file_by_key.insert(
+                (
+                    owner.to_string(),
+                    "foo".to_string(),
+                    branch.to_string(),
+                    name.to_string(),
+                ),
+                text,
+            );
+        }
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        let plan = worker
+            .build_plan(
+                &leap_16_entry("foo"),
+                None,
+                None,
+                Some("home:scarabeus_iv".to_string()),
+            )
+            .unwrap();
+        let (_, local, target) = worker
+            .gitea_changelog_outcome(
+                &plan,
+                &gateway,
+                "scarabeus_iv",
+                "foo",
+                "foo-leap-16.0",
+                "pool",
+                "slfo-1.2",
+                &listing,
+            )
+            .unwrap();
+        let local = local.expect("local snapshot");
+        assert_eq!(local.files.get("bar.spec"), Some(&bar_spec), "{local:?}");
+        let target = target.expect("target snapshot");
+        assert_eq!(target.files.get("bar.spec"), Some(&bar_spec), "{target:?}");
     }
 
     #[test]

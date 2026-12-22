@@ -979,15 +979,30 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   from the exact checked tree, never worker-attested: the worker
   completion is a claim, not evidence. The daemon recomputes the
   source validators and changelog validation through geectl typed
-  surfaces over the exact listing and snapshot, runs the pinned
-  spec-cleaner over the exact spec, reads OBS build state through
+  surfaces over the expanded listing view (service-generated
+  files under their plain names, so a generated tarball
+  resolves its spec source; every spec/changes in the listing
+  read into the hash-verified snapshot, and a listing
+  spec/changes the snapshot did not read — a generated
+  spec/changes — reads UNKNOWN, never a verdict on a partial
+  view), runs the pinned spec-cleaner over every spec, reads
+  OBS build state through
   the gateway for `rpmspec`/`prep`/`build-summary`, and proves
   `branch-attestation` by the branch tree it read itself — a
   forged or stale GREEN claim recomputes RED or NOT-PROVEN and
   escalates. Two legs remain attested, named: `adversarial-audit`
   (an independent grader ran) and `spec-notices` (rpmcrab over
   built RPMs the daemon does not hold); an unattested residual
-  leaves its check UNKNOWN and the run NOT-PROVEN. `changelog-validate` also
+  leaves its check UNKNOWN and the run NOT-PROVEN. The
+  `download_files` leg proves only generated output that names
+  a spec source — unmatched generated output reads UNKNOWN.
+  The version-downgrade rule judges on every arm: the Gitea
+  arm classifies by the Leap release project against the pool
+  base snapshot, and no target kind reads UNKNOWN in the
+  source leg, never a proven Pass over an unjudged downgrade.
+  The spec-cleaner exec is pinned (image symlink, fixed PATH)
+  with a scrubbed environment and discarded stderr.
+  `changelog-validate` also
   verifies the validated snapshot bytes against the stamped
   listing hashes, so a branch that moved between the reads reads
   UNKNOWN instead of stamping a tree it never validated. The
