@@ -744,4 +744,58 @@ mod tests {
         drop(timer);
         assert_eq!(metrics.stage(STAGE_CLEANUP).expect("recorded").count, 1);
     }
+
+    #[test]
+    fn cycle_counter_starts_at_zero_and_tracks_begin_cycle() {
+        let metrics = Metrics::new();
+        assert_eq!(metrics.cycle(), 0);
+        assert_eq!(metrics.begin_cycle(), 1);
+        assert_eq!(metrics.cycle(), 1);
+        assert_eq!(metrics.begin_cycle(), 2);
+        assert_eq!(metrics.cycle(), 2);
+        assert_eq!(metrics.snapshot().cycle, 2);
+    }
+
+    #[test]
+    fn snapshot_slowest_step_matches_the_cycle_pick() {
+        let metrics = Metrics::new();
+        assert_eq!(metrics.snapshot().slowest_step(), None);
+        metrics.begin_cycle();
+        let now = crate::queue::now_unix();
+        // Aggregates, dwell, the worker span and API requests never
+        // win, however large; a zero-duration step does not qualify.
+        metrics.record_observation(STAGE_API_REQUEST, 9_000, now);
+        metrics.record_observation(STAGE_SPAWN_TO_COLLECT, 8_000, now);
+        metrics.record_observation(STAGE_WORKER_RUN, 7_000, now);
+        metrics.record_observation(STAGE_COLLECT, 0, now);
+        assert_eq!(metrics.snapshot().slowest_step(), None);
+        metrics.record_observation(STAGE_SPAWN, 250, now);
+        metrics.record_observation(STAGE_COLLECT, 100, now);
+        assert_eq!(
+            metrics.snapshot().slowest_step(),
+            Some((STAGE_SPAWN.to_string(), 250))
+        );
+        // A later cycle with no step recorded yet picks nothing:
+        // the previous cycle's samples do not carry over.
+        metrics.begin_cycle();
+        assert_eq!(metrics.snapshot().slowest_step(), None);
+    }
+
+    #[test]
+    fn step_stage_excludes_every_aggregate_and_span() {
+        for stage in [
+            STAGE_CYCLE,
+            STAGE_PIPELINE,
+            STAGE_POLL,
+            STAGE_DISPATCH,
+            STAGE_SPAWN_TO_COLLECT,
+            STAGE_WORKER_RUN,
+            STAGE_API_REQUEST,
+        ] {
+            assert!(!is_step_stage(stage), "{stage} is not a step");
+        }
+        for stage in [STAGE_SPAWN, STAGE_COLLECT, "poll:github:github.com"] {
+            assert!(is_step_stage(stage), "{stage} is a step");
+        }
+    }
 }
