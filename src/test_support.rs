@@ -2233,12 +2233,13 @@ pub struct FakeObsGateway {
     pub devel_project_staged:
         std::cell::RefCell<std::collections::VecDeque<Option<(String, String)>>>,
     /// Build-results matrices by (project, package) for the
-    /// pre-filing parity leg. Default: an empty matrix for
-    /// every pair (no in-scope cells, nothing to judge), so an
-    /// unpinned devel filing reads NoAnswer and files as
-    /// before, while an unpinned maintenance filing defers
-    /// undetermined: maintenance never files without the 1:1
-    /// evidence. A test that needs a regression, parity or
+    /// pre-filing parity leg. Default: one green Factory cell
+    /// for every pair, so an unpinned devel filing passes
+    /// parity (NoAnswer never files), while an unpinned
+    /// maintenance filing still defers undetermined: the
+    /// default cell is no specified-repository evidence, and
+    /// maintenance never files without the 1:1 evidence. A
+    /// test that needs a regression, parity, NoAnswer or
     /// undetermined leg pins the candidate and baseline
     /// matrices here.
     pub build_results_by_key:
@@ -2822,7 +2823,20 @@ impl ObsGateway for FakeObsGateway {
             Some(canned) => canned.clone(),
             None => Ok(geectl::obs::BuildResults {
                 state: None,
-                results: Vec::new(),
+                results: vec![geectl::obs::BuildResult {
+                    project: project.to_string(),
+                    repository: "openSUSE_Factory".to_string(),
+                    arch: "x86_64".to_string(),
+                    code: "published".to_string(),
+                    state: "published".to_string(),
+                    dirty: false,
+                    details: None,
+                    statuses: vec![geectl::obs::PackageBuildStatus {
+                        package: package.to_string(),
+                        code: "succeeded".to_string(),
+                        details: None,
+                    }],
+                }],
             }),
         }
     }

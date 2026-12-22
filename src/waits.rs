@@ -230,8 +230,10 @@ pub fn judge_build(
 /// `None` when no previous-version evidence was read). Every
 /// in-scope cell counts, Leap included: broken in both versions
 /// is parity and moves, broken only in the candidate is a
-/// regression, broken with no settled previous evidence is
-/// undetermined. Regression and undetermined both settle Failed
+/// regression, a previously-green cell with no judged candidate
+/// cell (absent, excluded, disabled) is a regression too — the
+/// survivors never Green over a vanished arch — and broken with
+/// no settled previous evidence is undetermined. Regression and undetermined both settle Failed
 /// with an hourly recheck: determination is required before
 /// filing, never a silent pass and never an unbounded wait.
 /// `previous` is the entry's recorded wait state for the
@@ -252,12 +254,6 @@ pub fn judge_build_parity(
     // as NoAnswer.
     let display_package = strip_newlines(package);
     let cells = judge_cells(results, package);
-    if cells.is_empty() {
-        return (
-            BuildWaitVerdict::NoAnswer,
-            format!("no build cells for {display_package} in scope"),
-        );
-    }
     // Previous-version state per cell identity. Conflicting
     // duplicate cells are unknown evidence, never a coin flip.
     let mut previous_states: HashMap<(String, String, String), CellBuildState> = HashMap::new();
@@ -273,6 +269,68 @@ pub fn judge_build_parity(
                 }
             }
         }
+    }
+    // A previously-green cell with no judged candidate cell is
+    // a regression, not an absence: the cell vanished (absent,
+    // excluded, disabled, or in a repository this judge skips)
+    // where the previous version built. Judging only the
+    // candidate cells that remain would Green on the survivors
+    // and file a package that lost an arch. Determination is
+    // required, like a broken regression cell. Sorted keys so
+    // the reason names the same cell every run.
+    let mut candidate_keys: std::collections::BTreeSet<(String, String, String)> = cells
+        .iter()
+        .map(|cell| cell_key(cell.project, cell.repository, cell.arch, cell.flavor))
+        .collect();
+    // An explicitly excluded/disabled/locked flavor cell is
+    // present in the subset vocabulary — the flavor carries no
+    // build in that repository by design — so it is not a
+    // vanished cell. The main package has no such vocabulary:
+    // excluded where it built before is the regression above.
+    for cell in &results.results.results {
+        if cell.project != results.project
+            || !Scope::default().judged(&cell.project, &cell.repository, &cell.arch)
+        {
+            continue;
+        }
+        for status in &cell.statuses {
+            let Some(flavor) = flavor_suffix(&status.package, package) else {
+                continue;
+            };
+            if !flavor.is_empty()
+                && matches!(status.code.as_str(), "excluded" | "disabled" | "locked")
+            {
+                candidate_keys.insert(cell_key(
+                    &cell.project,
+                    &cell.repository,
+                    &cell.arch,
+                    flavor,
+                ));
+            }
+        }
+    }
+    let mut vanished: Vec<&(String, String, String)> = previous_states
+        .iter()
+        .filter(|(key, state)| **state == CellBuildState::Green && !candidate_keys.contains(*key))
+        .map(|(key, _)| key)
+        .collect();
+    vanished.sort();
+    if let Some((repository, arch, flavor)) = vanished.first() {
+        return (
+            BuildWaitVerdict::Failed,
+            format!(
+                "build regression for {display_package}: {}/{}{} vanished (previous version built there); determination required",
+                strip_newlines(repository),
+                strip_newlines(arch),
+                strip_newlines(flavor)
+            ),
+        );
+    }
+    if cells.is_empty() {
+        return (
+            BuildWaitVerdict::NoAnswer,
+            format!("no build cells for {display_package} in scope"),
+        );
     }
     let parity: Vec<CellParity> = cells
         .iter()
@@ -749,6 +807,96 @@ mod tests {
                 vec![status("foo", leap)],
             ),
         ])
+    }
+
+    #[test]
+    fn previously_green_cell_vanishing_is_a_regression() {
+        // aarch64 built at the previous version and is excluded
+        // in the candidate: parity must not Green on the
+        // remaining x86_64 cell alone.
+        let previous = results(vec![
+            cell(
+                "devel:foo",
+                "openSUSE_Factory",
+                "x86_64",
+                "published",
+                false,
+                vec![status("foo", "succeeded")],
+            ),
+            cell(
+                "devel:foo",
+                "openSUSE_Factory",
+                "aarch64",
+                "published",
+                false,
+                vec![status("foo", "succeeded")],
+            ),
+        ]);
+        let candidate = results(vec![
+            cell(
+                "devel:foo",
+                "openSUSE_Factory",
+                "x86_64",
+                "published",
+                false,
+                vec![status("foo", "succeeded")],
+            ),
+            cell(
+                "devel:foo",
+                "openSUSE_Factory",
+                "aarch64",
+                "published",
+                false,
+                vec![status("foo", "excluded")],
+            ),
+        ]);
+        let (verdict, reason) = judge_build_parity(&candidate, Some(&previous), "foo", None, 1000);
+        assert_eq!(verdict, BuildWaitVerdict::Failed);
+        assert!(reason.contains("vanished"), "{reason}");
+        // Absent entirely reads the same, and so does every cell
+        // vanishing: no judged candidate cell is NoAnswer only
+        // when nothing built before either.
+        let absent = results(vec![cell(
+            "devel:foo",
+            "openSUSE_Factory",
+            "x86_64",
+            "published",
+            false,
+            vec![status("foo", "succeeded")],
+        )]);
+        assert_eq!(
+            judge_build_parity(&absent, Some(&previous), "foo", None, 1000).0,
+            BuildWaitVerdict::Failed
+        );
+        let empty = results(vec![]);
+        assert_eq!(
+            judge_build_parity(&empty, Some(&previous), "foo", None, 1000).0,
+            BuildWaitVerdict::Failed
+        );
+        // A previously-broken cell vanishing is not this
+        // regression: parity moves on pre-existing breakage.
+        let previous_broken = results(vec![
+            cell(
+                "devel:foo",
+                "openSUSE_Factory",
+                "x86_64",
+                "published",
+                false,
+                vec![status("foo", "succeeded")],
+            ),
+            cell(
+                "devel:foo",
+                "openSUSE_Factory",
+                "aarch64",
+                "published",
+                false,
+                vec![status("foo", "failed")],
+            ),
+        ]);
+        assert_eq!(
+            judge_build_parity(&absent, Some(&previous_broken), "foo", None, 1000).0,
+            BuildWaitVerdict::Green
+        );
     }
 
     #[test]
