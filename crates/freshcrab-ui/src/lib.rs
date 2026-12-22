@@ -1280,9 +1280,7 @@ impl UiServer {
         let csrf_token = match auth.issue_login_csrf(SystemTime::now()) {
             Ok(token) => token,
             Err(e) => {
-                freshcrab::api::audit_log(format!(
-                    "freshcrab-ui: cannot issue login CSRF token: {e}"
-                ));
+                freshcrab::api::audit_detail(format!("cannot issue login CSRF token: {e}"));
                 return RawResponse::from_response(&Response::service_unavailable(
                     false,
                     "cannot issue login form",
@@ -1510,8 +1508,8 @@ impl UiServer {
                     match auth.issue_loopback_csrf(SystemTime::now()) {
                         Ok(token) => (token, live_session),
                         Err(e) => {
-                            freshcrab::api::audit_log(format!(
-                                "freshcrab-ui: cannot issue loopback CSRF token: {e}"
+                            freshcrab::api::audit_detail(format!(
+                                "cannot issue loopback CSRF token: {e}"
                             ));
                             return response;
                         }
@@ -2358,13 +2356,14 @@ fn handle_connection(stream: &mut TcpStream, server: &mut UiServer) {
     } else {
         response.with_header("X-Content-Type-Options", "nosniff".to_string())
     };
-    if response.status >= 400 && !freshcrab::api::audit_request_seen() {
-        freshcrab::api::audit_log(format!(
-            "freshcrab-ui: refusal status={} peer={}",
+    freshcrab::api::audit_final_outcome(
+        format!(
+            "freshcrab-ui: outcome status={} peer={}",
             response.status,
             peer.map_or_else(|| "unknown".to_string(), |addr| addr.to_string())
-        ));
-    }
+        ),
+        response.status,
+    );
     let _ = stream.write_all(&response.render(head_only));
     let _ = stream.flush();
     if response.status >= 400 {
@@ -2377,4 +2376,43 @@ fn handle_connection(stream: &mut TcpStream, server: &mut UiServer) {
 /// callers building requests).
 pub fn query_pairs(query: &str) -> Vec<(String, String)> {
     parse_query(query)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn audit_lines_name_the_peer_or_defer_as_detail() {
+        // Grep gate for the audit-slot rule, UI side: a
+        // handler audit line either names the peer itself
+        // or is recorded as deferred detail for the final
+        // peer/status outcome line. A detail-only audit
+        // line consumes the per-request slot and suppresses
+        // that outcome line, losing peer and status.
+        let needles = [
+            ["audit", "log("].join("_"),
+            ["audit", "log", "success("].join("_"),
+            ["audit", "log", "outcome("].join("_"),
+        ];
+        for (name, source) in [
+            ("lib.rs", include_str!("lib.rs")),
+            ("auth.rs", include_str!("auth.rs")),
+        ] {
+            let lines: Vec<&str> = source.lines().collect();
+            for (index, line) in lines.iter().enumerate() {
+                if line.contains("contains(") {
+                    continue;
+                }
+                if needles.iter().any(|needle| line.contains(needle.as_str())) {
+                    let context = lines[index..(index + 9).min(lines.len())].join(" ");
+                    assert!(
+                        context.contains("remote")
+                            || context.contains("peer")
+                            || context.contains("auth_audit_line"),
+                        "{name}:{} audit line names no peer and is not deferred detail: {line}",
+                        index + 1
+                    );
+                }
+            }
+        }
+    }
 }
