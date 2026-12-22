@@ -1371,6 +1371,31 @@ fn newest_candidate<'a>(
     newest
 }
 
+/// Join one collector worker: a spawn failure runs the probe
+/// inline (the caller passes it as `fallback`), and a worker
+/// panic on a garbage answer reads as that collector lost —
+/// the sweep degrades to Partial, the daemon does not die
+/// on one source's parse.
+fn join_probe<'scope>(
+    name: &'static str,
+    worker: Option<std::thread::ScopedJoinHandle<'scope, Probe>>,
+    fallback: impl FnOnce() -> Probe,
+) -> Probe {
+    match worker {
+        None => fallback(),
+        Some(worker) => worker.join().unwrap_or_else(|_| {
+            (
+                name,
+                Err(HttpError::Other(format!(
+                    "invalid {name} response: collector panicked"
+                ))),
+            )
+        }),
+    }
+}
+
+type Probe = (&'static str, Result<VersionOutcome, HttpError>);
+
 // At most three workers plus the caller. Repology is probed on the
 // caller thread through the shared limiter, and the workers join in
 // priority order, never finish order.
@@ -1397,6 +1422,7 @@ fn collect_parallel(
         // A thread limit should cost parallelism, not a lost provider or a panic.
         let anitya = || probe(&AnityaCollector::new(http), package);
         let anitya_worker = std::thread::Builder::new().spawn_scoped(scope, anitya).ok();
+        let registry_name = registry.map(|forge| forge.kind_name()).unwrap_or("");
         let registry = registry.map(|forge| {
             // The closure captures only Copy values (the HTTP client,
             // the forge reference, the registry name), so the spawn
@@ -1434,11 +1460,13 @@ fn collect_parallel(
         };
 
         let primary = probe(repology, package);
-        let anitya = anitya_worker.map_or_else(anitya, |worker| worker.join().unwrap());
-        let registry =
-            registry.map(|(lookup, worker)| worker.map_or_else(lookup, |w| w.join().unwrap()));
-        let pypi = pypi.map(|(lookup, worker)| worker.map_or_else(lookup, |w| w.join().unwrap()));
-        let table = table.map_or_else(lookup, |worker| worker.join().unwrap());
+        let anitya = join_probe("anitya", anitya_worker, anitya);
+        let registry = registry.map(|(lookup, worker)| {
+            let name = registry_name;
+            join_probe(name, worker, lookup)
+        });
+        let pypi = pypi.map(|(lookup, worker)| join_probe("pypi", worker, lookup));
+        let table = join_probe("distrowatch", table, lookup);
         summarize(
             [Some(primary), Some(anitya), registry, pypi, Some(table)]
                 .into_iter()
@@ -2253,6 +2281,54 @@ mod tests {
             .map(|outcome| outcome.name)
             .collect::<Vec<_>>();
         assert_eq!(names, ["repology", "anitya", "pypi", "distrowatch"]);
+    }
+
+    #[test]
+    fn parallel_collector_panic_degrades_to_lost() {
+        // A collector worker panicking on a garbage answer is
+        // a lost source, not a dead daemon: the other
+        // collectors still answer and the outcome reads Lost.
+        struct Panicking;
+        impl HttpClient for Panicking {
+            fn get(&self, url: &str) -> Result<String, HttpError> {
+                if url.contains("release-monitoring.org") {
+                    panic!("garbage answer");
+                }
+                Err(HttpError::Other("down".to_string()))
+            }
+            fn post(&self, _: &str, _: &str, _: Option<(&str, &str)>) -> Result<String, HttpError> {
+                unreachable!()
+            }
+        }
+        let http = Panicking;
+        let repology = RepologyCollector::with_interval(&http, std::time::Duration::ZERO);
+        let sweep = DistrowatchSweep::default();
+        let (candidates, outcomes) = collect_parallel(&http, &repology, "foo", &sweep, None);
+        assert!(candidates.is_empty());
+        let anitya = outcomes
+            .iter()
+            .find(|outcome| outcome.name == "anitya")
+            .expect("anitya outcome");
+        assert!(
+            matches!(anitya.read, crate::collectors::CollectorRead::Lost(_)),
+            "anitya read as {:?}, not Lost",
+            anitya.read
+        );
+    }
+
+    #[test]
+    fn join_probe_panicking_worker_reads_lost() {
+        // The join arm itself, past `probe`'s own catch: a
+        // worker panicking outside the probe still degrades
+        // to that collector lost, under its own name.
+        let (name, result) = std::thread::scope(|scope| {
+            let worker = std::thread::Builder::new()
+                .spawn_scoped(scope, || -> Probe { panic!("outside the probe") })
+                .ok();
+            join_probe("npm", worker, || ("npm", Ok(VersionOutcome::NotFound)))
+        });
+        assert_eq!(name, "npm");
+        assert!(matches!(result, Err(HttpError::Other(_))));
     }
 
     #[test]

@@ -436,13 +436,24 @@ fn parse_versions(html: &str) -> Result<Versions, HttpError> {
 pub(crate) struct DistrowatchSweep(Mutex<Option<Versions>>);
 
 impl DistrowatchSweep {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Versions>> {
+        // A panicking first lookup poisons the mutex while the
+        // collector boundary degrades that package to Lost; the
+        // sweep is reused for the next package, whose is_cached
+        // read sits outside the boundary. Tolerate poison: the
+        // cached page is only ever a fully parsed table or None.
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     pub(crate) fn is_cached(&self) -> bool {
-        self.0.lock().unwrap().is_some()
+        self.lock().is_some()
     }
 
     fn lookup(&self, http: &dyn HttpClient, package: &str) -> Result<Option<Candidate>, HttpError> {
         // Serialize the first fetch; a failed read leaves the next package free to retry.
-        let mut page = self.0.lock().unwrap();
+        let mut page = self.lock();
         let versions = match page.as_ref() {
             Some(versions) => versions,
             None => page.insert(parse_versions(&http.get(DISTROWATCH_URL)?)?),
@@ -518,6 +529,42 @@ mod tests {
             }
         });
         assert_eq!(http.gets(), [DISTROWATCH_URL]);
+    }
+
+    #[test]
+    fn panicking_first_lookup_does_not_poison_the_sweep() {
+        struct PanickingHttp;
+        impl HttpClient for PanickingHttp {
+            fn get(&self, _url: &str) -> Result<String, HttpError> {
+                panic!("garbage answer")
+            }
+            fn post(
+                &self,
+                _url: &str,
+                _body: &str,
+                _auth: Option<(&str, &str)>,
+            ) -> Result<String, HttpError> {
+                panic!("garbage answer")
+            }
+        }
+        let sweep = DistrowatchSweep::default();
+        // Package 1: the panic degrades at the collector
+        // boundary; package 2 must not crash on the poisoned
+        // sweep mutex outside that boundary.
+        let first = crate::collectors::probe(
+            &DistrowatchCollector::for_sweep(&PanickingHttp, &sweep),
+            "foo",
+        );
+        assert!(first.1.is_err());
+        assert!(!sweep.is_cached());
+        let http = crate::http::FakeHttpClient::new().with(
+            DISTROWATCH_URL,
+            "<table><tr><td>foo</td><td>2</td></tr></table>",
+        );
+        let hit = DistrowatchCollector::for_sweep(&http, &sweep)
+            .latest_version("foo")
+            .unwrap();
+        assert_eq!(hit.as_candidate().map(|c| c.version.as_str()), Some("2"));
     }
 
     const FIXTURE: &str = r#"<html><body><table>
