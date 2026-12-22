@@ -6285,9 +6285,6 @@ mod tests {
         }
     }
 
-    /// A canned snapshot covering every queue, every filter axis,
-    /// and every store-read section. Updated-ats are small fixed
-    /// epoch strings, so the default sort is deterministic.
     #[test]
     fn obs_build_absence_is_explicit_null_on_both_read_apis() {
         let snapshot = canned_snapshot();
@@ -6477,6 +6474,9 @@ mod tests {
         assert!(summary.stale);
     }
 
+    /// A canned snapshot covering every queue, every filter axis,
+    /// and every store-read section. Updated-ats are small fixed
+    /// epoch strings, so the default sort is deterministic.
     fn canned_snapshot() -> QueueSnapshot {
         let mut alpha = test_entry("alpha", UpdateKind::Routine);
         alpha.updated_at = "300".to_string();
@@ -6775,7 +6775,7 @@ mod tests {
     }
 
     /// Route one request in tests, with a fresh scan cache: the
-    /// production  takes the cache the server thread owns.
+    /// production route takes the cache the server thread owns.
     fn route_test(request: &HttpRequest, snapshot: &QueueSnapshot, config: &Config) -> Response {
         route_test_with_budget(request, snapshot, &canned_budget(), config)
     }
