@@ -73,6 +73,7 @@ fn dashboard_with_records(
         }),
         cycle: CycleStatus::default(),
         poll: None,
+        coverage: None,
         tool_metrics: freshcrab::api_dto::ToolMetricsDto::default(),
         efficiency_metrics: freshcrab::api_dto::EfficiencyMetricsDto::default(),
     }

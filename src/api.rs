@@ -19,8 +19,11 @@
 //! `/api/scope/preview`, `/api/scope/apply`)
 //! with their peer rules (loopback-or-bearer-token for
 //! priority/decide/review-decide, loopback-caller-only for update-check, worker-control and scope, attested by token plus protocol header across a bridge), `application/json`
-//! requirement, audit lines, and 503 while a cycle holds the
-//! queue lock. Every mutation parse rejects cross-site fetch metadata and any
+//! requirement, audit lines, and coordinated disk writes
+//! while a cycle holds the queue lock: a mutation lands
+//! through the same guarded-save path the CLI operator
+//! actions use, with its binding re-validated per attempt,
+//! instead of refusing for the cycle's whole length. Every mutation parse rejects cross-site fetch metadata and any
 //! `Sec-Fetch-Site` other than `same-origin` and a browser
 //! `Origin` that is not the UI's own: a loopback peer must
 //! name this loopback UI, a non-loopback token mutation must
@@ -112,12 +115,12 @@ use crate::dry_run::DryRun;
 use crate::forward::ForwardVerdict;
 use crate::ident::identity_reference;
 use crate::metrics::Metrics;
-use crate::notify::submission_url;
+use crate::notify::{Notifier, submission_url};
 use crate::observer::{BudgetSnapshot, Observer};
 use crate::queue::{
-    DAY_SECS, HandoffDecision, LastCycleDispatch, Queue, QueueEntry, UpdateKind, day_key,
-    day_of_epoch, day_start, instance_key, now_unix, parse_day, sr_filed_in_range,
-    testing_graduation_fingerprint_for, ts_in_range,
+    CoordinatedError, DAY_SECS, DiskRows, HandoffDecision, LastCycleDispatch, Queue, QueueEntry,
+    UpdateKind, coordinated_disk_action, day_key, day_of_epoch, day_start, instance_key, now_unix,
+    parse_day, sr_filed_in_range, testing_graduation_fingerprint_for, ts_in_range,
 };
 use crate::review_queue::{
     ActionCapRow, HUMAN_DECISIONS, InstanceScan, ReviewQueue, ReviewRecord,
@@ -483,8 +486,17 @@ pub struct CycleStatus {
 pub struct PublishedState {
     pub(crate) snapshot: Option<Arc<QueueSnapshot>>,
     pub(crate) budget: Option<Arc<BudgetTake>>,
+    /// Disk-landed operator mutations the live queue has not
+    /// merged yet, retained across publishes: every snapshot
+    /// rebuild reapplies them, so a stage-boundary progress
+    /// publish or the cycle-end publish cannot erase a
+    /// recorded decision the daemon save has not merged.
+    pub(crate) overlays: Vec<PendingOverlay>,
     pub cycle: CycleStatus,
     pub poll: Option<PollState>,
+    /// The last discovery sweep's coverage health, retained
+    /// across publishes like the poll state.
+    pub coverage: Option<crate::api_dto::CoverageHealthDto>,
     pub tool_metrics: ToolMetricsDto,
     pub efficiency_metrics: EfficiencyMetricsDto,
 }
@@ -498,6 +510,7 @@ pub struct PublishedRead {
     pub budget: Arc<BudgetTake>,
     pub cycle: CycleStatus,
     pub poll: Option<PollState>,
+    pub coverage: Option<crate::api_dto::CoverageHealthDto>,
     pub tool_metrics: ToolMetricsDto,
     pub efficiency_metrics: EfficiencyMetricsDto,
 }
@@ -522,6 +535,10 @@ pub struct ApiState {
     /// shows live reservations.
     pub observer: Arc<Mutex<Observer>>,
     pub config_path: String,
+    /// The queue store path: a mutation that lands while a cycle
+    /// holds the queue lock writes through the coordinated disk
+    /// path at this path instead of refusing.
+    pub queue_path: String,
     /// The daemon's startup dry-run override (CLI flag > env
     /// var), fixed for the run: the decide endpoints resolve the
     /// effective dry-run per request as override-or-config (the
@@ -552,9 +569,18 @@ pub struct ApiState {
 impl ApiState {
     pub fn watch_cycle(self: &Arc<Self>, queue: &mut Queue, reloaded: bool) {
         // Only a successful reload can displace an unpublished failed decision.
+        // A snapshot carrying unmerged disk overlays differs
+        // from the live queue by exactly those overlays; that
+        // difference is recorded operator work, not an
+        // unpublished failure, and progress must keep flowing.
         let current = self.published.load();
         if !current.snapshot.as_ref().is_some_and(|snapshot| {
-            snapshot.entries == queue.entries() && snapshot.reviews == queue.reviews()
+            let mut expected = QueueSnapshot::from_queue_at(queue, snapshot.snapshot_at);
+            let mut overlays = current.overlays.clone();
+            apply_overlays(&mut expected, &mut overlays);
+            snapshot.entries == expected.entries
+                && snapshot.reviews == expected.reviews
+                && snapshot.update_checks == expected.update_checks
         }) {
             if !reloaded {
                 return;
@@ -609,7 +635,13 @@ impl ApiState {
         let poll = poll.map(PollAttempt::into_record);
         self.published.rcu(|current| {
             let mut next = (**current).clone();
-            next.snapshot = Some(Arc::clone(&snapshot));
+            // A disk-landed mutation the queue has not merged
+            // yet survives the publish: reapply its overlay
+            // onto the fresh snapshot instead of erasing the
+            // recorded decision at cycle end.
+            let mut snapshot = snapshot.as_ref().clone();
+            apply_overlays(&mut snapshot, &mut next.overlays);
+            next.snapshot = Some(Arc::new(snapshot));
             next.budget = Some(Arc::clone(&budget));
             // A failed or skipped attempt replaces the latest
             // outcome and keeps the last success with its own
@@ -650,6 +682,21 @@ impl ApiState {
         });
     }
 
+    /// Record one discovery sweep's coverage health: retained
+    /// across publishes (like the poll state) so a partial
+    /// sweep banners until a later sweep replaces it. A cycle
+    /// that ran no sweep leaves the last coverage in place.
+    pub fn record_coverage(&self, coverage: Option<crate::api_dto::CoverageHealthDto>) {
+        let Some(coverage) = coverage else {
+            return;
+        };
+        self.published.rcu(|current| {
+            let mut next = (**current).clone();
+            next.coverage = Some(coverage.clone());
+            Arc::new(next)
+        });
+    }
+
     /// Read the last published dashboard state, if any: a
     /// lock-free load of the latest publication, so a read never
     /// blocks on a publish — or 503s because one is in flight.
@@ -664,6 +711,7 @@ impl ApiState {
             budget,
             cycle: published.cycle.clone(),
             poll: published.poll.clone(),
+            coverage: published.coverage.clone(),
             tool_metrics: published.tool_metrics.clone(),
             efficiency_metrics: published.efficiency_metrics.clone(),
         })
@@ -672,13 +720,17 @@ impl ApiState {
 
 /// Decisions and worker progress advance only the queue. RCU preserves
 /// concurrent cycle markers and pins SR usage to the stored budget day.
+/// Unmerged disk overlays reapply onto the rebuilt snapshot, so
+/// stage-boundary progress never un-records a decision the
+/// daemon save has not merged yet.
 fn refresh_published_snapshot(published: &ArcSwap<PublishedState>, queue: &Queue) {
     let now = now_unix();
     published.rcu(|current| {
         let budget_at = current.budget.as_ref().map_or(now, |budget| budget.at);
-        let snapshot = Arc::new(QueueSnapshot::for_budget(queue, now, budget_at));
+        let mut snapshot = QueueSnapshot::for_budget(queue, now, budget_at);
         let mut next = (**current).clone();
-        next.snapshot = Some(snapshot);
+        apply_overlays(&mut snapshot, &mut next.overlays);
+        next.snapshot = Some(Arc::new(snapshot));
         Arc::new(next)
     });
 }
@@ -894,8 +946,8 @@ pub(crate) fn lock_queue(queue: &Mutex<Queue>) -> MutexGuard<'_, Queue> {
 /// daemon holds the lock for the whole of a cycle, which runs for
 /// minutes, and a decide request must never block on it (see the
 /// module docs). `None` means the daemon holds the lock right
-/// now; the caller answers 503, retry after the cycle, matching
-/// the snapshot discipline (`take_cached`).
+/// now; the caller takes the coordinated disk path instead of
+/// blocking or refusing (see `operator_queue`).
 fn try_lock_queue(queue: &Mutex<Queue>) -> Option<MutexGuard<'_, Queue>> {
     match queue.try_lock() {
         Ok(guard) => Some(guard),
@@ -904,28 +956,789 @@ fn try_lock_queue(queue: &Mutex<Queue>) -> Option<MutexGuard<'_, Queue>> {
     }
 }
 
-/// Lock the shared queue for a mutation, or answer 503: the one
-/// lock-or-refuse rule the mutation handlers read (`handle_decide`,
-/// `handle_review_decide`). A held lock records the refused
-/// target as audit detail for the final outcome line and
-/// answers 503, retry after the cycle — never blocking on a
-/// cycle that runs for minutes (see `try_lock_queue`).
-fn lock_queue_or_503<'a>(
+/// The queue one operator mutation acts on: the daemon's live
+/// queue when no cycle holds it, else a read-only load of the
+/// store the mutation writes through the coordinated disk path.
+/// Either way the mutation lands now — a cycle runs for minutes
+/// and back-to-back cycles would refuse most operator actions —
+/// and the daemon's next save merges a disk-landed change field
+/// by field.
+pub(crate) enum OperatorQueue<'a> {
+    Live(MutexGuard<'a, Queue>),
+    Disk(Box<Queue>),
+}
+
+impl OperatorQueue<'_> {
+    pub(crate) fn is_live(&self) -> bool {
+        matches!(self, OperatorQueue::Live(_))
+    }
+}
+
+impl std::ops::Deref for OperatorQueue<'_> {
+    type Target = Queue;
+    fn deref(&self) -> &Queue {
+        match self {
+            OperatorQueue::Live(queue) => queue,
+            OperatorQueue::Disk(queue) => queue,
+        }
+    }
+}
+
+impl std::ops::DerefMut for OperatorQueue<'_> {
+    fn deref_mut(&mut self) -> &mut Queue {
+        match self {
+            OperatorQueue::Live(queue) => queue,
+            OperatorQueue::Disk(queue) => queue,
+        }
+    }
+}
+
+/// The operator queue for one mutation: live when the lock is
+/// free, a disk load when a cycle holds it. A store that cannot
+/// load is a 500 with the detail on stderr, never in the response.
+pub(crate) fn operator_queue<'a>(
     queue: &'a Mutex<Queue>,
-    target_desc: &str,
-) -> Result<MutexGuard<'a, Queue>, Response> {
-    match try_lock_queue(queue) {
-        Some(guard) => Ok(guard),
-        None => {
+    queue_path: &str,
+    ui_base_url: Option<String>,
+) -> Result<OperatorQueue<'a>, Response> {
+    if let Some(guard) = try_lock_queue(queue) {
+        return Ok(OperatorQueue::Live(guard));
+    }
+    match Queue::open_read(queue_path) {
+        Ok(mut disk) => {
+            // The disk queue's notifier carries the configured
+            // UI base like every other handler's: the caller
+            // passes it explicitly, never a defaulted config.
+            disk.set_notifier(Notifier::from_env_with_ui_base(ui_base_url));
+            Ok(OperatorQueue::Disk(Box::new(disk)))
+        }
+        Err(e) => {
             audit_detail(format!(
-                "{target_desc} refused: queue locked by a cycle, retry after the cycle"
+                "cannot load the queue store for a mutation during a cycle: {}",
+                sanitize_for_log(&e.to_string())
+            ));
+            Err(Response::internal_error(true))
+        }
+    }
+}
+
+/// Run one operator mutation: on the live queue when no cycle
+/// holds it (save in place, roll back on an act or save failure),
+/// else through the coordinated disk path with reload-and-retry.
+/// The act re-validates its binding against the queue it is given
+/// on every attempt and returns its value plus whether it changed
+/// the store. A refused act rolls the live queue back and discards
+/// its pending notifications on either path, so a mutation that
+/// did not land never persists on the daemon's next save or
+/// flushes with a later stage. A landed act flushes only its
+/// own recorded notifications on either path — staged apart
+/// from the daemon's pending set and retry queue on the live
+/// path, a fresh sink on the disk path — so notification
+/// timing does not depend on whether a cycle happened to hold
+/// the lock, and a decide click never drains daemon retries
+/// inline. Returns the value
+/// and, on the disk path, the rows before and after the landing
+/// attempt, so the caller can overlay only the act's own field
+/// changes onto the published snapshot for read-back.
+pub(crate) fn coordinated_mutation<T, F>(
+    queue: &Mutex<Queue>,
+    queue_path: &str,
+    published: &ArcSwap<PublishedState>,
+    config: &Config,
+    dry_run: &DryRun,
+    target_desc: &str,
+    mut act: F,
+) -> Result<(T, Option<(DiskRows, DiskRows)>), Response>
+where
+    F: FnMut(&mut Queue) -> Result<(T, bool), Response>,
+{
+    if let Some(mut locked) = try_lock_queue(queue) {
+        // Stage the act's notifications apart from the daemon's
+        // pending set: a refused or unlanded act discards only
+        // its own events, and a landed act flushes only its
+        // own — never the daemon's pending events or retries.
+        let daemon_notifier = locked.notifier().clone();
+        let staged = daemon_notifier.staging();
+        locked.set_notifier(staged.clone());
+        let rollback = (!dry_run.enabled()).then(|| locked.decision_rollback());
+        let (value, changed) = match act(&mut locked) {
+            Ok(done) => done,
+            Err(response) => {
+                locked.set_notifier(daemon_notifier);
+                staged.discard_pending();
+                if let Some(rollback) = rollback {
+                    rollback(&mut locked);
+                }
+                return Err(response);
+            }
+        };
+        if !changed {
+            locked.set_notifier(daemon_notifier);
+            staged.discard_pending();
+            return Ok((value, None));
+        }
+        if let Err(e) = locked.save(dry_run) {
+            locked.set_notifier(daemon_notifier);
+            staged.discard_pending();
+            if let Some(rollback) = rollback {
+                rollback(&mut locked);
+            }
+            audit_detail(format!(
+                "{target_desc} save failed: {}",
+                sanitize_for_log(&e.to_string())
+            ));
+            return Err(Response::internal_error(true));
+        }
+        staged.flush_recorded(dry_run);
+        locked.set_notifier(daemon_notifier);
+        locked.save_promoted_markers(dry_run);
+        if !dry_run.enabled() {
+            refresh_published_snapshot(published, &locked);
+        }
+        return Ok((value, None));
+    }
+    let notifier = Notifier::from_env_with_ui_base(config.ui_base_url.clone());
+    match coordinated_disk_action(queue_path, dry_run, notifier, act) {
+        Ok((value, before, after)) => Ok((value, Some((before, after)))),
+        Err(CoordinatedError::Act(response)) => Err(response),
+        Err(CoordinatedError::Store(e)) => {
+            audit_detail(format!(
+                "{target_desc} failed during a cycle: {}",
+                sanitize_for_log(&e.to_string())
+            ));
+            Err(Response::internal_error(true))
+        }
+        Err(CoordinatedError::ChangedExhausted) => {
+            audit_detail(format!(
+                "{target_desc} refused: queue kept changing under the coordinated save"
             ));
             Err(Response::service_unavailable(
                 true,
-                "queue locked by a cycle, retry after the cycle",
+                "queue kept changing, retry the action",
             ))
         }
     }
+}
+
+/// One disk-landed operator mutation the live queue has not
+/// merged yet: the rows as the landing attempt found them and
+/// as it left them. Retained in the publication and reapplied
+/// onto every rebuilt snapshot — stage-boundary progress,
+/// cycle-end publish, a live mutation's refresh — until the
+/// queue catches up: a field the queue now carries at the
+/// act's value is merged, a field the daemon moved past the
+/// act's base is superseded (the merge keeps memory there
+/// too), and either way the overlay drops. Only a field still
+/// at the act's base value is unmerged, and only that field
+/// overlays, so read-back never replaces cycle progress with
+/// the stale disk row and never un-records the mutation.
+/// Rebuilds an overlay may read back a row the snapshot
+/// lacks before it drops: a row created on disk during the
+/// cycle reads back while the daemon has not adopted it, but
+/// a row the daemon pruned or superseded must not pin a
+/// phantom beside its replacement forever. The daemon merge
+/// lands within the cycle, so this bound is generous against
+/// stage-boundary and live-refresh rebuilds.
+const OVERLAY_ABSENT_REBUILD_LIMIT: u32 = 16;
+
+#[derive(Clone)]
+pub(crate) enum PendingOverlay {
+    Entry {
+        before: Box<QueueEntry>,
+        after: Box<QueueEntry>,
+        absent_rebuilds: u32,
+    },
+    Record {
+        before: Box<ReviewRecord>,
+        after: Box<ReviewRecord>,
+        absent_rebuilds: u32,
+    },
+    Checks {
+        before: Vec<crate::queue::checks::Check>,
+        after: Vec<crate::queue::checks::Check>,
+        absent_rebuilds: u32,
+    },
+}
+
+impl PendingOverlay {
+    /// Apply the overlay onto one snapshot; true while any
+    /// part of it is still unmerged and must be retained for
+    /// the next rebuild.
+    fn apply(&mut self, snapshot: &mut QueueSnapshot) -> bool {
+        match self {
+            PendingOverlay::Entry {
+                before,
+                after,
+                absent_rebuilds,
+            } => {
+                // A retry overlay drops once the snapshot shows
+                // an in-flight sibling for the work item: the
+                // merge suppresses the retry beside the sibling,
+                // so reading it back would show a duplicate
+                // in-flight row the queue will never carry.
+                let retry_shaped = before.status == "cancelled"
+                    && after.status == "pending"
+                    && after
+                        .cancellation
+                        .as_ref()
+                        .is_some_and(|c| c.phase == crate::queue::CancelPhase::Retried);
+                if retry_shaped
+                    && snapshot.entries.iter().any(|other| {
+                        other.matches_work_item(&after.package, &after.instance)
+                            && !(other.package == after.package
+                                && other.instance == after.instance
+                                && other.created_at == after.created_at)
+                            && (other.status == "pending" || other.status == "in_progress")
+                    })
+                {
+                    return false;
+                }
+                // The slot is the same generation: exact
+                // identity, or the same created_at under a
+                // restamped instance (the wildcard work-item
+                // match), never a replacement row.
+                let slot_at = snapshot
+                    .entries
+                    .iter()
+                    .position(|slot| {
+                        slot.package == after.package
+                            && slot.instance == after.instance
+                            && slot.created_at == after.created_at
+                    })
+                    .or_else(|| {
+                        snapshot.entries.iter().position(|slot| {
+                            slot.matches_work_item(&after.package, &after.instance)
+                                && slot.created_at == after.created_at
+                        })
+                    });
+                let Some(slot_at) = slot_at else {
+                    // A same work-item row with a different
+                    // created_at is the replacement, restamped
+                    // instance included: the binding moved and
+                    // the overlay drops instead of pushing the
+                    // stale row beside it on every rebuild. A
+                    // different non-empty instance is a sibling
+                    // work item and does not drop the read-back.
+                    if snapshot
+                        .entries
+                        .iter()
+                        .any(|row| row.matches_work_item(&after.package, &after.instance))
+                    {
+                        return false;
+                    }
+                    // Genuinely absent: the cycle has not
+                    // adopted the row yet, so the disk row is
+                    // the read-back — bounded, so a pruned row
+                    // cannot pin a phantom forever.
+                    *absent_rebuilds += 1;
+                    if *absent_rebuilds > OVERLAY_ABSENT_REBUILD_LIMIT {
+                        return false;
+                    }
+                    snapshot.entries.push((**after).clone());
+                    return true;
+                };
+                *absent_rebuilds = 0;
+                let slot = &mut snapshot.entries[slot_at];
+                // Binding backstop: the slot's question, run,
+                // or held filing moved past the act's base, so
+                // the act is superseded — its fields never read
+                // back over the newer binding, and the overlay
+                // drops like a merged one.
+                if crate::queue::entry_binding_moved(slot, before) {
+                    return false;
+                }
+                let (merged, mut pending) = overlay_row(slot, before, after);
+                if let Some(mut merged) = merged {
+                    // The serialized diff carries the comparison
+                    // digest, never the display bytes: keep the
+                    // slot's record when the digest still names it.
+                    if merged.comparison_id == slot.comparison_id {
+                        merged.comparison = slot.comparison.clone();
+                    }
+                    *slot = merged;
+                }
+                // The journal unions like the daemon merge: act
+                // events the slot lacks append in disk order,
+                // capped like `push_event`. An appended event
+                // the cap drains is merged away, not pending.
+                if after.events != before.events {
+                    let mut appended = false;
+                    for event in &after.events {
+                        if !slot.events.contains(event) {
+                            slot.events.push(event.clone());
+                            appended = true;
+                        }
+                    }
+                    if slot.events.len() > crate::queue::QUEUE_EVENT_JOURNAL_CAP {
+                        let overflow = slot.events.len() - crate::queue::QUEUE_EVENT_JOURNAL_CAP;
+                        slot.events.drain(..overflow);
+                    }
+                    pending |= appended
+                        && after.events.iter().any(|event| {
+                            !before.events.contains(event) && slot.events.contains(event)
+                        });
+                }
+                pending
+            }
+            PendingOverlay::Record {
+                before,
+                after,
+                absent_rebuilds,
+            } => {
+                let Some(slot) = snapshot.reviews.iter_mut().find(|slot| {
+                    slot.instance == after.instance && slot.reference == after.reference
+                }) else {
+                    // Absent record: read back bounded, like
+                    // the entry half — a pruned record must
+                    // not pin a phantom decided row forever.
+                    *absent_rebuilds += 1;
+                    if *absent_rebuilds > OVERLAY_ABSENT_REBUILD_LIMIT {
+                        return false;
+                    }
+                    snapshot.reviews.push((**after).clone());
+                    return true;
+                };
+                *absent_rebuilds = 0;
+                if crate::queue::record_binding_moved(slot, before) {
+                    return false;
+                }
+                let (merged, pending) = overlay_row(slot, before, after);
+                if let Some(merged) = merged {
+                    *slot = merged;
+                }
+                pending
+            }
+            PendingOverlay::Checks {
+                before,
+                after,
+                absent_rebuilds,
+            } => {
+                use crate::queue::checks::Outcome;
+                let mut pending = false;
+                // A check the act pruned at the cap leaves the
+                // snapshot instead of resurrecting on the next
+                // read — unless the daemon moved its outcome in
+                // memory since, which supersedes the prune like
+                // the merge cap enforcement resolves it.
+                snapshot.update_checks.retain(|slot| {
+                    match before.iter().find(|old| old.id == slot.id) {
+                        Some(old) if !after.iter().any(|check| check.id == slot.id) => {
+                            if slot.label != old.outcome.label() {
+                                true
+                            } else {
+                                pending = true;
+                                false
+                            }
+                        }
+                        _ => true,
+                    }
+                });
+                if after.iter().any(|check| {
+                    !before.iter().any(|old| old.id == check.id)
+                        && !snapshot
+                            .update_checks
+                            .iter()
+                            .any(|slot| slot.id == check.id)
+                }) {
+                    *absent_rebuilds += 1;
+                } else {
+                    *absent_rebuilds = 0;
+                }
+                for check in after {
+                    let dto = crate::api_dto::UpdateCheckDto {
+                        id: check.id,
+                        package: check.package.clone(),
+                        instance: check.instance.clone(),
+                        label: check.outcome.label().to_owned(),
+                    };
+                    match snapshot
+                        .update_checks
+                        .iter_mut()
+                        .find(|slot| slot.id == check.id)
+                    {
+                        Some(slot) => {
+                            // The disk label wins over the base
+                            // label and over a stale pending
+                            // label (a completed outcome the
+                            // snapshot predates); a completed
+                            // daemon label the disk has not
+                            // caught up with stands.
+                            let base_label = before
+                                .iter()
+                                .find(|old| old.id == check.id)
+                                .map(|old| old.outcome.label());
+                            if slot.label != dto.label
+                                && (Some(slot.label.as_str()) == base_label
+                                    || (slot.label == Outcome::Pending.label()
+                                        && check.outcome != Outcome::Pending))
+                            {
+                                *slot = dto;
+                                pending = true;
+                            }
+                        }
+                        None => {
+                            // Only a check the act added is
+                            // unmerged when the snapshot lacks
+                            // it. A check on both sides of the
+                            // act diff missing from the rebuilt
+                            // snapshot was pruned by the daemon
+                            // merge (the cap enforcement removes
+                            // a different expendable check when
+                            // the daemon moved the act-pruned
+                            // one): pushing it back resurrects
+                            // the prune and hides the fresh
+                            // completion, on every rebuild. An
+                            // act-added check the merge pruned
+                            // is the same shape after the merge,
+                            // so the absent read-back is bounded
+                            // like the entry and record halves.
+                            if !before.iter().any(|old| old.id == check.id)
+                                && *absent_rebuilds <= OVERLAY_ABSENT_REBUILD_LIMIT
+                            {
+                                snapshot.update_checks.push(dto);
+                                pending = true;
+                            }
+                        }
+                    }
+                }
+                snapshot.update_checks.sort_by_key(|c| c.id);
+                // No cap enforcement here: the snapshot DTO
+                // carries no completion time, so the overlay
+                // cannot judge expendability, and removing the
+                // first non-pending row hid fresh completions
+                // the merge keeps. The transient union may sit
+                // past the cap until the daemon merge prunes
+                // expendable rows; the overlay only ever
+                // removes rows inside the act diff.
+                pending
+            }
+        }
+    }
+
+    /// Whether two overlays name the same row, so a later act
+    /// coalesces into the retained one instead of stacking:
+    /// the earliest base and the latest landed row bound the
+    /// unmerged diff.
+    fn same_row(&self, other: &PendingOverlay) -> bool {
+        match (self, other) {
+            (PendingOverlay::Entry { after, .. }, PendingOverlay::Entry { after: other, .. }) => {
+                after.package == other.package
+                    && after.instance == other.instance
+                    && after.created_at == other.created_at
+            }
+            (PendingOverlay::Record { after, .. }, PendingOverlay::Record { after: other, .. }) => {
+                after.instance == other.instance && after.reference == other.reference
+            }
+            (PendingOverlay::Checks { .. }, PendingOverlay::Checks { .. }) => true,
+            _ => false,
+        }
+    }
+
+    /// The step from this retained overlay's landed row to a
+    /// later act's landed row: the diff read-back applies
+    /// onto a snapshot already carrying this overlay.
+    fn step_to(&self, later: &PendingOverlay) -> PendingOverlay {
+        match (self, later) {
+            (PendingOverlay::Entry { after, .. }, PendingOverlay::Entry { after: landed, .. }) => {
+                PendingOverlay::Entry {
+                    before: after.clone(),
+                    after: landed.clone(),
+                    absent_rebuilds: 0,
+                }
+            }
+            (
+                PendingOverlay::Record { after, .. },
+                PendingOverlay::Record { after: landed, .. },
+            ) => PendingOverlay::Record {
+                before: after.clone(),
+                after: landed.clone(),
+                absent_rebuilds: 0,
+            },
+            (
+                PendingOverlay::Checks { after, .. },
+                PendingOverlay::Checks { after: landed, .. },
+            ) => PendingOverlay::Checks {
+                before: after.clone(),
+                after: landed.clone(),
+                absent_rebuilds: 0,
+            },
+            _ => unreachable!("step_to only coalesces same-row overlays"),
+        }
+    }
+
+    fn absorb(&mut self, later: PendingOverlay) {
+        // A later act on the same row restarts the absent
+        // bound: the new act's read-back gets its own window.
+        match (self, later) {
+            (
+                PendingOverlay::Entry {
+                    after,
+                    absent_rebuilds,
+                    ..
+                },
+                PendingOverlay::Entry { after: landed, .. },
+            ) => {
+                *after = landed;
+                *absent_rebuilds = 0;
+            }
+            (
+                PendingOverlay::Record {
+                    after,
+                    absent_rebuilds,
+                    ..
+                },
+                PendingOverlay::Record { after: landed, .. },
+            ) => {
+                *after = landed;
+                *absent_rebuilds = 0;
+            }
+            (
+                PendingOverlay::Checks {
+                    after,
+                    absent_rebuilds,
+                    ..
+                },
+                PendingOverlay::Checks { after: landed, .. },
+            ) => {
+                *after = landed;
+                *absent_rebuilds = 0;
+            }
+            _ => unreachable!("absorb only coalesces same-row overlays"),
+        }
+    }
+}
+
+/// Reapply every retained overlay onto a rebuilt snapshot,
+/// dropping the ones the queue has merged or superseded.
+fn apply_overlays(snapshot: &mut QueueSnapshot, overlays: &mut Vec<PendingOverlay>) {
+    overlays.retain_mut(|overlay| overlay.apply(snapshot));
+}
+
+/// Record disk-landed overlays in the publication and apply
+/// them onto the current snapshot for immediate read-back.
+/// Only the landed diff applies here, based on the retained
+/// row when one coalesces: reapplying every retained overlay
+/// onto the already-overlaid snapshot would read as merged
+/// and prune work the queue has not merged. Retention is
+/// unconditional here; the next snapshot rebuild from the
+/// queue is what prunes merged or superseded overlays.
+fn record_overlays(published: &ArcSwap<PublishedState>, landed: Vec<PendingOverlay>) {
+    if landed.is_empty() {
+        return;
+    }
+    published.rcu(|current| {
+        let mut next = (**current).clone();
+        let mut transient = Vec::new();
+        for overlay in &landed {
+            match next
+                .overlays
+                .iter_mut()
+                .find(|retained| retained.same_row(overlay))
+            {
+                Some(retained) => {
+                    transient.push(retained.step_to(overlay));
+                    retained.absorb(overlay.clone());
+                }
+                None => {
+                    transient.push(overlay.clone());
+                    next.overlays.push(overlay.clone());
+                }
+            }
+        }
+        if let Some(snapshot) = &next.snapshot {
+            let mut snapshot = (**snapshot).clone();
+            for overlay in &mut transient {
+                overlay.apply(&mut snapshot);
+            }
+            next.snapshot = Some(Arc::new(snapshot));
+        }
+        Arc::new(next)
+    });
+}
+
+/// Apply one row's act-changed fields onto its snapshot slot,
+/// three-way against the act's base row: a field still at the
+/// base value takes the act's value (unmerged, retained), a
+/// field already at the act's value is merged, and a field
+/// the daemon moved elsewhere is superseded and stands — the
+/// same rule the daemon merge applies against its load-time
+/// snapshot. Returns the merged row when a field moved, and
+/// whether any field is still unmerged.
+fn overlay_row<T>(slot: &T, before: &T, after: &T) -> (Option<T>, bool)
+where
+    T: serde::Serialize + serde::de::DeserializeOwned,
+{
+    let (Ok(slot_v), Ok(before_v), Ok(after_v)) = (
+        serde_json::to_value(slot),
+        serde_json::to_value(before),
+        serde_json::to_value(after),
+    ) else {
+        return (None, false);
+    };
+    let (
+        serde_json::Value::Object(slot_map),
+        serde_json::Value::Object(before_map),
+        serde_json::Value::Object(after_map),
+    ) = (slot_v, before_v, after_v)
+    else {
+        return (None, false);
+    };
+    let mut merged = slot_map.clone();
+    let mut pending = false;
+    let keys: std::collections::BTreeSet<&String> =
+        before_map.keys().chain(after_map.keys()).collect();
+    for key in keys {
+        let (base, landed) = (before_map.get(key), after_map.get(key));
+        if base == landed || slot_map.get(key) != base {
+            continue;
+        }
+        match landed {
+            Some(value) => {
+                merged.insert(key.clone(), value.clone());
+            }
+            None => {
+                merged.remove(key);
+            }
+        }
+        pending = true;
+    }
+    if !pending {
+        return (None, false);
+    }
+    match serde_json::from_value(serde_json::Value::Object(merged)) {
+        Ok(row) => (Some(row), true),
+        Err(_) => (None, false),
+    }
+}
+
+/// The snapshot rows that may be the (package, instance) entry
+/// an operator act names: exact-instance rows when any stand,
+/// else the work-item matches. A cycle refresh restamps an
+/// entry instance ("" -> "default") in memory before the disk
+/// row moves, so an act bound to the empty instance must still
+/// find its row in the published snapshot; a different
+/// non-empty instance is a sibling work item and never
+/// candidates. Callers refuse only when candidates stand and
+/// none of them binds the act, so a multi-instance package is
+/// not refused on a sibling instance's row.
+pub(super) fn snapshot_entry_candidates<'a>(
+    snapshot: &'a QueueSnapshot,
+    package: &str,
+    instance: &str,
+) -> Vec<&'a QueueEntry> {
+    let exact: Vec<&QueueEntry> = snapshot
+        .entries
+        .iter()
+        .filter(|entry| entry.matches_identity(package, instance))
+        .collect();
+    if !exact.is_empty() {
+        return exact;
+    }
+    snapshot
+        .entries
+        .iter()
+        .filter(|entry| entry.matches_work_item(package, instance))
+        .collect()
+}
+
+/// Overlay one disk-landed entry onto the published snapshot, so
+/// the next read shows the mutation instead of the pre-cycle
+/// publication. Only the fields the act changed move, and only
+/// onto the slot still carrying that generation: every other
+/// field and row keeps the daemon's in-memory state. The
+/// overlay retains across snapshot rebuilds until the daemon
+/// save merges it.
+pub(crate) fn overlay_published_entry(
+    published: &ArcSwap<PublishedState>,
+    before: &DiskRows,
+    after: &DiskRows,
+    package: &str,
+    instance: Option<&str>,
+) {
+    let landed: Vec<PendingOverlay> = after
+        .entries
+        .iter()
+        .filter(|entry| {
+            entry.package == package && instance.is_none_or(|instance| entry.instance == instance)
+        })
+        .filter_map(|entry| {
+            before
+                .entries
+                .iter()
+                .find(|old| {
+                    old.package == entry.package
+                        && old.instance == entry.instance
+                        && old.created_at == entry.created_at
+                })
+                .filter(|old| *old != entry)
+                .map(|old| PendingOverlay::Entry {
+                    before: Box::new(old.clone()),
+                    after: Box::new(entry.clone()),
+                    absent_rebuilds: 0,
+                })
+        })
+        .collect();
+    record_overlays(published, landed);
+}
+
+/// The review-record half of `overlay_published_entry`.
+pub(crate) fn overlay_published_record(
+    published: &ArcSwap<PublishedState>,
+    before: &DiskRows,
+    after: &DiskRows,
+    instance: &str,
+    reference: &str,
+) {
+    let (Some(old), Some(landed)) = (
+        before
+            .reviews
+            .iter()
+            .find(|record| record.instance == instance && record.reference == reference),
+        after
+            .reviews
+            .iter()
+            .find(|record| record.instance == instance && record.reference == reference),
+    ) else {
+        return;
+    };
+    if old == landed {
+        return;
+    }
+    record_overlays(
+        published,
+        vec![PendingOverlay::Record {
+            before: Box::new(old.clone()),
+            after: Box::new(landed.clone()),
+            absent_rebuilds: 0,
+        }],
+    );
+}
+
+/// Overlay disk-landed update checks onto the published snapshot
+/// by the act's own diff: a check the act queued is appended, a
+/// check whose outcome moved since the act loaded updates its
+/// label, and a check the act pruned at the cap leaves the
+/// snapshot instead of resurrecting on the next read. Checks the
+/// act did not touch keep the snapshot's copy, and a both-sides
+/// check the rebuilt snapshot lacks was merge-pruned, never
+/// pushed back. The overlay retains across snapshot rebuilds
+/// until the daemon save merges it, so a cooling-down outcome
+/// read back by a Limited answer stays read back; a no-op
+/// before == after overlay still records for that stale-label
+/// read-back and cannot resurrect a prune.
+pub(crate) fn overlay_published_checks(
+    published: &ArcSwap<PublishedState>,
+    before: &[crate::queue::checks::Check],
+    after: &[crate::queue::checks::Check],
+) {
+    record_overlays(
+        published,
+        vec![PendingOverlay::Checks {
+            before: before.to_vec(),
+            after: after.to_vec(),
+            absent_rebuilds: 0,
+        }],
+    );
 }
 
 /// Lock the shared observer, recovering from a poisoned mutex:
@@ -964,6 +1777,7 @@ impl FallbackCache {
             budget,
             cycle: CycleStatus::default(),
             poll: None,
+            coverage: state.published.load().coverage.clone(),
             tool_metrics: tool_metrics(&state.metrics),
             efficiency_metrics: EfficiencyMetricsDto::from(&state.metrics.snapshot()),
         })
@@ -1069,6 +1883,7 @@ pub struct DashboardSnapshot {
     pub budget: Arc<BudgetTake>,
     pub cycle: CycleStatus,
     pub poll: Option<PollState>,
+    pub coverage: Option<crate::api_dto::CoverageHealthDto>,
     pub tool_metrics: ToolMetricsDto,
     pub efficiency_metrics: EfficiencyMetricsDto,
 }
@@ -3596,39 +4411,39 @@ fn parse_decide_body(body: &[u8]) -> Option<DecideBody> {
 /// sequence — the same `HandoffDecision`, the same graduation
 /// branch (`record_graduation_decision_for`, raw-fingerprint
 /// binding only) and handoff branch
-/// (`record_handoff_decision_outcome_for`) on the daemon's
-/// live queue, the
-/// same save after a successful act — no new decision kinds, no
-/// second path. A successful save refreshes the published
-/// snapshot, so the next GET reads the decision back instead of
-/// the pre-decision publication. Auth (§2.7) runs before the
-/// body is parsed: loopback without a presented header, or
-/// the configured bearer token, else 403 + log. After auth, a POST
-/// whose `Content-Type` is not `application/json` is refused
-/// with 415, before the body is parsed. The response names the
-/// outcome the CLI reports — `unparked`,
-/// `testing-review-approved`, `forward-approved`, `recorded`,
-/// `graduated`, `graduation-recorded` (or `would-record` /
-/// `would-graduate` / `would-record-graduation` in dry-run,
-/// where the decision validates but nothing is written) — plus
-/// whether it was recorded and the next-cycle bound. When the
-/// daemon holds the queue lock for a cycle, the decide answers
-/// 503, retry after the cycle, instead of blocking on it. A
-/// direct fingerprint decide for a package with nothing to
-/// decide on is 404; a revision-bound decide whose viewed entry
-/// no longer resolves is 409 `stale decision` (the question
-/// changed since it was viewed, not a missing package). A
-/// decision the
-/// recorders refuse (Hotfix, fingerprint mismatch, already
-/// graduated, not
+/// (`record_handoff_decision_outcome_for`), the same save after
+/// a successful act — no new decision kinds, no second path.
+/// The act runs on the live queue when no cycle holds it, else
+/// through the coordinated disk path with the binding
+/// re-validated on every attempt, so a decide lands during a
+/// cycle instead of refusing for its whole length; the daemon's
+/// next save merges it and the touched entry is overlaid onto
+/// the published snapshot, so the next GET reads the decision
+/// back. Auth (§2.7) runs before the body is parsed: loopback
+/// without a presented header, or the configured bearer token,
+/// else 403 + log. After auth, a POST whose `Content-Type` is
+/// not `application/json` is refused with 415, before the body
+/// is parsed. The response names the outcome the CLI reports —
+/// `unparked`, `testing-review-approved`, `forward-approved`,
+/// `recorded`, `graduated`, `graduation-recorded` (or
+/// `would-record` / `would-graduate` /
+/// `would-record-graduation` in dry-run, where the decision
+/// validates but nothing is written) — plus whether it was
+/// recorded and the next-cycle bound. A direct fingerprint
+/// decide for a package with nothing to decide on is 404; a
+/// revision-bound decide whose viewed entry no longer resolves
+/// is 409 `stale decision` (the question changed since it was
+/// viewed, not a missing package). A decision the recorders
+/// refuse (Hotfix, fingerprint mismatch, already graduated, not
 /// eligible) is 400 with the reason on stderr, never in the
 /// response. Each decision is logged to stderr (package,
-/// decision, outcome, remote address). A
-/// store failure is a 500 with the detail on stderr, never in
-/// the response.
+/// decision, outcome, remote address). A store failure is a 500
+/// with the detail on stderr, never in the response.
+#[allow(clippy::too_many_arguments)]
 fn handle_decide(
     request: &HttpRequest,
     queue: &Mutex<Queue>,
+    queue_path: &str,
     published: &ArcSwap<PublishedState>,
     config: &Config,
     dry_run_override: Option<bool>,
@@ -3671,154 +4486,194 @@ fn handle_decide(
     // dry-run decision validates and reports would-do like the
     // CLI instead of writing.
     let dry_run = DryRun::new(effective_dry_run(dry_run_override, config.dry_run));
-    // The decide must never block on a cycle: the daemon holds
-    // the lock for the whole of a cycle, which runs for minutes,
-    // and `serve` is a sequential accept loop — a blocking wait
-    // here would stall the entire dashboard and hang the client.
-    // A held lock is 503, retry after the cycle, matching the
-    // snapshot discipline.
-    let mut locked =
-        match lock_queue_or_503(queue, &format!("decide for {}", sanitize_for_log(&package))) {
-            Ok(locked) => locked,
-            Err(response) => return response,
-        };
-    // A revision-bound decide resolves against the current
-    // handoff under the lock: the revision must bind the exact
-    // escalation the reviewer saw, so a stale page (the entry
-    // gone, no longer escalated, or re-escalated with a new
-    // unknown) is a 409 stale decision, never a decision
-    // recorded against a question nobody read. The raw
-    // fingerprint stays daemon-side from here on.
-    let (fingerprint, decision_revision) = match binding {
-        DecideBinding::Fingerprint(fingerprint) => (fingerprint, None),
-        DecideBinding::DecisionRevision(revision) => {
-            // The binding names one viewed entry: same package
-            // and instance, currently escalated, and decidable
-            // (Hotfix entries take no decision). Anything else
-            // is a stale or foreign page, never another
-            // instance's question.
-            let instance = instance.as_deref().unwrap_or_default();
-            let resolved = locked.entries().iter().find_map(|entry| {
-                (entry.package == package
-                    && entry.instance == instance
-                    && entry.status == "escalated"
-                    && entry.kind != UpdateKind::Hotfix
-                    && decision_binding_matches(&revision, entry))
-                .then_some(entry.handoff.as_ref())
-                .flatten()
-                .map(|handoff| handoff.fingerprint.clone())
-            });
-            match resolved {
-                Some(fingerprint) => (fingerprint, Some(revision)),
-                None => return Response::stale_decision(true),
-            }
-        }
-    };
-    let record = HandoffDecision::new(
-        &fingerprint,
-        &decision,
-        &decided_by,
-        review_event_id,
-        snapshot_hash,
-    );
-    // Nothing to decide on: no entry for the named
-    // (package, instance) and no held forward answering the
-    // fingerprint — 404, like the item lookup, instead of the
-    // recorder's no-entry 400. A Hotfix entry still counts as
-    // present here so it reaches the recorder's 400, not 404.
-    let decidable = locked.entries().iter().any(|entry| {
-        entry.package == package
-            && instance
-                .as_deref()
-                .is_none_or(|instance| entry.instance == instance)
-    }) || locked.reviews().iter().any(|record| {
-        record.matches_instance_selector(instance.as_deref())
-            && record.answers_forward_decision(&package, &fingerprint)
-    });
-    if !decidable {
-        return Response::not_found(true);
-    }
-    let rollback = (!dry_run.enabled()).then(|| locked.decision_rollback());
-    // The CLI decide sequence, verbatim: a graduation
-    // fingerprint takes the graduation branch, anything else
-    // the handoff branch — including the forward fallback
-    // inside the recorder, whose outcome names the target.
-    let revision_bound = decision_revision.is_some();
-    let outcome = if !revision_bound && fingerprint == testing_graduation_fingerprint_for(&package)
+    let revision_bound = matches!(binding, DecideBinding::DecisionRevision(_));
+    // The published snapshot is the viewed state the revision
+    // was minted for. When it already shows a replaced question
+    // (the cycle re-escalated in memory and published), the
+    // viewed revision refuses here instead of validating
+    // against the older disk row and landing a decision the
+    // merge would have to suppress. A snapshot without the
+    // entry says nothing; the act's own validation decides.
+    if let DecideBinding::DecisionRevision(revision) = &binding
+        && let Some(snapshot) = published.load().snapshot.clone()
+        && let Some(instance) = instance.as_deref()
     {
-        match locked.record_graduation_decision_for(
-            &package,
-            instance.as_deref(),
-            record,
-            config.testing_graduate_after,
-            &dry_run,
-        ) {
-            Ok(graduated) => {
-                if dry_run.enabled() {
-                    if decision.trim().eq_ignore_ascii_case("approve") {
-                        "would-graduate"
-                    } else {
-                        "would-record-graduation"
-                    }
-                } else if graduated {
-                    "graduated"
-                } else {
-                    "graduation-recorded"
-                }
-            }
-            Err(e) => {
-                audit_detail(format!(
-                    "decide failed for {}: {}",
-                    sanitize_for_log(&package),
-                    sanitize_for_log(&e.to_string())
-                ));
-                return Response::bad_request(true);
-            }
+        // Exact-instance rows first, then the work-item match:
+        // a restamped row is still this entry, and the viewed
+        // revision refuses when no candidate binds it.
+        let candidates = snapshot_entry_candidates(&snapshot, &package, instance);
+        if !candidates.is_empty()
+            && !candidates.iter().any(|entry| {
+                entry.status == "escalated"
+                    && entry.kind != UpdateKind::Hotfix
+                    && decision_binding_matches(revision, entry)
+            })
+        {
+            return Response::stale_decision(true);
         }
-    } else {
-        match locked.record_handoff_decision_outcome_for(
-            &package,
-            instance.as_deref(),
-            record,
-            &dry_run,
-        ) {
-            Ok(outcome) => {
-                if dry_run.enabled() {
-                    "would-record"
-                } else {
-                    outcome.label()
-                }
-            }
-            Err(e) => {
-                audit_detail(format!(
-                    "decide failed for {}: {}",
-                    sanitize_for_log(&package),
-                    sanitize_for_log(&e.to_string())
-                ));
-                return Response::bad_request(true);
-            }
-        }
-    };
-    // The CLI saves after a successful decide unconditionally;
-    // in dry-run the save is a no-op, so the would-do writes
-    // nothing.
-    if let Err(e) = locked.save(&dry_run) {
-        if let Some(rollback) = rollback {
-            rollback(&mut locked);
-        }
-        audit_detail(format!(
-            "decide save failed for {}: {}",
-            sanitize_for_log(&package),
-            sanitize_for_log(&e.to_string())
-        ));
-        return Response::internal_error(true);
     }
-    // The save landed: refresh the published snapshot so the
-    // next GET reads the decision back instead of the
-    // pre-decision publication. In dry-run nothing was recorded
-    // (the save is a no-op), so the publication already matches.
-    if !dry_run.enabled() {
-        refresh_published_snapshot(published, &locked);
+    let target_desc = format!("decide for {}", sanitize_for_log(&package));
+    let act_package = package.clone();
+    let act_instance = instance.clone();
+    let act_decision = decision.clone();
+    let act_decided_by = decided_by.clone();
+    let act_review_event_id = review_event_id.clone();
+    let act_snapshot_hash = snapshot_hash.clone();
+    let testing_graduate_after = config.testing_graduate_after;
+    let result = coordinated_mutation(
+        queue,
+        queue_path,
+        published,
+        config,
+        &dry_run,
+        &target_desc,
+        |locked| {
+            // A revision-bound decide resolves against the current
+            // handoff on the queue this attempt holds: the revision
+            // must bind the exact escalation the reviewer saw, so a
+            // stale page (the entry gone, no longer escalated, or
+            // re-escalated with a new unknown) is a 409 stale
+            // decision, never a decision recorded against a
+            // question nobody read. The raw fingerprint stays
+            // daemon-side from here on.
+            let (fingerprint, decision_revision) = match &binding {
+                DecideBinding::Fingerprint(fingerprint) => (fingerprint.clone(), None),
+                DecideBinding::DecisionRevision(revision) => {
+                    let instance = act_instance.as_deref().unwrap_or_default();
+                    let resolved = locked.entries().iter().find_map(|entry| {
+                        (entry.package == act_package
+                            && entry.instance == instance
+                            && entry.status == "escalated"
+                            && entry.kind != UpdateKind::Hotfix
+                            && decision_binding_matches(revision, entry))
+                        .then_some(entry.handoff.as_ref())
+                        .flatten()
+                        .map(|handoff| handoff.fingerprint.clone())
+                    });
+                    match resolved {
+                        Some(fingerprint) => (fingerprint, Some(revision.clone())),
+                        None => return Err(Response::stale_decision(true)),
+                    }
+                }
+            };
+            let record = HandoffDecision::new(
+                &fingerprint,
+                &act_decision,
+                &act_decided_by,
+                act_review_event_id.clone(),
+                act_snapshot_hash.clone(),
+            );
+            // Nothing to decide on: no entry for the named
+            // (package, instance) and no held forward answering the
+            // fingerprint — 404, like the item lookup, instead of
+            // the recorder's no-entry 400. A Hotfix entry still
+            // counts as present here so it reaches the recorder's
+            // 400, not 404.
+            let decidable = locked.entries().iter().any(|entry| {
+                entry.package == act_package
+                    && act_instance
+                        .as_deref()
+                        .is_none_or(|instance| entry.instance == instance)
+            }) || locked.reviews().iter().any(|record| {
+                record.matches_instance_selector(act_instance.as_deref())
+                    && record.answers_forward_decision(&act_package, &fingerprint)
+            });
+            if !decidable {
+                return Err(Response::not_found(true));
+            }
+            // The CLI decide sequence, verbatim: a graduation
+            // fingerprint takes the graduation branch, anything
+            // else the handoff branch — including the forward
+            // fallback inside the recorder, whose outcome names
+            // the target.
+            let outcome = if decision_revision.is_none()
+                && fingerprint == testing_graduation_fingerprint_for(&act_package)
+            {
+                match locked.record_graduation_decision_for(
+                    &act_package,
+                    act_instance.as_deref(),
+                    record,
+                    testing_graduate_after,
+                    &dry_run,
+                ) {
+                    Ok(graduated) => {
+                        if dry_run.enabled() {
+                            if act_decision.trim().eq_ignore_ascii_case("approve") {
+                                "would-graduate"
+                            } else {
+                                "would-record-graduation"
+                            }
+                        } else if graduated {
+                            "graduated"
+                        } else {
+                            "graduation-recorded"
+                        }
+                    }
+                    Err(e) => {
+                        audit_detail(format!(
+                            "decide failed for {}: {}",
+                            sanitize_for_log(&act_package),
+                            sanitize_for_log(&e.to_string())
+                        ));
+                        return Err(Response::bad_request(true));
+                    }
+                }
+            } else {
+                match locked.record_handoff_decision_outcome_for(
+                    &act_package,
+                    act_instance.as_deref(),
+                    record,
+                    &dry_run,
+                ) {
+                    Ok(outcome) => {
+                        if dry_run.enabled() {
+                            "would-record"
+                        } else {
+                            outcome.label()
+                        }
+                    }
+                    Err(e) => {
+                        audit_detail(format!(
+                            "decide failed for {}: {}",
+                            sanitize_for_log(&act_package),
+                            sanitize_for_log(&e.to_string())
+                        ));
+                        return Err(Response::bad_request(true));
+                    }
+                }
+            };
+            Ok((
+                (outcome.to_string(), fingerprint, decision_revision),
+                !dry_run.enabled(),
+            ))
+        },
+    );
+    let ((outcome, fingerprint, decision_revision), disk) = match result {
+        Ok(done) => done,
+        Err(response) => return response,
+    };
+    // The save landed: refresh the published snapshot so the next
+    // GET reads the decision back instead of the pre-decision
+    // publication. In dry-run nothing was recorded, so the
+    // publication already matches.
+    if !dry_run.enabled()
+        && let Some((before, after)) = &disk
+    {
+        overlay_published_entry(published, before, after, &package, instance.as_deref());
+        // A forward-approved decide lands on a review
+        // record, not an entry: overlay that record too.
+        for record in after.reviews.iter().filter(|record| {
+            record.matches_instance_selector(instance.as_deref())
+                && record.answers_forward_decision(&package, &fingerprint)
+        }) {
+            overlay_published_record(
+                published,
+                before,
+                after,
+                &record.instance.clone(),
+                &record.reference.clone(),
+            );
+        }
     }
     let recorded = !dry_run.enabled();
     audit_log_success(format!(
@@ -3845,7 +4700,7 @@ fn handle_decide(
         decision_revision,
         decision,
         decided_by,
-        outcome: outcome.to_string(),
+        outcome,
         recorded,
         dry_run: dry_run.enabled(),
         next_cycle_within_secs: config.planner.poll_interval_seconds,
@@ -3883,27 +4738,28 @@ fn parse_review_decide_body(body: &[u8]) -> Option<(String, String, String, Opti
 
 /// The decisions interface (§2.11) for review records: `POST
 /// /api/review-decide {instance, reference, decision,
-/// decision_revision?}` records
-/// a human decision through the exact `--review-decide`
-/// sequence — the same `ReviewQueue::record_human_decision` the
-/// CLI uses, the same save after a successful record, and the
-/// published snapshot refreshed after the save, so the next GET
-/// reads the decision back. The decision must be one of
-/// `approved` / `declined` /
-/// `dismissed` (the recorder's vocabulary); anything else is a
-/// 400, and a record that does not exist is a 404, like the
-/// CLI's "no review record" exit. When the daemon holds the
-/// queue lock for a cycle, the handler answers 503, retry after
-/// the cycle, instead of blocking on it. Auth (§2.7), content
-/// type, and the audit line follow the decide endpoint.
+/// decision_revision?}` records a human decision through the
+/// exact `--review-decide` sequence — the same
+/// `ReviewQueue::record_human_decision` the CLI uses, the same
+/// save after a successful record, and the published snapshot
+/// refreshed after the save, so the next GET reads the decision
+/// back. During a cycle the act lands through the coordinated
+/// disk path with the binding re-validated per attempt, like
+/// `handle_decide`. The decision must be one of `approved` /
+/// `declined` / `dismissed` (the recorder's vocabulary);
+/// anything else is a 400, and a record that does not exist is
+/// a 404, like the CLI's "no review record" exit. Auth (§2.7),
+/// content type, and the audit line follow the decide endpoint.
 /// `record_human_decision` has no dry-run gate — it mutates
-/// unconditionally, and the CLI is safe only because the process
-/// exits — so in dry-run this handler validates without calling
-/// it: the daemon's in-memory queue lives on, and a would-do
-/// must not move it.
+/// unconditionally, and the CLI is safe only because the
+/// process exits — so in dry-run this handler validates without
+/// calling it: the daemon's in-memory queue lives on, and a
+/// would-do must not move it.
+#[allow(clippy::too_many_arguments)]
 fn handle_review_decide(
     request: &HttpRequest,
     queue: &Mutex<Queue>,
+    queue_path: &str,
     published: &ArcSwap<PublishedState>,
     config: &Config,
     dry_run_override: Option<bool>,
@@ -3935,120 +4791,124 @@ fn handle_review_decide(
         return Response::bad_request(true);
     };
     let dry_run = DryRun::new(effective_dry_run(dry_run_override, config.dry_run));
-    // Never block on a cycle (see `handle_decide`): a held lock
-    // is 503, retry after the cycle.
-    let mut locked = match lock_queue_or_503(
+    // The record half of the decide snapshot check: a viewed
+    // revision the published snapshot already replaced refuses
+    // here instead of validating against the older disk row.
+    if let Some(revision) = &binding_revision
+        && let Some(snapshot) = published.load().snapshot.clone()
+        && let Some(record) = snapshot
+            .reviews
+            .iter()
+            .find(|record| record.instance == instance && record.reference == reference)
+        && !review_decision_binding_matches(revision, record)
+    {
+        return Response::stale_decision(true);
+    }
+    let target_desc = format!(
+        "review-decide for {} on {}",
+        sanitize_for_log(&reference),
+        sanitize_for_log(&instance)
+    );
+    let act_instance = instance.clone();
+    let act_reference = reference.clone();
+    let act_decision = decision.clone();
+    let result = coordinated_mutation(
         queue,
-        &format!(
-            "review-decide for {} on {}",
-            sanitize_for_log(&reference),
-            sanitize_for_log(&instance)
-        ),
-    ) {
-        Ok(locked) => locked,
+        queue_path,
+        published,
+        config,
+        &dry_run,
+        &target_desc,
+        |locked| {
+            // A revision-bound review decide resolves against the
+            // current record on the queue this attempt holds, like
+            // the updater form: the revision must bind the exact
+            // escalation the reviewer saw, so a stale page (record
+            // gone, no longer escalated, or re-escalated with a
+            // changed reason) is a 409 stale decision, never a
+            // terminal decision on a new question.
+            if let Some(revision) = &binding_revision {
+                let binds = locked
+                    .find_review(&act_instance, &act_reference)
+                    .is_some_and(|record| review_decision_binding_matches(revision, record));
+                if !binds {
+                    return Err(Response::stale_decision(true));
+                }
+            }
+            if dry_run.enabled() {
+                // Validate without mutating (see the doc comment):
+                // the decision vocabulary is the recorder's, and
+                // the record must exist — a would-do for a missing
+                // record errors like the live path.
+                if !HUMAN_DECISIONS.contains(&act_decision.as_str()) {
+                    audit_detail(format!(
+                        "review-decide failed for {} on {}: invalid human decision {} (expected one of {})",
+                        sanitize_for_log(&act_reference),
+                        sanitize_for_log(&act_instance),
+                        sanitize_for_log(&act_decision),
+                        HUMAN_DECISIONS.join(", ")
+                    ));
+                    return Err(Response::bad_request(true));
+                }
+                let exists = ReviewQueue::new(locked)
+                    .find(&act_instance, &act_reference)
+                    .is_some();
+                if !exists {
+                    return Err(Response::not_found(true));
+                }
+                return Ok((false, false));
+            }
+            let mut records = ReviewQueue::new(locked);
+            match records.record_human_decision(&act_instance, &act_reference, &act_decision) {
+                Ok(true) => {
+                    records.write_back();
+                    Ok((true, true))
+                }
+                Ok(false) => Err(Response::not_found(true)),
+                Err(e) => {
+                    audit_detail(format!(
+                        "review-decide failed for {} on {}: {}",
+                        sanitize_for_log(&act_reference),
+                        sanitize_for_log(&act_instance),
+                        sanitize_for_log(&e.to_string())
+                    ));
+                    Err(Response::bad_request(true))
+                }
+            }
+        },
+    );
+    let (recorded, disk) = match result {
+        Ok(done) => done,
         Err(response) => return response,
     };
-    // A revision-bound review decide resolves against the current
-    // record under the lock, like the updater form: the revision
-    // must bind the exact escalation the reviewer saw, so a
-    // stale page (record gone, no longer escalated, or
-    // re-escalated with a changed reason) is a 409 stale
-    // decision, never a terminal decision on a new question.
-    if let Some(revision) = &binding_revision {
-        let binds = locked
-            .find_review(&instance, &reference)
-            .is_some_and(|record| review_decision_binding_matches(revision, record));
-        if !binds {
-            return Response::stale_decision(true);
-        }
+    if recorded && let Some((before, after)) = &disk {
+        overlay_published_record(published, before, after, &instance, &reference);
     }
-    if dry_run.enabled() {
-        // Validate without mutating (see the doc comment): the
-        // decision vocabulary is the recorder's, and the record
-        // must exist — a would-do for a missing record errors
-        // like the live path.
-        if !HUMAN_DECISIONS.contains(&decision.as_str()) {
-            audit_detail(format!(
-                "review-decide failed for {} on {}: invalid human decision {} (expected one of {})",
-                sanitize_for_log(&reference),
-                sanitize_for_log(&instance),
-                sanitize_for_log(&decision),
-                HUMAN_DECISIONS.join(", ")
-            ));
-            return Response::bad_request(true);
-        }
-        let exists = ReviewQueue::new(&mut locked)
-            .find(&instance, &reference)
-            .is_some();
-        if !exists {
-            return Response::not_found(true);
-        }
-        audit_log_success(format!(
-            "freshcrab-api: review-decide {} on {}: {} (would-record, dry-run: not recorded) from {remote_str} via {}",
-            sanitize_for_log(&reference),
-            sanitize_for_log(&instance),
-            sanitize_for_log(&decision),
-            auth.label()
-        ));
-        return Response::json(&ReviewDecideResponse {
-            instance,
-            reference,
-            decision,
-            outcome: "would-record".to_string(),
-            recorded: false,
-            dry_run: true,
-            next_cycle_within_secs: config.planner.poll_interval_seconds,
-        });
-    }
-    let rollback = locked.decision_rollback();
-    let mut records = ReviewQueue::new(&mut locked);
-    match records.record_human_decision(&instance, &reference, &decision) {
-        Ok(true) => {
-            // The save landed (this arm is live-only: dry-run
-            // returns earlier): refresh the published snapshot
-            // so the next GET reads the decision back instead of
-            // the pre-decision publication.
-            let saved = records.save(&dry_run);
-            drop(records);
-            if let Err(e) = saved {
-                rollback(&mut locked);
-                audit_detail(format!(
-                    "review-decide save failed for {} on {}: {}",
-                    sanitize_for_log(&reference),
-                    sanitize_for_log(&instance),
-                    sanitize_for_log(&e.to_string())
-                ));
-                return Response::internal_error(true);
-            }
-            refresh_published_snapshot(published, &locked);
-            audit_log_success(format!(
-                "freshcrab-api: review-decide {} on {}: {} (recorded) from {remote_str} via {}",
-                sanitize_for_log(&reference),
-                sanitize_for_log(&instance),
-                sanitize_for_log(&decision),
-                auth.label()
-            ));
-            Response::json(&ReviewDecideResponse {
-                instance,
-                reference,
-                decision,
-                outcome: "recorded".to_string(),
-                recorded: true,
-                dry_run: false,
-                next_cycle_within_secs: config.planner.poll_interval_seconds,
-            })
-        }
-        Ok(false) => Response::not_found(true),
-        Err(e) => {
-            audit_detail(format!(
-                "review-decide failed for {} on {}: {}",
-                sanitize_for_log(&reference),
-                sanitize_for_log(&instance),
-                sanitize_for_log(&e.to_string())
-            ));
-            Response::bad_request(true)
-        }
-    }
+    audit_log_success(format!(
+        "freshcrab-api: review-decide {} on {}: {} ({}) from {remote_str} via {}",
+        sanitize_for_log(&reference),
+        sanitize_for_log(&instance),
+        sanitize_for_log(&decision),
+        if recorded {
+            "recorded"
+        } else {
+            "would-record, dry-run: not recorded"
+        },
+        auth.label()
+    ));
+    Response::json(&ReviewDecideResponse {
+        instance,
+        reference,
+        decision,
+        outcome: if recorded {
+            "recorded".to_string()
+        } else {
+            "would-record".to_string()
+        },
+        recorded,
+        dry_run: dry_run.enabled(),
+        next_cycle_within_secs: config.planner.poll_interval_seconds,
+    })
 }
 
 /// One item on the item page: an updater entry or a review
@@ -5704,6 +6564,8 @@ fn handle_connection(
                 &request,
                 &state.config_path,
                 &state.queue,
+                &state.queue_path,
+                &state.published,
                 remote,
                 &mut replaced,
                 scope_protocol,
@@ -5848,6 +6710,7 @@ fn route_connection(
             budget: published.budget,
             cycle: published.cycle,
             poll: published.poll,
+            coverage: published.coverage,
             tool_metrics: published.tool_metrics,
             efficiency_metrics: published.efficiency_metrics,
         },
@@ -5867,6 +6730,7 @@ fn route_connection(
         scan_cache,
         &state.config_path,
         &state.queue,
+        &state.queue_path,
         &state.published,
         state.dry_run_override,
         state.testing_override,
@@ -5949,6 +6813,7 @@ fn entry_view(
     config: &Config,
     enabled: bool,
     queue: &Mutex<Queue>,
+    snapshot: &QueueSnapshot,
 ) -> EntryViewDto {
     let view = ocr::View::new(entry);
     let comparison = comparison_view_dto(entry);
@@ -5972,7 +6837,7 @@ fn entry_view(
         });
     EntryViewDto {
         worker_control: enabled
-            .then(|| run_controls::control(entry, config, queue))
+            .then(|| run_controls::control(entry, config, queue, snapshot))
             .flatten(),
         package: entry.package.clone(),
         instance: entry.instance.clone(),
@@ -6015,7 +6880,7 @@ fn handle_entry_view(
         .find(|entry| {
             entry.package == package && entry.instance == instance && entry.created_at == created_at
         })
-        .map(|entry| entry_view(entry, config, enabled, queue));
+        .map(|entry| entry_view(entry, config, enabled, queue, snapshot));
     Response::json(&view)
 }
 
@@ -6101,6 +6966,7 @@ pub fn state_dto(
         tool_metrics: dashboard.tool_metrics.clone(),
         efficiency_metrics: dashboard.efficiency_metrics.clone(),
         mutation_token_configured,
+        coverage: dashboard.coverage.clone(),
     }
 }
 
@@ -6117,6 +6983,7 @@ pub fn route_api(
     scan_cache: &mut ScanCache,
     config_path: &str,
     queue: &Mutex<Queue>,
+    queue_path: &str,
     published: &ArcSwap<PublishedState>,
     dry_run_override: Option<bool>,
     testing_override: Option<bool>,
@@ -6127,7 +6994,10 @@ pub fn route_api(
         return update_check::handle(
             request,
             queue,
+            queue_path,
             published,
+            dashboard,
+            config_path,
             config,
             config_error,
             dry_run_override,
@@ -6143,6 +7013,7 @@ pub fn route_api(
             request,
             action,
             queue,
+            queue_path,
             published,
             controls_enabled,
             config,
@@ -6177,6 +7048,7 @@ pub fn route_api(
         return handle_decide(
             request,
             queue,
+            queue_path,
             published,
             config,
             dry_run_override,
@@ -6191,6 +7063,7 @@ pub fn route_api(
         return handle_review_decide(
             request,
             queue,
+            queue_path,
             published,
             config,
             dry_run_override,
@@ -6320,6 +7193,7 @@ mod tests {
         scan_cache: &mut ScanCache,
         config_path: &str,
         queue: &Mutex<Queue>,
+        queue_path: &str,
         published: &ArcSwap<PublishedState>,
         dry_run_override: Option<bool>,
         remote: Option<SocketAddr>,
@@ -6333,6 +7207,7 @@ mod tests {
             scan_cache,
             config_path,
             queue,
+            queue_path,
             published,
             dry_run_override,
             None,
@@ -6800,6 +7675,7 @@ mod tests {
             &mut ScanCache::default(),
             config_path,
             queue,
+            "",
             &published,
             None,
             remote,
@@ -7439,6 +8315,7 @@ mod tests {
                 &mut ScanCache::default(),
                 "config.yaml",
                 &queue,
+                path.to_str().unwrap(),
                 &published,
                 None,
                 None,
@@ -7469,6 +8346,7 @@ mod tests {
             observer: Arc::clone(&observer),
             published: ArcSwap::from_pointee(PublishedState::default()),
             config_path: "config.yaml".to_string(),
+            queue_path: path.to_str().unwrap().to_string(),
             dry_run_override: None,
             testing_override: None,
             mode_boundary: SharedModeBoundary::default(),
@@ -7635,6 +8513,7 @@ mod tests {
             &mut ScanCache::default(),
             "config.yaml",
             &queue,
+            path.to_str().unwrap(),
             &published,
             None,
             None,
@@ -7674,6 +8553,7 @@ mod tests {
             budget: Arc::new(budget.clone()),
             cycle: CycleStatus::default(),
             poll: None,
+            coverage: None,
             tool_metrics: ToolMetricsDto::default(),
             efficiency_metrics: EfficiencyMetricsDto::default(),
         }
@@ -8260,7 +9140,7 @@ mod tests {
         let stderr = String::from_utf8_lossy(&output.stderr);
         for (path, status, detail) in [
             ("/api/priority", ": 500;", "priority update failed"),
-            ("/api/decide", ": 500;", "decide save failed"),
+            ("/api/decide", ": 500;", "decide for esc-pkg save failed"),
             ("/api/review-decide", ": 400;", "review-decide failed"),
         ] {
             let lines: Vec<_> = stderr.lines().filter(|l| l.contains(detail)).collect();
@@ -9433,6 +10313,31 @@ mod tests {
         dry_run_override: Option<bool>,
         remote: Option<SocketAddr>,
     ) -> Response {
+        let queue_path = queue
+            .try_lock()
+            .map(|locked| locked.path().to_string())
+            .unwrap_or_default();
+        route_decide_test_on_path(
+            request,
+            queue,
+            &queue_path,
+            config,
+            dry_run_override,
+            remote,
+        )
+    }
+
+    /// [`route_decide_test`] with the queue path named, for the
+    /// held-lock tests where the path cannot be read off the
+    /// locked queue.
+    fn route_decide_test_on_path(
+        request: &HttpRequest,
+        queue: &Mutex<Queue>,
+        queue_path: &str,
+        config: &Config,
+        dry_run_override: Option<bool>,
+        remote: Option<SocketAddr>,
+    ) -> Response {
         let snapshot = canned_snapshot();
         let dashboard = dashboard_for(&snapshot, &canned_budget());
         let panel = BudgetPanel::from_snapshots(&dashboard, config, None);
@@ -9445,6 +10350,7 @@ mod tests {
             &mut ScanCache::default(),
             "config.yaml",
             queue,
+            queue_path,
             &published,
             dry_run_override,
             remote,
@@ -9533,12 +10439,12 @@ mod tests {
             q.save(&dry).unwrap();
             let entry = q.find("active").unwrap();
             assert!(
-                entry_view(entry, &config, true, &queue)
+                entry_view(entry, &config, true, &queue, &canned_snapshot())
                     .worker_control
                     .is_some()
             );
             assert!(
-                entry_view(entry, &config, false, &queue)
+                entry_view(entry, &config, false, &queue, &canned_snapshot())
                     .worker_control
                     .is_none()
             );
@@ -9590,9 +10496,25 @@ mod tests {
             400
         );
         {
+            // During a cycle the cancel lands on the coordinated
+            // disk queue; the live entry adopts it on the next
+            // daemon save, and a repeat click stays idempotent.
             let held = queue.lock().unwrap();
-            assert_eq!(call(&post, &config, None), 503);
+            assert_eq!(
+                route_decide_test_on_path(
+                    &post,
+                    &queue,
+                    path.to_str().unwrap(),
+                    &config,
+                    None,
+                    Some(loopback_addr()),
+                )
+                .status,
+                200
+            );
             assert!(!held.find("active").unwrap().cancelling());
+            let disk = Queue::open_read(path.to_str().unwrap()).unwrap();
+            assert!(disk.find("active").unwrap().cancelling());
         }
         assert_eq!(call(&post, &config, None), 200);
         assert_eq!(call(&post, &config, None), 200);
@@ -9604,10 +10526,62 @@ mod tests {
         let entry = saved.find("active").unwrap();
         assert!(entry.cancelling() && entry.spawn_record.is_some());
         assert!(
-            entry_view(entry, &config, true, &queue)
+            entry_view(entry, &config, true, &queue, &canned_snapshot())
                 .worker_control
                 .is_none()
         );
+    }
+
+    #[test]
+    fn cancel_retries_when_a_writer_lands_mid_attempt() {
+        // A writer landing between the disk load and the run
+        // CAS is a lost race, not a stale binding: the handler
+        // reloads, re-validates the run binding, and records
+        // instead of answering 409 for a click that still binds.
+        use crate::queue::{RunAction, SpawnRecord};
+        let (queue, _dir, path) = decide_test_queue();
+        let dry = DryRun::new(false);
+        let mut config = live_config();
+        config.report_only = false;
+        let body = {
+            let mut q = queue.lock().unwrap();
+            q.add(
+                test_entry("active", UpdateKind::Routine),
+                DedupChecks::none(),
+                &dry,
+            )
+            .unwrap();
+            q.set_status("active", "in_progress", &dry).unwrap();
+            q.lock_entry("active", "worker", now_unix(), &dry).unwrap();
+            q.record_spawn_for(
+                "active",
+                "",
+                SpawnRecord::new("run-1", "c1", "worker", "."),
+                &dry,
+            )
+            .unwrap();
+            q.save(&dry).unwrap();
+            serde_json::to_string(
+                &q.find("active")
+                    .unwrap()
+                    .run_request(RunAction::Cancel)
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        let _held = queue.lock().unwrap();
+        Queue::race_next_run_save();
+        let response = route_decide_test_on_path(
+            &post_decide("/api/item/cancel", &body),
+            &queue,
+            path.to_str().unwrap(),
+            &config,
+            None,
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 200, "{}", response.body);
+        let disk = Queue::open_read(path.to_str().unwrap()).unwrap();
+        assert!(disk.find("active").unwrap().cancelling());
     }
 
     #[test]
@@ -10134,66 +11108,1351 @@ mod tests {
     }
 
     #[test]
-    fn lock_queue_or_503_locks_free_and_refuses_held() {
-        // The one lock-or-refuse rule: a free queue hands the
-        // guard over, a held queue answers 503 with the retry
-        // message. Both mutation handlers read this, so a
-        // handler that re-spelled the refusal breaks the 503
-        // tests through the helper.
-        let (queue, _dir, _path) = decide_test_queue();
-        assert!(lock_queue_or_503(&queue, "decide for foo").is_ok());
+    fn operator_queue_is_live_when_free_and_disk_when_held() {
+        let (queue, _dir, path) = decide_test_queue();
+        let config = live_config();
+        assert!(matches!(
+            operator_queue(&queue, path.to_str().unwrap(), config.ui_base_url.clone()),
+            Ok(locked) if locked.is_live()
+        ));
         let _held = queue.lock().unwrap();
-        let response = match lock_queue_or_503(&queue, "decide for foo") {
-            Ok(_) => panic!("expected 503 for a held queue"),
-            Err(response) => response,
+        let Ok(disk) = operator_queue(&queue, path.to_str().unwrap(), config.ui_base_url.clone())
+        else {
+            panic!("disk queue opens while the lock is held");
         };
-        assert_eq!(response.status, 503);
-        assert!(
-            response
-                .body
-                .contains("queue locked by a cycle, retry after the cycle"),
-            "unexpected body: {}",
-            response.body
-        );
+        assert!(!disk.is_live());
+        assert!(disk.find("esc-pkg").is_some());
     }
 
     #[test]
-    fn decide_returns_503_when_queue_locked() {
-        // The never-block discipline: a decide POST while the
-        // daemon holds the queue lock for a cycle answers 503,
-        // retry after the cycle, instead of blocking on the lock.
-        let (queue, _dir, _path) = decide_test_queue();
-        let _held = queue.lock().unwrap();
-        let response = route_decide_test(
+    fn decide_lands_on_disk_when_queue_locked() {
+        // A decide POST while the daemon holds the queue lock
+        // for a cycle records through the coordinated disk path
+        // instead of refusing for the cycle's whole length: the
+        // response records, the disk queue carries the decision,
+        // the published snapshot overlays it for read-back, and
+        // the daemon's next save merges it into the live queue.
+        let (state, _dir, path) = decide_test_state();
+        let held = state.queue.lock().unwrap();
+        let response = route_decide_published_test(
             &post_decide(
                 "/api/decide",
                 r#"{"package":"esc-pkg","fingerprint":"build:why?","decision":"retry","decided_by":"tom"}"#,
             ),
-            &queue,
+            &state,
             &live_config(),
             None,
             Some(loopback_addr()),
         );
-        assert_eq!(response.status, 503);
+        assert_eq!(response.status, 200, "{}", response.body);
+        let disk = Queue::open_read(path.to_str().unwrap()).unwrap();
+        assert!(disk.find("esc-pkg").unwrap().handoff_decision.is_some());
+        assert!(held.find("esc-pkg").unwrap().handoff_decision.is_none());
+        let published = state.read_published().unwrap();
+        let entry = published
+            .snapshot
+            .entries
+            .iter()
+            .find(|entry| entry.package == "esc-pkg")
+            .unwrap();
+        assert!(entry.handoff_decision.is_some());
+        drop(held);
+        let mut locked = state.queue.lock().unwrap();
+        locked.save(&DryRun::new(false)).unwrap();
+        assert!(locked.find("esc-pkg").unwrap().handoff_decision.is_some());
     }
 
     #[test]
-    fn review_decide_returns_503_when_queue_locked() {
-        // Same discipline on the review-decide handler: a held
-        // lock is 503, never a blocking wait.
-        let (queue, _dir, _path) = decide_test_queue();
-        let _held = queue.lock().unwrap();
-        let response = route_decide_test(
+    fn decide_overlay_keeps_snapshot_cycle_progress() {
+        // The published snapshot carries this cycle's in-memory
+        // progress for the entry; the disk decide overlays only
+        // the fields the act changed, never the whole stale disk
+        // row over the snapshot row.
+        let (state, _dir, _path) = decide_test_state();
+        state.published.rcu(|current| {
+            let mut next = (**current).clone();
+            let mut snapshot = (**next.snapshot.as_ref().unwrap()).clone();
+            let entry = snapshot
+                .entries
+                .iter_mut()
+                .find(|entry| entry.package == "esc-pkg")
+                .unwrap();
+            entry.upstream_version = "9.9-cycle".to_string();
+            next.snapshot = Some(Arc::new(snapshot));
+            Arc::new(next)
+        });
+        let _held = state.queue.lock().unwrap();
+        let response = route_decide_published_test(
+            &post_decide(
+                "/api/decide",
+                r#"{"package":"esc-pkg","fingerprint":"build:why?","decision":"retry","decided_by":"tom"}"#,
+            ),
+            &state,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 200, "{}", response.body);
+        let published = state.read_published().unwrap();
+        let entry = published
+            .snapshot
+            .entries
+            .iter()
+            .find(|entry| entry.package == "esc-pkg")
+            .unwrap();
+        assert!(entry.handoff_decision.is_some());
+        assert_eq!(entry.upstream_version, "9.9-cycle");
+    }
+
+    #[test]
+    fn review_decide_dry_run_does_not_overlay_snapshot() {
+        // A dry-run review decide during a cycle records nothing:
+        // the snapshot record keeps its cycle progress instead of
+        // being replaced by the unmutated disk record.
+        let (state, _dir, _path) = decide_test_state();
+        state.published.rcu(|current| {
+            let mut next = (**current).clone();
+            let mut snapshot = (**next.snapshot.as_ref().unwrap()).clone();
+            let record = snapshot
+                .reviews
+                .iter_mut()
+                .find(|record| record.reference == "obs:9")
+                .unwrap();
+            record.human_decision = Some("cycle-progress".to_string());
+            next.snapshot = Some(Arc::new(snapshot));
+            Arc::new(next)
+        });
+        let _held = state.queue.lock().unwrap();
+        let response = route_decide_published_test(
             &post_decide(
                 "/api/review-decide",
                 r#"{"instance":"default","reference":"obs:9","decision":"approved"}"#,
             ),
-            &queue,
+            &state,
+            &live_config(),
+            Some(true),
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 200, "{}", response.body);
+        let published = state.read_published().unwrap();
+        let record = published
+            .snapshot
+            .reviews
+            .iter()
+            .find(|record| record.reference == "obs:9")
+            .unwrap();
+        assert_eq!(record.human_decision.as_deref(), Some("cycle-progress"));
+    }
+
+    #[test]
+    fn review_decide_lands_on_disk_when_queue_locked() {
+        let (state, _dir, path) = decide_test_state();
+        let held = state.queue.lock().unwrap();
+        let response = route_decide_published_test(
+            &post_decide(
+                "/api/review-decide",
+                r#"{"instance":"default","reference":"obs:9","decision":"approved"}"#,
+            ),
+            &state,
             &live_config(),
             None,
             Some(loopback_addr()),
         );
-        assert_eq!(response.status, 503);
+        assert_eq!(response.status, 200, "{}", response.body);
+        let disk = Queue::open_read(path.to_str().unwrap()).unwrap();
+        assert_eq!(
+            disk.find_review("default", "obs:9")
+                .unwrap()
+                .human_decision
+                .as_deref(),
+            Some("approved")
+        );
+        assert!(
+            held.find_review("default", "obs:9")
+                .unwrap()
+                .human_decision
+                .is_none()
+        );
+        let published = state.read_published().unwrap();
+        let record = published
+            .snapshot
+            .reviews
+            .iter()
+            .find(|record| record.reference == "obs:9")
+            .unwrap();
+        assert_eq!(record.human_decision.as_deref(), Some("approved"));
+        drop(held);
+        let mut locked = state.queue.lock().unwrap();
+        locked.save(&DryRun::new(false)).unwrap();
+        assert_eq!(
+            locked
+                .find_review("default", "obs:9")
+                .unwrap()
+                .human_decision
+                .as_deref(),
+            Some("approved")
+        );
+    }
+
+    #[test]
+    fn decide_revision_stale_when_snapshot_question_moved() {
+        // The published snapshot is the viewed state: the cycle
+        // re-escalated the entry in memory (same fingerprint, new
+        // revision) and published it, while the disk row still
+        // carries the viewed revision. A decide presenting the
+        // viewed revision must refuse stale instead of landing on
+        // disk and merging onto the new question.
+        let (state, _dir, path) = decide_test_state();
+        let viewed =
+            decision_revision_of(state.queue.lock().unwrap().find("esc-pkg").unwrap()).unwrap();
+        state.published.rcu(|current| {
+            let mut next = (**current).clone();
+            let mut snapshot = (**next.snapshot.as_ref().unwrap()).clone();
+            let entry = snapshot
+                .entries
+                .iter_mut()
+                .find(|entry| entry.package == "esc-pkg")
+                .unwrap();
+            entry.handoff.as_mut().unwrap().decision_revision = "f".repeat(64);
+            next.snapshot = Some(Arc::new(snapshot));
+            Arc::new(next)
+        });
+        let _held = state.queue.lock().unwrap();
+        let body = format!(
+            r#"{{"package":"esc-pkg","instance":"","decision_revision":"{viewed}","decision":"retry","decided_by":"tom"}}"#
+        );
+        let response = route_decide_published_test(
+            &post_decide("/api/decide", &body),
+            &state,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 409, "{}", response.body);
+        let disk = Queue::open_read(path.to_str().unwrap()).unwrap();
+        assert!(disk.find("esc-pkg").unwrap().handoff_decision.is_none());
+        assert_eq!(disk.find("esc-pkg").unwrap().status, "escalated");
+    }
+
+    #[test]
+    fn review_decide_revision_stale_when_snapshot_question_moved() {
+        // The review-record half: the snapshot record
+        // re-escalated with a fresh revision while disk still
+        // carries the viewed one; the viewed revision refuses.
+        let (state, _dir, path) = decide_test_state();
+        let viewed = {
+            let mut locked = state.queue.lock().unwrap();
+            let mut records = ReviewQueue::new(&mut locked);
+            assert!(
+                records.escalate("default", "obs:9", "first reason", Some("ship it?"), "fp-1",)
+            );
+            records.save(&DryRun::new(false)).unwrap();
+            let revision =
+                review_decision_revision(locked.find_review("default", "obs:9").unwrap()).unwrap();
+            refresh_published_snapshot(&state.published, &locked);
+            revision
+        };
+        state.published.rcu(|current| {
+            let mut next = (**current).clone();
+            let mut snapshot = (**next.snapshot.as_ref().unwrap()).clone();
+            let record = snapshot
+                .reviews
+                .iter_mut()
+                .find(|record| record.reference == "obs:9")
+                .unwrap();
+            record.escalation_revision = Some("e".repeat(64));
+            next.snapshot = Some(Arc::new(snapshot));
+            Arc::new(next)
+        });
+        let _held = state.queue.lock().unwrap();
+        let body = format!(
+            r#"{{"instance":"default","reference":"obs:9","decision":"approved","decision_revision":"{viewed}"}}"#
+        );
+        let response = route_decide_published_test(
+            &post_decide("/api/review-decide", &body),
+            &state,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 409, "{}", response.body);
+        let disk = Queue::open_read(path.to_str().unwrap()).unwrap();
+        let record = disk.find_review("default", "obs:9").unwrap();
+        assert_eq!(record.status, "escalated");
+        assert!(record.human_decision.is_none());
+    }
+
+    #[test]
+    fn disk_decide_does_not_merge_onto_replaced_question() {
+        // Merge backstop: the decide lands on disk for the
+        // viewed question, then the cycle re-escalates the same
+        // fingerprint with a new revision in memory before the
+        // daemon save. The field merge must not adopt the
+        // decision or the unpark onto the new question, and the
+        // retained overlay must not read it back over the new
+        // question at publish.
+        let (state, _dir, _path) = decide_test_state();
+        state.mark_cycle_started(now_unix());
+        state.watch_cycle(&mut state.queue.lock().unwrap(), false);
+        let mut held = state.queue.lock().unwrap();
+        let response = route_decide_published_test(
+            &post_decide(
+                "/api/decide",
+                r#"{"package":"esc-pkg","fingerprint":"build:why?","decision":"retry","decided_by":"tom"}"#,
+            ),
+            &state,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 200, "{}", response.body);
+        // The cycle replaces the question in memory: same
+        // fingerprint, fresh revision, still escalated.
+        let viewed_revision = decision_revision_of(held.find("esc-pkg").unwrap()).unwrap();
+        held.escalate_for("esc-pkg", "", "a different reason", &DryRun::new(false))
+            .unwrap();
+        assert_ne!(
+            decision_revision_of(held.find("esc-pkg").unwrap()).unwrap(),
+            viewed_revision
+        );
+        held.report_progress();
+        let published = state.read_published().unwrap();
+        let slot = published
+            .snapshot
+            .entries
+            .iter()
+            .find(|entry| entry.package == "esc-pkg")
+            .unwrap();
+        assert!(
+            slot.handoff_decision.is_none(),
+            "overlay read the decision back over the replaced question"
+        );
+        assert_eq!(slot.status, "escalated");
+        held.save(&DryRun::new(false)).unwrap();
+        let entry = held.find("esc-pkg").unwrap();
+        assert!(entry.handoff_decision.is_none());
+        assert_eq!(entry.status, "escalated");
+        assert_ne!(
+            entry.handoff.as_ref().unwrap().decision_revision,
+            viewed_revision
+        );
+    }
+
+    #[test]
+    fn disk_review_decide_does_not_merge_onto_replaced_question() {
+        // The record half of the merge backstop: a disk-landed
+        // terminal decision must not adopt onto a record the
+        // cycle re-escalated with a fresh revision.
+        let (state, _dir, _path) = decide_test_state();
+        {
+            let mut locked = state.queue.lock().unwrap();
+            let mut records = ReviewQueue::new(&mut locked);
+            assert!(
+                records.escalate("default", "obs:9", "first reason", Some("ship it?"), "fp-1",)
+            );
+            records.save(&DryRun::new(false)).unwrap();
+            refresh_published_snapshot(&state.published, &locked);
+        }
+        let mut held = state.queue.lock().unwrap();
+        let response = route_decide_published_test(
+            &post_decide(
+                "/api/review-decide",
+                r#"{"instance":"default","reference":"obs:9","decision":"approved"}"#,
+            ),
+            &state,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 200, "{}", response.body);
+        {
+            let mut records = ReviewQueue::new(&mut held);
+            assert!(records.escalate(
+                "default",
+                "obs:9",
+                "a different reason",
+                Some("drop it?"),
+                "fp-2",
+            ));
+            records.write_back();
+        }
+        held.save(&DryRun::new(false)).unwrap();
+        let record = held.find_review("default", "obs:9").unwrap();
+        assert_eq!(record.status, "escalated");
+        assert!(record.human_decision.is_none());
+    }
+
+    #[test]
+    fn disk_cancel_does_not_merge_onto_replaced_run() {
+        // The run-control sibling: a disk-landed cancel for run-1
+        // must not adopt onto the entry after the cycle recorded
+        // a replacement spawn (new run, bumped generation).
+        use crate::queue::{RunAction, SpawnRecord};
+        let (state, _dir, _path) = decide_test_state();
+        let dry = DryRun::new(false);
+        let body = {
+            let mut q = state.queue.lock().unwrap();
+            q.add(
+                test_entry("active", UpdateKind::Routine),
+                DedupChecks::none(),
+                &dry,
+            )
+            .unwrap();
+            q.set_status("active", "in_progress", &dry).unwrap();
+            q.lock_entry("active", "worker", now_unix(), &dry).unwrap();
+            q.record_spawn_for(
+                "active",
+                "",
+                SpawnRecord::new("run-1", "c1", "worker", "."),
+                &dry,
+            )
+            .unwrap();
+            q.save(&dry).unwrap();
+            refresh_published_snapshot(&state.published, &q);
+            serde_json::to_string(
+                &q.find("active")
+                    .unwrap()
+                    .run_request(RunAction::Cancel)
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        let mut config = live_config();
+        config.report_only = false;
+        let mut held = state.queue.lock().unwrap();
+        let response = route_decide_published_test(
+            &post_decide("/api/item/cancel", &body),
+            &state,
+            &config,
+            None,
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 200, "{}", response.body);
+        // The cycle finishes run-1 and records run-2 in memory.
+        held.clear_spawn_for("active", "", &dry).unwrap();
+        held.record_spawn_for(
+            "active",
+            "",
+            SpawnRecord::new("run-2", "c2", "worker", "."),
+            &dry,
+        )
+        .unwrap();
+        held.save(&dry).unwrap();
+        let entry = held.find("active").unwrap();
+        assert!(!entry.cancelling(), "cancel for run-1 adopted onto run-2");
+        assert_eq!(entry.spawn_record.as_ref().unwrap().run_id, "run-2");
+    }
+
+    #[test]
+    fn cancel_stale_when_snapshot_run_moved() {
+        // Handler half for run controls: the snapshot already
+        // shows the replacement run, so a cancel click bound to
+        // the old run refuses instead of landing on disk.
+        use crate::queue::{RunAction, SpawnRecord};
+        let (state, _dir, path) = decide_test_state();
+        let dry = DryRun::new(false);
+        let body = {
+            let mut q = state.queue.lock().unwrap();
+            q.add(
+                test_entry("active", UpdateKind::Routine),
+                DedupChecks::none(),
+                &dry,
+            )
+            .unwrap();
+            q.set_status("active", "in_progress", &dry).unwrap();
+            q.lock_entry("active", "worker", now_unix(), &dry).unwrap();
+            q.record_spawn_for(
+                "active",
+                "",
+                SpawnRecord::new("run-1", "c1", "worker", "."),
+                &dry,
+            )
+            .unwrap();
+            q.save(&dry).unwrap();
+            refresh_published_snapshot(&state.published, &q);
+            serde_json::to_string(
+                &q.find("active")
+                    .unwrap()
+                    .run_request(RunAction::Cancel)
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        state.published.rcu(|current| {
+            let mut next = (**current).clone();
+            let mut snapshot = (**next.snapshot.as_ref().unwrap()).clone();
+            let entry = snapshot
+                .entries
+                .iter_mut()
+                .find(|entry| entry.package == "active")
+                .unwrap();
+            entry.spawn_record = Some(SpawnRecord::new("run-2", "c2", "worker", "."));
+            entry.run_generation += 1;
+            next.snapshot = Some(Arc::new(snapshot));
+            Arc::new(next)
+        });
+        let mut config = live_config();
+        config.report_only = false;
+        let _held = state.queue.lock().unwrap();
+        let response = route_decide_published_test(
+            &post_decide("/api/item/cancel", &body),
+            &state,
+            &config,
+            None,
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 409, "{}", response.body);
+        let disk = Queue::open_read(path.to_str().unwrap()).unwrap();
+        assert!(!disk.find("active").unwrap().cancelling());
+    }
+
+    #[test]
+    fn retry_refuses_when_snapshot_shows_in_flight_sibling() {
+        // The cycle created a pending sibling for the work item
+        // in memory and published it; the disk queue still shows
+        // only the cancelled entry, so the disk retry check
+        // cannot see the sibling. The handler must refuse from
+        // the snapshot instead of recording a duplicate
+        // in-flight row.
+        use crate::queue::{CancelPhase, RunAction, SpawnRecord};
+        let (state, _dir, path) = decide_test_state();
+        let dry = DryRun::new(false);
+        let body = {
+            let mut q = state.queue.lock().unwrap();
+            q.add(
+                test_entry("active", UpdateKind::Routine),
+                DedupChecks::none(),
+                &dry,
+            )
+            .unwrap();
+            q.set_status("active", "in_progress", &dry).unwrap();
+            q.lock_entry("active", "worker", now_unix(), &dry).unwrap();
+            q.record_spawn_for(
+                "active",
+                "",
+                SpawnRecord::new("run-1", "c1", "worker", "."),
+                &dry,
+            )
+            .unwrap();
+            q.save(&dry).unwrap();
+            let cancel = q
+                .find("active")
+                .unwrap()
+                .run_request(RunAction::Cancel)
+                .unwrap();
+            assert!(
+                q.request_run_action(RunAction::Cancel, &cancel, &dry)
+                    .unwrap()
+            );
+            let active = q.find("active").unwrap().clone();
+            q.reconcile_cancel(&active, CancelPhase::Cancelled, now_unix(), &dry)
+                .unwrap();
+            q.save(&dry).unwrap();
+            refresh_published_snapshot(&state.published, &q);
+            serde_json::to_string(
+                &q.find("active")
+                    .unwrap()
+                    .run_request(RunAction::Retry(1))
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        state.published.rcu(|current| {
+            let mut next = (**current).clone();
+            let mut snapshot = (**next.snapshot.as_ref().unwrap()).clone();
+            let mut sibling = snapshot
+                .entries
+                .iter()
+                .find(|entry| entry.package == "active")
+                .unwrap()
+                .clone();
+            sibling.instance = "other".to_string();
+            sibling.status = "pending".to_string();
+            sibling.cancellation = None;
+            snapshot.entries.push(sibling);
+            next.snapshot = Some(Arc::new(snapshot));
+            Arc::new(next)
+        });
+        let mut config = live_config();
+        config.report_only = false;
+        config.watch_all_packages = true;
+        let _held = state.queue.lock().unwrap();
+        let response = route_decide_published_test(
+            &post_decide("/api/item/retry", &body),
+            &state,
+            &config,
+            None,
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 409, "{}", response.body);
+        let disk = Queue::open_read(path.to_str().unwrap()).unwrap();
+        assert_eq!(disk.find("active").unwrap().status, "cancelled");
+    }
+
+    #[test]
+    fn overlay_drops_on_replacement_and_bounds_absent_retention() {
+        // A replacement entry (same package+instance, new
+        // created_at, new question) supersedes a retained
+        // overlay: the stale decided row must not read back
+        // beside it on any rebuild. A genuinely absent row
+        // (created on disk during the cycle) reads back at
+        // first but retention is bounded, so a pruned row
+        // cannot pin a phantom forever. The record half
+        // bounds the same way.
+        let (state, _dir, _path) = decide_test_state();
+        let before = state.queue.lock().unwrap().find("esc-pkg").unwrap().clone();
+        let mut after = before.clone();
+        after.status = "pending".to_string();
+        after.handoff_decision = Some(HandoffDecision::new(
+            "build:why?",
+            "retry",
+            "tom",
+            None,
+            None,
+        ));
+        let mut overlay = PendingOverlay::Entry {
+            before: Box::new(before.clone()),
+            after: Box::new(after),
+            absent_rebuilds: 0,
+        };
+        let mut replacement = before.clone();
+        replacement.created_at = "9999999999".to_string();
+        replacement.handoff.as_mut().unwrap().decision_revision = "f".repeat(64);
+        for rebuild in 1..=2 {
+            let mut snapshot = canned_snapshot();
+            snapshot.entries = vec![replacement.clone()];
+            assert!(
+                !overlay.apply(&mut snapshot),
+                "replacement rebuild {rebuild} retained the stale overlay"
+            );
+            assert_eq!(
+                snapshot.entries.len(),
+                1,
+                "phantom row on rebuild {rebuild}"
+            );
+            assert!(snapshot.entries[0].handoff_decision.is_none());
+        }
+        // Absent slot: retained at first, dropped within a bound.
+        let mut retained = true;
+        for _ in 0..64 {
+            let mut snapshot = canned_snapshot();
+            snapshot.entries = Vec::new();
+            retained = overlay.apply(&mut snapshot);
+            if !retained {
+                assert!(snapshot.entries.is_empty(), "dropped overlay still pushed");
+                break;
+            }
+            assert_eq!(snapshot.entries.len(), 1);
+        }
+        assert!(!retained, "absent entry overlay retained forever");
+
+        let record_before = state
+            .queue
+            .lock()
+            .unwrap()
+            .find_review("default", "obs:9")
+            .unwrap()
+            .clone();
+        let mut record_after = record_before.clone();
+        record_after.status = "terminal".to_string();
+        record_after.human_decision = Some("approved".to_string());
+        let mut record_overlay = PendingOverlay::Record {
+            before: Box::new(record_before),
+            after: Box::new(record_after),
+            absent_rebuilds: 0,
+        };
+        let mut retained = true;
+        for _ in 0..64 {
+            let mut snapshot = canned_snapshot();
+            snapshot.reviews = Vec::new();
+            retained = record_overlay.apply(&mut snapshot);
+            if !retained {
+                assert!(snapshot.reviews.is_empty(), "dropped overlay still pushed");
+                break;
+            }
+            assert_eq!(snapshot.reviews.len(), 1);
+        }
+        assert!(!retained, "absent record overlay retained forever");
+
+        // Checks half: an act-added check the merge pruned
+        // must not push back forever either.
+        let check = crate::queue::checks::Check {
+            id: 7,
+            instance: String::new(),
+            package: "esc-pkg".to_string(),
+            requested_at: 1,
+            completed_at: None,
+            outcome: crate::queue::checks::Outcome::Pending,
+        };
+        let mut checks_overlay = PendingOverlay::Checks {
+            before: Vec::new(),
+            after: vec![check],
+            absent_rebuilds: 0,
+        };
+        let mut retained = true;
+        for _ in 0..64 {
+            let mut snapshot = canned_snapshot();
+            snapshot.update_checks = Vec::new();
+            retained = checks_overlay.apply(&mut snapshot);
+            if !retained {
+                assert!(snapshot.update_checks.is_empty());
+                break;
+            }
+            assert_eq!(snapshot.update_checks.len(), 1);
+        }
+        assert!(!retained, "absent checks overlay retained forever");
+    }
+
+    #[test]
+    fn retry_overlay_drops_beside_snapshot_in_flight_sibling() {
+        // A retry overlay landed before the cycle created the
+        // sibling: once a rebuild shows the in-flight sibling,
+        // the overlay must not read the retried row back as a
+        // second in-flight row.
+        use crate::queue::{CancelPhase, Cancellation};
+        let mut before = test_entry("active", UpdateKind::Routine);
+        before.status = "cancelled".to_string();
+        before.cancellation = Some(Cancellation {
+            run_id: "run-1".to_string(),
+            generation: 0,
+            phase: CancelPhase::Cancelled,
+            requested_at: 1,
+            reconciled_at: Some(2),
+            updated_at: 2,
+            kill: Default::default(),
+        });
+        let mut after = before.clone();
+        after.status = "pending".to_string();
+        after.cancellation.as_mut().unwrap().phase = CancelPhase::Retried;
+        let mut overlay = PendingOverlay::Entry {
+            before: Box::new(before.clone()),
+            after: Box::new(after),
+            absent_rebuilds: 0,
+        };
+        let mut sibling = before.clone();
+        sibling.instance = "other".to_string();
+        sibling.status = "pending".to_string();
+        sibling.cancellation = None;
+        let mut snapshot = canned_snapshot();
+        snapshot.entries = vec![before, sibling];
+        assert!(!overlay.apply(&mut snapshot));
+        assert_eq!(snapshot.entries[0].status, "cancelled");
+    }
+
+    #[test]
+    fn decide_revision_stale_when_snapshot_question_restamped_and_moved() {
+        // The cycle restamped the entry instance ("" -> "default")
+        // and re-escalated it in memory, publishing both; the disk
+        // row still carries the viewed revision under the empty
+        // instance. The snapshot check identifies the row by
+        // work-item match when no exact-instance row stands, so
+        // the viewed revision refuses instead of landing on disk
+        // and being suppressed at the merge.
+        let (state, _dir, path) = decide_test_state();
+        let viewed =
+            decision_revision_of(state.queue.lock().unwrap().find("esc-pkg").unwrap()).unwrap();
+        state.published.rcu(|current| {
+            let mut next = (**current).clone();
+            let mut snapshot = (**next.snapshot.as_ref().unwrap()).clone();
+            let entry = snapshot
+                .entries
+                .iter_mut()
+                .find(|entry| entry.package == "esc-pkg")
+                .unwrap();
+            entry.instance = "default".to_string();
+            entry.handoff.as_mut().unwrap().decision_revision = "f".repeat(64);
+            next.snapshot = Some(Arc::new(snapshot));
+            Arc::new(next)
+        });
+        let _held = state.queue.lock().unwrap();
+        let body = format!(
+            r#"{{"package":"esc-pkg","instance":"","decision_revision":"{viewed}","decision":"retry","decided_by":"tom"}}"#
+        );
+        let response = route_decide_published_test(
+            &post_decide("/api/decide", &body),
+            &state,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 409, "{}", response.body);
+        let disk = Queue::open_read(path.to_str().unwrap()).unwrap();
+        assert!(disk.find("esc-pkg").unwrap().handoff_decision.is_none());
+        assert_eq!(disk.find("esc-pkg").unwrap().status, "escalated");
+    }
+
+    #[test]
+    fn cancel_stale_when_snapshot_run_restamped_and_moved() {
+        // The run-control half: the snapshot shows the entry
+        // restamped to "default" on the replacement run while the
+        // disk row still carries the viewed run under the empty
+        // instance. The cancel click bound to the viewed run
+        // refuses instead of recording an act the merge would
+        // suppress.
+        use crate::queue::{RunAction, SpawnRecord};
+        let (state, _dir, path) = decide_test_state();
+        let dry = DryRun::new(false);
+        let body = {
+            let mut q = state.queue.lock().unwrap();
+            q.add(
+                test_entry("active", UpdateKind::Routine),
+                DedupChecks::none(),
+                &dry,
+            )
+            .unwrap();
+            q.set_status("active", "in_progress", &dry).unwrap();
+            q.lock_entry("active", "worker", now_unix(), &dry).unwrap();
+            q.record_spawn_for(
+                "active",
+                "",
+                SpawnRecord::new("run-1", "c1", "worker", "."),
+                &dry,
+            )
+            .unwrap();
+            q.save(&dry).unwrap();
+            refresh_published_snapshot(&state.published, &q);
+            serde_json::to_string(
+                &q.find("active")
+                    .unwrap()
+                    .run_request(RunAction::Cancel)
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        state.published.rcu(|current| {
+            let mut next = (**current).clone();
+            let mut snapshot = (**next.snapshot.as_ref().unwrap()).clone();
+            let entry = snapshot
+                .entries
+                .iter_mut()
+                .find(|entry| entry.package == "active")
+                .unwrap();
+            entry.instance = "default".to_string();
+            entry.spawn_record = Some(SpawnRecord::new("run-2", "c2", "worker", "."));
+            entry.run_generation += 1;
+            next.snapshot = Some(Arc::new(snapshot));
+            Arc::new(next)
+        });
+        let mut config = live_config();
+        config.report_only = false;
+        let _held = state.queue.lock().unwrap();
+        let response = route_decide_published_test(
+            &post_decide("/api/item/cancel", &body),
+            &state,
+            &config,
+            None,
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 409, "{}", response.body);
+        let disk = Queue::open_read(path.to_str().unwrap()).unwrap();
+        assert!(!disk.find("active").unwrap().cancelling());
+    }
+
+    #[test]
+    fn cancel_not_refused_by_sibling_instance_snapshot_row() {
+        // A snapshot row for a different non-empty instance is a
+        // sibling work item, not this entry restamped: its moved
+        // run does not refuse a cancel that still binds the disk
+        // row for the named instance.
+        use crate::queue::{RunAction, SpawnRecord};
+        let (state, _dir, path) = decide_test_state();
+        let dry = DryRun::new(false);
+        let body = {
+            let mut q = state.queue.lock().unwrap();
+            let mut entry = test_entry("active", UpdateKind::Routine);
+            entry.instance = "github:example".to_string();
+            q.add(entry, DedupChecks::none(), &dry).unwrap();
+            q.set_status_for("active", "github:example", "in_progress", &dry)
+                .unwrap();
+            q.lock_entry_for("active", "github:example", "worker", now_unix(), &dry)
+                .unwrap();
+            q.record_spawn_for(
+                "active",
+                "github:example",
+                SpawnRecord::new("run-1", "c1", "worker", "."),
+                &dry,
+            )
+            .unwrap();
+            q.save(&dry).unwrap();
+            refresh_published_snapshot(&state.published, &q);
+            serde_json::to_string(
+                &q.find_for("active", "github:example")
+                    .unwrap()
+                    .run_request(RunAction::Cancel)
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        state.published.rcu(|current| {
+            let mut next = (**current).clone();
+            let mut snapshot = (**next.snapshot.as_ref().unwrap()).clone();
+            let entry = snapshot
+                .entries
+                .iter_mut()
+                .find(|entry| entry.package == "active")
+                .unwrap();
+            entry.instance = "gitlab:example".to_string();
+            entry.spawn_record = Some(SpawnRecord::new("run-2", "c2", "worker", "."));
+            entry.run_generation += 1;
+            next.snapshot = Some(Arc::new(snapshot));
+            Arc::new(next)
+        });
+        let mut config = live_config();
+        config.report_only = false;
+        let _held = state.queue.lock().unwrap();
+        let response = route_decide_published_test(
+            &post_decide("/api/item/cancel", &body),
+            &state,
+            &config,
+            None,
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 200, "{}", response.body);
+        let disk = Queue::open_read(path.to_str().unwrap()).unwrap();
+        assert!(
+            disk.find_for("active", "github:example")
+                .unwrap()
+                .cancelling()
+        );
+    }
+
+    #[test]
+    fn overlay_drops_on_restamped_replacement() {
+        // The replacement row carries the restamped instance
+        // ("default") and a new created_at: the retained overlay
+        // for the empty-instance row drops instead of pushing the
+        // stale decided row beside its replacement. A genuinely
+        // absent row beside a different non-empty instance still
+        // reads back.
+        let (state, _dir, _path) = decide_test_state();
+        let before = state.queue.lock().unwrap().find("esc-pkg").unwrap().clone();
+        let mut after = before.clone();
+        after.status = "pending".to_string();
+        after.handoff_decision = Some(HandoffDecision::new(
+            "build:why?",
+            "retry",
+            "tom",
+            None,
+            None,
+        ));
+        let mut overlay = PendingOverlay::Entry {
+            before: Box::new(before.clone()),
+            after: Box::new(after.clone()),
+            absent_rebuilds: 0,
+        };
+        let mut replacement = before.clone();
+        replacement.instance = "default".to_string();
+        replacement.created_at = "9999999999".to_string();
+        replacement.handoff.as_mut().unwrap().decision_revision = "f".repeat(64);
+        let mut snapshot = canned_snapshot();
+        snapshot.entries = vec![replacement];
+        assert!(
+            !overlay.apply(&mut snapshot),
+            "restamped replacement retained the stale overlay"
+        );
+        assert_eq!(snapshot.entries.len(), 1, "phantom row beside replacement");
+        assert!(snapshot.entries[0].handoff_decision.is_none());
+
+        let mut absent_after = after;
+        absent_after.instance = "github:example".to_string();
+        let mut absent_overlay = PendingOverlay::Entry {
+            before: Box::new(before.clone()),
+            after: Box::new(absent_after),
+            absent_rebuilds: 0,
+        };
+        let mut sibling = before;
+        sibling.instance = "gitlab:example".to_string();
+        sibling.created_at = "9999999999".to_string();
+        let mut snapshot = canned_snapshot();
+        snapshot.entries = vec![sibling];
+        assert!(
+            absent_overlay.apply(&mut snapshot),
+            "absent row beside a sibling instance dropped instead of reading back"
+        );
+        assert_eq!(snapshot.entries.len(), 2);
+    }
+
+    #[test]
+    fn disk_overlay_survives_progress_and_publish_until_merge() {
+        // A disk-landed decide/review-decide during a cycle
+        // overlays the published snapshot for read-back; the
+        // stage-boundary progress publish and the cycle-end
+        // publish rebuild the snapshot from the live queue,
+        // which has not merged the disk write yet, and must not
+        // erase the recorded decisions. The daemon save merges
+        // them and the read-back stands.
+        let (state, _dir, _path) = decide_test_state();
+        state.mark_cycle_started(now_unix());
+        state.watch_cycle(&mut state.queue.lock().unwrap(), false);
+        let held = state.queue.lock().unwrap();
+        for request in [
+            post_decide(
+                "/api/decide",
+                r#"{"package":"esc-pkg","fingerprint":"build:why?","decision":"retry","decided_by":"tom"}"#,
+            ),
+            post_decide(
+                "/api/review-decide",
+                r#"{"instance":"default","reference":"obs:9","decision":"approved"}"#,
+            ),
+        ] {
+            let response = route_decide_published_test(
+                &request,
+                &state,
+                &live_config(),
+                None,
+                Some(loopback_addr()),
+            );
+            assert_eq!(response.status, 200, "{}", response.body);
+        }
+        let assert_recorded = |stage: &str| {
+            let published = state.read_published().unwrap();
+            let entry = published
+                .snapshot
+                .entries
+                .iter()
+                .find(|entry| entry.package == "esc-pkg")
+                .unwrap();
+            assert!(
+                entry.handoff_decision.is_some(),
+                "decide overlay erased at {stage}"
+            );
+            let record = published
+                .snapshot
+                .reviews
+                .iter()
+                .find(|record| record.reference == "obs:9")
+                .unwrap();
+            assert_eq!(
+                record.human_decision.as_deref(),
+                Some("approved"),
+                "review-decide overlay erased at {stage}"
+            );
+        };
+        assert_recorded("overlay");
+        held.report_progress();
+        assert_recorded("stage-boundary progress publish");
+        let observer = state.observer.lock().unwrap();
+        state.publish(
+            &held,
+            &observer,
+            None,
+            CycleStatus {
+                in_progress: false,
+                started_at: None,
+                finished_at: Some(now_unix()),
+            },
+        );
+        drop(observer);
+        assert_recorded("cycle-end publish");
+        assert!(held.find("esc-pkg").unwrap().handoff_decision.is_none());
+        drop(held);
+        let mut locked = state.queue.lock().unwrap();
+        locked.save(&DryRun::new(false)).unwrap();
+        assert!(locked.find("esc-pkg").unwrap().handoff_decision.is_some());
+        drop(locked);
+        assert_recorded("daemon merge save");
+    }
+
+    #[test]
+    fn run_action_rows_diff_is_act_only_after_a_concurrent_writer() {
+        // A writer lands a field change between the operator
+        // load and the run CAS: the before row captured after
+        // the merge already carries the writer's field, so
+        // the overlay diff is the cancel alone and cannot
+        // overwrite cycle progress with the writer's field.
+        use crate::queue::{RunAction, SpawnRecord};
+        let (queue, _dir, path) = decide_test_queue();
+        let dry = DryRun::new(false);
+        let body = {
+            let mut q = queue.lock().unwrap();
+            q.add(
+                test_entry("active", UpdateKind::Routine),
+                DedupChecks::none(),
+                &dry,
+            )
+            .unwrap();
+            q.set_status("active", "in_progress", &dry).unwrap();
+            q.lock_entry("active", "worker", now_unix(), &dry).unwrap();
+            q.record_spawn_for(
+                "active",
+                "",
+                SpawnRecord::new("run-1", "c1", "worker", "."),
+                &dry,
+            )
+            .unwrap();
+            q.save(&dry).unwrap();
+            q.find("active")
+                .unwrap()
+                .run_request(RunAction::Cancel)
+                .unwrap()
+        };
+        let mut operator = Queue::open_read(path.to_str().unwrap()).unwrap();
+        let mut writer = Queue::open_read(path.to_str().unwrap()).unwrap();
+        writer
+            .heartbeat_entry_for(
+                "active",
+                "",
+                Some("build".to_string()),
+                HandoffProgress::default(),
+                now_unix(),
+                &dry,
+            )
+            .unwrap();
+        assert_eq!(
+            writer.save_if_unmodified(&dry).unwrap(),
+            crate::queue::GuardedSave::Written
+        );
+        let (before, after) = operator
+            .request_run_action_rows(RunAction::Cancel, &body, &dry)
+            .unwrap()
+            .expect("cancel lands");
+        let before = before
+            .entries
+            .iter()
+            .find(|entry| entry.package == "active")
+            .unwrap();
+        let after = after
+            .entries
+            .iter()
+            .find(|entry| entry.package == "active")
+            .unwrap();
+        assert_eq!(before.lock.as_ref().unwrap().step.as_deref(), Some("build"));
+        assert_eq!(after.lock.as_ref().unwrap().step.as_deref(), Some("build"));
+        assert!(!before.cancelling());
+        assert!(after.cancelling());
+    }
+
+    #[test]
+    fn cancel_overlay_survives_progress_publish() {
+        // The cancel half of the overlay-survives-progress
+        // rule: a disk-landed cancel during a cycle stays
+        // read back across the stage-boundary publish.
+        use crate::queue::{RunAction, SpawnRecord};
+        let (state, _dir, _path) = decide_test_state();
+        let dry = DryRun::new(false);
+        let body = {
+            let mut q = state.queue.lock().unwrap();
+            q.add(
+                test_entry("active", UpdateKind::Routine),
+                DedupChecks::none(),
+                &dry,
+            )
+            .unwrap();
+            q.set_status("active", "in_progress", &dry).unwrap();
+            q.lock_entry("active", "worker", now_unix(), &dry).unwrap();
+            q.record_spawn_for(
+                "active",
+                "",
+                SpawnRecord::new("run-1", "c1", "worker", "."),
+                &dry,
+            )
+            .unwrap();
+            q.save(&dry).unwrap();
+            refresh_published_snapshot(&state.published, &q);
+            serde_json::to_string(
+                &q.find("active")
+                    .unwrap()
+                    .run_request(RunAction::Cancel)
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        let mut config = live_config();
+        config.report_only = false;
+        state.mark_cycle_started(now_unix());
+        state.watch_cycle(&mut state.queue.lock().unwrap(), false);
+        let held = state.queue.lock().unwrap();
+        let response = route_decide_published_test(
+            &post_decide("/api/item/cancel", &body),
+            &state,
+            &config,
+            None,
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 200, "{}", response.body);
+        let cancelling = |stage: &str| {
+            assert!(
+                state
+                    .read_published()
+                    .unwrap()
+                    .snapshot
+                    .entries
+                    .iter()
+                    .find(|entry| entry.package == "active")
+                    .unwrap()
+                    .cancelling(),
+                "cancel overlay erased at {stage}"
+            );
+        };
+        cancelling("overlay");
+        held.report_progress();
+        cancelling("stage-boundary progress publish");
+    }
+
+    #[test]
+    fn repeat_disk_cancel_keeps_the_overlay_across_progress() {
+        // A repeat cancel click during the same cycle is
+        // idempotent on disk and must not prune or replace
+        // the retained overlay: read-back still shows the
+        // cancel after the progress publish.
+        use crate::queue::{RunAction, SpawnRecord};
+        let (state, _dir, _path) = decide_test_state();
+        let dry = DryRun::new(false);
+        let body = {
+            let mut q = state.queue.lock().unwrap();
+            q.add(
+                test_entry("active", UpdateKind::Routine),
+                DedupChecks::none(),
+                &dry,
+            )
+            .unwrap();
+            q.set_status("active", "in_progress", &dry).unwrap();
+            q.lock_entry("active", "worker", now_unix(), &dry).unwrap();
+            q.record_spawn_for(
+                "active",
+                "",
+                SpawnRecord::new("run-1", "c1", "worker", "."),
+                &dry,
+            )
+            .unwrap();
+            q.save(&dry).unwrap();
+            refresh_published_snapshot(&state.published, &q);
+            serde_json::to_string(
+                &q.find("active")
+                    .unwrap()
+                    .run_request(RunAction::Cancel)
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        let mut config = live_config();
+        config.report_only = false;
+        state.mark_cycle_started(now_unix());
+        state.watch_cycle(&mut state.queue.lock().unwrap(), false);
+        let held = state.queue.lock().unwrap();
+        for click in 1..=2 {
+            let response = route_decide_published_test(
+                &post_decide("/api/item/cancel", &body),
+                &state,
+                &config,
+                None,
+                Some(loopback_addr()),
+            );
+            assert_eq!(response.status, 200, "click {click}: {}", response.body);
+        }
+        held.report_progress();
+        assert!(
+            state
+                .read_published()
+                .unwrap()
+                .snapshot
+                .entries
+                .iter()
+                .find(|entry| entry.package == "active")
+                .unwrap()
+                .cancelling(),
+            "cancel overlay erased by progress publish after repeat click"
+        );
+    }
+
+    #[test]
+    fn live_mutation_flushes_only_its_own_notifications() {
+        // A landed live act flushes its recorded events only:
+        // the daemon's pending event stays pending and its due
+        // retry stays queued, exactly like the disk path's
+        // fresh sink. A refused act discards only its own
+        // events, never the daemon's pending set.
+        use crate::http::FakeHttpClient;
+        use crate::notify::NotifyEvent;
+        let (queue, _dir, path) = decide_test_queue();
+        let client = Arc::new(FakeHttpClient::new());
+        let notifier = Notifier::with_urls(
+            Some("https://discord.example/hook".to_string()),
+            None,
+            client.clone(),
+        );
+        let entries: Vec<QueueEntry> = queue.lock().unwrap().entries().to_vec();
+        let entry = |package: &str| {
+            entries
+                .iter()
+                .find(|entry| entry.package == package)
+                .unwrap()
+                .clone()
+        };
+        // One due retry and one daemon pending event.
+        notifier.notify(&NotifyEvent::blocked_package(&entry("esc-pkg"), "retry"));
+        notifier.flush(&DryRun::new(false));
+        notifier.make_retries_due();
+        notifier.notify(&NotifyEvent::blocked_package(&entry("grad-pkg"), "daemon"));
+        assert_eq!(notifier.pending_len(), 1);
+        queue.lock().unwrap().set_notifier(notifier.clone());
+        let published = ArcSwap::from_pointee(PublishedState::default());
+        let config = live_config();
+        let posted = client.posted().len();
+        let act_entry = entry("test-pkg");
+        let Ok(((), disk)) = coordinated_mutation(
+            &queue,
+            path.to_str().unwrap(),
+            &published,
+            &config,
+            &DryRun::new(false),
+            "test act",
+            |locked| {
+                locked
+                    .notifier()
+                    .notify(&NotifyEvent::blocked_package(&act_entry, "act"));
+                Ok(((), true))
+            },
+        ) else {
+            panic!("live act lands");
+        };
+        assert!(disk.is_none());
+        assert_eq!(
+            client.posted().len(),
+            posted + 1,
+            "only the act event posts inline"
+        );
+        assert_eq!(notifier.pending_len(), 1, "daemon pending untouched");
+        // A refused act discards only its own event.
+        let refused_entry = entry("test-pkg");
+        let refused = coordinated_mutation(
+            &queue,
+            path.to_str().unwrap(),
+            &published,
+            &config,
+            &DryRun::new(false),
+            "test act",
+            |locked| {
+                locked
+                    .notifier()
+                    .notify(&NotifyEvent::blocked_package(&refused_entry, "refused"));
+                Err::<((), bool), Response>(Response::bad_request(true))
+            },
+        );
+        assert!(refused.is_err());
+        assert_eq!(client.posted().len(), posted + 1);
+        assert_eq!(notifier.pending_len(), 1, "daemon pending survives refusal");
+        // The daemon flush still sends retry and pending.
+        notifier.flush(&DryRun::new(false));
+        assert_eq!(client.posted().len(), posted + 3);
+        assert_eq!(notifier.pending_len(), 0);
+    }
+
+    #[test]
+    fn operator_queue_disk_notifier_carries_the_configured_ui_base() {
+        let (queue, _dir, path) = decide_test_queue();
+        let _held = queue.lock().unwrap();
+        let Ok(disk) = operator_queue(
+            &queue,
+            path.to_str().unwrap(),
+            Some("https://freshcrab.lab.example".to_string()),
+        ) else {
+            panic!("disk queue opens while the lock is held");
+        };
+        assert_eq!(
+            disk.notifier().ui_base_url().as_deref(),
+            Some("https://freshcrab.lab.example")
+        );
     }
 
     #[test]
@@ -10773,6 +13032,7 @@ mod tests {
                 budget: published.budget,
                 cycle: published.cycle,
                 poll: published.poll,
+                coverage: published.coverage,
                 tool_metrics: published.tool_metrics,
                 efficiency_metrics: published.efficiency_metrics,
             })
@@ -10786,6 +13046,7 @@ mod tests {
             &mut ScanCache::default(),
             "config.yaml",
             &state.queue,
+            &state.queue_path,
             &state.published,
             dry_run_override,
             remote,
@@ -10811,6 +13072,7 @@ mod tests {
             observer,
             published: ArcSwap::from_pointee(PublishedState::default()),
             config_path: "config.yaml".to_string(),
+            queue_path: path.to_str().unwrap().to_string(),
             dry_run_override: None,
             testing_override: None,
             mode_boundary: SharedModeBoundary::default(),
@@ -11604,6 +13866,7 @@ mod tests {
             observer: Arc::new(Mutex::new(observer)),
             published: ArcSwap::from_pointee(PublishedState::default()),
             config_path: "config.yaml".to_string(),
+            queue_path: String::new(),
             dry_run_override: None,
             testing_override: None,
             mode_boundary: SharedModeBoundary::default(),
@@ -11889,7 +14152,8 @@ mod tests {
     #[test]
     fn decide_remote_with_configured_token_records_wrong_token_refused() {
         let token = "0123456789abcdef0123456789abcdef";
-        let (queue, _dir, _path) = decide_test_queue();
+        let (queue, _dir, path) = decide_test_queue();
+        let queue_path = path.to_str().unwrap();
         let published = ArcSwap::from_pointee(PublishedState::default());
         let body = r#"{"package":"esc-pkg","fingerprint":"build:why?","decision":"retry","decided_by":"tom"}"#;
         // Wrong token: refused, nothing recorded.
@@ -11898,6 +14162,7 @@ mod tests {
         let response = handle_decide(
             &request,
             &queue,
+            queue_path,
             &published,
             &live_config(),
             None,
@@ -11913,6 +14178,7 @@ mod tests {
         let response = handle_decide(
             &request,
             &queue,
+            queue_path,
             &published,
             &live_config(),
             None,
@@ -11923,6 +14189,7 @@ mod tests {
         let response = handle_decide(
             &request,
             &queue,
+            queue_path,
             &published,
             &live_config(),
             None,
@@ -11935,6 +14202,7 @@ mod tests {
         let response = handle_decide(
             &request,
             &queue,
+            queue_path,
             &published,
             &live_config(),
             None,
@@ -11959,7 +14227,7 @@ mod tests {
         {
             let locked = queue.lock().unwrap();
             let entry = locked.find("esc-pkg").unwrap();
-            let view = entry_view(entry, &live_config(), false, &queue);
+            let view = entry_view(entry, &live_config(), false, &queue, &canned_snapshot());
             let decision = view.decision.as_ref().expect("escalated binding");
             assert_eq!(decision.decision_revision, revision);
             let json = serde_json::to_string(&view).unwrap();
@@ -11967,7 +14235,7 @@ mod tests {
             let mut pending = entry.clone();
             pending.status = "pending".to_string();
             assert!(
-                entry_view(&pending, &live_config(), false, &queue)
+                entry_view(&pending, &live_config(), false, &queue, &canned_snapshot())
                     .decision
                     .is_none()
             );
@@ -12063,7 +14331,7 @@ mod tests {
         let viewed_revision = {
             let locked = queue.lock().unwrap();
             let entry = locked.find("esc-pkg").unwrap();
-            entry_view(entry, &live_config(), false, &queue)
+            entry_view(entry, &live_config(), false, &queue, &canned_snapshot())
                 .decision
                 .expect("escalated binding")
                 .decision_revision
@@ -12263,7 +14531,7 @@ mod tests {
             let hotfix = locked.find_for("esc-pkg", "hot").unwrap().clone();
             drop(locked);
             assert!(
-                entry_view(&hotfix, &live_config(), false, &queue)
+                entry_view(&hotfix, &live_config(), false, &queue, &canned_snapshot())
                     .decision
                     .is_none()
             );
@@ -13406,6 +15674,7 @@ mod tests {
             observer: Arc::clone(&observer),
             published: ArcSwap::from_pointee(PublishedState::default()),
             config_path: "config.yaml".to_string(),
+            queue_path: String::new(),
             dry_run_override: None,
             testing_override: None,
             mode_boundary: SharedModeBoundary::default(),
@@ -13555,6 +15824,7 @@ mod tests {
             observer: Arc::clone(&observer),
             published: ArcSwap::from_pointee(PublishedState::default()),
             config_path: "config.yaml".to_string(),
+            queue_path: String::new(),
             dry_run_override: None,
             testing_override: None,
             mode_boundary: SharedModeBoundary::default(),
@@ -13657,6 +15927,7 @@ mod tests {
             queue: Arc::new(Mutex::new(queue)),
             observer: test_observer(path.to_str().unwrap()),
             config_path: path.to_str().unwrap().to_string() + ".missing-config.yaml",
+            queue_path: String::new(),
             dry_run_override: None,
             testing_override: None,
             mode_boundary: SharedModeBoundary::default(),
@@ -13723,6 +15994,7 @@ mod tests {
             observer: Arc::clone(&observer),
             published: ArcSwap::from_pointee(PublishedState::default()),
             config_path: path.to_str().unwrap().to_string() + ".missing-config.yaml",
+            queue_path: String::new(),
             dry_run_override: None,
             testing_override: None,
             mode_boundary: SharedModeBoundary::default(),
@@ -13806,6 +16078,7 @@ mod tests {
             observer: test_observer(path.to_str().unwrap()),
             published: ArcSwap::from_pointee(PublishedState::default()),
             config_path: path.to_str().unwrap().to_string() + ".missing-config.yaml",
+            queue_path: String::new(),
             dry_run_override: None,
             testing_override: None,
             mode_boundary: SharedModeBoundary::default(),
@@ -14322,6 +16595,7 @@ mod tests {
             queue: Arc::new(Mutex::new(queue)),
             observer: test_observer(path.to_str().unwrap()),
             config_path: path.to_string_lossy().into_owned(),
+            queue_path: String::new(),
             dry_run_override: None,
             testing_override: None,
             mode_boundary: SharedModeBoundary::default(),
@@ -14407,6 +16681,7 @@ mod tests {
             queue: Arc::new(Mutex::new(queue)),
             observer: test_observer(path.to_str().unwrap()),
             config_path: path.to_str().unwrap().to_string() + ".missing-config.yaml",
+            queue_path: String::new(),
             dry_run_override: None,
             testing_override: None,
             mode_boundary: SharedModeBoundary::default(),
@@ -14485,6 +16760,7 @@ mod tests {
             queue: Arc::new(Mutex::new(queue)),
             observer: test_observer(path.to_str().unwrap()),
             config_path: path.to_str().unwrap().to_string() + ".missing-config.yaml",
+            queue_path: String::new(),
             dry_run_override: None,
             testing_override: None,
             mode_boundary: SharedModeBoundary::default(),
@@ -14541,6 +16817,7 @@ mod tests {
             queue: Arc::new(Mutex::new(queue)),
             observer: test_observer(path.to_str().unwrap()),
             config_path: path.to_str().unwrap().to_string() + ".missing-config.yaml",
+            queue_path: String::new(),
             dry_run_override: None,
             testing_override: None,
             mode_boundary: SharedModeBoundary::default(),
@@ -14588,6 +16865,7 @@ mod tests {
             queue: Arc::new(Mutex::new(queue)),
             observer: test_observer(path.to_str().unwrap()),
             config_path: path.to_str().unwrap().to_string() + ".missing-config.yaml",
+            queue_path: String::new(),
             dry_run_override: None,
             testing_override: None,
             mode_boundary: SharedModeBoundary::default(),
@@ -14981,6 +17259,7 @@ mod tests {
                 &mut ScanCache::default(),
                 "config.yaml",
                 &queue,
+                dir.path().join("queue.json").to_str().unwrap(),
                 &published,
                 None,
                 testing_override,
@@ -15989,6 +18268,7 @@ mod tests {
             &mut ScanCache::default(),
             "config.yaml",
             &queue,
+            dir.path().join("queue.json").to_str().unwrap(),
             &published,
             Some(true),
             None,
@@ -16174,6 +18454,7 @@ mod tests {
                 &mut ScanCache::default(),
                 "config.yaml",
                 &queue,
+                dir.path().join("queue.json").to_str().unwrap(),
                 &published,
                 None,
                 None,
@@ -16194,6 +18475,7 @@ mod tests {
                 &mut ScanCache::default(),
                 "config.yaml",
                 &queue,
+                dir.path().join("queue.json").to_str().unwrap(),
                 &published,
                 None,
                 None,
@@ -16225,6 +18507,7 @@ mod tests {
             &mut ScanCache::default(),
             "config.yaml",
             &queue,
+            dir.path().join("queue.json").to_str().unwrap(),
             &published,
             None,
             None,

@@ -419,7 +419,16 @@ fn retry_view_matches_post_for_live_queue_guards() {
         }
         queue.save(&DryRun::new(false)).unwrap();
         refresh_published_snapshot(&state.published, &queue);
-        assert!(run_controls::control(&entry, &config, &state.queue).is_none());
+        let snapshot = state.read_published().unwrap().snapshot;
+        // While the queue is held (a cycle), the control renders
+        // from the snapshot approximation unless another entry
+        // for the work item is in flight; the live entry-view
+        // below matches the POST exactly.
+        assert_eq!(
+            run_controls::control(&entry, &config, &state.queue, &snapshot).is_some(),
+            reason != "in-flight",
+            "{reason}"
+        );
         drop(queue);
         let route = |request| {
             route_decide_published_test(&request, &state, &config, None, Some(loopback_addr()))
@@ -449,13 +458,17 @@ fn retry_view_matches_post_for_live_queue_guards() {
 }
 
 #[test]
-fn retry_recovers_poisoned_queue_but_not_contention() {
+fn retry_renders_during_contention_and_recovers_poisoned_queue() {
     let (state, _dir, _) = fixture();
     let mut config = live_config();
     config.packages.push("stopped".into());
+    let snapshot = state.read_published().unwrap().snapshot;
     let held = state.queue.lock().unwrap();
     let entry = held.find("stopped").unwrap().clone();
-    assert!(run_controls::control(&entry, &config, &state.queue).is_none());
+    // During a cycle the retry control renders from the
+    // published snapshot instead of disappearing; the handler
+    // re-validates before anything records.
+    assert!(run_controls::control(&entry, &config, &state.queue, &snapshot).is_some());
     drop(held);
     let other = Arc::clone(&state);
     assert!(
@@ -466,7 +479,7 @@ fn retry_recovers_poisoned_queue_but_not_contention() {
         .join()
         .is_err()
     );
-    assert!(run_controls::control(&entry, &config, &state.queue).is_some());
+    assert!(run_controls::control(&entry, &config, &state.queue, &snapshot).is_some());
 }
 
 #[test]
@@ -488,7 +501,7 @@ fn retry_checks_scope_at_post_and_dispatch() {
     unlisted.packages = vec!["other".into()];
     for cfg in [&excluded, &unlisted] {
         assert_eq!(send(cfg), 409);
-        assert!(run_controls::control(&entry, cfg, &state.queue).is_none());
+        assert!(run_controls::control(&entry, cfg, &state.queue, &canned_snapshot()).is_none());
     }
     assert_eq!(send(&config), 200);
     let mut q = state.queue.lock().unwrap();
@@ -665,7 +678,7 @@ fn worker_controls_audit_every_response_without_unvalidated_identity() {
         .lines()
         .filter(|l| l.contains("peer=") && l.contains("status="))
         .collect();
-    let statuses = [405, 503, 503, 403, 415, 409, 400, 400, 503, 200, 200, 409];
+    let statuses = [405, 503, 503, 403, 415, 409, 400, 400, 200, 200, 200, 409];
     assert_eq!(audit.len(), statuses.len(), "{stderr}");
     for (line, status) in audit.iter().zip(statuses) {
         assert!(line.contains(&format!("status={status}")), "{line}");
@@ -676,17 +689,17 @@ fn worker_controls_audit_every_response_without_unvalidated_identity() {
         );
     }
     assert!(audit.last().unwrap().contains("Retry("));
-    // The queue-locked 503 carries its reason on the same
-    // outcome line instead of a standalone detail line.
+    // The cancel issued while a cycle holds the queue lands
+    // on the coordinated disk path and audits as recorded,
+    // never as a queue-locked refusal.
     assert!(
-        audit[8].contains("status=503")
-            && audit[8].contains("worker control refused: queue locked by a cycle"),
+        audit[8].contains("status=200") && audit[8].contains("package=active"),
         "{}",
         audit[8]
     );
     assert_eq!(
         stderr.matches("queue locked by a cycle").count(),
-        1,
+        0,
         "{stderr}"
     );
     assert!(!stderr.contains("forged"));

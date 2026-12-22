@@ -3759,6 +3759,14 @@ pub struct Queue {
     /// in memory was swept by this daemon since the load, so the
     /// disk copy carrying it is stale and must not resurrect it.
     loaded_pending_cleanups: std::collections::HashSet<String>,
+    /// The update checks as loaded (or as last successfully
+    /// saved): the oracle for the check merge in
+    /// `merge_loaded_state` — a check in this snapshot but not
+    /// on disk was pruned by a coordinated writer and must not
+    /// resurrect past the admission cap; one on disk but not in
+    /// memory was removed by this daemon since the load and
+    /// stays removed unless the disk copy completed meanwhile.
+    loaded_update_checks: Vec<Check>,
     /// Entries whose assignment lock this process took since the
     /// load, keyed by (package, instance): a lock the live daemon
     /// took wins a merge even when the snapshot — refreshed by our
@@ -3915,6 +3923,444 @@ pub const HEARTBEAT_SAVE_ATTEMPTS: u32 = 10;
 /// it lands. Fifty milliseconds bounds ten retries to half a second
 /// worst case, well inside a heartbeat's patience.
 pub const HEARTBEAT_SAVE_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Why a coordinated operator action did not land: the act refused,
+/// the store failed, or the file kept moving under every attempt.
+#[derive(Debug)]
+pub enum CoordinatedError<E> {
+    Act(E),
+    Store(QueueError),
+    ChangedExhausted,
+}
+
+/// One generation of the store rows a coordinated act can touch.
+/// The act returns the rows as its landing attempt found them and
+/// as it left them: the overlay diffs the two and applies only
+/// the fields the act changed onto the published snapshot, so the
+/// snapshot's cycle progress on the same row is never replaced by
+/// the stale disk row, and a writer landing during the promotion
+/// save never leaks into the overlay either.
+pub struct DiskRows {
+    pub entries: Vec<QueueEntry>,
+    pub reviews: Vec<ReviewRecord>,
+}
+
+impl DiskRows {
+    pub fn of(queue: &Queue) -> Self {
+        DiskRows {
+            entries: queue.entries.clone(),
+            reviews: queue.reviews.clone(),
+        }
+    }
+}
+
+/// Whether an entry's operator-action binding moved between two
+/// generations of the row: the handoff question (fingerprint and
+/// opaque decision revision), the run (generation and spawn run
+/// id), or the held filing a testing-review decision answers.
+/// An operator act validated against the older binding — a
+/// decide, a cancel, a retry — must not land on the newer one:
+/// the field-by-field merge and the snapshot overlay both check
+/// this before adopting the act's fields, because the act's own
+/// fields (status, decision, cancellation) can read untouched
+/// against the load-time snapshot while the binding they answer
+/// moved in another field.
+pub(crate) fn entry_binding_moved(current: &QueueEntry, base: &QueueEntry) -> bool {
+    fn question(entry: &QueueEntry) -> Option<(&String, &String)> {
+        entry
+            .handoff
+            .as_ref()
+            .map(|handoff| (&handoff.fingerprint, &handoff.decision_revision))
+    }
+    question(current) != question(base)
+        || current.run_generation != base.run_generation
+        || current.spawn_record.as_ref().map(|spawn| &spawn.run_id)
+            != base.spawn_record.as_ref().map(|spawn| &spawn.run_id)
+        || current.pending_filing.as_ref().map(|filing| &filing.tree)
+            != base.pending_filing.as_ref().map(|filing| &filing.tree)
+        || current.testing_graduation_streak != base.testing_graduation_streak
+}
+
+/// The review-record half of [`entry_binding_moved`]: the
+/// escalation question (opaque revision), the reviewed head, or
+/// the accept binding moved, so a human or testing-review
+/// decision validated against the older record must not adopt
+/// onto the newer one.
+pub(crate) fn record_binding_moved(current: &ReviewRecord, base: &ReviewRecord) -> bool {
+    current.escalation_revision != base.escalation_revision
+        || current.head != base.head
+        || current.binding != base.binding
+}
+
+/// Whether a disk-diff field is claim/heartbeat-shaped, so
+/// it still adopts when an act bundled beside it suppresses:
+/// the lock and its spawn/revoke companions, the assignment
+/// count, identity, the journal (judged per event below),
+/// and a claim's pending-to-in_progress status. The drain
+/// brake's flips are exempt in the brake direction only —
+/// `testing` set, `testing_graduated` revoked: a brake pulled
+/// mid-cycle (`drain_hold_pending` on disk) is not an act
+/// answering a stale question, and suppressing it would let
+/// the daemon save overwrite the hold. Graduation itself
+/// (the reverse flip, with its decision slot) stays an act.
+fn entry_disk_diff_exempt(key: &str, disk: &QueueEntry, snapshot: &QueueEntry) -> bool {
+    matches!(
+        key,
+        "lock"
+            | "spawn_record"
+            | "revoked_at"
+            | "attempts"
+            | "updated_at"
+            | "events"
+            | "package"
+            | "instance"
+            | "created_at"
+    ) || (key == "status"
+        && disk.status == "in_progress"
+        && matches!(snapshot.status.as_str(), "pending" | "in_progress"))
+        || (key == "testing" && !snapshot.testing && disk.testing)
+        || (key == "testing_graduated" && snapshot.testing_graduated && !disk.testing_graduated)
+}
+
+/// The record half of [`entry_disk_diff_exempt`]: a record
+/// heartbeat or takeover diffs only the lock; the audit log
+/// rides the act it traces and is judged with it, never as
+/// an act of its own. The drain brake setting `testing_held`
+/// is exempt in that direction, like the entry brake flips;
+/// clearing the hold stays judged with the act that clears it.
+fn record_disk_diff_exempt(key: &str, disk: &ReviewRecord, snapshot: &ReviewRecord) -> bool {
+    matches!(
+        key,
+        "lock" | "updated_at" | "audit_log" | "instance" | "reference"
+    ) || (key == "testing_held" && !snapshot.testing_held && disk.testing_held)
+}
+
+/// Whether a disk-diff field is lifecycle-shaped, so it does
+/// not by itself make the write an operator act: claim
+/// completion (a bare blocked/done/pending status, a filed
+/// or pending filing, gate stamps), worker reports (a stuck
+/// handoff, an action intent), and discovery refresh
+/// (versions, wait, source states, escalation markers) all
+/// land on disk beside claims and must adopt like the claim
+/// does — the provisional-completion merge depends on it.
+/// Every operator act diffs at least one field outside this
+/// set or leaves a non-exempt journal event: decide and
+/// graduation their decision slots, cancel and retry the
+/// cancellation, clear-backoff a wait clear (judged below),
+/// an external event its journal transition. A field a
+/// future act adds defaults to act, never to a smuggle past
+/// the binding backstop, and bundling a claim or a
+/// completion beside an act cannot hide the act.
+fn entry_disk_diff_lifecycle(key: &str) -> bool {
+    matches!(
+        key,
+        "status"
+            | "sr_id"
+            | "filed_at"
+            | "filed_filing"
+            | "gate_stamp"
+            | "ocr_verdict"
+            | "blocked_ocr"
+            | "handoff"
+            | "escalation_reason"
+            | "escalated_at"
+            | "escalation_notified"
+            | "escalation_pending"
+            | "declined_filing"
+            | "action_intent"
+            | "wait"
+            | "source_states"
+            | "cves"
+            | "factory_version"
+            | "upstream_version"
+            | "source"
+            | "fix_work_origin"
+            | "target"
+            | "kind"
+            | "testing"
+            | "comparison_id"
+            | "obs_build"
+            | "obs_submission"
+    )
+}
+
+/// The record half of [`entry_disk_diff_lifecycle`]:
+/// discovery refresh (head, binding, reviews, checks,
+/// escalation and approval evidence), verdict consumption
+/// and forward evaluation, grace and self-filed state, and
+/// a bare status transition are lifecycle; a human or
+/// testing-review decision, a staged pending grade, and a
+/// wait clear are the acts.
+fn record_disk_diff_lifecycle(key: &str) -> bool {
+    matches!(
+        key,
+        "status"
+            | "instance_url"
+            | "credential_ref"
+            | "backend"
+            | "title"
+            | "author"
+            | "bugzilla_status"
+            | "head"
+            | "review_state"
+            | "reviews"
+            | "review_sha"
+            | "asked_reviewers"
+            | "asked_teams"
+            | "check_state"
+            | "checks"
+            | "check_sha"
+            | "tier"
+            | "signal_snapshot"
+            | "ruleset_version"
+            | "matched_rule"
+            | "action"
+            | "escalation_reason"
+            | "escalated_at"
+            | "escalation_question"
+            | "escalation_fingerprint"
+            | "escalation_revision"
+            | "human_decision_at"
+            | "approval_approver"
+            | "approval_review_id"
+            | "approval_snapshot"
+            | "approval_head"
+            | "approval_at"
+            | "binding"
+            | "verdict"
+            | "verdict_role"
+            | "verdict_grader"
+            | "stamp_key"
+            | "fix_work_routed_key"
+            | "hold"
+            | "forward_verdict"
+            | "forward_factory_package"
+            | "forward_decided_at"
+            | "validator_refusal_rule"
+            | "validator_refusal_count"
+            | "grace_until"
+            | "grace_tier"
+            | "grace_fingerprint"
+            | "grace_started"
+            | "grace_periods"
+            | "last_checked"
+            | "pending_action_intent"
+            | "attempts"
+            | "self_filed"
+            | "self_filed_id"
+            | "self_filed_at"
+    )
+}
+
+/// Whether a journal event the disk write added is
+/// claim/working-shaped: a claim, or a working-phase
+/// transition that rides the lock. A resolved, escalated,
+/// blocked, waiting-user, ready-to-file, or queued event is
+/// an operator act's trace.
+fn entry_journal_event_exempt(event: &QueueEvent) -> bool {
+    event.event == "claimed" || BOARD_WORKING_PHASES.contains(&event.to.as_str())
+}
+
+/// Whether the disk entry carries an operator act against
+/// the load-time snapshot: any field diff outside the
+/// claim and lifecycle sets, a clear-backoff wait clear
+/// inside the pending filing, or a non-exempt journal event
+/// the snapshot lacks.
+fn entry_disk_operator_act(
+    disk: &QueueEntry,
+    snapshot: &QueueEntry,
+    disk_v: &serde_json::Value,
+    snap_v: &serde_json::Value,
+) -> bool {
+    // Clear-backoff clears an unreadable retry wait inside
+    // the filing; a filing appearing or changing tree is a
+    // completion report, judged lifecycle above.
+    let wait_cleared = match (&snapshot.pending_filing, &disk.pending_filing) {
+        (Some(before), Some(after)) => before.retry_after.is_some() && after.retry_after.is_none(),
+        _ => false,
+    };
+    let field_act = match (disk_v.as_object(), snap_v.as_object()) {
+        (Some(disk_map), Some(snap_map)) => {
+            disk_map.iter().any(|(key, value)| {
+                snap_map.get(key) != Some(value)
+                    && key != "pending_filing"
+                    && !entry_disk_diff_exempt(key, disk, snapshot)
+                    && !entry_disk_diff_lifecycle(key)
+            }) || snap_map.keys().any(|key| {
+                !disk_map.contains_key(key)
+                    && key != "pending_filing"
+                    && !entry_disk_diff_exempt(key, disk, snapshot)
+                    && !entry_disk_diff_lifecycle(key)
+            })
+        }
+        _ => false,
+    };
+    wait_cleared
+        || field_act
+        || disk
+            .events
+            .iter()
+            .any(|event| !snapshot.events.contains(event) && !entry_journal_event_exempt(event))
+}
+
+/// The record half of [`entry_disk_operator_act`]: a wait
+/// clear (cooldown or submitter retry going from set to
+/// cleared) is the clear-backoff act; setting a wait is
+/// lifecycle.
+fn record_disk_operator_act(
+    disk: &ReviewRecord,
+    snapshot: &ReviewRecord,
+    disk_v: &serde_json::Value,
+    snap_v: &serde_json::Value,
+) -> bool {
+    let wait_cleared = (snapshot.cooldown_until.is_some() && disk.cooldown_until.is_none())
+        || (snapshot.submitter_retry_after.is_some() && disk.submitter_retry_after.is_none());
+    let field_act = match (disk_v.as_object(), snap_v.as_object()) {
+        (Some(disk_map), Some(snap_map)) => {
+            disk_map.iter().any(|(key, value)| {
+                snap_map.get(key) != Some(value)
+                    && key != "cooldown_until"
+                    && key != "submitter_retry_after"
+                    && !record_disk_diff_exempt(key, disk, snapshot)
+                    && !record_disk_diff_lifecycle(key)
+            }) || snap_map.keys().any(|key| {
+                !disk_map.contains_key(key)
+                    && key != "cooldown_until"
+                    && key != "submitter_retry_after"
+                    && !record_disk_diff_exempt(key, disk, snapshot)
+                    && !record_disk_diff_lifecycle(key)
+            })
+        }
+        _ => false,
+    };
+    wait_cleared || field_act
+}
+
+/// The trace a suppressed disk act leaves: the journal and
+/// audit log name the suppression instead of claiming the
+/// act landed, and the daemon log carries the same line.
+const SUPPRESSED_BINDING_TRACE: &str =
+    "disk operator act suppressed: binding moved since load; re-act against the current row";
+const SUPPRESSED_SIBLING_TRACE: &str =
+    "disk retry suppressed: an in-flight sibling exists for the work item";
+
+/// Run one operator action on the queue store without the exclusive
+/// lock: load read-only, run the act, and save only when the file
+/// has not moved under the load — reloading and re-applying the act
+/// when it has. The daemon holds the exclusive lock across a cycle,
+/// so this coordinated path is how an operator action (a CLI decide,
+/// a dashboard mutation during a cycle) lands while a cycle runs;
+/// the daemon's next save merges the landed change field by field
+/// (see `Queue::merge_disk_changes`). The act runs once per attempt,
+/// so it must re-validate its binding against the queue it is given
+/// and be re-runnable. It returns its value and whether it changed
+/// the store, so a read-only act never writes. A landed save flushes
+/// the notifications the act recorded; a refused save or a read-only
+/// act discards them, so a retry never re-records state that never
+/// landed and a preview never leaks a pending notification into a
+/// later flush. Returns the value and the rows before and after
+/// the landing attempt.
+pub fn coordinated_disk_action<T, E, F>(
+    queue_path: &str,
+    dry_run: &DryRun,
+    notifier: Notifier,
+    mut act: F,
+) -> Result<(T, DiskRows, DiskRows), CoordinatedError<E>>
+where
+    F: FnMut(&mut Queue) -> Result<(T, bool), E>,
+{
+    for attempt in 1..=HEARTBEAT_SAVE_ATTEMPTS {
+        let mut queue = Queue::open_read(queue_path).map_err(CoordinatedError::Store)?;
+        queue.set_notifier(notifier.clone());
+        let before = DiskRows::of(&queue);
+        match act(&mut queue) {
+            Ok((value, false)) => {
+                notifier.discard_pending();
+                let after = DiskRows::of(&queue);
+                return Ok((value, before, after));
+            }
+            Ok((value, true)) => match queue.save_if_unmodified(dry_run) {
+                Ok(GuardedSave::Written) => {
+                    // Capture the landed rows before the promotion
+                    // save: its reload on a racing writer must not
+                    // widen the overlay past this act's own change.
+                    let after = DiskRows::of(&queue);
+                    notifier.flush_recorded(dry_run);
+                    persist_delivered_markers(queue_path, dry_run, &notifier, &mut queue);
+                    return Ok((value, before, after));
+                }
+                Ok(GuardedSave::Changed) => {
+                    notifier.discard_pending();
+                    if attempt == HEARTBEAT_SAVE_ATTEMPTS {
+                        break;
+                    }
+                    std::thread::sleep(HEARTBEAT_SAVE_RETRY_DELAY);
+                }
+                Err(e) => {
+                    notifier.discard_pending();
+                    return Err(CoordinatedError::Store(e));
+                }
+            },
+            Err(e) => {
+                notifier.discard_pending();
+                return Err(CoordinatedError::Act(e));
+            }
+        }
+    }
+    Err(CoordinatedError::ChangedExhausted)
+}
+
+/// Persist the delivered-notification markers a flush just earned:
+/// a pending notification the flush delivered must move onto its
+/// delivered marker in the file, or the next run re-sends it. The
+/// promotion save is guarded like the act's; a writer landing
+/// between the two saves answers `Changed`, so reload and promote
+/// on the fresh store (the notifier's sent set is the evidence,
+/// not the stale queue) instead of silently dropping the marker.
+/// Bounded like the act; exhaustion or a store error only risks
+/// one duplicate, never a loss, and says so.
+fn persist_delivered_markers(
+    queue_path: &str,
+    dry_run: &DryRun,
+    notifier: &Notifier,
+    queue: &mut Queue,
+) {
+    for attempt in 1..=HEARTBEAT_SAVE_ATTEMPTS {
+        if !queue.promote_delivered_notifications() {
+            return;
+        }
+        match queue.save_if_unmodified(dry_run) {
+            Ok(GuardedSave::Written) => return,
+            Ok(GuardedSave::Changed) => {
+                if attempt == HEARTBEAT_SAVE_ATTEMPTS {
+                    break;
+                }
+                std::thread::sleep(HEARTBEAT_SAVE_RETRY_DELAY);
+                match Queue::open_read(queue_path) {
+                    Ok(fresh) => {
+                        *queue = fresh;
+                        queue.set_notifier(notifier.clone());
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "could not persist delivered-notification markers ({e}): the next run may re-send once"
+                        );
+                        return;
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!(
+                    "could not persist delivered-notification markers ({e}): the next run may re-send once"
+                );
+                return;
+            }
+        }
+    }
+    eprintln!(
+        "could not persist delivered-notification markers (queue kept changing): the next run may re-send once"
+    );
+}
 
 /// The reason recorded when the daily SR cap stops a filing, shared
 /// by the dispatcher's skip and the submitter's refusal so both
@@ -4543,6 +4989,7 @@ impl Queue {
             merged_away_spawns: Default::default(),
             loaded_reviews: std::collections::HashMap::new(),
             loaded_pending_cleanups: std::collections::HashSet::new(),
+            loaded_update_checks: Vec::new(),
             entry_locks_taken: std::collections::HashSet::new(),
             merge_baselines: std::collections::HashMap::new(),
             record_locks_taken: std::collections::HashSet::new(),
@@ -4798,6 +5245,7 @@ impl Queue {
             .iter()
             .map(|c| c.run_id.clone())
             .collect();
+        self.loaded_update_checks = self.update_checks.clone();
         // A lock this process took stays taken only while the entry
         // or record still holds a lock: releasing it (or dropping
         // the entry) releases the claim, so a later disk lock for
@@ -4872,15 +5320,68 @@ impl Queue {
 
     // Only entries and reviews mirror the daemon merge; preview must not advance its save baseline.
     pub(crate) fn merged_scope_view(&self, disk: &StatusQueue) -> Result<StatusQueue, QueueError> {
+        self.merged_scope_view_seeded(None, disk)
+    }
+
+    /// The scope view for a mutation during a cycle: the disk
+    /// queue alone predates the cycle, so entries and records the
+    /// daemon created or moved in memory are missing from it and
+    /// a scope confirmation computed from disk alone would not
+    /// bind their impact. Seed the view from the published
+    /// snapshot (the daemon's stage-boundary state) with the
+    /// disk rows as the merge oracle. A shared row keeps the
+    /// snapshot's fields — without the cycle-start baseline a
+    /// field the snapshot moved cannot be told from a field a
+    /// coordinated writer moved on disk, and the snapshot is
+    /// the newer state; the writer's disk change binds through
+    /// the persisted impact leg the confirmation also covers.
+    /// Disk-only rows are adopted whole.
+    pub(crate) fn merged_scope_view_from_snapshot(
+        &self,
+        snapshot_entries: &[QueueEntry],
+        snapshot_reviews: &[ReviewRecord],
+        disk: &StatusQueue,
+    ) -> Result<StatusQueue, QueueError> {
+        self.merged_scope_view_seeded(Some((snapshot_entries, snapshot_reviews)), disk)
+    }
+
+    fn merged_scope_view_seeded(
+        &self,
+        snapshot: Option<(&[QueueEntry], &[ReviewRecord])>,
+        disk: &StatusQueue,
+    ) -> Result<StatusQueue, QueueError> {
         let mut view = Self::empty(&self.path, None);
-        view.entries.clone_from(&self.entries);
-        view.reviews.clone_from(&self.reviews);
-        view.loaded_entries.clone_from(&self.loaded_entries);
-        view.loaded_reviews.clone_from(&self.loaded_reviews);
-        view.merge_baselines.clone_from(&self.merge_baselines);
-        view.entry_locks_taken.clone_from(&self.entry_locks_taken);
-        view.record_locks_taken.clone_from(&self.record_locks_taken);
-        view.merge_loaded_state(disk)?;
+        match snapshot {
+            Some((entries, reviews)) => {
+                view.entries = entries.to_vec();
+                view.reviews = reviews.to_vec();
+                view.loaded_entries = disk
+                    .entries
+                    .iter()
+                    .map(|e| ((e.package.clone(), e.instance.clone()), e.clone()))
+                    .collect();
+                view.loaded_reviews = disk
+                    .reviews
+                    .iter()
+                    .map(|r| ((r.instance.clone(), r.reference.clone()), r.clone()))
+                    .collect();
+                view.loaded_update_checks = disk.update_checks.clone();
+                view.update_checks = disk.update_checks.clone();
+            }
+            None => {
+                view.entries.clone_from(&self.entries);
+                view.reviews.clone_from(&self.reviews);
+                view.loaded_entries.clone_from(&self.loaded_entries);
+                view.loaded_reviews.clone_from(&self.loaded_reviews);
+                view.merge_baselines.clone_from(&self.merge_baselines);
+                view.entry_locks_taken.clone_from(&self.entry_locks_taken);
+                view.record_locks_taken.clone_from(&self.record_locks_taken);
+                view.loaded_update_checks
+                    .clone_from(&self.loaded_update_checks);
+                view.update_checks.clone_from(&self.update_checks);
+            }
+        }
+        view.merge_loaded_state(disk, false)?;
         Ok(StatusQueue {
             queue: view,
             missing: disk.missing,
@@ -4916,7 +5417,7 @@ impl Queue {
             );
             return Ok((false, None));
         }
-        let merged = self.merge_loaded_state(&disk)?;
+        let merged = self.merge_loaded_state(&disk, true)?;
         if merged {
             self.loaded_mtime = disk.loaded_mtime;
             self.loaded_hash = disk.loaded_hash;
@@ -4924,18 +5425,86 @@ impl Queue {
         Ok((merged, Some(text)))
     }
 
-    fn merge_loaded_state(&mut self, disk: &Self) -> Result<bool, QueueError> {
+    /// `trace_suppression` is false only for the scope view:
+    /// a preview suppresses the same fields but must not
+    /// append journal/audit traces or log a suppression no
+    /// save will persist.
+    fn merge_loaded_state(
+        &mut self,
+        disk: &Self,
+        trace_suppression: bool,
+    ) -> Result<bool, QueueError> {
         self.comparisons_dirty |= disk.comparisons_dirty;
         let mut merged =
             self.loaded_hash != disk.loaded_hash && self.outcomes.merge_disk(&disk.outcomes);
-        // Only guarded writers append; cycle outcomes apply by ID after this merge.
-        if self.update_checks != disk.update_checks {
-            self.update_checks.clone_from(&disk.update_checks);
-            merged = true;
-        }
         // One clock reading for the whole merge: staleness is
-        // judged at the same instant for every entry and record.
+        // judged at the same instant for every check, entry
+        // and record.
         let now = now_unix();
+        // Update checks merge by id against the load-time
+        // snapshot, like entries and cleanups: a guarded writer
+        // appends a request while the cycle records an outcome
+        // in memory, and neither side may erase the other. A
+        // completed outcome wins over a pending copy of the same
+        // check; the later completion wins between two completed
+        // copies (a tie keeps the in-memory copy). Removals are
+        // honoured both ways: a check the disk writer pruned at
+        // the admission cap (in the snapshot, unchanged in
+        // memory, gone from disk) stays pruned instead of
+        // resurrecting past the cap on this save, and a check
+        // this daemon removed since the load (in the snapshot,
+        // gone from memory, unchanged on disk) stays removed.
+        // A pruned check the daemon moved in memory survives
+        // the retain, so the merged list is pruned toward the
+        // cap below: the fresh completion and the writer's new
+        // check both stand, the next expendable check goes.
+        // Nothing expendable leaves the union past the cap
+        // until cooldown; see `prune_to_cap`.
+        let loaded_checks = self.loaded_update_checks.clone();
+        let before_len = self.update_checks.len();
+        self.update_checks.retain(|check| {
+            disk.update_checks.iter().any(|c| c.id == check.id)
+                || loaded_checks
+                    .iter()
+                    .find(|c| c.id == check.id)
+                    .is_none_or(|loaded| loaded != check)
+        });
+        merged |= self.update_checks.len() != before_len;
+        for check in &disk.update_checks {
+            match self.update_checks.iter_mut().find(|c| c.id == check.id) {
+                Some(existing) => {
+                    let adopt = match (
+                        existing.outcome == crate::queue::checks::Outcome::Pending,
+                        check.outcome == crate::queue::checks::Outcome::Pending,
+                    ) {
+                        (true, false) => true,
+                        (false, false) => check.completed_at > existing.completed_at,
+                        _ => false,
+                    };
+                    if adopt && *existing != *check {
+                        *existing = check.clone();
+                        merged = true;
+                    }
+                }
+                None => {
+                    // Gone from memory but unchanged on disk since
+                    // the load: this daemon removed it; the stale
+                    // disk copy must not resurrect it. A disk copy
+                    // that moved since the load (a completion the
+                    // daemon has not seen) is adopted.
+                    let removed_here = loaded_checks
+                        .iter()
+                        .find(|c| c.id == check.id)
+                        .is_some_and(|loaded| loaded == check);
+                    if !removed_here {
+                        self.update_checks.push(check.clone());
+                        merged = true;
+                    }
+                }
+            }
+        }
+        self.update_checks.sort_by_key(|c| c.id);
+        merged |= crate::queue::checks::prune_to_cap(&mut self.update_checks, now);
         // Keep instance wildcards and first-match order within each package.
         fn by_package(entries: &[QueueEntry]) -> std::collections::HashMap<&str, Vec<&QueueEntry>> {
             let mut index = std::collections::HashMap::with_capacity(entries.len());
@@ -4966,6 +5535,7 @@ impl Queue {
         // daemon never saw them, so nothing in memory conflicts.
         let mut memory = by_package(&self.entries);
         let mut additions = Vec::new();
+        let mut suppressed_creations: Vec<(String, String)> = Vec::new();
         for disk_entry in &disk.entries {
             // Work-item identity, not strict identity: an
             // empty instance is a wildcard (see
@@ -4976,6 +5546,21 @@ impl Queue {
             // work item, and the next load's compact would
             // drop the refreshed entry on an updated_at tie.
             let candidates = memory.entry(&disk_entry.package).or_default();
+            // A disk creation beside an in-flight sibling the
+            // cycle created in memory does not adopt (it would
+            // duplicate the work item) and does not vanish
+            // silently: the sibling journal traces it below. A
+            // disk row whose identity the load snapshot carries
+            // is a shared row or a restamp, never a creation.
+            if let Some(sibling) = matching_row(candidates, disk_entry)
+                && !self
+                    .loaded_entries
+                    .contains_key(&(disk_entry.package.clone(), disk_entry.instance.clone()))
+                && !sibling.matches_identity(&disk_entry.package, &disk_entry.instance)
+                && (sibling.status == "pending" || sibling.status == "in_progress")
+            {
+                suppressed_creations.push((sibling.package.clone(), sibling.instance.clone()));
+            }
             if matching_row(candidates, disk_entry).is_none() {
                 candidates.push(disk_entry);
                 additions.push(disk_entry.clone());
@@ -4991,6 +5576,51 @@ impl Queue {
         }
         drop(memory);
         self.entries.extend(additions);
+        if trace_suppression {
+            for (package, instance) in suppressed_creations {
+                // Dedup against the load-time oracle, not any
+                // historical trace: a second distinct suppressed
+                // creation in a later cycle traces again, while
+                // a repeated merge in this cycle (trace already
+                // added past the oracle) does not.
+                let oracle_traces = self
+                    .loaded_entries
+                    .get(&(package.clone(), instance.clone()))
+                    .map_or(0, |loaded| {
+                        loaded
+                            .events
+                            .iter()
+                            .filter(|event| event.event == SUPPRESSED_SIBLING_TRACE)
+                            .count()
+                    });
+                if let Some(sibling) = self
+                    .entries
+                    .iter_mut()
+                    .find(|e| e.matches_identity(&package, &instance))
+                    && sibling
+                        .events
+                        .iter()
+                        .filter(|event| event.event == SUPPRESSED_SIBLING_TRACE)
+                        .count()
+                        <= oracle_traces
+                {
+                    eprintln!(
+                        "freshcrab: {SUPPRESSED_SIBLING_TRACE} ({package} instance {instance:?})"
+                    );
+                    let phase = Self::board_phase(sibling);
+                    let journal = QueueEvent::now(
+                        &package,
+                        &instance,
+                        phase,
+                        phase,
+                        SUPPRESSED_SIBLING_TRACE,
+                        "freshcrab",
+                    );
+                    sibling.events.push(journal);
+                    merged = true;
+                }
+            }
+        }
         let mut known: std::collections::BTreeSet<(String, String)> = self
             .reviews
             .iter()
@@ -5037,7 +5667,23 @@ impl Queue {
         let mut entries_changed = false;
         let mut records_changed = false;
         let on_disk = by_package(&disk.entries);
-        for entry in self.entries.iter_mut() {
+        // In-flight siblings in memory, aligned with
+        // `self.entries`: a disk retry beside one suppresses
+        // at the merge, the backstop for a sibling created
+        // after the handler's snapshot published.
+        let in_flight_siblings: Vec<bool> = self
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(at, entry)| {
+                self.entries.iter().enumerate().any(|(other_at, other)| {
+                    other_at != at
+                        && other.matches_work_item(&entry.package, &entry.instance)
+                        && (other.status == "pending" || other.status == "in_progress")
+                })
+            })
+            .collect();
+        for (entry_at, entry) in self.entries.iter_mut().enumerate() {
             let Some(disk_entry) = on_disk
                 .get(entry.package.as_str())
                 .and_then(|candidates| matching_row(candidates, entry))
@@ -5077,6 +5723,8 @@ impl Queue {
                 daemon_took,
                 self.merge_baselines.get(&key),
                 now,
+                in_flight_siblings[entry_at],
+                trace_suppression,
             )? {
                 merged = true;
                 entries_changed = true;
@@ -5183,7 +5831,14 @@ impl Queue {
             let daemon_took = self
                 .record_locks_taken
                 .contains(&(record.instance.clone(), record.reference.clone()));
-            if Self::merge_record_fields(record, snapshot, disk_record, daemon_took, now)? {
+            if Self::merge_record_fields(
+                record,
+                snapshot,
+                disk_record,
+                daemon_took,
+                now,
+                trace_suppression,
+            )? {
                 merged = true;
                 records_changed = true;
             }
@@ -5287,6 +5942,7 @@ impl Queue {
     /// lists are the structs themselves. An entry created in memory
     /// after the load has no snapshot: the in-memory copy stands
     /// whole (see `merge_disk_changes`).
+    #[allow(clippy::too_many_arguments)]
     fn merge_entry_fields(
         entry: &mut QueueEntry,
         snapshot: Option<&QueueEntry>,
@@ -5294,12 +5950,48 @@ impl Queue {
         daemon_took: bool,
         baseline: Option<&EntryMergeBaseline>,
         now: u64,
+        in_flight_sibling: bool,
+        trace_suppression: bool,
     ) -> Result<bool, QueueError> {
         let previous = match baseline {
             Some(EntryMergeBaseline::Adopted { prior, .. }) => Some(prior.as_ref()),
             _ => None,
         };
         let Some(snapshot) = previous.or(snapshot) else {
+            // Created in memory since the load, with a
+            // different disk row under the same identity: the
+            // disk write cannot merge onto a row it never saw,
+            // and the drop traces instead of vanishing at the
+            // save that overwrites it.
+            if trace_suppression
+                && disk != entry
+                && entry
+                    .events
+                    .iter()
+                    .filter(|event| event.event == SUPPRESSED_BINDING_TRACE)
+                    .count()
+                    <= disk
+                        .events
+                        .iter()
+                        .filter(|event| event.event == SUPPRESSED_BINDING_TRACE)
+                        .count()
+            {
+                eprintln!(
+                    "freshcrab: {SUPPRESSED_BINDING_TRACE} ({} instance {:?})",
+                    entry.package, entry.instance
+                );
+                let phase = Self::board_phase(entry);
+                let journal = QueueEvent::now(
+                    &entry.package.clone(),
+                    &entry.instance.clone(),
+                    phase,
+                    phase,
+                    SUPPRESSED_BINDING_TRACE,
+                    "freshcrab",
+                );
+                entry.events.push(journal);
+                return Ok(true);
+            }
             return Ok(false);
         };
         // Only the initial stale requeue needs special treatment. On retry,
@@ -5360,12 +6052,63 @@ impl Queue {
                 }
             }
         }
+        // Binding backstop: when the entry's question, run, or
+        // held filing moved in memory since the snapshot, a disk
+        // operator act validated against the older binding (a
+        // decide's unpark, a cancel, a retry, a clear-backoff,
+        // an external event) does not adopt onto the newer one,
+        // however untouched its own fields read against the
+        // snapshot. The daemon's row stands; the operator
+        // re-acts against the current binding. Only an operator
+        // act is suppressed (see `entry_disk_operator_act`): a
+        // disk claim or takeover adoption is the merge working
+        // as designed, not a stale binding, and bundling one
+        // beside an act does not smuggle the act. A disk retry
+        // beside an in-flight sibling the cycle created in
+        // memory suppresses on the same terms: the handler
+        // snapshot and the disk queue both predated the sibling.
+        let disk_operator_act = entry_disk_operator_act(disk, snapshot, &disk_v, &snap_v);
+        let binding_moved = disk_operator_act && entry_binding_moved(entry, snapshot);
+        let retry_beside_sibling = in_flight_sibling
+            && snapshot.status == "cancelled"
+            && disk.status == "pending"
+            && snapshot
+                .cancellation
+                .as_ref()
+                .is_some_and(|c| c.phase == CancelPhase::Cancelled)
+            && disk
+                .cancellation
+                .as_ref()
+                .is_some_and(|c| c.phase == CancelPhase::Retried);
+        let suppress_act = binding_moved || retry_beside_sibling;
+        let suppression_trace = if retry_beside_sibling && !binding_moved {
+            SUPPRESSED_SIBLING_TRACE
+        } else {
+            SUPPRESSED_BINDING_TRACE
+        };
+        if suppress_act && trace_suppression {
+            eprintln!(
+                "freshcrab: {suppression_trace} ({} instance {:?})",
+                entry.package, entry.instance
+            );
+        }
         for key in keys {
             // The journal unions below, the lock merges by identity,
             // and `updated_at` takes the numeric max when anything
             // was adopted — none of the three follows the plain
             // adopt-when-untouched rule.
             if key == "events" || key == "lock" || key == "updated_at" {
+                continue;
+            }
+            // A suppressed act adopts none of its diff: every
+            // field the disk write changed since the snapshot
+            // stands at the memory value, except the
+            // claim/heartbeat-shaped fields that adopt on
+            // their own terms below.
+            if suppress_act
+                && disk_v.get(key) != snap_v.get(key)
+                && !entry_disk_diff_exempt(key, disk, snapshot)
+            {
                 continue;
             }
             // A new local take can return to the snapshot's in_progress status.
@@ -5440,13 +6183,40 @@ impl Queue {
             }
         }
         // Journal union: append disk events not already present, in
-        // disk order, then cap like `push_event`.
+        // disk order, then cap like `push_event`. A suppressed
+        // act's own events do not union — the journal must not
+        // claim a resolved or blocked transition that never
+        // landed — while a claim or working event bundled
+        // beside it still does. The suppression itself leaves
+        // one trace event, deduped across merges that run
+        // before a save persists it.
         let mut journal = entry.events.clone();
         for event in &disk.events {
-            if !journal.contains(event) {
+            if !journal.contains(event)
+                && !(suppress_act
+                    && !snapshot.events.contains(event)
+                    && !entry_journal_event_exempt(event))
+            {
                 journal.push(event.clone());
                 adopted = true;
             }
+        }
+        if suppress_act
+            && trace_suppression
+            && !journal
+                .iter()
+                .any(|event| event.event == suppression_trace && !snapshot.events.contains(event))
+        {
+            let phase = Self::board_phase(entry);
+            journal.push(QueueEvent::now(
+                &entry.package,
+                &entry.instance,
+                phase,
+                phase,
+                suppression_trace,
+                "freshcrab",
+            ));
+            adopted = true;
         }
         if journal.len() > QUEUE_EVENT_JOURNAL_CAP {
             let overflow = journal.len() - QUEUE_EVENT_JOURNAL_CAP;
@@ -5542,8 +6312,31 @@ impl Queue {
         disk: &ReviewRecord,
         daemon_took: bool,
         now: u64,
+        trace_suppression: bool,
     ) -> Result<bool, QueueError> {
         let Some(snapshot) = snapshot else {
+            if trace_suppression
+                && disk != record
+                && record
+                    .audit_log
+                    .iter()
+                    .filter(|line| line.contains(SUPPRESSED_BINDING_TRACE))
+                    .count()
+                    <= disk
+                        .audit_log
+                        .iter()
+                        .filter(|line| line.contains(SUPPRESSED_BINDING_TRACE))
+                        .count()
+            {
+                eprintln!(
+                    "freshcrab: {SUPPRESSED_BINDING_TRACE} ({:?} on {:?})",
+                    record.reference, record.instance
+                );
+                record
+                    .audit_log
+                    .push(format!("{}: {SUPPRESSED_BINDING_TRACE}", now_iso()));
+                return Ok(true);
+            }
             return Ok(false);
         };
         let mem_v = serde_json::to_value(&*record)
@@ -5564,8 +6357,37 @@ impl Queue {
                 }
             }
         }
+        // Binding backstop, the record half of the entry rule:
+        // a disk operator act validated against the older
+        // escalation, head, or accept binding does not adopt
+        // onto the record that moved past it — a human or
+        // testing-review decision, a staged pending grade, a
+        // clear-backoff wait clear, or any future act field
+        // (see `record_disk_operator_act`). A heartbeat or
+        // takeover diffs only the lock and stays exempt.
+        let disk_operator_act = record_disk_operator_act(disk, snapshot, &disk_v, &snap_v);
+        let binding_moved = disk_operator_act && record_binding_moved(record, snapshot);
+        if binding_moved && trace_suppression {
+            eprintln!(
+                "freshcrab: {SUPPRESSED_BINDING_TRACE} ({:?} on {:?})",
+                record.reference, record.instance
+            );
+        }
         for key in keys {
             if key == "lock" || key == "updated_at" {
+                continue;
+            }
+            // A suppressed act adopts none of its diff,
+            // audit log included: the trace below replaces
+            // the act's own audit entries instead of reading
+            // as staged or decided.
+            if binding_moved
+                && disk_v.get(key) != snap_v.get(key)
+                && !record_disk_diff_exempt(key, disk, snapshot)
+            {
+                continue;
+            }
+            if binding_moved && key == "audit_log" {
                 continue;
             }
             // Never let a repaired-away null clobber a live
@@ -5607,6 +6429,17 @@ impl Queue {
         let mut merged_record: ReviewRecord = serde_json::from_value(merged_v)
             .map_err(|e| QueueError(format!("cannot deserialize merged review record: {e}")))?;
         merged_record.lock = merged_lock;
+        if binding_moved
+            && trace_suppression
+            && !merged_record.audit_log.iter().any(|line| {
+                line.contains(SUPPRESSED_BINDING_TRACE) && !snapshot.audit_log.contains(line)
+            })
+        {
+            merged_record
+                .audit_log
+                .push(format!("{}: {SUPPRESSED_BINDING_TRACE}", now_iso()));
+            adopted = true;
+        }
         if adopted {
             let secs = |s: &str| s.parse::<u64>().unwrap_or(0);
             if secs(&disk.updated_at) > secs(&merged_record.updated_at) {
@@ -6064,7 +6897,7 @@ impl Queue {
     /// them. A failed promotion save is logged, not fatal: the
     /// delivery already landed, so the worst case is one duplicate
     /// send on the next run.
-    fn save_promoted_markers(&mut self, dry_run: &DryRun) {
+    pub(crate) fn save_promoted_markers(&mut self, dry_run: &DryRun) {
         if self.promote_delivered_notifications()
             && let Err(e) = self.save(dry_run)
         {
@@ -7741,6 +8574,8 @@ impl Queue {
         let entries = self.entries.clone();
         let reviews = self.reviews.clone();
         let outcomes = self.outcomes.clone();
+        let update_checks = self.update_checks.clone();
+        let loaded_update_checks = self.loaded_update_checks.clone();
         let baselines = self.merge_baselines.clone();
         let ownership = self.entry_locks_taken.clone();
         let stamps = (self.loaded_mtime, self.loaded_hash);
@@ -7750,6 +8585,8 @@ impl Queue {
             queue.bump_entries_shape();
             queue.bump_reviews_shape();
             queue.outcomes = outcomes;
+            queue.update_checks = update_checks;
+            queue.loaded_update_checks = loaded_update_checks;
             queue.merge_baselines = baselines;
             queue.entry_locks_taken = ownership;
             (queue.loaded_mtime, queue.loaded_hash) = stamps;
@@ -27449,6 +28286,625 @@ third"
     }
 
     #[test]
+    fn merge_suppresses_disk_pending_grade_onto_moved_record() {
+        // A CLI record-verdict stages only pending_grade /
+        // audit_log / last_checked. When the record's head and
+        // escalation moved in memory since the load, the grade
+        // must not adopt onto content nobody reviewed, and the
+        // audit trail must say the act was suppressed instead
+        // of reading as staged.
+        let path = tmp_path();
+        let mut daemon = Queue::open(&path).unwrap();
+        let mut record = ReviewRecord::new("obs:9", "default", "obs", "bump foo", "someone", None);
+        record.head = "head-1".to_string();
+        record.escalation_revision = Some("rev-1".to_string());
+        record.stamp_key = Some("a".repeat(64));
+        daemon.reviews_mut().push(record);
+        daemon.save(&live()).unwrap();
+        let mut cli = Queue::open_read(&path).unwrap();
+        {
+            let mut records = crate::review_queue::ReviewQueue::new(&mut cli);
+            assert!(
+                records
+                    .stage_pending_grade(
+                        "default",
+                        "obs:9",
+                        crate::review_queue::PendingGrade {
+                            role: "own-change".to_string(),
+                            verdict: "PASS".to_string(),
+                            grader: "tom".to_string(),
+                            finding: Default::default(),
+                            stamp_key: "a".repeat(64),
+                        },
+                    )
+                    .unwrap()
+            );
+            records.write_back();
+        }
+        assert_eq!(
+            cli.save_if_unmodified(&live()).unwrap(),
+            GuardedSave::Written
+        );
+        drop(cli);
+        // The cycle moves the binding in memory and clears the
+        // stamp key, like the in-memory upsert does.
+        let record = &mut daemon.reviews_mut()[0];
+        record.head = "head-2".to_string();
+        record.escalation_revision = Some("rev-2".to_string());
+        record.stamp_key = None;
+        daemon.save(&live()).unwrap();
+        let record = daemon.find_review("default", "obs:9").unwrap();
+        assert!(
+            record.pending_grade.is_none(),
+            "grade adopted onto moved head"
+        );
+        assert_eq!(record.head, "head-2");
+        assert!(
+            record
+                .audit_log
+                .iter()
+                .any(|line| line.contains("suppressed")),
+            "no suppression audit: {:?}",
+            record.audit_log
+        );
+        assert!(
+            !record
+                .audit_log
+                .iter()
+                .any(|line| line.contains("pending grade staged")),
+            "audit claims the suppressed grade staged: {:?}",
+            record.audit_log
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn merge_suppresses_disk_clear_backoff_onto_moved_rows() {
+        // Clear-backoff diffs live outside the decision
+        // fields: a record cooldown clear and an entry
+        // pending-filing retry clear. Both are operator acts
+        // validated against the loaded row; when the binding
+        // moved in memory they suppress like a decision, with
+        // an audit trace, instead of adopting onto the new
+        // binding.
+        let path = tmp_path();
+        let mut daemon = Queue::open(&path).unwrap();
+        add_pending_entry(&mut daemon, "foo");
+        let mut filing = pending_filing();
+        filing.retry_after = Some("not-a-timestamp".to_string());
+        daemon
+            .record_pending_filing("foo", filing, &live())
+            .unwrap();
+        {
+            let entry = daemon
+                .entries
+                .iter_mut()
+                .find(|e| e.package == "foo")
+                .unwrap();
+            entry.status = "escalated".to_string();
+            entry.escalation_reason = Some("why?".to_string());
+            entry.handoff = Some(HandoffRecord::new(
+                HandoffKind::Human,
+                "build",
+                HandoffProgress::default(),
+                vec![],
+                "why?",
+                "",
+                1,
+                "worker-1",
+                None,
+            ));
+        }
+        let binding = Some(crate::review_queue::ReviewBinding {
+            source_repository: "home:alice:branches:foo".to_string(),
+            source_commit: None,
+            target_repository: "devel:languages:python/foo".to_string(),
+            target_commit: None,
+        });
+        let mut record =
+            ReviewRecord::new("obs:9", "default", "obs", "bump foo", "someone", binding);
+        record.head = "head-1".to_string();
+        record.cooldown_until = Some("garbage".to_string());
+        record.submitter_retry_after = Some("also-garbage".to_string());
+        daemon.reviews_mut().push(record);
+        daemon.save(&live()).unwrap();
+        let mut cli = Queue::open_read(&path).unwrap();
+        let outcome = cli.clear_unreadable_waits("foo", &live());
+        assert_eq!(outcome.cleared.len(), 3);
+        assert_eq!(
+            cli.save_if_unmodified(&live()).unwrap(),
+            GuardedSave::Written
+        );
+        drop(cli);
+        // Bindings move in memory: the entry re-escalates with
+        // a fresh revision, the record head moves.
+        {
+            let entry = daemon
+                .entries
+                .iter_mut()
+                .find(|e| e.package == "foo")
+                .unwrap();
+            entry.escalation_reason = Some("a different question".to_string());
+            entry.handoff.as_mut().unwrap().decision_revision = "f".repeat(64);
+        }
+        daemon.reviews_mut()[0].head = "head-2".to_string();
+        daemon.save(&live()).unwrap();
+        let entry = daemon.find("foo").unwrap();
+        assert_eq!(
+            entry
+                .pending_filing
+                .as_ref()
+                .unwrap()
+                .retry_after
+                .as_deref(),
+            Some("not-a-timestamp"),
+            "entry wait clear adopted onto moved question"
+        );
+        assert!(
+            entry.events.iter().any(|e| e.event.contains("suppressed")),
+            "no suppression journal: {:?}",
+            entry.events
+        );
+        let record = daemon.find_review("default", "obs:9").unwrap();
+        assert_eq!(record.cooldown_until.as_deref(), Some("garbage"));
+        assert_eq!(
+            record.submitter_retry_after.as_deref(),
+            Some("also-garbage")
+        );
+        assert!(
+            record
+                .audit_log
+                .iter()
+                .any(|line| line.contains("suppressed")),
+            "no suppression audit: {:?}",
+            record.audit_log
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn merge_suppresses_disk_external_events_onto_moved_binding() {
+        // External-event diffs (blocked status/journal,
+        // waiting-user handoff/escalation) are operator acts
+        // outside the decision fields. A run replacement in
+        // memory since the load suppresses them like a
+        // decision; the journal must not claim the transition.
+        let path = tmp_path();
+        let mut daemon = Queue::open(&path).unwrap();
+        add_entry(&mut daemon, "foo", UpdateKind::Routine);
+        add_entry(&mut daemon, "bar", UpdateKind::Routine);
+        daemon.save(&live()).unwrap();
+        let mut cli = Queue::open_read(&path).unwrap();
+        cli.record_external_event(
+            "foo",
+            "",
+            &ExternalEvent {
+                to: "blocked".to_string(),
+                agent: "worker-1".to_string(),
+                event: "stuck".to_string(),
+                blocker: Some("nope".to_string()),
+                ask: None,
+                options: Vec::new(),
+                factory_version: None,
+                upstream_version: None,
+            },
+            &live(),
+        )
+        .unwrap();
+        cli.record_external_event(
+            "bar",
+            "",
+            &ExternalEvent {
+                to: "waiting-user".to_string(),
+                agent: "worker-1".to_string(),
+                event: "ask".to_string(),
+                blocker: None,
+                ask: Some("ship it?".to_string()),
+                options: Vec::new(),
+                factory_version: None,
+                upstream_version: None,
+            },
+            &live(),
+        )
+        .unwrap();
+        assert_eq!(
+            cli.save_if_unmodified(&live()).unwrap(),
+            GuardedSave::Written
+        );
+        drop(cli);
+        for package in ["foo", "bar"] {
+            daemon
+                .record_spawn_for(
+                    package,
+                    "",
+                    SpawnRecord::new("run-2", "c2", "worker", "."),
+                    &live(),
+                )
+                .unwrap();
+        }
+        daemon.save(&live()).unwrap();
+        let foo = daemon.find("foo").unwrap();
+        assert_ne!(foo.status, "blocked", "blocked event adopted onto new run");
+        assert!(
+            !foo.events.iter().any(|e| e.to == "blocked"),
+            "journal claims the suppressed transition: {:?}",
+            foo.events
+        );
+        assert!(foo.events.iter().any(|e| e.event.contains("suppressed")));
+        let bar = daemon.find("bar").unwrap();
+        assert_ne!(bar.status, "escalated", "waiting-user adopted onto new run");
+        assert!(bar.handoff.is_none());
+        assert!(bar.events.iter().any(|e| e.event.contains("suppressed")));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn merge_suppresses_disk_retry_beside_in_flight_sibling() {
+        // The sibling was created in memory after the load, so
+        // neither the handler snapshot nor the disk queue saw
+        // it when the retry landed. The merge is the backstop:
+        // the retry must not adopt beside the in-flight
+        // sibling, and the suppression leaves a journal trace.
+        let path = tmp_path();
+        let mut daemon = Queue::open(&path).unwrap();
+        add_entry(&mut daemon, "foo", UpdateKind::Routine);
+        daemon.set_status("foo", "in_progress", &live()).unwrap();
+        daemon.lock_entry("foo", "worker", 1000, &live()).unwrap();
+        daemon
+            .record_spawn_for(
+                "foo",
+                "",
+                SpawnRecord::new("run-1", "c1", "worker", "."),
+                &live(),
+            )
+            .unwrap();
+        daemon.save(&live()).unwrap();
+        let cancel = daemon.entries[0].run_request(RunAction::Cancel).unwrap();
+        assert!(
+            daemon
+                .request_run_action(RunAction::Cancel, &cancel, &live())
+                .unwrap()
+        );
+        let active = daemon.entries[0].clone();
+        daemon
+            .reconcile_cancel(&active, CancelPhase::Cancelled, now_unix(), &live())
+            .unwrap();
+        daemon.save(&live()).unwrap();
+        let retry = daemon.entries[0].run_request(RunAction::Retry(1)).unwrap();
+        // The retry lands on disk; the disk queue has no sibling.
+        let mut cli = Queue::open_read(&path).unwrap();
+        assert!(
+            cli.request_run_action(RunAction::Retry(1), &retry, &live())
+                .unwrap()
+        );
+        drop(cli);
+        // The cycle creates the in-flight sibling in memory.
+        let mut sibling = daemon.entries[0].clone();
+        sibling.instance = "other".to_string();
+        sibling.status = "pending".to_string();
+        sibling.cancellation = None;
+        daemon.entries.push(sibling);
+        daemon.save(&live()).unwrap();
+        let entry = daemon.find_for("foo", "").unwrap();
+        assert_eq!(entry.status, "cancelled", "retry adopted beside sibling");
+        assert_eq!(
+            entry.cancellation.as_ref().unwrap().phase,
+            CancelPhase::Cancelled
+        );
+        assert!(
+            entry.events.iter().any(|e| e.event.contains("suppressed")),
+            "no suppression journal: {:?}",
+            entry.events
+        );
+        assert_eq!(daemon.find_for("foo", "other").unwrap().status, "pending");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn merge_adopts_disk_drain_hold_onto_moved_bindings() {
+        // The brake pulled mid-cycle (one-shot kill/report-only
+        // drain) lands on disk as testing/testing_graduated and
+        // record testing_held flips. That is not an operator act
+        // answering a stale question: even when the entry streak
+        // and the record head moved in memory since the load, the
+        // hold must adopt, or the daemon save overwrites the
+        // brake and flip-back files unreviewed.
+        let path = tmp_path();
+        let mut daemon = Queue::open(&path).unwrap();
+        add_entry(&mut daemon, "foo", UpdateKind::Routine);
+        {
+            let entry = daemon
+                .entries
+                .iter_mut()
+                .find(|e| e.package == "foo")
+                .unwrap();
+            entry.pending_filing = Some(pending_filing());
+            entry.testing = true;
+            entry.testing_graduated = true;
+            entry.testing_graduation_streak = 1;
+        }
+        let mut record = held_forward_record();
+        record.testing_held = false;
+        record.head = "head-1".to_string();
+        record.escalation_revision = Some("rev-1".to_string());
+        daemon.reviews_mut().push(record);
+        daemon.save(&live()).unwrap();
+        let mut cli = Queue::open_read(&path).unwrap();
+        let (direct, forwards) = cli.drain_hold_pending(&live(), None);
+        assert!(direct + forwards > 0, "drain held nothing");
+        assert_eq!(
+            cli.save_if_unmodified(&live()).unwrap(),
+            GuardedSave::Written
+        );
+        drop(cli);
+        // The cycle moves both bindings in memory.
+        daemon
+            .entries
+            .iter_mut()
+            .find(|e| e.package == "foo")
+            .unwrap()
+            .testing_graduation_streak = 2;
+        daemon.reviews_mut()[0].head = "head-2".to_string();
+        daemon.save(&live()).unwrap();
+        let entry = daemon.find("foo").unwrap();
+        assert!(entry.testing, "drain hold lost in the merge");
+        assert!(
+            !entry.testing_graduated,
+            "graduation revocation lost in the merge"
+        );
+        assert!(
+            !entry.events.iter().any(|e| e.event.contains("suppressed")),
+            "brake traced as a suppressed act: {:?}",
+            entry.events
+        );
+        let record = daemon.find_review("default", "obs:123").unwrap();
+        assert!(record.testing_held, "record drain hold lost in the merge");
+        assert_eq!(record.head, "head-2");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn merge_claim_exemption_intact_and_unabusable() {
+        // A claim alone adopts even when the run binding moved
+        // in memory (the exemption), but bundling a decision
+        // diff into the same disk write does not smuggle it:
+        // the decision suppresses while the claim still lands.
+        let path = tmp_path();
+        let mut daemon = Queue::open(&path).unwrap();
+        add_entry(&mut daemon, "foo", UpdateKind::Routine);
+        add_entry(&mut daemon, "bar", UpdateKind::Routine);
+        daemon.save(&live()).unwrap();
+        let mut cli = Queue::open_read(&path).unwrap();
+        cli.claim_entry_for("foo", "", "worker-1", None, &live())
+            .unwrap();
+        cli.claim_entry_for("bar", "", "worker-1", None, &live())
+            .unwrap();
+        cli.entries
+            .iter_mut()
+            .find(|e| e.package == "bar")
+            .unwrap()
+            .handoff_decision = Some(HandoffDecision::new("fp", "approve", "tom", None, None));
+        assert_eq!(
+            cli.save_if_unmodified(&live()).unwrap(),
+            GuardedSave::Written
+        );
+        drop(cli);
+        for package in ["foo", "bar"] {
+            daemon
+                .record_spawn_for(
+                    package,
+                    "",
+                    SpawnRecord::new("run-2", "c2", "worker", "."),
+                    &live(),
+                )
+                .unwrap();
+        }
+        daemon.save(&live()).unwrap();
+        let foo = daemon.find("foo").unwrap();
+        assert_eq!(foo.status, "in_progress");
+        assert_eq!(foo.lock.as_ref().unwrap().locked_by, "worker-1");
+        let bar = daemon.find("bar").unwrap();
+        assert!(
+            bar.handoff_decision.is_none(),
+            "decision smuggled in beside a claim"
+        );
+        assert_eq!(bar.lock.as_ref().unwrap().locked_by, "worker-1");
+        assert!(bar.events.iter().any(|e| e.event.contains("suppressed")));
+        assert!(bar.events.iter().any(|e| e.event == "claimed"));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn merge_suppressed_decide_leaves_audit_trace_not_resolved() {
+        // The disk decide answers a question the cycle replaced
+        // in memory: the decision suppresses, the journal must
+        // not union its "resolved" event, and a suppression
+        // trace stands instead. The record half: a suppressed
+        // review-decide leaves an audit line, not silence.
+        let path = tmp_path();
+        let mut daemon = Queue::open(&path).unwrap();
+        add_pending_entry(&mut daemon, "foo");
+        {
+            let entry = daemon
+                .entries
+                .iter_mut()
+                .find(|e| e.package == "foo")
+                .unwrap();
+            entry.status = "escalated".to_string();
+            entry.escalation_reason = Some("why?".to_string());
+            entry.handoff = Some(HandoffRecord::new(
+                HandoffKind::Human,
+                "build",
+                HandoffProgress::default(),
+                vec![],
+                "why?",
+                "",
+                1,
+                "worker-1",
+                None,
+            ));
+        }
+        let fingerprint = daemon
+            .find("foo")
+            .unwrap()
+            .handoff
+            .as_ref()
+            .unwrap()
+            .fingerprint
+            .clone();
+        let mut record = ReviewRecord::new("obs:9", "default", "obs", "bump foo", "someone", None);
+        record.head = "head-1".to_string();
+        record.escalation_revision = Some("rev-1".to_string());
+        daemon.reviews_mut().push(record);
+        daemon.save(&live()).unwrap();
+        let mut cli = Queue::open_read(&path).unwrap();
+        cli.record_handoff_decision_outcome_for(
+            "foo",
+            None,
+            HandoffDecision::new(&fingerprint, "retry", "tom", None, None),
+            &live(),
+        )
+        .unwrap();
+        {
+            let mut records = crate::review_queue::ReviewQueue::new(&mut cli);
+            assert!(
+                records
+                    .record_human_decision("default", "obs:9", "approved")
+                    .unwrap()
+            );
+            records.write_back();
+        }
+        assert_eq!(
+            cli.save_if_unmodified(&live()).unwrap(),
+            GuardedSave::Written
+        );
+        drop(cli);
+        daemon
+            .escalate_for("foo", "", "a different question", &live())
+            .unwrap();
+        daemon.reviews_mut()[0].head = "head-2".to_string();
+        daemon.reviews_mut()[0].escalation_revision = Some("rev-2".to_string());
+        daemon.save(&live()).unwrap();
+        let entry = daemon.find("foo").unwrap();
+        assert!(entry.handoff_decision.is_none());
+        assert_eq!(entry.status, "escalated");
+        assert!(
+            !entry.events.iter().any(|e| e.event == "resolved"),
+            "journal claims the suppressed decide resolved: {:?}",
+            entry.events
+        );
+        assert!(entry.events.iter().any(|e| e.event.contains("suppressed")));
+        let record = daemon.find_review("default", "obs:9").unwrap();
+        assert!(record.human_decision.is_none());
+        assert!(
+            record
+                .audit_log
+                .iter()
+                .any(|line| line.contains("suppressed")),
+            "no suppression audit: {:?}",
+            record.audit_log
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn merge_traces_disk_creation_beside_in_flight_sibling() {
+        // A queued event creates the entry on disk while the
+        // cycle created an in-flight sibling in memory: the
+        // creation must not duplicate the work item, and the
+        // drop leaves a journal trace on the sibling instead
+        // of vanishing at the daemon save.
+        let path = tmp_path();
+        let mut daemon = Queue::open(&path).unwrap();
+        daemon.save(&live()).unwrap();
+        let mut cli = Queue::open_read(&path).unwrap();
+        cli.record_external_event(
+            "foo",
+            "",
+            &ExternalEvent {
+                to: "queued".to_string(),
+                agent: "worker-1".to_string(),
+                event: "queue it".to_string(),
+                blocker: None,
+                ask: None,
+                options: Vec::new(),
+                factory_version: Some("1.0".to_string()),
+                upstream_version: Some("1.1".to_string()),
+            },
+            &live(),
+        )
+        .unwrap();
+        assert_eq!(
+            cli.save_if_unmodified(&live()).unwrap(),
+            GuardedSave::Written
+        );
+        drop(cli);
+        let mut sibling = QueueEntry::new(
+            "foo",
+            "1.0",
+            "1.1",
+            "test",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        sibling.instance = "other".to_string();
+        sibling.status = "pending".to_string();
+        daemon.entries.push(sibling);
+        daemon.save(&live()).unwrap();
+        let rows: Vec<_> = daemon
+            .entries
+            .iter()
+            .filter(|e| e.package == "foo")
+            .collect();
+        assert_eq!(rows.len(), 1, "disk creation duplicated the work item");
+        assert!(
+            rows[0]
+                .events
+                .iter()
+                .any(|e| e.event.contains("suppressed")),
+            "no suppression journal: {:?}",
+            rows[0].events
+        );
+        // A second distinct suppressed creation in a later
+        // cycle traces again: dedup is against the load-time
+        // oracle, not any historical trace on the sibling.
+        let mut cli = Queue::open_read(&path).unwrap();
+        let mut creation = QueueEntry::new(
+            "foo",
+            "1.0",
+            "1.1",
+            "test",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        creation.status = "pending".to_string();
+        cli.entries.push(creation);
+        assert_eq!(
+            cli.save_if_unmodified(&live()).unwrap(),
+            GuardedSave::Written
+        );
+        drop(cli);
+        daemon.save(&live()).unwrap();
+        let traces = daemon
+            .find_for("foo", "other")
+            .unwrap()
+            .events
+            .iter()
+            .filter(|e| e.event == SUPPRESSED_SIBLING_TRACE)
+            .count();
+        assert_eq!(traces, 2, "second suppressed creation left no trace");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
     fn merge_disk_changes_unions_journals() {
         // Finding 1: the journal is per-entry and append-only, so a
         // daemon save must union the disk journal with its own —
@@ -28706,6 +30162,43 @@ third"
                 .as_deref(),
             Some("replacement")
         );
+    }
+
+    #[test]
+    fn scope_view_from_snapshot_binds_cycle_created_entries() {
+        // During a cycle the disk queue predates the daemon's
+        // in-memory work: a scope view seeded from the published
+        // snapshot carries the entry the cycle created (missing
+        // from disk) and still adopts a coordinated writer's
+        // disk change on a field the snapshot did not move.
+        let path = tmp_path();
+        let mut daemon = Queue::open(&path).unwrap();
+        add_entry(&mut daemon, "foo", UpdateKind::Routine);
+        daemon.save(&live()).unwrap();
+        // Cycle progress: bar created in memory, foo moved.
+        add_entry(&mut daemon, "bar", UpdateKind::Routine);
+        daemon.entries[0].upstream_version = "9.9-cycle".to_string();
+        let snapshot_entries = daemon.entries.clone();
+        let snapshot_reviews = daemon.reviews.clone();
+        // A coordinated writer lands a disk-only entry meanwhile.
+        let mut writer = Queue::open_read(&path).unwrap();
+        add_entry(&mut writer, "baz", UpdateKind::Routine);
+        assert_eq!(
+            writer.save_if_unmodified(&live()).unwrap(),
+            GuardedSave::Written
+        );
+        let disk_queue = Queue::open_read(&path).unwrap();
+        let view = disk_queue
+            .merged_scope_view_from_snapshot(
+                &snapshot_entries,
+                &snapshot_reviews,
+                &StatusQueue::open(&path).unwrap(),
+            )
+            .unwrap();
+        assert!(view.find("bar").is_some(), "cycle-created entry binds");
+        assert!(view.find("baz").is_some(), "disk-only entry adopted");
+        let foo = view.find("foo").unwrap();
+        assert_eq!(foo.upstream_version, "9.9-cycle");
     }
 
     #[test]

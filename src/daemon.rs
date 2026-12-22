@@ -2854,7 +2854,12 @@ fn cycle(
     fingerprint: &str,
     requested: bool,
     config_current: bool,
-) -> (CycleOutcome, bool, Option<PollAttempt>) {
+) -> (
+    CycleOutcome,
+    bool,
+    Option<PollAttempt>,
+    Option<crate::api_dto::CoverageHealthDto>,
+) {
     // The observer caps reload every cycle: a tightened cap
     // applies from this cycle's budget gate, not from the next
     // restart. The ledger, reservations, and carried remainders
@@ -2922,6 +2927,7 @@ fn cycle(
                 at: now,
                 reason: "kill switch on",
             }),
+            None,
         );
     }
     // The budget gate runs every cycle, not just at startup: a
@@ -2960,6 +2966,7 @@ fn cycle(
                 at: now,
                 reason: "config reload failed",
             }),
+            None,
         );
     }
     if let Err(e) = observer.require_finite_for_live(live).and_then(|_| {
@@ -2983,6 +2990,7 @@ fn cycle(
                 at: now,
                 reason: "budget gate refused the cycle",
             }),
+            None,
         );
     }
     if requested
@@ -2993,7 +3001,7 @@ fn cycle(
                 .iter()
                 .any(|c| c.outcome == crate::queue::checks::Outcome::Pending))
     {
-        return (CycleOutcome::Continue, queue_clean, None);
+        return (CycleOutcome::Continue, queue_clean, None, None);
     }
     // Neither a throttle nor an open breaker should strand a local worker.
     let reconcile = |queue: &mut Queue, observer: &mut Observer| {
@@ -3028,6 +3036,7 @@ fn cycle(
                     at: now,
                     reason: "budget throttled",
                 }),
+                None,
             );
         }
         Ok(BudgetDecision::BudgetExhausted { reason }) => {
@@ -3038,6 +3047,7 @@ fn cycle(
                     at: now,
                     reason: "budget exhausted",
                 }),
+                None,
             );
         }
         Err(e) => {
@@ -3048,6 +3058,7 @@ fn cycle(
                     at: now,
                     reason: "budget check failed",
                 }),
+                None,
             );
         }
     }
@@ -3070,12 +3081,13 @@ fn cycle(
                 at: now,
                 reason: "auth circuit breaker open",
             }),
+            None,
         );
     }
     if requested {
         // Only a scheduled poll can probe and clear a tripped breaker.
         if breaker.is_tripped() {
-            return (CycleOutcome::Continue, queue_clean, None);
+            return (CycleOutcome::Continue, queue_clean, None, None);
         }
         // A wake grants discovery only, never another dispatch or submission pass.
         let pool_host = (!config.maintenance_gitea_host.is_empty())
@@ -3087,7 +3099,7 @@ fn cycle(
         // alias-only token would skip valid candidates here
         // while the scheduled pass queues them.
         let filing_client = crate::pipeline::filing_obs_client(geectl_http);
-        if let Err(e) = crate::pipeline::discover_updates(
+        match crate::pipeline::discover_updates(
             filing_client.as_ref().unwrap_or(obs),
             factory,
             watcher,
@@ -3100,13 +3112,22 @@ fn cycle(
             selection.error.as_deref(),
             &[],
         ) {
-            if let Some(reason) = crate::error::auth_rejection_reason(&e) {
-                breaker.trip(now_unix(), fingerprint, reason);
+            Ok(discovery) => {
+                let coverage = discovery.coverage.health(now_unix());
+                return (CycleOutcome::Continue, queue_clean, None, Some(coverage));
             }
-            eprintln!("requested discovery failed: {e}");
-            return (CycleOutcome::Continue, false, None);
+            Err(e) => {
+                if let Some(reason) = crate::error::auth_rejection_reason(&e) {
+                    breaker.trip(now_unix(), fingerprint, reason);
+                }
+                eprintln!("requested discovery failed: {e}");
+                let coverage = crate::api_dto::CoverageHealthDto::failed_sweep(
+                    now_unix(),
+                    format!("requested discovery failed: {e}"),
+                );
+                return (CycleOutcome::Continue, false, None, Some(coverage));
+            }
         }
-        return (CycleOutcome::Continue, queue_clean, None);
     }
     // The cycle's stage timings start here: the budget gate
     // and kill switch above are not cycle work, so a throttled
@@ -3190,12 +3211,18 @@ fn cycle(
         }
     };
     drop(poll_timer);
+    // Stage-boundary snapshot progress: the published snapshot
+    // advances between stages instead of only at saves and
+    // cycle end, so a long pipeline stage does not leave the
+    // dashboard minutes stale.
+    queue.report_progress();
     let mut last_cycle_changed = false;
     let pipeline_timer = metrics.timer(STAGE_PIPELINE);
     // A poll auth rejection this cycle stops the pipeline too:
     // discovery and collect would present the same rejected
     // credentials again within the cycle.
     let auth_stopped = breaker.blocks(now_unix(), fingerprint).is_some();
+    let mut coverage = None;
     let (pipeline_failed, pipeline_save_failed) = if auth_stopped {
         (true, !reconcile(queue, observer))
     } else {
@@ -3245,6 +3272,7 @@ fn cycle(
                     breaker.trip(now_unix(), fingerprint, reason.clone());
                     eprintln!("pipeline stage auth rejection: auth circuit breaker tripped");
                 }
+                coverage = report.coverage.clone();
                 last_cycle_changed =
                     queue.record_last_cycle_dispatch(now_unix(), report.dispatch_by_forge);
                 (false, report.save_failed)
@@ -3259,11 +3287,16 @@ fn cycle(
                 } else {
                     eprintln!("pipeline failed ({e}): continuing next cycle");
                 }
+                coverage = Some(crate::api_dto::CoverageHealthDto::failed_sweep(
+                    now_unix(),
+                    format!("pipeline failed before coverage could publish: {e}"),
+                ));
                 (true, false)
             }
         }
     };
     drop(pipeline_timer);
+    queue.report_progress();
     if let Some(reason) = crate::error::take_auth_rejection() {
         breaker.trip(now_unix(), fingerprint, reason);
         eprintln!("stage auth rejection: auth circuit breaker tripped");
@@ -3283,6 +3316,7 @@ fn cycle(
         cleanup_timer.cancel();
     }
     drop(cleanup_timer);
+    queue.report_progress();
     if let Some(reason) = crate::error::take_auth_rejection() {
         breaker.trip(now_unix(), fingerprint, reason);
         eprintln!("stage auth rejection: auth circuit breaker tripped");
@@ -3312,7 +3346,7 @@ fn cycle(
             "metrics cycle={cycle_no} total_ms={total_ms} slowest={slowest} slowest_ms={slowest_ms}"
         );
     }
-    (CycleOutcome::Continue, queue_clean, poll_summary)
+    (CycleOutcome::Continue, queue_clean, poll_summary, coverage)
 }
 
 /// Persist the auth breaker at a cycle end, logging a failure:
@@ -3542,6 +3576,7 @@ pub fn run_daemon(
         observer: Arc::clone(&shared_observer),
         published: ArcSwap::from_pointee(PublishedState::default()),
         config_path: config_path.to_string(),
+        queue_path: queue_path.to_string(),
         dry_run_override,
         testing_override,
         mode_boundary: SharedModeBoundary::new(&current, dry_run_override, testing_override),
@@ -3699,7 +3734,7 @@ pub fn run_daemon(
             }
             watcher = watcher.with_forge_tokens_from_env();
             let fingerprint = credential_fingerprint(&current, auth_breaker.salt());
-            let (outcome, mut clean, poll) = cycle(
+            let (outcome, mut clean, poll, coverage) = cycle(
                 geectl_http,
                 http,
                 &obs,
@@ -3754,6 +3789,7 @@ pub fn run_daemon(
                     clean = false;
                 }
             }
+            api_state.record_coverage(coverage);
             api_state.publish(
                 &queue,
                 &observer,
@@ -3840,6 +3876,7 @@ mod tests {
             )),
             published: ArcSwap::from_pointee(PublishedState::default()),
             config_path: dir.join("config.yaml").to_str().unwrap().to_string(),
+            queue_path: queue_path.to_str().unwrap().to_string(),
             dry_run_override: None,
             testing_override: None,
             mode_boundary: SharedModeBoundary::default(),
@@ -4384,7 +4421,7 @@ mod tests {
         let watcher = Watcher::new(&fake, factory, None, &dry);
         let mut breaker = AuthBreaker::default();
         breaker.trip(now_unix(), FP, "obs rejected".into());
-        let (outcome, _, _) = cycle(
+        let (outcome, _, _, _) = cycle(
             &geectl_http,
             &http,
             &obs,
@@ -4438,7 +4475,7 @@ mod tests {
         let testing = Testing::new(false);
         let mut breaker = AuthBreaker::default();
         breaker.trip(now_unix(), FP, "obs rejected".to_string());
-        let (outcome, clean, poll) = cycle(
+        let (outcome, clean, poll, _) = cycle(
             &geectl_http,
             &http,
             &obs,
@@ -4518,7 +4555,7 @@ mod tests {
             let watcher = Watcher::new(&fake, factory, None, &dry_run);
             let mut breaker = AuthBreaker::default();
             breaker.trip(now_unix(), FP, "obs rejected".to_string());
-            let (outcome, clean, _poll) = cycle(
+            let (outcome, clean, _poll, _coverage) = cycle(
                 &geectl_http,
                 &http,
                 &obs,
@@ -4592,7 +4629,7 @@ mod tests {
                     "expired".into(),
                 );
             }
-            let (outcome, _, poll) = cycle(
+            let (outcome, _, poll, _) = cycle(
                 &UreqClient::new(geectl::http::Timeout::default()).unwrap(),
                 &crate::http::UreqClient::new(),
                 &obs,
@@ -4652,7 +4689,7 @@ mod tests {
         metrics.record_observation(STAGE_CYCLE, 110, now);
         let before = metrics.snapshot();
         let summary = metrics.cycle_summary().unwrap();
-        let (outcome, clean, poll) = cycle(
+        let (outcome, clean, poll, _) = cycle(
             &UreqClient::new(geectl::http::Timeout::default()).unwrap(),
             &crate::http::UreqClient::new(),
             &obs,
@@ -4715,7 +4752,7 @@ mod tests {
                 observer: settings(100, 1_000_000_000),
                 ..Config::default()
             };
-            let (outcome, _, _) = cycle(
+            let (outcome, _, _, _) = cycle(
                 &geectl_http,
                 &http,
                 &obs,
@@ -4845,7 +4882,7 @@ mod tests {
             config.kill_switch = kill;
             let watcher = Watcher::new(&fake, factory, None, &dry_run);
             let metrics = Metrics::new();
-            let (outcome, clean, poll) = cycle(
+            let (outcome, clean, poll, _) = cycle(
                 &geectl_http,
                 &http,
                 &obs,
@@ -4942,7 +4979,7 @@ mod tests {
         let factory = FactoryClient::new(&obs);
         let dry = live();
         let watcher = Watcher::new(&fake, factory, None, &dry);
-        let (outcome, clean, poll) = cycle(
+        let (outcome, clean, poll, _) = cycle(
             &geectl_http,
             &http,
             &obs,
@@ -4982,7 +5019,7 @@ mod tests {
         // which is the cycle continuing, not pausing).
         let preview = DryRun::new(true);
         let watcher = Watcher::new(&fake, factory, None, &preview);
-        let (outcome, _, poll) = cycle(
+        let (outcome, _, poll, _) = cycle(
             &geectl_http,
             &http,
             &obs,
@@ -5045,7 +5082,7 @@ mod tests {
         // operator fixing the budget. The gate is deferred,
         // not waived: the next live cycle, once the config
         // loads again, stops on it below before acting.
-        let (outcome, clean, poll) = cycle(
+        let (outcome, clean, poll, _) = cycle(
             &geectl_http,
             &http,
             &obs,
@@ -5080,7 +5117,7 @@ mod tests {
             ),
             "{poll:?}"
         );
-        let (outcome, clean, _) = cycle(
+        let (outcome, clean, _, _) = cycle(
             &geectl_http,
             &http,
             &obs,
@@ -5131,7 +5168,7 @@ mod tests {
         let dry_run = live();
         let watcher = Watcher::new(&fake, factory, None, &dry_run);
         let testing = Testing::new(false);
-        let (outcome, clean, _) = cycle(
+        let (outcome, clean, _, _) = cycle(
             &geectl_http,
             &http,
             &obs,
@@ -10267,6 +10304,7 @@ mod tests {
             observer: Arc::new(Mutex::new(observer_in(dir.path(), 1_000_000, 1_000_000))),
             published: ArcSwap::from_pointee(PublishedState::default()),
             config_path: "config.yaml".to_string(),
+            queue_path: path.to_str().unwrap().to_string(),
             dry_run_override: None,
             testing_override: None,
             mode_boundary: SharedModeBoundary::default(),

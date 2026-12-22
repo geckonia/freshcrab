@@ -635,7 +635,8 @@ after validating the caller. Upgrade both components before using the form.
 
 `202` means the daemon saved the check, not that it found an update. A pending
 duplicate returns `200` with the same ID. Refresh **Recent checks** for the
-outcome. Retry a busy `503` after the current cycle, a stale `409` after
+outcome. A check requested during a cycle queues on disk and the
+scheduled sweep picks it up. Retry a stale `409` after
 checking configuration, or `429` after five minutes. The queue retains up to
 32 checks and never evicts pending checks. For five minutes after completion,
 the result stays available and the same package cannot be requested again.

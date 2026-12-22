@@ -186,6 +186,83 @@ pub struct StateDto {
     /// daemon's state never reaches this field.
     #[serde(default)]
     pub mutation_token_configured: bool,
+    /// The last discovery sweep's coverage health: a partial
+    /// sweep (lost sources, undetermined or failed packages)
+    /// banners on every page instead of living only in the
+    /// daemon log. `None` before the first sweep. Defaulted
+    /// for mixed peers at API v4: an older daemon omits it.
+    #[serde(default)]
+    pub coverage: Option<CoverageHealthDto>,
+}
+
+/// One discovery sweep's coverage as the operator banner reads
+/// it: the verdict plus bounded evidence lists. The daemon
+/// bounds every list and warning before publishing, so a
+/// pathological sweep cannot bloat the state DTO.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoverageHealthDto {
+    /// `complete`, `complete-except-deliberate`, or `partial`.
+    pub verdict: String,
+    /// Packages actually probed.
+    pub checked: usize,
+    /// Sources lost for at least one package (partial only).
+    pub lost: Vec<String>,
+    /// Packages no source determined (partial only).
+    pub undetermined: Vec<String>,
+    /// Packages whose check errored before probing.
+    pub failed: Vec<String>,
+    /// Deliberate skips named on the verdict.
+    pub deliberate_skips: Vec<String>,
+    /// The sweep's warnings, bounded in count and length.
+    pub warnings: Vec<String>,
+    /// When the sweep finished, unix seconds.
+    pub at: u64,
+}
+
+impl CoverageHealthDto {
+    /// True when the sweep needs the operator's eye: a partial
+    /// verdict, failed packages, or any warning.
+    pub fn degraded(&self) -> bool {
+        self.verdict == "partial" || !self.failed.is_empty() || !self.warnings.is_empty()
+    }
+
+    /// Bound every evidence list in count and length: the one
+    /// cap every coverage producer (watcher sweep, feed
+    /// observation, failed sweep) publishes through, so a
+    /// pathological sweep cannot bloat the state DTO or the
+    /// banner whatever path produced it.
+    pub fn bounded(mut self) -> Self {
+        fn cap(items: &mut Vec<String>, max: usize, chars: usize) {
+            items.truncate(max);
+            for item in items.iter_mut() {
+                *item = item.chars().take(chars).collect();
+            }
+        }
+        cap(&mut self.lost, 20, 120);
+        cap(&mut self.undetermined, 50, 120);
+        cap(&mut self.failed, 50, 120);
+        cap(&mut self.deliberate_skips, 20, 120);
+        cap(&mut self.warnings, 8, 300);
+        self
+    }
+
+    /// The health of a sweep that failed before it could report
+    /// coverage: partial with the failure as its warning, so a
+    /// failed discovery banners instead of leaving the previous
+    /// sweep's verdict standing as if it were current.
+    pub fn failed_sweep(at: u64, warning: String) -> Self {
+        CoverageHealthDto {
+            verdict: "partial".to_string(),
+            checked: 0,
+            lost: Vec::new(),
+            undetermined: Vec::new(),
+            failed: Vec::new(),
+            deliberate_skips: Vec::new(),
+            warnings: vec![warning],
+            at,
+        }
+        .bounded()
+    }
 }
 
 /// Efficiency metrics: the daemon's stage-timing store as
@@ -1464,4 +1541,37 @@ pub struct ItemReviewResponseDto {
 pub enum ItemResponseDto {
     Updater(ItemUpdaterResponseDto),
     Review(ItemReviewResponseDto),
+}
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::CoverageHealthDto;
+
+    #[test]
+    fn coverage_bounds_every_list_and_failed_sweep_is_partial() {
+        let dto = CoverageHealthDto {
+            verdict: "partial".to_string(),
+            checked: 3,
+            lost: vec!["x".repeat(500); 30],
+            undetermined: vec!["y".repeat(500); 60],
+            failed: vec!["z".repeat(500); 60],
+            deliberate_skips: vec!["s".repeat(500); 30],
+            warnings: vec!["w".repeat(900); 20],
+            at: 42,
+        }
+        .bounded();
+        assert_eq!(dto.lost.len(), 20);
+        assert_eq!(dto.undetermined.len(), 50);
+        assert_eq!(dto.failed.len(), 50);
+        assert_eq!(dto.deliberate_skips.len(), 20);
+        assert_eq!(dto.warnings.len(), 8);
+        assert!(dto.lost.iter().all(|item| item.chars().count() == 120));
+        assert!(dto.warnings.iter().all(|item| item.chars().count() == 300));
+        let failed = CoverageHealthDto::failed_sweep(43, "boom ".repeat(200));
+        assert_eq!(failed.verdict, "partial");
+        assert!(failed.degraded());
+        assert_eq!(failed.at, 43);
+        assert_eq!(failed.warnings.len(), 1);
+        assert_eq!(failed.warnings[0].chars().count(), 300);
+    }
 }

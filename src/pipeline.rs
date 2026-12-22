@@ -135,6 +135,11 @@ pub struct PipelineReport {
     /// daemon trips its auth circuit breaker on it, so the
     /// credential is not re-presented every cycle.
     pub auth_rejected: Option<String>,
+    /// The discovery sweep's coverage health: the daemon
+    /// publishes it so a partial sweep banners in the UI
+    /// instead of living only in the log. `None` when the pass
+    /// ran no sweep.
+    pub coverage: Option<crate::api_dto::CoverageHealthDto>,
     /// The stdout JSON: the dispatch report, or the watcher
     /// entries in report-only mode.
     pub stdout_json: String,
@@ -3878,7 +3883,10 @@ pub fn run_pipeline_once(
     // still runs the full review pipeline before its feed return.
     if packages.is_some() && config.report_only {
         // Even a scoped read drains in-flight runs into the
-        // hold; it just does no other pipeline work.
+        // hold; it just does no other pipeline work. The drain's
+        // save failure threads into the feed, and the sweep's
+        // coverage health still publishes on the report so a
+        // partial scoped sweep banners instead of reading clean.
         let mut save_failed = scoped_report_only_drain(
             &mut *queue,
             &mut observer,
@@ -3890,7 +3898,9 @@ pub fn run_pipeline_once(
             filing_alias.as_deref(),
         );
         let feed = crate::feed::FeedReport::report_only(entries, &coverage, save_failed);
-        return finish_feed_observation(queue, &gateway, dry_run, feed, &mut save_failed);
+        let mut report = finish_feed_observation(queue, &gateway, dry_run, feed, &mut save_failed)?;
+        report.coverage = Some(coverage.health(now_unix()));
+        return Ok(report);
     }
     // The review queue discovers submissions across all configured
     // instances on every run (report-only: it reads and records,
@@ -5046,6 +5056,7 @@ pub fn run_pipeline_once(
         dispatch_by_forge: report.dispatch_by_forge,
         save_failed: report.save_failed,
         auth_rejected,
+        coverage: Some(coverage.health(now_unix())),
         stdout_json: json,
     })
 }
@@ -5115,6 +5126,22 @@ fn finish_feed_observation(
         dispatch_by_forge: std::collections::BTreeMap::new(),
         save_failed: feed.save_failed,
         auth_rejected: None,
+        coverage: Some(
+            crate::api_dto::CoverageHealthDto {
+                verdict: match feed.coverage.verdict {
+                    crate::feed::FeedCoverageVerdict::Complete => "complete".to_string(),
+                    crate::feed::FeedCoverageVerdict::Partial => "partial".to_string(),
+                },
+                checked: feed.coverage.checked,
+                lost: feed.coverage.lost_sources.clone(),
+                undetermined: feed.coverage.undetermined.clone(),
+                failed: feed.coverage.failed.clone(),
+                deliberate_skips: Vec::new(),
+                warnings: feed.coverage.warnings.clone(),
+                at: now_unix(),
+            }
+            .bounded(),
+        ),
         stdout_json: json,
     })
 }
@@ -8049,7 +8076,7 @@ pub enum Sweep {
 #[derive(Debug)]
 pub(crate) struct UpdateDiscovery {
     entries: Vec<crate::watcher::QueueEntry>,
-    coverage: WatchCoverage,
+    pub(crate) coverage: WatchCoverage,
     maintained: Option<BTreeSet<String>>,
 }
 
@@ -22549,6 +22576,92 @@ pub(crate) mod tests {
                 "{stage} ran on a scoped report-only pass"
             );
         }
+    }
+
+    #[test]
+    fn scoped_report_only_drain_holds_and_publishes_coverage() {
+        // The scoped report-only return does both halves of the
+        // LiveGate/coverage port: the drain holds a recorded
+        // filing (persisted, so flip-back cannot file it
+        // unreviewed) and the sweep coverage still publishes on
+        // the report for the daemon banner. Taking either side
+        // of the old conflict alone loses one half.
+        use crate::http::FakeHttpClient;
+        let dir = test_dir("scoped-drain-coverage");
+        let mut queue = tmp_queue(&dir);
+        let live = crate::test_support::live();
+        let mut entry = leap_entry();
+        entry.pending_filing = Some(PendingFiling {
+            kind: "submit".to_string(),
+            source_project: "home:scarabeus_iv:branches:foo".to_string(),
+            source_packages: vec!["foo".to_string()],
+            target_project: "devel:foo".to_string(),
+            target_releaseproject: None,
+            description: "Update foo to 2.0.".to_string(),
+            changes_entry: "- Update to 2.0.\n".to_string(),
+            cves: vec![],
+            tree: "tree-foo".to_string(),
+            gitea_owner: None,
+            gitea_repo: None,
+            gitea_head: None,
+            gitea_base: None,
+            gitea_title: None,
+            retry_after: None,
+            validator_refusal_rule: None,
+            validator_refusal_count: 0,
+        });
+        assert!(!entry.testing);
+        queue.add(entry, DedupChecks::none(), &live).unwrap();
+        queue.save(&live).unwrap();
+        let mut config = test_config();
+        config.report_only = true;
+        let geectl_http = geectl::http::UreqClient::new(geectl::http::Timeout::default()).unwrap();
+        let fake = FakeHttpClient::new();
+        let http = &fake as &dyn crate::http::HttpClient;
+        let obs = crate::test_support::test_obs_client(&fake);
+        let factory = FactoryClient::new(&obs);
+        let watcher = Watcher::new(http, factory, None, &live);
+        let metrics = Metrics::new();
+        let report = run_pipeline_once(
+            &geectl_http,
+            http,
+            &obs,
+            &factory,
+            &watcher,
+            &config,
+            &mut queue,
+            Some(&[]),
+            "review-ruleset.json",
+            &live,
+            &Testing::new(false),
+            None,
+            Sweep::OneShot,
+            DownSet::default(),
+            &metrics,
+            &[],
+        )
+        .unwrap();
+        assert!(
+            queue.find("foo").unwrap().testing,
+            "the scoped drain held the recorded filing"
+        );
+        let disk = Queue::open_read(queue.path()).unwrap();
+        assert!(
+            disk.find("foo").unwrap().testing,
+            "the drain hold persisted"
+        );
+        assert!(!report.save_failed, "healthy drain reads clean");
+        let coverage = report
+            .coverage
+            .expect("scoped drain path publishes coverage");
+        assert!(
+            ["complete", "complete-except-deliberate", "partial"]
+                .contains(&coverage.verdict.as_str()),
+            "coverage verdict published: {}",
+            coverage.verdict
+        );
+        assert!(coverage.at > 0, "coverage carries its sweep time");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

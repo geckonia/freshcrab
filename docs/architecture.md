@@ -1304,9 +1304,35 @@ deployment, the daemon bearer token server-side (see Auth).
   body, which the form branches on), so the form can say the
   question changed
   instead of implying the decision was rejected; a decision
-  the recorders refuse is a plain 400. A decide that
-  arrives while a cycle holds the queue lock is 503, retry after
-  the cycle, instead of blocking on it. In dry-run the decision
+  the recorders refuse is a plain 400. A mutation that
+  arrives while a cycle holds the queue lock (decide,
+  review-decide, update-check, worker cancel/retry, scope
+  preview/apply) records through the coordinated disk path
+  the CLI operator actions use — guarded save, binding
+  re-validated against the published snapshot and on every
+  disk attempt, daemon merge on its next save — instead of
+  refusing for the cycle's whole length. A binding the
+  cycle moved past (a replaced question, run, held filing, or
+  escalation) refuses stale at the handler when the snapshot
+  already shows it, and the overlay and the daemon merge
+  suppress a disk act validated against the older binding
+  instead of adopting it onto the newer one;
+  the fields the mutation changed overlay the published
+  snapshot so the next GET reads it back without losing the
+  cycle's progress on the same row; the overlay is retained
+  in the publication and reapplied on every snapshot rebuild
+  (stage-boundary progress, cycle-end publish) until the
+  daemon save merges it, so a publish never un-records it,
+  and it takes effect from the next cycle or collect. Every dashboard
+  page carries one operator-health banner: kill switch,
+  config error with its detail, partial or failed discovery
+  coverage with its sweep age (lost sources,
+  undetermined/failed packages, warnings),
+  latest poll failure or skip, budget degradation,
+  instance-scan failure, and cycle-in-progress or stale
+  snapshot age — each its own line, none hiding another; the
+  dashboard cycle tab omits the banner cycle/poll lines
+  because its own section states them. In dry-run the decision
   validates and reports would-do like the CLI instead of writing;
   the review-decide recorder has no dry-run gate, so the handler
   validates without calling it. Each decision is logged to stderr

@@ -13,6 +13,7 @@ pub(super) fn control(
     entry: &QueueEntry,
     config: &Config,
     queue: &Mutex<Queue>,
+    snapshot: &QueueSnapshot,
 ) -> Option<WorkerControlDto> {
     if entry.cancelling() {
         return None;
@@ -20,9 +21,25 @@ pub(super) fn control(
     if entry.cancelled() {
         let action = RunAction::Retry(config.handoff_max_respawns);
         let body = entry.run_request(action)?;
-        // A published snapshot alone cannot prove current maintained-only membership.
-        let queue = super::try_lock_queue(queue)?;
-        retry_allowed(&queue, config, action, &body).then_some(WorkerControlDto::Retry(body))
+        // A published snapshot alone cannot prove current
+        // maintained-only membership, so the live queue decides
+        // when it is free. During a cycle the control still
+        // renders from the snapshot's scope approximation
+        // instead of disappearing for the cycle's whole length;
+        // the handler re-validates against the coordinated disk
+        // queue before anything records.
+        match super::try_lock_queue(queue) {
+            Some(queue) => retry_allowed(&queue, config, action, &body)
+                .then_some(WorkerControlDto::Retry(body)),
+            None => {
+                let in_flight = snapshot.entries.iter().any(|other| {
+                    other.matches_work_item(&entry.package, &entry.instance)
+                        && (other.status == "pending" || other.status == "in_progress")
+                });
+                (config.watched(&entry.package) && !in_flight)
+                    .then_some(WorkerControlDto::Retry(body))
+            }
+        }
     } else {
         entry
             .run_request(RunAction::Cancel)
@@ -54,6 +71,7 @@ pub(super) fn handle(
     request: &HttpRequest,
     action: RunAction,
     queue: &Mutex<Queue>,
+    queue_path: &str,
     published: &ArcSwap<PublishedState>,
     enabled: bool,
     config: &Config,
@@ -72,7 +90,7 @@ pub(super) fn handle(
                 body.expected_generation,
             );
             (
-                apply(action, &body, queue, published, enabled, config),
+                apply(action, &body, queue, queue_path, published, enabled, config),
                 identity,
             )
         }
@@ -135,10 +153,12 @@ fn validate(
     Ok(body)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply(
     action: RunAction,
     body: &RunRequest,
     queue: &Mutex<Queue>,
+    queue_path: &str,
     published: &ArcSwap<PublishedState>,
     enabled: bool,
     config: &Config,
@@ -146,44 +166,153 @@ fn apply(
     if !enabled {
         return Response::service_unavailable(true, "live planner unavailable");
     }
-    let mut queue = match lock_queue_or_503(queue, "worker control") {
-        Ok(q) => q,
-        Err(response) => return response,
-    };
-    if matches!(action, RunAction::Retry(_)) && !retry_allowed(&queue, config, action, body) {
+    // The published snapshot is the viewed state the control
+    // was rendered from. When it already shows a replacement
+    // run (or the entry left the actionable state), the click
+    // bound to the older run refuses here instead of validating
+    // against the older disk row and landing a cancel or retry
+    // the merge would have to suppress. A snapshot without the
+    // entry says nothing; the act's own validation decides.
+    // A retry also refuses when the snapshot shows an
+    // in-flight sibling for the work item: the cycle created
+    // it in memory, so the disk queue the act validates
+    // against cannot see it, and recording the retry would
+    // duplicate the in-flight row. The merge backstop covers
+    // a sibling created after this snapshot published.
+    if matches!(action, RunAction::Retry(_))
+        && let Some(snapshot) = published.load().snapshot.clone()
+        && snapshot.entries.iter().any(|other| {
+            other.matches_work_item(&body.package, &body.instance)
+                && (other.status == "pending" || other.status == "in_progress")
+        })
+    {
         return Response::error(
             409,
             "Conflict",
             true,
             &Response::json_error_body("stale or ineligible run"),
-            || "".into(),
+            || "stale or ineligible run".into(),
         );
     }
-    match queue.request_run_action(action, body, &DryRun::new(false)) {
-        Ok(true) => {
-            refresh_published_snapshot(published, &queue);
-            Response::json(&RunControlResponse { recorded: true })
+    if let Some(snapshot) = published.load().snapshot.clone() {
+        // Exact-instance rows first, then the work-item match:
+        // a restamped row is still this entry, and the click
+        // refuses when no candidate binds its run.
+        let candidates = snapshot_entry_candidates(&snapshot, &body.package, &body.instance);
+        if !candidates.is_empty()
+            && !candidates
+                .iter()
+                .any(|entry| entry.run_request(action).as_ref() == Some(body))
+        {
+            return Response::error(
+                409,
+                "Conflict",
+                true,
+                &Response::json_error_body("stale or ineligible run"),
+                || "stale or ineligible run".into(),
+            );
         }
-        Ok(false) => Response::error(
+    }
+    // During a cycle the control lands on the coordinated disk
+    // queue; `request_run_action` is itself a disk CAS and the
+    // cancel binding (run id + generation) keeps a stale click
+    // inert against a newer run. A refusal while the store file
+    // moved under the attempt is the CAS losing a race, not a
+    // stale binding: reload and re-validate the binding on a
+    // fresh queue, bounded like the other coordinated paths,
+    // instead of answering 409 for a click that still binds. A
+    // refusal on a still file is the binding itself and answers
+    // at once.
+    let stale = || {
+        Response::error(
             409,
             "Conflict",
             true,
             &Response::json_error_body("stale or ineligible run"),
             || "stale or ineligible run".into(),
-        ),
-        Err(e) => {
-            crate::api::audit_detail(format!(
-                "{action:?} failed: {}",
-                sanitize_for_log(&e.to_string())
-            ));
-            Response::internal_error(true)
+        )
+    };
+    for attempt in 1..=crate::queue::HEARTBEAT_SAVE_ATTEMPTS {
+        let stamp = store_stamp(queue_path);
+        let mut queue = match operator_queue(queue, queue_path, config.ui_base_url.clone()) {
+            Ok(q) => q,
+            Err(response) => return response,
+        };
+        if matches!(action, RunAction::Retry(_)) && !retry_allowed(&queue, config, action, body) {
+            if attempt < crate::queue::HEARTBEAT_SAVE_ATTEMPTS && store_stamp(queue_path) != stamp {
+                std::thread::sleep(crate::queue::HEARTBEAT_SAVE_RETRY_DELAY);
+                continue;
+            }
+            return stale();
+        }
+        match queue.request_run_action_rows(action, body, &DryRun::new(false)) {
+            Ok(Some((before, after))) => {
+                if queue.is_live() {
+                    refresh_published_snapshot(published, &queue);
+                } else {
+                    // The rows bracket the act after its disk
+                    // merge, so the overlay diff is act-only.
+                    overlay_published_entry(
+                        published,
+                        &before,
+                        &after,
+                        &body.package,
+                        Some(&body.instance),
+                    );
+                }
+                return Response::json(&RunControlResponse { recorded: true });
+            }
+            Ok(None) => {
+                if attempt < crate::queue::HEARTBEAT_SAVE_ATTEMPTS
+                    && store_stamp(queue_path) != stamp
+                {
+                    std::thread::sleep(crate::queue::HEARTBEAT_SAVE_RETRY_DELAY);
+                    continue;
+                }
+                return stale();
+            }
+            Err(e) => {
+                crate::api::audit_detail(format!(
+                    "{action:?} failed: {}",
+                    sanitize_for_log(&e.to_string())
+                ));
+                return Response::internal_error(true);
+            }
         }
     }
+    stale()
+}
+
+/// The store file's content hash: exact evidence whether a
+/// writer landed during one control attempt, where a
+/// length+mtime stamp misses a same-length write inside the
+/// mtime granularity. The CAS inside `request_run_action` is
+/// the correctness gate; this only decides whether a refusal
+/// is worth one reload-and-revalidate.
+fn store_stamp(queue_path: &str) -> Option<u64> {
+    let bytes = std::fs::read(queue_path).ok()?;
+    Some(crate::atomic::hash_bytes(&bytes))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn store_stamp_is_a_content_hash_not_length_and_mtime() {
+        // A same-length writer landing inside the mtime
+        // granularity still moves the stamp.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let path = path.to_str().unwrap();
+        std::fs::write(path, b"aaaa").unwrap();
+        let before = store_stamp(path);
+        std::fs::write(path, b"aaab").unwrap();
+        assert_ne!(store_stamp(path), before);
+        std::fs::write(path, b"aaab").unwrap();
+        assert_eq!(store_stamp(path), store_stamp(path));
+        assert_eq!(store_stamp(&format!("{path}.missing")), None);
+    }
 
     fn request(authorization: Option<&str>) -> HttpRequest {
         HttpRequest {
