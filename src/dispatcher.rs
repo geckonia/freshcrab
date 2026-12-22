@@ -3533,6 +3533,7 @@ pub(crate) mod tests {
                         link_error: None,
                         link_present: false,
                         link_lsrcmd5: None,
+                        link_xsrcmd5: None,
                         serviceinfo: None,
                         srcmd5: Some(rev.clone()),
                     });

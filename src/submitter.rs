@@ -2655,7 +2655,9 @@ mod post_error {
 /// a filed-foreign-duplicate (the filing landed next to a foreign
 /// open duplicate) is FiledForeign, never a retry — the arms
 /// intercept it to record the exact filed id, so reaching the
-/// map records none (the Gitea arm); a duplicate (per
+/// map records none (the Gitea arm); a filed-unchecked-head
+/// (the pull request stands open on an unchecked tree) is
+/// FiledForeign, never a retry, recording no id; a duplicate (per
 /// the arm's own matcher) is a duplicate; anything else is
 /// retryable, carrying the validator refusal rule the filing error
 /// named, if any. The per-arm duplicate matchers stay per-arm: the
@@ -2688,6 +2690,22 @@ fn map_filing_error(
             filed_id: None,
         };
     }
+    if err.error.kind() == ErrorKind::FiledUncheckedHead {
+        // The pinned filing created a pull request on a head
+        // other than the checked commit and closing it failed:
+        // it stands open on an unchecked tree, so this never
+        // retries and never reads as filed — a human closes
+        // it. The reason carries the geectl error, which names
+        // the filed pull request; no id records, like the
+        // Gitea filed-foreign arm.
+        return FileOutcome::FiledForeign {
+            reason: format!(
+                "{duplicate_what} filed for {package} on an unchecked tree and stands open: {}",
+                err.error
+            ),
+            filed_id: None,
+        };
+    }
     if duplicate_matcher(&err.error) {
         return FileOutcome::Duplicate {
             reason: format!("{duplicate_what} already open for {package}: {}", err.error),
@@ -2711,7 +2729,9 @@ fn map_filing_error(
 /// failures surface after the request went out, and the
 /// response-side kinds — an oversized or undecodable response,
 /// a post-create search refusal — mean the filing may have
-/// landed while its answer could not be read. Everything else
+/// landed while its answer could not be read, and a
+/// filed-unchecked-head stands open on an unchecked tree.
+/// Everything else
 /// is a proven refusal or a local failure that never reached
 /// the POST: a validator refusal, auth, duplicate, invalid
 /// input, rate limit or permission refusal proves nothing
@@ -2731,7 +2751,8 @@ fn post_failure_ambiguous(err: &FilingError) -> bool {
         | ErrorKind::UndecodableContent
         | ErrorKind::UnsupportedContentEncoding
         | ErrorKind::ResultLimitExceeded
-        | ErrorKind::SearchTooBroad => true,
+        | ErrorKind::SearchTooBroad
+        | ErrorKind::FiledUncheckedHead => true,
         ErrorKind::NotFound
         | ErrorKind::AuthFailed
         | ErrorKind::InvalidInput
@@ -9342,6 +9363,34 @@ mod tests {
                     reason,
                     "submit request filed for foo but a foreign duplicate stands next to it: filed_foreign_duplicate: the request filed but a foreign duplicate stands next to it (filed submit request 1005: duplicates foreign open submit request 1003 for the same hop; the duplicate stands, do not retry)"
                 )
+            }
+            _ => panic!("expected FiledForeign"),
+        }
+        // A filed-unchecked-head is FiledForeign, never a
+        // retry: the pull request stands open on an unchecked
+        // tree and a human closes it; the reason names it.
+        let filed_unchecked = GeectlError::new(
+            ErrorKind::FiledUncheckedHead,
+            "filed pull request gitea:pool/foo#7: head moved past the checked commit and closing it failed",
+        );
+        match map_filing_error(
+            post_error::post_once(|| Err::<(), _>(FilingError::from_error(filed_unchecked)))
+                .unwrap_err(),
+            "foo",
+            "Gitea",
+            "creating the maintenance pull request",
+            "maintenance pull request",
+            is_open_gitea_pr_duplicate,
+        ) {
+            FileOutcome::FiledForeign {
+                reason,
+                filed_id: None,
+            } => {
+                assert!(
+                    reason.contains("unchecked tree"),
+                    "reason names the unchecked tree: {reason}"
+                );
+                assert!(reason.contains("gitea:pool/foo#7"), "{reason}");
             }
             _ => panic!("expected FiledForeign"),
         }

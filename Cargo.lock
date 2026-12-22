@@ -627,9 +627,9 @@ dependencies = [
 
 [[package]]
 name = "geectl"
-version = "0.4.6"
+version = "0.4.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "94ee3f9e2a16ad0dcda07b3eb01a54c7bd8f321f36a908c25156f1658f31b0c8"
+checksum = "1690cb4be43ced04a87578bec7c10b0e94cd807303d4d3c2f202e0b55daab364"
 dependencies = [
  "argon2",
  "base64",

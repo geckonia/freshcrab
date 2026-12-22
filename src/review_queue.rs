@@ -20302,6 +20302,7 @@ mod tests {
             link_error: link_error.map(str::to_string),
             link_present: link_error.is_some(),
             link_lsrcmd5: None,
+            link_xsrcmd5: None,
             serviceinfo: None,
             srcmd5: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
         }
@@ -20320,6 +20321,7 @@ mod tests {
             link_error: None,
             link_present: false,
             link_lsrcmd5: None,
+            link_xsrcmd5: None,
             serviceinfo: None,
             srcmd5: None,
         };
@@ -20330,6 +20332,7 @@ mod tests {
             link_error: None,
             link_present: true,
             link_lsrcmd5: None,
+            link_xsrcmd5: None,
             serviceinfo: None,
             srcmd5: None,
         };
@@ -20340,6 +20343,7 @@ mod tests {
             link_error: Some("expansion failed".to_string()),
             link_present: true,
             link_lsrcmd5: None,
+            link_xsrcmd5: None,
             serviceinfo: None,
             srcmd5: None,
         };
@@ -20350,6 +20354,7 @@ mod tests {
             link_error: Some("expansion failed".to_string()),
             link_present: true,
             link_lsrcmd5: None,
+            link_xsrcmd5: None,
             serviceinfo: None,
             srcmd5: None,
         };
@@ -20362,6 +20367,7 @@ mod tests {
             link_error: None,
             link_present: true,
             link_lsrcmd5: None,
+            link_xsrcmd5: None,
             serviceinfo: None,
             srcmd5: None,
         };
@@ -20387,6 +20393,7 @@ mod tests {
             link_error: None,
             link_present: true,
             link_lsrcmd5: None,
+            link_xsrcmd5: None,
             serviceinfo: None,
             srcmd5: Some("a".repeat(32)),
         };
@@ -33585,6 +33592,7 @@ mod tests {
                 link_error: Some("link target gone".to_string()),
                 link_present: true,
                 link_lsrcmd5: None,
+                link_xsrcmd5: None,
                 serviceinfo: None,
                 srcmd5: Some("d".repeat(32)),
             }),
@@ -35854,6 +35862,7 @@ mod tests {
             link_error: None,
             link_present: linkinfo.is_some(),
             link_lsrcmd5: None,
+            link_xsrcmd5: None,
             serviceinfo: None,
             srcmd5: srcmd5.map(str::to_string),
         }
@@ -36018,6 +36027,7 @@ mod tests {
             link_error: None,
             link_present: false,
             link_lsrcmd5: None,
+            link_xsrcmd5: None,
             serviceinfo: None,
             srcmd5: Some("a".repeat(32)),
         };
@@ -36736,6 +36746,7 @@ mod tests {
             link_error: Some("target package does not exist".to_string()),
             link_present: true,
             link_lsrcmd5: None,
+            link_xsrcmd5: None,
             serviceinfo: None,
             srcmd5: Some("a".repeat(32)),
         };
@@ -37191,6 +37202,7 @@ mod tests {
             link_error: None,
             link_present: false,
             link_lsrcmd5: None,
+            link_xsrcmd5: None,
             serviceinfo: None,
             srcmd5: Some("a".repeat(32)),
         };
@@ -37298,6 +37310,7 @@ mod tests {
             link_error: None,
             link_present: false,
             link_lsrcmd5: None,
+            link_xsrcmd5: None,
             serviceinfo: None,
             srcmd5: Some("a".repeat(32)),
         };
@@ -37758,6 +37771,7 @@ mod tests {
             link_error: None,
             link_present: false,
             link_lsrcmd5: None,
+            link_xsrcmd5: None,
             serviceinfo: None,
             srcmd5: Some("a".repeat(32)),
         };
@@ -37820,6 +37834,7 @@ mod tests {
             link_error: None,
             link_present: false,
             link_lsrcmd5: None,
+            link_xsrcmd5: None,
             serviceinfo: None,
             srcmd5: Some("a".repeat(32)),
         };
@@ -37889,6 +37904,7 @@ mod tests {
                 link_error: None,
                 link_present: false,
                 link_lsrcmd5: None,
+                link_xsrcmd5: None,
                 serviceinfo: None,
                 srcmd5: Some("a".repeat(32)),
             }),
@@ -37898,6 +37914,7 @@ mod tests {
                 link_error: None,
                 link_present: false,
                 link_lsrcmd5: None,
+                link_xsrcmd5: None,
                 serviceinfo: None,
                 srcmd5: Some("d".repeat(32)),
             }),
@@ -37944,6 +37961,7 @@ mod tests {
                 link_error: None,
                 link_present: false,
                 link_lsrcmd5: None,
+                link_xsrcmd5: None,
                 serviceinfo: None,
                 srcmd5: Some("a".repeat(32)),
             }),
@@ -37996,6 +38014,7 @@ mod tests {
                 link_error: None,
                 link_present: false,
                 link_lsrcmd5: None,
+                link_xsrcmd5: None,
                 serviceinfo: None,
                 srcmd5: Some("a".repeat(32)),
             }),
@@ -38248,6 +38267,7 @@ mod tests {
             link_error: None,
             link_present: false,
             link_lsrcmd5: None,
+            link_xsrcmd5: None,
             serviceinfo: None,
             srcmd5: Some("a".repeat(32)),
         };
