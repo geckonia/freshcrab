@@ -62,6 +62,7 @@ fn route_test_with_budget(
             None,
             None,
             None,
+            None,
         );
     }
     let state = if request.path == "/activity" {
@@ -75,6 +76,7 @@ fn route_test_with_budget(
             config,
             None,
             &mut ScanCache::default(),
+            None,
             None,
             false,
         )
@@ -122,6 +124,7 @@ fn route_decide_published_test(
         &state.queue,
         &state.published,
         dry_run_override,
+        state.testing_override,
         remote,
         state.mutation_token.as_deref(),
     )
@@ -841,6 +844,8 @@ fn seed_state(queue: Mutex<Queue>, path: &std::path::Path) -> Arc<ApiState> {
         published: ArcSwap::from_pointee(PublishedState::default()),
         config_path: "config.yaml".to_string(),
         dry_run_override: None,
+        testing_override: None,
+        mode_boundary: freshcrab::config::SharedModeBoundary::default(),
         metrics: Arc::new(freshcrab::metrics::Metrics::new()),
         mutation_token: None,
     });

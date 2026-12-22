@@ -64,18 +64,22 @@ max_follow_up_actions_per_run: 5
 max_follow_up_actions_per_day: 20
 review_canary_size: 3
 
-# Kill switch: when true, the pipeline pauses entirely.
+# Kill switch: when true, the pipeline pauses entirely. A config
+# reload may engage it, never lift it: lifting takes a restart.
 kill_switch: false
 
 # Report-only mode: queue and report what would be updated; file nothing.
 # Keep this on (with dry_run) for a first run; turning it off is one of
 # the gates to live filing, alongside dry_run: false, a finite observer
-# budget below, and an agent: section (see docs/runbook.md).
+# budget below, and an agent: section (see docs/runbook.md). A config
+# reload may turn it on, never off: leaving report-only takes a restart.
 report_only: true
 
 # Testing mode: do the real work (branch, bump, build, validate) and
 # hold every filing for human review instead of filing it. The step
 # between dry-run and live filing; --testing / --no-testing override.
+# A config reload may turn it on, never off: leaving testing takes a
+# restart.
 testing: false
 
 # Dry-run mode: when true, nothing is filed and no queue state is
@@ -83,7 +87,8 @@ testing: false
 # they WOULD do. The one write that still happens is the Repology
 # collector's daily counter and dump cache beside the queue file,
 # updated by the polls themselves. Overridable by --dry-run / --live
-# on the command line and by the FRESHCRAB_DRY_RUN env var.
+# on the command line and by the FRESHCRAB_DRY_RUN env var. A config
+# reload may turn it on, never off: going live takes a restart.
 dry_run: true
 
 # The OBS home project the worker branches into (e.g.
@@ -140,7 +145,8 @@ bugzilla_search: product:openSUSE Tumbleweed
 # comment-only first, then request-changes, then trivial-fix
 # accept, then the grace-expiry follow-up (which needs the accept
 # stage on). A later stage refuses to run while an earlier one is
-# off. The kill switch pauses every stage.
+# off. The kill switch pauses every stage. A config reload may
+# turn a stage off, never on: enabling a stage takes a restart.
 review_comment_stage: false
 review_request_changes_stage: false
 review_accept_stage: false

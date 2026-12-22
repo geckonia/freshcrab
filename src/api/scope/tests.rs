@@ -129,6 +129,8 @@ fn api_fixture(f: Fixture) -> (Arc<ApiState>, Config, crate::test_support::TestT
         observer: Arc::new(Mutex::new(observer)),
         config_path: f.path.clone(),
         dry_run_override: None,
+        testing_override: None,
+        mode_boundary: SharedModeBoundary::new(&config, None, None),
         published: ArcSwap::from_pointee(PublishedState::default()),
         mutation_token: None,
     });

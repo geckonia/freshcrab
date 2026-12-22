@@ -12,8 +12,12 @@
 //! (`FRESHCRAB_TESTING`) > config file (`testing`), mirroring
 //! `dry_run.rs`. It is logged loudly at startup so it is always
 //! obvious a run files nothing. The daemon re-resolves the
-//! config-sourced value every cycle (see `set_enabled`): a CLI or env override is fixed for
-//! the run, but a config flip takes effect without a restart.
+//! config-sourced value every cycle (see `set_enabled`): a CLI or
+//! env override is fixed for the run, and a config reload may
+//! turn testing on but never off (the mode boundary, see
+//! `config::ModeBoundary`), so ending testing takes a restart
+//! with `--no-testing` / `FRESHCRAB_TESTING=false` or a config
+//! that already says `testing: false` at startup.
 //!
 //! Testing mode is orthogonal to dry-run: dry-run executes nothing,
 //! so a testing run is a live run with filing withheld. The hold
@@ -45,8 +49,9 @@ impl Testing {
 
     /// Replace the mode, visible to every holder of this `Testing`.
     /// The daemon uses this to re-resolve the config-sourced value
-    /// each cycle: the CLI/env override never reaches here, so a
-    /// flip only ever follows a config edit.
+    /// each cycle from the boundary-clamped config: the CLI/env
+    /// override never reaches here, and a config flip can only
+    /// turn testing on, never off.
     pub fn set_enabled(&self, enabled: bool) {
         self.enabled.store(enabled, Ordering::Relaxed);
     }

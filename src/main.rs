@@ -1302,7 +1302,8 @@ fn main() -> ExitCode {
     // daemon re-resolves the config-sourced value every cycle, so
     // the CLI/env override is kept alongside the resolved mode:
     // Some(v) when the CLI or env fixed the mode at startup, None
-    // when the config decides it (and may flip it per cycle).
+    // when the config decides it (a reload may move it only
+    // toward safe; leaving dry-run takes a restart).
     let env_dry_run = std::env::var("FRESHCRAB_DRY_RUN").ok();
     let dry_run_override = cli_dry_run.or_else(|| env_dry_run.as_deref().and_then(parse_env_bool));
     let dry_run = match resolve_dry_run(cli_dry_run, env_dry_run, config.dry_run) {
@@ -1318,8 +1319,9 @@ fn main() -> ExitCode {
     // env var > config. The daemon re-resolves the config-sourced
     // value every cycle, so the override is kept alongside the
     // resolved mode: Some(v) when the CLI or env fixed the mode at
-    // startup, None when the config decides it (and may flip it per
-    // cycle). --no-testing forces the override off, mirroring --live
+    // startup, None when the config decides it (a reload may move
+    // it only toward safe; ending testing takes a restart).
+    // --no-testing forces the override off, mirroring --live
     // for dry-run.
     let cli_testing = if cli.testing {
         Some(true)
@@ -1967,10 +1969,11 @@ fn main() -> ExitCode {
         // (the paused envelope) so `freshcrab | jq` keeps working when
         // the pipeline is paused. The daemon does not exit here: its
         // cycle checks the kill switch each round and runs paused
-        // (logging, sleeping, re-checking) until it is lifted.
-        // The brake drains recorded/in-flight work into the
-        // hold even on the one-shot surface, so lifting it
-        // cannot file them unreviewed.
+        // (logging, sleeping, re-checking) until a restart
+        // lifts it: a reload may engage the kill switch,
+        // never lift it. The brake drains recorded/in-flight
+        // work into the hold even on the one-shot surface, so
+        // a restart lifting it cannot file them unreviewed.
         let mut drain_failed = false;
         if dry_run.live() {
             match Queue::open(&queue_path) {

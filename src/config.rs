@@ -608,18 +608,25 @@ pub struct Config {
     /// This gates ONLY the dispatcher — the watcher still enqueues, and
     /// in live mode the queue state file is still written (the queue is
     /// the watcher's staging state, not a filing). `dry_run` is the flag
-    /// that prevents all writes. Default: true.
+    /// that prevents all writes. Default: true. A config reload may
+    /// turn it on, never off: leaving report-only takes a restart
+    /// (see `ModeBoundary`).
     pub report_only: bool,
     /// Dry-run mode: when true, nothing is written or filed; components
     /// print what they WOULD do. Default true (the watcher
     /// is report-only anyway). Overridable by `--dry-run` / `--live` and
-    /// by the `FRESHCRAB_DRY_RUN` env var.
+    /// by the `FRESHCRAB_DRY_RUN` env var. A config reload may turn
+    /// it on, never off: going live takes a restart, with the
+    /// explicit `--live` / `FRESHCRAB_DRY_RUN=false` startup
+    /// override or a config that already says `dry_run: false` at
+    /// startup (see `ModeBoundary`).
     pub dry_run: bool,
     /// Testing mode: when true, the daemon does the real work and
     /// files nothing — the submitter holds every filing for human
     /// review instead of filing it. Default false. Overridable by
     /// `--testing` / `--no-testing` and by the `FRESHCRAB_TESTING`
-    /// env var.
+    /// env var. A config reload may turn it on, never off
+    /// (see `ModeBoundary`).
     pub testing: bool,
     /// Per-package graduation threshold: the count of
     /// consecutive clean-GO testing runs that
@@ -646,7 +653,9 @@ pub struct Config {
     /// the comment stage on), then trivial-fix accept (which needs
     /// the request-changes stage on), then the grace-expiry
     /// follow-up (which needs the accept stage on). The kill
-    /// switch pauses every stage. Default: all false.
+    /// switch pauses every stage. Default: all false. A config
+    /// reload may turn a stage off, never on: enabling a stage
+    /// takes a restart (see `ModeBoundary`).
     pub review_comment_stage: bool,
     pub review_request_changes_stage: bool,
     pub review_accept_stage: bool,
@@ -1018,7 +1027,90 @@ impl PreparedWatchScope {
     }
 }
 
+/// The effective operating mode on the wire: the API config
+/// view's form of [`crate::live_gate::LiveGate`], which owns
+/// the resolution precedence and the labels. The five
+/// variants are the whole contract — the serde form is the
+/// label the config view serves (`kill-switch`, `dry-run`,
+/// `report-only`, `testing`, `live`), so a label outside
+/// the five does not decode. A separate type from the gate
+/// because the two decoders differ on purpose: an unknown
+/// wire label is a contract break and fails, while an
+/// unknown queue stamp fails closed to the kill switch
+/// (see `LiveGate`'s `Deserialize`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OperatingMode {
+    KillSwitch,
+    DryRun,
+    ReportOnly,
+    Testing,
+    Live,
+}
+
+impl OperatingMode {
+    /// The stable label: the gate's spelling, which is also
+    /// the serde form carried on the wire.
+    pub fn label(self) -> &'static str {
+        crate::live_gate::LiveGate::from(self).as_str()
+    }
+}
+
+impl From<crate::live_gate::LiveGate> for OperatingMode {
+    fn from(gate: crate::live_gate::LiveGate) -> Self {
+        match gate {
+            crate::live_gate::LiveGate::KillSwitch => OperatingMode::KillSwitch,
+            crate::live_gate::LiveGate::DryRun => OperatingMode::DryRun,
+            crate::live_gate::LiveGate::ReportOnly => OperatingMode::ReportOnly,
+            crate::live_gate::LiveGate::Testing => OperatingMode::Testing,
+            crate::live_gate::LiveGate::Live => OperatingMode::Live,
+        }
+    }
+}
+
+impl From<OperatingMode> for crate::live_gate::LiveGate {
+    fn from(mode: OperatingMode) -> Self {
+        match mode {
+            OperatingMode::KillSwitch => crate::live_gate::LiveGate::KillSwitch,
+            OperatingMode::DryRun => crate::live_gate::LiveGate::DryRun,
+            OperatingMode::ReportOnly => crate::live_gate::LiveGate::ReportOnly,
+            OperatingMode::Testing => crate::live_gate::LiveGate::Testing,
+            OperatingMode::Live => crate::live_gate::LiveGate::Live,
+        }
+    }
+}
+
 impl Config {
+    /// The effective operating mode, for the API config view
+    /// and operator surfaces: the [`crate::live_gate::LiveGate`]
+    /// resolution (kill switch, then dry-run, then
+    /// report-only, then testing, then live — the most
+    /// restrictive mode wins, so the mode never claims live
+    /// while a safer mode is holding) in its wire form. The
+    /// caller resolves the effective dry-run/testing modes
+    /// (the startup override or this config), so a
+    /// `--testing` startup is testing and a `--no-testing`
+    /// startup never is.
+    pub fn operating_mode(
+        &self,
+        effective_dry_run: bool,
+        effective_testing: bool,
+    ) -> OperatingMode {
+        crate::live_gate::LiveGate::resolve(
+            self,
+            &crate::dry_run::DryRun::new(effective_dry_run),
+            effective_testing,
+        )
+        .into()
+    }
+
+    /// The effective operating mode as its stable label
+    /// (see [`Config::operating_mode`]).
+    pub fn mode_label(&self, effective_dry_run: bool, effective_testing: bool) -> &'static str {
+        self.operating_mode(effective_dry_run, effective_testing)
+            .label()
+    }
+
     /// The one startup warning for explicitly configured legacy
     /// dashboard keys, or `None` when the config has migrated.
     /// Presence is what matters: writing the legacy defaults out
@@ -4061,6 +4153,262 @@ fn validate_forges(forges: Vec<String>) -> Result<Vec<ForgeEntry>, ConfigError> 
     Ok(entries)
 }
 
+/// The mode boundary: the most restrictive operating mode the
+/// process has effectively run in, as a ratchet. A config
+/// reload may move only toward safe, never away from it:
+/// `dry_run`, `report_only`, `kill_switch`, and `testing` may
+/// turn on but not off; the review stages may turn off but
+/// not on. The boundary is seeded from the startup config
+/// with the startup dry-run/testing overrides substituted
+/// (so an explicit `--live` / `--no-testing` startup is the
+/// boundary, not the config field it overrode, and a
+/// `--testing` startup holds testing even when the config
+/// says otherwise), and every clamped reload ratchets it
+/// toward safe for the process lifetime: once a reload has
+/// moved toward safe, a later reload cannot move back.
+/// Leaving a safe mode — going live, leaving report-only,
+/// lifting the kill switch, ending testing, enabling a
+/// review stage — takes a restart, where the startup config
+/// and the explicit flag/env overrides are the operator's
+/// deliberate choice; a config file edit alone never flips a
+/// running daemon live. Every other field reloads as written.
+#[derive(Debug, Clone)]
+pub struct ModeBoundary {
+    dry_run_override: Option<bool>,
+    testing_override: Option<bool>,
+    dry_run: bool,
+    report_only: bool,
+    kill_switch: bool,
+    testing: bool,
+    review_comment_stage: bool,
+    review_request_changes_stage: bool,
+    review_accept_stage: bool,
+    review_follow_up_stage: bool,
+    /// The refused set last logged, shared by every holder:
+    /// a refusal logs once per distinct set process-wide,
+    /// not once per holder or per reload. Seeded with the
+    /// startup override mismatch, which is the operator's
+    /// deliberate choice, not a refused flip.
+    refused_logged: Vec<&'static str>,
+}
+
+impl ModeBoundary {
+    /// Seed the boundary from the startup config and the
+    /// startup dry-run/testing overrides (CLI flag > env var,
+    /// fixed for the run): the effective startup mode is the
+    /// boundary.
+    pub fn new(
+        startup: &Config,
+        dry_run_override: Option<bool>,
+        testing_override: Option<bool>,
+    ) -> Self {
+        let mut boundary = ModeBoundary {
+            dry_run_override,
+            testing_override,
+            dry_run: dry_run_override.unwrap_or(startup.dry_run),
+            report_only: startup.report_only,
+            kill_switch: startup.kill_switch,
+            testing: testing_override.unwrap_or(startup.testing),
+            review_comment_stage: startup.review_comment_stage,
+            review_request_changes_stage: startup.review_request_changes_stage,
+            review_accept_stage: startup.review_accept_stage,
+            review_follow_up_stage: startup.review_follow_up_stage,
+            refused_logged: Vec::new(),
+        };
+        // A startup override that disagrees with the file is
+        // the deliberate choice, not a refused reload flip:
+        // pre-log that set so the first reload holding the
+        // same mismatch stays quiet.
+        let mut startup = startup.clone();
+        boundary.refused_logged = boundary.enforce(&mut startup);
+        boundary
+    }
+
+    /// Record a refused set; true when it differs from the
+    /// last logged set and is non-empty, so the caller logs
+    /// it once. Only a fresh load (`fresh_load`) re-arms on
+    /// an empty set: enforcing an already-clamped cached
+    /// config refuses nothing, and letting that clear the
+    /// tracker would re-log the same refusal on the next
+    /// fresh load, once per cycle.
+    fn note_refused(&mut self, refused: &[&'static str], fresh_load: bool) -> bool {
+        if refused.is_empty() && !fresh_load {
+            return false;
+        }
+        if refused == self.refused_logged {
+            return false;
+        }
+        self.refused_logged = refused.to_vec();
+        !refused.is_empty()
+    }
+
+    /// Hold `config` to the boundary without ratcheting:
+    /// every away-from-safe field is forced back to the
+    /// boundary value. Returns the names of the fields that
+    /// were refused, in a stable order, so the caller can log
+    /// the refusal. Serving a cached config goes through
+    /// this too, so a boundary another holder ratcheted binds
+    /// a config loaded before the ratchet.
+    pub fn enforce(&self, config: &mut Config) -> Vec<&'static str> {
+        let mut refused = Vec::new();
+        let mut toward_on = |name: &'static str, boundary_on: bool, field: &mut bool| {
+            if boundary_on && !*field {
+                *field = true;
+                refused.push(name);
+            }
+        };
+        toward_on("dry_run", self.dry_run, &mut config.dry_run);
+        toward_on("report_only", self.report_only, &mut config.report_only);
+        toward_on("kill_switch", self.kill_switch, &mut config.kill_switch);
+        toward_on("testing", self.testing, &mut config.testing);
+        let mut toward_off = |name: &'static str, boundary_on: bool, field: &mut bool| {
+            if !boundary_on && *field {
+                *field = false;
+                refused.push(name);
+            }
+        };
+        toward_off(
+            "review_comment_stage",
+            self.review_comment_stage,
+            &mut config.review_comment_stage,
+        );
+        toward_off(
+            "review_request_changes_stage",
+            self.review_request_changes_stage,
+            &mut config.review_request_changes_stage,
+        );
+        toward_off(
+            "review_accept_stage",
+            self.review_accept_stage,
+            &mut config.review_accept_stage,
+        );
+        toward_off(
+            "review_follow_up_stage",
+            self.review_follow_up_stage,
+            &mut config.review_follow_up_stage,
+        );
+        refused
+    }
+
+    /// Clamp a reloaded config to the boundary and ratchet
+    /// the boundary toward the clamped result: a toward-safe
+    /// flip in the reload becomes the new boundary. The
+    /// dry-run/testing ratchet reads the effective mode, so a
+    /// startup override pins its side — a `--live` daemon
+    /// stays live when the file flips `dry_run` on and off,
+    /// and a `--no-testing` daemon never ratchets into
+    /// testing from the file.
+    pub fn clamp_reload(&mut self, reloaded: &mut Config) -> Vec<&'static str> {
+        let refused = self.enforce(reloaded);
+        self.dry_run = self.dry_run_override.unwrap_or(reloaded.dry_run);
+        self.report_only |= reloaded.report_only;
+        self.kill_switch |= reloaded.kill_switch;
+        self.testing = self.testing_override.unwrap_or(reloaded.testing);
+        self.review_comment_stage &= reloaded.review_comment_stage;
+        self.review_request_changes_stage &= reloaded.review_request_changes_stage;
+        self.review_accept_stage &= reloaded.review_accept_stage;
+        self.review_follow_up_stage &= reloaded.review_follow_up_stage;
+        refused
+    }
+}
+
+/// The one mode boundary shared by the daemon loop and the
+/// API server thread: a safe window either side observes on
+/// reload ratchets the boundary for both, so the API never
+/// serves live after the daemon has seen safe (or the
+/// reverse), however the file flips between a cycle and a
+/// request. Cloning shares the same ratchet.
+#[derive(Debug, Clone)]
+pub struct SharedModeBoundary(std::sync::Arc<std::sync::Mutex<ModeBoundary>>);
+
+impl SharedModeBoundary {
+    /// Seed the shared boundary from the startup config and
+    /// the startup dry-run/testing overrides.
+    pub fn new(
+        startup: &Config,
+        dry_run_override: Option<bool>,
+        testing_override: Option<bool>,
+    ) -> Self {
+        SharedModeBoundary(std::sync::Arc::new(std::sync::Mutex::new(
+            ModeBoundary::new(startup, dry_run_override, testing_override),
+        )))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ModeBoundary> {
+        // A poisoned boundary still holds the ratchet; serving
+        // the last boundary beats dropping it.
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Clamp a reloaded config and ratchet the shared
+    /// boundary (see `ModeBoundary::clamp_reload`). A
+    /// refused flip logs once per distinct refused set,
+    /// whichever holder observes it first.
+    pub fn clamp_reload(&self, reloaded: &mut Config) -> Vec<&'static str> {
+        // Decide the log line under the lock, print it after
+        // dropping the guard: a blocked stderr (a full log
+        // pipe) must not hold the shared boundary and stall
+        // the other holder with it.
+        let (refused, log_line) = {
+            let mut boundary = self.lock();
+            let refused = boundary.clamp_reload(reloaded);
+            let log_line = refused_log_line(&mut boundary, &refused, true);
+            (refused, log_line)
+        };
+        if let Some(line) = log_line {
+            eprintln!("{line}");
+        }
+        refused
+    }
+
+    /// Hold a config to the shared boundary without
+    /// ratcheting (see `ModeBoundary::enforce`), logging a
+    /// refused flip once per distinct refused set.
+    pub fn enforce(&self, config: &mut Config) -> Vec<&'static str> {
+        // As in `clamp_reload`: the decision is made under
+        // the lock, the print happens after it is dropped.
+        let (refused, log_line) = {
+            let mut boundary = self.lock();
+            let refused = boundary.enforce(config);
+            let log_line = refused_log_line(&mut boundary, &refused, false);
+            (refused, log_line)
+        };
+        if let Some(line) = log_line {
+            eprintln!("{line}");
+        }
+        refused
+    }
+}
+
+/// The log line for a refused mode flip when its set is new
+/// (see `ModeBoundary::note_refused`), or `None` when the
+/// set was already logged. Deciding is separate from
+/// printing so the caller prints after dropping the shared
+/// boundary lock.
+fn refused_log_line(
+    boundary: &mut ModeBoundary,
+    refused: &[&'static str],
+    fresh_load: bool,
+) -> Option<String> {
+    boundary.note_refused(refused, fresh_load).then(|| {
+        format!(
+            "config reload refused to move away from safe mode ({}): \
+             the effective mode holds until a restart",
+            refused.join(", ")
+        )
+    })
+}
+
+impl Default for SharedModeBoundary {
+    /// The default config's boundary, for callers with no
+    /// startup config to seed from (tests).
+    fn default() -> Self {
+        SharedModeBoundary::new(&Config::default(), None, None)
+    }
+}
+
 /// Load and validate the config file at `path`.
 pub fn load_config(path: &str) -> Result<Config, ConfigError> {
     let text = open_config_file(std::path::Path::new(path), false, true)
@@ -4096,6 +4444,279 @@ pub fn load_config_text(text: &str) -> Result<Config, ConfigError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mode_boundary_refuses_every_away_from_safe_flip() {
+        let mut boundary = ModeBoundary::new(
+            &Config {
+                dry_run: true,
+                report_only: true,
+                kill_switch: true,
+                testing: true,
+                ..Config::default()
+            },
+            None,
+            None,
+        );
+        let mut reloaded = Config {
+            dry_run: false,
+            report_only: false,
+            kill_switch: false,
+            testing: false,
+            review_comment_stage: true,
+            review_request_changes_stage: true,
+            review_accept_stage: true,
+            review_follow_up_stage: true,
+            concurrency: 9,
+            ..Config::default()
+        };
+        let refused = boundary.clamp_reload(&mut reloaded);
+        assert_eq!(
+            refused,
+            [
+                "dry_run",
+                "report_only",
+                "kill_switch",
+                "testing",
+                "review_comment_stage",
+                "review_request_changes_stage",
+                "review_accept_stage",
+                "review_follow_up_stage",
+            ]
+        );
+        assert!(reloaded.dry_run && reloaded.report_only);
+        assert!(reloaded.kill_switch && reloaded.testing);
+        assert!(!reloaded.review_comment_stage);
+        assert!(!reloaded.review_request_changes_stage);
+        assert!(!reloaded.review_accept_stage);
+        assert!(!reloaded.review_follow_up_stage);
+        // Non-mode fields reload as written.
+        assert_eq!(reloaded.concurrency, 9);
+    }
+
+    #[test]
+    fn mode_boundary_allows_toward_safe_flips_and_ratchets() {
+        let live = Config {
+            dry_run: false,
+            report_only: false,
+            kill_switch: false,
+            testing: false,
+            review_comment_stage: true,
+            review_request_changes_stage: true,
+            review_accept_stage: true,
+            review_follow_up_stage: true,
+            ..Config::default()
+        };
+        let mut boundary = ModeBoundary::new(&live, None, None);
+        let mut reloaded = Config {
+            dry_run: true,
+            report_only: true,
+            kill_switch: true,
+            testing: true,
+            ..Config::default()
+        };
+        assert!(boundary.clamp_reload(&mut reloaded).is_empty());
+        assert!(reloaded.dry_run && reloaded.report_only);
+        assert!(reloaded.kill_switch && reloaded.testing);
+        assert!(!reloaded.review_comment_stage);
+        // The ratchet: the safe reload is now the boundary, so a
+        // flip back is refused even though startup was live.
+        let mut back = live;
+        let refused = boundary.clamp_reload(&mut back);
+        assert!(back.dry_run && back.report_only && back.kill_switch);
+        assert!(!refused.is_empty());
+    }
+
+    #[test]
+    fn mode_label_names_the_most_restrictive_mode() {
+        let live = Config {
+            dry_run: false,
+            report_only: false,
+            ..Config::default()
+        };
+        assert_eq!(live.mode_label(false, false), "live");
+        assert_eq!(live.mode_label(true, false), "dry-run");
+        // The testing override labels testing even when the
+        // config field is off, and suppresses it when on.
+        assert_eq!(live.mode_label(false, true), "testing");
+        let report = Config {
+            report_only: true,
+            ..live.clone()
+        };
+        assert_eq!(report.mode_label(false, false), "report-only");
+        assert_eq!(report.mode_label(true, false), "dry-run");
+        let testing = Config {
+            testing: true,
+            ..live.clone()
+        };
+        assert_eq!(testing.mode_label(false, true), "testing");
+        assert_eq!(testing.mode_label(false, false), "live");
+        let killed = Config {
+            kill_switch: true,
+            ..live
+        };
+        assert_eq!(killed.mode_label(false, false), "kill-switch");
+        assert_eq!(killed.mode_label(true, true), "kill-switch");
+        // The label is the enum's label, never a second
+        // spelling: the API serves the enum, text surfaces
+        // serve `mode_label`, and they agree by construction.
+        assert_eq!(killed.operating_mode(true, true), OperatingMode::KillSwitch);
+        assert_eq!(
+            report.operating_mode(false, false),
+            OperatingMode::ReportOnly
+        );
+    }
+
+    #[test]
+    fn operating_mode_matches_the_live_gate_for_every_combination() {
+        // The API config view and the dispatch/collect gate
+        // resolve the same mode: for every kill/report/dry/
+        // testing combination the served mode is the gate's
+        // mode, label included.
+        for kill_switch in [false, true] {
+            for report_only in [false, true] {
+                for dry_run in [false, true] {
+                    for testing in [false, true] {
+                        let config = Config {
+                            kill_switch,
+                            report_only,
+                            ..Config::default()
+                        };
+                        let gate = crate::live_gate::LiveGate::resolve(
+                            &config,
+                            &crate::dry_run::DryRun::new(dry_run),
+                            testing,
+                        );
+                        assert_eq!(
+                            config.mode_label(dry_run, testing),
+                            gate.as_str(),
+                            "kill={kill_switch} report={report_only} dry={dry_run} testing={testing}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn refused_log_line_decides_without_printing() {
+        // The decision (new set or already logged) is made
+        // under the shared lock; the line is returned for
+        // the caller to print after dropping the guard, so
+        // a blocked stderr cannot stall the other holder.
+        let live = Config {
+            dry_run: false,
+            report_only: false,
+            testing: false,
+            ..Config::default()
+        };
+        let mut boundary = ModeBoundary::new(&live, None, None);
+        let line = refused_log_line(&mut boundary, &["dry_run", "testing"], true)
+            .expect("first refused set logs");
+        assert!(line.contains("dry_run, testing"), "{line}");
+        assert!(refused_log_line(&mut boundary, &["dry_run", "testing"], true).is_none());
+        assert!(refused_log_line(&mut boundary, &[], true).is_none());
+        assert!(refused_log_line(&mut boundary, &["dry_run", "testing"], true).is_some());
+    }
+
+    #[test]
+    fn shared_mode_boundary_ratchets_across_holders() {
+        // One ratchet for the daemon loop and the API thread:
+        // a safe window one holder observes binds the other,
+        // however the file flips in between.
+        let live = Config {
+            dry_run: false,
+            report_only: false,
+            ..Config::default()
+        };
+        let daemon_side = SharedModeBoundary::new(&live, None, None);
+        let api_side = daemon_side.clone();
+        let mut safe = Config {
+            dry_run: true,
+            report_only: true,
+            kill_switch: true,
+            testing: true,
+            ..live.clone()
+        };
+        assert!(daemon_side.clamp_reload(&mut safe).is_empty());
+        let mut back = live.clone();
+        let refused = api_side.clamp_reload(&mut back);
+        assert!(back.dry_run && back.report_only);
+        assert!(back.kill_switch && back.testing);
+        assert_eq!(
+            refused,
+            ["dry_run", "report_only", "kill_switch", "testing"]
+        );
+        // Enforcing a cached live config holds it too, with
+        // no reload in between.
+        let mut cached = live;
+        api_side.enforce(&mut cached);
+        assert!(cached.dry_run && cached.report_only && cached.kill_switch);
+    }
+
+    #[test]
+    fn mode_boundary_seeds_and_pins_the_startup_overrides() {
+        // --testing over a config that says no testing: the
+        // boundary holds testing from startup.
+        let config = Config {
+            dry_run: false,
+            report_only: false,
+            testing: false,
+            ..Config::default()
+        };
+        let mut boundary = ModeBoundary::new(&config, None, Some(true));
+        let mut reloaded = config.clone();
+        assert_eq!(boundary.clamp_reload(&mut reloaded), ["testing"]);
+        assert!(reloaded.testing);
+        // --no-testing over a config that says testing, and
+        // --live over a config that says dry-run: the
+        // overrides pin their side, so file flips neither
+        // refuse nor ratchet.
+        let config = Config {
+            dry_run: true,
+            report_only: false,
+            testing: true,
+            ..Config::default()
+        };
+        let mut boundary = ModeBoundary::new(&config, Some(false), Some(false));
+        let mut reloaded = config.clone();
+        assert!(boundary.clamp_reload(&mut reloaded).is_empty());
+        let mut flipped = Config {
+            dry_run: false,
+            testing: false,
+            ..config
+        };
+        assert!(boundary.clamp_reload(&mut flipped).is_empty());
+        assert!(!flipped.dry_run && !flipped.testing);
+    }
+
+    #[test]
+    fn mode_boundary_logs_each_refused_set_once() {
+        // The tracker is in the boundary, so both holders
+        // share it: the same refused set notes once, a
+        // changed set notes again, and an empty set re-arms.
+        let live = Config {
+            dry_run: false,
+            report_only: false,
+            testing: false,
+            ..Config::default()
+        };
+        let mut boundary = ModeBoundary::new(&live, None, Some(true));
+        // --testing over testing: false is the startup
+        // choice, pre-logged: the first reload holding that
+        // mismatch does not log a refusal.
+        assert!(!boundary.note_refused(&["testing"], true));
+        assert!(boundary.note_refused(&["dry_run", "testing"], true));
+        assert!(!boundary.note_refused(&["dry_run", "testing"], true));
+        // A cached-config enforce between fresh loads
+        // refuses nothing and must not re-arm: the same
+        // refusal on the next fresh load stays quiet.
+        assert!(!boundary.note_refused(&[], false));
+        assert!(!boundary.note_refused(&["dry_run", "testing"], true));
+        // A fresh load with nothing refused re-arms.
+        assert!(!boundary.note_refused(&[], true));
+        assert!(boundary.note_refused(&["dry_run", "testing"], true));
+    }
 
     #[test]
     fn valid_model_name_rejects_the_forbidden_characters() {

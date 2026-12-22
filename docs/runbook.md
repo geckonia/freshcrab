@@ -1004,7 +1004,9 @@ The daemon is the long-running queue planner: it reclaims stale locks at startup
 
 The daemon reads its config from `--config` (`freshcrab daemon --config d.yaml`, or the top-level `--config` before `daemon`); the startup gates and the per-cycle reloads all read that file.
 
-Dry-run is the default, like the one-shot path: the daemon polls and plans but files nothing until `--live` (or `dry_run: false` in the config). A live run needs a finite observer budget — `token_cap` and/or `money_cap_micros` in the `observer:` section — and refuses to start without one. The kill switch (`kill_switch: true`) pauses the loop: nothing is polled or filed, and the daemon sleeps and re-checks each cycle until it is lifted. Changing the observer budget caps (`token_cap`, `money_cap_micros`), prices, or the action-unit estimate is picked up on the next cycle, like other config changes. Only `budget_file` needs a restart: the ledger file is fixed at startup, so switching files mid-run would split the month's spend across two ledgers. Other config changes — forges, priorities, kill switch, poll interval, review-action caps — are picked up on the next cycle.
+Dry-run is the default, like the one-shot path: the daemon polls and plans but files nothing until it starts live — `--live` / `FRESHCRAB_DRY_RUN=false`, or `dry_run: false` already in the config at startup. A live run needs a finite observer budget — `token_cap` and/or `money_cap_micros` in the `observer:` section — and refuses to start without one. The kill switch (`kill_switch: true`) pauses the loop: nothing is polled or filed, and the daemon sleeps and re-checks each cycle.
+
+The mode boundary: a config reload may move only toward safe, never away from it. `dry_run`, `report_only`, `kill_switch`, and `testing` may turn on on reload but not off; the review stages may turn off but not on. The daemon loop and the API share one boundary, so a safe window either side observes binds both, however the file flips between a cycle and a request. Once a reload has moved toward safe, a later edit cannot move back — going live, leaving report-only, lifting the kill switch, ending testing, or enabling a review stage takes a restart, where the startup config and the explicit flag/env overrides are the deliberate choice. A refused flip is logged (`config reload refused to move away from safe mode …`) and the effective mode is served in the API config view (`mode`, `report_only`, `testing`, `dry_run`, `kill_switch`, `config_error`). Changing the observer budget caps (`token_cap`, `money_cap_micros`), prices, or the action-unit estimate is picked up on the next cycle, like other config changes. `budget_file` needs a restart: the ledger file is fixed at startup, so switching files mid-run would split the month's spend across two ledgers. Other config changes — forges, priorities, poll interval, review-action caps — are picked up on the next cycle.
 
 Each dispatched action unit also reserves observer budget before the worker runs, and commits its estimated spend when the unit finishes — so the budget covers the work, not just the per-cycle headroom probe. The estimate comes from the `observer:` section: `action_unit_model` (the model the unit runs on, priced under `prices`) plus `action_unit_estimate_input_tokens` / `action_unit_estimate_output_tokens` (the tokens one unit is estimated to cost). A nonzero estimate needs a priced model, or the config fails at load. The `prices:` values are hand-written by the lab, copied from the provider's published pricing page — there is no price table in the repo, no provider fetch, and no default price. A nonzero spend for a model with no price fails at cost time as well; zero-token records cost nothing and need no price. With no estimate configured the reservations are still taken, but hold nothing and record no spend.
 
@@ -1046,6 +1048,8 @@ The mode resolves as CLI flag > env var > config file:
 | Env var | `FRESHCRAB_DRY_RUN=true|false` (also accepts `1`/`0`/`yes`/`no`; an empty value is unset) |
 | Config | `dry_run:` in `config.yaml` (default `true`; only `true`/`false` — the config file does not accept `yes`/`no`) |
 
+For the daemon the mode boundary applies on top of this resolution: a config reload may turn dry-run on but never off, so flipping `dry_run: false` in the file does not take a running daemon live — restart it (with `--live` / `FRESHCRAB_DRY_RUN=false`, or a config that already says `dry_run: false` at startup). The same holds for `report_only`, `kill_switch`, `testing`, and the review stages.
+
 The effective mode is logged loudly at startup:
 
 ```
@@ -1069,7 +1073,7 @@ FRESHCRAB_DRY_RUN=false podman run --rm -v "$PWD/config.yaml:/app/config.yaml:ro
 
 ## The dispatcher (report_only: false)
 
-With `report_only: true` (the default) the watcher prints the
+Leaving report-only takes a restart: a config reload may turn `report_only` on but never off (the mode boundary, see the daemon section). With `report_only: true` (the default) the watcher prints the
 versioned feed envelope and stops (see
 `docs/report-only-feed.md`). Report-only gates the dispatcher and the acting review
 stages (no comments posted, no changes requested): the watcher still

@@ -80,9 +80,13 @@ auth.
 Edit `config/config.yaml` for the deployment (package set,
 exclusions, report-only/dry-run). The shipped defaults file
 nothing: `report_only: true` and `dry_run: true`. Going live
-also needs a finite observer budget in the config; the daemon
-refuses a live run without one, and live workers need the
-runtime prerequisite in Live workers below.
+is a restart with the live config already in place
+(`report_only: false`, `dry_run: false`): a config reload may
+move only toward safe, so editing the file never flips a
+running daemon live. Going live also needs a finite observer
+budget in the config; the daemon refuses a live run without
+one, and live workers need the runtime prerequisite in Live
+workers below.
 
 The `config/` directory is the one writable bind mount: a
 signed-in priority change replaces `config/config.yaml`

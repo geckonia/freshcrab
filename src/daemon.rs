@@ -2,8 +2,10 @@
 //!
 //! One long-running loop, one queue, one poll interval. Each cycle:
 //!
-//! 1. Reload the config (a new forge, a priority override, the kill
-//!    switch, or a new poll interval is picked up without a restart).
+//! 1. Reload the config (a new forge, a priority override, or a
+//!    new poll interval is picked up without a restart; the mode
+//!    boundary clamps the reload toward safe — the kill switch
+//!    may engage on reload, never lift).
 //! 2. The kill switch pauses everything: no poll, no filing.
 //! 3. The budget headroom probe: a zero-token `check` (which costs
 //!    nothing and needs no model price) decides whether this cycle
@@ -45,7 +47,7 @@ use crate::cleanup::{
     execute_cleanup, obsolete_notify_reason, obsolete_repository_key, partition_qualified,
     plan_cleanup, run_sweeps, should_run, stale_package_key, stale_reason,
 };
-use crate::config::{Config, ForgeScope, load_config};
+use crate::config::{Config, ForgeScope, SharedModeBoundary, load_config};
 use crate::dry_run::DryRun;
 use crate::factory::FactoryClient;
 use crate::hygiene::resolve_hygiene_projects_for_obs;
@@ -2710,17 +2712,18 @@ pub(crate) fn verified_check_instance(
 
 /// The effective dry-run mode for this cycle: the CLI/env override
 /// given at startup wins when one was given; otherwise the reloaded
-/// config's `dry_run` — an operator flipping `dry_run` in the
-/// config flips the daemon from this cycle, with no restart.
+/// config's `dry_run`, clamped to the mode boundary — a reload
+/// may turn dry-run on, never off, so going live takes a restart
+/// (see `ModeBoundary`).
 pub(crate) fn effective_dry_run(dry_run_override: Option<bool>, config_dry_run: bool) -> bool {
     dry_run_override.unwrap_or(config_dry_run)
 }
 
 /// The effective testing mode for this cycle: the CLI/env override
 /// given at startup wins when one was given; otherwise the reloaded
-/// config's `testing` — an operator flipping `testing` in the
-/// config flips the daemon from this cycle, with no restart.
-fn effective_testing(testing_override: Option<bool>, config_testing: bool) -> bool {
+/// config's `testing`, clamped to the mode boundary — a reload
+/// may turn testing on, never off.
+pub(crate) fn effective_testing(testing_override: Option<bool>, config_testing: bool) -> bool {
     testing_override.unwrap_or(config_testing)
 }
 
@@ -2922,8 +2925,9 @@ fn cycle(
         );
     }
     // The budget gate runs every cycle, not just at startup: a
-    // config reload that flips `report_only` off must not go live
-    // with an unlimited budget. A throttled budget skips the cycle
+    // live cycle must not run with an unlimited budget, however
+    // the budget settings were reloaded. A throttled budget
+    // skips the cycle
     // (like a paused one), it never acts; a gate that cannot be
     // trusted stops the daemon, like exhaustion.
     let live = dry_run.live() && !config.report_only;
@@ -3394,12 +3398,17 @@ fn start_api_listener(
 
 /// Run the daemon: reclaim stale locks, check the budget is
 /// finite for a live run, then loop forever (until the monthly
-/// budget is spent). The config is reloaded each cycle; a reload
-/// failure keeps the last good config loaded and pauses the live
-/// stages for that cycle (see `cycle`). The queue is
+/// budget is spent). The config is reloaded each cycle, clamped
+/// to the mode boundary shared with the API thread (a reload
+/// moves only toward safe: dry-run, report-only, the kill
+/// switch, and testing may turn on, review stages may turn
+/// off, and nothing moves away from safe without a restart —
+/// see `SharedModeBoundary`); a
+/// reload failure keeps the last good config loaded and pauses
+/// the live stages for that cycle (see `cycle`). The queue is
 /// reloaded each cycle too, when the previous cycle saved cleanly
 /// (see `maybe_reload_queue`), and the dry-run mode is re-resolved
-/// from the reloaded config unless the CLI or env overrode it at
+/// from the clamped config unless the CLI or env overrode it at
 /// startup (see `effective_dry_run`). The clients
 /// (`geectl_http`, `http`, `obs`, `factory`, `watcher`) are built once by
 /// the caller and shared across cycles; the per-cycle registry
@@ -3534,6 +3543,8 @@ pub fn run_daemon(
         published: ArcSwap::from_pointee(PublishedState::default()),
         config_path: config_path.to_string(),
         dry_run_override,
+        testing_override,
+        mode_boundary: SharedModeBoundary::new(&current, dry_run_override, testing_override),
         metrics: Arc::clone(&metrics),
         mutation_token,
     });
@@ -3576,20 +3587,31 @@ pub fn run_daemon(
         // Scope Apply holds this same lock through replacement.
         let mut queue = lock_queue(&shared_queue);
         match load_config(config_path) {
-            Ok(reloaded) => {
+            Ok(mut reloaded) => {
+                // The shared mode boundary: the reload may
+                // move only toward safe, and the ratchet is
+                // the one the API serves from, so a safe
+                // window this cycle observes binds the API
+                // even if the file flips back before the next
+                // request (and the reverse).
+                api_state.mode_boundary.clamp_reload(&mut reloaded);
                 current = reloaded;
                 config_current = true;
             }
             Err(e) => {
+                // The last good config still runs the cycle
+                // (live stages paused), held to the boundary
+                // the API may have ratcheted since it loaded.
+                api_state.mode_boundary.enforce(&mut current);
                 config_current = false;
                 eprintln!(
                     "cannot reload the config ({e}): keeping the last good config, live stages paused until it loads"
                 );
             }
         }
-        // The dry-run mode follows the reloaded config unless the
-        // CLI or env overrode it at startup: flipping `dry_run` in
-        // the config flips the daemon from this cycle. A flip is
+        // The dry-run mode follows the clamped config unless the
+        // CLI or env overrode it at startup: a reload may turn
+        // dry-run on from this cycle, never off. A flip is
         // logged loudly, like the startup mode.
         let effective = effective_dry_run(dry_run_override, current.dry_run);
         if effective != dry_run.enabled() {
@@ -3603,9 +3625,9 @@ pub fn run_daemon(
             // testing hold inert: warn, like at startup.
             testing.warn_if_dry_run(dry_run);
         }
-        // The testing mode follows the reloaded config the same way:
-        // flipping `testing` in the config flips the daemon from
-        // this cycle. A flip is logged loudly, like the startup mode.
+        // The testing mode follows the clamped config the same way:
+        // a reload may turn testing on from this cycle, never
+        // off. A flip is logged loudly, like the startup mode.
         let testing_effective = effective_testing(testing_override, current.testing);
         if testing_effective != testing.enabled() {
             testing.set_enabled(testing_effective);
@@ -3819,6 +3841,8 @@ mod tests {
             published: ArcSwap::from_pointee(PublishedState::default()),
             config_path: dir.join("config.yaml").to_str().unwrap().to_string(),
             dry_run_override: None,
+            testing_override: None,
+            mode_boundary: SharedModeBoundary::default(),
             metrics: Arc::new(crate::metrics::Metrics::new()),
             mutation_token: None,
         })
@@ -10244,6 +10268,8 @@ mod tests {
             published: ArcSwap::from_pointee(PublishedState::default()),
             config_path: "config.yaml".to_string(),
             dry_run_override: None,
+            testing_override: None,
+            mode_boundary: SharedModeBoundary::default(),
             metrics: Arc::new(crate::metrics::Metrics::new()),
             mutation_token: None,
         });

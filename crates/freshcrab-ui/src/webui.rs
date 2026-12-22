@@ -73,6 +73,8 @@ pub fn config_from_view(view: &ConfigViewDto) -> Config {
         testing_graduate_after: view.testing_graduate_after,
         priority_overrides: view.priority_overrides.clone(),
         dry_run: view.dry_run,
+        report_only: view.report_only,
+        testing: view.testing,
         ..Config::default()
     };
     config.planner.poll_interval_seconds = view.poll_interval_seconds;
