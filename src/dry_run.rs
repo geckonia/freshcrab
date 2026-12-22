@@ -4,9 +4,9 @@
 //! here (`DryRun::allow`) before any write, API call, or external action.
 //! Every component consults it before mutating state.
 //!
-//! - In dry-run, the operation is skipped and the would-do plan is printed
-//!   (to stderr, so stdout stays machine-readable) and recorded, so tests
-//!   can assert on it.
+//! - In dry-run, the operation is skipped and every would-do line is
+//!   printed (to stderr, so stdout stays machine-readable); the latest
+//!   4096 lines are retained so tests can assert on them (see `plan`).
 //! - In live mode, the operation proceeds.
 //!
 //! The effective mode is resolved once at startup, in this precedence:
@@ -23,13 +23,21 @@
 //! external actions are gated.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+/// The most would-do lines retained for `plan()`: every line
+/// is printed as it is recorded, so retention serves only
+/// `plan()` readers, and a dry-run daemon records for its
+/// whole lifetime with nothing draining the plan. The tail
+/// stays; older lines drop.
+const MAX_PLAN_LINES: usize = 4096;
 
 /// The global dry-run mode.
 #[derive(Debug)]
 pub struct DryRun {
     enabled: AtomicBool,
-    plan: RefCell<Vec<String>>,
+    plan: RefCell<VecDeque<String>>,
 }
 
 impl DryRun {
@@ -38,7 +46,7 @@ impl DryRun {
     pub fn new(enabled: bool) -> Self {
         DryRun {
             enabled: AtomicBool::new(enabled),
-            plan: RefCell::new(Vec::new()),
+            plan: RefCell::new(VecDeque::new()),
         }
     }
 
@@ -61,23 +69,38 @@ impl DryRun {
         !self.enabled()
     }
 
-    /// The would-do plan recorded so far (in order). Tests assert on this;
-    /// production prints each entry to stderr as it is recorded.
+    /// At most the latest 4096 would-do lines, in order: older lines
+    /// are evicted once the bound is reached. Tests assert on this;
+    /// stderr still receives every line as it is recorded.
     pub fn plan(&self) -> Vec<String> {
-        self.plan.borrow().clone()
+        self.plan.borrow().iter().cloned().collect()
     }
 
     /// Merge another dry-run's recorded plan into this one, verbatim.
     /// The lines are already formatted (`[dry-run] ...`) and already
     /// printed by their owner (geectl's `DryRun` prints as it
     /// records), so this records them without printing or
-    /// re-prefixing: it only makes `plan()` consumers see the full
-    /// plan. In live mode the other plan is empty, so merging is a
-    /// no-op — and a live `DryRun` records nothing even if lines are
-    /// passed in, keeping the "live plan is empty" invariant.
+    /// re-prefixing: it only makes `plan()` consumers see the merged
+    /// lines, subject to the same latest-4096-lines retention.
+    /// In live mode the other plan is empty, so merging is a
+    /// no-op — and a live `DryRun` records nothing even if lines
+    /// are passed in, keeping the "live plan is empty" invariant.
     pub fn merge_plan(&self, lines: &[String]) {
         if self.enabled() {
-            self.plan.borrow_mut().extend(lines.iter().cloned());
+            for line in lines {
+                self.record(line.clone());
+            }
+        }
+    }
+
+    /// Retain one recorded line within `MAX_PLAN_LINES`,
+    /// dropping the oldest lines past the bound. The one
+    /// retention path `note` and `merge_plan` share.
+    fn record(&self, line: String) {
+        let mut plan = self.plan.borrow_mut();
+        plan.push_back(line);
+        while plan.len() > MAX_PLAN_LINES {
+            plan.pop_front();
         }
     }
 
@@ -99,7 +122,7 @@ impl DryRun {
         if self.enabled() {
             let line = format!("[dry-run] {message}");
             eprintln!("{line}");
-            self.plan.borrow_mut().push(line);
+            self.record(line);
         }
     }
 
@@ -194,6 +217,28 @@ mod tests {
         let live = DryRun::new(false);
         live.merge_plan(&["[dry-run] would: file submit request for foo".to_string()]);
         assert!(live.plan().is_empty());
+    }
+
+    #[test]
+    fn plan_retention_is_bounded_and_keeps_the_tail() {
+        // A dry-run daemon records a line per would-do action
+        // for its whole lifetime and nothing drains the plan
+        // in production: retention is bounded, and the tail
+        // (the most recent decisions) is what stays.
+        let dry = DryRun::new(true);
+        for i in 0..4106 {
+            dry.note(&format!("would do step {i}"));
+        }
+        let plan = dry.plan();
+        assert_eq!(plan.len(), 4096);
+        assert_eq!(plan[0], "[dry-run] would do step 10");
+        assert_eq!(plan[4095], format!("[dry-run] would do step {}", 4105));
+        // Merged lines share the same bound.
+        let merged: Vec<String> = (0..4096).map(|i| format!("[dry-run] merged {i}")).collect();
+        dry.merge_plan(&merged);
+        let plan = dry.plan();
+        assert_eq!(plan.len(), 4096);
+        assert_eq!(plan[0], "[dry-run] merged 0");
     }
 
     #[test]
