@@ -11625,16 +11625,7 @@ impl Queue {
     pub fn srs_filed_on_day(&self, day: u64) -> usize {
         // Request ids are per-instance: the same numeric id
         // filed on two instances is two filings against the
-        // cap, so every leg keys on (instance, id).
-        // An unlabeled entry filed on the default instance:
-        // "" and "default" are one instance in the key.
-        fn instance_key(instance: &str) -> String {
-            if instance.is_empty() {
-                "default".to_string()
-            } else {
-                instance.to_string()
-            }
-        }
+        // cap, so every leg keys on (instance_key, id).
         let mut ids: std::collections::BTreeSet<(String, String)> =
             std::collections::BTreeSet::new();
         for entry in &self.entries {
@@ -11643,7 +11634,7 @@ impl Queue {
                 && is_obs_sr_id(id)
                 && filed_on_day(filed_at, day)
             {
-                ids.insert((instance_key(&entry.instance), id.clone()));
+                ids.insert((instance_key(&entry.instance).to_string(), id.clone()));
             }
         }
         for record in &self.reviews {
@@ -11651,7 +11642,7 @@ impl Queue {
                 && is_obs_sr_id(id)
                 && filed_on_day(at, day)
             {
-                ids.insert((instance_key(&record.instance), id.clone()));
+                ids.insert((instance_key(&record.instance).to_string(), id.clone()));
             }
         }
         for decision in &self.decisions {
@@ -11667,7 +11658,7 @@ impl Queue {
                 if decision.instance.is_empty() && ids.iter().any(|(_, filed_id)| filed_id == id) {
                     continue;
                 }
-                ids.insert((instance_key(&decision.instance), id.clone()));
+                ids.insert((instance_key(&decision.instance).to_string(), id.clone()));
             }
         }
         ids.len()
@@ -11677,6 +11668,21 @@ impl Queue {
     /// for the daily SR cap.
     pub fn srs_filed_today(&self) -> usize {
         self.srs_filed_on_day(today_day())
+    }
+}
+
+/// The instance label a filing keys on: an unlabeled entry,
+/// record or decision filed on the default instance, so ""
+/// and "default" are one instance. Every (instance, id) key
+/// — the daily cap, the activity count, the forward filed
+/// decision dedup — normalizes through here, both sides, so
+/// a legacy empty label is the default instance's filing and
+/// never a wildcard matching any instance.
+pub(crate) fn instance_key(instance: &str) -> &str {
+    if instance.is_empty() {
+        "default"
+    } else {
+        instance
     }
 }
 
