@@ -349,6 +349,30 @@ impl RepologyLimiter {
         Self::new(MIN_INTERVAL, DAILY_CAP, state_dir)
     }
 
+    /// Lock the flight mutex, tolerating poison: the permit is
+    /// held across the request, so a collector panicking on a
+    /// garbage answer poisons it while the collector boundary
+    /// degrades that package to Lost. The guarded value is
+    /// `()`, so recovering it loses nothing — refusing would
+    /// turn every later Repology read in the sweep Lost.
+    fn lock_flight(&self) -> MutexGuard<'_, ()> {
+        self.flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Lock the limiter state, tolerating poison the same way:
+    /// the state is plain values, a reservation re-reads the
+    /// persisted counter under the flock before checking, and
+    /// an in-memory 429 block survives in the recovered state,
+    /// so recovery cannot resume blocked traffic or reset the
+    /// daily count.
+    fn lock_state(&self) -> MutexGuard<'_, LimiterState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Acquire a permit for one request: the block, cap and spacing
     /// checks pass, the request is counted, and the returned permit
     /// is held across the request and its response handling — at
@@ -357,19 +381,37 @@ impl RepologyLimiter {
     /// is recorded. Dropping the permit before the response is
     /// handled breaks that guarantee.
     pub fn acquire(&self) -> Result<Permit<'_>, HttpError> {
-        let flight = self.flight.lock().unwrap();
-        self.state.lock().unwrap().acquire()?;
+        let flight = self.lock_flight();
+        self.lock_state().acquire()?;
         Ok(Permit { _flight: flight })
     }
 
     pub fn record_rate_limited(&self) {
-        self.state.lock().unwrap().record_rate_limited();
+        self.lock_state().record_rate_limited();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn limiter_panic_while_holding_permit_recovers() {
+        let limiter = RepologyLimiter::new(Duration::ZERO, 10, None);
+        let held = limiter.clone();
+        let panicked = std::panic::catch_unwind(move || {
+            let _permit = held.acquire().unwrap();
+            panic!("garbage answer");
+        });
+        assert!(panicked.is_err());
+        // Next package: the flight mutex poison must not turn
+        // every later Repology read Lost for the rest of the sweep.
+        assert!(
+            limiter.acquire().is_ok(),
+            "limiter poisoned by panicking request"
+        );
+        limiter.record_rate_limited();
+    }
 
     fn utc_date_at(secs: u64) -> String {
         utc_date_string(UNIX_EPOCH + Duration::from_secs(secs))

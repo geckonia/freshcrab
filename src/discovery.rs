@@ -2262,18 +2262,12 @@ impl<C: Collector> SourceProbe for CollectorProbe<C> {
     }
 
     fn probe(&self, package: &str) -> SourceRead {
-        match self.collector.latest_version(package) {
-            // The same collector-boundary sanity as the
-            // watcher path: an insane candidate is a garbage
-            // answer, not an answered source.
-            Ok(VersionOutcome::Found(candidate))
-                if !crate::collectors::sane_candidate_version(&candidate.version) =>
-            {
-                SourceRead::Lost(format!(
-                    "invalid {} response: candidate version is not sane",
-                    self.collector.name()
-                ))
-            }
+        // Through the one collector boundary: candidate
+        // sanity and panic degradation live in
+        // collectors::probe, shared with the watcher paths — a
+        // panicking or garbage-answering collector reads Lost
+        // here exactly as there, never a crashed sweep.
+        match crate::collectors::probe(&self.collector, package).1 {
             Ok(VersionOutcome::Found(_)) => SourceRead::Ok,
             Ok(VersionOutcome::NotFound) => SourceRead::NotFound,
             // Present but no stable release: the source answered, so
@@ -3788,6 +3782,24 @@ mod tests {
             }
         }
         let probe = CollectorProbe::new(InsaneCollector);
+        assert!(matches!(probe.probe("foo"), SourceRead::Lost(_)));
+    }
+
+    #[test]
+    fn collector_probe_reads_panicking_collector_as_lost() {
+        struct PanickingCollector;
+        impl Collector for PanickingCollector {
+            fn name(&self) -> &'static str {
+                "canned"
+            }
+            fn latest_version(
+                &self,
+                _package: &str,
+            ) -> Result<VersionOutcome, crate::http::HttpError> {
+                panic!("garbage answer")
+            }
+        }
+        let probe = CollectorProbe::new(PanickingCollector);
         assert!(matches!(probe.probe("foo"), SourceRead::Lost(_)));
     }
 

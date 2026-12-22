@@ -54,7 +54,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 pub const DUMP_BASE_URL: &str = "https://dumps.repology.org";
 pub const DUMP_LATEST_FILE: &str = "repology-database-dump-latest.sql.zst";
@@ -876,6 +876,19 @@ struct ScanCache {
 
 type DumpCache = Arc<Mutex<ScanCache>>;
 
+/// Lock the scan cache, tolerating poison: a collector
+/// panicking on a garbage answer degrades that package to
+/// Lost at the collector boundary, and the cache is shared
+/// across the sweep, so a poisoned lock must not turn every
+/// later fallback lookup Lost too. The cache holds only a
+/// fully scanned map and a remembered failure, both plain
+/// values a panic cannot leave half-written.
+fn lock_cache(cache: &DumpCache) -> MutexGuard<'_, ScanCache> {
+    cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// The dump fallback: downloads `repology-database-dump-latest.sql.zst`
 /// into the state dir and answers project lookups from a streamed
 /// scan of it. Cloning shares the download and the scan cache.
@@ -917,7 +930,7 @@ impl<'a> RepologyDump<'a> {
     ) -> Result<Arc<HashMap<String, Candidate>>, HttpError> {
         let generation = dump_generation_date_now();
         {
-            let cache = self.cache.lock().unwrap();
+            let cache = lock_cache(&self.cache);
             if let Some((date, map)) = cache.map.as_ref()
                 && *date == generation
             {
@@ -930,7 +943,7 @@ impl<'a> RepologyDump<'a> {
         // answer, without rescanning the same dump per lookup
         // while publication catches up.
         {
-            let cache = self.cache.lock().unwrap();
+            let cache = lock_cache(&self.cache);
             if let Some((cached_date, map)) = cache.map.as_ref()
                 && *cached_date == date
             {
@@ -949,7 +962,7 @@ impl<'a> RepologyDump<'a> {
         // for every fallback package. A replacement has a new
         // identity, so it retries the scan instead.
         if let Some(scanned) = scanned {
-            let cache = self.cache.lock().unwrap();
+            let cache = lock_cache(&self.cache);
             if let Some((failed_date, failed_identity, error)) = cache.failure.as_ref()
                 && *failed_date == date
                 && *failed_identity == scanned
@@ -981,13 +994,13 @@ impl<'a> RepologyDump<'a> {
                     // Without an identity there is no generation to
                     // key on, so nothing is remembered and the next
                     // lookup scans again.
-                    let mut cache = self.cache.lock().unwrap();
+                    let mut cache = lock_cache(&self.cache);
                     cache.failure = Some((date.clone(), scanned, error.clone()));
                 }
                 return Err(error);
             }
         };
-        let mut cache = self.cache.lock().unwrap();
+        let mut cache = lock_cache(&self.cache);
         if let Some((cached_date, cached_map)) = cache.map.as_ref()
             && *cached_date == date
         {

@@ -235,11 +235,11 @@ const MAX_CANDIDATE_VERSION_BYTES: usize = 256;
 /// collector boundary: non-empty, within the cap, carrying
 /// an alphanumeric character, and spelled only with the
 /// characters a version carries — alphanumerics and
-/// `. _ + ~ ^ -`, plus a colon as the epoch separator
-/// alone (digits before it, a version after it, one colon
-/// in all, and an epoch the comparator can order (RPM
-/// `epoch:` or PEP 440 `epoch!`): past
-/// `u64` it saturates, so the ordering is unproven).
+/// `. _ + ~ ^ -`, plus one epoch separator alone — RPM
+/// `epoch:` or PEP 440 `epoch!` (digits before it, a
+/// version after it, one separator in all, and an epoch
+/// the comparator can order: past `u64` it saturates, so
+/// the ordering is unproven).
 /// Anything else — whitespace, a control character, a
 /// macro `%`, a path separator, a shell/spec/URL
 /// metacharacter — is a garbage answer, not a version.
@@ -280,17 +280,31 @@ pub(crate) fn probe(collector: &dyn Collector, package: &str) -> Probe {
     // collector could corroborate into the queue. The
     // version itself is not echoed: it may carry the
     // control characters that condemned it.
-    let result = collector
-        .latest_version(package)
-        .and_then(|outcome| match outcome {
-            VersionOutcome::Found(candidate) if !sane_candidate_version(&candidate.version) => {
-                Err(HttpError::Other(format!(
-                    "invalid {} response: candidate version is not sane",
-                    collector.name()
-                )))
-            }
-            outcome => Ok(outcome),
-        });
+    // A collector panicking on a garbage answer is a lost
+    // source, not a dead daemon: the panic is caught at this
+    // boundary — the sequential, parallel and discovery
+    // probes all pass through here — and reads Lost like any
+    // other failed read. The returned error does not echo
+    // the panic payload, which may carry the garbage that
+    // caused it; the panic hook's own stderr line stands.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        collector.latest_version(package)
+    }))
+    .unwrap_or_else(|_| {
+        Err(HttpError::Other(format!(
+            "invalid {} response: collector panicked",
+            collector.name()
+        )))
+    })
+    .and_then(|outcome| match outcome {
+        VersionOutcome::Found(candidate) if !sane_candidate_version(&candidate.version) => {
+            Err(HttpError::Other(format!(
+                "invalid {} response: candidate version is not sane",
+                collector.name()
+            )))
+        }
+        outcome => Ok(outcome),
+    });
     (collector.name(), result)
 }
 
