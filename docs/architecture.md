@@ -975,12 +975,19 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   generated template entry, but the executor generates the real
   entry from upstream (`geectl changelog generate`, TODO filled
   in), so the two can never match — `geectl changelog validate`
-  is the only changelog gate. The audit and the branch step stay
-  mandatory independently of the template text:
-  `adversarial-audit` passes only when the executor attested the
-  adversarial-audit step, `branch-attestation` only when it
-  attested the branch step — an unattested step leaves its check
-  UNKNOWN and the run NOT-PROVEN. `changelog-validate` also
+  is the only changelog gate. Gate verdicts are daemon-computed
+  from the exact checked tree, never worker-attested: the worker
+  completion is a claim, not evidence. The daemon recomputes the
+  source validators and changelog validation through geectl typed
+  surfaces over the exact listing and snapshot, runs the pinned
+  spec-cleaner over the exact spec, reads OBS build state through
+  the gateway for `rpmspec`/`prep`/`build-summary`, and proves
+  `branch-attestation` by the branch tree it read itself — a
+  forged or stale GREEN claim recomputes RED or NOT-PROVEN and
+  escalates. Two legs remain attested, named: `adversarial-audit`
+  (an independent grader ran) and `spec-notices` (rpmcrab over
+  built RPMs the daemon does not hold); an unattested residual
+  leaves its check UNKNOWN and the run NOT-PROVEN. `changelog-validate` also
   verifies the validated snapshot bytes against the stamped
   listing hashes, so a branch that moved between the reads reads
   UNKNOWN instead of stamping a tree it never validated. The
@@ -988,17 +995,19 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   against, so its target-dependent rules are judged instead of
   skipped. A check that ends UNKNOWN (host
   limits) is "not proven on this host", never green.
-- `rpmspec` and `%prep` run only inside an OS-enforced sandbox (no
-  network, read-only inputs, fresh HOME, empty env); without a
-  sandbox on the host they end UNKNOWN, never GREEN.
+- `rpmspec` and `%prep` are judged from the OBS build state the
+  daemon reads: a succeeded cell proves the server parsed the
+  spec and ran `%prep`; no settled cell reads UNKNOWN, never
+  GREEN. The submitter parity (devel) and 1:1 (maintenance)
+  judges remain the filing authority over broken cells.
 - A GREEN pre-submit check stamps the exact tree; a red run deletes
   the stamp. Review, build and RPM-check are separable records; a
   `.changes`-only diff keeps build and RPM-check but never the
   review. The stamp records provenance per check and per
-  sub-record: checks the daemon verified itself (target, tracked,
-  skill-scripts, changelog-validate over gateway snapshots) are
-  `proven`; checks resting on executor-attested steps, the build
-  and review sub-records, and the OCR verdict are `attested`.
+  sub-record: checks the daemon computed itself are `proven`, as
+  is the build sub-record when the daemon build leg passed; the
+  adversarial-audit and spec-notices legs, the review sub-record,
+  and the OCR verdict are `attested`.
   GREEN is the verdict, provenance is who stands behind it — a
   GREEN run with attested checks stamps `attested`, and status
   and the dashboard label it `GREEN/attested` / `GO · attested`,

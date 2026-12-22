@@ -3262,7 +3262,7 @@ pub(crate) mod tests {
         )
     }
 
-    /// The two-file tree the gate stamps read.
+    /// The branch tree the gate stamps read.
     fn gate_tree_files(package: &str) -> std::collections::BTreeMap<String, String> {
         std::collections::BTreeMap::from([
             (
@@ -3271,6 +3271,10 @@ pub(crate) mod tests {
             ),
             (
                 format!("{package}.changes"),
+                "d41d8cd98f00b204e9800998ecf8427e".to_string(),
+            ),
+            (
+                format!("{package}-2.0.tar.gz"),
                 "d41d8cd98f00b204e9800998ecf8427e".to_string(),
             ),
         ])
@@ -3548,6 +3552,14 @@ pub(crate) mod tests {
                         body.as_bytes().to_vec(),
                     );
                 }
+                if branch && name.ends_with(".spec") {
+                    listing.entries.push(SourceFile {
+                        name: "foo-2.0.tar.gz".into(),
+                        md5: Some("c".repeat(32)),
+                        size: Some(0),
+                        mtime: None,
+                    });
+                }
                 if branch
                     && name.ends_with(".spec")
                     && (case == "branch" || case.starts_with("generated"))
@@ -3564,6 +3576,7 @@ pub(crate) mod tests {
                     });
                 }
             }
+            gated.insert("foo-2.0.tar.gz".to_string(), "c".repeat(32));
             let tree = QueueEntry::gate_tree_key(&gated);
             gateway.source_files = Ok(gated);
             let executor = Graded(tree.clone());

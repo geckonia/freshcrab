@@ -4391,6 +4391,21 @@ pub(crate) fn gateway_for_leap_foo() -> FakeObsGateway {
     gateway
 }
 
+/// Test double for the daemon spec-cleaner leg: the branch spec
+/// reads clean, so gate tests that are not about spec-cleaner do
+/// not exec the pinned tool. Forged-claim probes inject their own
+/// runner through `Worker::with_spec_cleaner_runner`.
+pub struct CleanSpecCleaner;
+
+impl crate::gates::SpecCleanerRunner for CleanSpecCleaner {
+    fn check(&self, _spec_name: &str, _spec_text: &str) -> crate::gates::CheckOutcome {
+        crate::gates::CheckOutcome::Pass
+    }
+}
+
+/// The shared clean spec-cleaner test double.
+pub static CLEAN_SPEC_CLEANER: CleanSpecCleaner = CleanSpecCleaner;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5682,9 +5697,10 @@ mod tests {
                 // pinning test's identical line), the last-resort
                 // system-temp line in `test_tmp_fallback_base()` (and
                 // the pinning test's), the helper's own construction,
-                // and the production checkout scratch dir in
-                // `follow_up_write_obs` (a runtime dir,
-                // auto-deleted on drop).
+                // the production checkout scratch dir in
+                // `follow_up_write_obs`, and the production
+                // spec-cleaner scratch dir in `gates.rs` (runtime
+                // dirs, auto-deleted on drop).
                 let sanctioned = (file.ends_with("test_support.rs")
                     && trimmed.starts_with("let fallback = ")
                     && trimmed.contains("freshcrab-test-tmp"))
@@ -5694,7 +5710,10 @@ mod tests {
                         && trimmed.contains("new_in(test_tmp_root())"))
                     || (file.ends_with("review_queue.rs")
                         && trimmed.starts_with("let dir = ")
-                        && trimmed.contains(".map_err(|e| {"));
+                        && trimmed.contains(".map_err(|e| {"))
+                    || (file.ends_with("gates.rs")
+                        && trimmed.starts_with("let dir = ")
+                        && trimmed.contains(".map_err(|e|"));
                 if sanctioned {
                     continue;
                 }

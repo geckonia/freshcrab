@@ -56,7 +56,8 @@
 use crate::cve::changelog_names_cve;
 use crate::dry_run::DryRun;
 use crate::gates::{
-    CheckOutcome, GateCheck, GateOutcome, GateRecord, GateVerdict, evaluate_gate,
+    CheckOutcome, DaemonGateEvidence, GateRecord, GateVerdict, SpecCleanerRunner,
+    build_gate_outcome, daemon_gate_outcomes, evaluate_gate, spec_cleaner_outcome,
     validate_changelog_snapshots,
 };
 pub use crate::live_executor::CompletionFile;
@@ -2100,6 +2101,11 @@ pub struct Worker<'a> {
     /// metric-free, so the existing `Worker::new` call sites
     /// don't change.
     metrics: Option<&'a Metrics>,
+    /// The daemon spec-cleaner runner for the gate's spec legs:
+    /// the pinned system tool in production, a clean test double
+    /// under test support, an injected runner in forged-claim
+    /// probes. Never the worker's attested step.
+    spec_cleaner: &'a dyn SpecCleanerRunner,
 }
 
 impl<'a> Worker<'a> {
@@ -2115,7 +2121,18 @@ impl<'a> Worker<'a> {
             home_project: home_project.to_string(),
             dry_run,
             metrics: None,
+            #[cfg(any(test, feature = "test-support"))]
+            spec_cleaner: &crate::test_support::CLEAN_SPEC_CLEANER,
+            #[cfg(not(any(test, feature = "test-support")))]
+            spec_cleaner: &crate::gates::SYSTEM_SPEC_CLEANER,
         }
+    }
+
+    /// Attach the daemon spec-cleaner runner: a builder, so the
+    /// existing `Worker::new` call sites don't change.
+    pub fn with_spec_cleaner_runner(mut self, runner: &'a dyn SpecCleanerRunner) -> Self {
+        self.spec_cleaner = runner;
+        self
     }
 
     /// Attach the shared stage-timing store: the spawn step in
@@ -3467,118 +3484,6 @@ impl<'a> Worker<'a> {
         }
     }
 
-    /// The gate outcomes for a completed plan: one outcome per
-    /// check, Pass only on evidence the worker holds.
-    ///
-    /// Proven by the plan the worker built: Target/Tracked (the
-    /// plan resolved the target for a tracked entry). Proven by
-    /// construction, not by the executor: SkillScripts (the daemon's
-    /// checks are compiled in, so no separate script tree can drift)
-    /// and ParseSurface (never red), and ChangelogValidate, which
-    /// the daemon ran itself. Attested by the executor's steps: SourceValidator and DownloadFiles need the bump step;
-    /// Rpmspec needs the spec-cleaner parse plus the OBS build (no
-    /// local rpmspec run on this host: its package-code execution
-    /// is the OBS build's job); Prep needs the OBS build, which
-    /// ran `%prep` on the server; SpecCleaner, SpecHeader,
-    /// SpecComments, and PatchTags need the spec-cleaner step;
-    /// BuildSummary needs the OBS build; SpecNotices needs the
-    /// rpmcrab step. BranchAttestation and AdversarialAudit need
-    /// the branch and adversarial-audit steps: the audit and branch
-    /// attestations stay mandatory independently of template text —
-    /// dropping the plan-entry match did not drop them. A step the
-    /// executor did not attest leaves its checks Unknown, so the
-    /// run stays NOT-PROVEN. ChangelogValidate carries the real
-    /// geectl validation outcome (see `changelog_outcome`) and is
-    /// the only changelog gate: the executor generates the real
-    /// entry from upstream (`geectl changelog generate`, TODO
-    /// filled in), so no plan-entry match is asked for.
-    /// ChangesRange is a note only.
-    fn completed_gate_outcomes(
-        steps: &CompletedSteps,
-        changelog: CheckOutcome,
-    ) -> Vec<GateOutcome> {
-        let attested_or_unknown = |check: GateCheck, attested: bool, steps_named: &str| {
-            if attested {
-                GateOutcome::attested(check, CheckOutcome::Pass)
-            } else {
-                GateOutcome::attested(
-                    check,
-                    CheckOutcome::Unknown {
-                        reason: format!("no {steps_named} attested by the executor"),
-                    },
-                )
-            }
-        };
-        // Rpmspec and Prep are the sandbox-bound checks: no local run
-        // exists on this host, so the Unknown reason names the missing
-        // sandbox as well as the missing attestation.
-        let sandbox_attested_or_unknown = |check: GateCheck, attested: bool, steps_named: &str| {
-            if attested {
-                GateOutcome::attested(check, CheckOutcome::Pass)
-            } else {
-                GateOutcome::attested(
-                    check,
-                    CheckOutcome::Unknown {
-                        reason: format!(
-                            "no sandbox on this host: no {steps_named} attested by the executor"
-                        ),
-                    },
-                )
-            }
-        };
-        vec![
-            GateOutcome::proven(GateCheck::Target, CheckOutcome::Pass),
-            GateOutcome::proven(GateCheck::Tracked, CheckOutcome::Pass),
-            GateOutcome::proven(GateCheck::SkillScripts, CheckOutcome::Pass),
-            GateOutcome::proven(GateCheck::ParseSurface, CheckOutcome::Pass),
-            attested_or_unknown(GateCheck::SourceValidator, steps.bump, "bump step"),
-            attested_or_unknown(GateCheck::DownloadFiles, steps.bump, "bump step"),
-            sandbox_attested_or_unknown(
-                GateCheck::Rpmspec,
-                steps.spec_cleaner && steps.obs_build,
-                "spec-cleaner parse and OBS build",
-            ),
-            sandbox_attested_or_unknown(GateCheck::Prep, steps.obs_build, "OBS build step"),
-            attested_or_unknown(
-                GateCheck::SpecCleaner,
-                steps.spec_cleaner,
-                "spec-cleaner step",
-            ),
-            // The changelog validation ran in the daemon over
-            // gateway snapshots: proven, whatever its outcome.
-            GateOutcome::proven(GateCheck::ChangelogValidate, changelog),
-            attested_or_unknown(GateCheck::BranchAttestation, steps.branch, "branch step"),
-            attested_or_unknown(
-                GateCheck::AdversarialAudit,
-                steps.adversarial_audit,
-                "adversarial-audit step",
-            ),
-            GateOutcome::proven(
-                GateCheck::ChangesRange,
-                CheckOutcome::Note {
-                    detail: "one entry".to_string(),
-                },
-            ),
-            attested_or_unknown(GateCheck::BuildSummary, steps.obs_build, "OBS build step"),
-            attested_or_unknown(GateCheck::SpecNotices, steps.rpmcrab, "rpmcrab step"),
-            attested_or_unknown(
-                GateCheck::SpecHeader,
-                steps.spec_cleaner,
-                "spec-cleaner step",
-            ),
-            attested_or_unknown(
-                GateCheck::SpecComments,
-                steps.spec_cleaner,
-                "spec-cleaner step",
-            ),
-            attested_or_unknown(
-                GateCheck::PatchTags,
-                steps.spec_cleaner,
-                "spec-cleaner step",
-            ),
-        ]
-    }
-
     /// The spec version the plan says the branch tree carries: the
     /// upstream version for a Factory bump, the shipped version for
     /// a Leap backport (a Release bump, no version change). The
@@ -3682,7 +3587,7 @@ impl<'a> Worker<'a> {
         // the branch snapshot (see `changelog_outcome`): the
         // executor generates the real entry from upstream, so no
         // plan-entry match is asked for.
-        let (files, changelog, local_snapshot) = match maintenance_target {
+        let (files, changelog, local_snapshot, target_snapshot) = match maintenance_target {
             Some(MaintenanceTarget::Gitea {
                 owner,
                 repo,
@@ -3706,7 +3611,7 @@ impl<'a> Worker<'a> {
                             format!("gate tree read failed for {}: {e}", plan.package),
                         )
                     })?;
-                let (changelog, local_snapshot) = self.gitea_changelog_outcome(
+                let (changelog, local_snapshot, target_snapshot) = self.gitea_changelog_outcome(
                     plan,
                     gateway,
                     login,
@@ -3716,7 +3621,7 @@ impl<'a> Worker<'a> {
                     &options.base,
                     &files,
                 )?;
-                (files, changelog, local_snapshot)
+                (files, changelog, local_snapshot, target_snapshot)
             }
             _ => {
                 let branch_project = plan.branch_project.as_deref().ok_or_else(|| {
@@ -3748,11 +3653,52 @@ impl<'a> Worker<'a> {
                     changelog_target,
                     &files,
                 )?;
-                comparison = baseline.map(|pin| (pin, target_snapshot));
-                (files, changelog, local_snapshot)
+                comparison = baseline.map(|pin| (pin, target_snapshot.clone()));
+                (files, changelog, local_snapshot, target_snapshot)
             }
         };
-        let outcomes = Self::completed_gate_outcomes(steps, changelog);
+        // Daemon-computed gate: the build leg reads OBS build
+        // state through the gateway (candidate project for the
+        // Gitea arm, branch project otherwise), the spec legs run
+        // the pinned spec-cleaner over the verified snapshot, and
+        // the typed validators judge the exact listing. The
+        // worker's claimed steps decide only the two attested
+        // legs. An auth failure on the build read propagates: it
+        // aborts the run, it does not escalate one package.
+        let build = match plan.branch_project.as_deref() {
+            Some(candidate_project) => {
+                let build_package = match maintenance_target {
+                    Some(MaintenanceTarget::Gitea { .. }) => plan.package.as_str(),
+                    _ => branch_package,
+                };
+                match gateway.build_results(candidate_project, build_package) {
+                    Ok(results) => build_gate_outcome(&results),
+                    Err(e) if e.kind() == ErrorKind::AuthFailed => return Err(e),
+                    Err(e) => CheckOutcome::Unknown {
+                        reason: format!("daemon build-state read failed for {}: {e}", plan.package),
+                    },
+                }
+            }
+            None => CheckOutcome::Unknown {
+                reason: format!(
+                    "no candidate project names build evidence for {}",
+                    plan.package
+                ),
+            },
+        };
+        let outcomes = daemon_gate_outcomes(
+            DaemonGateEvidence {
+                listing: &files,
+                local: local_snapshot.as_ref(),
+                target: target_snapshot.as_ref(),
+                target_project: changelog_target.map(|(project, _)| project),
+                changelog,
+                build,
+                spec_cleaner: spec_cleaner_outcome(self.spec_cleaner, local_snapshot.as_ref()),
+            },
+            steps.adversarial_audit,
+            steps.rpmcrab,
+        );
         let run = evaluate_gate(outcomes);
         let record = queue.stamp_gate_run_for(
             &plan.package,
@@ -3853,7 +3799,14 @@ impl<'a> Worker<'a> {
         base_owner: &str,
         base_branch: &str,
         listing: &BTreeMap<String, String>,
-    ) -> Result<(CheckOutcome, Option<PackageSnapshot>), GeectlError> {
+    ) -> Result<
+        (
+            CheckOutcome,
+            Option<PackageSnapshot>,
+            Option<PackageSnapshot>,
+        ),
+        GeectlError,
+    > {
         let local = match self.read_gitea_changelog_snapshot(
             gateway,
             owner,
@@ -3867,6 +3820,7 @@ impl<'a> Worker<'a> {
                     CheckOutcome::Unknown {
                         reason: format!("no .changes file on the fix branch for {}", plan.package),
                     },
+                    None,
                     None,
                 ));
             }
@@ -3892,6 +3846,7 @@ impl<'a> Worker<'a> {
                         plan.package
                     ),
                 },
+                None,
                 None,
             ));
         }
@@ -3932,7 +3887,7 @@ impl<'a> Worker<'a> {
             Self::planned_spec_version(plan),
             &expected,
         );
-        Ok((outcome, Some(local)))
+        Ok((outcome, Some(local), target))
     }
 
     fn read_gitea_changelog_snapshot(
@@ -5163,7 +5118,7 @@ mod tests {
             "slfo-1.2",
             &listing,
         ) {
-            Ok((CheckOutcome::Fail { reason }, _)) => {
+            Ok((CheckOutcome::Fail { reason }, _, _)) => {
                 assert!(
                     reason.contains("entry-author-matches-submitter"),
                     "fail names the author rule: {reason}"
@@ -5523,7 +5478,7 @@ mod tests {
             "slfo-1.2",
             &listing,
         ) {
-            Ok((CheckOutcome::Unknown { reason }, _)) => {
+            Ok((CheckOutcome::Unknown { reason }, _, _)) => {
                 assert!(reason.contains("moved"), "unknown names the move: {reason}");
                 assert!(
                     reason.contains("foo.changes"),
@@ -5583,7 +5538,7 @@ mod tests {
             "slfo-1.2",
             &listing,
         ) {
-            Ok((CheckOutcome::Pass, _)) => (),
+            Ok((CheckOutcome::Pass, _, _)) => (),
             other => panic!("expected Pass on a clean backport, got {other:?}"),
         }
     }
@@ -6288,172 +6243,6 @@ mod tests {
         }
     }
 
-    fn outcome_for(outcomes: &[GateOutcome], check: GateCheck) -> &CheckOutcome {
-        outcomes
-            .iter()
-            .find(|result| result.check == check)
-            .map(|result| &result.outcome)
-            .expect("check present")
-    }
-
-    #[test]
-    fn completed_gate_outcomes_all_steps_pass_except_changes_range() {
-        // Every step attested and a real changelog Pass: every
-        // check passes except ChangesRange, which is a note only.
-        let outcomes = Worker::completed_gate_outcomes(&CompletedSteps::all(), CheckOutcome::Pass);
-        assert_eq!(outcomes.len(), 18);
-        for result in &outcomes {
-            let (check, outcome) = (&result.check, &result.outcome);
-            match check {
-                GateCheck::ChangesRange => assert!(
-                    matches!(outcome, CheckOutcome::Note { .. }),
-                    "changes-range is a note: {outcome:?}"
-                ),
-                _ => assert_eq!(*outcome, CheckOutcome::Pass, "{check:?}"),
-            }
-        }
-    }
-
-    #[test]
-    fn completed_gate_outcomes_no_steps_leave_executor_checks_unknown() {
-        // No step attested: every executor-bound check reads
-        // Unknown naming the missing step, while the
-        // plan/construction checks still pass and the changelog
-        // outcome carries through.
-        let outcomes = Worker::completed_gate_outcomes(
-            &CompletedSteps::default(),
-            CheckOutcome::Note {
-                detail: "skipped entry-author-matches-submitter".to_string(),
-            },
-        );
-        for check in [
-            GateCheck::SourceValidator,
-            GateCheck::DownloadFiles,
-            GateCheck::Rpmspec,
-            GateCheck::Prep,
-            GateCheck::SpecCleaner,
-            GateCheck::BranchAttestation,
-            GateCheck::AdversarialAudit,
-            GateCheck::BuildSummary,
-            GateCheck::SpecNotices,
-            GateCheck::SpecHeader,
-            GateCheck::SpecComments,
-            GateCheck::PatchTags,
-        ] {
-            match outcome_for(&outcomes, check) {
-                CheckOutcome::Unknown { reason } => {
-                    assert!(
-                        reason.contains("attested by the executor"),
-                        "{check:?} names the missing attestation: {reason}"
-                    );
-                }
-                other => panic!("{check:?} expected Unknown, got {other:?}"),
-            }
-        }
-        for check in [
-            GateCheck::Target,
-            GateCheck::Tracked,
-            GateCheck::SkillScripts,
-            GateCheck::ParseSurface,
-        ] {
-            assert_eq!(
-                *outcome_for(&outcomes, check),
-                CheckOutcome::Pass,
-                "{check:?}"
-            );
-        }
-        assert!(matches!(
-            outcome_for(&outcomes, GateCheck::ChangelogValidate),
-            CheckOutcome::Note { .. }
-        ));
-    }
-
-    #[test]
-    fn completed_gate_outcomes_partial_steps_pass_only_attested() {
-        // Only the bump step attested: SourceValidator and
-        // DownloadFiles pass; the spec-cleaner / OBS-build /
-        // rpmcrab checks stay Unknown.
-        let steps = CompletedSteps {
-            bump: true,
-            ..Default::default()
-        };
-        let outcomes = Worker::completed_gate_outcomes(&steps, CheckOutcome::Pass);
-        assert_eq!(
-            *outcome_for(&outcomes, GateCheck::SourceValidator),
-            CheckOutcome::Pass
-        );
-        assert_eq!(
-            *outcome_for(&outcomes, GateCheck::DownloadFiles),
-            CheckOutcome::Pass
-        );
-        for check in [
-            GateCheck::Rpmspec,
-            GateCheck::Prep,
-            GateCheck::SpecCleaner,
-            GateCheck::BranchAttestation,
-            GateCheck::AdversarialAudit,
-            GateCheck::BuildSummary,
-            GateCheck::SpecNotices,
-            GateCheck::SpecHeader,
-            GateCheck::SpecComments,
-            GateCheck::PatchTags,
-        ] {
-            assert!(
-                matches!(outcome_for(&outcomes, check), CheckOutcome::Unknown { .. }),
-                "{check:?} stays Unknown without its step"
-            );
-        }
-    }
-
-    #[test]
-    fn completed_gate_outcomes_has_no_plan_entry_check() {
-        // The abbreviated gate asks no plan-entry match: a
-        // generated entry that differs from the plan template
-        // does not unprove the run, and the only changelog
-        // checks are changelog-validate (which carries the
-        // outcome) and the changes-range note. The attestations
-        // are a different matter: an unattested adversarial
-        // audit or branch step leaves its own check Unknown, so
-        // the run stays NOT-PROVEN — the template match went,
-        // the audit and branch guarantees did not.
-        let outcomes = Worker::completed_gate_outcomes(&CompletedSteps::all(), CheckOutcome::Pass);
-        assert_eq!(outcomes.len(), 18);
-        assert!(
-            !outcomes
-                .iter()
-                .any(|result| matches!(result.check.name(), "changes-guard" | "changes-entry")),
-            "no plan-entry check survives: {outcomes:?}"
-        );
-        let unaudited = Worker::completed_gate_outcomes(
-            &CompletedSteps {
-                adversarial_audit: false,
-                ..CompletedSteps::all()
-            },
-            CheckOutcome::Pass,
-        );
-        assert!(
-            matches!(
-                outcome_for(&unaudited, GateCheck::AdversarialAudit),
-                CheckOutcome::Unknown { .. }
-            ),
-            "an unattested audit leaves adversarial-audit Unknown"
-        );
-        let unbranched = Worker::completed_gate_outcomes(
-            &CompletedSteps {
-                branch: false,
-                ..CompletedSteps::all()
-            },
-            CheckOutcome::Pass,
-        );
-        assert!(
-            matches!(
-                outcome_for(&unbranched, GateCheck::BranchAttestation),
-                CheckOutcome::Unknown { .. }
-            ),
-            "an unattested branch leaves branch-attestation Unknown"
-        );
-    }
-
     #[test]
     fn run_no_devel_project() {
         let dry = DryRun::new(true);
@@ -6660,10 +6449,20 @@ mod tests {
         changes: &str,
         hash: fn(&str) -> String,
     ) -> std::collections::BTreeMap<String, String> {
-        std::collections::BTreeMap::from([
+        // The listing a real branch carries: spec, changes, and
+        // the Source0 tarball the daemon source validator resolves.
+        let mut files = std::collections::BTreeMap::from([
             (format!("{stem}.spec"), hash(spec)),
             (format!("{stem}.changes"), hash(changes)),
-        ])
+        ]);
+        if let Some(source) = spec.lines().find_map(|line| {
+            line.strip_prefix("Source0:")
+                .map(|value| value.trim().rsplit("/").next().unwrap_or("").to_string())
+        }) && !source.is_empty()
+        {
+            files.insert(source.clone(), hash(&format!("tarball:{source}")));
+        }
+        files
     }
 
     /// The OBS-arm listing for the `foo` branch files.
