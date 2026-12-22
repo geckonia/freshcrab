@@ -1317,7 +1317,11 @@ deployment, the daemon bearer token server-side (see Auth).
   `--discover-loopback-peers`), with a local `Host` and no
   forwarded headers. Forwarded headers void the
   attestation and never create it, so a same-host TLS
-  reverse proxy cannot bypass the password. Loopback
+  reverse proxy that sets them (or a public `Host`) cannot
+  bypass the password; a headerless proxy connecting from
+  literal loopback is indistinguishable from a local
+  client and attests, so it must set forwarded headers or
+  not connect via 127.0.0.1/::1. Loopback
   mutations still require the signed double-submit CSRF
   token the page carries; ambient `Authorization` beside a
   loopback caller is ignored, never verified or counted. The exceptions are the sign-in

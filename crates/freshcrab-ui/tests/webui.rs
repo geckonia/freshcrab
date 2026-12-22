@@ -308,6 +308,7 @@ fn get(path: &str) -> HttpRequest {
         body: Vec::new(),
         content_type: None,
         loopback_trusted: false,
+        forwarded_present: false,
         origin_null: false,
     }
 }
@@ -784,6 +785,7 @@ fn post_decide(path: &str, body: &str) -> HttpRequest {
         body: body.as_bytes().to_vec(),
         content_type: Some("application/json".to_string()),
         loopback_trusted: false,
+        forwarded_present: false,
         origin_null: false,
     }
 }
@@ -1690,6 +1692,7 @@ fn dashboard_browser() {
         body: Vec::new(),
         content_type: None,
         loopback_trusted: false,
+        forwarded_present: false,
         origin_null: false,
     };
     let mut snapshot = state.read_published().unwrap().snapshot;

@@ -92,7 +92,7 @@ pub fn dashboard_from_state(state: &StateDto) -> DashboardSnapshot {
 }
 
 /// Route one HTML page request from the daemon state:
-/// `GET /`, `/budget`, `/item`, `/activity`. An unknown path
+/// `GET /`, `/budget`, `/item`, `/activity`, `/scope`. An unknown path
 /// is 404 whatever the method; a known path with the wrong
 /// method is 405. `worker_log` is the item page's initial
 /// worker-activity page, fetched from the daemon for updater
@@ -113,9 +113,10 @@ pub fn route_html(
     );
     let snapshot = &dashboard.snapshot;
     if !matches!(
-        request.path.as_str(),
-        "/" | "/budget" | "/item" | "/activity" | "/scope"
-    ) {
+        freshcrab::api::route_class(&request.path),
+        Some(freshcrab::api::RouteClass::PageRead | freshcrab::api::RouteClass::LoopbackOnlyRead)
+    ) || request.path == "/api/scope"
+    {
         return Response::not_found_route(false);
     }
     if request.method != "GET" {
@@ -236,7 +237,7 @@ const PAGE_END: &str = "</main><footer><a href=\"#top\">Back to Top ↑</a></foo
 const STORE_READ_NOTE: &str = "values reflect the last poll, not a fresh forge read";
 
 /// Presets replace status filters but keep the rest of the search.
-fn status_summary(rows: &[QueueRow], query: &ListQuery) -> String {
+fn status_summary(rows: &[QueueRow], query: &ListQuery, loopback_caller: bool) -> String {
     let mut out = String::from("<nav id=\"summary\" aria-label=\"Filter by status\"><ol>");
     for (tone, label, state, icon) in [
         (
@@ -291,7 +292,9 @@ fn status_summary(rows: &[QueueRow], query: &ListQuery) -> String {
         ));
     }
     out.push_str("</ol></nav>");
-    out.push_str("<p><a href=\"/scope\">Updater Scope</a></p>\n");
+    if loopback_caller {
+        out.push_str("<p><a href=\"/scope\">Updater Scope</a></p>\n");
+    }
     out
 }
 
@@ -608,7 +611,7 @@ fn render_queue(
     let mut rows = dashboard_rows(snapshot, config, query, now);
     out.push_str("<h2>Update Queue</h2>");
     update_check::render(out, snapshot, loopback_caller);
-    out.push_str(&status_summary(&rows, query));
+    out.push_str(&status_summary(&rows, query, loopback_caller));
     apply_status_and_sort(&mut rows, query);
     let total = rows.len();
     let (page_rows, page) = paginate(rows, query.page);

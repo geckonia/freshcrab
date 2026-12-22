@@ -16,9 +16,16 @@
 //! loopback peer, or an operator-listed loopback-publish
 //! source peer (`FRESHCRAB_UI_LOOPBACK_PEERS`, the bridge
 //! address a published 127.0.0.1 port presents as), under a
-//! local Host with no forwarded headers; a forwarded header
+//! local Host with no forwarded or unknown headers
+//! (attestation fails closed outside the known-safe
+//! browser/protocol set); a forwarded header
 //! is a proxy shape and never attests loopback, so a
-//! same-host reverse proxy still requires the password.
+//! same-host reverse proxy that sets forwarded headers (or
+//! a public Host) still requires the password. A headerless
+//! proxy connecting from literal loopback is
+//! indistinguishable from a local client and attests: it
+//! must set forwarded headers, or not connect via
+//! 127.0.0.1/::1.
 //! Every other peer requires a session cookie (login form,
 //! or HTTP Basic exchanged by POST at `/login/basic`) or a
 //! per-request Basic header. The exceptions are the sign-in
@@ -88,10 +95,7 @@ use freshcrab::api::{
 };
 
 use auth::{AuthState, UiAuth, VerifyError};
-use freshcrab_api::{
-    API_VERSION, EntryViewDto, StateDto, WORKER_CONTROL_HEADER, WORKER_CONTROL_PROTOCOL,
-    WorkerLogPageDto,
-};
+use freshcrab_api::{API_VERSION, EntryViewDto, StateDto, WorkerLogPageDto};
 
 /// The daemon API endpoint the UI talks to: an `http://` base
 /// URL with a host (IP literal or name, resolved per request)
@@ -229,7 +233,8 @@ pub struct RawResponse {
     /// Extra response headers (cookies, redirects, cache
     /// policy), rendered after the frame policy. Values are
     /// built by this process only, never copied from a
-    /// request or a daemon response.
+    /// request; the one daemon-derived value is the
+    /// validated `Allow` method list on a proxied 405.
     pub headers: Vec<(String, String)>,
 }
 
@@ -346,17 +351,13 @@ fn daemon_request(
     if let Some(content_type) = content_type {
         head.push_str(&format!("Content-Type: {content_type}\r\n"));
     }
-    if authorized_mutation {
-        match target.split('?').next() {
-            Some("/api/update-check") => head.push_str("Freshcrab-Update-Check: v1\r\n"),
-            Some("/api/scope" | "/api/scope/preview" | "/api/scope/apply") => {
-                head.push_str("X-Freshcrab-Scope: 1\r\n")
-            }
-            Some(path) if freshcrab::api::is_worker_control(path) => head.push_str(&format!(
-                "{WORKER_CONTROL_HEADER}: {WORKER_CONTROL_PROTOCOL}\r\n"
-            )),
-            _ => {}
-        }
+    if authorized_mutation
+        && let Some((name, value)) = target
+            .split('?')
+            .next()
+            .and_then(freshcrab::api::protocol_header_for_route)
+    {
+        head.push_str(&format!("{name}: {value}\r\n"));
     }
     // Forwarded for authorized mutations only: the token is
     // the server-side configured one, never a browser value.
@@ -809,6 +810,7 @@ impl UiServer {
     /// authorizes a different (or unknown) peer.
     fn loopback_caller(&self, request: &HttpRequest, remote: Option<SocketAddr>) -> bool {
         request.loopback_trusted
+            && !request.forwarded_present
             && request.forwarded_proto.is_none()
             && remote.is_some_and(|addr| {
                 freshcrab::api::ip_is_loopback(addr.ip())
@@ -892,6 +894,7 @@ impl UiServer {
             && self.daemon_token.is_none()
             && !freshcrab::api::is_loopback_peer(remote)
         {
+            freshcrab::api::audit_scope_request("freshcrab-ui", Some(&request.path), remote, 403);
             return RawResponse::from_response(&Response::forbidden_message(
                 false,
                 freshcrab::api::LOOPBACK_TOKEN_CONFIG_MESSAGE,
@@ -900,6 +903,7 @@ impl UiServer {
         if request.path == "/scope" && !self.attested_loopback(&caller, request, remote) {
             // No dead shell whose data fetch 403s: name the
             // topology rule on the page itself.
+            freshcrab::api::audit_scope_request("freshcrab-ui", Some(&request.path), remote, 403);
             return RawResponse::from_response(&Response::forbidden_message(
                 false,
                 freshcrab::api::LOOPBACK_ONLY_MESSAGE,
@@ -909,9 +913,12 @@ impl UiServer {
             return self.proxy(request, remote, &caller);
         }
         if !matches!(
-            request.path.as_str(),
-            "/" | "/budget" | "/item" | "/activity" | "/scope"
-        ) {
+            freshcrab::api::route_class(&request.path),
+            Some(
+                freshcrab::api::RouteClass::PageRead | freshcrab::api::RouteClass::LoopbackOnlyRead
+            )
+        ) || request.path == "/api/scope"
+        {
             return RawResponse::from_response(&Response::not_found_route(false));
         }
         if request.method != "GET" {
@@ -1239,7 +1246,7 @@ impl UiServer {
                 if let Some(token) = login_csrf {
                     auth.consume_login_csrf(token, SystemTime::now());
                 }
-                freshcrab::api::audit_log(auth::auth_audit_line(remote, "login success"));
+                freshcrab::api::audit_log_success(auth::auth_audit_line(remote, "login success"));
                 RawResponse::redirect(next)
                     .with_header("Set-Cookie", auth::session_cookie(&session_id, secure))
                     .with_header("Set-Cookie", auth::clear_login_csrf_cookie(secure))
@@ -1273,7 +1280,9 @@ impl UiServer {
         let csrf_token = match auth.issue_login_csrf(SystemTime::now()) {
             Ok(token) => token,
             Err(e) => {
-                eprintln!("freshcrab-ui: cannot issue login CSRF token: {e}");
+                freshcrab::api::audit_log(format!(
+                    "freshcrab-ui: cannot issue login CSRF token: {e}"
+                ));
                 return RawResponse::from_response(&Response::service_unavailable(
                     false,
                     "cannot issue login form",
@@ -1405,7 +1414,7 @@ impl UiServer {
                 for session_id in &session_ids {
                     auth.invalidate_session(session_id);
                 }
-                freshcrab::api::audit_log(auth::auth_audit_line(remote, "logout"));
+                freshcrab::api::audit_log_success(auth::auth_audit_line(remote, "logout"));
                 return RawResponse::redirect(if loopback { "/" } else { "/login" })
                     .with_header("Set-Cookie", auth::clear_session_cookie(secure));
             }
@@ -1451,7 +1460,7 @@ impl UiServer {
                     for session_id in &session_ids {
                         auth.invalidate_session(session_id);
                     }
-                    freshcrab::api::audit_log(auth::auth_audit_line(remote, "logout"));
+                    freshcrab::api::audit_log_success(auth::auth_audit_line(remote, "logout"));
                     RawResponse::redirect("/login")
                         .with_header("Set-Cookie", auth::clear_session_cookie(secure))
                 }
@@ -1501,7 +1510,9 @@ impl UiServer {
                     match auth.issue_loopback_csrf(SystemTime::now()) {
                         Ok(token) => (token, live_session),
                         Err(e) => {
-                            eprintln!("freshcrab-ui: cannot issue loopback CSRF token: {e}");
+                            freshcrab::api::audit_log(format!(
+                                "freshcrab-ui: cannot issue loopback CSRF token: {e}"
+                            ));
                             return response;
                         }
                     }
@@ -1639,9 +1650,7 @@ impl UiServer {
     /// means the token may ride; the one check both the
     /// mutation arm and the loopback-attestation arm share.
     fn token_advertised_refusal(&self, loopback_only: bool) -> Option<RawResponse> {
-        if self.daemon_token.is_none() {
-            return None;
-        }
+        self.daemon_token.as_ref()?;
         match fetch_state(&self.daemon) {
             Ok(state) if state.mutation_token_configured => None,
             Ok(_) => Some(RawResponse::from_response(&Response::forbidden_message(
@@ -1722,6 +1731,12 @@ impl UiServer {
                 request.method == "POST"
             };
             if !allowed {
+                freshcrab::api::audit_scope_request(
+                    "freshcrab-ui",
+                    Some(&request.path),
+                    remote,
+                    405,
+                );
                 return RawResponse::from_response(&if request.path == "/api/scope" {
                     Response::method_not_allowed(true)
                 } else {
@@ -1729,6 +1744,12 @@ impl UiServer {
                 });
             }
             if self.daemon_token.is_none() && !freshcrab::api::is_loopback_peer(remote) {
+                freshcrab::api::audit_scope_request(
+                    "freshcrab-ui",
+                    Some(&request.path),
+                    remote,
+                    403,
+                );
                 return RawResponse::from_response(&Response::forbidden_message(
                     true,
                     freshcrab::api::LOOPBACK_TOKEN_CONFIG_MESSAGE,
@@ -1774,6 +1795,13 @@ impl UiServer {
                 }
                 _ => true,
             };
+            if request.origin_null && !matches!(caller, Caller::Session { .. } | Caller::Loopback) {
+                freshcrab::api::audit_log(format!(
+                    "freshcrab-ui: refused mutation {} from {remote_str} (Origin null without a verifiable CSRF proof)",
+                    sanitize_for_log(&request.path)
+                ));
+                return RawResponse::from_response(&Response::forbidden(true));
+            }
             if matches!(caller, Caller::Session { .. } | Caller::Loopback) && !csrf_ok {
                 freshcrab::api::audit_log(format!(
                     "freshcrab-ui: refused mutation {} from {remote_str} (CSRF token missing or forged)",
@@ -1854,6 +1882,12 @@ impl UiServer {
             && !mutation
             && let Some(refusal) = self.token_advertised_refusal(true)
         {
+            freshcrab::api::audit_scope_request(
+                "freshcrab-ui",
+                Some(&request.path),
+                remote,
+                refusal.status,
+            );
             return refusal;
         }
         let authorization = ((mutation && !loopback_only) || attest_loopback)
@@ -1887,10 +1921,18 @@ impl UiServer {
                 };
                 RawResponse::from_response(&Response::service_unavailable(true, message))
             }
-            Err(e) => RawResponse::from_response(&Response::service_unavailable(
-                true,
-                &format!("daemon unreachable: {e}"),
-            )),
+            Err(e) => {
+                freshcrab::api::audit_scope_request(
+                    "freshcrab-ui",
+                    Some(&request.path),
+                    remote,
+                    503,
+                );
+                RawResponse::from_response(&Response::service_unavailable(
+                    true,
+                    &format!("daemon unreachable: {e}"),
+                ))
+            }
         }
     }
 }
@@ -2238,21 +2280,24 @@ pub fn serve(
             handle_connection(&mut stream, &mut server)
         }));
         if result.is_err() {
-            eprintln!("freshcrab-ui: handler panic, connection dropped");
+            freshcrab::api::audit_log_background(
+                "freshcrab-ui: handler panic, connection dropped".to_string(),
+            );
         }
     }
     Ok(())
 }
 
 fn handle_connection(stream: &mut TcpStream, server: &mut UiServer) {
+    freshcrab::api::audit_request_reset();
     let deadline = Instant::now() + Duration::from_secs(CONNECTION_TIMEOUT_SECS);
     let peer = stream.peer_addr().ok();
-    // HEAD semantics hold on parse refusals too: peek the
-    // request line before parsing consumes it.
-    let mut peek = [0u8; 5];
-    let mut head_only = stream.peek(&mut peek).is_ok_and(|n| &peek[..n] == b"HEAD ");
+    // HEAD semantics hold on parse refusals too: the same
+    // bounded method-prefix read the daemon hop uses.
+    let prefix = freshcrab::api::read_method_prefix(stream, deadline);
+    let mut head_only = prefix.head_only;
     let response = match read_request_ui(
-        &mut DeadlineReader::new(stream, deadline),
+        &mut prefix.chain(stream, deadline),
         deadline,
         peer,
         server.auth_enabled(),
@@ -2313,8 +2358,19 @@ fn handle_connection(stream: &mut TcpStream, server: &mut UiServer) {
     } else {
         response.with_header("X-Content-Type-Options", "nosniff".to_string())
     };
+    if response.status >= 400 && !freshcrab::api::audit_request_seen() {
+        freshcrab::api::audit_log(format!(
+            "freshcrab-ui: refusal status={} peer={}",
+            response.status,
+            peer.map_or_else(|| "unknown".to_string(), |addr| addr.to_string())
+        ));
+    }
     let _ = stream.write_all(&response.render(head_only));
     let _ = stream.flush();
+    if response.status >= 400 {
+        freshcrab::api::drain_after_response(stream);
+    }
+    freshcrab::api::audit_request_end();
 }
 
 /// Parse a query string into pairs (re-exported for tests and

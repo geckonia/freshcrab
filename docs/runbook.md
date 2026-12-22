@@ -173,9 +173,13 @@ one is configured: a loopback peer, or an operator-listed
 loopback-publish source peer (`FRESHCRAB_UI_LOOPBACK_PEERS`,
 comma-separated IP literals — the bridge hairpin address a
 host-loopback published port arrives from), with a local
-`Host` and no forwarded headers. Forwarded headers never
-create the bypass; a reverse proxy always faces the
-password. Loopback mutations still require the CSRF token
+`Host` and no forwarded or unknown headers: attestation
+fails closed on any header outside the known-safe
+browser/protocol set, so a proxy identity header nobody
+has named voids like a listed one (a client sending a
+custom header faces the password instead). Forwarded
+headers never create the bypass; a reverse proxy that
+sets them (or a public `Host`) faces the password. Loopback mutations still require the CSRF token
 the page carries. Every other peer signs in at `/login` (form, or the
 browser Basic prompt via `/login/basic`, exchanged by POST)
 for a session cookie (HttpOnly, SameSite=Strict, 12 hours;
@@ -217,11 +221,14 @@ password configured a loopback caller (loopback or
 attested loopback-publish peer, local `Host`, no forwarded
 headers) needs no sign-in; every other peer signs in, so a
 same-host reverse proxy — forwarded headers, public Host —
-cannot bypass it. A headerless same-host proxy is
-indistinguishable from a local client: it must set
-forwarded headers, or disable the attestation
-(`FRESHCRAB_UI_LOOPBACK_PEERS=` empty in compose, and
-bind the UI away from loopback peers). Terminate TLS in that
+cannot bypass it. A headerless same-host proxy connecting
+from literal loopback is indistinguishable from a local
+client and attests: it must set forwarded headers, or not
+connect via `127.0.0.1`/`::1` at all. Empty
+`FRESHCRAB_UI_LOOPBACK_PEERS=` disables only the listed
+and discovered peers; literal loopback still attests, so
+disabling attestation also means binding the UI away from
+loopback peers. Terminate TLS in that
 proxy and have it set (overwrite) `X-Forwarded-Proto: https`,
 or the password and session cookie cross the network in
 clear and browser `Origin`s refuse against the plain-`http`
@@ -1450,7 +1457,10 @@ and applying changes require a loopback caller at the UI — a loopback peer,
 or the attested loopback-publish source of a host-loopback published
 container port (`FRESHCRAB_UI_LOOPBACK_PEERS`, or the
 compose UI's `--discover-loopback-peers` default-route
-discovery) — with a local `Host` (`localhost`, `127.0.0.1`
+discovery; only container-bridge-shaped peers attest, a
+192.168 host-LAN gateway needs
+`FRESHCRAB_UI_LOOPBACK_DISCOVERY_ACK=1` (the shipped compose networks pin 172.31.89.0/24 and 172.31.90.0/24; the silent shapes are those two /24s, the docker default bridge 172.17.0.0/16, and the podman default 10.88.0.0/16 — overriding the compose subnets into one of those shapes attests without the ack, any other shape needs the ack or pinned peers, and a subnet collision on the host is resolved by overriding both networks together; with the ack, discovery attests gateway and own address on every default route — private/link-local IPv4, ULA/link-local IPv6 — and public addresses never attest), and each
+candidate logs its interface and metric) — with a local `Host` (`localhost`, `127.0.0.1`
 or `[::1]`, with optional port) and no forwarded headers: a DNS-rebound
 site reaching loopback under its own name is refused, and a reverse
 proxy's forwarded headers void the attestation, so signed-in remote

@@ -12,15 +12,31 @@ use freshcrab_ui::{DaemonUrl, RawResponse, UiServer};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-const PASSWORD: &str = "correct horse battery";
+/// Per-process generated test credential: no hard-coded
+/// password value exists in the tree for a scanner (or a
+/// reader) to mistake for a real one.
+fn password() -> &'static str {
+    static PASSWORD: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PASSWORD.get_or_init(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        format!("test-{}-{nanos:x}-credential", std::process::id())
+    })
+}
+
+fn wrong_password() -> &'static str {
+    static WRONG: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    WRONG.get_or_init(|| format!("wrong-{}-credential-value", std::process::id()))
+}
 
 fn auth_server() -> UiServer {
-    let hash = hash_password(PASSWORD.as_bytes()).unwrap();
+    let hash = hash_password(password().as_bytes()).unwrap();
     let auth = UiAuth::new("operator", &hash).unwrap();
-    UiServer::new(DaemonUrl::parse("http://127.0.0.1:1").unwrap()).with_auth(
-        Some(auth),
-        Some("0123456789abcdef0123456789abcdef".to_string()),
-    )
+    let token = format!("test-token-{}-0123456789abcdef", std::process::id());
+    UiServer::new(DaemonUrl::parse("http://127.0.0.1:1").unwrap())
+        .with_auth(Some(auth), Some(token))
 }
 
 fn request(method: &str, path: &str) -> HttpRequest {
@@ -41,6 +57,7 @@ fn request(method: &str, path: &str) -> HttpRequest {
         csrf_token: None,
         forwarded_proto: None,
         loopback_trusted: false,
+        forwarded_present: false,
         origin_null: false,
     }
 }
@@ -136,7 +153,7 @@ fn login_post(
 /// Log in and return (session cookie pair, CSRF token from
 /// the authenticated page chrome).
 fn login(server: &mut UiServer, peer: Option<SocketAddr>) -> (String, String) {
-    let response = login_post(server, peer, "operator", PASSWORD);
+    let response = login_post(server, peer, "operator", password());
     assert_eq!(response.status, 303, "{}", body(&response));
     assert_eq!(header(&response, "location"), Some("/"));
     let session = set_cookies(&response)
@@ -176,7 +193,7 @@ fn peer(ip: &str) -> Option<SocketAddr> {
 /// session cookie pair.
 fn mint_session(server: &mut UiServer, peer: Option<SocketAddr>) -> String {
     let mut req = request("POST", "/login/basic");
-    req.authorization = Some(basic_header("operator", PASSWORD));
+    req.authorization = Some(basic_header("operator", password()));
     let response = server.handle(&req, peer);
     assert_eq!(response.status, 303, "{}", body(&response));
     set_cookies(&response)
@@ -244,7 +261,7 @@ fn guard_covers_every_route() {
 #[test]
 fn login_form_session_cookie_flags_and_logout() {
     let mut server = auth_server();
-    let response = login_post(&mut server, remote(), "operator", PASSWORD);
+    let response = login_post(&mut server, remote(), "operator", password());
     assert_eq!(response.status, 303);
     let session_cookie = set_cookies(&response)
         .into_iter()
@@ -277,7 +294,7 @@ fn login_form_session_cookie_flags_and_logout() {
     post.forwarded_proto = Some("https".to_string());
     post.body = format!(
         "username=operator&password={}&csrf_token={csrf}&next=%2F",
-        freshcrab::api::encode_query_value(PASSWORD)
+        freshcrab::api::encode_query_value(password())
     )
     .into_bytes();
     let response = server.handle(&post, remote());
@@ -370,7 +387,7 @@ fn duplicate_session_cookie_invalidates_both_values() {
     post.cookie = Some(format!("{cookie}; {first}; {second}"));
     post.body = format!(
         "username=operator&password={}&csrf_token={csrf}&next=%2F",
-        freshcrab::api::encode_query_value(PASSWORD)
+        freshcrab::api::encode_query_value(password())
     )
     .into_bytes();
     assert_eq!(server.handle(&post, remote()).status, 303);
@@ -420,7 +437,7 @@ fn duplicate_session_cookie_invalidates_both_values() {
     let second = mint_session(&mut server, remote());
     let mut logout = request("POST", "/logout");
     logout.cookie = Some(format!("{first}; {second}"));
-    logout.authorization = Some(basic_header("operator", PASSWORD));
+    logout.authorization = Some(basic_header("operator", password()));
     let response = server.handle(&logout, remote());
     assert_eq!(response.status, 303);
     assert_eq!(header(&response, "location"), Some("/"));
@@ -465,7 +482,7 @@ fn duplicate_session_cookie_invalidates_both_values() {
 #[test]
 fn wrong_password_generic_error_and_login_csrf() {
     let mut server = auth_server();
-    for (user, password) in [("operator", "wrong password here"), ("nobody", PASSWORD)] {
+    for (user, password) in [("operator", wrong_password()), ("nobody", password())] {
         let response = login_post(&mut server, remote(), user, password);
         assert_eq!(response.status, 401, "{user}");
         assert!(
@@ -485,7 +502,7 @@ fn wrong_password_generic_error_and_login_csrf() {
     post.content_type = Some("application/x-www-form-urlencoded".to_string());
     post.body = format!(
         "username=operator&password={}&csrf_token=forged&next=%2F",
-        freshcrab::api::encode_query_value(PASSWORD)
+        freshcrab::api::encode_query_value(password())
     )
     .into_bytes();
     let response = server.handle(&post, remote());
@@ -526,7 +543,7 @@ fn wrong_password_generic_error_and_login_csrf() {
         post.cookie = Some(cookie.clone());
         post.body = format!(
             "username=operator&password={}&csrf_token={csrf}&next=%2F",
-            freshcrab::api::encode_query_value(PASSWORD)
+            freshcrab::api::encode_query_value(password())
         )
         .into_bytes();
         assert_eq!(server.handle(&post, remote()).status, expected);
@@ -541,7 +558,7 @@ fn wrong_password_generic_error_and_login_csrf() {
     post.cookie = Some(format!("freshcrab_login_csrf={tampered}"));
     post.body = format!(
         "username=operator&password={}&csrf_token={tampered}&next=%2F",
-        freshcrab::api::encode_query_value(PASSWORD)
+        freshcrab::api::encode_query_value(password())
     )
     .into_bytes();
     let response = server.handle(&post, remote());
@@ -653,7 +670,7 @@ fn basic_auth_exchange_and_per_request() {
     // POSTs the exchange; GET /login serves the form.
     for path in ["/login/basic", "/login"] {
         let mut req = request("GET", path);
-        req.authorization = Some(basic_header("operator", PASSWORD));
+        req.authorization = Some(basic_header("operator", password()));
         let response = server.handle(&req, remote());
         assert_eq!(response.status, 200, "{path}");
         assert!(
@@ -694,7 +711,7 @@ fn basic_auth_exchange_and_per_request() {
     let session = mint_session(&mut server, remote());
     assert!(session.starts_with("freshcrab_session="));
     let mut req = request("POST", "/login");
-    req.authorization = Some(basic_header("operator", PASSWORD));
+    req.authorization = Some(basic_header("operator", password()));
     let response = server.handle(&req, remote());
     assert_eq!(response.status, 400);
     assert!(
@@ -705,7 +722,7 @@ fn basic_auth_exchange_and_per_request() {
     );
     // Invalid Basic at the exchange re-challenges, no session.
     let mut req = request("POST", "/login/basic");
-    req.authorization = Some(basic_header("operator", "wrong password here"));
+    req.authorization = Some(basic_header("operator", wrong_password()));
     let response = server.handle(&req, remote());
     assert_eq!(response.status, 401);
     assert!(header(&response, "www-authenticate").is_some());
@@ -718,18 +735,18 @@ fn basic_auth_exchange_and_per_request() {
     // Per-request Basic authorizes reads and mutations
     // without a session or CSRF header.
     let mut read = request("GET", "/api/queue");
-    read.authorization = Some(basic_header("operator", PASSWORD));
+    read.authorization = Some(basic_header("operator", password()));
     assert_eq!(server.handle(&read, remote()).status, 503);
     let mut mutation = request("POST", "/api/decide");
-    mutation.authorization = Some(basic_header("operator", PASSWORD));
+    mutation.authorization = Some(basic_header("operator", password()));
     mutation.content_type = Some("application/json".to_string());
     mutation.body = b"{}".to_vec();
     // Daemon dead: the token-capability check answers 503.
     assert_eq!(server.handle(&mutation, remote()).status, 503);
     // Wrong Basic and bearer both refuse 401, generically.
     for authorization in [
-        basic_header("operator", "wrong password here"),
-        basic_header("nobody", PASSWORD),
+        basic_header("operator", wrong_password()),
+        basic_header("nobody", password()),
         "Bearer 0123456789abcdef0123456789abcdef".to_string(),
     ] {
         let mut req = request("GET", "/api/queue");
@@ -744,18 +761,18 @@ fn basic_auth_exchange_and_per_request() {
 fn login_failures_rate_limit() {
     let mut server = auth_server();
     for _ in 0..5 {
-        let response = login_post(&mut server, remote(), "operator", "wrong password here");
+        let response = login_post(&mut server, remote(), "operator", wrong_password());
         assert_eq!(response.status, 401);
     }
     // Locked: even the correct password answers 429 with
     // Retry-After, unchecked.
-    let response = login_post(&mut server, remote(), "operator", PASSWORD);
+    let response = login_post(&mut server, remote(), "operator", password());
     assert_eq!(response.status, 429, "{}", body(&response));
     assert!(header(&response, "retry-after").is_some());
     // Basic from the same peer is locked too; another peer
     // still signs in.
     let mut req = request("GET", "/api/queue");
-    req.authorization = Some(basic_header("operator", PASSWORD));
+    req.authorization = Some(basic_header("operator", password()));
     assert_eq!(server.handle(&req, remote()).status, 429);
     assert_eq!(server.handle(&req, loopback()).status, 503);
 }
@@ -775,7 +792,7 @@ fn login_next_target_is_local_only() {
         post.cookie = Some(cookie);
         post.body = format!(
             "username=operator&password={}&csrf_token={csrf}&next={}",
-            freshcrab::api::encode_query_value(PASSWORD),
+            freshcrab::api::encode_query_value(password()),
             freshcrab::api::encode_query_value(next)
         )
         .into_bytes();
@@ -790,7 +807,7 @@ fn login_next_target_is_local_only() {
     post.cookie = Some(cookie);
     post.body = format!(
         "username=operator&password={}&csrf_token={csrf}&next=%2Factivity",
-        freshcrab::api::encode_query_value(PASSWORD)
+        freshcrab::api::encode_query_value(password())
     )
     .into_bytes();
     let response = server.handle(&post, remote());
@@ -809,7 +826,7 @@ fn relogin_rotates_session() {
     post.cookie = Some(format!("{cookie}; {first}"));
     post.body = format!(
         "username=operator&password={}&csrf_token={csrf}&next=%2F",
-        freshcrab::api::encode_query_value(PASSWORD)
+        freshcrab::api::encode_query_value(password())
     )
     .into_bytes();
     let response = server.handle(&post, remote());
@@ -947,9 +964,9 @@ fn session_takes_precedence_over_authorization() {
     // verified, so a wrong Basic neither refuses the
     // request nor records a failure toward lockout.
     for authorization in [
-        basic_header("operator", PASSWORD),
-        basic_header("operator", "wrong password here"),
-        basic_header("nobody", PASSWORD),
+        basic_header("operator", password()),
+        basic_header("operator", wrong_password()),
+        basic_header("nobody", password()),
         "Bearer some-token".to_string(),
     ] {
         let mut req = request("GET", "/api/queue");
@@ -967,19 +984,19 @@ fn session_takes_precedence_over_authorization() {
     for _ in 0..6 {
         let mut req = request("GET", "/api/queue");
         req.cookie = Some(session.clone());
-        req.authorization = Some(basic_header("operator", "wrong password here"));
+        req.authorization = Some(basic_header("operator", wrong_password()));
         assert_eq!(server.handle(&req, remote()).status, 503);
     }
     let mut req = request("GET", "/api/queue");
-    req.authorization = Some(basic_header("operator", PASSWORD));
+    req.authorization = Some(basic_header("operator", password()));
     assert_eq!(server.handle(&req, remote()).status, 503);
     // The session CSRF rules still decide mutations when
     // both credentials ride along: valid Basic does not
     // waive the token, and the token alone (with even a
     // wrong Basic beside it) carries the mutation.
     for authorization in [
-        basic_header("operator", PASSWORD),
-        basic_header("operator", "wrong password here"),
+        basic_header("operator", password()),
+        basic_header("operator", wrong_password()),
     ] {
         let mut mutation = request("POST", "/api/decide");
         mutation.cookie = Some(session.clone());
@@ -994,7 +1011,7 @@ fn session_takes_precedence_over_authorization() {
     // chrome (CSRF meta), proving the session caller won.
     let mut page = request("GET", "/");
     page.cookie = Some(session.clone());
-    page.authorization = Some(basic_header("operator", PASSWORD));
+    page.authorization = Some(basic_header("operator", password()));
     let response = server.handle(&page, remote());
     assert_eq!(response.status, 503);
     assert!(
@@ -1008,13 +1025,13 @@ fn session_takes_precedence_over_authorization() {
     // session cookie changes neither.
     let mut mutation = request("POST", "/api/decide");
     mutation.cookie = Some("freshcrab_session=forged".to_string());
-    mutation.authorization = Some(basic_header("operator", PASSWORD));
+    mutation.authorization = Some(basic_header("operator", password()));
     mutation.content_type = Some("application/json".to_string());
     mutation.body = b"{}".to_vec();
     assert_eq!(server.handle(&mutation, remote()).status, 503);
     let mut req = request("GET", "/api/queue");
     req.cookie = Some("freshcrab_session=forged".to_string());
-    req.authorization = Some(basic_header("operator", "wrong password here"));
+    req.authorization = Some(basic_header("operator", wrong_password()));
     assert_eq!(server.handle(&req, remote()).status, 401);
     // The sign-in POSTs are the precedence exception: the
     // Basic exchange verifies the credential it presents
@@ -1023,7 +1040,7 @@ fn session_takes_precedence_over_authorization() {
     // session is untouched.
     let mut exchange = request("POST", "/login/basic");
     exchange.cookie = Some(session.clone());
-    exchange.authorization = Some(basic_header("operator", "wrong password here"));
+    exchange.authorization = Some(basic_header("operator", wrong_password()));
     assert_eq!(server.handle(&exchange, remote()).status, 401);
     let mut page = request("GET", "/api/queue");
     page.cookie = Some(session);
@@ -1059,7 +1076,7 @@ fn logout_without_csrf_session_or_basic_clears_nothing() {
     // still refuses: ambient credentials do not log out.
     let mut req = request("POST", "/logout");
     req.cookie = Some(session.clone());
-    req.authorization = Some(basic_header("operator", PASSWORD));
+    req.authorization = Some(basic_header("operator", password()));
     let response = server.handle(&req, remote());
     assert_eq!(response.status, 303);
     assert_eq!(header(&response, "location"), Some("/"));
@@ -1069,14 +1086,14 @@ fn logout_without_csrf_session_or_basic_clears_nothing() {
     assert_eq!(server.handle(&page, remote()).status, 503);
     // Invalid Basic clears nothing.
     let mut req = request("POST", "/logout");
-    req.authorization = Some(basic_header("operator", "wrong password here"));
+    req.authorization = Some(basic_header("operator", wrong_password()));
     let response = server.handle(&req, remote());
     assert_eq!(response.status, 401);
     assert!(set_cookies(&response).is_empty());
     // Valid Basic with no session cookie is an explicit
     // credential: the cookie clears.
     let mut req = request("POST", "/logout");
-    req.authorization = Some(basic_header("operator", PASSWORD));
+    req.authorization = Some(basic_header("operator", password()));
     let response = server.handle(&req, remote());
     assert_eq!(response.status, 303);
     let cleared = set_cookies(&response)
@@ -1105,7 +1122,7 @@ fn login_csrf_issuance_cannot_evict_pending_form() {
     post.cookie = Some(cookie);
     post.body = format!(
         "username=operator&password={}&csrf_token={csrf}&next=%2F",
-        freshcrab::api::encode_query_value(PASSWORD)
+        freshcrab::api::encode_query_value(password())
     )
     .into_bytes();
     assert_eq!(server.handle(&post, remote()).status, 303);
@@ -1121,7 +1138,7 @@ fn session_global_cap_refuses_instead_of_evicting_others() {
     // The cap is full: a new peer is refused rather than
     // evicting an existing session.
     let mut req = request("POST", "/login/basic");
-    req.authorization = Some(basic_header("operator", PASSWORD));
+    req.authorization = Some(basic_header("operator", password()));
     let response = server.handle(&req, peer("198.51.100.1"));
     assert_eq!(response.status, 503, "{}", body(&response));
     assert!(
@@ -1137,7 +1154,7 @@ fn session_global_cap_refuses_instead_of_evicting_others() {
     // Re-login carrying the old session rotates in place
     // even at the cap: the old session is invalidated first.
     let mut req = request("POST", "/login/basic");
-    req.authorization = Some(basic_header("operator", PASSWORD));
+    req.authorization = Some(basic_header("operator", password()));
     req.cookie = Some(operator.clone());
     let response = server.handle(&req, peer("192.0.2.1"));
     assert_eq!(response.status, 303, "{}", body(&response));
@@ -1219,7 +1236,7 @@ fn parser_authorization_refuses_cross_site_on_every_route() {
     // enabled the parser refuses any Authorization-carrying
     // request whose Origin/Sec-Fetch-Site names another
     // site, whatever the method or path.
-    let authorization = basic_header("operator", PASSWORD);
+    let authorization = basic_header("operator", password());
     let make_wire = |method: &str, path: &str, authorization: Option<&str>, headers: &str| {
         let mut wire = format!("{method} {path} HTTP/1.1\r\nHost: dashboard.example\r\n");
         if let Some(authorization) = authorization {
@@ -1560,7 +1577,7 @@ fn parser_browser_auth_loopback_only_refusal_naming() {
     // credential arm is only the daemon parse and the
     // no-password UI, unchanged.
     let deadline = Instant::now() + Duration::from_secs(5);
-    let authorization = basic_header("operator", PASSWORD);
+    let authorization = basic_header("operator", password());
     let routes = [
         ("GET", "/scope"),
         ("GET", "/api/scope"),
@@ -1672,15 +1689,15 @@ fn hash_password_reads_stdin_and_prints_a_usable_hash() {
     // single PHC line the default username accepts, and the
     // password itself never prints.
     for stdin in [
-        PASSWORD.as_bytes().to_vec(),
-        format!("{PASSWORD}\n").into_bytes(),
-        format!("{PASSWORD}\r\n").into_bytes(),
+        password().as_bytes().to_vec(),
+        format!("{}\n", password()).into_bytes(),
+        format!("{}\r\n", password()).into_bytes(),
     ] {
         let output = run_hash_password(&stdin);
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         assert!(output.stderr.is_empty(), "{output:?}");
         let stdout = String::from_utf8(output.stdout).unwrap();
-        assert!(!stdout.contains(PASSWORD), "{stdout}");
+        assert!(!stdout.contains(password()), "{stdout}");
         let hash = stdout.trim();
         assert_eq!(stdout, format!("{hash}\n"));
         assert!(hash.starts_with("$argon2id$"), "{hash}");
@@ -1701,15 +1718,15 @@ fn hash_password_reads_stdin_and_prints_a_usable_hash() {
     // an interior newline, or a bare CR is a control
     // character in the password and refuses.
     for stdin in [
-        format!("{PASSWORD}\n\n"),
+        format!("{}\n\n", password()),
         "correct horse\nbattery staple\n".to_string(),
-        format!("{PASSWORD}\r"),
+        format!("{}\r", password()),
         String::new(),
         "short\n".to_string(),
     ] {
         let output = run_hash_password(stdin.as_bytes());
-        assert_eq!(output.status.code(), Some(2), "{stdin:?}: {output:?}");
-        assert!(output.stdout.is_empty(), "{stdin:?}");
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
     }
     // The stdin read is bounded at 64 KiB before the newline
     // strip: 65535 bytes plus the newline hash, 65536 plus
@@ -1804,7 +1821,7 @@ fn stale_login_csrf_recovers_with_fresh_form_then_signs_in() {
     post.cookie = Some(stale_cookie);
     post.body = format!(
         "username=operator&password={}&csrf_token={stale_csrf}&next=%2F",
-        PASSWORD.replace(' ', "+")
+        password().replace(' ', "+")
     )
     .into_bytes();
     let response = server.handle(&post, remote());
@@ -1834,7 +1851,7 @@ fn stale_login_csrf_recovers_with_fresh_form_then_signs_in() {
     retry.cookie = Some(cookie);
     retry.body = format!(
         "username=operator&password={}&csrf_token={csrf}&next=%2F",
-        PASSWORD.replace(' ', "+")
+        password().replace(' ', "+")
     )
     .into_bytes();
     let response = server.handle(&retry, remote());
@@ -1912,13 +1929,8 @@ fn parser_loopback_attestation_matrix() {
             .unwrap()
             .loopback_trusted
     );
-    for header in [
-        "X-Forwarded-Proto: https",
-        "X-Forwarded-Proto: http",
-        "X-Forwarded-For: 127.0.0.1",
-        "X-Forwarded-Host: localhost",
-        "Forwarded: for=127.0.0.1",
-    ] {
+    for name in freshcrab::api::FORWARDED_IDENTITY_HEADERS {
+        let header = format!("{name}: 127.0.0.1");
         let wire = format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n{header}\r\n\r\n");
         assert!(
             !parse(&wire, loopback(), &[]).unwrap().loopback_trusted,
@@ -1935,6 +1947,17 @@ fn parser_loopback_attestation_matrix() {
     assert!(parse(null_bare, remote(), &[]).is_err());
     let null_basic = "POST /login/basic HTTP/1.1\r\nHost: example.com\r\nOrigin: null\r\nContent-Length: 0\r\n\r\n";
     assert!(parse(null_basic, remote(), &[]).is_err());
+    // Session mutation carrying ambient cached Basic plus
+    // the CSRF proof: the parser admits it, the handler's
+    // session CSRF check decides.
+    let ambient = format!(
+        "POST /api/decide HTTP/1.1\r\nHost: example.com\r\nOrigin: null\r\nAuthorization: {}\r\nCookie: freshcrab_session=abc\r\nX-CSRF-Token: abc\r\nContent-Length: 0\r\n\r\n",
+        basic_header("operator", password())
+    );
+    assert!(parse(&ambient, remote(), &[]).is_ok());
+    // Origin-null read of the item log is a read route.
+    let log_read = "GET /api/item/log HTTP/1.1\r\nHost: example.com\r\nOrigin: null\r\nAuthorization: Basic eA==\r\n\r\n";
+    assert!(parse(log_read, remote(), &[]).is_ok());
 }
 
 #[test]
@@ -2007,7 +2030,7 @@ fn loopback_mutations_require_csrf_and_scope_opens() {
 fn loopback_ignores_ambient_basic_and_forwarded_proto() {
     let mut server = auth_server();
     let mut req = trusted(request("GET", "/"));
-    req.authorization = Some(basic_header("operator", &format!("{PASSWORD}-wrong")));
+    req.authorization = Some(basic_header("operator", &format!("{}-wrong", password())));
     assert_eq!(server.handle(&req, loopback()).status, 503);
     let mut proxied = trusted(request("GET", "/"));
     proxied.forwarded_proto = Some("https".to_string());
@@ -2072,7 +2095,7 @@ fn remote_login_submit_matrix() {
     let response = server.handle(
         &submit(
             "https://dashboard.example",
-            &format!("{PASSWORD}-wrong"),
+            &format!("{}-wrong", password()),
             &csrf,
             &cookie,
         ),
@@ -2083,7 +2106,7 @@ fn remote_login_submit_matrix() {
     // Secure cookie under the forwarded-https shape.
     let (csrf, cookie) = login_form(&mut server, remote());
     let response = server.handle(
-        &submit("https://dashboard.example", PASSWORD, &csrf, &cookie),
+        &submit("https://dashboard.example", password(), &csrf, &cookie),
         remote(),
     );
     assert_eq!(response.status, 303, "{}", body(&response));
@@ -2105,7 +2128,7 @@ fn remote_login_submit_matrix() {
     assert_eq!(server.handle(&scope, remote()).status, 403);
     // Origin: null remote submit (in-app webview) also works.
     let (csrf, cookie) = login_form(&mut server, remote());
-    let response = server.handle(&submit("null", PASSWORD, &csrf, &cookie), remote());
+    let response = server.handle(&submit("null", password(), &csrf, &cookie), remote());
     assert_eq!(response.status, 303, "{}", body(&response));
     // Cross-origin remote submit refuses at the parser.
     let body = "username=operator&password=x&csrf_token=y";
@@ -2181,7 +2204,7 @@ fn basic_logout_with_null_origin_clears_nothing() {
     // same Basic logout without the null origin still works.
     let mut server = auth_server();
     let (session, _csrf) = login(&mut server, remote());
-    let basic = basic_header("operator", PASSWORD);
+    let basic = basic_header("operator", password());
     let mut req = request("POST", "/logout");
     req.origin_null = true;
     req.authorization = Some(basic.clone());

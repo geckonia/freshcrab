@@ -196,6 +196,7 @@ fn get(path: &str) -> HttpRequest {
         body: Vec::new(),
         content_type: None,
         loopback_trusted: false,
+        forwarded_present: false,
         origin_null: false,
     }
 }
