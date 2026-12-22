@@ -3889,4 +3889,138 @@ pub(crate) mod tests {
             assert!(body.contains("drop it"));
         }
     }
+    #[test]
+    fn submission_url_empty_or_malformed_number_links_nothing() {
+        // Each malformed part alone refuses the link: an empty
+        // number is not a digit string that happens to pass, and
+        // a Jira project key starts with a letter.
+        assert_eq!(submission_url("github:geckonia/freshcrab#", "", ""), None);
+        assert_eq!(
+            submission_url("gitea:geckonia/freshcrab#", "", "https://src.opensuse.org"),
+            None
+        );
+        assert_eq!(submission_url("gitlab:group/project!", "", ""), None);
+        let jira = "https://jira.example.com";
+        assert_eq!(submission_url("jira:1ABC-123", "", jira), None);
+        assert_eq!(submission_url("jira:ABC-", "", jira), None);
+        assert_eq!(submission_url("jira:ABC-12a", "", jira), None);
+    }
+
+    #[test]
+    fn hygiene_item_with_unparsable_segment_links_nothing() {
+        // Both segments must be safe path segments: one bad
+        // segment refuses the link even when the other is fine.
+        let package =
+            NotifyEvent::hygiene_package("home:alice", "bad name", "long-broken", 1_700_000_000);
+        assert_eq!(package.item().url, None);
+        let repository =
+            NotifyEvent::hygiene_repository("bad project", "repo", "obsolete", 1_700_000_000);
+        assert_eq!(repository.item().url, None);
+    }
+
+    #[test]
+    fn event_kind_names_each_variant() {
+        let item = test_item();
+        let events = [
+            (
+                NotifyEvent::ReviewQueueItem {
+                    item: item.clone(),
+                    fingerprint: "f".to_string(),
+                },
+                "review-queue-item",
+            ),
+            (
+                NotifyEvent::CooldownExpired {
+                    item: item.clone(),
+                    fingerprint: "f".to_string(),
+                },
+                "cooldown-expired",
+            ),
+            (
+                NotifyEvent::HotfixArrived {
+                    item: item.clone(),
+                    fingerprint: "f".to_string(),
+                },
+                "hotfix-arrived",
+            ),
+            (
+                NotifyEvent::BlockedEscalated {
+                    item: item.clone(),
+                    reason: "blocked".to_string(),
+                    fingerprint: None,
+                    ask: None,
+                    options: Vec::new(),
+                },
+                "blocked-escalated",
+            ),
+            (
+                NotifyEvent::HygieneCandidate {
+                    item,
+                    fingerprint: "f".to_string(),
+                },
+                "hygiene-candidate",
+            ),
+        ];
+        for (event, kind) in events {
+            assert_eq!(event.kind(), kind);
+            assert_eq!(event.dedup_key().event, kind);
+        }
+    }
+
+    #[test]
+    fn format_message_head_exactly_at_cap_is_not_truncated() {
+        // A head that exactly fills the cap needs no cut: no
+        // ellipsis replaces its last characters.
+        let mut item = test_item();
+        item.url = None;
+        item.title = "x".repeat(MAX_MESSAGE_CHARS - 40 - 9);
+        let message = format_message(&review_queue_item(item));
+        assert_eq!(message.chars().count(), MAX_MESSAGE_CHARS);
+        assert!(
+            message.ends_with(" by alice"),
+            "message tail: {}",
+            &message[message.len() - 20..]
+        );
+        assert!(!message.contains("..."));
+    }
+
+    #[test]
+    fn was_told_counts_sent_always_and_noted_only_when_asked() {
+        let event = review_queue_item(test_item());
+
+        // Never told: neither set holds the key.
+        let (notifier, _client) = test_notifier();
+        assert!(!notifier.was_told(&event, false));
+        assert!(!notifier.was_told(&event, true));
+
+        // Sent live: told regardless of `count_noted`.
+        let (notifier, _client) = test_notifier();
+        assert!(notifier.notify(&event));
+        notifier.flush(&live());
+        assert!(notifier.was_told(&event, false));
+        assert!(notifier.was_told(&event, true));
+
+        // Noted by a dry run only: told only when the caller
+        // counts notes.
+        let (notifier, _client) = test_notifier();
+        assert!(notifier.notify(&event));
+        notifier.flush(&dry());
+        assert!(!notifier.was_told(&event, false));
+        assert!(notifier.was_told(&event, true));
+    }
+
+    #[test]
+    fn staging_publish_to_moves_pending_events_to_the_notifier() {
+        // Events recorded on the staging view stay off the main
+        // notifier until published; publishing hands them over
+        // for the main flush to send.
+        let (notifier, client) = test_notifier();
+        let staging = notifier.staging();
+        assert!(staging.notify(&review_queue_item(test_item())));
+        assert_eq!(notifier.pending_len(), 0);
+        staging.publish_to(&notifier);
+        assert_eq!(notifier.pending_len(), 1);
+        notifier.flush(&live());
+        assert_eq!(client.posted().len(), 2);
+    }
 }
