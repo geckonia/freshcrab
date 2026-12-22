@@ -82,6 +82,13 @@ fn write_open_tmp_file(
         tmp = path.to_path_buf();
         tmp.as_mut_os_string()
             .push(format!(".{pid}.{nanos}.{attempt}.tmp"));
+        #[cfg(test)]
+        if COLLIDE_TMP_FILE.with_borrow_mut(|slot| slot.take_if(|target| target == path).is_some())
+        {
+            // Pre-create this attempt's tmp name so the
+            // `create_new` open below collides exactly once.
+            let _ = std::fs::File::create(&tmp);
+        }
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -134,6 +141,25 @@ fn write_open_tmp_file(
 thread_local! {
     pub(crate) static FAIL_RENAME: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
     pub(crate) static FAIL_RENAME_SYNC: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    pub(crate) static COLLIDE_TMP_FILE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    pub(crate) static SWAP_TO_SYMLINK_AFTER_PRECHECK: std::cell::RefCell<Option<(PathBuf, PathBuf)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Test hook: replace the regular file at `path` with a symlink
+/// to the armed target, at the point where the guarded read and
+/// the no-follow write have passed their metadata pre-check and
+/// are about to open. That is the swap the `O_NOFOLLOW` open
+/// flags exist to refuse; without the hook the race window
+/// between the pre-check and the open cannot be hit on demand.
+#[cfg(test)]
+fn swap_to_symlink_after_precheck(path: &Path) {
+    if let Some((_, _target)) = SWAP_TO_SYMLINK_AFTER_PRECHECK
+        .with_borrow_mut(|slot| slot.take_if(|(armed, _)| armed == path))
+    {
+        let _ = std::fs::remove_file(path);
+        #[cfg(unix)]
+        let _ = std::os::unix::fs::symlink(&_target, path);
+    }
 }
 
 /// Fsync the parent directory of `path` after `action` it
@@ -306,6 +332,8 @@ pub(crate) fn write_regular_file_no_follow(path: &Path, bytes: &[u8]) -> Result<
     {
         return Err(not_regular());
     }
+    #[cfg(test)]
+    swap_to_symlink_after_precheck(path);
     let mut options = OpenOptions::new();
     options.write(true).create(true).truncate(false);
     #[cfg(unix)]
@@ -394,6 +422,8 @@ pub(crate) fn read_guarded_bytes(
             ));
         }
     }
+    #[cfg(test)]
+    swap_to_symlink_after_precheck(path);
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -1469,5 +1499,286 @@ mod tests {
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "two\n");
         assert!(tmp_files(dir.path()).is_empty());
+    }
+    #[test]
+    fn fnv1a_64_matches_known_vectors() {
+        // Persisted fingerprints are only stable if the hash is
+        // exactly FNV-1a: a self-consistent but different fold
+        // (or-ing the byte in instead of xor-ing it) passes
+        // every round-trip comparison and still flips every
+        // stored fingerprint. Pin the published vectors.
+        assert_eq!(fnv1a_64(b""), FNV1A_64_OFFSET_BASIS);
+        assert_eq!(fnv1a_64(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a_64(b"a"), 0xaf63_dc4c_8601_ec8c);
+        assert_eq!(fnv1a_64(b"foobar"), 0x8594_4171_f739_67e8);
+        assert_eq!(hash_bytes(b"foobar"), 0x8594_4171_f739_67e8);
+        // The incremental fold continues the same hash: folding
+        // in two chunks lands on the one-shot value, and an
+        // empty chunk changes nothing.
+        let split = fnv1a_64_update(fnv1a_64(b"foo"), b"bar");
+        assert_eq!(split, fnv1a_64(b"foobar"));
+        assert_eq!(fnv1a_64_update(split, b""), split);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn is_symlink_loop_matches_only_eloop() {
+        assert!(is_symlink_loop(&std::io::Error::from_raw_os_error(
+            libc::ELOOP
+        )));
+        for errno in [libc::EIO, libc::ENOENT, libc::EACCES, libc::ENOTDIR] {
+            assert!(
+                !is_symlink_loop(&std::io::Error::from_raw_os_error(errno)),
+                "errno {errno} is not a symlink loop"
+            );
+        }
+        // An error with no raw OS code is not a loop either.
+        assert!(!is_symlink_loop(&std::io::Error::other("synthetic")));
+    }
+
+    #[test]
+    fn read_guarded_bytes_non_loop_open_error_is_not_non_regular() {
+        // A path through a regular file fails the open with
+        // ENOTDIR after the metadata pre-check errors and is
+        // skipped. That is a real read error naming its cause,
+        // not the non-regular refusal a symlink loop gets:
+        // collapsing the two would report a permanent refusal
+        // for a transient-looking path mistake.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, "bytes").unwrap();
+        let path = file.join("queue.json");
+        let err = read_guarded_bytes(&path, Some(1024)).unwrap_err();
+        assert!(err.contains("cannot read file"), "{err}");
+        assert!(!err.contains("not a regular file"), "{err}");
+        // A plainly missing target is still `Ok(None)`, the
+        // absent case the guarded write compares against.
+        assert!(
+            read_guarded_bytes(&dir.path().join("missing"), Some(1024))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn read_guarded_bytes_cap_is_exact_not_exclusive() {
+        // Exactly at the cap is inside it, at every size check
+        // (metadata pre-check, opened-fd check, bytes-read
+        // check): a file the caller's load accepted at the cap
+        // must pass the guard read at the same cap. One byte
+        // over is refused with the cap named.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        std::fs::write(&path, "0123456789").unwrap();
+        let (bytes, _) = read_guarded_bytes(&path, Some(10)).unwrap().unwrap();
+        assert_eq!(bytes, b"0123456789");
+        let err = read_guarded_bytes(&path, Some(9)).unwrap_err();
+        assert!(err.contains("10 bytes, over the 9-byte cap"), "{err}");
+        // The zero cap admits exactly the empty file.
+        std::fs::write(&path, "").unwrap();
+        let (bytes, _) = read_guarded_bytes(&path, Some(0)).unwrap().unwrap();
+        assert!(bytes.is_empty());
+        std::fs::write(&path, "x").unwrap();
+        let err = read_guarded_bytes(&path, Some(0)).unwrap_err();
+        assert!(err.contains("1 bytes, over the 0-byte cap"), "{err}");
+    }
+
+    #[test]
+    fn tmp_file_collision_retries_without_clobbering() {
+        // The first tmp name is already taken: the write must
+        // retry under the next attempt name, land its contents
+        // there, and leave the colliding file untouched — it is
+        // not ours to truncate or remove.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        COLLIDE_TMP_FILE.set(Some(path.clone()));
+        let (tmp, _file) = write_private_tmp_file(&path, "landed\n").unwrap();
+        assert!(COLLIDE_TMP_FILE.take().is_none());
+        assert!(
+            tmp.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .ends_with(".1.tmp"),
+            "retry must use the next attempt name: {tmp:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&tmp).unwrap(), "landed\n");
+        let others: Vec<PathBuf> = tmp_files(dir.path())
+            .into_iter()
+            .filter(|p| p != &tmp)
+            .collect();
+        assert_eq!(others.len(), 1, "colliding tmp file must remain");
+        assert!(
+            others[0]
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .ends_with(".0.tmp"),
+            "{:?}",
+            others[0]
+        );
+        assert_eq!(std::fs::read(&others[0]).unwrap(), b"");
+    }
+
+    #[test]
+    fn tmp_file_collision_hook_ignores_other_paths() {
+        // The collision hook armed for another target must not
+        // fire here: this write takes the first attempt name
+        // and the hook stays armed for its own path.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let other = dir.path().join("other.json");
+        COLLIDE_TMP_FILE.set(Some(other.clone()));
+        let (tmp, _file) = write_private_tmp_file(&path, "landed\n").unwrap();
+        assert!(
+            tmp.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .ends_with(".0.tmp"),
+            "no collision was armed for this path: {tmp:?}"
+        );
+        assert_eq!(COLLIDE_TMP_FILE.take(), Some(other));
+        assert_eq!(tmp_files(dir.path()), vec![tmp]);
+    }
+
+    #[test]
+    fn tmp_file_open_error_other_than_collision_is_immediate() {
+        // A missing parent directory is not a name collision:
+        // retrying the other attempt names cannot fix it, and
+        // the error must name the open failure instead of the
+        // exhausted-allocation message a collision loop ends in.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("missing").join("queue.json");
+        let err = write_private_tmp_file(&path, "landed\n").unwrap_err();
+        assert!(err.contains("cannot write file"), "{err}");
+        assert!(!err.contains("cannot allocate"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_guarded_bytes_refuses_symlink_swapped_in_after_precheck() {
+        // The file is regular at the metadata pre-check and a
+        // symlink by the open: only the `O_NOFOLLOW` open flag
+        // refuses it. Without the flag the guard read would
+        // return the link target's bytes as the guarded file's.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::write(&outside, "outside\n").unwrap();
+        let path = dir.path().join("queue.json");
+        std::fs::write(&path, "inside\n").unwrap();
+        // Armed for another path, the swap must not fire.
+        SWAP_TO_SYMLINK_AFTER_PRECHECK.set(Some((dir.path().join("other"), outside.clone())));
+        let (bytes, _) = read_guarded_bytes(&path, Some(1024)).unwrap().unwrap();
+        assert_eq!(bytes, b"inside\n");
+        assert!(SWAP_TO_SYMLINK_AFTER_PRECHECK.take().is_some());
+        SWAP_TO_SYMLINK_AFTER_PRECHECK.set(Some((path.clone(), outside.clone())));
+        let err = read_guarded_bytes(&path, Some(1024)).unwrap_err();
+        assert!(err.contains("not a regular file"), "{err}");
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "outside\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_regular_file_no_follow_refuses_symlink_swapped_in_after_precheck() {
+        // Same swap on the write side: regular at the
+        // pre-check, symlink by the open. The `O_NOFOLLOW`
+        // flag is the only refusal left, and the link target
+        // must stand untouched.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::write(&outside, "original\n").unwrap();
+        let path = dir.path().join("pkg.changes");
+        std::fs::write(&path, "inside\n").unwrap();
+        SWAP_TO_SYMLINK_AFTER_PRECHECK.set(Some((dir.path().join("other"), outside.clone())));
+        write_regular_file_no_follow(&path, b"inside\n").unwrap();
+        assert!(SWAP_TO_SYMLINK_AFTER_PRECHECK.take().is_some());
+        SWAP_TO_SYMLINK_AFTER_PRECHECK.set(Some((path.clone(), outside.clone())));
+        let err = write_regular_file_no_follow(&path, b"attacker bytes\n").unwrap_err();
+        assert!(err.contains("not a regular file"), "{err}");
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "original\n");
+        assert!(
+            std::fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn guard_lock_refuses_a_symlinked_lock_file() {
+        // The guard lock file itself planted as a symlink: the
+        // `O_NOFOLLOW` open refuses it instead of locking the
+        // link target, which another writer could swap or
+        // share to break the compare-and-replace exclusion.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::write(&target, "not a lock\n").unwrap();
+        let path = dir.path().join("state");
+        std::os::unix::fs::symlink(&target, dir.path().join("state.guard.lock")).unwrap();
+        let err = guard_lock(&path).unwrap_err();
+        assert!(err.contains("cannot open guard lock"), "{err}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "not a lock\n");
+    }
+
+    #[test]
+    fn sync_parent_reports_missing_and_bare_parents() {
+        // A parent directory that does not exist cannot be
+        // fsynced: the sync reports failure instead of syncing
+        // the current directory and claiming durability. A
+        // bare file name has the current directory as its
+        // parent and syncs it.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        assert!(!sync_parent(&dir.path().join("missing").join("file")));
+        assert!(sync_parent(&dir.path().join("file")));
+        assert!(sync_parent(Path::new("file")));
+    }
+
+    #[test]
+    fn sync_parent_dir_actually_syncs() {
+        // The removal-side wrapper must reach the directory
+        // sync, not just accept the arguments: the armed
+        // failure is consumed by its sync, and an injection
+        // armed for another path is left for that path.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("file");
+        let other = dir.path().join("other");
+        FAIL_DIR_SYNC.set(Some(other.clone()));
+        sync_parent_dir(&path, "removing", "file removed", "the removal");
+        assert!(!sync_parent(&other), "injection for other must remain");
+        FAIL_DIR_SYNC.set(Some(path.clone()));
+        sync_parent_dir(&path, "removing", "file removed", "the removal");
+        assert!(
+            sync_parent(&path),
+            "sync_parent_dir must consume the armed failure"
+        );
+    }
+
+    #[test]
+    fn rename_tmp_file_reports_sync_failure_only_for_its_target() {
+        // The rename lands either way; the returned bool is the
+        // directory sync's verdict for this target. A sync
+        // failure armed for the target reports `false`, and
+        // one armed for another path neither fires here nor is
+        // consumed.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let tmp = dir.path().join("one.tmp");
+        std::fs::write(&tmp, "one\n").unwrap();
+        FAIL_RENAME_SYNC.set(Some(path.clone()));
+        assert!(!rename_tmp_file(&tmp, &path).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\n");
+        assert!(sync_parent(&path), "armed failure must be consumed");
+        let other = dir.path().join("other.json");
+        let tmp = dir.path().join("two.tmp");
+        std::fs::write(&tmp, "two\n").unwrap();
+        FAIL_RENAME_SYNC.set(Some(other.clone()));
+        assert!(rename_tmp_file(&tmp, &path).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "two\n");
+        // Still armed for its own target: renaming onto
+        // `other` consumes it and reports the sync failure.
+        let tmp = dir.path().join("three.tmp");
+        std::fs::write(&tmp, "three\n").unwrap();
+        assert!(!rename_tmp_file(&tmp, &other).unwrap());
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "three\n");
     }
 }
