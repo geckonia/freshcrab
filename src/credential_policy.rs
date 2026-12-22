@@ -18,9 +18,11 @@
 //! instance enumeration, the daemon and CLI default clients,
 //! and the worker broker's scoped client (the daemon-side
 //! execution path for worker OBS operations; workers receive
-//! no OBS credential) — through the two refusal helpers here,
-//! so no caller can present a refused form by resolving
-//! around another caller. The
+//! no OBS credential) — and again at the hygiene presentation
+//! gate (sweeps, maintained-project discovery, maintainer
+//! lookups), through the two refusal helpers here, so no
+//! caller can present a refused form by resolving around
+//! another caller. The
 //! Gitea arm is unaffected: a Gitea token is that API's
 //! credential form, and its acting identity is proven by
 //! `whoami` at use.

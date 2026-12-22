@@ -3102,7 +3102,8 @@ mod tests {
             gateway.for_instance("").unwrap().acting_login().as_deref(),
             Some("default-user")
         );
-        // A Bearer-only view names no login.
+        // A Bearer-only view names no login (fixture-only:
+        // the policy refuses the form at resolution).
         let bearer_obs = ObsClient::with_base_and_credentials(
             &http,
             "https://api.opensuse.org",

@@ -393,13 +393,16 @@ pub struct HygieneReport {
 /// Require OBS credentials on the client, judged by the same
 /// SSH-only policy as every resolution boundary
 /// ([`crate::credential_policy::obs_credential_refusal`]): only
-/// a Signature credential with a non-blank username sweeps, so
+/// a Signature credential with a non-blank username presents, so
 /// a caller that resolved around a policy boundary still
-/// cannot present a password pair or an API key here. The
-/// sweeps read authenticated endpoints (build results, request
-/// search) and an anonymous read of a hidden project would
-/// 404, which the obsolete sweep would misread as a missing
-/// target — so the check runs before any read.
+/// cannot present a password pair or an API key here. Every
+/// presenting entry in this module runs it before any read:
+/// the sweeps, maintained-project discovery, and both
+/// maintainer-scope lookup legs. The sweeps read
+/// authenticated endpoints (build results, request search)
+/// and an anonymous read of a hidden project would 404,
+/// which the obsolete sweep would misread as a missing
+/// target.
 fn require_credentials(obs: &ObsClient) -> Result<(), GeectlError> {
     match crate::credential_policy::obs_credential_refusal(obs.credentials()) {
         None => Ok(()),
@@ -822,6 +825,7 @@ fn reject_skipped_auth(skipped: &[SkippedMembership]) -> Result<(), GeectlError>
 /// skipped as AuthFailed fails the lookup with the kind
 /// preserved: a rejected credential is not a vanished project.
 fn lookup_maintained_projects(obs: &ObsClient, login: &str) -> Result<Vec<String>, GeectlError> {
+    require_credentials(obs)?;
     let client = MembershipClient::new(Some(obs), None);
     let list = client
         .list(&MembershipsByPerson {
@@ -894,11 +898,14 @@ fn skipped_maintained_package_line(skipped: &SkippedMembership) -> String {
 /// preserved. Any other
 /// failure fails the whole lookup: an unexpected response is an
 /// error, never a silently partial scope — a failed scope read
-/// must not scope the feed to nothing or to everything.
+/// must not scope the feed to nothing or to everything. A
+/// refused credential form refuses before any read, like
+/// every presenting entry here.
 pub fn lookup_maintained_packages(
     obs: &ObsClient,
     login: &str,
 ) -> Result<Vec<String>, GeectlError> {
+    require_credentials(obs)?;
     let client = MembershipClient::new(Some(obs), None);
     let list = client
         .list(&MembershipsByPerson {
@@ -1047,6 +1054,21 @@ pub fn lookup_git_maintained_packages(
         scope.failures.push(failure);
         return scope;
     };
+    // The leg presents the OBS credential (devel index, group
+    // expansion, meta reads): a refused form records one
+    // leg-level failure and presents nothing, like every
+    // presenting entry here.
+    if let Err(error) = require_credentials(obs) {
+        record_git_scope_failure(
+            &mut scope,
+            GitScopeFailure {
+                project: "git maintainership".to_string(),
+                packages: Vec::new(),
+                error: error.to_string(),
+            },
+        );
+        return scope;
+    }
     // The devel mapping: package -> devel project, from the
     // memoized index (one fetch per pass). A failed index read
     // fails the whole leg: no project can be enumerated, so no
@@ -1941,8 +1963,12 @@ pub fn resolve_hygiene_projects(
 /// OBS for the authenticated user: the login comes from the OBS
 /// client's credentials, never from the environment, so the
 /// resolution stays hermetic — the daemon and the CLI commands pass
-/// the client they already built. A lookup failure resolves to the
-/// static [`MAINTAINED_PROJECTS_LOOKUP_FAILED`]: the lookup's own
+/// the client they already built. Discovery presents the
+/// credential, so a refused form refuses here before any read,
+/// with the policy named; explicit `--project` values present
+/// nothing and resolve as given (the sweep itself refuses a
+/// refused form). A lookup failure resolves to the static
+/// [`MAINTAINED_PROJECTS_LOOKUP_FAILED`]: the lookup's own
 /// error can name the login (the OBS search URL carries it) and the
 /// error is logged, so it never surfaces.
 pub fn resolve_hygiene_projects_for_obs(
@@ -1950,6 +1976,9 @@ pub fn resolve_hygiene_projects_for_obs(
     cli_projects: &[String],
     obs: &ObsClient,
 ) -> Result<Vec<String>, String> {
+    if cli_projects.is_empty() {
+        require_credentials(obs).map_err(|e| e.to_string())?;
+    }
     resolve_hygiene_projects(
         config,
         cli_projects,
@@ -2726,10 +2755,8 @@ mod tests {
         };
         // No login: an error, not a guessed project. Hermetic: the
         // login is passed explicitly, so the ambient environment
-        // cannot change it. The diagnostic distinguishes
-        // authentication from discovery: a bearer token alone
-        // authenticates but provides no username; explicit
-        // --project bypasses discovery (below).
+        // cannot change it. Explicit --project bypasses
+        // discovery (below).
         let err = resolve_hygiene_projects(&cfg, &[], None, &never_called).unwrap_err();
         assert_eq!(err, MISSING_LOGIN_FOR_MAINTAINED_PROJECT_DISCOVERY);
         assert!(err.contains("SSH-only"), "{err}");
@@ -2745,8 +2772,10 @@ mod tests {
         let cfg = load_config_text("home_project: home:bob\n").unwrap();
         let err = resolve_hygiene_projects(&cfg, &[], None, &never_called).unwrap_err();
         assert_eq!(err, MISSING_LOGIN_FOR_MAINTAINED_PROJECT_DISCOVERY);
-        // A bearer-only client is authenticated yet has no login
-        // to discover with; explicit --project bypasses discovery.
+        // A bearer-only client is refused at discovery: the
+        // form never presents. Explicit --project values
+        // present nothing and resolve as given; the sweep
+        // itself refuses the refused form.
         let http = crate::http::FakeHttpClient::new();
         let bearer = ObsClient::with_base_and_credentials(
             &http,
@@ -2757,7 +2786,11 @@ mod tests {
         )
         .unwrap();
         let err = resolve_hygiene_projects_for_obs(&cfg, &[], &bearer).unwrap_err();
-        assert_eq!(err, MISSING_LOGIN_FOR_MAINTAINED_PROJECT_DISCOVERY);
+        assert!(
+            err.contains("project hygiene needs OBS credentials"),
+            "{err}"
+        );
+        assert!(err.contains("SSH"), "{err}");
         assert_eq!(
             resolve_hygiene_projects_for_obs(&cfg, &["home:bob".to_string()], &bearer).unwrap(),
             vec!["home:bob".to_string()]
@@ -4351,6 +4384,92 @@ mod tests {
                 Err(err) => err,
             };
             assert_eq!(err.kind(), ErrorKind::MissingCredentials);
+        }
+    }
+
+    #[test]
+    fn hygiene_discovery_and_maintainer_lookups_refuse_refused_forms() {
+        // Defense in depth at the presentation seam: a client
+        // built around a policy boundary (Basic, Bearer, blank
+        // Signature) must not present the refused credential
+        // through maintained-project discovery or either
+        // maintainer-scope lookup leg.
+        let config = crate::config::Config::default();
+        for credentials in [
+            Credentials::Basic {
+                username: "bob".to_string(),
+                password: "secret".to_string(),
+            },
+            Credentials::Bearer {
+                token: "secret".to_string(),
+            },
+            Credentials::Signature {
+                username: "  ".to_string(),
+                key: geectl::auth::SignatureKey::File("id_ed25519".into()),
+            },
+        ] {
+            let http = crate::http::FakeHttpClient::new()
+                .with(
+                    "https://api.opensuse.org/group",
+                    "<directory></directory>",
+                )
+                .with(
+                    "https://api.opensuse.org/search/project?match=person%2F%40userid%3D%27bob%27&limit=1000&offset=0",
+                    "<collection matches=\"1\"><project name=\"home:bob\"><title>home:bob</title></project></collection>",
+                )
+                .with(
+                    "https://api.opensuse.org/source/home:bob/_meta",
+                    "<project name=\"home:bob\"><person userid=\"bob\" role=\"maintainer\"/></project>",
+                );
+            let obs = ObsClient::with_base_and_credentials(
+                &http,
+                "https://api.opensuse.org",
+                credentials.clone(),
+            )
+            .unwrap();
+            let err = resolve_hygiene_projects_for_obs(&config, &[], &obs).unwrap_err();
+            assert!(
+                err.contains("project hygiene needs OBS credentials"),
+                "{err}"
+            );
+            assert!(err.contains("SSH"), "{err}");
+            assert!(!err.contains("secret"), "{err}");
+            let err = lookup_maintained_packages(&obs, "bob").unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ConfigError, "{err}");
+            let gitea = geectl::gitea::GiteaClient::with_base(
+                &http,
+                "https://src.opensuse.org",
+                Credentials::Bearer {
+                    token: "secret".to_string(),
+                },
+            )
+            .unwrap();
+            let scope = lookup_git_maintained_packages(
+                &obs,
+                Some(&gitea),
+                None,
+                &["foo".to_string()],
+                "bob",
+            );
+            assert!(scope.packages.is_empty(), "{scope:?}");
+            assert_eq!(scope.failures.len(), 1, "{scope:?}");
+            assert!(
+                scope.failures[0]
+                    .error
+                    .contains("project hygiene needs OBS credentials"),
+                "{scope:?}"
+            );
+            assert!(http.gets().is_empty(), "presented: {:?}", http.gets());
+            assert!(
+                http.authed_gets().is_empty(),
+                "presented: {:?}",
+                http.authed_gets()
+            );
+            assert!(
+                http.bearer_gets().is_empty(),
+                "presented: {:?}",
+                http.bearer_gets()
+            );
         }
     }
 

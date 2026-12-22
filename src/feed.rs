@@ -238,8 +238,15 @@ pub fn resolve_maintainer_scope(
     }
     let maintained = crate::hygiene::lookup_maintained_packages(obs, login).map_err(|e| {
         // Static text keeps the login out of the log; the
-        // auth kind rides as the marker phrase.
-        if e.kind() == geectl::error::ErrorKind::AuthFailed {
+        // auth kind rides as the marker phrase. The SSH-only
+        // policy refusal is static form text naming no login,
+        // so it passes through instead of reading as a lookup
+        // failure.
+        if e.to_string()
+            .starts_with("project hygiene needs OBS credentials")
+        {
+            e.to_string()
+        } else if e.kind() == geectl::error::ErrorKind::AuthFailed {
             format!(
                 "maintainer scope lookup failed: {}",
                 crate::error::AUTH_REJECTED_MARKER

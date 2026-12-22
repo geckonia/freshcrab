@@ -25,7 +25,8 @@
 //!   project and package pinned to a revision carrying the
 //!   current source tree, same target project and package,
 //!   cleanup on accept with no other accept option, the filing's
-//!   description, and the acting login as creator when known —
+//!   description, and the acting login as creator (no proven
+//!   acting login, no adoption) —
 //!   is adopted as filed instead of duplicate-escalating: the
 //!   filing landed outside the
 //!   submitter (or raced it), and adopting records the sr_id the
@@ -1810,10 +1811,36 @@ fn reconcile_residue_intent(
     }
 }
 
+/// The proven acting login an exact-adoption lookup judges
+/// the creator leg against, or the refusal every such lookup
+/// defers on: with no proven acting identity the creator leg
+/// cannot prove an open request is ours, so nothing is
+/// adopted and the caller defers instead of adopting blind.
+/// One helper for the direct, maintenance, and forward exact
+/// lookups (and the stranded leg's identical refusal), so no
+/// sibling abstains loginless.
+fn require_acting_login(gateway: &dyn ObsGateway, what: &str) -> Result<String, GeectlError> {
+    gateway
+        .acting_login()
+        .map(|login| login.trim().to_string())
+        .filter(|login| !login.is_empty())
+        .ok_or_else(|| {
+            GeectlError::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "cannot judge {what}: no acting OBS identity is proven \
+                     (configure GEECTL_OBS_USERNAME with GEECTL_OBS_SSH_KEY, or the \
+                     alias forms)"
+                ),
+            )
+        })
+}
+
 /// The open maintenance incident that is exactly this filing,
 /// if one stands: searched by source package, judged on every
-/// identity leg the incident payload sets — creator (when the
-/// acting login is known), description, no title/priority/
+/// identity leg the incident payload sets — creator (the
+/// acting login; no proven login refuses the lookup),
+/// description, no title/priority/
 /// accept-at, open and not superseded, and maintenance-incident
 /// actions covering exactly the filing's source packages from
 /// the filing's source project to the maintenance project,
@@ -1825,6 +1852,7 @@ fn exact_open_maintenance_incident(
     gateway: &dyn ObsGateway,
     filing: &PendingFiling,
 ) -> Result<ExactOpenSr, GeectlError> {
+    let acting_login = require_acting_login(gateway, "an exact open maintenance incident")?;
     let search = RequestSearch::new()
         .source_packages(filing.source_packages.clone())
         .states(vec![RequestState::New, RequestState::Review])
@@ -1836,18 +1864,13 @@ fn exact_open_maintenance_incident(
             "too many open maintenance incidents to judge an exact match".to_string(),
         ));
     }
-    let acting_login = gateway.acting_login();
-    let acting_login = acting_login
-        .as_deref()
-        .map(str::trim)
-        .filter(|login| !login.is_empty());
     let mut exact: Vec<String> = Vec::new();
     for request in &found {
         if request.title.is_some()
             || request.priority.is_some()
             || request.accept_at.is_some()
             || request.description != filing.description
-            || acting_login.is_some_and(|login| request.creator != login)
+            || request.creator != acting_login
             || !matches!(request.state.name, RequestState::New | RequestState::Review)
             || request.state.superseded_by.is_some()
             || request.actions.is_empty()
@@ -2196,6 +2219,7 @@ fn exact_open_submit_request(
     filing: &PendingFiling,
     package: &str,
 ) -> Result<ExactOpenSr, GeectlError> {
+    let acting_login = require_acting_login(gateway, "an exact open submit request")?;
     let ids = gateway.open_requests_for_package(&filing.source_project, package)?;
     if ids.len() > 50 {
         // Too many open requests to judge: undecidable, like the
@@ -2209,22 +2233,6 @@ fn exact_open_submit_request(
             ),
         ));
     }
-    let acting_login = gateway.acting_login();
-    let Some(acting_login) = acting_login
-        .as_deref()
-        .map(str::trim)
-        .filter(|login| !login.is_empty())
-    else {
-        // No proven acting identity: the creator leg cannot
-        // prove an open request is ours, so nothing is adopted
-        // and the caller defers instead of adopting blind.
-        return Err(GeectlError::new(
-            ErrorKind::InvalidInput,
-            "cannot judge an exact open submit request: no acting OBS identity is \
-             proven (configure GEECTL_OBS_USERNAME with GEECTL_OBS_SSH_KEY, or the \
-             alias forms)",
-        ));
-    };
     let mut exact: Vec<String> = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     for id in &ids {
@@ -2232,7 +2240,7 @@ fn exact_open_submit_request(
             continue;
         }
         let request = gateway.show_request(id)?;
-        let Some(source_rev) = exact_submit_source_rev(&request, filing, package, acting_login)
+        let Some(source_rev) = exact_submit_source_rev(&request, filing, package, &acting_login)
         else {
             continue;
         };
@@ -3509,16 +3517,7 @@ fn stranded_or_landed(
     let Some(instance) = instance else {
         return Ok(None);
     };
-    let Some(acting_login) = gateway
-        .acting_login()
-        .filter(|login| !login.trim().is_empty())
-    else {
-        return Err(GeectlError::new(
-            ErrorKind::InvalidInput,
-            "cannot judge the stranded-forward leg: no acting OBS identity is proven \
-             (configure GEECTL_OBS_USERNAME with GEECTL_OBS_SSH_KEY, or the alias forms)",
-        ));
-    };
+    let acting_login = require_acting_login(gateway, "the stranded-forward leg")?;
     let now = now_unix();
     let candidates = forward_candidates(queue, instance, now);
     if candidates.is_empty() {
@@ -5516,8 +5515,9 @@ fn record_reconciled_forward(
 /// forward payload — source the devel project itself (never a
 /// branch of it) and package, target Factory under the judged
 /// Factory name, no cleanup or other accept option the payload
-/// never sets — created by the acting login (when known),
-/// carrying the filing's description, no title/priority/
+/// never sets — created by the acting login (no proven login
+/// refuses the lookup), carrying the filing's description,
+/// no title/priority/
 /// accept-at metadata, not superseded. The general
 /// `is_forward_to_factory` verdict detection stays loose (a
 /// hand-filed branch forward still reads as a forward); exact
@@ -5529,7 +5529,9 @@ fn record_reconciled_forward(
 /// escalates naming them all.
 /// Whether `request` is exactly the forward filing the payload
 /// generates: every `Request` and `RequestAction::Submit` field
-/// judged or named — creator (when known), description, no
+/// judged or named — creator (the acting login; the caller
+/// refuses the lookup outright with no proven acting
+/// identity, so this leg never abstains), description, no
 /// title/priority/accept-at, state in `states` and not
 /// superseded (who/when/approver/comment and reviews/history
 /// are post-filing evolution, the id is the adopted output),
@@ -5545,7 +5547,7 @@ fn exact_forward_request(
     devel_package: &str,
     factory_package: &str,
     description: &str,
-    acting_login: Option<&str>,
+    acting_login: &str,
     states: &[RequestState],
 ) -> bool {
     let Request {
@@ -5569,9 +5571,7 @@ fn exact_forward_request(
     {
         return false;
     }
-    if let Some(acting_login) = acting_login
-        && creator != acting_login
-    {
+    if creator != acting_login {
         return false;
     }
     let [action] = actions.as_slice() else {
@@ -5608,23 +5608,17 @@ fn exact_forward(
     description: &str,
     states: &[RequestState],
 ) -> Result<ExactOpenSr, GeectlError> {
-    let acting_login = gateway.acting_login();
-    let acting_login = acting_login
-        .as_deref()
-        .map(str::trim)
-        .filter(|login| !login.is_empty());
+    let acting_login = require_acting_login(gateway, "an exact forward")?;
     // The search narrows on exact legs only (source package,
-    // Factory target, creator when known) so a long forward
-    // history cannot truncate the exact forward out of the
-    // page; the client filter below re-judges every leg.
-    let mut search = RequestSearch::new()
+    // Factory target, creator) so a long forward history
+    // cannot truncate the exact forward out of the page; the
+    // client filter below re-judges every leg.
+    let search = RequestSearch::new()
         .source_packages(vec![candidate.package.clone()])
         .target_projects(vec![FACTORY_PROJECT.to_string()])
+        .creators(vec![acting_login.clone()])
         .states(states.to_vec())
         .limit(100);
-    if let Some(login) = acting_login {
-        search = search.creators(vec![login.to_string()]);
-    }
     let found = gateway.search_requests(&search)?;
     if found.len() >= 100 {
         return Err(GeectlError::new(
@@ -5643,7 +5637,7 @@ fn exact_forward(
             &candidate.package,
             factory_package,
             description,
-            acting_login,
+            &acting_login,
             states,
         ) {
             continue;
@@ -15526,6 +15520,66 @@ mod tests {
         assert_eq!(report.direct_filed, 1, "{:?}", report.outcomes);
         assert_eq!(report.outcomes[0].sr_id.as_deref(), Some("1407900"));
         assert!(queue.find("foo").expect("entry").action_intent.is_none());
+    }
+
+    #[test]
+    fn exact_maintenance_incident_without_acting_login_is_not_adopted() {
+        // Identity fail-closed, the maintenance sibling of the
+        // direct-submit leg: with no acting login the creator
+        // leg cannot prove the exact incident is ours, so a
+        // foreign creator's incident is never adopted.
+        for login in [None, Some("  ".to_string())] {
+            let mut gateway = FakeObsGateway::new();
+            gateway.acting_login = login;
+            gateway.search_requests = Ok(vec![parse_request(
+                r#"<request id="1407900" creator="mallory">
+  <action type="maintenance_incident">
+    <source project="home:scarabeus_iv:branches:OBS_Maintained:foo" package="foo.openSUSE_Leap_15.6_Update" />
+    <target project="openSUSE:Maintenance" package="foo" />
+    <options><sourceupdate>cleanup</sourceupdate></options>
+  </action>
+  <state name="new" who="mallory" when="2026-12-02T00:00:00" />
+  <description>Update foo to 2.0</description>
+</request>"#,
+            )
+            .expect("parse exact incident")]);
+            let filing = maintenance_obs_filing("tree".to_string());
+            let err = match exact_open_maintenance_incident(&gateway, &filing) {
+                Ok(_) => panic!("loginless exact incident must not adopt"),
+                Err(err) => err,
+            };
+            assert!(err.to_string().contains("no acting OBS identity"), "{err}");
+        }
+    }
+
+    #[test]
+    fn exact_forward_without_acting_login_is_not_adopted() {
+        // Identity fail-closed, the forward sibling: with no
+        // acting login a foreign creator's exact forward is
+        // never adopted, and the lookup refuses before
+        // searching.
+        for login in [None, Some("  ".to_string())] {
+            let mut gateway = forward_filing_gateway();
+            gateway.acting_login = login;
+            gateway.search_requests = Ok(vec![forward_request_xml(
+                "1005",
+                "new",
+                "mallory",
+                "Forwarded request #1001 from alice\n\nUpdate foo to 2.0",
+            )]);
+            let candidate = refusal_candidate();
+            let err = match exact_forward(
+                &gateway,
+                &candidate,
+                "foo",
+                "Forwarded request #1001 from alice\n\nUpdate foo to 2.0",
+                &[RequestState::New, RequestState::Review],
+            ) {
+                Ok(_) => panic!("loginless exact forward must not adopt"),
+                Err(err) => err,
+            };
+            assert!(err.to_string().contains("no acting OBS identity"), "{err}");
+        }
     }
 
     #[test]

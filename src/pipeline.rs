@@ -6861,8 +6861,10 @@ impl<'a> MaintenanceIndex<'a> {
 /// Attribution: when the acting login is resolved, the decline
 /// is ours only when the request creator is the acting user —
 /// a foreign decline records nothing. When no login resolves
-/// (OBS bearer yields none in `review_queue::acting_login`),
-/// the creator check cannot run — but the queue's own filing
+/// (none in `review_queue::acting_login`: a refused credential
+/// form never reaches here, so this is an unresolved identity,
+/// not a loginless-but-authenticated state), the creator
+/// check cannot run, but the queue's own filing
 /// evidence is the attribution instead: `record_declined_filing`
 /// matches (instance, request id, filed package) recorded when
 /// we filed, so a tracked filing's decline is recorded without
@@ -10367,8 +10369,8 @@ mod delta_watch_tests {
     }
 
     /// A declined tracked SR with no resolved acting login (#766,
-    /// plusky CR 2026-12-17T09:17:55Z): OBS bearer yields no login
-    /// in `review_queue::acting_login`, so the creator check cannot
+    /// plusky CR 2026-12-17T09:17:55Z): no login in
+    /// `review_queue::acting_login`, so the creator check cannot
     /// run — but the queue's own filing evidence attributes the
     /// decline, and it is recorded on the first poll. A later poll
     /// with the identity recovered reads nothing more and records

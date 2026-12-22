@@ -2766,11 +2766,13 @@ fn resolution_error_message(e: &str) -> String {
     } else if e.starts_with("invalid --project") {
         "invalid --project: expected a valid OBS project name".to_string()
     } else if e == freshcrab::hygiene::MISSING_LOGIN_FOR_MAINTAINED_PROJECT_DISCOVERY {
-        // The static diagnostic distinguishes authentication
-        // from discovery (a bearer token alone provides no
-        // username); the CLI adds the explicit --project
-        // alternative the daemon path cannot offer.
+        // The CLI adds the explicit --project alternative the
+        // daemon path cannot offer.
         format!("{e}, or pass explicit --project")
+    } else if e.starts_with("project hygiene needs OBS credentials") {
+        // The SSH-only policy refusal: static form text naming
+        // no login or secret, safe to print as given.
+        e.to_string()
     } else if e.starts_with(freshcrab::hygiene::MAINTAINED_PROJECTS_LOOKUP_FAILED) {
         "cannot list maintained projects: the OBS membership lookup failed; nothing was swept"
             .to_string()
