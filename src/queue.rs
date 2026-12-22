@@ -29,8 +29,8 @@ use crate::cli::HEARTBEAT_STEPS;
 use crate::config::{AgentBackend, PreparedWatchScope, Priority};
 use crate::discovery::{LegOutcome, UnknownItem};
 use crate::dry_run::DryRun;
-use crate::gates::record_gate_run;
 pub use crate::gates::{CheckOutcome, GateCheck, GateRecord, GateRun, GateVerdict};
+use crate::gates::{is_changes_file, record_gate_run};
 use crate::ident::{forge_of_backend, identity_reference, package_of_target};
 use crate::notify::{EscalationMarker, Notifier, NotifyEvent, strip_newlines};
 use crate::provenance::EvidenceProvenance;
@@ -3093,13 +3093,14 @@ impl QueueEntry {
 
 /// True when two file maps differ only in `*.changes` (gate.sh
 /// `changelog_only`): the same key set, and every non-`.changes`
-/// entry equal — a changelog builds nothing.
+/// entry equal — a changelog builds nothing. The suffix test
+/// is the shared case-insensitive predicate.
 fn changelog_only(old: &BTreeMap<String, String>, new: &BTreeMap<String, String>) -> bool {
     old.len() == new.len()
         && old.keys().eq(new.keys())
         && old
             .iter()
-            .all(|(name, md5)| name.ends_with(".changes") || new.get(name) == Some(md5))
+            .all(|(name, md5)| is_changes_file(name) || new.get(name) == Some(md5))
 }
 
 pub(crate) fn now_iso() -> String {
@@ -12910,6 +12911,22 @@ mod tests {
     use crate::review_queue::ReviewQueue;
     use crate::worker::OcrVerdictKind;
     use std::sync::Arc;
+
+    #[test]
+    fn changelog_only_case_variant_changes() {
+        // The shared case-insensitive predicate: a tree move
+        // touching only `foo.CHANGES` is changelog-only, a
+        // `Bar.SPEC` move is not.
+        let old = BTreeMap::from([
+            ("foo.CHANGES".to_string(), "a".repeat(32)),
+            ("Bar.SPEC".to_string(), "b".repeat(32)),
+        ]);
+        let mut new = old.clone();
+        new.insert("foo.CHANGES".to_string(), "c".repeat(32));
+        assert!(changelog_only(&old, &new));
+        new.insert("Bar.SPEC".to_string(), "d".repeat(32));
+        assert!(!changelog_only(&old, &new));
+    }
 
     fn live() -> DryRun {
         DryRun::new(false)

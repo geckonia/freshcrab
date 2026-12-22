@@ -105,7 +105,7 @@ use geectl::changelog::validate::{ExpectedRefs, Rule};
 use geectl::changelog::{PackageSnapshot, ValidateOptions};
 use geectl::validators::{
     ChangelogInputs, ChangelogValidator, CopyrightHolderValidator, EffectivePackage, Severity,
-    SourceFilesValidator, SourceValidator, ValidationCtx, VersionDowngradeValidator,
+    SourceFilesValidator, SourceValidator, TargetKind, ValidationCtx, VersionDowngradeValidator,
     target_kind_for,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -794,6 +794,13 @@ fn local_spec_version(local: &PackageSnapshot, spec_name: &str) -> Option<String
     local
         .files
         .get(spec_name)
+        .or_else(|| {
+            local
+                .files
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(spec_name))
+                .map(|(_, text)| text)
+        })
         .and_then(|text| parse_spec_version(text))
 }
 
@@ -812,7 +819,13 @@ pub struct DaemonGateEvidence<'a> {
     /// listing, or `None` when it could not be read or the branch
     /// moved between reads: every snapshot leg then reads Unknown.
     pub local: Option<&'a PackageSnapshot>,
-    /// The filing target's snapshot, when the target carries one.
+    /// The filing target's snapshot: every spec/changes byte
+    /// the target read returned, retained even when the target
+    /// carries no stem `.changes` (its spec bytes are the
+    /// downgrade/copyright base). `None` only when no target
+    /// byte was read — the comparisons never ran, so the
+    /// source leg reads Unknown, never a proven Pass over
+    /// them.
     pub target: Option<&'a PackageSnapshot>,
     /// The filing target's project, for the version-downgrade
     /// rule's target kind: the changelog target's project, or
@@ -842,11 +855,33 @@ fn generated_plain_name(name: &str) -> Option<&str> {
     (!file.is_empty()).then_some(file)
 }
 
-/// Whether a name is a spec/changes text file, matched
-/// case-insensitively like the validator reads.
-fn is_text_file(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower.ends_with(".spec") || lower.ends_with(".changes")
+/// Whether `name` ends with `suffix`, ASCII case-insensitively,
+/// without allocating or slicing on a char boundary.
+fn has_suffix_ignore_case(name: &str, suffix: &str) -> bool {
+    let (name, suffix) = (name.as_bytes(), suffix.as_bytes());
+    name.len() >= suffix.len() && name[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+}
+
+/// Whether a name is a spec file. The one predicate every
+/// consumer uses — snapshot reads, the gate legs, the cleaner,
+/// the diff classifier — matched case-insensitively like
+/// geectl's validators read, so a spec the daemon read
+/// (`Bar.SPEC`) is judged by every leg and a package whose
+/// only spec is case-variant (`Foo.SPEC`) judges instead of
+/// reading Unknown for its spelling.
+pub(crate) fn is_spec_file(name: &str) -> bool {
+    has_suffix_ignore_case(name, ".spec")
+}
+
+/// Whether a name is a `.changes` file, matched
+/// case-insensitively like [`is_spec_file`].
+pub(crate) fn is_changes_file(name: &str) -> bool {
+    has_suffix_ignore_case(name, ".changes")
+}
+
+/// Whether a name is a spec/changes text file.
+pub(crate) fn is_text_file(name: &str) -> bool {
+    is_spec_file(name) || is_changes_file(name)
 }
 
 /// The spec/changes files in the listing whose bytes the
@@ -919,14 +954,17 @@ fn listing_package(
 /// leg and the source-URL download comparison does not run here:
 /// the daemon holds no downloader or committed-bytes input for it,
 /// so that rule stays unjudged rather than attested. A missing
-/// snapshot is Unknown, never Pass.
+/// snapshot is Unknown, never Pass; so is a comparison that
+/// never ran — no target kind, no base snapshot read, or a
+/// downgrade skip the validator reports (the Tumbleweed
+/// contract skip aside).
 fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
     let Some(local) = evidence.local else {
         return CheckOutcome::Unknown {
             reason: "no verified branch snapshot to validate".to_string(),
         };
     };
-    if !local.files.keys().any(|name| name.ends_with(".spec")) {
+    if !local.files.keys().any(|name| is_spec_file(name)) {
         return CheckOutcome::Unknown {
             reason: "branch snapshot carries no spec to validate".to_string(),
         };
@@ -940,17 +978,13 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
             ),
         };
     }
-    if evidence.target_project.is_none() {
-        return CheckOutcome::Unknown {
-            reason: "no filing target kind names the version-downgrade rule".to_string(),
-        };
-    }
     let new_files = listing_package(evidence.listing, local);
     let base_files = evidence
         .target
         .map(|target| EffectivePackage::new(snapshot_pairs(target)));
+    let target_kind = evidence.target_project.map(target_kind_for);
     let ctx = ValidationCtx {
-        target_kind: evidence.target_project.map(target_kind_for),
+        target_kind,
         ..ValidationCtx::default()
     };
     let findings: Vec<_> = [
@@ -965,16 +999,46 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
         .iter()
         .filter(|finding| finding.severity == Severity::Error)
         .collect();
-    if errors.is_empty() {
-        return CheckOutcome::Pass;
+    if !errors.is_empty() {
+        // A proven red on the bytes read stays Fail whatever
+        // comparison could not run beside it.
+        let pairs: Vec<(String, String)> = errors
+            .iter()
+            .map(|finding| (finding.rule.to_string(), finding.message.clone()))
+            .collect();
+        return CheckOutcome::Fail {
+            reason: fail_reason(&pairs, &[]),
+        };
     }
-    let pairs: Vec<(String, String)> = errors
-        .iter()
-        .map(|finding| (finding.rule.to_string(), finding.message.clone()))
-        .collect();
-    CheckOutcome::Fail {
-        reason: fail_reason(&pairs, &[]),
+    // No error finding is a proven Pass only when every
+    // comparison actually ran. The copyright and downgrade
+    // validators skip quietly with no base, and the downgrade
+    // validator reports its skips: an unjudged comparison
+    // reads Unknown, never Pass — on every arm.
+    if target_kind.is_none() {
+        return CheckOutcome::Unknown {
+            reason: "no filing target kind names the version-downgrade rule".to_string(),
+        };
     }
+    if evidence.target.is_none() {
+        return CheckOutcome::Unknown {
+            reason: "no base snapshot was read, so the version-downgrade and copyright comparisons did not run".to_string(),
+        };
+    }
+    if target_kind == Some(TargetKind::Release) {
+        // The Tumbleweed skip is geectl's contract (downgrades
+        // allowed there; the Factory arm's changelog target is
+        // the devel project, a Release kind, and judges). Any
+        // other downgrade skip — base without a spec, no
+        // shared spec — is an unjudged comparison.
+        let skipped = VersionDowngradeValidator.skipped(&new_files, base_files.as_ref(), ctx);
+        if !skipped.is_empty() {
+            return CheckOutcome::Unknown {
+                reason: skipped.join("; "),
+            };
+        }
+    }
+    CheckOutcome::Pass
 }
 
 /// The `download_files` outcome from the exact listing, judged
@@ -1008,7 +1072,7 @@ fn download_files_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
             ),
         };
     }
-    if !local.files.keys().any(|name| name.ends_with(".spec")) {
+    if !local.files.keys().any(|name| is_spec_file(name)) {
         return CheckOutcome::Unknown {
             reason: "branch snapshot carries no spec to judge download output".to_string(),
         };
@@ -1172,7 +1236,7 @@ fn run_spec_cleaner(program: &std::path::Path, spec_name: &str, spec_text: &str)
     let Some(file_name) = std::path::Path::new(spec_name)
         .file_name()
         .and_then(|name| name.to_str())
-        .filter(|name| name.ends_with(".spec"))
+        .filter(|name| is_spec_file(name))
     else {
         return CheckOutcome::Unknown {
             reason: format!("spec name {spec_name:?} names no spec file"),
@@ -1264,7 +1328,7 @@ pub fn spec_cleaner_outcome(
     let mut specs = local
         .files
         .iter()
-        .filter(|(name, _)| name.ends_with(".spec"))
+        .filter(|(name, _)| is_spec_file(name))
         .peekable();
     if specs.peek().is_none() {
         return CheckOutcome::Unknown {
@@ -1666,7 +1730,11 @@ mod tests {
         DaemonGateEvidence {
             listing,
             local,
-            target: None,
+            // The base snapshot is the local snapshot itself:
+            // same version, same holders, so the downgrade and
+            // copyright comparisons run and pass. Tests that
+            // judge another base override `target`.
+            target: local,
             target_project: Some("openSUSE:Factory"),
             changelog: CheckOutcome::Pass,
             build,
@@ -2090,6 +2158,140 @@ mod tests {
             spec_cleaner_outcome(&BarRewriter, Some(&local)),
             CheckOutcome::Fail { .. }
         ));
+    }
+
+    #[test]
+    fn spec_cleaner_outcome_judges_case_variant_second_spec() {
+        // The snapshot reads `Bar.SPEC` (the listing predicate is
+        // case-insensitive, like the validators), so the cleaner
+        // family must judge it too: a runner that would rewrite
+        // it fails the family, never a proven Pass over a spec
+        // the daemon read but never cleaned.
+        struct BarRewriter;
+        impl SpecCleanerRunner for BarRewriter {
+            fn check(&self, spec_name: &str, _spec_text: &str) -> CheckOutcome {
+                if spec_name == "Bar.SPEC" {
+                    CheckOutcome::Fail {
+                        reason: "would rewrite Bar.SPEC".to_string(),
+                    }
+                } else {
+                    CheckOutcome::Pass
+                }
+            }
+        }
+        let (_listing, mut local) = clean_listing_and_snapshot();
+        local
+            .files
+            .insert("Bar.SPEC".to_string(), "Name: bar\n".to_string());
+        assert!(matches!(
+            spec_cleaner_outcome(&BarRewriter, Some(&local)),
+            CheckOutcome::Fail { .. }
+        ));
+    }
+
+    #[test]
+    fn daemon_gate_case_variant_only_spec_judges() {
+        // Mirror shape: the only spec is `Foo.SPEC`. Every leg
+        // that asks "is there a spec" answers with the same
+        // case-insensitive predicate the snapshot read used, so
+        // the package judges instead of reading Unknown forever.
+        let spec = "Name:           foo\nVersion:        2.0\nRelease:        0\nSummary:        Foo\nLicense:        MIT\nSource0:        foo-2.0.tar.gz\n\n%description\nFoo.\n";
+        let listing = BTreeMap::from([
+            ("Foo.SPEC".to_string(), "a".repeat(32)),
+            ("foo.changes".to_string(), "b".repeat(32)),
+            ("foo-2.0.tar.gz".to_string(), "c".repeat(32)),
+        ]);
+        let local = PackageSnapshot {
+            files: BTreeMap::from([
+                ("Foo.SPEC".to_string(), spec.to_string()),
+                ("foo.changes".to_string(), "entry".to_string()),
+            ]),
+        };
+        let mut evidence = daemon_evidence(
+            &listing,
+            Some(&local),
+            CheckOutcome::Pass,
+            CheckOutcome::Pass,
+        );
+        evidence.target = Some(&local);
+        evidence.target_project = Some("devel:languages:python");
+        let run = evaluate_gate(daemon_gate_outcomes(evidence, true, true));
+        assert_eq!(run.verdict, GateVerdict::Green, "{run:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spec_cleaner_exec_accepts_case_variant_spec_name() {
+        // The exec staging guard uses the same predicate: a
+        // case-variant name stages and judges instead of
+        // reading Unknown for its spelling alone.
+        let (_dir, program) = scripted_spec_cleaner("exit 0");
+        let outcome = run_spec_cleaner(&program, "Bar.SPEC", "Name: bar\n");
+        assert_eq!(outcome, CheckOutcome::Pass);
+    }
+
+    #[test]
+    fn source_validator_without_base_snapshot_is_unknown_never_pass() {
+        // A kind named but no base snapshot read: the downgrade
+        // and copyright comparisons never ran, so the leg reads
+        // Unknown on every arm — Leap, devel, and Factory kind
+        // alike. A base carrying only the spec (no `.changes`)
+        // still judges the downgrade from the read spec bytes;
+        // a base with no spec leaves it unjudged (Unknown).
+        let (listing, local) = clean_listing_and_snapshot();
+        for project in [
+            "openSUSE:Leap:16.0",
+            "devel:languages:python",
+            "openSUSE:Factory",
+        ] {
+            let mut evidence = daemon_evidence(
+                &listing,
+                Some(&local),
+                CheckOutcome::Pass,
+                CheckOutcome::Pass,
+            );
+            evidence.target = None;
+            evidence.target_project = Some(project);
+            assert!(
+                matches!(
+                    source_validator_outcome(&evidence),
+                    CheckOutcome::Unknown { .. }
+                ),
+                "{project} with no base snapshot: Unknown, never proven Pass"
+            );
+        }
+        let spec_only_base = PackageSnapshot {
+            files: BTreeMap::from([(
+                "foo.spec".to_string(),
+                "Name:           foo\nVersion:        3.0\nRelease:        0\nSummary:        Foo\nLicense:        MIT\nSource0:        foo-3.0.tar.gz\n\n%description\nFoo.\n".to_string(),
+            )]),
+        };
+        let mut evidence = daemon_evidence(
+            &listing,
+            Some(&local),
+            CheckOutcome::Pass,
+            CheckOutcome::Pass,
+        );
+        evidence.target = Some(&spec_only_base);
+        evidence.target_project = Some("openSUSE:Leap:16.0");
+        assert!(
+            matches!(
+                source_validator_outcome(&evidence),
+                CheckOutcome::Fail { .. }
+            ),
+            "spec-only base at 3.0 judges the downgrade from its spec bytes"
+        );
+        let changes_only_base = PackageSnapshot {
+            files: BTreeMap::from([("foo.changes".to_string(), "entry".to_string())]),
+        };
+        evidence.target = Some(&changes_only_base);
+        assert!(
+            matches!(
+                source_validator_outcome(&evidence),
+                CheckOutcome::Unknown { .. }
+            ),
+            "base with no spec: downgrade unjudged, Unknown"
+        );
     }
 
     #[cfg(unix)]

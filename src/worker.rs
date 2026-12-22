@@ -57,8 +57,8 @@ use crate::cve::changelog_names_cve;
 use crate::dry_run::DryRun;
 use crate::gates::{
     CheckOutcome, DaemonGateEvidence, GateRecord, GateVerdict, SpecCleanerRunner,
-    build_gate_outcome, daemon_gate_outcomes, evaluate_gate, spec_cleaner_outcome,
-    validate_changelog_snapshots,
+    build_gate_outcome, daemon_gate_outcomes, evaluate_gate, is_changes_file, is_text_file,
+    spec_cleaner_outcome, validate_changelog_snapshots,
 };
 pub use crate::live_executor::CompletionFile;
 use crate::live_executor::{VERDICT_FILE, WorkdirReadError, read_workdir_file};
@@ -938,7 +938,11 @@ fn locate_skill_finding(item: &str) -> Option<(String, u32)> {
         if line_no == 0 || line_no > 999_999 {
             continue;
         }
-        if path.contains('/') || SUFFIXES.iter().any(|suffix| path.ends_with(suffix)) {
+        if path.contains('/')
+            || SUFFIXES
+                .iter()
+                .any(|suffix| path.to_ascii_lowercase().ends_with(suffix))
+        {
             return Some((path.to_string(), line_no));
         }
     }
@@ -3853,6 +3857,7 @@ impl<'a> Worker<'a> {
             branch,
             &plan.package,
             &text_files,
+            true,
         )? {
             Some(snapshot) => snapshot,
             None => {
@@ -3887,9 +3892,11 @@ impl<'a> Worker<'a> {
         // target-dependent rule skips, the outcome reads Note,
         // and the run can never be GREEN — a completed Leap
         // 16.0 run would escalate no matter how clean the
-        // branch is. A base with no .changes degrades to
-        // targetless validation (Note, never Pass), so a
-        // missing base escalates instead of filing. The target
+        // branch is. A base with a spec but no .changes keeps
+        // its spec bytes as the downgrade/copyright base (the
+        // changelog comparison itself reads Note, never Pass);
+        // a base with nothing read escalates instead of
+        // filing. The target
         // is advisory for validation, like the OBS arm's: its
         // movement cannot misbind the stamp, which binds the
         // fix branch tree alone.
@@ -3904,6 +3911,7 @@ impl<'a> Worker<'a> {
             base_branch,
             &plan.package,
             &target_names,
+            false,
         )?;
         // The claimed CVEs ride into the validator as expected
         // refs, so the rewritten branch entry must name each one:
@@ -3929,6 +3937,14 @@ impl<'a> Worker<'a> {
         Ok((outcome, Some(local), target))
     }
 
+    /// Read one side's spec/changes snapshot from the Gitea
+    /// arm. `require_stem_changes` is the branch side: no stem
+    /// `.changes` (any case spelling the listing predicate
+    /// reads) is no snapshot. The base side retains whatever
+    /// bytes were read — a base spec without `.changes` is
+    /// still the downgrade/copyright base — and reads None
+    /// only when nothing was read at all.
+    #[allow(clippy::too_many_arguments)]
     fn read_gitea_changelog_snapshot(
         &self,
         gateway: &dyn ObsGateway,
@@ -3937,6 +3953,7 @@ impl<'a> Worker<'a> {
         branch: &str,
         package: &str,
         names: &[String],
+        require_stem_changes: bool,
     ) -> Result<Option<PackageSnapshot>, GeectlError> {
         let mut files: BTreeMap<String, String> = BTreeMap::new();
         for name in snapshot_read_names(package, names) {
@@ -3950,7 +3967,11 @@ impl<'a> Worker<'a> {
                 }
             }
         }
-        if !files.contains_key(&format!("{package}.changes")) {
+        if require_stem_changes {
+            if !has_stem_changes(&files, package) {
+                return Ok(None);
+            }
+        } else if files.is_empty() {
             return Ok(None);
         }
         Ok(Some(PackageSnapshot { files }))
@@ -3981,6 +4002,7 @@ impl<'a> Worker<'a> {
             branch_package,
             file_stem,
             &text_files,
+            true,
         )? {
             Some(snapshot) => snapshot,
             None => {
@@ -4017,9 +4039,14 @@ impl<'a> Worker<'a> {
         let target_names: Vec<String> = local.files.keys().cloned().collect();
         let target_snapshot = match target {
             None => None,
-            Some((project, package)) => {
-                self.read_changelog_snapshot(gateway, project, package, package, &target_names)?
-            }
+            Some((project, package)) => self.read_changelog_snapshot(
+                gateway,
+                project,
+                package,
+                package,
+                &target_names,
+                false,
+            )?,
         };
         // The claimed CVEs ride into the validator as expected
         // refs, so the rewritten branch entry must name each one:
@@ -4056,12 +4083,18 @@ impl<'a> Worker<'a> {
     /// stem-only. A file the server has no copy of (404) is
     /// skipped — the listing hash verification then reads the
     /// branch as moved for a local file the listing carries; any
-    /// other failed read is an error. None when the package
-    /// carries no stem `.changes` file at all (a new package, or
-    /// a target with nothing to compare against). The stem files
-    /// are named after `file_stem`, not `package`: after
-    /// branching the package is renamed (the maintenance arm's
-    /// dotted name) but the files keep the source package's names.
+    /// other failed read is an error. With
+    /// `require_stem_changes` (the branch side) None when the
+    /// package carries no stem `.changes` file at all, in any
+    /// case spelling the listing predicate reads. Without it
+    /// (the target side) whatever bytes were read are retained
+    /// — a target spec without `.changes` is still the
+    /// downgrade/copyright base — and None means nothing was
+    /// read at all (a new package, or a target with nothing
+    /// to compare against). The stem files are named after
+    /// `file_stem`, not `package`: after branching the package
+    /// is renamed (the maintenance arm's dotted name) but the
+    /// files keep the source package's names.
     fn read_changelog_snapshot(
         &self,
         gateway: &dyn ObsGateway,
@@ -4069,6 +4102,7 @@ impl<'a> Worker<'a> {
         package: &str,
         file_stem: &str,
         names: &[String],
+        require_stem_changes: bool,
     ) -> Result<Option<PackageSnapshot>, GeectlError> {
         let mut files: BTreeMap<String, String> = BTreeMap::new();
         for name in snapshot_read_names(file_stem, names) {
@@ -4082,7 +4116,11 @@ impl<'a> Worker<'a> {
                 }
             }
         }
-        if !files.contains_key(&format!("{file_stem}.changes")) {
+        if require_stem_changes {
+            if !has_stem_changes(&files, file_stem) {
+                return Ok(None);
+            }
+        } else if files.is_empty() {
             return Ok(None);
         }
         Ok(Some(PackageSnapshot { files }))
@@ -4787,15 +4825,6 @@ pub(crate) fn gitea_blob_sha(content: &str) -> String {
         .collect()
 }
 
-/// The first snapshot file whose bytes do not match the tree listing
-/// under `hash`, or whose expected name the listing carries but the
-/// snapshot lacks: either means the branch moved between the tree
-/// read (which the stamp binds) and the changelog read (which the
-/// validation judges). A listing entry of `-` carries no hash to
-/// compare against, so for a validated file it cannot prove the
-/// bytes match and reads as a mismatch; for any other snapshot file
-/// it is skipped. None when every validated byte matches the
-/// stamped hashes.
 /// The plain spec/changes names in a branch listing: every
 /// text file the daemon snapshot must carry for the gate view
 /// to be complete. Service-generated entries stay out — a
@@ -4805,13 +4834,18 @@ pub(crate) fn gitea_blob_sha(content: &str) -> String {
 fn listing_text_files(listing: &BTreeMap<String, String>) -> Vec<String> {
     listing
         .keys()
-        .filter(|name| {
-            let lower = name.to_ascii_lowercase();
-            !name.starts_with("_service:")
-                && (lower.ends_with(".spec") || lower.ends_with(".changes"))
-        })
+        .filter(|name| !name.starts_with("_service:") && is_text_file(name))
         .cloned()
         .collect()
+}
+
+/// Whether the read files carry the stem `.changes`, in any
+/// case spelling of the suffix the listing predicate reads
+/// (`foo.CHANGES` is the stem changelog the snapshot read).
+fn has_stem_changes(files: &BTreeMap<String, String>, stem: &str) -> bool {
+    files.keys().any(|name| {
+        is_changes_file(name) && name[..name.len() - ".changes".len()].eq_ignore_ascii_case(stem)
+    })
 }
 
 /// The names one snapshot read fetches: the stem spec/changes
@@ -4828,6 +4862,15 @@ fn snapshot_read_names(stem: &str, names: &[String]) -> Vec<String> {
     read
 }
 
+/// The first snapshot file whose bytes do not match the tree listing
+/// under `hash`, or whose expected name the listing carries but the
+/// snapshot lacks: either means the branch moved between the tree
+/// read (which the stamp binds) and the changelog read (which the
+/// validation judges). A listing entry of `-` carries no hash to
+/// compare against, so for a validated file it cannot prove the
+/// bytes match and reads as a mismatch; for any other snapshot file
+/// it is skipped. None when every validated byte matches the
+/// stamped hashes.
 fn snapshot_mismatch(
     snapshot: &PackageSnapshot,
     expected: &[String],
@@ -5845,6 +5888,196 @@ mod tests {
         assert_eq!(local.files.get("bar.spec"), Some(&bar_spec), "{local:?}");
         let target = target.expect("target snapshot");
         assert_eq!(target.files.get("bar.spec"), Some(&bar_spec), "{target:?}");
+    }
+
+    #[test]
+    fn changelog_outcome_target_without_changes_retains_spec_bytes() {
+        // The target carries a spec but no stem `.changes`
+        // (changelog in `%changelog`): the read spec bytes are
+        // the downgrade/copyright base and must not be
+        // discarded with the missing `.changes`.
+        let dry = DryRun::new(true);
+        let mut gateway = gateway_for_foo("1.9", false);
+        let branch_spec = changelog_spec("2.0");
+        let branch_changes = changelog_branch_changes(None);
+        let listing = gate_tree_files_for(&branch_spec, &branch_changes);
+        for (project, name, text) in [
+            (
+                "home:scarabeus_iv:branches:foo-2.0",
+                "foo.spec",
+                branch_spec.clone(),
+            ),
+            (
+                "home:scarabeus_iv:branches:foo-2.0",
+                "foo.changes",
+                branch_changes.clone(),
+            ),
+            ("devel:languages:python", "foo.spec", changelog_spec("3.0")),
+        ] {
+            gateway.source_file_by_key.insert(
+                (project.to_string(), "foo".to_string(), name.to_string()),
+                text,
+            );
+        }
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        let plan = worker
+            .build_plan(
+                &entry("foo"),
+                Some("devel:languages:python"),
+                None,
+                Some("home:scarabeus_iv:branches:foo-2.0".to_string()),
+            )
+            .unwrap();
+        let (_, _local, target) = worker
+            .changelog_outcome(
+                &plan,
+                &gateway,
+                "home:scarabeus_iv:branches:foo-2.0",
+                "foo",
+                "foo",
+                Some(("devel:languages:python", "foo")),
+                &listing,
+            )
+            .unwrap();
+        let target = target.expect("spec-only target snapshot retained");
+        assert_eq!(
+            target.files.get("foo.spec"),
+            Some(&changelog_spec("3.0")),
+            "{target:?}"
+        );
+    }
+
+    #[test]
+    fn gitea_changelog_outcome_base_without_changes_retains_spec_bytes() {
+        // Gitea arm, same shape: the pool base carries a spec
+        // but no stem `.changes`; its spec bytes are the
+        // downgrade base and stay.
+        let dry = DryRun::new(true);
+        let mut gateway = gateway_for_leap_16_foo();
+        let branch_spec = changelog_spec("1.9");
+        let branch_changes = changelog_branch_changes_backport_cve("CVE-2026-12345");
+        gateway.gitea_file_by_key.insert(
+            (
+                "scarabeus_iv".to_string(),
+                "foo".to_string(),
+                "foo-leap-16.0".to_string(),
+                "foo.spec".to_string(),
+            ),
+            branch_spec.clone(),
+        );
+        gateway.gitea_file_by_key.insert(
+            (
+                "scarabeus_iv".to_string(),
+                "foo".to_string(),
+                "foo-leap-16.0".to_string(),
+                "foo.changes".to_string(),
+            ),
+            branch_changes.clone(),
+        );
+        gateway.gitea_file_by_key.insert(
+            (
+                "pool".to_string(),
+                "foo".to_string(),
+                "slfo-1.2".to_string(),
+                "foo.spec".to_string(),
+            ),
+            changelog_spec("3.0"),
+        );
+        let listing = gitea_tree_files_for(&branch_spec, &branch_changes);
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        let plan = worker
+            .build_plan(
+                &leap_16_entry("foo"),
+                None,
+                None,
+                Some("home:scarabeus_iv".to_string()),
+            )
+            .unwrap();
+        let (_, _local, target) = worker
+            .gitea_changelog_outcome(
+                &plan,
+                &gateway,
+                "scarabeus_iv",
+                "foo",
+                "foo-leap-16.0",
+                "pool",
+                "slfo-1.2",
+                &listing,
+            )
+            .unwrap();
+        let target = target.expect("spec-only pool base snapshot retained");
+        assert_eq!(
+            target.files.get("foo.spec"),
+            Some(&changelog_spec("3.0")),
+            "{target:?}"
+        );
+    }
+
+    #[test]
+    fn changelog_outcome_case_variant_stem_changes_reads() {
+        // The branch listing carries `foo.CHANGES`: the listing
+        // predicate reads it into the snapshot, so the stem
+        // check must accept the same spelling instead of
+        // discarding the snapshot as changeless.
+        let dry = DryRun::new(true);
+        let mut gateway = gateway_for_foo("1.9", false);
+        let branch_spec = changelog_spec("2.0");
+        let branch_changes = changelog_branch_changes(None);
+        let mut listing = gate_tree_files_for(&branch_spec, &branch_changes);
+        listing.remove("foo.changes");
+        listing.insert("foo.CHANGES".to_string(), obs_content_md5(&branch_changes));
+        for (project, name, text) in [
+            (
+                "home:scarabeus_iv:branches:foo-2.0",
+                "foo.spec",
+                branch_spec.clone(),
+            ),
+            (
+                "home:scarabeus_iv:branches:foo-2.0",
+                "foo.CHANGES",
+                branch_changes.clone(),
+            ),
+            ("devel:languages:python", "foo.spec", changelog_spec("1.9")),
+            (
+                "devel:languages:python",
+                "foo.changes",
+                changelog_target_changes(),
+            ),
+        ] {
+            gateway.source_file_by_key.insert(
+                (project.to_string(), "foo".to_string(), name.to_string()),
+                text,
+            );
+        }
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        let plan = worker
+            .build_plan(
+                &entry("foo"),
+                Some("devel:languages:python"),
+                None,
+                Some("home:scarabeus_iv:branches:foo-2.0".to_string()),
+            )
+            .unwrap();
+        let (_, local, _target) = worker
+            .changelog_outcome(
+                &plan,
+                &gateway,
+                "home:scarabeus_iv:branches:foo-2.0",
+                "foo",
+                "foo",
+                Some(("devel:languages:python", "foo")),
+                &listing,
+            )
+            .unwrap();
+        let local = local.expect("case-variant stem changes snapshot");
+        assert_eq!(
+            local.files.get("foo.CHANGES"),
+            Some(&branch_changes),
+            "{local:?}"
+        );
     }
 
     #[test]

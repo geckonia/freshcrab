@@ -269,6 +269,7 @@ use crate::discovery::{
 use crate::dry_run::DryRun;
 use crate::factory::FACTORY_PROJECT;
 use crate::forward::ForwardDecision;
+use crate::gates::{is_changes_file, is_spec_file, is_text_file};
 use crate::handover::{
     HANDOVER_STATE_COMPLETED, HANDOVER_STATE_FAILED, HandoverReadError, ReviewHandoverFile,
     reap_superseded_review_handovers, retire_unclaimed_review_handovers,
@@ -2108,22 +2109,17 @@ fn capture_obs_stamp_inputs(
     })
 }
 
-/// Whether the registry reads `name`'s content: `.spec` and
-/// `.changes` files, matched case-insensitively, like the
-/// filing check — every other file is present by name only.
-/// Whether any of the named files is a `.spec` file: the
-/// case-insensitive suffix test geectl's
-/// `EffectivePackage::has_spec` applies. The registry run
-/// skips a spec-less source side downstream on this test;
-/// a spec-less target side is still read — its `.changes`
-/// contents feed the diff validators.
+/// Whether any of the named files is a `.spec` file, by the
+/// shared case-insensitive predicate ([`is_spec_file`]) —
+/// the same test geectl's `EffectivePackage::has_spec`
+/// applies. The registry run skips a spec-less source side
+/// downstream on this test; a spec-less target side is still
+/// read — its `.changes` contents feed the diff validators.
+/// The registry reads a name's content exactly when
+/// [`is_text_file`] holds; every other file is present by
+/// name only.
 fn names_have_spec<'a>(mut names: impl Iterator<Item = &'a str>) -> bool {
-    names.any(|name| name.to_ascii_lowercase().ends_with(".spec"))
-}
-
-fn is_spec_or_changes(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower.ends_with(".spec") || lower.ends_with(".changes")
+    names.any(is_spec_file)
 }
 
 /// The expansion level that provides `name` at `md5`: the
@@ -2342,13 +2338,13 @@ fn read_effective_package(
             expanded
                 .files
                 .iter()
-                .filter(|entry| is_spec_or_changes(&entry.name))
+                .filter(|entry| is_text_file(&entry.name))
                 .count(),
             side,
             read_errors,
         )?;
         for entry in &expanded.files {
-            let text = if is_spec_or_changes(&entry.name) {
+            let text = if is_text_file(&entry.name) {
                 let Some((level_project, level_package, level_rev)) =
                     expansion_provider(&expanded, &entry.name, entry.md5.as_deref())
                 else {
@@ -2411,13 +2407,13 @@ fn read_effective_package(
             listing
                 .entries
                 .iter()
-                .filter(|entry| is_spec_or_changes(&entry.name))
+                .filter(|entry| is_text_file(&entry.name))
                 .count(),
             side,
             read_errors,
         )?;
         for entry in &listing.entries {
-            let text = if is_spec_or_changes(&entry.name) {
+            let text = if is_text_file(&entry.name) {
                 read_validator_content(
                     source,
                     project,
@@ -10084,7 +10080,7 @@ fn parse_diff(text: &str) -> DiffSignal {
             if let Some(is_changelog) = section_header(added) {
                 in_changelog = is_changelog;
             }
-            let is_changelog_line = path.ends_with(".changes") || in_changelog;
+            let is_changelog_line = is_changes_file(path) || in_changelog;
             changed.push((path.clone(), true, added.to_string(), is_changelog_line));
         } else if let Some(removed) = line.strip_prefix('-') {
             if line.starts_with("---") {
@@ -10093,13 +10089,13 @@ fn parse_diff(text: &str) -> DiffSignal {
             if let Some(is_changelog) = section_header(removed) {
                 in_changelog = is_changelog;
             }
-            let is_changelog_line = path.ends_with(".changes") || in_changelog;
+            let is_changelog_line = is_changes_file(path) || in_changelog;
             changed.push((path.clone(), false, removed.to_string(), is_changelog_line));
         }
     }
 
     for (path, added, content, _) in &changed {
-        if path.ends_with(".spec") {
+        if is_spec_file(path) {
             spec_changed = true;
             if *added && new_version.is_none() {
                 new_version = version_line(content);
@@ -10107,7 +10103,7 @@ fn parse_diff(text: &str) -> DiffSignal {
             if *added && is_version_definition(content) {
                 version_changed = true;
             }
-        } else if path.ends_with(".changes") {
+        } else if is_changes_file(path) {
             changelog_changed = true;
         }
         if path.ends_with(".patch") || path.ends_with(".diff") {
@@ -10140,11 +10136,9 @@ fn parse_diff(text: &str) -> DiffSignal {
         && version_changed
         && !tarball_changed
         && !truncated
-        && files
-            .iter()
-            .all(|f| f.ends_with(".spec") || f.ends_with(".changes"))
+        && files.iter().all(|f| is_text_file(f))
         && changed.iter().all(|(path, added, content, is_changelog)| {
-            if path.ends_with(".changes") {
+            if is_changes_file(path) {
                 // A bump only adds changelog entries.
                 *added
             } else {
@@ -10168,11 +10162,11 @@ fn parse_diff(text: &str) -> DiffSignal {
     // entries).
     let trivial_only = changelog_changed
         && !files.is_empty()
-        && files.iter().all(|f| f.ends_with(".changes"))
-        && !new_files.iter().any(|f| f.ends_with(".changes"))
+        && files.iter().all(|f| is_changes_file(f))
+        && !new_files.iter().any(|f| is_changes_file(f))
         && changed
             .iter()
-            .filter(|(path, _, _, _)| path.ends_with(".changes"))
+            .filter(|(path, _, _, _)| is_changes_file(path))
             .all(|(_, added, _, _)| *added)
         && cve_ids.is_empty()
         && !tarball_changed
@@ -33940,6 +33934,20 @@ mod tests {
         assert!(diff.changelog_changed);
         assert_eq!(diff.new_version.as_deref(), Some("1.1"));
         assert!(diff.cve_ids.is_empty());
+    }
+
+    #[test]
+    fn parse_diff_case_variant_spec_and_changes_classify() {
+        // The diff classifier uses the same case-insensitive
+        // spec/changes predicate as the validators: a bump in
+        // `Foo.SPEC` + `foo.CHANGES` is a version bump.
+        let diff = parse_diff(
+            "diff --git a/Foo.SPEC b/Foo.SPEC\n--- a/Foo.SPEC\n+++ b/Foo.SPEC\n@@ -1,3 +1,3 @@\n Name: foo\n-Version: 1.0\n+Version: 1.1\n Release: 0\ndiff --git a/foo.CHANGES b/foo.CHANGES\n--- a/foo.CHANGES\n+++ b/foo.CHANGES\n@@ -1,3 +1,6 @@\n+-------------------------------------------------------------------\n+Tue Nov 24 2026 someone@example.com\n+\n+- Update to 1.1.\n+\n -------------------------------------------------------------------\n Tue Nov 17 2026 someone@example.com\n",
+        );
+        assert!(diff.spec_changed, "{diff:?}");
+        assert!(diff.changelog_changed, "{diff:?}");
+        assert!(diff.version_bump_only, "{diff:?}");
+        assert_eq!(diff.new_version.as_deref(), Some("1.1"));
     }
 
     #[test]
