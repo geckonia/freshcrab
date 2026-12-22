@@ -60,6 +60,24 @@ pub const CONTAINER_PIDS_LIMIT: u32 = 1024;
 /// an agent run that never compiles a package in-container,
 /// bounded against a runaway.
 pub const CONTAINER_MEMORY: &str = "8g";
+/// The worker container's writable scratch mounts: the root
+/// filesystem is read-only, so the only writable paths are
+/// the per-run workdir ([`WORK_MOUNT`], also `HOME`, holding
+/// the agent's cache and config) and these tmpfs mounts for
+/// tool scratch space. Sized so a runaway scratch write
+/// fails with ENOSPC inside the memory limit instead of
+/// filling the host. No `noexec`: the workdir mount is
+/// executable either way, so it would only break tools that
+/// run scratch scripts. There is deliberately no CPU limit:
+/// rootless podman without the `cpu` cgroup controller
+/// delegated (only `memory` and `pids` by default) fails
+/// the spawn outright on `--cpus`, `--cpu-shares` and
+/// `--cpuset-cpus`, so an unconditional CPU bound would
+/// break that deployment instead of confining the worker.
+pub const CONTAINER_TMPFS: &[&str] = &[
+    "/tmp:rw,nosuid,nodev,size=2g",
+    "/var/tmp:rw,nosuid,nodev,size=512m",
+];
 
 /// The brief file name inside the per-run workdir.
 pub const BRIEF_FILE: &str = "brief.md";
@@ -1242,7 +1260,8 @@ pub trait ContainerSpawner {
 
 /// The `podman run` argv for a spec, as a pure function so the
 /// shape is pinned by a unit test: detached, removed on exit,
-/// named, confined, one read-write workdir mount,
+/// named, confined (read-only root filesystem, tmpfs scratch),
+/// one read-write workdir mount,
 /// an optional read-only geectl config mount, read-only
 /// credential file mounts with their variables set to the
 /// mount paths, env passthrough
@@ -1256,23 +1275,32 @@ pub fn podman_run_argv(spec: &ContainerSpec) -> Vec<String> {
         "--name".to_string(),
         spec.container_name.clone(),
         // Confined: the worker runs as the workdir
-        // owner, with no capabilities, no new privileges, and
-        // bounded pids and memory. The image carries no podman,
-        // so the agent cannot run nested containers and needs
-        // none of these. The image has no passwd entry for the
-        // numeric user, so HOME would be unset — /work is the
-        // writable mount, so it is the agent's home.
+        // owner, with no capabilities, no new privileges,
+        // bounded pids and memory, and a read-only root
+        // filesystem whose only writable paths are the
+        // workdir mount and the tmpfs scratch mounts. The
+        // image carries no podman, so the agent cannot run
+        // nested containers and needs none of these. The
+        // image has no passwd entry for the numeric user, so
+        // HOME would be unset — /work is the writable mount,
+        // so it is the agent's home.
         "--user".to_string(),
         spec.run_as.clone(),
         "--cap-drop=ALL".to_string(),
         "--security-opt=no-new-privileges".to_string(),
         format!("--pids-limit={CONTAINER_PIDS_LIMIT}"),
         format!("--memory={CONTAINER_MEMORY}"),
+        "--read-only".to_string(),
+    ];
+    for tmpfs in CONTAINER_TMPFS {
+        argv.push(format!("--tmpfs={tmpfs}"));
+    }
+    argv.extend([
         "-v".to_string(),
         format!("{}:{WORK_MOUNT}:rw", spec.workdir_host.display()),
         "-e".to_string(),
         format!("HOME={WORK_MOUNT}"),
-    ];
+    ]);
     if let Some(config) = &spec.geectl_config {
         argv.push("-v".to_string());
         argv.push(format!("{}:{GEECTL_CONFIG_MOUNT}:ro", config.display()));
@@ -2911,6 +2939,9 @@ mod tests {
                 "--security-opt=no-new-privileges",
                 "--pids-limit=1024",
                 "--memory=8g",
+                "--read-only",
+                "--tmpfs=/tmp:rw,nosuid,nodev,size=2g",
+                "--tmpfs=/var/tmp:rw,nosuid,nodev,size=512m",
                 "-v",
                 "/srv/freshcrab/runs/run-1:/work:rw",
                 "-e",
@@ -2966,6 +2997,9 @@ mod tests {
                 "--security-opt=no-new-privileges",
                 "--pids-limit=1024",
                 "--memory=8g",
+                "--read-only",
+                "--tmpfs=/tmp:rw,nosuid,nodev,size=2g",
+                "--tmpfs=/var/tmp:rw,nosuid,nodev,size=512m",
                 "-v",
                 "/srv/freshcrab/runs/run-1:/work:rw",
                 "-e",
@@ -3012,6 +3046,9 @@ mod tests {
                 "--security-opt=no-new-privileges",
                 "--pids-limit=1024",
                 "--memory=8g",
+                "--read-only",
+                "--tmpfs=/tmp:rw,nosuid,nodev,size=2g",
+                "--tmpfs=/var/tmp:rw,nosuid,nodev,size=512m",
                 "-v",
                 "/srv/freshcrab/runs/run-1:/work:rw",
                 "-e",
