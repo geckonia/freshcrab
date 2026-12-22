@@ -1164,17 +1164,23 @@ never logged.
   or credential-read operation. The checkout path is geectl's
   percent-encoded `checkout_target`, derived once for the
   checkout result and commit. Daemon-side writes stay inside
-  the per-run workdir: the checkout and RPM directories are
-  daemon-created at spawn and containment (no symlinked
-  components) is re-verified before every daemon-side write;
+  the per-run workdir: the checkout, encoded project and RPM
+  directories are daemon-created at spawn and containment
+  (no symlinked components, the intermediate project segment
+  included) is re-verified before every daemon-side write;
   the shared writable filesystem leaves a check-then-write
   race a path-based library call cannot close. A commit
   re-derives the branch package's scmsync from the server and
   binds the checkout record, backend, origin, push URLs and
-  upstream to it, refusing any other git config key, so the
-  daemon credential only pushes where the stamped assignment
-  names. The Gitea transport credential (token and/or SSH
-  key) resolves for the stamped instance; only OBS
+  upstream to the clone URL and tracked branch geectl's
+  typed scmsync derivation names (fragment or
+  `trackingbranch` query), refusing any other git config
+  key, a pinned scmsync, and a scmsync naming no branch, so
+  the daemon credential only pushes where the stamped
+  assignment names. The Gitea transport credential (token
+  and/or SSH key) resolves for the stamped instance, with
+  the plain credential scope as fallback only for the
+  default instance; only OBS
   authentication failures latch the broker. The secrets that
   pass to the worker are the agent provider key and the
   scoped broker token: a process-environment value by

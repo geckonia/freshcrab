@@ -131,8 +131,10 @@ step in that record, with its decision applied, instead of starting cold.
 4. **Build in OBS.** Run the local precommit gate in the
    checkout (`geectl local-build precommit <path from the
    checkout result> --live` — a local, credential-less leaf),
-   commit through
-   the broker with `freshcrab worker-obs commit --message
+   stage the edited files in the checkout (`git add` the
+   changed paths; the broker commits the index state), then
+   commit through the broker with
+   `freshcrab worker-obs commit --message
    <text>`, and wait for the server build. The broker commit
    skips the local service gate daemon-side (it would execute
    package scripts in the daemon), so the precommit run here

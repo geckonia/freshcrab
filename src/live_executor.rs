@@ -1224,6 +1224,10 @@ impl LiveExecutor {
     }
 }
 
+/// The provider-key selection split by origin: passthrough
+/// names and materialized name/value pairs.
+type EnvSelection = (Vec<String>, Vec<(String, String)>);
+
 /// The provider-key env selection for a model, split by
 /// origin: a process-environment variable passes through by
 /// name (`-e NAME`, podman reads the daemon's environment), a
@@ -1236,10 +1240,6 @@ impl LiveExecutor {
 /// materialize: materializing `NAME=''` would shadow the
 /// image value, where the same blank in the process
 /// environment is filtered from the passthrough.
-/// The provider-key selection split by origin: passthrough
-/// names and materialized name/value pairs.
-type EnvSelection = (Vec<String>, Vec<(String, String)>);
-
 fn provider_env_selection(model: &str, env: &WorkerEnv) -> Result<EnvSelection, String> {
     let Some(name) = provider_api_key_env(model) else {
         return Ok((Vec::new(), Vec::new()));
@@ -1481,6 +1481,7 @@ impl UpdateExecutor for LiveExecutor {
             release_project,
             instance_alias: resolved.alias.clone(),
             instance_alias_configured: resolved.alias_configured,
+            instance_is_default: resolved.is_default,
             obs_url: resolved.url.clone(),
         };
         scope.validate()?;
