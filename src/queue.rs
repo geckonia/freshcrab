@@ -3744,8 +3744,9 @@ pub struct Queue {
     /// and refreshed after a successful save; never touched by a
     /// failed save or a `Changed` guarded save.
     loaded_entries: std::collections::HashMap<(String, String), QueueEntry>,
-    // Both merge and reclaim can lose a spawn provisionally. Retire its receiver
-    // only when a successful save or reload confirms the removal.
+    // Both merge and reclaim can lose a spawn provisionally. Retire its log
+    // receiver and stop its worker broker only when a successful save or
+    // reload confirms the removal.
     merged_away_spawns: crate::worker_log::Parked,
     /// The review records as loaded (or as last successfully saved):
     /// the same oracle for review records, keyed by (instance,
@@ -5140,11 +5141,17 @@ impl Queue {
                         // The reclaim that staged this removal
                         // took the spawn through the funnel in
                         // its own process; when that was not
-                        // this process, the broker registered
-                        // here stops now that the merged row
-                        // drops the spawn.
-                        if let Some(spawn) = &entry.spawn_record {
-                            crate::worker_broker::abandon(&spawn.run_id);
+                        // this process, the merged row dropping
+                        // the spawn is the removal this process
+                        // sees. Capture it like every other
+                        // merged-away spawn: the confirming
+                        // save or reload retires its log
+                        // receiver and stops its broker, while a
+                        // preview or rolled-back merge stops
+                        // nothing.
+                        if self.lock_file.is_some() {
+                            self.merged_away_spawns
+                                .extend(crate::worker_log::parked(std::slice::from_ref(entry)));
                         }
                         entry.spawn_record = None;
                         entry.revoked_at = None;
@@ -23431,6 +23438,148 @@ third"
         );
         assert!(call().is_err(), "taking the spawn stops the run's broker");
         handle.stop();
+        drop(q);
+    }
+
+    #[test]
+    fn merged_away_or_replaced_spawn_stops_its_worker_broker() {
+        // A spawn another process already cleared or replaced
+        // on disk never passes through `take_spawn_for` here:
+        // the daemon adopts the removal on reload, or merges
+        // it on save. The broker registered in this process
+        // must stop then too, or the cleared run keeps
+        // authorizing OBS operations until its deadline. No
+        // worker-log receiver is registered for these runs:
+        // the broker alone must make the spawn a candidate.
+        // A spawn still present after the reload keeps its
+        // broker.
+        struct FakeOps;
+        impl crate::worker_broker::BrokerOps for FakeOps {
+            fn execute(
+                &mut self,
+                _scope: &crate::worker_broker::BrokerScope,
+                op: &crate::worker_broker::BrokerOp,
+            ) -> Result<serde_json::Value, String> {
+                Ok(serde_json::json!({"op": op.name()}))
+            }
+        }
+        let tmp = crate::test_support::test_tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let path = dir.join("queue.json");
+        let mut q = Queue::open(path.to_str().unwrap()).unwrap();
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let mut handles = Vec::new();
+        let mut serve = |q: &mut Queue, label: &str| {
+            let run_id = format!("run-merged-{label}-{}-{stamp}", std::process::id());
+            let workdir = dir.join(format!("run-{label}"));
+            std::fs::create_dir_all(&workdir).unwrap();
+            let scope = crate::worker_broker::BrokerScope {
+                run_id: run_id.clone(),
+                package: "foo".to_string(),
+                arm: crate::worker_broker::BrokerArm::Factory,
+                devel_project: Some("devel:languages:python".to_string()),
+                devel_package: Some("foo".to_string()),
+                branch_project: "home:me:branches:foo-2.0".to_string(),
+                release_project: None,
+                instance_alias: "default".to_string(),
+                instance_alias_configured: false,
+                instance_is_default: true,
+                obs_url: "https://api.opensuse.org".to_string(),
+            };
+            let handle = crate::worker_broker::serve(
+                &workdir,
+                scope,
+                "token-1".to_string(),
+                std::time::Duration::from_secs(30),
+                Box::new(FakeOps),
+            )
+            .unwrap();
+            crate::worker_broker::register(&run_id, &handle);
+            handles.push(handle);
+            q.record_spawn_for(
+                "foo",
+                "",
+                SpawnRecord::new(&run_id, "cid", "cname", workdir.to_str().unwrap()),
+                &live(),
+            )
+            .unwrap();
+            workdir.join(crate::worker_broker::BROKER_SOCKET_FILE)
+        };
+        let call = |socket: &std::path::Path| {
+            crate::worker_broker::call_at(
+                socket,
+                "token-1",
+                &crate::worker_broker::BrokerOp::Branch,
+            )
+        };
+        // Another process rewrites the store: the spawn is
+        // cleared, or replaced by a different run.
+        let rewrite_spawn = |replacement: Option<&str>| {
+            let text = std::fs::read_to_string(&path).unwrap();
+            let mut store: serde_json::Value = serde_json::from_str(&text).unwrap();
+            let entry = &mut store["entries"][0];
+            match replacement {
+                None => entry["spawn_record"] = serde_json::Value::Null,
+                Some(run_id) => entry["spawn_record"]["run_id"] = run_id.into(),
+            }
+            std::fs::write(&path, serde_json::to_string_pretty(&store).unwrap()).unwrap();
+        };
+
+        // Reload adopting a cleared spawn stops the broker; a
+        // reload that still carries the spawn does not.
+        let socket = serve(&mut q, "load");
+        q.save(&live()).unwrap();
+        q.load().unwrap();
+        assert!(call(&socket).is_ok(), "a present spawn keeps its broker");
+        rewrite_spawn(None);
+        q.load().unwrap();
+        assert!(
+            call(&socket).is_err(),
+            "a merged-away spawn stops its broker on load"
+        );
+
+        // Save merging a cleared spawn stops the broker once
+        // the merge is confirmed by the write.
+        let socket = serve(&mut q, "merge");
+        q.save(&live()).unwrap();
+        rewrite_spawn(None);
+        assert!(call(&socket).is_ok(), "the merge has not landed yet");
+        q.save(&live()).unwrap();
+        assert!(
+            call(&socket).is_err(),
+            "a merged-away spawn stops its broker on save"
+        );
+
+        // Reload adopting a replacement spawn stops the
+        // replaced run's broker.
+        let socket = serve(&mut q, "replaced");
+        q.save(&live()).unwrap();
+        rewrite_spawn(Some("run-replacement"));
+        q.load().unwrap();
+        assert!(
+            call(&socket).is_err(),
+            "a replaced spawn stops its broker on load"
+        );
+
+        for handle in handles {
+            handle.stop();
+        }
         drop(q);
     }
 

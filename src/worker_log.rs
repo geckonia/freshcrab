@@ -377,18 +377,22 @@ fn identity(entry: &QueueEntry) -> Option<Identity> {
     })
 }
 
-// Only previously parked receivers are candidates: a new launch may not yet
-// have a queue record, and a provisional clear may still roll back.
+// Only previously parked runs are candidates: a new launch may not yet
+// have a queue record, and a provisional clear may still roll back. A
+// run is parked when its log receiver is tracked or its worker broker
+// is registered: the two register independently, and either one left
+// behind by a merged-away spawn must retire with it.
 pub(crate) fn parked(entries: &[QueueEntry]) -> Parked {
     let tracked = samples();
     entries
         .iter()
         .filter_map(|entry| {
             let id = &entry.spawn_record.as_ref()?.run_id;
-            tracked
+            (tracked
                 .iter()
                 .any(|(key, s)| key == id && s.finished_for.is_none())
-                .then(|| (id.clone(), identity(entry)))
+                || crate::worker_broker::registered(id))
+            .then(|| (id.clone(), identity(entry)))
         })
         .collect()
 }
@@ -396,6 +400,14 @@ pub(crate) fn parked(entries: &[QueueEntry]) -> Parked {
 pub(crate) fn reconcile(mut before: Parked, entries: &[QueueEntry]) {
     for spawn in entries.iter().filter_map(|e| e.spawn_record.as_ref()) {
         before.remove(&spawn.run_id);
+    }
+    // The removal is confirmed (a successful save or a reload):
+    // a spawn absent now was cleared or replaced in another
+    // process and never passed through this process's
+    // spawn-clearing funnel, so its broker stops here — a
+    // cleared run authorizes no further OBS operation.
+    for id in before.keys() {
+        crate::worker_broker::abandon(id);
     }
     if !before.is_empty()
         && let Ok(mut runs) = RUNS.lock()
