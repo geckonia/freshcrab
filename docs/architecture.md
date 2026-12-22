@@ -1148,26 +1148,46 @@ never logged.
   operations go through the daemon broker (`freshcrab
   worker-obs` over a Unix socket in the per-run workdir),
   authorized by a per-run token scoped to the assignment
-  stamped at spawn (instance URL, package, devel project,
-  branch project) and expiring at the run deadline. A broker
+  stamped at spawn (plan arm, instance URL, package, devel
+  project, branch project, release project). No new operation
+  starts after the run deadline or after the broker stops; an
+  operation already executing runs to completion. A broker
   request names no project or package; the daemon resolves
   every coordinate from the stamp and executes the typed
-  operation with its own credential. The operation set is the
-  brief's OBS surface only — branch, prjconf, checkout,
-  commit, build display/log, rebuild, RPM download,
+  operation with its own credential. Branch vs
+  maintenance-branch is authorized from the stamped arm
+  (Factory / Leap-OBS / Leap-Gitea), never from which project
+  fields are present. The operation set is the brief's OBS
+  surface only — branch, maintenance-branch, prjconf,
+  checkout, commit, build display/log, rebuild, RPM download,
   repository and source-file reads — with no filing, delete,
-  or credential-read operation. The one secret that passes to
-  the worker is the agent provider key: a process-environment
-  value by `-e NAME`, a `.env`-supplied value materialized
-  into the podman child's environment and passed by the same
-  `-e NAME`, never in argv. The GitHub/GitLab tokens (plain
-  and per-host names), the Gitea token, the
+  or credential-read operation. The checkout path is geectl's
+  percent-encoded `checkout_target`, derived once for the
+  checkout result and commit. Daemon-side writes stay inside
+  the per-run workdir: the checkout and RPM directories are
+  daemon-created at spawn and containment (no symlinked
+  components) is re-verified before every daemon-side write;
+  the shared writable filesystem leaves a check-then-write
+  race a path-based library call cannot close. A commit
+  re-derives the branch package's scmsync from the server and
+  binds the checkout record, backend, origin, push URLs and
+  upstream to it, refusing any other git config key, so the
+  daemon credential only pushes where the stamped assignment
+  names. The Gitea transport credential (token and/or SSH
+  key) resolves for the stamped instance; only OBS
+  authentication failures latch the broker. The secrets that
+  pass to the worker are the agent provider key and the
+  scoped broker token: a process-environment value by
+  `-e NAME`, a `.env`-supplied value and the token
+  materialized into the podman child's environment and passed
+  by the same `-e NAME`, never in argv. The GitHub/GitLab
+  tokens (plain and per-host names), the Gitea token, the
   Bugzilla/Redmine/Jira source keys and the webhook URLs stay
   daemon-only. Worker egress remains for the model provider
   and upstream fetches; it carries no OBS credential, and
   authenticated OBS operations exist only through the broker.
-  The provider key is the remaining readable secret in the
-  container.
+  The provider key and the scoped broker token are the
+  remaining readable secrets in the container.
 
 ## Web UI
 
