@@ -8727,8 +8727,9 @@ impl<'h, 'o> PipelineGateSource<'h, 'o> {
         }
     }
 
-    /// The acting login for an instance: the Basic or Signature
-    /// username its own client authenticates as. The default
+    /// The acting login for an instance: the Signature
+    /// username its own client authenticates as (OBS
+    /// authentication is SSH-only). The default
     /// instance falls back to the pipeline's own client; any
     /// other instance without a client has no login, so its
     /// records read as
@@ -33227,7 +33228,7 @@ pub(crate) mod tests {
         // list the scope fetched rides along so the candidate
         // build does not fetch it twice. A failed git read
         // records a partial failure instead of failing the pass.
-        // `test_obs_client` carries Basic username "test".
+        // `test_obs_client` carries Signature username "test".
         let http = crate::http::FakeHttpClient::new()
             .with(
                 "https://api.opensuse.org/group",

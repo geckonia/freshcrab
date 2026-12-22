@@ -135,9 +135,12 @@ not secret, and read by geectl only as the plain
 `daemon.env`. Register the key's public half with the identity
 provider first (SUSE ID: Settings, Credentials, Keys) or OBS
 rejects the signature. Password and API-key OBS credentials
-are refused, never presented: do not create those files, and
-leave no `GEECTL_OBS_PASSWORD`/`GEECTL_OBS_APIKEY` variable in
-`daemon.env`. A blank geectl credential is rejected, not
+resolving on their own are refused, never presented: do not
+create those files, and leave no
+`GEECTL_OBS_PASSWORD`/`GEECTL_OBS_APIKEY` variable in
+`daemon.env` (an API-key variable beside the Signature
+credential would only be shadowed — ignored, never presented
+or forwarded — but unset it as migration hygiene). A blank geectl credential is rejected, not
 read as unconfigured: with no Gitea deployment, the token file
 holds a single space and that arm stays unscannable, the same
 placeholder the Quadlet unit uses.

@@ -38,7 +38,9 @@ pub fn obs_credential_refusal(credentials: &Credentials) -> Option<String> {
     match credentials {
         Credentials::Signature { username, .. } if !username.trim().is_empty() => None,
         Credentials::Signature { .. } => Some(
-            "OBS Signature credential carries no username: the acting identity cannot be              proven, so nothing is presented; set GEECTL_OBS_USERNAME (or the alias form)              to the login the SSH key is registered to"
+            "OBS Signature credential carries no username: the acting identity \
+             cannot be proven, so nothing is presented; set GEECTL_OBS_USERNAME \
+             (or the alias form) to the login the SSH key is registered to"
                 .to_string(),
         ),
         Credentials::Basic { .. } => Some(refusal("a username/password Basic pair")),
@@ -64,7 +66,10 @@ pub fn obs_descriptor_refusal(descriptor: &ResolvedCredential) -> Option<String>
 
 fn refusal(form: &str) -> String {
     format!(
-        "OBS credentials resolve to {form}, which freshcrab refuses: OBS authentication          is SSH-only — configure GEECTL_OBS_USERNAME with GEECTL_OBS_SSH_KEY (or the          alias forms) and unset the password and API-key variables; the refused          credential was not presented"
+        "OBS credentials resolve to {form}, which freshcrab refuses: OBS \
+         authentication is SSH-only — configure GEECTL_OBS_USERNAME with \
+         GEECTL_OBS_SSH_KEY (or the alias forms) and unset the password and \
+         API-key variables; the refused credential was not presented"
     )
 }
 
@@ -105,6 +110,7 @@ mod tests {
                 refusal.contains("SSH") || refusal.contains("username"),
                 "{refusal}"
             );
+            assert!(!refusal.contains("  "), "{refusal}");
             assert!(!refusal.contains("secret"), "{refusal}");
             assert!(!refusal.contains("token"), "{refusal}");
         }

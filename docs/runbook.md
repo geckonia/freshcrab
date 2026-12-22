@@ -603,8 +603,8 @@ api_port: 8081
 ui_base_url: ""
 
 # The OBS home project the worker branches under (empty = derive it
-# from the acting OBS login, home:{login}; a same-scope API key
-# provides no login): the base for the
+# from the acting OBS login, home:{login}; a set value must name
+# that same login, another user's home refuses): the base for the
 # per-submission branch subprojects (home:<user>:branches:<package>-<version>),
 # one per submission holding only that one package.
 home_project: ""
@@ -1746,12 +1746,16 @@ companion private key or agent signs, or an agent-held key fingerprint)
 is accepted. Register the public half with the identity provider first
 (SUSE ID: Settings, Credentials, Keys) or OBS rejects the signature.
 A password pair, an API key, a bare SSH key with no username, or a blank
-username is refused at resolution and never presented: presenting a
-password risks an account lockout, and an API key carries no acting
-login to bind filings, branch projects and adoption to. Unset
-`GEECTL_OBS_PASSWORD`/`GEECTL_OBS_APIKEY` (and their `_FILE`/alias forms)
-entirely; a password beside an SSH key in one scope is refused even when
-blank. Without credentials the OBS client cannot be constructed at all
+username resolving on its own is refused at resolution and never
+presented: presenting a password risks an account lockout, and an
+API key carries no acting login to bind filings, branch projects
+and adoption to. Unset `GEECTL_OBS_PASSWORD`/`GEECTL_OBS_APIKEY`
+(and their `_FILE`/alias forms) entirely as migration hygiene; a
+password beside an SSH key in one scope is refused even when
+blank, while an API-key variable left beside a winning Signature
+credential is shadowed — ignored, never presented and never
+forwarded to a worker. Without credentials the OBS client
+cannot be constructed at all
 (`MissingCredentials`), so the run fails at startup ("cannot build the
 OBS client") before any package is processed — there is no per-package
 anonymous dedup search, and no package is queued on an unchecked dedup.

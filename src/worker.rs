@@ -8,8 +8,9 @@
 //!    open SR already targets the package?) — the queue entry may be
 //!    stale, so the checks run again at dispatch time, fail-closed,
 //! 3. resolves the branch project (the per-submission branch
-//!    subproject the branch lives in: config `home_project`, else
-//!    `home:{acting login}`, plus `:branches:<package>-<upstream
+//!    subproject the branch lives in: `home:{acting login}` — a
+//!    configured `home_project` is accepted only when it names
+//!    that same home — plus `:branches:<package>-<upstream
 //!    version>` — one subproject per submission, holding only that
 //!    one package; see `resolve_branch_project`),
 //! 4. builds the [`UpdatePlan`] — the structured, validated plan for
@@ -4209,15 +4210,19 @@ impl<'a> Worker<'a> {
     }
 
     /// Resolve the branch project (the per-submission branch
-    /// subproject the branch lives in): the base is config
-    /// `home_project` first, else `home:{acting login}` from the
-    /// entry's instance gateway view, plus
+    /// subproject the branch lives in): the base is the acting
+    /// login's own home (`home:{acting login}` from the entry's
+    /// instance gateway view; a configured `home_project` is
+    /// accepted only when it names that same home, and a
+    /// mismatch — or a config home with no acting login proven
+    /// — is an error, never a fallback), plus
     /// `:branches:<package>-<upstream version>` (see
     /// `branch_subproject_name`) — one subproject per submission,
     /// holding only that one package, so a sibling branched package
     /// or a shared home-project config can never leak into the
-    /// build. None when neither base is available. The view is the
-    /// one the caller already resolved for the entry, so a missing
+    /// build. None only when neither a config home nor an
+    /// acting login is known. The view is the one the caller
+    /// already resolved for the entry, so a missing
     /// client escalates before this runs and never falls through
     /// to the default's login here.
     ///
@@ -4521,13 +4526,18 @@ pub(crate) fn own_home_project(
         (true, None) => Ok(None),
         (true, Some(login)) => Ok(Some(format!("home:{login}"))),
         (false, None) => Err(format!(
-            "home_project {config_home:?} is configured but the OBS credential proves              no acting login to bind it to: configure GEECTL_OBS_USERNAME with              GEECTL_OBS_SSH_KEY (or the alias forms) so the acting identity is known"
+            "home_project {config_home:?} is configured but the OBS credential \
+             proves no acting login to bind it to: configure GEECTL_OBS_USERNAME \
+             with GEECTL_OBS_SSH_KEY (or the alias forms) so the acting identity \
+             is known"
         )),
         (false, Some(login)) if config_home == format!("home:{login}") => {
             Ok(Some(config_home.to_string()))
         }
         (false, Some(login)) => Err(format!(
-            "home_project {config_home:?} does not name the acting login {login:?}              (expected \"home:{login}\"): refusing to branch or file under another              user\'s home project"
+            "home_project {config_home:?} does not name the acting login {login:?} \
+             (expected \"home:{login}\"): refusing to branch or file under \
+             another user's home project"
         )),
     }
 }
@@ -4545,9 +4555,10 @@ pub(crate) fn own_home_project(
 /// builders) pass `own_home`, and another user's home branch
 /// refuses the same way; the maintenance builders pass `None`
 /// because their branch is the server-derived instance target
-/// and may be another maintainer's home branch. When the own
-/// home project is unknown only the branch shape can judge
-/// (see [`own_home_project`]).
+/// and may be another maintainer's home branch. The direct
+/// builders resolve the own home through [`own_home_project`]
+/// first and refuse an unknown or foreign one before calling,
+/// so a `None` own home here is only the maintenance case.
 pub(crate) fn cleanup_source_refusal(
     source_project: &str,
     own_home: Option<&str>,
