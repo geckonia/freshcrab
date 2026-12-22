@@ -60,29 +60,25 @@ enters a worker. The forge tokens (plain and per-host), the
 Gitea token, the Bugzilla, Redmine and Jira source keys, and
 the webhook URLs stay in the daemon process only.
 
-The OBS login is required in one of its forms, in geectl's
-precedence order — Signature, then Bearer, then Basic. With a
-username/password pair, both secrets hold real values. With
-the `GEECTL_OBS_APIKEY` drop-in below instead, the key wins
-over the Basic pair and the pair is never validated, but the
-unit still names both secrets, so they are still created,
-each holding a single space. The SSH-key drop-in below does
-not compose with that placeholder: a password source beside
-an SSH key is refused even when blank, and the shipped unit
-always names the password secret, so the Signature form
-needs a local unit copy with the password `Secret=` line
-removed (the username secret then holds the real username). The Gitea token secret likewise always exists:
-a real token when the deployment uses Gitea, otherwise a
-single space — geectl rejects a blank token rather than
-reading it as unconfigured, so the daemon records a Gitea
-credential misconfiguration and that arm stays unscannable;
-no placeholder reads as no Gitea configured. The `${VAR:- }`
-form below creates the single-space placeholder automatically
-when the variable is unset or empty:
+The OBS login is SSH-only: the username secret holds the real
+username and the SSH private key is a file secret mounted at
+`/run/secrets/freshcrab-geectl-obs-ssh-key`, named by the
+unit's `GEECTL_OBS_SSH_KEY` environment assignment. Register
+the key's public half with the identity provider first (SUSE
+ID: Settings, Credentials, Keys) or OBS rejects the signature.
+Password and API-key OBS credentials are refused, never
+presented: do not create those secrets. The Gitea token secret
+likewise always exists: a real token when the deployment uses
+Gitea, otherwise a single space — geectl rejects a blank token
+rather than reading it as unconfigured, so the daemon records
+a Gitea credential misconfiguration and that arm stays
+unscannable; no placeholder reads as no Gitea configured. The
+`${VAR:- }` form below creates the single-space placeholder
+automatically when the variable is unset or empty:
 
 ```sh
 printf '%s' "${GEECTL_OBS_USERNAME:- }" | podman secret create freshcrab-geectl-obs-username -
-printf '%s' "${GEECTL_OBS_PASSWORD:- }" | podman secret create freshcrab-geectl-obs-password -
+podman secret create freshcrab-geectl-obs-ssh-key "$HOME/.ssh/id_ed25519"
 printf '%s' "${GEECTL_GITEA_TOKEN:- }" | podman secret create freshcrab-gitea-token -
 ```
 
@@ -108,35 +104,28 @@ printf '%s' "${FRESHCRAB_SLACK_WEBHOOK_URL:- }" | podman secret create freshcrab
 ### Credentials the unit cannot list
 
 Some credential names depend on the deployment, so the unit
-cannot name them: the OBS API key alternative
-(`GEECTL_OBS_APIKEY`: Bearer auth, which wins over the
-username/password pair when both are set), the OBS SSH key
-alternative (`GEECTL_OBS_SSH_KEY`, with `GEECTL_OBS_USERNAME`:
-Signature auth, which wins over an API key, with a password
-beside the key refused — see the placeholder warning above;
-its value names a private key file, a public-key file whose
-companion private key or agent signs, or an agent-held key
-fingerprint, so a container deployment must also make that
-key, companion, or agent socket available to the daemon and
-its worker containers), the
-per-instance alias variables (`GEECTL_OBS_USERNAME_<ALIAS>`,
-`GEECTL_OBS_PASSWORD_<ALIAS>`, `GEECTL_OBS_APIKEY_<ALIAS>`,
-`GEECTL_OBS_SSH_KEY_<ALIAS>`, `GEECTL_GITEA_TOKEN_<ALIAS>`), the per-host forge tokens
+cannot name them: the per-instance alias variables
+(`GEECTL_OBS_USERNAME_<ALIAS>`, `GEECTL_OBS_SSH_KEY_<ALIAS>`,
+`GEECTL_GITEA_TOKEN_<ALIAS>`; the plain `GEECTL_OBS_SSH_KEY`
+form is wired in the unit itself), the per-host forge tokens
 (`GITHUB_TOKEN_<HOST>`, `GITLAB_TOKEN_<HOST>`, host uppercased
 with dots and dashes as underscores), and the agent provider
-key (`<PROVIDER>_API_KEY`, from the configured model). Add each
-one the deployment uses as a quadlet drop-in: create the
-podman secret, then name it in
+key (`<PROVIDER>_API_KEY`, from the configured model). An
+alias SSH key is a file secret like the plain one, with an
+environment assignment naming its mount path. Add each one the
+deployment uses as a quadlet drop-in: create the podman
+secret, then name it in
 `~/.config/containers/systemd/freshcrab.container.d/10-credentials.conf`:
 
 ```ini
 [Container]
-Secret=freshcrab-geectl-obs-apikey,type=env,target=GEECTL_OBS_APIKEY
+Secret=freshcrab-geectl-obs-ssh-key-suse,type=mount,target=/run/secrets/freshcrab-geectl-obs-ssh-key-suse
+Environment=GEECTL_OBS_SSH_KEY_SUSE=/run/secrets/freshcrab-geectl-obs-ssh-key-suse
 Secret=freshcrab-github-token-ghe-example-com,type=env,target=GITHUB_TOKEN_GHE_EXAMPLE_COM
 ```
 
 ```sh
-printf '%s' "$GEECTL_OBS_APIKEY" | podman secret create freshcrab-geectl-obs-apikey -
+podman secret create freshcrab-geectl-obs-ssh-key-suse "$HOME/.ssh/id_ed25519"
 printf '%s' "$GITHUB_TOKEN_GIT_EXAMPLE_COM" | podman secret create freshcrab-github-token-git-example-com -
 systemctl --user daemon-reload
 systemctl --user restart freshcrab.service
@@ -159,17 +148,11 @@ Without it, an alias's credentials are never enumerated and
 that instance is never polled.
 
 Only add a drop-in secret that holds a real value: a blank
-winning geectl credential (`GEECTL_OBS_APIKEY`, the alias
-variables) is rejected, not read as unconfigured. A blank
-losing form is never validated — a blank alias
-username/password pair beside a real alias API key resolves
-as Bearer, and a blank alias API key beside an alias SSH key
-resolves as Signature, the same precedence as the plain
-names — but a blank alias password beside an alias SSH key
-is refused, like the plain names. The `_FILE` credential
-variants name host paths and are not used in the container;
-the secret is the file's content, delivered as the plain
-variable.
+winning geectl credential (the alias variables) is rejected,
+not read as unconfigured. The `_FILE` credential variants
+name host paths and are not used in the container; the secret
+is the file's content, delivered as the plain variable or, for
+the SSH key, mounted as a file.
 
 The skill's human-run `secrets` subcommand ("run it yourself,
 never from an agent") does not transfer: provisioning is the

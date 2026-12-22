@@ -93,15 +93,10 @@ dry_run: true
 
 # The OBS home project the worker branches into (e.g.
 # home:<username>). Empty means: derive it from the acting OBS login
-# (home:{username}). A configured API key in the same credential
-# scope wins over Basic credentials there (with no Signature
-# credential configured, which would win over the API key) and
-# provides no login, so setting GEECTL_OBS_USERNAME alone does not
-# derive it. The worker needs a branch project to build an SR
-# payload; without one, live filing escalates and dry-run planning
-# notes the gap. Set this, or remove that scope's API key to use
-# Basic credentials, or configure an SSH key for Signature
-# credentials, before running with report_only: false.
+# (home:{username}) the SSH Signature credential carries. A set value
+# must name that same login; another user's home refuses. The worker
+# needs a branch project to build an SR payload; without one, live
+# filing escalates and dry-run planning notes the gap.
 home_project: ""
 
 # The Gitea instance the maintenance Gitea arm files to: the geectl

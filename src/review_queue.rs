@@ -6611,8 +6611,23 @@ pub fn enumerate_instances_with(
         let obs_credentials = match resolve_obs(&url) {
             Ok(None) => None,
             Ok(Some((creds, descriptor))) => {
-                obs_descriptor = Some(descriptor);
-                Some(creds)
+                // SSH-only policy: a resolved Basic pair or
+                // Bearer key is dropped here, never presented
+                // and never forwarded to a worker; the refusal
+                // is named like any other misconfiguration.
+                match crate::credential_policy::obs_descriptor_refusal(&descriptor)
+                    .or_else(|| crate::credential_policy::obs_credential_refusal(&creds))
+                {
+                    Some(refusal) => {
+                        reasons.push(format!("OBS credentials unusable: {refusal}"));
+                        obs_error = Some(refusal);
+                        None
+                    }
+                    None => {
+                        obs_descriptor = Some(descriptor);
+                        Some(creds)
+                    }
+                }
             }
             Err(e) => {
                 let message = e.to_string();
@@ -19597,14 +19612,14 @@ mod tests {
             alias: "default".to_string(),
             alias_configured: false,
             url: OBS_FILING_URL.to_string(),
-            obs_credentials: Some(Credentials::Basic {
+            obs_credentials: Some(Credentials::Signature {
                 username: "freshcrab".to_string(),
-                password: "test".to_string(),
+                key: geectl::auth::SignatureKey::File("id_ed25519".into()),
             }),
             gitea_credentials: Some(Credentials::Bearer {
                 token: "test".to_string(),
             }),
-            obs_descriptor: Some(obs_basic_descriptor()),
+            obs_descriptor: Some(obs_signature_descriptor()),
             gitea_descriptor: Some(gitea_bearer_descriptor()),
             obs_error: None,
             devel_gitea_credentials: Some(Credentials::Bearer {
@@ -28610,6 +28625,14 @@ mod tests {
         .unwrap()
     }
 
+    fn obs_signature_descriptor() -> ResolvedCredential {
+        test_descriptor(
+            CredentialForm::ObsSignature,
+            "GEECTL_OBS_SSH_KEY",
+            Some("GEECTL_OBS_USERNAME"),
+        )
+    }
+
     fn obs_basic_descriptor() -> ResolvedCredential {
         test_descriptor(
             CredentialForm::ObsBasic,
@@ -28638,11 +28661,11 @@ mod tests {
             &|url| {
                 if url == "https://api.opensuse.org" {
                     Ok(Some((
-                        Credentials::Basic {
+                        Credentials::Signature {
                             username: "u".to_string(),
-                            password: "p".to_string(),
+                            key: geectl::auth::SignatureKey::File("id_ed25519".into()),
                         },
-                        obs_basic_descriptor(),
+                        obs_signature_descriptor(),
                     )))
                 } else {
                     Err(err(
@@ -28689,7 +28712,6 @@ mod tests {
         assert!(gitea.gitea_credentials.is_some());
     }
 
-
     #[test]
     fn enumerate_refuses_non_signature_obs_credentials() {
         // SSH-only policy: a Basic pair or a Bearer API key is
@@ -28726,9 +28748,7 @@ mod tests {
                 &|_| Ok(None),
             );
             assert!(
-                scan.instances
-                    .iter()
-                    .all(|i| i.obs_credentials.is_none()),
+                scan.instances.iter().all(|i| i.obs_credentials.is_none()),
                 "non-Signature OBS credentials must not scan: {scan:?}"
             );
             assert!(
@@ -28784,11 +28804,11 @@ mod tests {
                 &|url| {
                     if url == alias_url {
                         Ok(Some((
-                            Credentials::Basic {
+                            Credentials::Signature {
                                 username: "u".to_string(),
-                                password: crate::test_support::fake_password(),
+                                key: geectl::auth::SignatureKey::File("id_ed25519".into()),
                             },
-                            obs_basic_descriptor(),
+                            obs_signature_descriptor(),
                         )))
                     } else {
                         Ok(None)
@@ -28833,11 +28853,11 @@ mod tests {
             &|url| {
                 if url == "https://api.opensuse.org" {
                     Ok(Some((
-                        Credentials::Basic {
+                        Credentials::Signature {
                             username: "u".to_string(),
-                            password: "p".to_string(),
+                            key: geectl::auth::SignatureKey::File("id_ed25519".into()),
                         },
-                        obs_basic_descriptor(),
+                        obs_signature_descriptor(),
                     )))
                 } else {
                     Ok(None)
@@ -28888,11 +28908,11 @@ mod tests {
             &|url| {
                 if url == "https://api.opensuse.org" {
                     Ok(Some((
-                        Credentials::Basic {
+                        Credentials::Signature {
                             username: "u".to_string(),
-                            password: "p".to_string(),
+                            key: geectl::auth::SignatureKey::File("id_ed25519".into()),
                         },
-                        obs_basic_descriptor(),
+                        obs_signature_descriptor(),
                     )))
                 } else {
                     Ok(None)
@@ -28949,11 +28969,11 @@ mod tests {
             &|url| {
                 if url == "https://api.other.example.org" {
                     Ok(Some((
-                        Credentials::Basic {
+                        Credentials::Signature {
                             username: "u".to_string(),
-                            password: "p".to_string(),
+                            key: geectl::auth::SignatureKey::File("id_ed25519".into()),
                         },
-                        obs_basic_descriptor(),
+                        obs_signature_descriptor(),
                     )))
                 } else {
                     Ok(None)
@@ -29010,11 +29030,11 @@ mod tests {
             "https://src.opensuse.org",
             &|_| {
                 Ok(Some((
-                    Credentials::Basic {
+                    Credentials::Signature {
                         username: "u".to_string(),
-                        password: "p".to_string(),
+                        key: geectl::auth::SignatureKey::File("id_ed25519".into()),
                     },
-                    obs_basic_descriptor(),
+                    obs_signature_descriptor(),
                 )))
             },
             &|_| Ok(None),
@@ -29052,11 +29072,11 @@ mod tests {
             &|url| {
                 if url == "https://api.other.example.org" || url == "https://api.opensuse.org" {
                     Ok(Some((
-                        Credentials::Basic {
+                        Credentials::Signature {
                             username: "u".to_string(),
-                            password: "p".to_string(),
+                            key: geectl::auth::SignatureKey::File("id_ed25519".into()),
                         },
-                        obs_basic_descriptor(),
+                        obs_signature_descriptor(),
                     )))
                 } else {
                     Ok(None)
@@ -29136,11 +29156,11 @@ mod tests {
             &|url| {
                 if url == "https://both.example.org" {
                     Ok(Some((
-                        Credentials::Basic {
+                        Credentials::Signature {
                             username: "u".to_string(),
-                            password: "p".to_string(),
+                            key: geectl::auth::SignatureKey::File("id_ed25519".into()),
                         },
-                        obs_basic_descriptor(),
+                        obs_signature_descriptor(),
                     )))
                 } else {
                     Ok(None)
@@ -29185,11 +29205,11 @@ mod tests {
             &|url| {
                 if url == "https://api.opensuse.org" {
                     Ok(Some((
-                        Credentials::Basic {
+                        Credentials::Signature {
                             username: "u".to_string(),
-                            password: "p".to_string(),
+                            key: geectl::auth::SignatureKey::File("id_ed25519".into()),
                         },
-                        obs_basic_descriptor(),
+                        obs_signature_descriptor(),
                     )))
                 } else {
                     Err(err(
@@ -29247,11 +29267,11 @@ mod tests {
             &|url| {
                 if url == "https://api.opensuse.org" {
                     Ok(Some((
-                        Credentials::Basic {
+                        Credentials::Signature {
                             username: "u".to_string(),
-                            password: "p".to_string(),
+                            key: geectl::auth::SignatureKey::File("id_ed25519".into()),
                         },
-                        obs_basic_descriptor(),
+                        obs_signature_descriptor(),
                     )))
                 } else {
                     Err(err(
@@ -30667,9 +30687,9 @@ mod tests {
                     alias: "default".to_string(),
                     alias_configured: false,
                     url: OBS_FILING_URL.to_string(),
-                    obs_credentials: Some(Credentials::Basic {
+                    obs_credentials: Some(Credentials::Signature {
                         username: "freshcrab".to_string(),
-                        password: "test".to_string(),
+                        key: geectl::auth::SignatureKey::File("id_ed25519".into()),
                     }),
                     gitea_credentials: None,
                     obs_descriptor: None,
@@ -30682,9 +30702,9 @@ mod tests {
                     alias: "filing".to_string(),
                     alias_configured: false,
                     url: "https://staging.obs.example".to_string(),
-                    obs_credentials: Some(Credentials::Basic {
+                    obs_credentials: Some(Credentials::Signature {
                         username: "freshcrab".to_string(),
-                        password: "test".to_string(),
+                        key: geectl::auth::SignatureKey::File("id_ed25519".into()),
                     }),
                     gitea_credentials: None,
                     obs_descriptor: None,

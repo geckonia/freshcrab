@@ -1455,10 +1455,15 @@ fn file_pending_filing(
     // inside a `file_*` restores the attempt the lock take spent;
     // a POST-failure Retryable keeps it — the POST may have landed.
     // The acting home project the cleanup-carrying builders
-    // judge their source against: config `home_project` first,
-    // else this instance view's acting login — the base the
-    // worker branched under.
-    let own_home = own_home_project(&config.home_project, gateway.acting_login().as_deref());
+    // judge their source against: this instance view's acting
+    // login, with config `home_project` accepted only when it
+    // names that login's home — the base the worker branched
+    // under. An identity mismatch escalates before any filing
+    // leg runs.
+    let own_home = match own_home_project(&config.home_project, gateway.acting_login().as_deref()) {
+        Ok(own_home) => own_home,
+        Err(reason) => return FileOutcome::Fatal { reason },
+    };
     let outcome = match filing.kind.as_str() {
         "submit" => file_submit(
             queue,
@@ -2205,10 +2210,21 @@ fn exact_open_submit_request(
         ));
     }
     let acting_login = gateway.acting_login();
-    let acting_login = acting_login
+    let Some(acting_login) = acting_login
         .as_deref()
         .map(str::trim)
-        .filter(|login| !login.is_empty());
+        .filter(|login| !login.is_empty())
+    else {
+        // No proven acting identity: the creator leg cannot
+        // prove an open request is ours, so nothing is adopted
+        // and the caller defers instead of adopting blind.
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "cannot judge an exact open submit request: no acting OBS identity is \
+             proven (configure GEECTL_OBS_USERNAME with GEECTL_OBS_SSH_KEY, or the \
+             alias forms)",
+        ));
+    };
     let mut exact: Vec<String> = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     for id in &ids {
@@ -2244,9 +2260,9 @@ fn exact_open_submit_request(
 /// and `RequestAction::Submit` field is judged or named here —
 /// no field is discarded unseen:
 ///
-/// * `creator` equals the acting login when one is known (a
-///   credential with no username proves no creator, so the leg
-///   abstains and the content legs decide);
+/// * `creator` equals the acting login (the caller refuses
+///   the lookup outright with no proven acting identity, so
+///   this leg never abstains);
 /// * `description` equals the filing's — the text carries the
 ///   version, changes and CVEs the filing claims;
 /// * `title`, `priority` and `accept_at` are unset: the filing
@@ -2271,7 +2287,7 @@ fn exact_submit_source_rev<'a>(
     request: &'a Request,
     filing: &PendingFiling,
     package: &str,
-    acting_login: Option<&str>,
+    acting_login: &str,
 ) -> Option<&'a str> {
     let Request {
         id: _,
@@ -2292,9 +2308,7 @@ fn exact_submit_source_rev<'a>(
     {
         return None;
     }
-    if let Some(acting_login) = acting_login
-        && creator != acting_login
-    {
+    if creator != acting_login {
         return None;
     }
     let geectl::obs::RequestStateInfo {
@@ -2367,7 +2381,17 @@ fn build_submit_payload(
     // and a foreign source refuses (escalates) here instead of
     // filing a request whose acceptance deletes it, or filing
     // silently without cleanup and masking the wrong source.
-    if let Some(refusal) = cleanup_source_refusal(&filing.source_project, own_home) {
+    // Without a proven acting home the source identity is
+    // unproven and the payload refuses outright, never
+    // shape-only.
+    let Some(own_home) = own_home else {
+        return Err(format!(
+            "cannot build the submit payload for {package}: no acting OBS identity \
+             is proven (configure GEECTL_OBS_USERNAME with GEECTL_OBS_SSH_KEY, or the \
+             alias forms), so the branch source cannot be proven the acting user\'s own"
+        ));
+    };
+    if let Some(refusal) = cleanup_source_refusal(&filing.source_project, Some(own_home)) {
         return Err(format!(
             "cannot build the submit payload for {package}: {refusal}"
         ));
@@ -3444,10 +3468,12 @@ fn maintenance_package_parity(
 /// its own name. `gateway` is the entry's resolved view (the
 /// caller resolves it before the lock take), so both legs read
 /// through that view and the stranded leg's login is the view's
-/// own: a view with no login abstains instead of judging under
-/// another instance's identity. Without an instance on the entry
-/// or a filing instance to fall back to, no forward is evaluated,
-/// so the stranded leg abstains and only the landed leg judges.
+/// own: a view with no proven login cannot judge the leg, so
+/// the filing defers instead of filing under an unproven
+/// identity or judging under another instance's. Without an
+/// instance on the entry or a filing instance to fall back to,
+/// no forward is evaluated, so the stranded leg abstains and
+/// only the landed leg judges.
 fn stranded_or_landed(
     queue: &Queue,
     gateway: &dyn ObsGateway,
@@ -3487,7 +3513,11 @@ fn stranded_or_landed(
         .acting_login()
         .filter(|login| !login.trim().is_empty())
     else {
-        return Ok(None);
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "cannot judge the stranded-forward leg: no acting OBS identity is proven \
+             (configure GEECTL_OBS_USERNAME with GEECTL_OBS_SSH_KEY, or the alias forms)",
+        ));
     };
     let now = now_unix();
     let candidates = forward_candidates(queue, instance, now);
@@ -4179,7 +4209,7 @@ fn evaluate_forward_for_record(
         .filter(|login| !login.trim().is_empty())
     else {
         let reason = format!(
-            "the forward state for {} could not be judged this cycle: the instance carries no acting login (a configured API key in the same credential scope wins over Basic credentials in that scope, and no Signature credential is configured there (Signature would win over the API key); remove that scope's API key (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_APIKEY[_FILE]_<ALIAS>) to use Basic credentials, or configure an SSH key for Signature credentials)",
+            "the forward state for {} could not be judged this cycle: the instance carries no acting login (OBS authentication is SSH-only: configure GEECTL_OBS_USERNAME with GEECTL_OBS_SSH_KEY, or the alias forms)",
             candidate.package
         );
         set_submitter_retry(queue, candidate, &reason, dry_run)?;
@@ -8654,7 +8684,6 @@ mod tests {
         )
     }
 
-
     #[test]
     fn direct_exact_open_sr_without_acting_login_is_not_adopted() {
         // Identity fail-closed: with no acting login the
@@ -9197,29 +9226,21 @@ mod tests {
         )
         .expect("parse multi-action request");
         assert!(
-            exact_submit_source_rev(
-                &request,
-                &submit_filing("tree".to_string()),
-                "foo",
-                Some("alice"),
-            )
-            .is_none()
+            exact_submit_source_rev(&request, &submit_filing("tree".to_string()), "foo", "alice",)
+                .is_none()
         );
-        // The creator leg abstains when no acting login is known
-        // and decides when one is: the exact request reads exact
-        // with no login and with its creator as the login, and
-        // foreign under another login.
+        // The creator leg always decides: the exact request
+        // reads exact only under its creator as the acting
+        // login, and foreign under another login. With no
+        // proven login the caller refuses the lookup outright
+        // (see direct_exact_open_sr_without_acting_login_is_not_adopted).
         let exact = exact_open_submit_request("1407813");
         let filing = submit_filing("tree".to_string());
         assert_eq!(
-            exact_submit_source_rev(&exact, &filing, "foo", None),
+            exact_submit_source_rev(&exact, &filing, "foo", "alice"),
             Some("currentrev123")
         );
-        assert_eq!(
-            exact_submit_source_rev(&exact, &filing, "foo", Some("alice")),
-            Some("currentrev123")
-        );
-        assert!(exact_submit_source_rev(&exact, &filing, "foo", Some("mallory")).is_none());
+        assert!(exact_submit_source_rev(&exact, &filing, "foo", "mallory").is_none());
     }
 
     #[test]
@@ -17565,15 +17586,9 @@ mod tests {
         let ForwardOutcome::Skipped(reason) = outcome else {
             panic!("a loginless view abstains");
         };
-        assert!(
-            reason.contains("configured API key in the same credential scope wins over Basic"),
-            "{reason}"
-        );
-        assert!(reason.contains("remove that scope's API key"), "{reason}");
-        assert!(
-            reason.contains("GEECTL_OBS_APIKEY[_FILE]_<ALIAS>"),
-            "{reason}"
-        );
+        assert!(reason.contains("no acting login"), "{reason}");
+        assert!(reason.contains("SSH-only"), "{reason}");
+        assert!(reason.contains("GEECTL_OBS_SSH_KEY"), "{reason}");
     }
 
     fn forward_gateway() -> FakeObsGateway {

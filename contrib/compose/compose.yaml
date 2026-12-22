@@ -82,19 +82,16 @@ services:
       - --config
       - /etc/freshcrab/config/config.yaml
     environment:
-      # Credential files, delivered as compose secrets below. The
-      # OBS password and the Gitea token are read from files so the
-      # values never appear in `compose config` output or argv.
-      # The OBS username pairing with the password (or the SSH
-      # key) is not secret and geectl reads it only as the plain
-      # GEECTL_OBS_USERNAME variable, so it lives in ./daemon.env
-      # below — there is no GEECTL_OBS_USERNAME_FILE reader, and
-      # a password without a username refuses to start.
-      # API-key and SSH-key alternatives are commented out further
-      # down: enable exactly the form the deployment uses.
-      GEECTL_OBS_PASSWORD_FILE: /run/secrets/obs_password
-      # GEECTL_OBS_APIKEY_FILE: /run/secrets/obs_apikey
-      # GEECTL_OBS_SSH_KEY: /run/secrets/obs_ssh_key
+      # Credential files, delivered as compose secrets and bind
+      # mounts below so the values never appear in
+      # `compose config` output or argv. OBS authentication is
+      # SSH-only: GEECTL_OBS_SSH_KEY names the mounted private
+      # key, and the username pairing with it is not secret and
+      # geectl reads it only as the plain GEECTL_OBS_USERNAME
+      # variable, so it lives in ./daemon.env below — there is
+      # no GEECTL_OBS_USERNAME_FILE reader. Password and API-key
+      # OBS credentials are refused, never presented.
+      GEECTL_OBS_SSH_KEY: /run/secrets/obs_ssh_key
       GEECTL_GITEA_TOKEN_FILE: /run/secrets/gitea_token
       # Daemon/UI bearer token (32-512 printable ASCII, no
       # whitespace). The same secret is mounted into the UI, which
@@ -112,10 +109,8 @@ services:
       - path: ./daemon.env
         required: false
     secrets:
-      - obs_password
       - gitea_token
       - api_token
-      # - obs_apikey   # GEECTL_OBS_APIKEY_FILE alternative
     volumes:
       - freshcrab-state:/var/lib/freshcrab
       - freshcrab-queue:/var/lib/freshcrab/queue
@@ -142,15 +137,15 @@ services:
       # compose.yaml when relocating the deployment and point the
       # mount at ./review_ruleset.json instead.
       - ../../review_ruleset.json:/etc/freshcrab/review_ruleset.json:ro,z
-      # OBS SSH-key alternative (Signature auth): uncomment with
-      # GEECTL_OBS_SSH_KEY below. The key file must exist first;
+      # The OBS SSH private key (Signature auth, the only OBS
+      # credential form). The key file must exist first;
       # a missing bind source is created as a directory by docker
       # and refused outright by podman. The :z relabels it for
       # SELinux like every other bind mount here. Readability is
       # the core-secret rule (README.md): rootless podman maps
       # uid 0 to the operator, rootful docker needs the u:0 ACL
       # because cap_drop: ALL removes DAC override.
-      # - ./secrets/obs_ssh_key:/run/secrets/obs_ssh_key:ro,z
+      - ./secrets/obs_ssh_key:/run/secrets/obs_ssh_key:ro,z
     tmpfs:
       - /tmp
       - /var/cache/freshcrab
@@ -451,10 +446,6 @@ volumes:
 # README.md specifies per service uid; a secret a disabled
 # profile names is not read.
 secrets:
-  obs_password:
-    file: ./secrets/obs_password.txt
-  # obs_apikey:
-  #   file: ./secrets/obs_apikey.txt
   gitea_token:
     file: ./secrets/gitea_token.txt
   api_token:

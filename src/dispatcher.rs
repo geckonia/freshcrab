@@ -7561,10 +7561,9 @@ pub(crate) mod tests {
         assert!(err.contains("OBS authentication rejected"), "{err}");
         // The hint names every credential source, not only the
         // plain pair: the rejection can come from an alias's
-        // variables, a `_FILE` variant, or the API key, and the
-        // operator must check the right ones.
-        assert!(err.contains("GEECTL_OBS_*_<ALIAS>"), "{err}");
-        assert!(err.contains("GEECTL_OBS_APIKEY"), "{err}");
+        // variables, and the operator must check the right ones.
+        assert!(err.contains("GEECTL_OBS_USERNAME_<ALIAS>"), "{err}");
+        assert!(err.contains("GEECTL_OBS_SSH_KEY"), "{err}");
         // bar was never reached: the batch stopped at foo — the
         // open-SR check ran only for foo, never for bar — so both
         // entries are still pending.
@@ -7596,6 +7595,7 @@ pub(crate) mod tests {
 
         let mut queue = Queue::open(&path).unwrap();
         let mut gateway = FakeObsGateway::new();
+        gateway.acting_login = Some("scarabeus_iv".to_string());
         gateway.maintenance_pool = Ok(PoolResolution {
             owner: "pool".to_string(),
             repo: "foo".to_string(),

@@ -113,11 +113,11 @@ below, after the per-profile files.
 Core profile:
 
 ```sh
-printf '%s' "$OBS_PASSWORD" > secrets/obs_password.txt
+install -m 600 "$HOME/.ssh/id_ed25519" secrets/obs_ssh_key
 printf '%s' "$GITEA_TOKEN" > secrets/gitea_token.txt
 # Daemon/UI bearer token: 32-512 printable ASCII, no whitespace.
 openssl rand -hex 32 > secrets/api_token.txt
-chmod 600 secrets/obs_password.txt
+chmod 600 secrets/obs_ssh_key
 chmod 600 secrets/gitea_token.txt
 chmod 600 secrets/api_token.txt
 ```
@@ -127,27 +127,17 @@ below as here: the mode never depends on the shell's umask,
 which a later block or a rotation in a fresh shell would not
 carry.
 
-The OBS login is required in one of its forms, in geectl's
-precedence order — Signature, then Bearer, then Basic, with a
-password beside an SSH key refused. Username/password
-is the default above: the password is the secret file, and the
-username — not secret, and read by geectl only as the plain
+The OBS login is SSH-only: the private key at
+`secrets/obs_ssh_key` at mode `0600`, mounted read-only and named by
+`GEECTL_OBS_SSH_KEY` in `compose.yaml`, and the username —
+not secret, and read by geectl only as the plain
 `GEECTL_OBS_USERNAME` variable, with no `_FILE` form — goes in
-`daemon.env`. For the API-key (Bearer) form, create
-`secrets/obs_apikey.txt` at mode `0600`, uncomment the
-`obs_apikey` secret and
-`GEECTL_OBS_APIKEY_FILE` in `compose.yaml`, leave
-`GEECTL_OBS_USERNAME` blank, and set `home_project` in
-`config/config.yaml` (a key provides no login to derive it from);
-Bearer wins over Basic, so the password secret may stay, but
-enabling exactly one form keeps the deployment unambiguous.
-For the SSH-key (Signature) form, put the key at
-`secrets/obs_ssh_key` at mode `0600`, uncomment its mount and
-`GEECTL_OBS_SSH_KEY`, keep the username in `daemon.env`, and
-comment out `GEECTL_OBS_PASSWORD_FILE` and the `obs_password`
-secret: a password source beside an SSH key is refused, even
-a blank placeholder one.
-A blank geectl credential is rejected, not
+`daemon.env`. Register the key's public half with the identity
+provider first (SUSE ID: Settings, Credentials, Keys) or OBS
+rejects the signature. Password and API-key OBS credentials
+are refused, never presented: do not create those files, and
+leave no `GEECTL_OBS_PASSWORD`/`GEECTL_OBS_APIKEY` variable in
+`daemon.env`. A blank geectl credential is rejected, not
 read as unconfigured: with no Gitea deployment, the token file
 holds a single space and that arm stays unscannable, the same
 placeholder the Quadlet unit uses.
@@ -252,12 +242,11 @@ read with an ACL, keeping operator ownership and edit access
 (no sudo needed):
 
 ```sh
-setfacl -m u:0:r-- secrets/obs_password.txt
+setfacl -m u:0:r-- secrets/obs_ssh_key
 setfacl -m u:0:r-- secrets/gitea_token.txt
 setfacl -m u:0:r-- secrets/api_token.txt
 setfacl -m u:0:r-- secrets/ui_password_hash.txt
-# plus secrets/obs_apikey.txt / secrets/obs_ssh_key when the
-# API-key / SSH-key form is the one in use
+# (secrets/obs_ssh_key above is the OBS SSH private key)
 ```
 
 (`sudo chown 0:0` at mode `0600` works too, at the rotation
@@ -341,15 +330,20 @@ bits only and would report an ACL-granted file unreadable:
 
 ```sh
 # Core secret files, as the uid-0 daemon/UI read them
-# (podman shown; docker takes the same flags). Add
-# obs_apikey / obs_ssh_key when that form is in use:
-for f in obs_password gitea_token api_token ui_password_hash; do
+# (podman shown; docker takes the same flags). The OBS SSH
+# key carries no .txt suffix and is probed after the loop:
+for f in gitea_token api_token ui_password_hash; do
   podman run --rm --network none --cap-drop ALL \
     --security-opt no-new-privileges:true \
     -v "$PWD/secrets/$f.txt:/run/secrets/$f:ro" \
     docker.io/library/alpine:3.22 head -c 1 "/run/secrets/$f" >/dev/null \
     || echo "unreadable as uid 0 with cap_drop ALL: secrets/$f.txt"
 done
+podman run --rm --network none --cap-drop ALL \
+  --security-opt no-new-privileges:true \
+  -v "$PWD/secrets/obs_ssh_key:/run/secrets/obs_ssh_key:ro,z" \
+  docker.io/library/alpine:3.22 head -c 1 /run/secrets/obs_ssh_key >/dev/null \
+  || echo "unreadable as uid 0 with cap_drop ALL: secrets/obs_ssh_key"
 # uid-65532 profiles, only the ones enabled:
 podman run --rm --network none --cap-drop ALL \
   --security-opt no-new-privileges:true --user 65532:65532 \

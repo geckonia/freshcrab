@@ -1151,17 +1151,17 @@ via environment variables
 (GitHub Actions secrets in CI, podman secrets in the container). Every run,
 report-only included, needs OBS credentials: since geectl 0.4.0 no anonymous
 OBS client is built, so the Factory and devel-project reads are authenticated
-reads. The credentials for the default instance resolve through geectl's
-per-URL resolver over the config file's `[instances]` table and the
-environment — the alias variables and the `_FILE` variants work the same
-for the watcher, the pipeline, and the review queue, in geectl's
-precedence order — Signature, then Bearer, then Basic: a username
-with an SSH key (`GEECTL_OBS_SSH_KEY`) authenticates with HTTP
-Signature and wins over an API key in the same credential scope,
-an API key (`GEECTL_OBS_APIKEY[_FILE]`) authenticates with a
-Bearer token and wins over Basic credentials in that scope, and a
-username/password pair uses HTTP Basic auth. A password source
-beside an SSH key in one scope is refused. Without any credentials the
+reads. OBS authentication is SSH-only: the credentials for the default
+instance resolve through geectl's per-URL resolver over the config
+file's `[instances]` table and the environment — the alias variables
+work the same for the watcher, the pipeline, and the review queue —
+and only a username with an SSH key (`GEECTL_OBS_USERNAME` /
+`GEECTL_OBS_SSH_KEY`, or the alias forms) is accepted, authenticating
+with HTTP Signature. A password pair, an API key, a bare SSH key, or a
+blank username is refused at resolution and never presented or
+forwarded to a worker; the Signature username is the acting login
+filings, branch projects and adoption bind to, and a configured
+`home_project` must name that login. Without credentials the
 OBS client cannot be constructed at all, so the run fails at startup
 before any package is processed — there is no per-package anonymous
 dedup search, and no package is queued on an unchecked dedup. The

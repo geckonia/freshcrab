@@ -1008,6 +1008,26 @@ fn note_obs_auth(auth_failed: &std::cell::Cell<bool>, error: geectl::error::Geec
     error.to_string()
 }
 
+/// The SSH-only policy at the broker's resolution boundary:
+/// the broker re-resolves the daemon credential per operation,
+/// so enumeration's gate does not cover it. A refused form
+/// (password, API key, bare key, blank username, none) is
+/// never presented and latches the broker like any OBS
+/// authentication failure, so later operations refuse locally
+/// instead of re-resolving the same refused credential.
+fn policy_checked_obs_credentials(
+    credentials: geectl::auth::Credentials,
+    auth_failed: &std::cell::Cell<bool>,
+) -> Result<geectl::auth::Credentials, String> {
+    match crate::credential_policy::obs_credential_refusal(&credentials) {
+        Some(refusal) => {
+            auth_failed.set(true);
+            Err(refusal)
+        }
+        None => Ok(credentials),
+    }
+}
+
 /// One scoped execution's resolved inputs: the daemon OBS
 /// client, the effective instance URL, and the daemon config
 /// (file form for instance/transport resolution, effective
@@ -1036,7 +1056,7 @@ struct ScopedClient<'a> {
 /// worker-writable checkout record to it even when the stamp
 /// itself was empty. Config-load failures are not
 /// authentication presentations and do not latch; credential
-/// resolution failures do.
+/// resolution failures and SSH-only policy refusals do.
 fn scoped_client<'a>(
     http: &'a geectl::http::UreqClient,
     scope: &BrokerScope,
@@ -1057,6 +1077,7 @@ fn scoped_client<'a>(
     let credentials =
         geectl::auth::EnvObsAuth::credentials_for_url(url, default_url, &file_config.instances)
             .map_err(|e| note_obs_auth(auth_failed, e))?;
+    let credentials = policy_checked_obs_credentials(credentials, auth_failed)?;
     let client = geectl::obs::ObsClient::with_base_and_credentials(http, url, credentials)
         .map_err(|e| e.to_string())?;
     Ok(ScopedClient {
@@ -2269,6 +2290,54 @@ mod tests {
             .execute(&scope(), &BrokerOp::Branch)
             .expect_err("latched broker refuses locally");
         assert!(err.contains("refusing further OBS operations"), "{err}");
+    }
+
+    #[test]
+    fn broker_refuses_non_ssh_credentials_and_latches() {
+        // The broker re-resolves the daemon credential per
+        // operation: a password pair, an API key, a bare key,
+        // a blank-username Signature, or no credential refuses
+        // before presentation and latches, exactly like an OBS
+        // authentication failure. Only a Signature credential
+        // with a username passes, unlatching nothing.
+        for credentials in [
+            geectl::auth::Credentials::Basic {
+                username: "alice".to_string(),
+                password: "secret".to_string(),
+            },
+            geectl::auth::Credentials::Bearer {
+                token: "token".to_string(),
+            },
+            geectl::auth::Credentials::SshKey {
+                path: "id_ed25519".into(),
+            },
+            geectl::auth::Credentials::Signature {
+                username: "  ".to_string(),
+                key: geectl::auth::SignatureKey::File("id_ed25519".into()),
+            },
+            geectl::auth::Credentials::None,
+        ] {
+            let cell = std::cell::Cell::new(false);
+            let err = policy_checked_obs_credentials(credentials, &cell)
+                .expect_err("non-SSH credential must refuse at the broker");
+            assert!(cell.get(), "refusal latches: {err}");
+            assert!(!err.contains("secret"), "{err}");
+            assert!(!err.contains("token"), "{err}");
+        }
+        let cell = std::cell::Cell::new(false);
+        let passed = policy_checked_obs_credentials(
+            geectl::auth::Credentials::Signature {
+                username: "alice".to_string(),
+                key: geectl::auth::SignatureKey::File("id_ed25519".into()),
+            },
+            &cell,
+        )
+        .expect("Signature credential passes");
+        assert!(matches!(
+            passed,
+            geectl::auth::Credentials::Signature { .. }
+        ));
+        assert!(!cell.get());
     }
 
     #[test]

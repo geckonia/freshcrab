@@ -136,7 +136,7 @@ pub fn check_forward(
     else {
         return unreadable(
             Some(project),
-            "no acting login: the selected OBS credentials provide no username (a bearer token alone provides no username, and a configured API key in the same credential scope wins over Basic credentials in that scope, and no Signature credential is configured there (Signature would win over the API key); remove that scope's API key (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_APIKEY[_FILE]_<ALIAS>) to use Basic credentials, or configure an SSH key for Signature credentials)".to_string(),
+            "no acting login: the instance carries no proven OBS identity (OBS authentication is SSH-only: configure GEECTL_OBS_USERNAME with GEECTL_OBS_SSH_KEY, or the alias forms)".to_string(),
         );
     };
     let inputs = match forward_input_for_package(
@@ -394,28 +394,12 @@ mod tests {
         assert_eq!(report.exit_code(), 5);
         assert!(report.gate_reason.contains("no acting login"));
         assert!(
-            report
-                .gate_reason
-                .contains("Signature would win over the API key"),
+            report.gate_reason.contains("SSH-only"),
             "{}",
             report.gate_reason
         );
         assert!(
-            report
-                .gate_reason
-                .contains("configured API key in the same credential scope wins over Basic"),
-            "{}",
-            report.gate_reason
-        );
-        assert!(
-            report.gate_reason.contains("remove that scope's API key"),
-            "{}",
-            report.gate_reason
-        );
-        assert!(
-            report
-                .gate_reason
-                .contains("GEECTL_OBS_APIKEY[_FILE]_<ALIAS>"),
+            report.gate_reason.contains("GEECTL_OBS_SSH_KEY"),
             "{}",
             report.gate_reason
         );

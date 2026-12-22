@@ -83,16 +83,15 @@ and Leap SR filing are still open. Do not add a Leap target.
    take a while). `--packages foo` on the command line overrides
    the list for one run and is the fastest first check.
 
-3. **Give it OBS credentials — SSH Signature first.** Every run,
+3. **Give it OBS credentials — SSH Signature only.** Every run,
    report-only included, needs them: there is no anonymous OBS
    client, the Factory and devel-project reads are authenticated,
    and without credentials the run fails at startup before any
-   package is processed. The preferred form is a username plus an
-   SSH key whose public half is registered on the OBS profile
-   (HTTP Signature); it wins over a Bearer API key
-   (`GEECTL_OBS_APIKEY`), which wins over a username/password
-   Basic pair. A password beside an SSH key in the same scope is
-   refused — unset the password entirely.
+   package is processed. The one accepted form is a username
+   plus an SSH key whose public half is registered with the
+   identity provider (SUSE ID: Settings, Credentials, Keys).
+   Password and API-key credentials are refused, never
+   presented — unset them entirely.
 
    ```sh
    export GEECTL_OBS_USERNAME=<username>
@@ -273,9 +272,9 @@ using the other sources also passes, each with its own `-e` and
 value pre-exported: `GITLAB_TOKEN`, `GEECTL_GITEA_TOKEN`,
 `BUGZILLA_API_KEY`, `REDMINE_API_KEY`, `JIRA_USER` / `JIRA_TOKEN`,
 the `FRESHCRAB_DISCORD_WEBHOOK_URL` / `FRESHCRAB_SLACK_WEBHOOK_URL`
-notification URLs, and the deployment-specific names (the
-`GEECTL_OBS_APIKEY` alternative, per-instance alias and per-host
-variables, the agent provider key) — the full set and its
+notification URLs, and the deployment-specific names
+(per-instance alias and per-host variables, the agent provider
+key) — the full set and its
 blank-value semantics are in `docs/runbook.md` (Credentials).
 
 `--live --testing` does the real work and files nothing. `--network host`
@@ -319,12 +318,12 @@ is built, so the Factory and devel-project reads are authenticated reads. The
 open-submit-request dedup check uses the OBS search API, which has no
 public equivalent — without OBS credentials the run fails at startup
 before any package is processed, so nothing is ever queued on an
-unchecked dedup. The credentials resolve in geectl's precedence
-order — Signature (`GEECTL_OBS_USERNAME` / `GEECTL_OBS_SSH_KEY`),
-then Bearer (`GEECTL_OBS_APIKEY`, which wins over Basic), then
-Basic (`GEECTL_OBS_USERNAME` / `GEECTL_OBS_PASSWORD`), with a
-password beside an SSH key refused; filing a submit request
-needs them too.
+unchecked dedup. OBS authentication is SSH-only: a username
+plus an SSH key (`GEECTL_OBS_USERNAME` / `GEECTL_OBS_SSH_KEY`,
+or the alias forms) is the one accepted credential; password
+and API-key forms are refused at startup and never presented,
+and filing a submit request needs the Signature credential
+too.
 
 ## Deployment
 
@@ -353,8 +352,8 @@ are pinned release versions in `.env` (there is no `latest`; only
 the core pin is required to render, an optional profile enabled
 without its pin fails instead of floating); secrets
 enter as compose secret files and env files under
-`contrib/compose/`, never baked into an image — the OBS
-password, API key or SSH key, the Gitea token, the daemon/UI
+`contrib/compose/`, never baked into an image — the OBS SSH
+key, the Gitea token, the daemon/UI
 bearer token and the UI password hash as secret files, and the
 OBS username (not secret, no `_FILE` reader), forge tokens and
 source keys through `daemon.env`. File secrets mount as-is with

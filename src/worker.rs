@@ -3253,12 +3253,23 @@ impl<'a> Worker<'a> {
             Ok(factory) => factory,
             Err(outcome) => return outcome,
         };
-        // 6. Build the SR payload. When the branch project is
-        // unresolved, the payload stays unbuilt: in dry-run that is
-        // a planned outcome with a clear note (the plan is still
-        // logged); in live mode it is an escalation (filing needs a
-        // source project).
-        let own_home = own_home_project(&self.home_project, None);
+        // 6. Build the SR payload, judged against the acting
+        // home proven from this entry's gateway view. When the
+        // branch project is unresolved, the payload stays
+        // unbuilt: in dry-run that is a planned outcome with a
+        // clear note (the plan is still logged); in live mode
+        // it is an escalation (filing needs a source project).
+        let gateway = match self.gateway_for(entry) {
+            Ok(gateway) => gateway,
+            Err(outcome) => return outcome,
+        };
+        let own_home = match own_home_project(&self.home_project, gateway.acting_login().as_deref())
+        {
+            Ok(own_home) => own_home,
+            Err(reason) => {
+                return self.escalate(entry, "payload", reason, plan.branch_project.as_deref());
+            }
+        };
         let payload = match payload_from_plan(&plan, own_home.as_deref()) {
             Ok(payload) => Some(payload),
             Err(e) => {
@@ -3276,10 +3287,6 @@ impl<'a> Worker<'a> {
             }
         };
         // 7. Execute the update steps.
-        let gateway = match self.gateway_for(entry) {
-            Ok(gateway) => gateway,
-            Err(outcome) => return outcome,
-        };
         let mut report = self.progress_reporter(entry, queue);
         // The spawn step: container spawn for the opencode
         // backend, handover-file write for the Muse backend —
@@ -4235,13 +4242,12 @@ impl<'a> Worker<'a> {
         entry: &QueueEntry,
         branch_package: &str,
     ) -> Result<Option<String>, GeectlError> {
-        let base = if !self.home_project.trim().is_empty() {
-            self.home_project.trim().to_string()
-        } else {
-            let Some(login) = gateway.acting_login() else {
-                return Ok(None);
-            };
-            format!("home:{login}")
+        let base = match own_home_project(&self.home_project, gateway.acting_login().as_deref()) {
+            Ok(Some(base)) => base,
+            Ok(None) => return Ok(None),
+            Err(reason) => {
+                return Err(GeectlError::new(ErrorKind::InvalidInput, reason));
+            }
         };
         let segment = branch_subproject_name(&entry.package, &entry.upstream_version);
         let candidate = format!("{base}:branches:{segment}");
@@ -4492,22 +4498,38 @@ fn branch_subproject_fallback_suffix(entry: &QueueEntry) -> String {
     digest[..4].iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The acting user's own home project (`home:<user>`): config
-/// `home_project` first, else the acting login — the same base
-/// `resolve_branch_project` branches under. `None` when neither
-/// is known (a credential with no username and no configured
-/// home project): the cleanup check then judges the source shape
-/// only, and the live filing path fails closed without a
-/// username before anything files.
-pub(crate) fn own_home_project(config_home: &str, acting_login: Option<&str>) -> Option<String> {
+/// The acting user's own home project (`home:<user>`), proven
+/// against the acting login: the login is the identity, and a
+/// configured `home_project` is accepted only when it names
+/// that login's home. A config home naming another user, or a
+/// config home with no acting login to prove it against, is
+/// an identity mismatch and refuses — branching or judging
+/// cleanup under an unproven home would file from, and on
+/// acceptance delete, a source the acting identity never
+/// proved its own. `Ok(None)` only when neither is known: the
+/// plan then carries no branch project and the live filing
+/// path fails closed before anything files.
+pub(crate) fn own_home_project(
+    config_home: &str,
+    acting_login: Option<&str>,
+) -> Result<Option<String>, String> {
     let config_home = config_home.trim();
-    if !config_home.is_empty() {
-        return Some(config_home.to_string());
-    }
-    acting_login
+    let acting_login = acting_login
         .map(str::trim)
-        .filter(|login| !login.is_empty())
-        .map(|login| format!("home:{login}"))
+        .filter(|login| !login.is_empty());
+    match (config_home.is_empty(), acting_login) {
+        (true, None) => Ok(None),
+        (true, Some(login)) => Ok(Some(format!("home:{login}"))),
+        (false, None) => Err(format!(
+            "home_project {config_home:?} is configured but the OBS credential proves              no acting login to bind it to: configure GEECTL_OBS_USERNAME with              GEECTL_OBS_SSH_KEY (or the alias forms) so the acting identity is known"
+        )),
+        (false, Some(login)) if config_home == format!("home:{login}") => {
+            Ok(Some(config_home.to_string()))
+        }
+        (false, Some(login)) => Err(format!(
+            "home_project {config_home:?} does not name the acting login {login:?}              (expected \"home:{login}\"): refusing to branch or file under another              user\'s home project"
+        )),
+    }
 }
 
 /// Why a cleanup-carrying payload must refuse `source_project`,
@@ -4563,12 +4585,8 @@ fn payload_from_plan(plan: &UpdatePlan, own_home: Option<&str>) -> Result<SrPayl
         GeectlError::new(
             ErrorKind::InvalidInput,
             "cannot build an SR payload: the branch project is unresolved \
-             (set home_project in config.yaml; a configured API key in the same credential scope \
-             wins over Basic credentials in that scope and no Signature credential is \
-             configured there (Signature would win over the API key), so remove that scope's \
-             API key (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_APIKEY[_FILE]_<ALIAS>) to use \
-             GEECTL_OBS_USERNAME/GEECTL_OBS_PASSWORD, or configure \
-             GEECTL_OBS_USERNAME/GEECTL_OBS_SSH_KEY, or their alias forms)",
+             (no acting OBS identity is proven: configure GEECTL_OBS_USERNAME with \
+             GEECTL_OBS_SSH_KEY, or their alias forms; OBS authentication is SSH-only)",
         )
     })?;
     let devel_project = plan.devel_project.clone().ok_or_else(|| {
@@ -4582,8 +4600,18 @@ fn payload_from_plan(plan: &UpdatePlan, own_home: Option<&str>) -> Result<SrPayl
     // the payload default alone: the source is the
     // per-submission branch under the acting home project, and
     // a foreign source refuses here instead of filing a
-    // request whose acceptance deletes it.
-    if let Some(refusal) = cleanup_source_refusal(&source_project, own_home) {
+    // request whose acceptance deletes it. Without a proven
+    // acting home the source identity is unproven and the
+    // payload refuses outright, never shape-only.
+    let Some(own_home) = own_home else {
+        return Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "cannot build an SR payload: no acting OBS identity is proven (configure \
+             GEECTL_OBS_USERNAME with GEECTL_OBS_SSH_KEY, or the alias forms), so the \
+             branch source cannot be proven the acting user\'s own",
+        ));
+    };
+    if let Some(refusal) = cleanup_source_refusal(&source_project, Some(own_home)) {
         return Err(GeectlError::new(ErrorKind::InvalidInput, refusal));
     }
     // The SR files the devel package under its own name: a renamed
@@ -4639,11 +4667,8 @@ fn maintenance_incident_payload_from_plan(
         GeectlError::new(
             ErrorKind::InvalidInput,
             "cannot build a maintenance incident payload: the branch project is unresolved \
-             (set home_project in config.yaml; a configured API key in the same credential scope \
-             wins over Basic credentials in that scope and no Signature credential is \
-             configured there (Signature would win over the API key), so remove that scope's \
-             API key (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_APIKEY[_FILE]_<ALIAS>) to use \
-             Basic username credentials, or configure an SSH key for Signature credentials)",
+             (no acting OBS identity is proven: configure GEECTL_OBS_USERNAME with \
+             GEECTL_OBS_SSH_KEY, or their alias forms; OBS authentication is SSH-only)",
         )
     })?;
     // Cleanup is opted into explicitly below; a source that is
@@ -6503,6 +6528,7 @@ mod tests {
     fn resolve_branch_project_prefers_config() {
         let dry = DryRun::new(true);
         let mut gateway = FakeObsGateway::new();
+        gateway.acting_login = Some("scarabeus_iv".to_string());
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         // The branch project is the per-submission subproject
@@ -6583,6 +6609,7 @@ mod tests {
     fn resolve_branch_project_reuses_own_subproject() {
         let dry = DryRun::new(true);
         let mut gateway = FakeObsGateway::new();
+        gateway.acting_login = Some("scarabeus_iv".to_string());
         // The subproject already exists holding only this package:
         // a re-dispatch resumes into it.
         gateway.branch_subproject_packages_by_key.insert(
@@ -6604,6 +6631,7 @@ mod tests {
     fn resolve_branch_project_reuses_renamed_subproject() {
         let dry = DryRun::new(true);
         let mut gateway = FakeObsGateway::new();
+        gateway.acting_login = Some("scarabeus_iv".to_string());
         // A renamed package lands in the subproject under its devel
         // name: the occupancy check keys on the branch package, so a
         // re-dispatch resumes into the subproject holding it.
@@ -6626,6 +6654,7 @@ mod tests {
     fn resolve_branch_project_refuses_factory_named_package_for_renamed() {
         let dry = DryRun::new(true);
         let mut gateway = FakeObsGateway::new();
+        gateway.acting_login = Some("scarabeus_iv".to_string());
         // The subproject holds a package under the Factory name, but
         // the branch package is the devel name: that is a foreign
         // subproject, not this submission's own.
@@ -6652,6 +6681,7 @@ mod tests {
     fn resolve_branch_project_fallback_segment_stays_capped() {
         let dry = DryRun::new(true);
         let mut gateway = FakeObsGateway::new();
+        gateway.acting_login = Some("scarabeus_iv".to_string());
         // A 60-char package name makes the plain segment exactly 64
         // chars; the fallback still fits the cap instead of growing
         // past it.
@@ -6684,6 +6714,7 @@ mod tests {
     fn resolve_branch_project_fallback_keeps_empty_package_valid() {
         let dry = DryRun::new(true);
         let mut gateway = FakeObsGateway::new();
+        gateway.acting_login = Some("scarabeus_iv".to_string());
         // Package sanitizes to empty and the version is long: the
         // plain segment is the truncated version alone, and the
         // fallback keeps it valid instead of reintroducing a
@@ -6726,6 +6757,7 @@ mod tests {
     fn resolve_branch_project_falls_back_on_foreign_occupancy() {
         let dry = DryRun::new(true);
         let mut gateway = FakeObsGateway::new();
+        gateway.acting_login = Some("scarabeus_iv".to_string());
         // The plain name already holds another package, the
         // fallback is free: the resolution carries the
         // entry-identity suffix, deterministically.
@@ -6756,6 +6788,7 @@ mod tests {
     fn resolve_branch_project_refuses_a_shared_subproject() {
         let dry = DryRun::new(true);
         let mut gateway = FakeObsGateway::new();
+        gateway.acting_login = Some("scarabeus_iv".to_string());
         // Both the plain name and the fallback already hold
         // another package: the resolution fails instead of
         // sharing a subproject.
@@ -6773,6 +6806,7 @@ mod tests {
     fn resolve_branch_project_propagates_a_failed_occupancy_read() {
         let dry = DryRun::new(true);
         let mut gateway = FakeObsGateway::new();
+        gateway.acting_login = Some("scarabeus_iv".to_string());
         gateway.branch_subproject_packages = Err(GeectlError::new(
             ErrorKind::NetworkError,
             "the server is unreachable",
@@ -7723,23 +7757,30 @@ mod tests {
         }
     }
 
-
     #[test]
     fn own_home_project_refuses_a_foreign_config_home() {
         // Identity fail-closed: a configured home_project that
         // is not the acting login's home proves nothing about
         // the acting user and must not judge cleanup or branch
         // placement.
-        assert_eq!(
-            own_home_project("home:mallory", Some("alice")),
-            None,
+        assert!(
+            own_home_project("home:mallory", Some("alice")).is_err(),
             "foreign config home must not be the acting home"
         );
-        assert_eq!(
-            own_home_project("home:alice", None),
-            None,
+        assert!(
+            own_home_project("home:alice", None).is_err(),
             "config home without an acting login proves no identity"
         );
+        assert_eq!(
+            own_home_project("home:alice", Some("alice")).unwrap(),
+            Some("home:alice".to_string())
+        );
+        assert_eq!(
+            own_home_project("", Some("alice")).unwrap(),
+            Some("home:alice".to_string())
+        );
+        assert_eq!(own_home_project("", None).unwrap(), None);
+        assert_eq!(own_home_project("", Some("  ")).unwrap(), None);
     }
 
     #[test]
@@ -7894,7 +7935,7 @@ mod tests {
         let mut gateway = gateway_for_foo("1.9", false);
         gateway.has_open_sr = Err(GeectlError::new(
             ErrorKind::MissingCredentials,
-            "checking for open submit requests requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+            "checking for open submit requests requires OBS credentials (GEECTL_OBS_USERNAME + GEECTL_OBS_SSH_KEY)",
         ));
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
@@ -7905,7 +7946,7 @@ mod tests {
                 // freshcrab reads the same variables, so the worker
                 // reason names them verbatim.
                 assert!(reason.contains("GEECTL_OBS_USERNAME"), "{reason}");
-                assert!(reason.contains("GEECTL_OBS_PASSWORD"), "{reason}");
+                assert!(reason.contains("GEECTL_OBS_SSH_KEY"), "{reason}");
                 assert!(!reason.contains("OSC_USERNAME"), "{reason}");
                 assert!(!reason.contains("OSC_PASSWORD"), "{reason}");
             }
@@ -7922,15 +7963,13 @@ mod tests {
         // filing paths; only `what` differs.
         let err = GeectlError::new(
             ErrorKind::MissingCredentials,
-            "checking for open submit requests requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+            "checking for open submit requests requires OBS credentials (GEECTL_OBS_USERNAME + GEECTL_OBS_SSH_KEY)",
         );
         match map_failure_to_outcome(&err, "open-SR check failed for foo", AuthForge::Obs) {
             WorkerOutcome::Escalated { reason, .. } => {
                 assert!(reason.contains("open-SR check failed for foo"), "{reason}");
                 assert!(
-                    reason.contains(
-                        "(GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"
-                    ),
+                    reason.contains("(GEECTL_OBS_USERNAME + GEECTL_OBS_SSH_KEY)"),
                     "{reason}"
                 );
                 assert!(!reason.contains("OSC_"), "{reason}");
@@ -7941,9 +7980,7 @@ mod tests {
             WorkerOutcome::Escalated { reason, .. } => {
                 assert!(reason.contains("SR filing failed"), "{reason}");
                 assert!(
-                    reason.contains(
-                        "(GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"
-                    ),
+                    reason.contains("(GEECTL_OBS_USERNAME + GEECTL_OBS_SSH_KEY)"),
                     "{reason}"
                 );
                 assert!(!reason.contains("OSC_"), "{reason}");
@@ -7952,13 +7989,13 @@ mod tests {
         }
         let auth_err = GeectlError::new(
             ErrorKind::AuthFailed,
-            "set GEECTL_OBS_USERNAME and GEECTL_OBS_PASSWORD",
+            "set GEECTL_OBS_USERNAME and GEECTL_OBS_SSH_KEY",
         );
         match map_failure_to_outcome(&auth_err, "open-SR check failed for foo", AuthForge::Obs) {
             WorkerOutcome::AuthRejected { reason, forge } => {
                 assert_eq!(forge, AuthForge::Obs);
                 assert!(reason.contains("GEECTL_OBS_USERNAME"), "{reason}");
-                assert!(reason.contains("GEECTL_OBS_PASSWORD"), "{reason}");
+                assert!(reason.contains("GEECTL_OBS_SSH_KEY"), "{reason}");
                 assert!(!reason.contains("OSC_USERNAME"), "{reason}");
                 assert!(!reason.contains("OSC_PASSWORD"), "{reason}");
             }
@@ -7968,7 +8005,7 @@ mod tests {
             WorkerOutcome::AuthRejected { reason, forge } => {
                 assert_eq!(forge, AuthForge::Obs);
                 assert!(reason.contains("GEECTL_OBS_USERNAME"), "{reason}");
-                assert!(reason.contains("GEECTL_OBS_PASSWORD"), "{reason}");
+                assert!(reason.contains("GEECTL_OBS_SSH_KEY"), "{reason}");
                 assert!(!reason.contains("OSC_USERNAME"), "{reason}");
                 assert!(!reason.contains("OSC_PASSWORD"), "{reason}");
             }
@@ -8026,7 +8063,7 @@ mod tests {
         }
         let auth_err = GeectlError::new(
             ErrorKind::AuthFailed,
-            "set GEECTL_OBS_USERNAME and GEECTL_OBS_PASSWORD",
+            "set GEECTL_OBS_USERNAME and GEECTL_OBS_SSH_KEY",
         );
         match worker.escalate_failure(
             &entry,
@@ -8090,20 +8127,7 @@ mod tests {
             "{err}"
         );
         assert!(format!("{err}").contains("GEECTL_OBS_SSH_KEY"), "{err}");
-        assert!(
-            format!("{err}").contains(
-                "a configured API key in the same credential scope wins over Basic credentials in that scope"
-            ),
-            "{err}"
-        );
-        assert!(
-            format!("{err}").contains("remove that scope's API key"),
-            "{err}"
-        );
-        assert!(
-            format!("{err}").contains("GEECTL_OBS_APIKEY[_FILE]_<ALIAS>"),
-            "{err}"
-        );
+        assert!(format!("{err}").contains("SSH-only"), "{err}");
     }
 
     /// A Leap 15.6 security entry for `package` (CVE-driven, as the
@@ -9150,7 +9174,8 @@ mod tests {
             }
         }
         let dry = DryRun::new(false);
-        let gateway = gateway_for_leap_16_foo();
+        let mut gateway = gateway_for_leap_16_foo();
+        gateway.acting_login = None;
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, "", &dry);
         match worker.run(&leap_16_entry("foo"), &mut test_queue()) {
@@ -9259,7 +9284,8 @@ mod tests {
         // note), not an escalation — mirroring the OBS arm's
         // payload-not-built shape.
         let dry = DryRun::new(true);
-        let gateway = FakeObsGateway::new();
+        let mut gateway = FakeObsGateway::new();
+        gateway.acting_login = Some("scarabeus_iv".to_string());
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         match worker.run(&leap_16_entry("foo"), &mut test_queue()) {
@@ -9372,20 +9398,8 @@ mod tests {
         let mut unresolved = plan.clone();
         unresolved.branch_project = None;
         let err = maintenance_incident_payload_from_plan(&unresolved, &instance).unwrap_err();
-        assert!(
-            format!("{err}").contains(
-                "a configured API key in the same credential scope wins over Basic credentials in that scope"
-            ),
-            "{err}"
-        );
-        assert!(
-            format!("{err}").contains("remove that scope's API key"),
-            "{err}"
-        );
-        assert!(
-            format!("{err}").contains("GEECTL_OBS_APIKEY[_FILE]_<ALIAS>"),
-            "{err}"
-        );
+        assert!(format!("{err}").contains("GEECTL_OBS_SSH_KEY"), "{err}");
+        assert!(format!("{err}").contains("SSH-only"), "{err}");
         let payload = maintenance_incident_payload_from_plan(&plan, &instance).unwrap();
         assert_eq!(payload.target_releaseproject(), None);
         assert_eq!(
@@ -9482,6 +9496,7 @@ mod tests {
         // missing-arm refusal takes the payload path.
         let dry = DryRun::new(true);
         let mut gateway = FakeObsGateway::new();
+        gateway.acting_login = Some("scarabeus_iv".to_string());
         gateway.maintenance_pool = Err(GeectlError::new(
             ErrorKind::NetworkError,
             "pool resolution failed: connection refused",
@@ -9625,7 +9640,7 @@ mod tests {
         let mut gateway = gateway_for_leap_foo();
         gateway.maintained_instances = Err(GeectlError::new(
             ErrorKind::MissingCredentials,
-            "listing maintained instances requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
+            "listing maintained instances requires OBS credentials (GEECTL_OBS_USERNAME + GEECTL_OBS_SSH_KEY)",
         ));
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
@@ -9636,7 +9651,7 @@ mod tests {
                     "{reason}"
                 );
                 assert!(reason.contains("GEECTL_OBS_USERNAME"), "{reason}");
-                assert!(reason.contains("GEECTL_OBS_PASSWORD"), "{reason}");
+                assert!(reason.contains("GEECTL_OBS_SSH_KEY"), "{reason}");
                 assert!(!reason.contains("OSC_USERNAME"), "{reason}");
                 assert!(!reason.contains("OSC_PASSWORD"), "{reason}");
             }
