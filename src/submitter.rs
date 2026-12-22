@@ -81,7 +81,7 @@ use crate::queue::{
     DecisionRecord, HandoffKind, HandoffRecord, OCR_REVIEW_STEP, PendingFiling, Queue, QueueEntry,
     VerdictProof, graduation_releases, now_iso, now_unix, testing_hold_withholds,
 };
-use crate::review_queue::{ReviewQueue, ReviewRecord};
+use crate::review_queue::{FORWARD_INTENT_PREFIX, ReviewQueue, ReviewRecord};
 use crate::scope::{ValidationContext, specified_repository};
 use crate::sources::ForgeKind;
 use crate::target::MaintenanceRoute;
@@ -354,10 +354,13 @@ enum FileOutcome {
     /// way forever. Drop the filing and escalate.
     Fatal { reason: String },
     /// The filing landed next to a foreign open duplicate
-    /// (geectl's filed-foreign-duplicate): record the filed id
-    /// when exact reconciliation found it and escalate for a
-    /// human to decline one of the two. `None` when no exact
-    /// lookup exists for the arm (the Gitea pull request): the
+    /// (geectl's filed-foreign-duplicate), or a residue intent
+    /// reconciled to multiple exact open requests: record the
+    /// filed id exact reconciliation found — one of the exact
+    /// ids when several stand, since one filing landed and the
+    /// cap count must not be lost — and escalate for a human to
+    /// decline the duplicates. `None` only when no exact lookup
+    /// exists for the arm (the Gitea pull request): the
     /// escalation reason carries the filing error, which names
     /// the filed request.
     FiledForeign {
@@ -1629,13 +1632,20 @@ fn reconcile_residue_intent(
     match exact {
         Ok(ExactOpenSr::Adopted(id)) => FileOutcome::Filed(id),
         Ok(ExactOpenSr::Ambiguous(ids)) => {
+            // One of the exact requests is the possibly-landed
+            // POST: record one exact id (cap count, filed
+            // evidence) and escalate naming the intent and every
+            // exact id, instead of consuming the intent with no
+            // filed record.
             let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
-            FileOutcome::Duplicate {
+            let recorded = recorded_exact_id(&ids);
+            FileOutcome::FiledForeign {
                 reason: format!(
-                    "multiple exact open requests for {} after unreconciled intent ({intent}): {}; escalating instead of adopting one",
+                    "multiple exact open requests for {} after unreconciled intent ({intent}): {}; recording {recorded} as filed and escalating instead of adopting one",
                     entry.package,
                     ids.join(", ")
                 ),
+                filed_id: Some(recorded),
             }
         }
         Ok(ExactOpenSr::None) => {
@@ -1752,11 +1762,33 @@ fn exact_open_maintenance_incident(
     })
 }
 
+/// The exact id recorded when several exact open requests
+/// stand and one filing landed among them: the smallest id,
+/// deterministically — which of them this POST landed is
+/// undecidable, but the cap count and filed evidence must not
+/// be lost, and the escalation names every exact id for the
+/// human declining the duplicates. `ids` is non-empty by
+/// construction (`ExactOpenSr::Ambiguous` carries more than
+/// one).
+fn recorded_exact_id(ids: &[String]) -> String {
+    ids.iter()
+        .min_by(|a, b| {
+            a.parse::<u64>()
+                .unwrap_or(u64::MAX)
+                .cmp(&b.parse::<u64>().unwrap_or(u64::MAX))
+                .then_with(|| a.cmp(b))
+        })
+        .cloned()
+        .unwrap_or_default()
+}
+
 /// A filed-foreign-duplicate outcome with the exact filed id
 /// reconciled, or an unresolved retry when the exact lookup
 /// cannot find or read it yet: the filing landed, so the
 /// intent stays unresolved until the id records — escalating
 /// without it would lose the cap count and filed evidence.
+/// Multiple exact open requests record one exact id
+/// ([`recorded_exact_id`]) and escalate naming them all.
 fn filed_foreign_outcome(
     exact: Result<ExactOpenSr, GeectlError>,
     package: &str,
@@ -1770,13 +1802,16 @@ fn filed_foreign_outcome(
             ),
             filed_id: Some(id),
         },
-        Ok(ExactOpenSr::Ambiguous(ids)) => FileOutcome::FiledForeign {
-            reason: format!(
-                "{what} filed for {package} but a foreign duplicate stands next to it; multiple exact open requests ({}): {err}",
-                ids.join(", ")
-            ),
-            filed_id: None,
-        },
+        Ok(ExactOpenSr::Ambiguous(ids)) => {
+            let recorded = recorded_exact_id(&ids);
+            FileOutcome::FiledForeign {
+                reason: format!(
+                    "{what} filed for {package} as {recorded} but a foreign duplicate stands next to it; multiple exact open requests ({}): {err}",
+                    ids.join(", ")
+                ),
+                filed_id: Some(recorded),
+            }
+        }
         Ok(ExactOpenSr::None) => FileOutcome::Retryable {
             reason: format!(
                 "{what} filed for {package} but a foreign duplicate stands next to it and no exact open request could be reconciled yet: {err}"
@@ -1970,7 +2005,9 @@ enum ExactOpenSr {
     /// the pre-check saw is foreign, or there is none.
     None,
     /// More than one open request is exactly this filing: which
-    /// one the entry tracks is undecidable, so none is adopted.
+    /// one the entry tracks is undecidable, so none is adopted
+    /// as the filing; a landed filing among them still records
+    /// one exact id for the cap (see `recorded_exact_id`).
     Ambiguous(Vec<String>),
 }
 
@@ -2500,20 +2537,78 @@ fn map_filing_error(
 }
 
 /// Whether a filing POST failure is ambiguous: the request may
-/// have landed server-side before the failure surfaced
-/// (transport, timeout, connection reset, 5xx, internal). A
-/// validator refusal, auth, duplicate, invalid input, rate
-/// limit or permission refusal proves nothing landed. Ambiguous
-/// failures retain the durable intent unresolved; the next
-/// cycle reconciles exactly before any re-POST.
+/// have landed server-side before the failure surfaced.
+/// Ambiguous failures retain the durable intent unresolved; the
+/// next cycle reconciles exactly before any re-POST. The match
+/// is exhaustive over geectl's kinds, so a new kind forces the
+/// audit instead of silently reading as a proven refusal:
+/// transport, timeout, 5xx, redirect, internal and TLS
+/// failures surface after the request went out, and the
+/// response-side kinds — an oversized or undecodable response,
+/// a post-create search refusal — mean the filing may have
+/// landed while its answer could not be read. Everything else
+/// is a proven refusal or a local failure that never reached
+/// the POST: a validator refusal, auth, duplicate, invalid
+/// input, rate limit or permission refusal proves nothing
+/// landed.
 fn post_failure_ambiguous(err: &FilingError) -> bool {
     if err.validator_refusal_rule.is_some() {
         return false;
     }
-    matches!(
-        err.error.kind(),
-        ErrorKind::NetworkError | ErrorKind::Timeout | ErrorKind::ServerError | ErrorKind::Redirect
-    )
+    match err.error.kind() {
+        ErrorKind::NetworkError
+        | ErrorKind::Timeout
+        | ErrorKind::ServerError
+        | ErrorKind::Redirect
+        | ErrorKind::InternalError
+        | ErrorKind::TlsError
+        | ErrorKind::ContentTooLarge
+        | ErrorKind::UndecodableContent
+        | ErrorKind::UnsupportedContentEncoding
+        | ErrorKind::ResultLimitExceeded
+        | ErrorKind::SearchTooBroad => true,
+        ErrorKind::NotFound
+        | ErrorKind::AuthFailed
+        | ErrorKind::InvalidInput
+        | ErrorKind::UnsupportedFlagForBackend
+        | ErrorKind::AlreadyExists
+        | ErrorKind::FiledForeignDuplicate
+        | ErrorKind::ConfigError
+        | ErrorKind::MissingCredentials
+        | ErrorKind::RateLimited
+        | ErrorKind::CredentialsNotForwarded
+        | ErrorKind::ValidationFailed
+        | ErrorKind::BuildFailed
+        | ErrorKind::BuildTimeout
+        | ErrorKind::BuildInProgress
+        | ErrorKind::UntrustedProject
+        | ErrorKind::MultibuildFlavorRequired
+        | ErrorKind::UnsupportedArch
+        | ErrorKind::UnsupportedOs
+        | ErrorKind::ImageUnavailable
+        | ErrorKind::CgroupUnavailable
+        | ErrorKind::ProcfsUnavailable
+        | ErrorKind::CacheCorrupt
+        | ErrorKind::BuildRootInUse
+        | ErrorKind::NotAGeectlBuildRoot
+        | ErrorKind::ServiceFailed
+        | ErrorKind::SpecCleanerFailed
+        | ErrorKind::PrecheckinFailed
+        | ErrorKind::PrecheckinNotIdempotent
+        | ErrorKind::WorkingCopyNotFound
+        | ErrorKind::WorkingCopyOutdated
+        | ErrorKind::WorkingCopyInconsistent
+        | ErrorKind::ProjectMetaChanged
+        | ErrorKind::PrePushCheckFailed
+        | ErrorKind::FileConflict
+        | ErrorKind::NothingToCommit
+        | ErrorKind::CommitInputsChanged
+        | ErrorKind::NoGit
+        | ErrorKind::TooManyRepositories
+        | ErrorKind::MaintainedProductWrite
+        | ErrorKind::ScmsyncFedTarget
+        | ErrorKind::DevelProjectWrite => false,
+    }
 }
 
 /// Give back the attempt the lock take spent, when the filing
@@ -4868,6 +4963,14 @@ fn escalate_forward(
     reason: String,
     dry_run: &DryRun,
 ) -> Result<ForwardOutcome, GeectlError> {
+    // The escalation consumes a standing forward intent, so the
+    // reason names it: the human sees the possibly-landed POST
+    // the intent recorded, on every escalate site.
+    let reason =
+        match ReviewQueue::new(queue).action_intent(&candidate.instance, &candidate.reference) {
+            Some(intent) => format!("{reason}; unreconciled action intent: {intent}"),
+            None => reason,
+        };
     let mut reviews = ReviewQueue::new(queue);
     reviews.escalate(
         &candidate.instance,
@@ -4884,16 +4987,18 @@ fn escalate_forward(
 /// stands: an open request from the devel project/package to
 /// Factory under the judged Factory name, created by the acting
 /// login (when known), carrying the payload's description, not
-/// superseded. More than one exact match is undecidable and
-/// reads as none found here — the caller retains the intent
-/// and retries rather than adopting a guess; the live
-/// evaluation's open-own leg then reconciles.
+/// superseded. More than one exact match is ambiguous: which
+/// one this POST landed is undecidable, but one filing landed,
+/// so the caller records one exact id for the cap and
+/// escalates naming them all instead of retrying into the live
+/// evaluation, whose open-own leg would clear the intent with
+/// no id and no cap count.
 fn exact_open_forward(
     gateway: &dyn ObsGateway,
     candidate: &ForwardCandidate,
     factory_package: &str,
     payload: &SrPayload,
-) -> Result<Option<String>, GeectlError> {
+) -> Result<ExactOpenSr, GeectlError> {
     let search = RequestSearch::new()
         .source_packages(vec![candidate.package.clone()])
         .states(vec![RequestState::New, RequestState::Review])
@@ -4934,8 +5039,9 @@ fn exact_open_forward(
         }
     }
     Ok(match exact.len() {
-        1 => exact.pop(),
-        _ => None,
+        0 => ExactOpenSr::None,
+        1 => ExactOpenSr::Adopted(exact.remove(0)),
+        _ => ExactOpenSr::Ambiguous(exact),
     })
 }
 
@@ -4984,7 +5090,7 @@ fn file_forward(
         let recorded = reviews.record_forward_intent(
             &candidate.instance,
             &candidate.reference,
-            &format!("file forward for {}", candidate.package),
+            &format!("{FORWARD_INTENT_PREFIX} for {}", candidate.package),
             dry_run,
         );
         if !recorded {
@@ -5055,11 +5161,42 @@ fn file_forward(
                 // stands next to it: reconcile the exact filed id
                 // and record it (cap count, self-filed mark)
                 // before escalating for a human to decline one of
-                // the two. When the exact lookup cannot find or
-                // read it yet, retain the intent unresolved and
-                // retry: the next live evaluation reconciles.
+                // the two. Multiple exact open forwards record
+                // one exact id and escalate naming them all: one
+                // filing landed, and retrying into the live
+                // evaluation would clear the intent on MineOpen
+                // with no id and no cap count. When the exact
+                // lookup cannot find or read it yet, retain the
+                // intent unresolved and retry: the next live
+                // evaluation reconciles.
                 match exact_open_forward(gateway, candidate, factory_package, &payload) {
-                    Ok(Some(id)) => {
+                    Ok(exact) => {
+                        let (id, reason) = match exact {
+                            ExactOpenSr::Adopted(id) => {
+                                let reason = format!(
+                                    "forward for {} filed as {id} but a foreign duplicate stands next to it: {geectl_err}",
+                                    candidate.package
+                                );
+                                (id, reason)
+                            }
+                            ExactOpenSr::Ambiguous(ids) => {
+                                let recorded = recorded_exact_id(&ids);
+                                let reason = format!(
+                                    "forward for {} filed as {recorded} but a foreign duplicate stands next to it; multiple exact open forwards ({}): {geectl_err}",
+                                    candidate.package,
+                                    ids.join(", ")
+                                );
+                                (recorded, reason)
+                            }
+                            ExactOpenSr::None => {
+                                let reason = format!(
+                                    "forward for {} filed but a foreign duplicate stands next to it and no exact open forward could be reconciled yet: {geectl_err}",
+                                    candidate.package
+                                );
+                                set_submitter_retry(queue, candidate, &reason, dry_run)?;
+                                return Ok(ForwardOutcome::Skipped(reason));
+                            }
+                        };
                         let mut reviews = ReviewQueue::new(queue);
                         reviews.record_self_filed(
                             &candidate.instance,
@@ -5085,23 +5222,7 @@ fn file_forward(
                                 candidate.package
                             ))
                         })?;
-                        return escalate_forward(
-                            queue,
-                            candidate,
-                            format!(
-                                "forward for {} filed as {id} but a foreign duplicate stands next to it: {geectl_err}",
-                                candidate.package
-                            ),
-                            dry_run,
-                        );
-                    }
-                    Ok(None) => {
-                        let reason = format!(
-                            "forward for {} filed but a foreign duplicate stands next to it and no exact open forward could be reconciled yet: {geectl_err}",
-                            candidate.package
-                        );
-                        set_submitter_retry(queue, candidate, &reason, dry_run)?;
-                        return Ok(ForwardOutcome::Skipped(reason));
+                        return escalate_forward(queue, candidate, reason, dry_run);
                     }
                     Err(lookup_err) => {
                         if is_auth_error(&lookup_err) {
@@ -10934,10 +11055,9 @@ mod tests {
         let filing = entry.pending_filing.clone().expect("filing");
         let mut gateway = FakeObsGateway::new();
         gateway.source_files = Ok(gate_files());
-        gateway.file_submit = Err(GeectlError::new(
-            ErrorKind::InternalError,
-            "connection reset",
-        ));
+        // A proven refusal (429: nothing landed) clears the
+        // intent; an ambiguous kind would retain it unresolved.
+        gateway.file_submit = Err(GeectlError::new(ErrorKind::RateLimited, "rate limited"));
         let outcome = file_pending_filing(
             &mut queue,
             &gateway,
@@ -10962,10 +11082,12 @@ mod tests {
 
     #[test]
     fn submitter_clears_intent_when_post_fails_transiently() {
-        // The POST fails transiently: nothing landed, so the
-        // intent must not outlive the attempt — the entry is
-        // unlocked with no intent, and the filing stays for the
-        // retry backoff instead of parking on reclaim.
+        // The POST fails with a proven transient refusal (429:
+        // nothing landed), so the intent must not outlive the
+        // attempt — the entry is unlocked with no intent, and
+        // the filing stays for the retry backoff instead of
+        // parking on reclaim. An ambiguous failure retains the
+        // intent instead (see the ambiguous-POST tests).
         let dry = live();
         let (dir, path) = temp_queue_dir("intent-post-fails");
         let mut queue = Queue::open(&path).expect("open queue in temp dir");
@@ -10975,10 +11097,7 @@ mod tests {
             .expect("record filing");
         let mut gateway = FakeObsGateway::new();
         gateway.source_files = Ok(gate_files());
-        gateway.file_submit = Err(GeectlError::new(
-            ErrorKind::InternalError,
-            "connection reset",
-        ));
+        gateway.file_submit = Err(GeectlError::new(ErrorKind::RateLimited, "rate limited"));
         let report = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
             .expect("submitter run");
         assert_eq!(report.direct_filed, 0);
@@ -14219,6 +14338,154 @@ mod tests {
     }
 
     #[test]
+    fn post_failure_ambiguous_kinds_retain_intent() {
+        // Every kind that can surface after the POST may have
+        // landed — transport, timeout, 5xx, redirect, internal,
+        // TLS, and the response-side kinds (an unreadable or
+        // oversized response, a post-create search refusal) —
+        // is ambiguous: the intent stays unresolved. Proven
+        // refusals clear it. A validator refusal proves nothing
+        // landed whatever kind carries it.
+        for kind in [
+            ErrorKind::NetworkError,
+            ErrorKind::Timeout,
+            ErrorKind::ServerError,
+            ErrorKind::Redirect,
+            ErrorKind::InternalError,
+            ErrorKind::TlsError,
+            ErrorKind::ContentTooLarge,
+            ErrorKind::UndecodableContent,
+            ErrorKind::UnsupportedContentEncoding,
+            ErrorKind::ResultLimitExceeded,
+            ErrorKind::SearchTooBroad,
+        ] {
+            let err = FilingError::from_error(GeectlError::new(kind, "post failed"));
+            assert!(post_failure_ambiguous(&err), "{kind:?} must be ambiguous");
+        }
+        for kind in [
+            ErrorKind::InvalidInput,
+            ErrorKind::AuthFailed,
+            ErrorKind::AlreadyExists,
+            ErrorKind::RateLimited,
+            ErrorKind::NotFound,
+            ErrorKind::ValidationFailed,
+            ErrorKind::ConfigError,
+            ErrorKind::MissingCredentials,
+            ErrorKind::CredentialsNotForwarded,
+            ErrorKind::UnsupportedFlagForBackend,
+        ] {
+            let err = FilingError::from_error(GeectlError::new(kind, "post refused"));
+            assert!(!post_failure_ambiguous(&err), "{kind:?} must be a refusal");
+        }
+        let mut err =
+            FilingError::from_error(GeectlError::new(ErrorKind::ServerError, "validator"));
+        err.validator_refusal_rule = Some("version-downgrade".to_string());
+        assert!(!post_failure_ambiguous(&err));
+    }
+
+    #[test]
+    fn filed_foreign_submit_ambiguous_exact_records_one_id_and_escalates() {
+        // The submit filed next to a foreign duplicate and two
+        // exact open requests stand: which one this POST landed
+        // is undecidable, but one filing landed, so one exact id
+        // records (sr_id, cap count) and the escalation names
+        // every exact id for the human declining the duplicates.
+        // Escalating with no id would lose the cap count.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record filing");
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.acting_login = Some("alice".to_string());
+        gateway.open_requests_for_package = Ok(vec!["1407814".to_string(), "1407813".to_string()]);
+        gateway.show_request_by_id.insert(
+            "1407813".to_string(),
+            Ok(exact_open_submit_request("1407813")),
+        );
+        gateway.show_request_by_id.insert(
+            "1407814".to_string(),
+            Ok(exact_open_submit_request("1407814")),
+        );
+        gateway.file_submit = Err(GeectlError::new(
+            ErrorKind::FiledForeignDuplicate,
+            "filed submit request 1407814: duplicates foreign open submit request 1407000 for the same hop; the duplicate stands, do not retry",
+        ));
+        let report = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
+            .expect("submitter run");
+        assert_eq!(report.direct_filed, 1, "{:?}", report.outcomes);
+        assert_eq!(report.escalated, 1, "{:?}", report.outcomes);
+        assert_eq!(report.outcomes[0].sr_id.as_deref(), Some("1407813"));
+        assert!(
+            report.outcomes[0].reason.contains("1407813")
+                && report.outcomes[0].reason.contains("1407814"),
+            "{}",
+            report.outcomes[0].reason
+        );
+        let entry = queue.find("foo").expect("entry");
+        assert_eq!(entry.status, "escalated");
+        assert_eq!(entry.sr_id.as_deref(), Some("1407813"));
+        assert!(entry.action_intent.is_none());
+        assert_eq!(queue.srs_filed_today(), 1);
+    }
+
+    #[test]
+    fn ambiguous_submit_residue_multiple_exact_records_one_id_and_escalates() {
+        // Residue intent with multiple exact open requests: one
+        // of them is the possibly-landed POST, so one exact id
+        // records for the cap and the escalation names the
+        // intent and every exact id instead of consuming the
+        // intent with no filed evidence.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree.clone()), &dry)
+            .expect("record filing");
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.acting_login = Some("alice".to_string());
+        gateway.file_submit = Err(GeectlError::new(ErrorKind::NetworkError, "transport error"));
+        run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
+            .expect("submitter run");
+        assert!(queue.find("foo").expect("entry").action_intent.is_some());
+        let mut filing = submit_filing(tree);
+        filing.retry_after = Some("1".to_string());
+        queue
+            .record_pending_filing("foo", filing, &dry)
+            .expect("re-record filing");
+        gateway.open_requests_for_package = Ok(vec!["1407814".to_string(), "1407813".to_string()]);
+        gateway.show_request_by_id.insert(
+            "1407813".to_string(),
+            Ok(exact_open_submit_request("1407813")),
+        );
+        gateway.show_request_by_id.insert(
+            "1407814".to_string(),
+            Ok(exact_open_submit_request("1407814")),
+        );
+        gateway.file_submit = Ok(Some(("9999999".to_string(), Vec::new())));
+        let report = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
+            .expect("submitter run");
+        assert_eq!(report.direct_filed, 1, "{:?}", report.outcomes);
+        assert_eq!(report.escalated, 1, "{:?}", report.outcomes);
+        assert_eq!(report.outcomes[0].sr_id.as_deref(), Some("1407813"));
+        assert!(
+            report.outcomes[0].reason.contains("1407813")
+                && report.outcomes[0].reason.contains("1407814")
+                && report.outcomes[0].reason.contains("unreconciled intent"),
+            "{}",
+            report.outcomes[0].reason
+        );
+        let entry = queue.find("foo").expect("entry");
+        assert_eq!(entry.status, "escalated");
+        assert_eq!(entry.sr_id.as_deref(), Some("1407813"));
+        assert!(entry.action_intent.is_none());
+        assert_eq!(queue.srs_filed_today(), 1);
+    }
+
+    #[test]
     fn ambiguous_maintenance_residue_adopts_exact_incident_without_repost() {
         let dry = live();
         let mut queue = test_queue();
@@ -16544,6 +16811,39 @@ mod tests {
             .find(|record| record.reference == "obs:1001")
             .expect("record");
         assert_eq!(record.escalation_reason.as_deref(), Some("test reason"));
+        // A standing forward intent is consumed by the
+        // escalation, so the reason names it: the human sees
+        // the possibly-landed POST the intent recorded.
+        let mut queue = test_queue();
+        let mut record = forward_record();
+        record.pending_action_intent = Some("file forward for foo".to_string());
+        queue.reviews_mut().push(record);
+        let outcome = escalate_forward(&mut queue, &candidate, "test reason".to_string(), &dry)
+            .expect("escalate saves");
+        match outcome {
+            ForwardOutcome::Escalated(reason) => {
+                assert!(reason.contains("test reason"), "{reason}");
+                assert!(
+                    reason.contains("unreconciled action intent: file forward for foo"),
+                    "{reason}"
+                );
+            }
+            _ => panic!("expected Escalated"),
+        }
+        let record = queue
+            .reviews()
+            .iter()
+            .find(|record| record.reference == "obs:1001")
+            .expect("record");
+        assert!(record.pending_action_intent.is_none());
+        assert!(
+            record
+                .escalation_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("file forward for foo")),
+            "{:?}",
+            record.escalation_reason
+        );
     }
 
     #[test]
@@ -16722,6 +17022,105 @@ Update foo to 2.0</description>
         assert_eq!(report.outcomes.len(), 1);
         assert_eq!(report.outcomes[0].outcome, "escalated");
         assert!(report.outcomes[0].forward);
+    }
+
+    #[test]
+    fn forward_filed_foreign_ambiguous_exact_records_one_id_and_escalates() {
+        // The forward filed next to a foreign duplicate and two
+        // exact open forwards stand: one filing landed, so one
+        // exact id records (self-filed id, cap count) and the
+        // escalation names every exact id. Retrying into the
+        // live evaluation would clear the intent on MineOpen
+        // with no id and no cap count.
+        let dry = live();
+        let mut queue = test_queue();
+        queue.reviews_mut().push(forward_record());
+        let mut gateway = forward_gateway();
+        gateway.source_file_by_key.insert(
+            (
+                "openSUSE:Factory".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            "Name: foo\nVersion: 1.9\n".to_string(),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            "Name: foo\nVersion: 2.0\n".to_string(),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo".to_string(),
+                "foo.changes".to_string(),
+            ),
+            "-------------------------------------------------------------------\nWed Dec 2 07:00:00 UTC 2026 - alice@example.com\n\n- Update to 2.0\n"
+                .to_string(),
+        );
+        gateway.file_forward = Err(GeectlError::new(
+            ErrorKind::FiledForeignDuplicate,
+            "filed submit request 1006: duplicates foreign open submit request 1003 for the same hop; the duplicate stands, do not retry",
+        ));
+        gateway.search_requests = Ok(vec![
+            parse_request(
+                r#"<request id="1006" creator="alice">
+  <action type="submit">
+    <source project="devel:languages:python" package="foo" />
+    <target project="openSUSE:Factory" package="foo" />
+  </action>
+  <state name="new" who="alice" when="2026-12-02T00:00:00" />
+  <description>Forwarded request #1001 from alice
+
+Update foo to 2.0</description>
+</request>"#,
+            )
+            .expect("parse exact forward"),
+            parse_request(
+                r#"<request id="1005" creator="alice">
+  <action type="submit">
+    <source project="devel:languages:python" package="foo" />
+    <target project="openSUSE:Factory" package="foo" />
+  </action>
+  <state name="new" who="alice" when="2026-12-02T00:00:00" />
+  <description>Forwarded request #1001 from alice
+
+Update foo to 2.0</description>
+</request>"#,
+            )
+            .expect("parse exact forward"),
+        ]);
+        let report = run_submitter(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            Some("default"),
+            &dry,
+            false,
+        )
+        .expect("submitter run");
+        assert_eq!(report.forwards_evaluated, 1);
+        assert_eq!(report.forwards_filed, 0);
+        assert_eq!(report.forwards_skipped, 0, "{:?}", report.outcomes);
+        assert_eq!(report.escalated, 1, "{:?}", report.outcomes);
+        let record = queue
+            .reviews()
+            .iter()
+            .find(|record| record.reference == "obs:1001")
+            .expect("record");
+        assert!(record.self_filed);
+        assert_eq!(record.self_filed_id.as_deref(), Some("1005"));
+        assert!(record.pending_action_intent.is_none());
+        assert_eq!(record.submitter_retry_after, None);
+        let reason = record.escalation_reason.as_deref().expect("escalated");
+        assert!(
+            reason.contains("1005") && reason.contains("1006"),
+            "the escalation names every exact forward: {reason}"
+        );
+        assert_eq!(queue.srs_filed_today(), 1);
     }
 
     #[test]

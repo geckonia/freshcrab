@@ -282,14 +282,25 @@ pub fn judge_build_parity(
         .iter()
         .map(|cell| cell_key(cell.project, cell.repository, cell.arch, cell.flavor))
         .collect();
-    // An explicitly excluded/disabled/locked flavor cell is
-    // present in the subset vocabulary — the flavor carries no
-    // build in that repository by design — so it is not a
-    // vanished cell. The main package has no such vocabulary:
-    // excluded where it built before is the regression above.
+    // An explicitly excluded flavor cell is present in the
+    // subset vocabulary — the flavor carries no build in that
+    // repository by design — so it is not a vanished cell. Only
+    // excluded carries that vocabulary: a locked flavor is
+    // unsettled and a disabled one is regression vocabulary, so
+    // a previously-green flavor in either state vanished. The
+    // main package has no such vocabulary either: excluded
+    // where it built before is the regression above. The
+    // exemption reads the same repository filters as
+    // `judge_cells`: an excluded flavor in a disabled-off,
+    // broken or excluded repository — or in a dirty cell,
+    // whose statuses are the previous build's — is skipped
+    // or stale evidence, not subset vocabulary.
     for cell in &results.results.results {
         if cell.project != results.project
             || !Scope::default().judged(&cell.project, &cell.repository, &cell.arch)
+            || is_off(&cell.code)
+            || repository_carries_no_evidence(&cell.code)
+            || cell.dirty
         {
             continue;
         }
@@ -297,9 +308,7 @@ pub fn judge_build_parity(
             let Some(flavor) = flavor_suffix(&status.package, package) else {
                 continue;
             };
-            if !flavor.is_empty()
-                && matches!(status.code.as_str(), "excluded" | "disabled" | "locked")
-            {
+            if !flavor.is_empty() && status.code == "excluded" {
                 candidate_keys.insert(cell_key(
                     &cell.project,
                     &cell.repository,
@@ -2400,6 +2409,79 @@ mod tests {
             judge_build_parity(&candidate, Some(&previous), "foo", None, 1000).0,
             BuildWaitVerdict::Green
         );
+        // Only excluded is subset vocabulary: a previously-green
+        // flavor now locked (unsettled) or disabled (regression
+        // vocabulary) vanished — the survivors never Green.
+        for flavor_code in ["locked", "disabled"] {
+            let candidate = flavor_matrix(
+                "home:alice:branches:foo",
+                "openSUSE_Tumbleweed",
+                "published",
+                false,
+                vec![("foo", "succeeded"), ("foo:flavor", flavor_code)],
+            );
+            let (verdict, reason) =
+                judge_build_parity(&candidate, Some(&previous), "foo", None, 1000);
+            assert_eq!(verdict, BuildWaitVerdict::Failed, "{flavor_code}: {reason}");
+            assert!(reason.contains("vanished"), "{flavor_code}: {reason}");
+        }
+        // The excluded-flavor exemption reads the same repository
+        // filters as the judged cells: an excluded flavor in a
+        // broken, excluded or disabled-off repository is skipped
+        // evidence, not subset vocabulary, so the previously
+        // green flavor vanished there.
+        for repository_code in ["broken", "excluded", "disabled"] {
+            let candidate = results(vec![
+                cell(
+                    "devel:foo",
+                    "openSUSE_Factory",
+                    "x86_64",
+                    "published",
+                    false,
+                    vec![status("foo", "succeeded")],
+                ),
+                cell(
+                    "devel:foo",
+                    "openSUSE_Factory",
+                    "x86_64",
+                    repository_code,
+                    false,
+                    vec![status("foo:flavor", "excluded")],
+                ),
+            ]);
+            let (verdict, reason) =
+                judge_build_parity(&candidate, Some(&previous), "foo", None, 1000);
+            assert_eq!(
+                verdict,
+                BuildWaitVerdict::Failed,
+                "{repository_code}: {reason}"
+            );
+            assert!(reason.contains("vanished"), "{repository_code}: {reason}");
+        }
+        // A dirty cell carries the previous build's statuses: an
+        // excluded flavor there is stale evidence, not subset
+        // vocabulary for the candidate.
+        let candidate = results(vec![
+            cell(
+                "devel:foo",
+                "openSUSE_Factory",
+                "x86_64",
+                "published",
+                false,
+                vec![status("foo", "succeeded")],
+            ),
+            cell(
+                "devel:foo",
+                "openSUSE_Factory",
+                "x86_64",
+                "published",
+                true,
+                vec![status("foo:flavor", "excluded")],
+            ),
+        ]);
+        let (verdict, reason) = judge_build_parity(&candidate, Some(&previous), "foo", None, 1000);
+        assert_eq!(verdict, BuildWaitVerdict::Failed, "dirty: {reason}");
+        assert!(reason.contains("vanished"), "dirty: {reason}");
     }
 
     #[test]

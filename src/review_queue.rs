@@ -3423,6 +3423,31 @@ fn grace_fingerprints_from_audit(audit_log: &[String]) -> impl Iterator<Item = &
     })
 }
 
+/// The forward filing intent's prefix: the submitter records
+/// `file forward for <package>` before the forward POST, and
+/// every normalization that would clear a dead intent reads
+/// this one spelling to tell it from a follow-up intent.
+pub(crate) const FORWARD_INTENT_PREFIX: &str = "file forward";
+
+/// Whether `intent` is a forward filing intent: it names a
+/// possibly-landed forward POST and stands until live forward
+/// evaluation reconciles it, whatever the record's action or
+/// status — forward records carry no accept-trivial action.
+pub(crate) fn is_forward_intent(intent: Option<&str>) -> bool {
+    intent.is_some_and(|intent| intent.starts_with(FORWARD_INTENT_PREFIX))
+}
+
+/// Clear the record's pending action intent unless it is a
+/// forward filing intent ([`is_forward_intent`]): the one
+/// intent-clearing rule load repair and the upsert
+/// normalizations share, so no path erases a forward intent
+/// another path preserves.
+fn clear_intent_unless_forward(record: &mut ReviewRecord) {
+    if !is_forward_intent(record.pending_action_intent.as_deref()) {
+        record.pending_action_intent = None;
+    }
+}
+
 pub(crate) fn repair_review_records(records: Vec<ReviewRecord>) -> Vec<ReviewRecord> {
     records
         .into_iter()
@@ -3465,7 +3490,12 @@ pub(crate) fn repair_review_records(records: Vec<ReviewRecord>) -> Vec<ReviewRec
             // cannot carry one forward. Inert as stored (the
             // follow-up needs accept-trivial plus a live grace),
             // but a dead record must not keep a live-looking
-            // intent or approval.
+            // intent or approval. A forward filing intent is the
+            // exception: forward records carry no accept-trivial
+            // action, and the intent names a possibly-landed POST
+            // that stands until live forward evaluation
+            // reconciles it — erasing it on load would re-POST
+            // unreconciled after a restart.
             if record.status == "terminal"
                 || record.action.as_deref() != Some("accept-trivial")
             {
@@ -3473,7 +3503,7 @@ pub(crate) fn repair_review_records(records: Vec<ReviewRecord>) -> Vec<ReviewRec
                 record.grace_tier = None;
                 record.grace_fingerprint = None;
                 record.grace_started = None;
-                record.pending_action_intent = None;
+                clear_intent_unless_forward(&mut record);
                 record.approval_approver = None;
                 record.approval_review_id = None;
                 record.approval_snapshot = None;
@@ -4085,13 +4115,7 @@ impl<'a> ReviewQueue<'a> {
                     // the exception: it names a possibly-landed
                     // POST and stands until live forward
                     // evaluation reconciles it.
-                    if !existing
-                        .pending_action_intent
-                        .as_deref()
-                        .is_some_and(|intent| intent.starts_with("file forward"))
-                    {
-                        existing.pending_action_intent = None;
-                    }
+                    clear_intent_unless_forward(existing);
                     // The refusal streak was earned on the old
                     // content's refusals, so it goes with the
                     // classification: a count for content nobody
@@ -4396,13 +4420,7 @@ impl<'a> ReviewQueue<'a> {
                         existing.grace_started = None;
                         // A forward filing intent stands until
                         // live forward evaluation reconciles it.
-                        if !existing
-                            .pending_action_intent
-                            .as_deref()
-                            .is_some_and(|intent| intent.starts_with("file forward"))
-                        {
-                            existing.pending_action_intent = None;
-                        }
+                        clear_intent_unless_forward(existing);
                         existing.approval_approver = None;
                         existing.approval_review_id = None;
                         existing.approval_snapshot = None;
@@ -38812,6 +38830,43 @@ mod tests {
         assert_eq!(repaired[4].approval_snapshot.as_deref(), Some("snap"));
         assert_eq!(repaired[4].approval_head.as_deref(), Some("abc"));
         assert_eq!(repaired[4].approval_at.as_deref(), Some("2000"));
+    }
+
+    #[test]
+    fn repair_review_records_keeps_forward_intent() {
+        // A forward filing intent names a possibly-landed POST
+        // and stands until live forward evaluation reconciles
+        // it: load repair must not erase it just because the
+        // record's action is not accept-trivial (forward records
+        // carry no such action) or the record is terminal. A
+        // follow-up intent on the same shape is dead state and
+        // still clears.
+        let mut forward =
+            ReviewRecord::new("obs:201", "default", "obs", "bump foo", "someone", None);
+        forward.pending_action_intent = Some("file forward for foo".to_string());
+        let mut terminal_forward =
+            ReviewRecord::new("obs:202", "default", "obs", "bump foo", "someone", None);
+        terminal_forward.status = "terminal".to_string();
+        terminal_forward.pending_action_intent = Some("file forward for foo".to_string());
+        let mut other_action =
+            ReviewRecord::new("obs:203", "default", "obs", "bump foo", "someone", None);
+        other_action.action = Some("comment".to_string());
+        other_action.pending_action_intent = Some("file forward for foo".to_string());
+        let mut follow_up =
+            ReviewRecord::new("obs:204", "default", "obs", "bump foo", "someone", None);
+        follow_up.pending_action_intent = Some("follow-up".to_string());
+        let repaired =
+            repair_review_records(vec![forward, terminal_forward, other_action, follow_up]);
+        assert_eq!(repaired.len(), 4);
+        for record in &repaired[..3] {
+            assert_eq!(
+                record.pending_action_intent.as_deref(),
+                Some("file forward for foo"),
+                "load repair erased the forward intent on {}",
+                record.reference
+            );
+        }
+        assert!(repaired[3].pending_action_intent.is_none());
     }
 
     #[test]
