@@ -109,6 +109,7 @@
 //! against the DTO day caps).
 
 use crate::api::CycleStatus;
+pub use crate::config::OperatingMode;
 use crate::config::{Priority, PriorityOverride};
 pub use crate::daemon::{PollCounters, PollLatest, PollLatestOutcome, PollState, PollSuccess};
 use crate::filing_diff::Record as ComparisonRecord;
@@ -133,7 +134,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// cannot mask a mismatch as an unreachable daemon. A
 /// repeated `api_version` is a mismatch too: the probe
 /// rejects the duplicate rather than collapsing it last-wins.
-pub const API_VERSION: u32 = 4;
+pub const API_VERSION: u32 = 5;
 
 /// Older UI proxies forward JSON but cannot attest to a worker-control peer check.
 pub const WORKER_CONTROL_HEADER: &str = "Freshcrab-Worker-Control";
@@ -175,9 +176,14 @@ pub struct StateDto {
     /// the UI offers the token field only then, and says why
     /// mutations are read-only on a non-loopback deployment
     /// without one. The token itself never crosses the wire.
-    /// Defaulted for mixed peers at API v4: an older daemon's
-    /// state omits the field and decodes as unconfigured,
-    /// which is that daemon's loopback-only rule.
+    /// Defaulted so an omitted flag in an otherwise
+    /// compatible state decodes as unconfigured, the
+    /// loopback-only rule. The default is not cross-version
+    /// compatibility: API v5 requires `report_only`,
+    /// `testing`, and `mode` in the config view, and the
+    /// UI's version probe rejects an older `api_version`
+    /// before the full state is decoded at all, so an older
+    /// daemon's state never reaches this field.
     #[serde(default)]
     pub mutation_token_configured: bool,
 }
@@ -543,6 +549,25 @@ pub struct ConfigViewDto {
     /// resolved daemon-side): decide mutations report would-do
     /// when this is on.
     pub dry_run: bool,
+    /// Report-only mode as effectively loaded (a reload may
+    /// turn it on, never off): the dispatcher does not run
+    /// while this is on, whatever the config file now says.
+    pub report_only: bool,
+    /// The effective testing mode (startup override or
+    /// config, resolved daemon-side): filings are held for
+    /// human review while this is on, so a `--testing`
+    /// startup serves testing and a `--no-testing` startup
+    /// never does.
+    pub testing: bool,
+    /// The effective operating mode: the most restrictive
+    /// mode holding, resolved daemon-side so the UI banner
+    /// never derives a mode the daemon is not in. It
+    /// follows the effective dry-run and testing modes
+    /// above, startup overrides included. The wire form is
+    /// one of the five [`OperatingMode`] labels
+    /// (`kill-switch`, `dry-run`, `report-only`, `testing`,
+    /// `live`); any other string does not decode.
+    pub mode: OperatingMode,
 }
 
 /// The instance-scan result, resolved daemon-side where the

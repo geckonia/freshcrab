@@ -5,9 +5,11 @@
 //! owns no long-lived state: the clients are built by the caller and
 //! passed in, the queue is opened by the caller and passed in, and
 //! the config is the caller's (reloaded) one — so a cycle that
-//! reloads the config picks up new forges, priority overrides, and
-//! the kill switch without a restart (the kill switch itself is
-//! checked by the caller before the pipeline runs, never inside it).
+//! reloads the config picks up new forges and priority overrides
+//! without a restart; the mode boundary clamps the reload toward
+//! safe, so the kill switch may engage on reload but never lift
+//! (it is checked by the caller before the pipeline runs, never
+//! inside it).
 //!
 //! The return is the outcome, not an exit code: `Ok` carries the
 //! dispatch counts (for the daemon's per-cycle log line) and the

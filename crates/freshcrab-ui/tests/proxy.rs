@@ -92,6 +92,7 @@ fn state_response_with_records(
         None,
         &mut ScanCache::default(),
         None,
+        None,
         token_configured,
     );
     dto.api_version = api_version;
@@ -974,6 +975,7 @@ fn perf_decision_capability_state_load() {
             None,
             &mut ScanCache::default(),
             None,
+            None,
             true,
         ))
         .unwrap();
@@ -996,6 +998,7 @@ fn perf_decision_capability_state_load() {
                 &Config::default(),
                 None,
                 &mut ScanCache::default(),
+                None,
                 None,
                 true,
             );

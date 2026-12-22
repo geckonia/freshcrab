@@ -15,11 +15,13 @@ fn reply(status: u16, reason: &'static str, id: Option<u64>, message: &str) -> R
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn handle(
     request: &HttpRequest,
     queue: &Mutex<Queue>,
     published: &ArcSwap<PublishedState>,
-    config_path: &str,
+    config: &Config,
+    config_error: Option<&str>,
     dry_run_override: Option<bool>,
     remote: Option<SocketAddr>,
     mutation_token: Option<&str>,
@@ -28,7 +30,8 @@ pub(super) fn handle(
         request,
         queue,
         published,
-        config_path,
+        config,
+        config_error,
         dry_run_override,
         remote,
         mutation_token,
@@ -41,7 +44,8 @@ fn handle_with(
     request: &HttpRequest,
     queue: &Mutex<Queue>,
     published: &ArcSwap<PublishedState>,
-    config_path: &str,
+    config: &Config,
+    config_error: Option<&str>,
     dry_run_override: Option<bool>,
     remote: Option<SocketAddr>,
     mutation_token: Option<&str>,
@@ -51,7 +55,8 @@ fn handle_with(
         request,
         queue,
         published,
-        config_path,
+        config,
+        config_error,
         dry_run_override,
         remote,
         mutation_token,
@@ -72,7 +77,8 @@ fn post(
     request: &HttpRequest,
     queue: &Mutex<Queue>,
     published: &ArcSwap<PublishedState>,
-    config_path: &str,
+    config: &Config,
+    config_error: Option<&str>,
     dry_run_override: Option<bool>,
     remote: Option<SocketAddr>,
     mutation_token: Option<&str>,
@@ -113,13 +119,16 @@ fn post(
         Ok(q) => q,
         Err(response) => return response,
     };
-    let Ok(config) = load_config(config_path) else {
+    // The config is the per-request reload the router already
+    // clamped to the mode boundary; a failed reload refuses
+    // here instead of acting on the last good config.
+    if config_error.is_some() {
         return Response::service_unavailable(true, "Cannot verify the current configuration");
-    };
+    }
     if locked.check_instance.as_ref() != Some(&body.instance)
         || resolve().as_ref() != Some(&body.instance)
         || body.target != "factory"
-        || !checks::supported(&config)
+        || !checks::supported(config)
     {
         return reply(409, "Conflict", None, "Blocked: refresh the Factory target");
     }
@@ -235,6 +244,7 @@ mod tests {
         let published = ArcSwap::from_pointee(PublishedState::default());
         let config = dir.path().join("config.yaml");
         std::fs::write(&config, "dry_run: false\nreport_only: false\n").unwrap();
+        let loaded = load_config(config.to_str().unwrap()).unwrap();
         let request = HttpRequest {
             update_check_v1: true,
             worker_protocol: false,
@@ -257,7 +267,8 @@ mod tests {
                 &request,
                 queue,
                 &published,
-                config.to_str().unwrap(),
+                &loaded,
+                None,
                 None,
                 Some("127.0.0.1:1234".parse().unwrap()),
                 None,
@@ -280,7 +291,8 @@ mod tests {
             &request,
             &queue,
             &published,
-            config.to_str().unwrap(),
+            &loaded,
+            None,
             None,
             Some("127.0.0.1:1234".parse().unwrap()),
             None,
@@ -342,6 +354,12 @@ mod tests {
         let live = "dry_run: false\nreport_only: false\n";
         std::fs::write(&config, live).unwrap();
         let resolved = std::cell::Cell::new(INSTANCE);
+        // The router reloads the config per request and clamps
+        // it to the shared mode boundary; the closure does the
+        // same so the test exercises the boundary, not a fresh
+        // load.
+        let current = std::cell::RefCell::new(load_config(config.to_str().unwrap()).unwrap());
+        let boundary = crate::config::SharedModeBoundary::new(&current.borrow(), None, None);
         let send_with_token = |body: &str, peer: &str, headers: &str, token: Option<&str>| {
             let wire = format!(
                 "POST {PATH} HTTP/1.1\r\nHost: localhost:8081\r\nConnection: close\r\nContent-Length: {}\r\nContent-Type: application/json\r\n{headers}\r\n{body}",
@@ -358,11 +376,20 @@ mod tests {
                 }
                 Err(e) => panic!("unexpected parse error: {e:?}"),
             };
+            let config_error = match load_config(config.to_str().unwrap()) {
+                Ok(mut reloaded) => {
+                    boundary.clamp_reload(&mut reloaded);
+                    *current.borrow_mut() = reloaded;
+                    None
+                }
+                Err(e) => Some(e.to_string()),
+            };
             post(
                 &request,
                 &queue,
                 &published,
-                config.to_str().unwrap(),
+                &current.borrow(),
+                config_error.as_deref(),
                 None,
                 Some(peer.parse().unwrap()),
                 token,
@@ -547,22 +574,6 @@ mod tests {
         ] {
             assert_eq!(send(&bad, local).status, 409);
         }
-        for mode in [
-            "dry_run: true",
-            "report_only: true",
-            "kill_switch: true",
-            "targets:\n  - factory\n  - factory",
-            "exclusions:\n  - foo",
-        ] {
-            let text = if mode.starts_with("dry") || mode.starts_with("report") {
-                mode.to_owned()
-            } else {
-                format!("{live}{mode}\n")
-            };
-            std::fs::write(&config, text).unwrap();
-            assert_eq!(send(BODY, local).status, 409, "{mode}");
-        }
-        std::fs::write(&config, live).unwrap();
         let guard = queue.lock().unwrap();
         assert_eq!(send(BODY, local).status, 503);
         drop(guard);
@@ -606,6 +617,42 @@ mod tests {
         keys.sort_unstable();
         assert_eq!(keys, ["id", "status"]);
         assert!(disk.entries().is_empty());
+        // A broken config refuses with the load error instead
+        // of acting on the last good config; restoring the
+        // live config resumes (the boundary never moved).
+        std::fs::write(&config, "dry_run: maybe\n").unwrap();
+        assert_eq!(send(BODY, local).status, 503);
+        std::fs::write(&config, live).unwrap();
+        assert_eq!(send(BODY, local).status, 200);
+        // Safe-mode flips apply on reload; flipping the file
+        // back to live does not: the boundary holds until a
+        // restart.
+        // Non-mode refusals first: once a mode flip ratchets
+        // the boundary, every later case would refuse on the
+        // mode branch instead of its own.
+        for mode in [
+            "targets:\n  - factory\n  - factory",
+            "exclusions:\n  - foo",
+            "dry_run: true",
+            "report_only: true",
+            "kill_switch: true",
+        ] {
+            let text = if mode.starts_with("dry") || mode.starts_with("report") {
+                mode.to_owned()
+            } else {
+                format!("{live}{mode}\n")
+            };
+            std::fs::write(&config, text).unwrap();
+            assert_eq!(send(BODY, local).status, 409, "{mode}");
+        }
+        std::fs::write(&config, live).unwrap();
+        let refused = send(BODY, local);
+        assert_eq!(refused.status, 409, "flip back to live must be refused");
+        assert!(
+            refused.body.contains("paused, report-only or dry-run"),
+            "{}",
+            refused.body
+        );
     }
 }
 
@@ -622,6 +669,7 @@ mod attestation_tests {
         let published = ArcSwap::from_pointee(PublishedState::default());
         let config = dir.path().join("config.yaml");
         std::fs::write(&config, "dry_run: false\nreport_only: false\n").unwrap();
+        let loaded = load_config(config.to_str().unwrap()).unwrap();
         let token = "test-token-0123456789abcdef0123456789";
         let remote: SocketAddr = "10.89.0.5:1234".parse().unwrap();
         let request = |authorization: Option<&str>, protocol: bool| HttpRequest {
@@ -640,12 +688,13 @@ mod attestation_tests {
             forwarded_present: false,
             origin_null: false,
         };
-        let send = |request: &HttpRequest| {
+        let send = |request: &HttpRequest, config: &Config, config_error: Option<&str>| {
             post(
                 request,
                 &queue,
                 &published,
-                config.to_str().unwrap(),
+                config,
+                config_error,
                 None,
                 Some(remote),
                 Some(token),
@@ -653,10 +702,18 @@ mod attestation_tests {
             )
         };
         // Attested: passes the loopback gate and queues.
-        let response = send(&request(Some(&format!("Bearer {token}")), true));
+        let response = send(
+            &request(Some(&format!("Bearer {token}")), true),
+            &loaded,
+            None,
+        );
         assert_eq!(response.status, 202, "{}", response.body);
         // Token without protocol header names the protocol.
-        let response = send(&request(Some(&format!("Bearer {token}")), false));
+        let response = send(
+            &request(Some(&format!("Bearer {token}")), false),
+            &loaded,
+            None,
+        );
         assert_eq!(response.status, 403);
         assert!(
             response.body.contains("protocol header"),
@@ -665,9 +722,35 @@ mod attestation_tests {
         );
         // Wrong or absent token stays a topology refusal.
         for authorization in [Some("Bearer wrong-token-0123456789abcdef"), None] {
-            let response = send(&request(authorization, true));
+            let response = send(&request(authorization, true), &loaded, None);
             assert_eq!(response.status, 403, "{authorization:?} {}", response.body);
         }
+        // Attestation opens the peer gate only: the clamped
+        // config still governs. A safe mode the boundary
+        // ratcheted refuses an attested check, and a failed
+        // reload refuses it with 503 instead of acting on the
+        // last good config.
+        let safe = Config {
+            dry_run: true,
+            ..loaded.clone()
+        };
+        let response = send(
+            &request(Some(&format!("Bearer {token}")), true),
+            &safe,
+            None,
+        );
+        assert_eq!(response.status, 409, "{}", response.body);
+        assert!(
+            response.body.contains("paused, report-only or dry-run"),
+            "{}",
+            response.body
+        );
+        let response = send(
+            &request(Some(&format!("Bearer {token}")), true),
+            &loaded,
+            Some("config did not load"),
+        );
+        assert_eq!(response.status, 503, "{}", response.body);
     }
 
     const INSTANCE_FOR_TEST: &str = "obs/https/api.opensuse.org";

@@ -30,14 +30,17 @@ exclusions:
 concurrency: 4
 daily_sr_cap: 20
 
-# Kill switch: when true, the pipeline pauses entirely.
+# Kill switch: when true, the pipeline pauses entirely. A config
+# reload may engage it, never lift it: lifting takes a restart.
 kill_switch: false
 
 # Report-only and dry-run are the safe defaults: queue and
 # report what would be updated, file nothing. Going live is a
-# deliberate edit here (report_only: false, dry_run: false) plus
-# a finite observer budget below; the daemon refuses a live run
-# without one. Live workers additionally need a runtime: the
+# deliberate edit here (report_only: false, dry_run: false)
+# plus a daemon restart — a config reload may move only toward
+# safe, so the edit alone never flips a running daemon live —
+# plus a finite observer budget below; the daemon refuses a
+# live run without one. Live workers additionally need a runtime: the
 # opencode backend spawns them with podman, which this image and
 # deployment do not provide (see README.md, Live workers), so a
 # live compose deployment uses a handover backend (muse or

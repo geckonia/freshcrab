@@ -13,7 +13,12 @@ fn fixture() -> (
         "dry_run: false\nreport_only: false\npackages:\n  - stopped\n  - unresolved\n",
     )
     .unwrap();
-    Arc::get_mut(&mut state).unwrap().config_path = config.to_str().unwrap().into();
+    let state_mut = Arc::get_mut(&mut state).unwrap();
+    state_mut.config_path = config.to_str().unwrap().into();
+    // The boundary seeds from the startup config, as in
+    // production: this fixture starts live.
+    state_mut.mode_boundary =
+        SharedModeBoundary::new(&load_config(config.to_str().unwrap()).unwrap(), None, None);
     let dry = DryRun::new(false);
     {
         let mut q = state.queue.lock().unwrap();

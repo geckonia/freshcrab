@@ -104,10 +104,10 @@ use crate::api_dto::{
 mod update_check;
 pub use crate::api_dto::{ActivityStats, DayActivity};
 use crate::config::{
-    Config, PreparedPriorityOverrides, Priority, load_config, set_priority_override,
-    valid_override_handle,
+    Config, PreparedPriorityOverrides, Priority, SharedModeBoundary, load_config,
+    set_priority_override, valid_override_handle,
 };
-use crate::daemon::{PollAttempt, PollState, effective_dry_run};
+use crate::daemon::{PollAttempt, PollState, effective_dry_run, effective_testing};
 use crate::dry_run::DryRun;
 use crate::forward::ForwardVerdict;
 use crate::ident::identity_reference;
@@ -528,6 +528,18 @@ pub struct ApiState {
     /// daemon loop's formula), so a decide in dry-run validates
     /// and reports would-do like the CLI instead of writing.
     pub dry_run_override: Option<bool>,
+    /// The daemon's startup testing override (CLI flag > env
+    /// var), fixed for the run: the config view resolves the
+    /// effective testing mode as override-or-config (the
+    /// daemon loop's formula), so a `--testing` startup
+    /// serves testing and a `--no-testing` startup never does,
+    /// whatever the config file says.
+    pub testing_override: Option<bool>,
+    /// The mode boundary shared with the daemon loop: a safe
+    /// window either side observes on reload ratchets it for
+    /// both, so the API never serves live after the daemon
+    /// has seen safe (see `SharedModeBoundary`).
+    pub mode_boundary: SharedModeBoundary,
     /// The daemon's metrics store, shared with the cycle: the
     /// publish path reads the retained rpmcrab sum from it.
     pub metrics: Arc<Metrics>,
@@ -731,35 +743,69 @@ impl ReloadGate {
 /// config and records the error for the panel warning — a broken
 /// edit must not silently drop the kill switch or the caps to
 /// their defaults, and the recorded error keeps the staleness
-/// visible instead of silent.
-#[derive(Default)]
+/// visible instead of silent. A successful reload is clamped
+/// to the shared mode boundary (see `SharedModeBoundary`): it
+/// may move toward safe, never away, so a config edit cannot
+/// flip the served mode live between requests — and a safe
+/// window the daemon cycle observed binds the API even when
+/// the file flipped back before the next request.
 pub(crate) struct ConfigCache {
     gate: ReloadGate,
     config_error: Option<String>,
+    /// The mode boundary shared with the daemon loop. It
+    /// outlives this cache: resetting the cache (scope apply)
+    /// keeps the same ratchet.
+    mode_boundary: SharedModeBoundary,
+}
+
+impl Default for ConfigCache {
+    fn default() -> Self {
+        ConfigCache::with_boundary(SharedModeBoundary::default())
+    }
 }
 
 impl ConfigCache {
+    /// A cache clamping reloads to `mode_boundary`, the
+    /// ratchet shared with the daemon loop.
+    pub(crate) fn with_boundary(mode_boundary: SharedModeBoundary) -> Self {
+        ConfigCache {
+            gate: ReloadGate::default(),
+            config_error: None,
+            mode_boundary,
+        }
+    }
+
     /// The recorded config-load error, if the last load failed.
     pub(crate) fn config_error(&self) -> Option<&str> {
         self.config_error.as_deref()
     }
 
     /// Reload `config` from `path` when the file changed since
-    /// the last load.
+    /// the last load. The served config is held to the shared
+    /// boundary on every call, reload or not: the daemon may
+    /// have ratcheted the boundary since this config was
+    /// loaded, and a cached live config must not serve live
+    /// after that.
     pub(crate) fn reload_if_stale(&mut self, path: &str, config: &mut Config) {
         let mtime = std::fs::metadata(path)
             .and_then(|metadata| metadata.modified())
             .ok();
         if !self.gate.stale(mtime) {
+            self.mode_boundary.enforce(config);
             return;
         }
         match load_config(path) {
-            Ok(reloaded) => {
+            Ok(mut reloaded) => {
+                self.mode_boundary.clamp_reload(&mut reloaded);
                 *config = reloaded;
                 self.gate.note_success(mtime);
                 self.config_error = None;
             }
             Err(e) => {
+                // The last good config still serves, held to
+                // the boundary the daemon may have ratcheted
+                // since it loaded.
+                self.mode_boundary.enforce(config);
                 let message = e.to_string();
                 if self.gate.note_failure(&message) {
                     audit_log_background(format!(
@@ -5558,7 +5604,7 @@ fn serve(listener: TcpListener, state: Arc<ApiState>, initial: Config) {
     let mut fallback = FallbackCache::default();
     let mut config = initial;
     let mut last_accept_log: Option<Instant> = None;
-    let mut config_cache = ConfigCache::default();
+    let mut config_cache = ConfigCache::with_boundary(state.mode_boundary.clone());
     let mut scan_cache = ScanCache::default();
     for stream in listener.incoming() {
         let mut stream = match stream {
@@ -5668,7 +5714,10 @@ fn handle_connection(
             // while the request slot is armed; no second
             // success line here.
             if replaced {
-                *config_cache = ConfigCache::default();
+                // The cache resets so the replaced file reloads,
+                // but the shared mode boundary is the process
+                // ratchet and survives the reset.
+                *config_cache = ConfigCache::with_boundary(config_cache.mode_boundary.clone());
                 config_cache.reload_if_stale(&state.config_path, config);
             }
             Some(response)
@@ -5820,6 +5869,7 @@ fn route_connection(
         &state.queue,
         &state.published,
         state.dry_run_override,
+        state.testing_override,
         stream.peer_addr().ok(),
         state.mutation_token.as_deref(),
     ))
@@ -5980,6 +6030,7 @@ pub fn state_dto(
     config_error: Option<&str>,
     scan_cache: &mut ScanCache,
     dry_run_override: Option<bool>,
+    testing_override: Option<bool>,
     mutation_token_configured: bool,
 ) -> StateDto {
     let snapshot = &dashboard.snapshot;
@@ -6039,6 +6090,12 @@ pub fn state_dto(
             testing_graduate_after: config.testing_graduate_after,
             priority_overrides: config.priority_overrides.clone(),
             dry_run: effective_dry_run(dry_run_override, config.dry_run),
+            report_only: config.report_only,
+            testing: effective_testing(testing_override, config.testing),
+            mode: config.operating_mode(
+                effective_dry_run(dry_run_override, config.dry_run),
+                effective_testing(testing_override, config.testing),
+            ),
         },
         instances,
         tool_metrics: dashboard.tool_metrics.clone(),
@@ -6062,6 +6119,7 @@ pub fn route_api(
     queue: &Mutex<Queue>,
     published: &ArcSwap<PublishedState>,
     dry_run_override: Option<bool>,
+    testing_override: Option<bool>,
     remote: Option<SocketAddr>,
     mutation_token: Option<&str>,
 ) -> Response {
@@ -6070,7 +6128,8 @@ pub fn route_api(
             request,
             queue,
             published,
-            config_path,
+            config,
+            config_error,
             dry_run_override,
             remote,
             mutation_token,
@@ -6158,6 +6217,7 @@ pub fn route_api(
                 config_error,
                 scan_cache,
                 dry_run_override,
+                testing_override,
                 mutation_token.is_some(),
             );
             if request
@@ -6275,6 +6335,7 @@ mod tests {
             queue,
             published,
             dry_run_override,
+            None,
             remote,
             None,
         )
@@ -7409,6 +7470,8 @@ mod tests {
             published: ArcSwap::from_pointee(PublishedState::default()),
             config_path: "config.yaml".to_string(),
             dry_run_override: None,
+            testing_override: None,
+            mode_boundary: SharedModeBoundary::default(),
             metrics: Arc::new(crate::metrics::Metrics::new()),
             mutation_token: None,
         });
@@ -10749,6 +10812,8 @@ mod tests {
             published: ArcSwap::from_pointee(PublishedState::default()),
             config_path: "config.yaml".to_string(),
             dry_run_override: None,
+            testing_override: None,
+            mode_boundary: SharedModeBoundary::default(),
             metrics: Arc::new(crate::metrics::Metrics::new()),
             mutation_token: None,
         });
@@ -11540,6 +11605,8 @@ mod tests {
             published: ArcSwap::from_pointee(PublishedState::default()),
             config_path: "config.yaml".to_string(),
             dry_run_override: None,
+            testing_override: None,
+            mode_boundary: SharedModeBoundary::default(),
             metrics: Arc::new(crate::metrics::Metrics::new()),
             mutation_token: None,
         };
@@ -13340,6 +13407,8 @@ mod tests {
             published: ArcSwap::from_pointee(PublishedState::default()),
             config_path: "config.yaml".to_string(),
             dry_run_override: None,
+            testing_override: None,
+            mode_boundary: SharedModeBoundary::default(),
             metrics: Arc::new(crate::metrics::Metrics::new()),
             mutation_token: None,
         };
@@ -13487,6 +13556,8 @@ mod tests {
             published: ArcSwap::from_pointee(PublishedState::default()),
             config_path: "config.yaml".to_string(),
             dry_run_override: None,
+            testing_override: None,
+            mode_boundary: SharedModeBoundary::default(),
             metrics: Arc::new(crate::metrics::Metrics::new()),
             mutation_token: None,
         };
@@ -13587,6 +13658,8 @@ mod tests {
             observer: test_observer(path.to_str().unwrap()),
             config_path: path.to_str().unwrap().to_string() + ".missing-config.yaml",
             dry_run_override: None,
+            testing_override: None,
+            mode_boundary: SharedModeBoundary::default(),
             published: ArcSwap::from_pointee(PublishedState::default()),
             metrics: Arc::new(crate::metrics::Metrics::new()),
             mutation_token: None,
@@ -13651,6 +13724,8 @@ mod tests {
             published: ArcSwap::from_pointee(PublishedState::default()),
             config_path: path.to_str().unwrap().to_string() + ".missing-config.yaml",
             dry_run_override: None,
+            testing_override: None,
+            mode_boundary: SharedModeBoundary::default(),
             metrics: Arc::new(crate::metrics::Metrics::new()),
             mutation_token: None,
         });
@@ -13732,6 +13807,8 @@ mod tests {
             published: ArcSwap::from_pointee(PublishedState::default()),
             config_path: path.to_str().unwrap().to_string() + ".missing-config.yaml",
             dry_run_override: None,
+            testing_override: None,
+            mode_boundary: SharedModeBoundary::default(),
             metrics: Arc::new(crate::metrics::Metrics::new()),
             mutation_token: None,
         });
@@ -14203,7 +14280,13 @@ mod tests {
     fn spawn_api_on_free_port(state: Arc<ApiState>, bind: &str) -> (JoinHandle<()>, u16) {
         for _ in 0..16 {
             let port = ephemeral_port(bind);
-            match spawn_api_server(Arc::clone(&state), bind, port, Config::default()) {
+            // The initial config is the startup-loaded one, as
+            // in production. The mode boundary is the state's:
+            // production seeds it from the startup config in
+            // the daemon, fixtures seed it explicitly or take
+            // the default safe boundary.
+            let initial = load_config(&state.config_path).unwrap_or_default();
+            match spawn_api_server(Arc::clone(&state), bind, port, initial) {
                 Ok(handle) => return (handle, port),
                 Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => continue,
                 Err(e) => panic!("spawn_api_server failed: {e}"),
@@ -14240,6 +14323,8 @@ mod tests {
             observer: test_observer(path.to_str().unwrap()),
             config_path: path.to_string_lossy().into_owned(),
             dry_run_override: None,
+            testing_override: None,
+            mode_boundary: SharedModeBoundary::default(),
             published: ArcSwap::from_pointee(PublishedState::default()),
             metrics: Arc::new(crate::metrics::Metrics::new()),
             mutation_token: None,
@@ -14323,6 +14408,8 @@ mod tests {
             observer: test_observer(path.to_str().unwrap()),
             config_path: path.to_str().unwrap().to_string() + ".missing-config.yaml",
             dry_run_override: None,
+            testing_override: None,
+            mode_boundary: SharedModeBoundary::default(),
             published: ArcSwap::from_pointee(PublishedState::default()),
             metrics: Arc::new(crate::metrics::Metrics::new()),
             mutation_token: None,
@@ -14399,6 +14486,8 @@ mod tests {
             observer: test_observer(path.to_str().unwrap()),
             config_path: path.to_str().unwrap().to_string() + ".missing-config.yaml",
             dry_run_override: None,
+            testing_override: None,
+            mode_boundary: SharedModeBoundary::default(),
             published: ArcSwap::from_pointee(PublishedState::default()),
             metrics: Arc::new(crate::metrics::Metrics::new()),
             mutation_token: None,
@@ -14453,6 +14542,8 @@ mod tests {
             observer: test_observer(path.to_str().unwrap()),
             config_path: path.to_str().unwrap().to_string() + ".missing-config.yaml",
             dry_run_override: None,
+            testing_override: None,
+            mode_boundary: SharedModeBoundary::default(),
             published: ArcSwap::from_pointee(PublishedState::default()),
             metrics: Arc::new(crate::metrics::Metrics::new()),
             mutation_token: None,
@@ -14498,6 +14589,8 @@ mod tests {
             observer: test_observer(path.to_str().unwrap()),
             config_path: path.to_str().unwrap().to_string() + ".missing-config.yaml",
             dry_run_override: None,
+            testing_override: None,
+            mode_boundary: SharedModeBoundary::default(),
             published: ArcSwap::from_pointee(PublishedState::default()),
             metrics: Arc::new(crate::metrics::Metrics::new()),
             mutation_token: None,
@@ -14747,6 +14840,158 @@ mod tests {
         cache.reload_if_stale(path.to_str().unwrap(), &mut config);
         assert_eq!(config.api_port, 9003);
         assert!(cache.config_error().is_none());
+    }
+
+    #[test]
+    fn config_cache_reload_never_flips_safe_mode_to_live() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::write(
+            &path,
+            "dry_run: false\nreport_only: false\nkill_switch: false\ntesting: false\n\
+             review_comment_stage: true\nreview_request_changes_stage: true\n\
+             review_accept_stage: true\nreview_follow_up_stage: true\n",
+        )
+        .unwrap();
+        let mut config = Config {
+            dry_run: true,
+            report_only: true,
+            kill_switch: true,
+            testing: true,
+            ..Config::default()
+        };
+        let mut cache = ConfigCache::with_boundary(SharedModeBoundary::new(&config, None, None));
+        cache.reload_if_stale(path.to_str().unwrap(), &mut config);
+        assert!(config.dry_run, "reload flipped dry_run off");
+        assert!(config.report_only, "reload flipped report_only off");
+        assert!(config.kill_switch, "reload lifted the kill switch");
+        assert!(config.testing, "reload flipped testing off");
+        assert!(!config.review_comment_stage);
+        assert!(!config.review_request_changes_stage);
+        assert!(!config.review_accept_stage);
+        assert!(!config.review_follow_up_stage);
+    }
+
+    #[test]
+    fn daemon_safe_window_binds_the_api_through_the_shared_boundary() {
+        // The daemon and the API share one ratchet: a safe
+        // window only the daemon observed (its cycle reload)
+        // still binds the API, even when the file has flipped
+        // back to live before the next request.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        let live_text = "dry_run: false\nreport_only: false\nkill_switch: false\n\
+                         testing: false\nreview_comment_stage: true\n";
+        let write_live = |seconds| {
+            std::fs::write(&path, live_text).unwrap();
+            std::fs::File::open(&path)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(seconds))
+                .unwrap();
+        };
+        write_live(10);
+        let live = Config {
+            dry_run: false,
+            report_only: false,
+            kill_switch: false,
+            testing: false,
+            review_comment_stage: true,
+            ..Config::default()
+        };
+        let boundary = SharedModeBoundary::new(&live, None, None);
+        let mut cache = ConfigCache::with_boundary(boundary.clone());
+        let mut config = live.clone();
+        cache.reload_if_stale(path.to_str().unwrap(), &mut config);
+        assert!(!config.dry_run, "live startup must serve live");
+        // The daemon cycle observes the safe window; no API
+        // request lands while the file says safe.
+        let mut daemon_reloaded = Config {
+            dry_run: true,
+            report_only: true,
+            kill_switch: true,
+            testing: true,
+            review_comment_stage: false,
+            ..live.clone()
+        };
+        boundary.clamp_reload(&mut daemon_reloaded);
+        // The file flips back to live before the next request:
+        // the API reload is refused by the shared ratchet.
+        write_live(20);
+        cache.reload_if_stale(path.to_str().unwrap(), &mut config);
+        assert!(config.dry_run, "API served live after a daemon safe window");
+        assert!(config.report_only);
+        assert!(config.kill_switch);
+        assert!(config.testing);
+        assert!(!config.review_comment_stage);
+        // Even a cached live config with no file change since
+        // the last load is held to the boundary on the next
+        // request, never served live.
+        config = live.clone();
+        cache.reload_if_stale(path.to_str().unwrap(), &mut config);
+        assert!(
+            config.dry_run,
+            "cached live config served after the ratchet"
+        );
+        assert!(config.report_only && config.kill_switch && config.testing);
+        // The reverse: a safe window only the API observed
+        // binds the daemon's next cycle reload.
+        let boundary = SharedModeBoundary::new(&live, None, None);
+        let mut cache = ConfigCache::with_boundary(boundary.clone());
+        std::fs::write(&path, "dry_run: true\nreport_only: true\n").unwrap();
+        std::fs::File::open(&path)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(30))
+            .unwrap();
+        let mut config = live.clone();
+        cache.reload_if_stale(path.to_str().unwrap(), &mut config);
+        assert!(config.dry_run && config.report_only);
+        let mut daemon_reloaded = live;
+        boundary.clamp_reload(&mut daemon_reloaded);
+        assert!(
+            daemon_reloaded.dry_run && daemon_reloaded.report_only,
+            "daemon went live after an API safe window"
+        );
+    }
+
+    #[test]
+    fn api_state_serves_the_effective_testing_override_both_ways() {
+        let snapshot = canned_snapshot();
+        let dashboard = dashboard_for(&snapshot, &canned_budget());
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let queue =
+            Mutex::new(Queue::open(dir.path().join("queue.json").to_str().unwrap()).unwrap());
+        let published = ArcSwap::from_pointee(PublishedState::default());
+        for (config_testing, testing_override, expected_testing, expected_mode) in [
+            (false, Some(true), true, "testing"),
+            (true, Some(false), false, "live"),
+        ] {
+            let config = Config {
+                dry_run: false,
+                report_only: false,
+                testing: config_testing,
+                ..canned_config()
+            };
+            let panel = BudgetPanel::from_snapshots(&dashboard, &config, None);
+            let response = route_api(
+                &get("/api/state"),
+                &dashboard,
+                &panel,
+                &config,
+                None,
+                &mut ScanCache::default(),
+                "config.yaml",
+                &queue,
+                &published,
+                None,
+                testing_override,
+                None,
+                None,
+            );
+            assert_eq!(response.status, 200);
+            let state: crate::api_dto::StateDto = serde_json::from_str(&response.body).unwrap();
+            assert_eq!(state.config_view.testing, expected_testing);
+            assert_eq!(state.config_view.mode.label(), expected_mode);
+        }
     }
 
     #[test]
@@ -15748,6 +15993,7 @@ mod tests {
             Some(true),
             None,
             None,
+            None,
         );
         assert_eq!(response.status, 200);
         let state: crate::api_dto::StateDto = serde_json::from_str(&response.body).unwrap();
@@ -15761,6 +16007,9 @@ mod tests {
         );
         assert_eq!(state.snapshot.snapshot_at, snapshot.snapshot_at);
         assert!(state.config_view.dry_run);
+        assert!(state.config_view.report_only);
+        assert!(!state.config_view.testing);
+        assert_eq!(state.config_view.mode.label(), "dry-run");
         let spawn = state.snapshot.entries[0].spawn_record.as_ref().unwrap();
         assert_eq!(spawn.run_id, "run-1");
         assert_eq!(spawn.workdir, "");
@@ -15929,6 +16178,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             );
             assert_eq!(response.status, 200, "{path}");
             assert_eq!(response.content_type, "application/json", "{path}");
@@ -15945,6 +16195,7 @@ mod tests {
                 "config.yaml",
                 &queue,
                 &published,
+                None,
                 None,
                 None,
                 None,
@@ -15975,6 +16226,7 @@ mod tests {
             "config.yaml",
             &queue,
             &published,
+            None,
             None,
             Some(remote_addr()),
             None,

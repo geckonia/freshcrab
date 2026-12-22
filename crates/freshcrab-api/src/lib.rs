@@ -188,6 +188,9 @@ mod tests {
                     priority: Priority::Security,
                 }],
                 dry_run: true,
+                report_only: true,
+                testing: false,
+                mode: OperatingMode::DryRun,
             },
             instances: InstancesDto {
                 present: Some(BTreeSet::from([
@@ -274,21 +277,62 @@ mod tests {
     }
 
     #[test]
+    fn config_view_mode_rejects_an_unknown_label() {
+        // The mode contract is five labels; any other string
+        // is not a mode the daemon can be in and must not
+        // decode as one.
+        let mut json = serde_json::to_value(state()).expect("serialize");
+        json["config_view"]["mode"] = serde_json::json!("bogus-mode");
+        assert!(
+            serde_json::from_value::<StateDto>(json).is_err(),
+            "unknown mode label decoded"
+        );
+    }
+
+    #[test]
+    fn config_view_mode_labels_pin_the_wire_spelling() {
+        // Each variant's wire form is its label, and the
+        // label decodes back to the same variant: the
+        // mapping `mode_label` serves is the mapping the
+        // wire carries.
+        for (mode, label) in [
+            (OperatingMode::KillSwitch, "kill-switch"),
+            (OperatingMode::DryRun, "dry-run"),
+            (OperatingMode::ReportOnly, "report-only"),
+            (OperatingMode::Testing, "testing"),
+            (OperatingMode::Live, "live"),
+        ] {
+            assert_eq!(mode.label(), label);
+            assert_eq!(
+                serde_json::to_value(mode).expect("serialize"),
+                serde_json::json!(label)
+            );
+            let mut json = serde_json::to_value(state()).expect("serialize");
+            json["config_view"]["mode"] = serde_json::json!(label);
+            let back: StateDto = serde_json::from_value(json).expect("label decodes");
+            assert_eq!(back.config_view.mode, mode);
+        }
+    }
+
+    #[test]
     fn state_dto_without_mutation_token_configured_decodes_as_unconfigured() {
-        // Mixed peers at API v4: an older daemon's state has no
-        // `mutation_token_configured`; it decodes as unconfigured
-        // (loopback-only, the older daemon's rule), never as a
-        // shape the UI cannot read. An older entry view likewise
-        // has no `decision` binding.
+        // An omitted flag in an otherwise compatible state
+        // decodes as unconfigured (the loopback-only rule).
+        // That is not cross-version compatibility: API v5
+        // requires the config view's mode fields and the
+        // version probe rejects an older daemon before the
+        // full state decodes. An entry view without a
+        // `decision` binding likewise decodes as unbound.
         let mut json = serde_json::to_value(state()).expect("serialize");
         json.as_object_mut()
             .unwrap()
             .remove("mutation_token_configured");
-        let back: StateDto = serde_json::from_value(json).expect("older state decodes");
+        let back: StateDto = serde_json::from_value(json).expect("omitted flag decodes");
         assert!(!back.mutation_token_configured);
         let mut view_json = serde_json::to_value(entry_view()).expect("serialize");
         view_json.as_object_mut().unwrap().remove("decision");
-        let view: EntryViewDto = serde_json::from_value(view_json).expect("older view decodes");
+        let view: EntryViewDto =
+            serde_json::from_value(view_json).expect("omitted binding decodes");
         assert!(view.decision.is_none());
     }
 

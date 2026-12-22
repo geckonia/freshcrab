@@ -14,8 +14,9 @@
 //! config file (`dry_run`). It is logged loudly at startup so it is
 //! always obvious which mode is running. The daemon re-resolves the
 //! config-sourced value every cycle (see `set_enabled`): a CLI or
-//! env override is fixed for the run, but a config flip takes effect
-//! without a restart.
+//! env override is fixed for the run, and a config reload may turn
+//! dry-run on but never off (the mode boundary), so going live
+//! takes a restart.
 //!
 //! Reads are NOT gated: the watcher still polls the collectors in dry-run
 //! (it has to, to say what it WOULD queue), and the queue still evaluates
@@ -57,9 +58,10 @@ impl DryRun {
 
     /// Replace the mode, visible to every holder of this `DryRun`
     /// (the watcher included — it reads the same flag). The daemon
-    /// uses this to re-resolve the config-sourced value each cycle:
-    /// the CLI/env override never reaches here, so a flip only ever
-    /// follows a config edit.
+    /// uses this to re-resolve the config-sourced value each cycle
+    /// from the boundary-clamped config: the CLI/env override
+    /// never reaches here, and a config flip can only turn
+    /// dry-run on, never off.
     pub fn set_enabled(&self, enabled: bool) {
         self.enabled.store(enabled, Ordering::Relaxed);
     }
