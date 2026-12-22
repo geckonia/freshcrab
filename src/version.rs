@@ -31,7 +31,13 @@ use std::cmp::Ordering;
 pub use sandogasa_rpmvercmp::rpmvercmp;
 
 fn parse_epoch(version: &str) -> (u64, &str) {
-    if let Some((epoch, rest)) = version.split_once(':')
+    // Both epoch spellings order by epoch: RPM `epoch:version`
+    // and the PEP 440 `epoch!version` upstream spelling the
+    // PyPI collector preserves. Comparison normalizes the
+    // separator; the stored spelling stays as upstream wrote
+    // it. A non-numeric prefix before either separator is not
+    // an epoch and stays part of the version.
+    if let Some((epoch, rest)) = version.split_once([':', '!'])
         && !epoch.is_empty()
         && epoch.chars().all(|c| c.is_ascii_digit())
     {
@@ -44,8 +50,10 @@ fn parse_epoch(version: &str) -> (u64, &str) {
 
 /// Compare two (epoch:)version-release strings the way RPM does.
 ///
-/// Accepts "1.0-1", "2:1.0-1", or a bare version. The epoch defaults to 0;
-/// the release defaults to "".
+/// Accepts "1.0-1", "2:1.0-1", the PEP 440 epoch spelling
+/// "1!1.0" (ordered by epoch, like "1:1.0"), or a bare
+/// version. The epoch defaults to 0; the release defaults
+/// to "".
 pub fn compare_evr(a: &str, b: &str) -> Ordering {
     let (epoch_a, rest_a) = parse_epoch(a);
     let (epoch_b, rest_b) = parse_epoch(b);
@@ -69,6 +77,22 @@ pub fn compare_evr(a: &str, b: &str) -> Ordering {
         return rc;
     }
     rpmvercmp(release_a, release_b)
+}
+
+/// Compare two candidate version spellings: epoch first
+/// (either separator, as in `compare_evr`), then `rpmvercmp`
+/// on the remainder. Unlike `compare_evr` there is no
+/// release split — a candidate is a version, not an EVR, and
+/// separator spellings of one version (`1-0`, `1_0`) stay
+/// equal. Raw `rpmvercmp` alone folds the epoch into the
+/// segments (`1!1.0` reads as `1.1.0`, below `2.0`), so
+/// every candidate ordering and agreement check uses this.
+pub fn compare_versions(a: &str, b: &str) -> Ordering {
+    let (epoch_a, rest_a) = parse_epoch(a);
+    let (epoch_b, rest_b) = parse_epoch(b);
+    epoch_a
+        .cmp(&epoch_b)
+        .then_with(|| rpmvercmp(rest_a, rest_b))
 }
 
 /// True if `candidate` is a newer version than `current`.
@@ -1661,6 +1685,27 @@ mod tests {
         assert_eq!(compare_evr("2:1.0", "1:9.9"), Ordering::Greater);
         assert_eq!(compare_evr("1:1.0", "1.0"), Ordering::Greater);
         assert_eq!(compare_evr("1.0", "1:1.0"), Ordering::Less);
+    }
+
+    #[test]
+    fn pep440_epoch_orders_like_rpm_epoch() {
+        // The PyPI collector preserves the PEP 440 spelling
+        // `epoch!version`; comparison normalizes the separator,
+        // so an epoch increment is not read as epoch zero.
+        assert_eq!(compare_evr("1!1.0", "2.0"), Ordering::Greater);
+        assert_eq!(compare_evr("1!1.0", "1:1.0"), Ordering::Equal);
+        assert_eq!(compare_evr("2!0.1", "1!9.9"), Ordering::Greater);
+        assert!(is_newer("1!1.0", "2.0"));
+        // A non-numeric `!` prefix is not an epoch, same rule
+        // as the colon spelling.
+        assert_eq!(compare_evr("foo!1.0", "1.0"), Ordering::Less);
+        // Candidate ordering agrees: epoch first, separator
+        // spellings of one version equal, no release split.
+        assert_eq!(compare_versions("1!1.0", "2.0"), Ordering::Greater);
+        assert_eq!(compare_versions("1!1.0", "1:1.0"), Ordering::Equal);
+        assert_eq!(compare_versions("1!1.0", "1.1.0"), Ordering::Greater);
+        assert_eq!(compare_versions("0!1.0", "1.0"), Ordering::Equal);
+        assert_eq!(compare_versions("1-0", "1_0"), Ordering::Equal);
     }
 
     #[test]

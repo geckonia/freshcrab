@@ -42,7 +42,7 @@ use crate::collectors::repology_dump::RepologyDump;
 use crate::collectors::repology_limiter::{DAILY_CAP, MIN_INTERVAL, RepologyLimiter};
 use crate::collectors::{Candidate, Collector, VersionOutcome, encode_path};
 use crate::http::{HttpClient, HttpError};
-use crate::version::{rpmvercmp, strip_version_prefix};
+use crate::version::{compare_versions, strip_version_prefix};
 use serde::Deserialize;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -85,7 +85,7 @@ struct RepologyPackage {
 pub fn parse_repology_response(body: &str) -> Result<Option<Candidate>, HttpError> {
     let mut packages: Vec<RepologyPackage> = serde_json::from_str(body)
         .map_err(|e| HttpError::Other(format!("invalid Repology response: {e}")))?;
-    // Fields are normalized once, here, at parse: rpmvercmp
+    // Fields are normalized once, here, at parse: compare_versions
     // does not ignore trailing separators, so a padded version
     // would fail equality against the trimmed best and drop a
     // distinct repo, a padded status would miss `newest`, and
@@ -128,7 +128,7 @@ pub fn parse_repology_response(body: &str) -> Result<Option<Candidate>, HttpErro
         // filtered in `max_version`.
         let repos: std::collections::HashSet<&str> = newest
             .iter()
-            .filter(|p| rpmvercmp(&p.version, &best) == std::cmp::Ordering::Equal)
+            .filter(|p| compare_versions(&p.version, &best) == std::cmp::Ordering::Equal)
             .filter(|p| !p.repo.is_empty())
             .map(|p| p.repo.as_str())
             .collect();
@@ -161,7 +161,7 @@ fn max_version(packages: &[&RepologyPackage]) -> Option<String> {
         .iter()
         .map(|p| p.version.as_str())
         .filter(|version| !version.is_empty())
-        .max_by(|a, b| rpmvercmp(a, b))
+        .max_by(|a, b| compare_versions(a, b))
         .map(str::to_string)
 }
 
@@ -452,7 +452,7 @@ mod tests {
     #[test]
     fn padded_newest_versions_still_confirm() {
         // A trailing space on one newest entry must not drop its
-        // repo: rpmvercmp does not ignore trailing separators, and
+        // repo: compare_versions does not ignore trailing separators, and
         // versions are trimmed once at parse, so the compare only
         // ever sees trimmed values.
         let body = r#"[

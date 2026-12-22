@@ -413,6 +413,26 @@ mod tests {
         limiter.record_rate_limited();
     }
 
+    #[test]
+    fn limiter_state_poison_recovers_and_block_survives() {
+        // Poison the state guard itself (the permit test only
+        // poisons flight): a panic while holding lock_state.
+        let limiter = RepologyLimiter::new(Duration::ZERO, 10, None);
+        // The 429 block exists before the poison: recovery
+        // must not resume blocked traffic.
+        limiter.record_rate_limited();
+        let held = limiter.clone();
+        let panicked = std::panic::catch_unwind(move || {
+            let _state = held.lock_state();
+            panic!("garbage answer");
+        });
+        assert!(panicked.is_err());
+        assert!(
+            matches!(limiter.acquire(), Err(HttpError::RateLimited(_))),
+            "rate-limit block lost after state poison"
+        );
+    }
+
     fn utc_date_at(secs: u64) -> String {
         utc_date_string(UNIX_EPOCH + Duration::from_secs(secs))
     }

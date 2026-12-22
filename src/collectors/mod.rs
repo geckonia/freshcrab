@@ -33,7 +33,7 @@
 //! (see `crate::collectors::source0` and the watcher).
 
 use crate::http::HttpError;
-use crate::version::{rpmvercmp, strip_version_prefix};
+use crate::version::{compare_versions, strip_version_prefix};
 use std::cmp::Ordering;
 
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
@@ -367,7 +367,7 @@ pub struct Confirmation {
 /// error (see [`Confirmation`]).
 ///
 /// `candidates` are in priority order (first = highest priority); they
-/// are tried newest first by `rpmvercmp`, priority order breaking
+/// are tried newest first by `compare_versions`, priority order breaking
 /// ties, and the first candidate that confirms wins. Trying only the
 /// primary would let a stale primary suppress a newer version the
 /// other collectors agree on, and would queue an older confirmed
@@ -413,7 +413,7 @@ pub(crate) fn confirmed_candidate_with_corroboration(
     // is the highest-priority collector that produced it.
     let mut ordered: Vec<&Candidate> = eligible.iter().collect();
     ordered.sort_by(|a, b| {
-        rpmvercmp(
+        compare_versions(
             strip_version_prefix(&b.version),
             strip_version_prefix(&a.version),
         )
@@ -493,7 +493,8 @@ pub(crate) fn confirmed_candidate_with_corroboration(
         // source, not an agreement.
         let agreeing = corroborators.iter().any(|other| {
             other.collector != candidate.collector
-                && rpmvercmp(strip_version_prefix(&other.version), version) == Ordering::Equal
+                && compare_versions(strip_version_prefix(&other.version), version)
+                    == Ordering::Equal
         });
         if agreeing {
             return Confirmation {
@@ -562,7 +563,7 @@ pub fn pypi_name(package: &str) -> Option<String> {
 /// disagree (`1.0-1` is a PEP 440 post-release but a SemVer
 /// pre-release, `1.0.0.0` is PEP 440 but not SemVer), so each
 /// registry is classified by its own grammar. RPM versions are
-/// neither: they are only ordered (`crate::version::rpmvercmp`,
+/// neither: they are only ordered (`crate::version::compare_versions`,
 /// where `~` sorts before the release), never classified here.
 pub fn is_prerelease_version(version: &str) -> bool {
     use std::str::FromStr;
@@ -743,6 +744,24 @@ mod tests {
             .candidate
             .unwrap();
         assert_eq!(confirmed.version, "2.1");
+    }
+
+    #[test]
+    fn epoch_candidate_orders_above_plain_newer_version() {
+        // Candidate ordering is epoch-aware like downstream
+        // comparison: 1!1.0 is newer than 2.0, so the epoch
+        // candidate is tried first and confirms by agreement
+        // instead of the multi-source 2.0 winning by sort.
+        let candidates = vec![
+            candidate("repology", "2.0", true),
+            candidate("pypi", "1!1.0", false),
+            candidate("anitya", "1:1.0", false),
+        ];
+        let confirmed = confirmed_candidate(&candidates, None, "foo", None)
+            .candidate
+            .unwrap();
+        assert_eq!(confirmed.version, "1!1.0");
+        assert_eq!(confirmed.collector, "pypi");
     }
 
     #[test]
