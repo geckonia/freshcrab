@@ -646,6 +646,16 @@ pub fn register(run_id: &str, handle: &BrokerHandle) {
     }
 }
 
+/// Whether a broker is registered for the run: the queue's
+/// merged-away capture keys on it, so a spawn whose worker-log
+/// receiver never registered still stops its broker when a
+/// merge or reload drops it.
+pub(crate) fn registered(run_id: &str) -> bool {
+    BROKERS
+        .lock()
+        .is_ok_and(|brokers| brokers.iter().any(|(id, ..)| id == run_id))
+}
+
 /// Stop and forget one run's broker. Unknown runs are a no-op:
 /// a daemon restart orphans the socket, and the worker then
 /// fails closed at its next broker call.
@@ -1217,13 +1227,70 @@ fn gitea_transport(
     Ok(transport_from_credentials(token, key, url))
 }
 
+/// Run a git command reading at most `limit` bytes of stdout:
+/// the checkout is worker-writable, so the size bound must
+/// bound the allocation, not just refuse after collecting an
+/// unbounded listing. Stderr is drained (a full pipe must not
+/// deadlock the child) and kept only up to a small cap for the
+/// refusal message. Output past the limit kills the child and
+/// refuses.
+fn bounded_git_output(
+    command: &mut std::process::Command,
+    limit: usize,
+) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), BoundedGitError> {
+    use std::io::Read as _;
+    let mut child = command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(BoundedGitError::Spawn)?;
+    let mut stdout = child.stdout.take().expect("stdout piped");
+    let mut stderr = child.stderr.take().expect("stderr piped");
+    let stderr_thread = std::thread::spawn(move || {
+        let mut kept = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            match stderr.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => {
+                    let room = 8192usize.saturating_sub(kept.len());
+                    kept.extend_from_slice(&chunk[..read.min(room)]);
+                }
+            }
+        }
+        kept
+    });
+    let mut out = Vec::new();
+    let read = stdout.by_ref().take(limit as u64 + 1).read_to_end(&mut out);
+    if read.is_err() || out.len() > limit {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = stderr_thread.join();
+        return Err(match read {
+            Err(e) => BoundedGitError::Spawn(e),
+            Ok(_) => BoundedGitError::Exceeded,
+        });
+    }
+    let status = child.wait().map_err(BoundedGitError::Spawn)?;
+    let err = stderr_thread.join().unwrap_or_default();
+    Ok((status, out, err))
+}
+
+enum BoundedGitError {
+    Spawn(std::io::Error),
+    Exceeded,
+}
+
 /// Read the checkout's local git config entries through git
 /// itself (the dedicated parser), includes not followed, with
 /// the environment scrubbed of repository redirection and the
 /// executable config surfaces neutralized for the read. The
-/// config is worker-writable; its size is bounded.
+/// config is worker-writable; the listing is read under a
+/// size bound that caps the allocation.
 fn git_config_entries(dir: &Path) -> Result<Vec<(String, String)>, String> {
-    let output = std::process::Command::new("git")
+    let mut command = std::process::Command::new("git");
+    command
         .args([
             "-c",
             "core.fsmonitor=false",
@@ -1249,20 +1316,22 @@ fn git_config_entries(dir: &Path) -> Result<Vec<(String, String)>, String> {
         .env_remove("GIT_CONFIG")
         .env_remove("GIT_CONFIG_PARAMETERS")
         .env_remove("GIT_CONFIG_COUNT")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .map_err(|e| format!("cannot read the checkout git config: {e}"))?;
-    if !output.status.success() {
+        .env("GIT_TERMINAL_PROMPT", "0");
+    let (status, stdout, stderr) =
+        bounded_git_output(&mut command, 1_048_576).map_err(|e| match e {
+            BoundedGitError::Spawn(e) => format!("cannot read the checkout git config: {e}"),
+            BoundedGitError::Exceeded => {
+                "checkout git config exceeds the broker size bound; refusing".to_string()
+            }
+        })?;
+    if !status.success() {
         return Err(format!(
             "cannot read the checkout git config: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
+            String::from_utf8_lossy(&stderr).trim()
         ));
     }
-    if output.stdout.len() > 1_048_576 {
-        return Err("checkout git config exceeds the broker size bound; refusing".to_string());
-    }
     let mut entries = Vec::new();
-    for chunk in output.stdout.split(|b| *b == 0) {
+    for chunk in stdout.split(|b| *b == 0) {
         if chunk.is_empty() {
             continue;
         }
@@ -1279,7 +1348,8 @@ fn git_config_entries(dir: &Path) -> Result<Vec<(String, String)>, String> {
 /// detached HEAD: a broker commit pushes a branch, and the
 /// branch it pushes is part of the destination binding.
 fn git_current_branch(dir: &Path) -> Result<String, String> {
-    let output = std::process::Command::new("git")
+    let mut command = std::process::Command::new("git");
+    command
         .args([
             "-c",
             "core.fsmonitor=false",
@@ -1294,15 +1364,22 @@ fn git_current_branch(dir: &Path) -> Result<String, String> {
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_COMMON_DIR")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .map_err(|e| format!("cannot read the checkout branch: {e}"))?;
-    if !output.status.success() {
+        .env("GIT_TERMINAL_PROMPT", "0");
+    // The branch name comes from the worker-writable checkout:
+    // read it under the same allocation bound as the config.
+    let (status, stdout, _stderr) =
+        bounded_git_output(&mut command, 8192).map_err(|e| match e {
+            BoundedGitError::Spawn(e) => format!("cannot read the checkout branch: {e}"),
+            BoundedGitError::Exceeded => {
+                "checkout branch exceeds the broker size bound; refusing".to_string()
+            }
+        })?;
+    if !status.success() {
         return Err(
             "checkout HEAD is detached; refusing to commit without a branch binding".to_string(),
         );
     }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    Ok(String::from_utf8_lossy(&stdout).trim().to_string())
 }
 
 /// One git config key the broker allows in a checkout it
@@ -2531,6 +2608,31 @@ mod tests {
         std::fs::create_dir_all(&info).unwrap();
         std::fs::write(info.join("alternates"), "/elsewhere/objects\n").unwrap();
         assert!(verify_git_dir(&checkout).is_err());
+    }
+
+    #[test]
+    fn git_config_entries_refuses_an_oversized_config() {
+        // The config is worker-writable: a planted oversized
+        // value refuses at the size bound, which caps the
+        // listing read instead of collecting it whole first.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let checkout = dir.path().join("checkout");
+        std::fs::create_dir_all(&checkout).unwrap();
+        let init = std::process::Command::new("git")
+            .args(["init", "--quiet", "-b", "factory"])
+            .current_dir(&checkout)
+            .output()
+            .unwrap();
+        assert!(init.status.success());
+        let config = checkout.join(".git").join("config");
+        let mut text = std::fs::read_to_string(&config).unwrap();
+        text.push_str(&format!("[user]\n\tname = {}\n", "x".repeat(1_100_000)));
+        std::fs::write(&config, text).unwrap();
+        let error = git_config_entries(&checkout).unwrap_err();
+        assert!(
+            error.contains("exceeds the broker size bound"),
+            "oversized config refuses at the bound: {error}"
+        );
     }
 
     #[test]

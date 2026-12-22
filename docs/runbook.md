@@ -1856,11 +1856,13 @@ baseline and cannot run the OBS maintenance branch. A request
 names no project or package, so a compromised worker cannot
 reach another project, file a submit request, or read the
 daemon credential. No new operation starts after the run
-deadline or after the broker stops (container exit, spawn
-cleared, replacement broker); an operation already executing
-runs to completion and is not cancelled. A daemon restart
-orphans the socket and the worker's next broker call fails
-closed. An unresolved branch project fails the spawn closed
+deadline or after the broker stops (spawn cleared or merged
+away, replacement broker); an operation already executing
+runs to completion and is not cancelled. Nothing watches
+container exit: a worker that exits before collect leaves
+the socket serving host-side until collect clears the spawn
+or the deadline passes. A daemon restart orphans the socket
+and the worker's next broker call fails closed. An unresolved branch project fails the spawn closed
 before anything is written, because the worker holds no
 credential to resolve one with.
 
