@@ -3541,19 +3541,29 @@ impl DecisionTarget for ReviewRecord {
 }
 
 /// A status view has no merge baseline, so it must never expose `&mut Queue`.
-pub(crate) struct StatusQueue(Queue);
+pub(crate) struct StatusQueue {
+    queue: Queue,
+    /// The store file did not exist at the single read that
+    /// built this view: missing, distinct from present-empty.
+    missing: bool,
+}
 
 impl std::ops::Deref for StatusQueue {
     type Target = Queue;
 
     fn deref(&self) -> &Queue {
-        &self.0
+        &self.queue
     }
 }
 
 impl StatusQueue {
     pub(crate) fn open(path: &str) -> Result<Self, QueueError> {
-        Queue::read_store(path).map(Self)
+        let (queue, missing) = Queue::read_store(path)?;
+        Ok(StatusQueue { queue, missing })
+    }
+
+    pub(crate) fn missing(&self) -> bool {
+        self.missing
     }
 }
 
@@ -3648,20 +3658,23 @@ impl Queue {
     /// still land a heartbeat without taking the lock. Status uses
     /// `StatusQueue` instead, since it never writes.
     pub fn open_read(path: &str) -> Result<Self, QueueError> {
-        let mut queue = Self::read_store(path)?;
+        let (mut queue, _missing) = Self::read_store(path)?;
         queue.refresh_loaded_snapshots();
         Ok(queue)
     }
 
-    fn read_store(path: &str) -> Result<Self, QueueError> {
+    fn read_store(path: &str) -> Result<(Self, bool), QueueError> {
         let mut queue = Self::empty(path, None);
-        if Path::new(path)
+        // One stat decides missing-vs-present for the whole
+        // read: a second stat elsewhere could disagree with
+        // what was actually loaded.
+        let exists = Path::new(path)
             .try_exists()
-            .map_err(|e| QueueError(format!("cannot inspect queue file {path}: {e}")))?
-        {
+            .map_err(|e| QueueError(format!("cannot inspect queue file {path}: {e}")))?;
+        if exists {
             queue.load_from_text(&queue.read_text()?)?;
         }
-        Ok(queue)
+        Ok((queue, !exists))
     }
 
     /// A queue at `path` with nothing loaded yet and the given lock
@@ -4014,7 +4027,10 @@ impl Queue {
         view.entry_locks_taken.clone_from(&self.entry_locks_taken);
         view.record_locks_taken.clone_from(&self.record_locks_taken);
         view.merge_loaded_state(disk)?;
-        Ok(StatusQueue(view))
+        Ok(StatusQueue {
+            queue: view,
+            missing: disk.missing,
+        })
     }
 
     fn merge_disk_state(&mut self) -> Result<(bool, Option<String>), QueueError> {

@@ -96,6 +96,97 @@ impl SourceHead for NoHeads {
     }
 }
 
+/// One reason a status answer is degraded: the surface that
+/// failed, the path it read (when it read a file), and the
+/// detail. Reasons are collected once, in one place, so every
+/// status surface (text, `--json`, `--in-flight`) reports the
+/// same degradation instead of each section repeating — or
+/// dropping — its own copy.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DegradedReason {
+    /// The failing surface: `queue`, `config`, `budget`,
+    /// `instance`, or `forge`.
+    pub source: String,
+    /// The file the surface read, when it read one.
+    pub path: Option<String>,
+    /// What failed, in one line.
+    pub detail: String,
+}
+
+/// The verdict one status run answers with: `ok` only when
+/// every surface it read actually read — the queue store
+/// present and readable (a missing store is not an empty one),
+/// the config loaded, the budget ledger readable, and every
+/// live leg answered. Anything else is `degraded` with the
+/// reasons named, and the caller exits non-zero: a degraded
+/// view must never read as a clean bill of health to a script
+/// that only checks the exit code.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct StatusVerdict {
+    /// `ok` or `degraded`, derived from `reasons` at
+    /// construction and never set independently.
+    state: String,
+    /// Every degradation found, in read order; empty iff `ok`.
+    reasons: Vec<DegradedReason>,
+}
+
+impl StatusVerdict {
+    fn from_reasons(mut reasons: Vec<DegradedReason>) -> Self {
+        // One naming per failure: the same unscannable instance
+        // can arrive from two enumeration arms.
+        let mut seen = std::collections::HashSet::new();
+        reasons.retain(|reason| {
+            seen.insert((
+                reason.source.clone(),
+                reason.path.clone(),
+                reason.detail.clone(),
+            ))
+        });
+        let state = if reasons.is_empty() { "ok" } else { "degraded" };
+        StatusVerdict {
+            state: state.to_string(),
+            reasons,
+        }
+    }
+
+    /// `ok` or `degraded`.
+    pub fn state(&self) -> &str {
+        &self.state
+    }
+
+    /// Every degradation found; empty iff `ok`.
+    pub fn reasons(&self) -> &[DegradedReason] {
+        &self.reasons
+    }
+
+    /// Whether any surface degraded.
+    pub fn degraded(&self) -> bool {
+        !self.reasons.is_empty()
+    }
+
+    /// The verdict block the text view ends with: the state and
+    /// one line per reason, each naming its source and path.
+    fn render(&self) -> String {
+        let mut out = format!("verdict: {}\n", self.state);
+        for reason in &self.reasons {
+            match &reason.path {
+                Some(path) => out.push_str(&format!(
+                    "degraded: {} ({}): {}\n",
+                    strip_newlines(&reason.source),
+                    strip_newlines(path),
+                    strip_newlines(&reason.detail)
+                )),
+                None => out.push_str(&format!(
+                    "degraded: {}: {}\n",
+                    strip_newlines(&reason.source),
+                    strip_newlines(&reason.detail)
+                )),
+            }
+        }
+        out
+    }
+}
+
 /// The data one status run renders from, built once: the queue
 /// store, the config, and the budget ledger are each read a single
 /// time, so every section renders the same generation of the store
@@ -138,6 +229,14 @@ pub(crate) struct StatusData {
     pub(crate) observer_error: Option<String>,
     /// The ledger path the budget section names.
     pub(crate) ledger_path: std::path::PathBuf,
+    /// The config path this run read, named in the verdict and
+    /// the JSON document so a wrong path is visible, not silent.
+    pub(crate) config_path: String,
+    /// The queue store file does not exist: distinct from a
+    /// present-but-empty store. A missing store means no daemon
+    /// has written it (or the path is wrong) — the empty view
+    /// it renders is not evidence of an idle system.
+    pub(crate) queue_missing: bool,
 }
 
 impl StatusData {
@@ -149,11 +248,14 @@ impl StatusData {
     /// read warns on stderr once, and the budget section warns
     /// in the view.
     pub(crate) fn load(queue_path: &str, config_path: &str) -> Self {
-        let (queue, queue_error) = match StatusQueue::open(queue_path) {
-            Ok(queue) => (Some(queue), None),
+        let (queue, queue_error, queue_missing) = match StatusQueue::open(queue_path) {
+            Ok(queue) => {
+                let missing = queue.missing();
+                (Some(queue), None, missing)
+            }
             Err(e) => {
                 eprintln!("status: cannot read queue store {queue_path}: {e}");
-                (None, Some(e.to_string()))
+                (None, Some(e.to_string()), false)
             }
         };
         let (config, config_error) = match load_config(config_path) {
@@ -181,7 +283,50 @@ impl StatusData {
             observer,
             observer_error,
             ledger_path,
+            config_path: config_path.to_string(),
+            queue_missing,
         }
+    }
+
+    /// The store-read degradation reasons: a missing or
+    /// unreadable queue store, an unreadable config (the view
+    /// fell back to defaults), and an unreadable budget ledger.
+    /// The live view appends its leg failures to these.
+    pub(crate) fn degraded_reasons(&self) -> Vec<DegradedReason> {
+        let mut reasons = Vec::new();
+        if self.queue_missing {
+            reasons.push(DegradedReason {
+                source: "queue".to_string(),
+                path: Some(self.queue_path.clone()),
+                detail: "queue store missing: no daemon has written it, or the path is wrong; an empty view is not an idle system".to_string(),
+            });
+        } else if let Some(error) = &self.queue_error {
+            reasons.push(DegradedReason {
+                source: "queue".to_string(),
+                path: Some(self.queue_path.clone()),
+                detail: format!("queue store unreadable: {error}"),
+            });
+        }
+        if let Some(error) = &self.config_error {
+            reasons.push(DegradedReason {
+                source: "config".to_string(),
+                path: Some(self.config_path.clone()),
+                detail: format!("config unreadable, showing defaults: {error}"),
+            });
+        }
+        if let Some(error) = &self.observer_error {
+            reasons.push(DegradedReason {
+                source: "budget".to_string(),
+                path: Some(self.ledger_path.display().to_string()),
+                detail: format!("budget ledger unreadable: {error}"),
+            });
+        }
+        reasons
+    }
+
+    /// The store-read verdict (no live legs).
+    pub(crate) fn verdict(&self) -> StatusVerdict {
+        StatusVerdict::from_reasons(self.degraded_reasons())
     }
 
     /// The store-unreadable warning for one section, in the view:
@@ -189,9 +334,11 @@ impl StatusData {
     /// path — the same line every section rendered from its own
     /// re-read, now from the one build.
     pub(crate) fn store_warning(&self, section: &str) -> String {
+        // The error itself is named once, in the verdict block;
+        // every section repeating it buried the view under the
+        // same line (nine copies for one corrupt store).
         format!(
-            "warning: {section} unreadable: {} (store-read from {})\n",
-            strip_newlines(self.queue_error.as_deref().unwrap_or("unknown")),
+            "warning: {section} unreadable (see verdict; store-read from {})\n",
             strip_newlines(&self.queue_path)
         )
     }
@@ -388,7 +535,7 @@ pub fn run_status_to(
     queue_path: &str,
     config_path: &str,
     writer: &mut dyn std::io::Write,
-) -> Result<(), String> {
+) -> Result<StatusVerdict, String> {
     let scan = enumerate_instances().map_err(|e| format!("cannot enumerate instances: {e}"))?;
     run_status_on_to(
         geectl_http,
@@ -476,9 +623,8 @@ fn fallback_view(
     unchecked_reason: &str,
 ) -> StatusView {
     let total = summaries.len();
-    let (selected, truncated, truncation_warnings) = select_status_summaries(summaries, limit);
-    let mut warnings = vec![warning];
-    warnings.extend(truncation_warnings);
+    let (selected, truncated, warnings) = select_status_summaries(summaries, limit);
+    let failures = vec![warning];
     let mut rows: Vec<StatusRow> = selected
         .iter()
         .map(|summary| {
@@ -511,6 +657,7 @@ fn fallback_view(
         total,
         truncated,
         warnings,
+        failures,
     }
 }
 
@@ -560,7 +707,7 @@ fn run_status_on_to(
     queue_path: &str,
     config_path: &str,
     writer: &mut dyn std::io::Write,
-) -> Result<(), String> {
+) -> Result<StatusVerdict, String> {
     // An unrepresentable search deadline fails before anything
     // streams: a partial store view followed by the error would
     // read as a truncated status, not a rejected deadline.
@@ -574,6 +721,7 @@ fn run_status_on_to(
     // the source rows read unknown, and the orphaned section below
     // carries the store warning.
     let data = StatusData::load(queue_path, config_path);
+    let mut reasons = data.degraded_reasons();
     let records: &[ReviewRecord] = data.queue.as_ref().map_or(&[], |queue| queue.reviews());
     // Store sections first, flushed before any forge read: the
     // operator sees held/escalated/in-progress state instantly
@@ -612,8 +760,18 @@ fn run_status_on_to(
             strip_newlines(alias),
             strip_newlines(reason)
         ));
+        reasons.push(DegradedReason {
+            source: "instance".to_string(),
+            path: None,
+            detail: format!("instance {alias} unscannable: {reason}"),
+        });
     }
     if scan.instances.is_empty() {
+        reasons.push(DegradedReason {
+            source: "instance".to_string(),
+            path: None,
+            detail: "no scannable instances".to_string(),
+        });
         // No scannable instance: say so instead of printing
         // nothing — empty output reads as a broken view.
         out.push_str("no scannable instances\n");
@@ -1098,14 +1256,42 @@ fn run_status_on_to(
         for warning in &view.warnings {
             out.push_str(&format!("warning: {}\n", strip_newlines(warning)));
         }
-        for warning in &warnings {
+        for warning in view.failures.iter().chain(warnings.iter()) {
             out.push_str(&format!("warning: {}\n", strip_newlines(warning)));
         }
+        // Every live failure is a degradation: a failed or
+        // skipped leg, or a STALE check that could not run,
+        // means the rows above are partial, and the verdict
+        // (and exit code) must say so. The row-cap cut is the
+        // operator's own limit, announced in the header, and
+        // arrives in `view.warnings` — structurally separate
+        // from failures, never filtered by warning text.
+        // Leg warnings already name the instance (`default obs
+        // open search failed`); detail failures do not (`detail
+        // budget reached`), so the alias prefixes only the
+        // latter.
+        let details = view
+            .failures
+            .iter()
+            .map(|warning| format!("{}: {warning}", instance.alias))
+            .chain(warnings.iter().cloned());
+        for detail in details {
+            if !reasons.iter().any(|reason| reason.detail == detail) {
+                reasons.push(DegradedReason {
+                    source: "forge".to_string(),
+                    path: None,
+                    detail,
+                });
+            }
+        }
     }
+    let verdict = StatusVerdict::from_reasons(reasons);
+    out.push_str(&verdict.render());
     writer
         .write_all(out.as_bytes())
         .and_then(|()| writer.flush())
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    Ok(verdict)
 }
 
 /// The target package a held filing files under: the name the
@@ -1238,7 +1424,7 @@ pub fn run_status_json(
     packages: Option<&[String]>,
     queue_path: &str,
     config_path: &str,
-) -> Result<String, String> {
+) -> Result<(String, StatusVerdict), String> {
     let data = StatusData::load(queue_path, config_path);
     let now = crate::queue::now_unix();
     let open: Vec<&QueueEntry> = match &data.queue {
@@ -1280,7 +1466,10 @@ pub fn run_status_json(
     // Fail-closed, like `--in-flight`: a queue that cannot be
     // loaded is busy, never idle — the entries are empty because
     // the store did not read, not because no work is in flight.
-    let in_flight_busy = data.queue_error.is_some() || !in_flight.is_empty();
+    // A missing store fails closed like an unreadable one: it
+    // proves nothing about work in flight.
+    let in_flight_busy = data.queue_missing || data.queue_error.is_some() || !in_flight.is_empty();
+    let verdict = data.verdict();
     let mut doc = serde_json::json!({
         "open": null,
         "counts": counts,
@@ -1290,6 +1479,15 @@ pub fn run_status_json(
             "entries": in_flight,
         },
         "queue_error": data.queue_error,
+        "queue_missing": data.queue_missing,
+        "config_error": data.config_error,
+        "budget_error": data.observer_error,
+        "paths": {
+            "queue": data.queue_path,
+            "config": data.config_path,
+            "ledger": data.ledger_path.display().to_string(),
+        },
+        "verdict": verdict,
     });
     // Move the items in directly: json! would copy every event journal again.
     doc["open"] = serde_json::Value::Array(
@@ -1297,7 +1495,9 @@ pub fn run_status_json(
             .map(|entry| open_item_json(entry, now))
             .collect(),
     );
-    serde_json::to_string_pretty(&doc).map_err(|e| format!("cannot serialize status JSON: {e}"))
+    let text = serde_json::to_string_pretty(&doc)
+        .map_err(|e| format!("cannot serialize status JSON: {e}"))?;
+    Ok((text, verdict))
 }
 
 /// Render the `--in-flight` answer (#632): with `json`, the
@@ -1315,12 +1515,20 @@ pub fn run_status_in_flight(
     json: bool,
 ) -> Result<(String, bool), String> {
     let data = StatusData::load(queue_path, config_path);
-    if let Some(error) = &data.queue_error {
+    let queue_failure = if data.queue_missing {
+        Some(format!(
+            "queue store missing at {queue_path}: cannot prove idle"
+        ))
+    } else {
+        data.queue_error.clone()
+    };
+    if let Some(error) = &queue_failure {
         if json {
             let doc = serde_json::json!({
                 "in_flight": true,
                 "entries": [],
                 "error": error,
+                "verdict": data.verdict(),
             });
             let text = serde_json::to_string_pretty(&doc)
                 .map_err(|e| format!("cannot serialize in-flight JSON: {e}"))?;
@@ -1340,6 +1548,7 @@ pub fn run_status_in_flight(
         let doc = serde_json::json!({
             "in_flight": busy,
             "entries": entries,
+            "verdict": data.verdict(),
         });
         let text = serde_json::to_string_pretty(&doc)
             .map_err(|e| format!("cannot serialize in-flight JSON: {e}"))?;
@@ -2825,7 +3034,7 @@ mod tests {
         // warning twice — once for the
         // default caps, once for the default budget (no config
         // file, so both sections warn).
-        assert_eq!(view.lines().count(), 20, "view was: {view}");
+        assert_eq!(view.lines().count(), 24, "view was: {view}");
         assert!(
             view.contains("== badalias (https://example.invalidforged): 0 row(s)"),
             "view was: {view}"
@@ -3003,6 +3212,15 @@ mod tests {
             ),
             "view was: {view}"
         );
+        // The leg warning already names the instance, so the
+        // verdict reason carries the alias exactly once.
+        assert!(
+            view.contains(
+                "degraded: forge: default gitea arm unavailable: gitea credentials half-configured"
+            ),
+            "view was: {view}"
+        );
+        assert!(!view.contains("default: default"), "view was: {view}");
     }
 
     #[test]
@@ -3025,6 +3243,13 @@ mod tests {
             view.contains("warning: default obs open search failed:"),
             "view was: {view}"
         );
+        // The leg warning already names the instance, so the
+        // verdict reason carries the alias exactly once.
+        assert!(
+            view.contains("degraded: forge: default obs open search failed:"),
+            "view was: {view}"
+        );
+        assert!(!view.contains("default: default"), "view was: {view}");
     }
 
     #[test]
@@ -3337,7 +3562,7 @@ mod tests {
         assert_eq!(view.matches("0 row(s)").count(), 2, "view was: {view}");
         assert_eq!(
             view.matches("refusing an unbounded search").count(),
-            4,
+            8,
             "view was: {view}"
         );
         // The failure reason rides the warning: a bare unknown
@@ -3567,11 +3792,11 @@ mod tests {
         assert_eq!(view.shown, 5);
         assert!(view.truncated);
         assert!(
-            view.warnings
+            view.failures
                 .iter()
-                .any(|warning| warning == "detail budget reached"),
-            "warnings were: {:?}",
-            view.warnings
+                .any(|failure| failure == "detail budget reached"),
+            "failures were: {:?}",
+            view.failures
         );
         assert!(
             view.warnings
@@ -3672,7 +3897,7 @@ mod tests {
         );
         assert_eq!(
             view.matches("search deadline reached").count(),
-            4,
+            8,
             "view was: {view}"
         );
         assert!(view.contains("== held filings"), "view was: {view}");
@@ -3828,6 +4053,12 @@ mod tests {
             started.elapsed()
         );
         assert!(view.contains("detail budget reached"), "view was: {view}");
+        // A detail failure names no instance itself, so the
+        // verdict reason prefixes the alias exactly once.
+        assert!(
+            view.contains("degraded: forge: default: detail budget reached"),
+            "view was: {view}"
+        );
     }
 
     #[test]
@@ -5182,7 +5413,7 @@ mod tests {
         .unwrap();
         assert!(view.contains("no scannable instances"), "view was: {view}");
         assert!(
-            view.contains("warning: orphaned unreadable:"),
+            view.contains("warning: orphaned unreadable (see verdict"),
             "view was: {view}"
         );
         let _ = std::fs::remove_file(&path);
@@ -5311,7 +5542,7 @@ mod tests {
         .unwrap();
         assert!(view.contains("no scannable instances"), "view was: {view}");
         assert!(
-            view.contains("warning: last cycle dispatch unreadable:"),
+            view.contains("warning: last cycle dispatch unreadable (see verdict"),
             "view was: {view}"
         );
         let _ = std::fs::remove_file(&path);
@@ -5923,7 +6154,7 @@ mod tests {
         .unwrap();
         assert!(view.contains("no scannable instances"), "view was: {view}");
         assert!(
-            view.contains("warning: held filings unreadable:"),
+            view.contains("warning: held filings unreadable (see verdict"),
             "view was: {view}"
         );
         let _ = std::fs::remove_file(&path);
@@ -6061,7 +6292,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            view.contains("warning: review action caps unreadable:"),
+            view.contains("warning: review action caps unreadable (see verdict"),
             "view was: {view}"
         );
         assert!(
@@ -6233,7 +6464,7 @@ mod tests {
         rows.push(unknown);
         std::fs::write(&path, serde_json::to_vec(&ledger).unwrap()).unwrap();
         let json: serde_json::Value =
-            serde_json::from_str(&run_status_json(None, &queue_path, &config_path).unwrap())
+            serde_json::from_str(&run_status_json(None, &queue_path, &config_path).unwrap().0)
                 .unwrap();
         let text = run_status_on(
             Arc::new(FakeHttpClient::new()),
@@ -6355,7 +6586,7 @@ mod tests {
         let month_key = format!("{year:04}-{month:02}");
         let day_key = format!("{month_key}-{day:02}");
         write_attribution_ledger(&queue_path, &month_key, &day_key);
-        let text = run_status_json(None, &queue_path, &config_path).unwrap();
+        let text = run_status_json(None, &queue_path, &config_path).unwrap().0;
         let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
         let open = doc["open"].as_array().unwrap();
         assert_eq!(open.len(), 2, "doc was: {text}");
@@ -6426,7 +6657,7 @@ mod tests {
             queue.save(&live()).unwrap();
         }
         std::fs::write(&config_path, "").unwrap();
-        let text = run_status_json(None, &queue_path, &config_path).unwrap();
+        let text = run_status_json(None, &queue_path, &config_path).unwrap().0;
         let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
         let open = doc["open"].as_array().unwrap();
         assert_eq!(open.len(), 1, "doc was: {text}");
@@ -6592,7 +6823,7 @@ mod tests {
         assert!(doc["error"].is_string(), "doc was: {text}");
         // The plain `status --json` view agrees on the same file:
         // its in-flight answer fails closed too.
-        let status_text = run_status_json(None, &queue_path, &config_path).unwrap();
+        let status_text = run_status_json(None, &queue_path, &config_path).unwrap().0;
         let status_doc: serde_json::Value = serde_json::from_str(&status_text).unwrap();
         assert_eq!(status_doc["in_flight"]["in_flight"], true);
         let _ = std::fs::remove_dir_all(budget_dir(&queue_path));
@@ -6607,7 +6838,7 @@ mod tests {
         let (queue_path, config_path) = budget_paths();
         std::fs::write(&queue_path, "not json").unwrap();
         std::fs::write(&config_path, "").unwrap();
-        let text = run_status_json(None, &queue_path, &config_path).unwrap();
+        let text = run_status_json(None, &queue_path, &config_path).unwrap().0;
         let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert!(doc["queue_error"].is_string(), "doc was: {text}");
         assert_eq!(doc["open"], serde_json::json!([]));
@@ -6621,6 +6852,86 @@ mod tests {
         assert_eq!(in_flight_doc["in_flight"], true);
         let _ = std::fs::remove_dir_all(budget_dir(&queue_path));
         let _ = std::fs::remove_file(&config_path);
+    }
+
+    #[test]
+    fn status_json_missing_store_is_degraded_not_empty_ok() {
+        // Missing is not empty: no queue file, no config, no
+        // ledger must read degraded with paths and reasons, and
+        // the in-flight answer must fail closed — never an
+        // empty/idle ok a script would trust.
+        let (queue_path, config_path) = budget_paths();
+        let _ = std::fs::remove_file(&queue_path);
+        let _ = std::fs::remove_file(&config_path);
+        let (text, verdict) = run_status_json(None, &queue_path, &config_path).unwrap();
+        assert!(verdict.degraded(), "verdict was: {verdict:?}");
+        let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(doc["verdict"]["state"], "degraded");
+        assert_eq!(doc["queue_missing"], true);
+        assert_eq!(doc["paths"]["queue"], queue_path);
+        assert_eq!(doc["paths"]["config"], config_path);
+        assert!(doc["config_error"].is_string(), "doc was: {text}");
+        assert!(doc["budget_error"].is_string(), "doc was: {text}");
+        let sources: Vec<&str> = doc["verdict"]["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|reason| reason["source"].as_str().unwrap())
+            .collect();
+        assert_eq!(sources, ["queue", "config", "budget"]);
+        assert_eq!(doc["in_flight"]["in_flight"], true);
+        let (in_flight_text, busy) = run_status_in_flight(&queue_path, &config_path, true).unwrap();
+        assert!(busy, "text was: {in_flight_text}");
+        assert!(run_status_in_flight(&queue_path, &config_path, false).is_err());
+    }
+
+    #[test]
+    fn status_json_present_empty_store_is_ok() {
+        // The other side of missing-vs-empty: a present empty
+        // store, a readable config, and an initialized ledger
+        // verdict ok with no reasons.
+        let (queue_path, config_path) = budget_paths();
+        std::fs::write(&queue_path, "{\"entries\":[]}").unwrap();
+        std::fs::write(&config_path, "").unwrap();
+        crate::observer::Observer::initialize(
+            &crate::config::Config::default().observer,
+            &queue_path,
+            &crate::dry_run::DryRun::new(false),
+        )
+        .unwrap();
+        let (text, verdict) = run_status_json(None, &queue_path, &config_path).unwrap();
+        assert!(!verdict.degraded(), "verdict was: {verdict:?} doc: {text}");
+        let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(doc["verdict"]["state"], "ok");
+        assert_eq!(doc["queue_missing"], false);
+        assert_eq!(doc["in_flight"]["in_flight"], false);
+        let _ = std::fs::remove_dir_all(budget_dir(&queue_path));
+        let _ = std::fs::remove_file(&queue_path);
+        let _ = std::fs::remove_file(&config_path);
+    }
+
+    #[test]
+    fn corrupt_store_error_named_once_in_verdict() {
+        // One corrupt store, one naming of its error: sections
+        // point at the verdict instead of repeating the error.
+        let path = missing_queue_path();
+        std::fs::write(&path, "not json").unwrap();
+        let view = run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            None,
+            40,
+            &empty_scan(),
+            &path,
+            &missing_config_path(),
+        )
+        .unwrap();
+        assert_eq!(
+            view.matches("invalid queue file").count(),
+            1,
+            "view was: {view}"
+        );
+        assert!(view.contains("verdict: degraded"), "view was: {view}");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

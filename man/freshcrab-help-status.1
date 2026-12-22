@@ -2,8 +2,8 @@
 .el .ds Aq '
 .TH freshcrab-help-status 1  "freshcrab-help-status 0.2.2" 
 .SH NAME
-freshcrab\-help\-status \- print the unified status view: store\-read sections first (held filings, escalated entries, in\-progress locks with their step and refs, parked records with their reconciliation state, review action caps), then the acting login\*(Aqs own OBS submit requests and Gitea pull requests across all configured instances, declines first, with STALE checks on the OBS rows, inside a seconds\-scale live budget with partial results past it
+freshcrab\-help\-status \- print the unified status view: store\-read sections first (held filings, escalated entries, in\-progress locks with their step and refs, parked records with their reconciliation state, review action caps), then the acting login\*(Aqs own OBS submit requests and Gitea pull requests across all configured instances, declines first, with STALE checks on the OBS rows, inside a seconds\-scale live budget with partial results past it; ends with a verdict (ok, or degraded with reasons) and exits 1 when degraded, 0 only when ok
 .SH SYNOPSIS
 \fBfreshcrab help status\fR 
 .SH DESCRIPTION
-print the unified status view: store\-read sections first (held filings, escalated entries, in\-progress locks with their step and refs, parked records with their reconciliation state, review action caps), then the acting login\*(Aqs own OBS submit requests and Gitea pull requests across all configured instances, declines first, with STALE checks on the OBS rows, inside a seconds\-scale live budget with partial results past it
+print the unified status view: store\-read sections first (held filings, escalated entries, in\-progress locks with their step and refs, parked records with their reconciliation state, review action caps), then the acting login\*(Aqs own OBS submit requests and Gitea pull requests across all configured instances, declines first, with STALE checks on the OBS rows, inside a seconds\-scale live budget with partial results past it; ends with a verdict (ok, or degraded with reasons) and exits 1 when degraded, 0 only when ok

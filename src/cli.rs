@@ -144,7 +144,7 @@ pub enum Commands {
         config: Option<String>,
     },
 
-    /// print the unified status view: store-read sections first (held filings, escalated entries, in-progress locks with their step and refs, parked records with their reconciliation state, review action caps), then the acting login's own OBS submit requests and Gitea pull requests across all configured instances, declines first, with STALE checks on the OBS rows, inside a seconds-scale live budget with partial results past it
+    /// print the unified status view: store-read sections first (held filings, escalated entries, in-progress locks with their step and refs, parked records with their reconciliation state, review action caps), then the acting login's own OBS submit requests and Gitea pull requests across all configured instances, declines first, with STALE checks on the OBS rows, inside a seconds-scale live budget with partial results past it; ends with a verdict (ok, or degraded with reasons) and exits 1 when degraded, 0 only when ok
     // Repeated here even though the root setting propagates to
     // subcommands: a repeated status --limit must stay last-wins
     // if the root ever drops it.
@@ -158,11 +158,11 @@ pub enum Commands {
         #[arg(long, value_name = "n", default_value_t = 40)]
         limit: usize,
 
-        /// print the store-read JSON document instead of the live view: open items in the board's open shape, counts, the budget with its attribution breakdown, and the in-flight answer; no live forge scan
+        /// print the store-read JSON document instead of the live view: open items in the board's open shape, counts, the budget with its attribution breakdown, the in-flight answer, the paths read, and a verdict (ok, or degraded with reasons); no live forge scan; exit 1 when degraded
         #[arg(long)]
         json: bool,
 
-        /// answer only whether work is in flight, for a restart gate: exit 0 when idle, 1 while work is live; store-read only, so the answer survives a container restart
+        /// answer only whether work is in flight, for a restart gate: exit 0 when idle, 1 while work is live or when the queue store is missing or unreadable and idle cannot be proven; store-read only, so the answer survives a container restart
         #[arg(long)]
         in_flight: bool,
     },
@@ -175,7 +175,7 @@ pub enum Commands {
         package: String,
     },
 
-    /// record a human decision on an escalated update-queue item and unpark it: the entry returns to pending with the decision attached, and the next dispatch resumes from the unknown step
+    /// record a human decision on an escalated update-queue item and unpark it: the entry returns to pending with the decision attached, and the next dispatch resumes from the unknown step; dry-run by default, pass --live before decide to write (--live is a top-level flag, not a decide flag)
     Decide {
         /// the package whose escalated entry the decision answers
         #[arg(value_name = "package")]
@@ -1093,6 +1093,18 @@ mod tests {
     fn help_lists_the_decide_subcommand() {
         let help = Cli::command().render_long_help().to_string();
         assert!(help.contains("decide"), "{help}");
+    }
+
+    #[test]
+    fn decide_help_states_dry_run_default_and_live_flag() {
+        let mut cmd = Cli::command();
+        let help = cmd
+            .find_subcommand_mut("decide")
+            .expect("decide subcommand")
+            .render_long_help()
+            .to_string();
+        assert!(help.contains("dry-run by default"), "{help}");
+        assert!(help.contains("--live before decide"), "{help}");
     }
 
     #[test]

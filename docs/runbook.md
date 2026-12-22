@@ -1222,11 +1222,20 @@ freshcrab status --in-flight [--json]
 
 `status --json` lists open items with their board phase, step,
 agent, blocker, ask, options, stale flag and journal, plus
-counts and the budget breakdown. `status --in-flight` exits 0
-when idle and 1 when work is in flight (an `in_progress` entry
-with a live lock, or a spawn record with no lock); `--json`
-prints `{"in_flight": bool, "entries": [...]}`. Both read the
-store only, so they survive a container restart.
+counts, the budget breakdown, the queue/config/ledger paths
+read, and a `verdict`: `ok`, or `degraded` with one reason per
+failed surface (missing or unreadable queue store, unreadable
+config, unreadable budget ledger). A missing queue store is
+not an empty one. The text view ends with the same verdict and
+adds failed live legs. Either form exits 1 when degraded and 0
+only when the verdict is `ok`, so a script never reads a
+partial view as a clean bill of health. `status --in-flight`
+exits 0 when idle and 1 when work is in flight (an
+`in_progress` entry with a live lock, or a spawn record with
+no lock) or when the store is missing or unreadable and idle
+cannot be proven; `--json` prints
+`{"in_flight": bool, "entries": [...], "verdict": {...}}`.
+Both read the store only, so they survive a container restart.
 
 Metered collection resumes on the daemon after an interruption. A one-shot
 run leaves metered results for the daemon and can collect unrelated unmetered
