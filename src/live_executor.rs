@@ -24,7 +24,7 @@ use crate::api_dto::RpmcrabMetricsDto;
 use crate::atomic::atomic_write_private;
 use crate::config::{AgentBackend, AgentSettings};
 use crate::dry_run::DryRun;
-use crate::handover::{new_run_id_with_prefix, strip_handover_variant_appendices};
+use crate::handover::{new_run_id_with_prefix, strip_handover_variant_appendices, valid_run_id};
 use crate::obs_gateway::ObsGateway;
 use crate::observer::{TokenSplit, TokenUsage};
 use crate::queue::{
@@ -698,6 +698,94 @@ fn podman_kill(container_id: &str, force: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// The one orphan-container stop authority, backend-agnostic:
+/// kill every container identity the run may stand under —
+/// the derived name plus the recorded container id and the
+/// recorded container name (see
+/// `queue::container_identity_targets`), so a name-only or
+/// renamed recorded container is stopped beside the derived
+/// name — through `inspector`, whatever backend is selected
+/// now: a handover or dry-run executor selected after a
+/// config change must not clear an opencode orphan it never
+/// touched. Confirmed only when every target is gone, exited,
+/// or killed; an inspect error (podman cannot answer) or a
+/// failed kill is unconfirmed and the caller keeps the orphan
+/// record. An invalid run id derives no identity and is
+/// unconfirmed.
+pub fn stop_orphan_container(
+    inspector: &dyn ContainerInspector,
+    run_id: &str,
+    container_id: Option<&str>,
+    container_name: Option<&str>,
+    extra_container_targets: &[String],
+) -> bool {
+    let Some(mut targets) =
+        crate::queue::container_identity_targets(run_id, container_id, container_name)
+    else {
+        eprintln!(
+            "orphan stop: run id {run_id:?} is not a valid container component; keeping the record"
+        );
+        return false;
+    };
+    // The union extra set: differing recorded identities a
+    // same-run record carried beside the id/name slots stop
+    // here too, never beside a cleared record.
+    for target in extra_container_targets {
+        if !target.is_empty() && !targets.iter().any(|value| value == target) {
+            targets.push(target.clone());
+        }
+    }
+    let mut stopped = true;
+    for target in &targets {
+        let target_stopped = match inspector.inspect(target) {
+            Ok(ContainerState::Gone | ContainerState::Exited { .. }) => true,
+            Ok(ContainerState::Running) => match inspector.kill_force(target) {
+                Ok(()) => true,
+                Err(e) if reports_missing_container(&e) => true,
+                Err(e) => {
+                    eprintln!(
+                        "failed to stop orphan worker container {target} for run {run_id}: {e}"
+                    );
+                    false
+                }
+            },
+            Err(e) => {
+                eprintln!(
+                    "cannot confirm orphan worker container {target} for run {run_id} stopped: {e}"
+                );
+                false
+            }
+        };
+        stopped &= target_stopped;
+    }
+    stopped
+}
+
+/// Stop a spawn's possible container through the production
+/// inspector (see `stop_orphan_container`): the backend-agnostic
+/// authority the production handover and dry-run executors call
+/// explicitly from their required `UpdateExecutor::stop_spawn`
+/// (the live executor stops through its spawner seam), so the
+/// stop never depends on which backend happens to be selected
+/// when the orphan is found.
+pub fn stop_spawn_backend_agnostic(spawn: &SpawnRecord) -> bool {
+    let stopped = stop_orphan_container(
+        &PodmanInspector,
+        &spawn.run_id,
+        spawn.container_id.as_deref(),
+        spawn.container_name.as_deref(),
+        &spawn.extra_container_targets,
+    );
+    if stopped {
+        // A confirmed stop clears the run: it authorizes no
+        // further OBS operation and drops its log receiver.
+        // An unconfirmed stop keeps both beside the record.
+        crate::worker_broker::abandon(&spawn.run_id);
+        crate::worker_log::abandon(&spawn.run_id);
+    }
+    stopped
+}
+
 /// A stub inspector for tests that reclaim without spawning: no
 /// container exists, so every inspect reads `Gone` and kill is a
 /// no-op success. The reclaim kill pass never fires through it —
@@ -921,6 +1009,16 @@ pub trait ContainerSpawner {
     /// container as already gone and logs any other failure,
     /// never failing the run on it.
     fn kill_container(&self, container_id: &str) -> Result<(), String>;
+    /// Force-kill (SIGKILL) the container by id: the orphan
+    /// stop authority's kill, matching
+    /// `ContainerInspector::kill_force` — a plain kill is
+    /// SIGTERM, and a TERM-ignoring container would confirm
+    /// resolved on signal sent while still running. The
+    /// default is the plain kill; the production spawner
+    /// overrides it with `podman kill --signal KILL`.
+    fn kill_container_force(&self, container_id: &str) -> Result<(), String> {
+        self.kill_container(container_id)
+    }
 }
 
 /// The `podman run` argv for a spec, as a pure function so the
@@ -990,6 +1088,19 @@ pub fn podman_kill_argv(container_id: &str) -> Vec<String> {
     vec!["kill".to_string(), container_id.to_string()]
 }
 
+/// The `podman kill --signal KILL` argv for a container id,
+/// as a pure function so the shape is pinned by a unit test:
+/// the orphan stop's force kill, matching the inspector
+/// authority's `kill_force`.
+pub fn podman_kill_force_argv(container_id: &str) -> Vec<String> {
+    vec![
+        "kill".to_string(),
+        "--signal".to_string(),
+        "KILL".to_string(),
+        container_id.to_string(),
+    ]
+}
+
 /// The production spawner: `podman run` from [`podman_run_argv`].
 /// A detached run prints the container id on stdout; a failure
 /// surfaces podman's stderr. The argv carries the provider key
@@ -1024,19 +1135,30 @@ impl ContainerSpawner for PodmanSpawner {
     /// here with podman's "no such container" — the caller
     /// treats that as already gone.
     fn kill_container(&self, container_id: &str) -> Result<(), String> {
-        let output = std::process::Command::new("podman")
-            .args(podman_kill_argv(container_id))
-            .output()
-            .map_err(|e| format!("cannot run podman (failed to start: {e})"))?;
-        if !output.status.success() {
-            return Err(format!(
-                "podman kill failed ({}): {}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr).trim()
-            ));
-        }
-        Ok(())
+        podman_kill_via_argv(podman_kill_argv(container_id))
     }
+
+    /// Force-kill the container by id: `podman kill --signal
+    /// KILL`, the orphan stop authority's kill (see
+    /// `kill_container_force`).
+    fn kill_container_force(&self, container_id: &str) -> Result<(), String> {
+        podman_kill_via_argv(podman_kill_force_argv(container_id))
+    }
+}
+
+fn podman_kill_via_argv(argv: Vec<String>) -> Result<(), String> {
+    let output = std::process::Command::new("podman")
+        .args(argv)
+        .output()
+        .map_err(|e| format!("cannot run podman (failed to start: {e})"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "podman kill failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(())
 }
 
 /// One snapshot of the daemon environment the worker spec
@@ -1430,7 +1552,19 @@ impl UpdateExecutor for LiveExecutor {
                 plan.package
             )
         })?;
-        let run_id = new_run_id_with_prefix("opencode");
+        // The dispatch intent's pre-assigned run id when the
+        // dispatcher recorded one: the durable intent must name
+        // the container/workdir this spawn creates, or a crash
+        // after the spawn orphans it unfindably.
+        let run_id = plan
+            .dispatch_run_id
+            .clone()
+            .unwrap_or_else(|| new_run_id_with_prefix("opencode"));
+        if !valid_run_id(&run_id) {
+            return Err(format!(
+                "dispatch run id {run_id:?} is not a valid path/container component; refusing to spawn"
+            ));
+        }
         let workdir = Path::new(&agent.workdir_root).join(&run_id);
         // Stamp the broker scope before reporting or creating
         // anything: an unresolved branch project fails the
@@ -1669,26 +1803,55 @@ impl UpdateExecutor for LiveExecutor {
     /// Stop the worker container for a spawn that never landed:
     /// with no parked entry tracking it, the detached container
     /// would run to completion uncollected.
-    /// Best-effort — a missing container is already gone, any
-    /// other failure is logged and never propagated: the caller
-    /// is already on an error path. A Muse spawn carries no
-    /// container id, so there is nothing to stop for it.
-    fn stop_spawn(&self, spawn: &SpawnRecord) {
-        crate::worker_broker::abandon(&spawn.run_id);
-        crate::worker_log::abandon(&spawn.run_id);
-        let Some(container_id) = &spawn.container_id else {
-            return;
+    /// Returns true only when every target (the derived
+    /// container name, the recorded id, and the recorded
+    /// name) is confirmed gone: killed or already missing.
+    /// Any other kill failure is logged and returns false, so
+    /// the caller keeps the record instead of clearing it
+    /// over a possibly-live orphan.
+    fn stop_spawn(&self, spawn: &SpawnRecord) -> bool {
+        // The same identity set and the same force kill as
+        // the backend-agnostic authority (derived name plus
+        // recorded id and name, SIGKILL), through this
+        // executor's spawner seam: a spawn recorded under
+        // another backend still stops its derived container,
+        // and a TERM-ignoring container never confirms
+        // resolved on signal sent.
+        let Some(targets) = spawn.container_targets() else {
+            eprintln!(
+                "orphan stop: run id {:?} is not a valid container component; keeping the record",
+                spawn.run_id
+            );
+            return false;
         };
-        if let Err(e) = self.spawner.kill_container(container_id) {
-            // A missing container is already gone (see the
-            // kill_container doc): log only other failures.
-            if !reports_missing_container(&e) {
-                eprintln!(
-                    "failed to stop orphan worker container {container_id} for run {}: {e}",
-                    spawn.run_id
-                );
-            }
+        let mut stopped = true;
+        for target in &targets {
+            let target_stopped = match self.spawner.kill_container_force(target) {
+                Ok(()) => true,
+                // A missing container is already gone (see the
+                // kill_container_force doc): log only other
+                // failures.
+                Err(e) if reports_missing_container(&e) => true,
+                Err(e) => {
+                    eprintln!(
+                        "failed to stop orphan worker container {target} for run {}: {e}",
+                        spawn.run_id
+                    );
+                    false
+                }
+            };
+            stopped &= target_stopped;
         }
+        // Only a confirmed stop drops the broker and the log
+        // receiver: a failed kill keeps the spawn for
+        // collect/reclaim, which still reads its step reports,
+        // and the possibly-live run keeps its authorization
+        // until its record actually clears.
+        if stopped {
+            crate::worker_broker::abandon(&spawn.run_id);
+            crate::worker_log::abandon(&spawn.run_id);
+        }
+        stopped
     }
 }
 
@@ -1764,6 +1927,7 @@ mod tests {
             description: "Update foo to 2.0.".to_string(),
             cves: Vec::new(),
             cve_regression_test: None,
+            dispatch_run_id: None,
         }
     }
 
@@ -1805,6 +1969,13 @@ mod tests {
 
         fn kill_container(&self, container_id: &str) -> Result<(), String> {
             self.killed.borrow_mut().push(container_id.to_string());
+            Ok(())
+        }
+
+        fn kill_container_force(&self, container_id: &str) -> Result<(), String> {
+            self.killed
+                .borrow_mut()
+                .push(format!("force:{container_id}"));
             Ok(())
         }
     }
@@ -2348,6 +2519,29 @@ mod tests {
     }
 
     #[test]
+    fn execute_live_uses_the_dispatch_intent_run_id() {
+        // The spawn carries the dispatcher's pre-assigned run
+        // id, so the durable intent names this container.
+        let workdir_root = crate::test_support::ShortWorkdir::new("exec-intent");
+        let agent = opencode_agent(workdir_root.path());
+        let (spawner, _spawned) = FakeSpawner::new("deadbeef-container-id");
+        let executor = test_executor(Some(agent), Box::new(spawner));
+        let mut plan = factory_plan();
+        plan.dispatch_run_id = Some("intent-run".to_string());
+        let gateway = FakeObsGateway::new();
+        let dry = DryRun::new(false);
+        let execution = executor
+            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
+            .unwrap();
+        let spawn = take_started(execution);
+        assert_eq!(spawn.run_id, "intent-run");
+        assert_eq!(
+            spawn.container_name.as_deref(),
+            Some("freshcrab-worker-intent-run")
+        );
+    }
+
+    #[test]
     fn execute_live_spawns_and_parks() {
         let workdir_root = crate::test_support::ShortWorkdir::new("exec");
         let agent = opencode_agent(workdir_root.path());
@@ -2722,7 +2916,11 @@ mod tests {
 
     #[test]
     fn execute_live_spawn_failure_errors() {
-        let dir = crate::test_support::test_tempdir().unwrap();
+        // ShortWorkdir, like the other live-spawn tests: the
+        // broker socket binds in the run workdir, and a long
+        // test-temp path exceeds sockaddr_un on macOS, failing
+        // the spawn before the spawner is ever reached.
+        let dir = crate::test_support::ShortWorkdir::new("exec");
         let agent = opencode_agent(dir.path());
         let executor = test_executor(Some(agent), Box::new(FailingSpawner));
         let plan = factory_plan();
@@ -2764,6 +2962,22 @@ mod tests {
             Some("freshcrab-worker-run-1".to_string())
         );
         assert_eq!(spawn.handover_path, None);
+    }
+
+    #[test]
+    fn podman_kill_force_argv_is_sigkill_by_id() {
+        // The orphan stop's kill is SIGKILL, matching the
+        // inspector authority: a TERM-ignoring container must
+        // not confirm resolved on signal sent.
+        assert_eq!(
+            podman_kill_force_argv("cid-1"),
+            vec![
+                "kill".to_string(),
+                "--signal".to_string(),
+                "KILL".to_string(),
+                "cid-1".to_string()
+            ]
+        );
     }
 
     #[test]
@@ -2905,13 +3119,21 @@ mod tests {
         let killed = spawner.killed();
         let executor = test_executor(Some(agent), Box::new(spawner));
         assert!(crate::worker_log::listen(dir.path(), "rejected-run"));
-        executor.stop_spawn(&SpawnRecord::new(
+        assert!(executor.stop_spawn(&SpawnRecord::new(
             "rejected-run",
             "cid-1",
             "freshcrab-worker-run-1",
             "/srv/runs/run-1",
-        ));
-        assert_eq!(*killed.borrow(), vec!["cid-1".to_string()]);
+        )));
+        assert_eq!(
+            *killed.borrow(),
+            vec![
+                "force:freshcrab-worker-rejected-run".to_string(),
+                "force:cid-1".to_string(),
+                "force:freshcrab-worker-run-1".to_string()
+            ],
+            "derived container, recorded id, and recorded name all force-stop"
+        );
         assert!(
             !crate::worker_log::samples()
                 .iter()
@@ -2920,18 +3142,134 @@ mod tests {
     }
 
     #[test]
-    fn stop_spawn_is_a_noop_for_a_muse_spawn() {
+    fn stop_spawn_kills_the_derived_container_for_a_muse_spawn() {
         let dir = crate::test_support::test_tempdir().unwrap();
         let agent = opencode_agent(dir.path());
         let (spawner, _spawned) = FakeSpawner::new("fake-id");
         let killed = spawner.killed();
         let executor = test_executor(Some(agent), Box::new(spawner));
-        executor.stop_spawn(&SpawnRecord::new_muse(
+        // Backend-agnostic: a muse-recorded run may still have
+        // a container under the derived name (backend/config
+        // changed across the crash), so the derived container
+        // stops too.
+        assert!(executor.stop_spawn(&SpawnRecord::new_muse(
             "run-1",
             "/srv/handover/run-1.json",
             "/srv/work/run-1",
+        )));
+        assert_eq!(
+            *killed.borrow(),
+            vec!["force:freshcrab-worker-run-1".to_string()]
+        );
+    }
+
+    #[test]
+    fn stop_orphan_container_is_backend_agnostic_and_fail_closed() {
+        struct FakeInspector {
+            state: std::cell::RefCell<
+                std::collections::HashMap<String, Result<ContainerState, String>>,
+            >,
+            killed: std::cell::RefCell<Vec<String>>,
+        }
+        impl ContainerInspector for FakeInspector {
+            fn inspect(&self, container_id: &str) -> Result<ContainerState, String> {
+                self.state
+                    .borrow()
+                    .get(container_id)
+                    .cloned()
+                    .unwrap_or(Ok(ContainerState::Gone))
+            }
+            fn kill(&self, container_id: &str) -> Result<(), String> {
+                self.killed.borrow_mut().push(container_id.to_string());
+                Ok(())
+            }
+        }
+        // Running derived + recorded id + recorded name: all killed.
+        let inspector = FakeInspector {
+            state: std::cell::RefCell::new(std::collections::HashMap::from([
+                (
+                    "freshcrab-worker-run-a".to_string(),
+                    Ok(ContainerState::Running),
+                ),
+                ("cid-a".to_string(), Ok(ContainerState::Running)),
+                ("renamed-a".to_string(), Ok(ContainerState::Running)),
+                ("cid-extra".to_string(), Ok(ContainerState::Running)),
+            ])),
+            killed: std::cell::RefCell::new(Vec::new()),
+        };
+        assert!(stop_orphan_container(
+            &inspector,
+            "run-a",
+            Some("cid-a"),
+            Some("renamed-a"),
+            &["cid-extra".to_string()]
         ));
-        assert!(killed.borrow().is_empty());
+        assert_eq!(
+            inspector.killed.borrow().len(),
+            4,
+            "extra recorded target never killed"
+        );
+        // Name-only recorded container, derived gone: the
+        // recorded name is inspected and killed, never
+        // confirmed resolved on the derived name alone.
+        let inspector = FakeInspector {
+            state: std::cell::RefCell::new(std::collections::HashMap::from([(
+                "renamed-a".to_string(),
+                Ok(ContainerState::Running),
+            )])),
+            killed: std::cell::RefCell::new(Vec::new()),
+        };
+        assert!(stop_orphan_container(
+            &inspector,
+            "run-a",
+            None,
+            Some("renamed-a"),
+            &[]
+        ));
+        assert_eq!(
+            *inspector.killed.borrow(),
+            vec!["renamed-a".to_string()],
+            "name-only recorded container never killed"
+        );
+        // An inspect error on the recorded name is unconfirmed.
+        let inspector = FakeInspector {
+            state: std::cell::RefCell::new(std::collections::HashMap::from([(
+                "renamed-a".to_string(),
+                Err("podman down".to_string()),
+            )])),
+            killed: std::cell::RefCell::new(Vec::new()),
+        };
+        assert!(!stop_orphan_container(
+            &inspector,
+            "run-a",
+            None,
+            Some("renamed-a"),
+            &[]
+        ));
+        // Inspect error: unconfirmed, never cleared.
+        let inspector = FakeInspector {
+            state: std::cell::RefCell::new(std::collections::HashMap::from([(
+                "freshcrab-worker-run-a".to_string(),
+                Err("podman down".to_string()),
+            )])),
+            killed: std::cell::RefCell::new(Vec::new()),
+        };
+        assert!(!stop_orphan_container(&inspector, "run-a", None, None, &[]));
+        // Invalid run id derives no identity: unconfirmed, no calls.
+        let inspector = FakeInspector {
+            state: std::cell::RefCell::new(std::collections::HashMap::new()),
+            killed: std::cell::RefCell::new(Vec::new()),
+        };
+        assert!(!stop_orphan_container(
+            &inspector,
+            "../escape",
+            None,
+            Some("renamed-a"),
+            &[]
+        ));
+        assert!(inspector.killed.borrow().is_empty());
+        // Gone/exited confirm without a kill.
+        assert!(stop_orphan_container(&inspector, "run-a", None, None, &[]));
     }
 
     #[test]
@@ -3329,13 +3667,19 @@ mod tests {
         let (spawner, killed) =
             KillFailingSpawner::new("podman kill failed (exit status: 125): no such container");
         let executor = test_executor(Some(agent), Box::new(spawner));
-        executor.stop_spawn(&SpawnRecord::new(
-            "run-1",
-            "cid-1",
-            "freshcrab-worker-run-1",
-            "/srv/runs/run-1",
-        ));
-        assert_eq!(*killed.borrow(), vec!["cid-1".to_string()]);
+        assert!(
+            executor.stop_spawn(&SpawnRecord::new(
+                "run-1",
+                "cid-1",
+                "freshcrab-worker-run-1",
+                "/srv/runs/run-1",
+            )),
+            "a missing container is confirmed gone"
+        );
+        assert_eq!(
+            *killed.borrow(),
+            vec!["freshcrab-worker-run-1".to_string(), "cid-1".to_string()]
+        );
     }
 
     #[test]
@@ -3369,13 +3713,19 @@ mod tests {
         let (spawner, killed) =
             KillFailingSpawner::new("podman kill failed (exit status: 125): permission denied");
         let executor = test_executor(Some(agent), Box::new(spawner));
-        executor.stop_spawn(&SpawnRecord::new(
-            "run-1",
-            "cid-1",
-            "freshcrab-worker-run-1",
-            "/srv/runs/run-1",
-        ));
-        assert_eq!(*killed.borrow(), vec!["cid-1".to_string()]);
+        assert!(
+            !executor.stop_spawn(&SpawnRecord::new(
+                "run-1",
+                "cid-1",
+                "freshcrab-worker-run-1",
+                "/srv/runs/run-1",
+            )),
+            "an unconfirmed kill must signal failure so callers keep the record"
+        );
+        assert_eq!(
+            *killed.borrow(),
+            vec!["freshcrab-worker-run-1".to_string(), "cid-1".to_string()]
+        );
     }
 
     #[test]

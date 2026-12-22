@@ -55,6 +55,40 @@ pub fn dry() -> DryRun {
     DryRun::new(true)
 }
 
+/// An executor wrapper for tests that drive a production
+/// executor (dry-run, handover) through dispatch: execute
+/// delegates unchanged, but the orphan-stop confirmation is
+/// faked. The test spawns no container, so no orphan stands —
+/// the production stop would shell the host's podman to learn
+/// that, which fails closed on a host without podman (macOS
+/// CI) and leaves host-dependent residue beside the entry
+/// under test. Every dispatcher test wraps its production
+/// executor this way, dry-run and pre-lock skip sites
+/// included, so no site has to be classified by whether its
+/// path can reach the orphan resolve. Production
+/// confirmation stays fail-closed; only the test, which knows
+/// nothing spawned, may confirm this way.
+pub struct FakeConfirmerExecutor<E>(pub E);
+
+impl<E: crate::worker::UpdateExecutor> crate::worker::UpdateExecutor for FakeConfirmerExecutor<E> {
+    fn execute(
+        &self,
+        plan: &crate::worker::UpdatePlan,
+        gateway: &dyn ObsGateway,
+        dry_run: &DryRun,
+        report: &mut dyn FnMut(&str, crate::queue::HandoffProgress) -> Result<(), String>,
+        handoff: Option<&crate::queue::HandoffRecord>,
+        handoff_decision: Option<&crate::queue::HandoffDecision>,
+    ) -> Result<crate::worker::Execution, String> {
+        self.0
+            .execute(plan, gateway, dry_run, report, handoff, handoff_decision)
+    }
+
+    fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
+        true
+    }
+}
+
 /// Per-check provenance for a fixture gate stamp: every red-able
 /// check attested, matching a completed executor run.
 pub fn attested_gate_checks() -> Vec<crate::queue::GateCheckProvenance> {

@@ -151,6 +151,15 @@ pub struct UpdatePlan {
     /// with the fix, or document why none is feasible. Routine bumps
     /// carry None (no CVE, no regression test required).
     pub cve_regression_test: Option<String>,
+    /// The dispatch intent's pre-assigned run id (see
+    /// `DispatchIntent`): a spawning executor uses it as the
+    /// spawn's run id instead of minting its own, so the
+    /// durable intent recorded before the spawn names the
+    /// container/handover/workdir the spawn creates. `None`
+    /// for plans built without a dispatch intent (collect,
+    /// tests, dry-run): the executor mints a fresh id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch_run_id: Option<String>,
 }
 
 /// The filing payload a plan carries: a submit request for Factory,
@@ -1574,12 +1583,26 @@ pub trait UpdateExecutor {
         handoff_decision: Option<&HandoffDecision>,
     ) -> Result<Execution, String>;
 
-    /// Stop the worker container for a spawn that never landed
-    /// (the live executor implements it; the default is a no-op
-    /// for executors that spawn nothing). Best-effort: a missing
-    /// container is already gone, failures are logged by the
-    /// implementor and never propagated.
-    fn stop_spawn(&self, _spawn: &SpawnRecord) {}
+    /// Stop the possible worker container for a spawn or
+    /// dispatch intent that never landed. Returns whether the
+    /// spawn is confirmed stopped: killed or already gone. An
+    /// unconfirmed stop returns false — the caller must keep
+    /// the spawn/intent record, or clearing it would orphan a
+    /// possibly-live worker with no record.
+    ///
+    /// Required, never defaulted: every executor states how it
+    /// confirms. The production executors use the
+    /// backend-agnostic authority (see
+    /// `live_executor::stop_spawn_backend_agnostic`): it kills
+    /// the container derived from the run id whatever backend
+    /// the executor serves, because selection falls back when
+    /// a backend is down or config changed across a crash —
+    /// an executor that spawns nothing itself must never
+    /// report an opencode orphan stopped without touching it.
+    /// A test stub that spawns no container confirms directly:
+    /// there is no orphan, and dispatch logic must never shell
+    /// the host's podman to learn that.
+    fn stop_spawn(&self, spawn: &SpawnRecord) -> bool;
 }
 
 /// The release project a maintenance target's baseline builds
@@ -1975,6 +1998,15 @@ impl UpdateExecutor for DryRunExecutor {
         report("validate", HandoffProgress::default())?;
         Ok(Execution::Planned)
     }
+
+    /// Backend-agnostic orphan stop (see
+    /// `UpdateExecutor::stop_spawn`): selection can
+    /// fall back to this executor after a crash under
+    /// another backend, so the derived container is
+    /// stopped and confirmed here, never assumed gone.
+    fn stop_spawn(&self, spawn: &SpawnRecord) -> bool {
+        crate::live_executor::stop_spawn_backend_agnostic(spawn)
+    }
 }
 
 /// Which forge an auth failure names. The dispatcher renders the
@@ -2188,9 +2220,10 @@ impl<'a> Worker<'a> {
 
     /// Stop the worker container for a spawn that never landed:
     /// delegates to the executor, which owns the container seam.
-    /// Best-effort, never propagates.
-    pub(crate) fn stop_spawn(&self, spawn: &SpawnRecord) {
-        self.executor.stop_spawn(spawn);
+    /// Returns the executor's confirmed-stopped signal (see
+    /// `UpdateExecutor::stop_spawn`).
+    pub(crate) fn stop_spawn(&self, spawn: &SpawnRecord) -> bool {
+        self.executor.stop_spawn(spawn)
     }
 
     /// Escalate with the handoff record for the step that stopped:
@@ -4555,6 +4588,10 @@ impl<'a> Worker<'a> {
             description,
             cves,
             cve_regression_test,
+            dispatch_run_id: entry
+                .dispatch_intent
+                .as_ref()
+                .map(|intent| intent.run_id.clone()),
         })
     }
 }
@@ -5372,6 +5409,21 @@ mod tests {
             &Target::Factory,
             UpdateKind::Routine,
         )
+    }
+
+    #[test]
+    fn dry_run_executor_stop_spawn_is_backend_agnostic() {
+        // The dry-run fallback executor's explicit stop: an
+        // invalid run id is unconfirmed, never a silent true
+        // that clears an opencode orphan the selected backend
+        // never touched.
+        let spawn = crate::queue::SpawnRecord::new(
+            "../escape",
+            "cid-1",
+            "freshcrab-worker-escape",
+            "/srv/work/escape",
+        );
+        assert!(!DryRunExecutor.stop_spawn(&spawn));
     }
 
     #[test]
@@ -6417,6 +6469,12 @@ mod tests {
                     test_verdict(),
                 ))
             }
+
+            fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
+                // Fake confirmer: this stub spawns no container,
+                // so no orphan stands — never shell host podman.
+                true
+            }
         }
         let dry = DryRun::new(false);
         let mut gateway = gateway_for_foo("1.9", false);
@@ -6492,6 +6550,12 @@ mod tests {
             ) -> Result<Execution, String> {
                 Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
             }
+
+            fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
+                // Fake confirmer: this stub spawns no container,
+                // so no orphan stands — never shell host podman.
+                true
+            }
         }
         let dry = DryRun::new(false);
         let mut gateway = gateway_for_foo("1.9", false);
@@ -6561,6 +6625,12 @@ mod tests {
             _handoff_decision: Option<&HandoffDecision>,
         ) -> Result<Execution, String> {
             Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
+        }
+
+        fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
+            // Fake confirmer: this stub spawns no container,
+            // so no orphan stands — never shell host podman.
+            true
         }
     }
 
@@ -7208,6 +7278,12 @@ mod tests {
             ) -> Result<Execution, String> {
                 Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
             }
+
+            fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
+                // Fake confirmer: this stub spawns no container,
+                // so no orphan stands — never shell host podman.
+                true
+            }
         }
         let dry = DryRun::new(false);
         let mut gateway = gateway_for_foo("1.9", false);
@@ -7239,6 +7315,12 @@ mod tests {
                 _handoff_decision: Option<&HandoffDecision>,
             ) -> Result<Execution, String> {
                 Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
+            }
+
+            fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
+                // Fake confirmer: this stub spawns no container,
+                // so no orphan stands — never shell host podman.
+                true
             }
         }
         let dry = DryRun::new(false);
@@ -7312,6 +7394,12 @@ mod tests {
                 _handoff_decision: Option<&HandoffDecision>,
             ) -> Result<Execution, String> {
                 Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
+            }
+
+            fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
+                // Fake confirmer: this stub spawns no container,
+                // so no orphan stands — never shell host podman.
+                true
             }
         }
         // A completed executor in dry-run mode: the worker takes the
@@ -7518,6 +7606,12 @@ mod tests {
             ) -> Result<Execution, String> {
                 Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
             }
+
+            fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
+                // Fake confirmer: this stub spawns no container,
+                // so no orphan stands — never shell host podman.
+                true
+            }
         }
         let dry = DryRun::new(false);
         let mut gateway = gateway_for_foo("1.9", false);
@@ -7604,6 +7698,12 @@ mod tests {
             ) -> Result<Execution, String> {
                 Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
             }
+
+            fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
+                // Fake confirmer: this stub spawns no container,
+                // so no orphan stands — never shell host podman.
+                true
+            }
         }
         let dry = DryRun::new(false);
         let mut gateway = gateway_for_foo("1.9", false);
@@ -7684,6 +7784,12 @@ mod tests {
             ) -> Result<Execution, String> {
                 Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
             }
+
+            fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
+                // Fake confirmer: this stub spawns no container,
+                // so no orphan stands — never shell host podman.
+                true
+            }
         }
         let dry = DryRun::new(false);
         let mut gateway = gateway_for_foo("1.9", false);
@@ -7736,6 +7842,12 @@ mod tests {
                 _handoff_decision: Option<&HandoffDecision>,
             ) -> Result<Execution, String> {
                 Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
+            }
+
+            fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
+                // Fake confirmer: this stub spawns no container,
+                // so no orphan stands — never shell host podman.
+                true
             }
         }
         let dry = DryRun::new(false);
@@ -7837,6 +7949,12 @@ mod tests {
             ) -> Result<Execution, String> {
                 Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
             }
+
+            fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
+                // Fake confirmer: this stub spawns no container,
+                // so no orphan stands — never shell host podman.
+                true
+            }
         }
         let dry = DryRun::new(false);
         let mut gateway = gateway_for_foo("1.9", false);
@@ -7932,6 +8050,12 @@ mod tests {
                 _handoff_decision: Option<&HandoffDecision>,
             ) -> Result<Execution, String> {
                 Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
+            }
+
+            fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
+                // Fake confirmer: this stub spawns no container,
+                // so no orphan stands — never shell host podman.
+                true
             }
         }
         let dry = DryRun::new(false);
@@ -8248,6 +8372,12 @@ mod tests {
                 _handoff_decision: Option<&HandoffDecision>,
             ) -> Result<Execution, String> {
                 Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
+            }
+
+            fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
+                // Fake confirmer: this stub spawns no container,
+                // so no orphan stands — never shell host podman.
+                true
             }
         }
         let dry = DryRun::new(false);
@@ -8662,6 +8792,12 @@ mod tests {
             ) -> Result<Execution, String> {
                 Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
             }
+
+            fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
+                // Fake confirmer: this stub spawns no container,
+                // so no orphan stands — never shell host podman.
+                true
+            }
         }
         let dry = DryRun::new(false);
         let mut gateway = gateway_for_leap_foo();
@@ -8755,6 +8891,12 @@ mod tests {
                 _handoff_decision: Option<&HandoffDecision>,
             ) -> Result<Execution, String> {
                 Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
+            }
+
+            fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
+                // Fake confirmer: this stub spawns no container,
+                // so no orphan stands — never shell host podman.
+                true
             }
         }
         let dry = DryRun::new(false);
@@ -8856,6 +8998,12 @@ mod tests {
                     CompletedSteps::all(),
                     self.verdict.clone(),
                 ))
+            }
+
+            fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
+                // Fake confirmer: this stub spawns no container,
+                // so no orphan stands — never shell host podman.
+                true
             }
         }
         let dry = DryRun::new(false);
@@ -9165,6 +9313,12 @@ mod tests {
                     self.verdict.clone(),
                 ))
             }
+
+            fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
+                // Fake confirmer: this stub spawns no container,
+                // so no orphan stands — never shell host podman.
+                true
+            }
         }
         let dry = DryRun::new(false);
         let mut gateway = gateway_for_leap_16_foo();
@@ -9309,6 +9463,12 @@ mod tests {
             ) -> Result<Execution, String> {
                 Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
             }
+
+            fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
+                // Fake confirmer: this stub spawns no container,
+                // so no orphan stands — never shell host podman.
+                true
+            }
         }
         let dry = DryRun::new(false);
         let mut gateway = gateway_for_leap_16_foo();
@@ -9390,6 +9550,12 @@ mod tests {
             ) -> Result<Execution, String> {
                 Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
             }
+
+            fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
+                // Fake confirmer: this stub spawns no container,
+                // so no orphan stands — never shell host podman.
+                true
+            }
         }
         let dry = DryRun::new(false);
         let mut gateway = gateway_for_leap_16_foo();
@@ -9456,6 +9622,12 @@ mod tests {
             ) -> Result<Execution, String> {
                 Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
             }
+
+            fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
+                // Fake confirmer: this stub spawns no container,
+                // so no orphan stands — never shell host podman.
+                true
+            }
         }
         let dry = DryRun::new(false);
         let mut gateway = gateway_for_leap_16_foo();
@@ -9490,6 +9662,12 @@ mod tests {
                 _handoff_decision: Option<&HandoffDecision>,
             ) -> Result<Execution, String> {
                 Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
+            }
+
+            fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
+                // Fake confirmer: this stub spawns no container,
+                // so no orphan stands — never shell host podman.
+                true
             }
         }
         let dry = DryRun::new(false);
@@ -9528,6 +9706,12 @@ mod tests {
                 _handoff_decision: Option<&HandoffDecision>,
             ) -> Result<Execution, String> {
                 Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
+            }
+
+            fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
+                // Fake confirmer: this stub spawns no container,
+                // so no orphan stands — never shell host podman.
+                true
             }
         }
         let dry = DryRun::new(false);
@@ -9578,6 +9762,12 @@ mod tests {
                 _handoff_decision: Option<&HandoffDecision>,
             ) -> Result<Execution, String> {
                 Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
+            }
+
+            fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
+                // Fake confirmer: this stub spawns no container,
+                // so no orphan stands — never shell host podman.
+                true
             }
         }
         let dry = DryRun::new(false);
@@ -9910,6 +10100,12 @@ mod tests {
             ) -> Result<Execution, String> {
                 Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
             }
+
+            fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
+                // Fake confirmer: this stub spawns no container,
+                // so no orphan stands — never shell host podman.
+                true
+            }
         }
         // A completed executor in dry-run mode: the worker takes the
         // Completed arm, the gateway files nothing (Ok(None)), and the
@@ -9999,6 +10195,12 @@ mod tests {
             _handoff_decision: Option<&HandoffDecision>,
         ) -> Result<Execution, String> {
             Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
+        }
+
+        fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
+            // Fake confirmer: this stub spawns no container,
+            // so no orphan stands — never shell host podman.
+            true
         }
     }
 
@@ -12562,6 +12764,12 @@ mod tests {
                     self.verdict.clone(),
                 ))
             }
+
+            fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
+                // Fake confirmer: this stub spawns no container,
+                // so no orphan stands — never shell host podman.
+                true
+            }
         }
         let dry = DryRun::new(false);
         let gateway = gateway_for_foo("1.9", false);
@@ -12580,6 +12788,7 @@ mod tests {
             description: "Update foo to 2.0.".to_string(),
             cves: Vec::new(),
             cve_regression_test: None,
+            dispatch_run_id: None,
         };
         let executor = VerdictExecutor {
             verdict: test_verdict(),
@@ -12611,6 +12820,7 @@ mod tests {
             description: "Update foo to 2.0.".to_string(),
             cves: Vec::new(),
             cve_regression_test: None,
+            dispatch_run_id: None,
         }
     }
 
@@ -12699,6 +12909,12 @@ mod tests {
                 *self.seen.borrow_mut() = (handoff.cloned(), handoff_decision.cloned());
                 Ok(Execution::Planned)
             }
+
+            fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
+                // Fake confirmer: this stub spawns no container,
+                // so no orphan stands — never shell host podman.
+                true
+            }
         }
         let seen = std::rc::Rc::new(std::cell::RefCell::new((None, None)));
         let executor = CapturingExecutor { seen: seen.clone() };
@@ -12753,6 +12969,12 @@ mod tests {
             ) -> Result<Execution, String> {
                 *self.seen.borrow_mut() = (handoff.cloned(), handoff_decision.cloned());
                 Ok(Execution::Planned)
+            }
+
+            fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
+                // Fake confirmer: this stub spawns no container,
+                // so no orphan stands — never shell host podman.
+                true
             }
         }
         let dry = DryRun::new(false);

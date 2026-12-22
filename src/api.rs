@@ -61,7 +61,7 @@
 //! first publication it serves the published
 //! `efficiency_metrics` as of the last publish, so counts
 //! recorded since lag until the next publish. Redaction
-//! (`safe_record`) and the spawn-path scrub run here, with
+//! (`safe_record`) and the identity-record scrub run here, with
 //! the data, before anything crosses the wire.
 //!
 //! One request per connection, no keep-alive: a single-threaded
@@ -6751,25 +6751,44 @@ fn refused_request(_stream: &TcpStream, _target: Option<&str>, response: Respons
     response
 }
 
-/// Scrub the spawn record's filesystem paths and container
-/// identity from a served entry: the UI reads only spawn
-/// presence, `run_id`, and `backend`, so the agent workdir
-/// root never crosses the wire.
-pub(crate) fn scrub_spawn(entry: &mut QueueEntry) {
+/// Scrub every identity record's filesystem paths and
+/// container identity from a served entry — the spawn, the
+/// dispatch intent, and each orphan carry the same identity
+/// set, so scrubbing one beside the others unscrubbed would
+/// still cross the wire (data-dir handover paths included).
+/// The UI reads only record presence, `run_id`, and `backend`,
+/// so the agent workdir root never crosses the wire.
+pub(crate) fn scrub_entry_identity(entry: &mut QueueEntry) {
     if let Some(spawn) = &mut entry.spawn_record {
         spawn.workdir = String::new();
         spawn.dispatch_charge = None;
         spawn.handover_path = None;
+        spawn.extra_handover_paths.clear();
         spawn.container_id = None;
         spawn.container_name = None;
+        spawn.extra_container_targets.clear();
+    }
+    for intent in entry
+        .dispatch_intent
+        .iter_mut()
+        .chain(entry.dispatch_orphans.iter_mut())
+    {
+        intent.handover_path = None;
+        intent.extra_handover_paths.clear();
+        intent.container_id = None;
+        intent.container_name = None;
+        intent.extra_container_targets.clear();
     }
 }
 
 /// The served copy of one entry: redacted (`safe_record`) and
-/// spawn-scrubbed, daemon-side, with the data.
+/// identity-scrubbed, daemon-side, with the data. Every API
+/// surface serving a `QueueEntry` (`/api/state`, `/api/item`)
+/// goes through this copy; no other serializer carries the
+/// entry's identity records.
 pub(crate) fn served_entry(entry: &QueueEntry, config: &Config) -> QueueEntry {
     let mut served = ocr::safe_record(entry, config);
-    scrub_spawn(&mut served);
+    scrub_entry_identity(&mut served);
     served
 }
 
@@ -18468,6 +18487,8 @@ mod tests {
             started_at: "1700000100".to_string(),
             workdir: "/secret/workdir".to_string(),
             handover_path: Some("/secret/handover.json".to_string()),
+            extra_container_targets: vec!["cid-extra".to_string()],
+            extra_handover_paths: vec!["/secret/handover-extra.json".to_string()],
             mode: None,
         });
         let dashboard = dashboard_for(&snapshot, &canned_budget());
@@ -18513,7 +18534,91 @@ mod tests {
         assert_eq!(spawn.handover_path, None);
         assert_eq!(spawn.container_id, None);
         assert_eq!(spawn.container_name, None);
+        assert!(spawn.extra_container_targets.is_empty());
+        assert!(spawn.extra_handover_paths.is_empty());
         assert!(!response.body.contains("/secret/"));
+        assert!(!response.body.contains("cid-extra"));
+    }
+
+    #[test]
+    fn api_state_scrubs_dispatch_intent_and_orphan_identity() {
+        // Every identity record on the served entry scrubs,
+        // not just the spawn: the dispatch intent and each
+        // orphan carry the same container/handover identity
+        // (data-dir paths included) and must not cross the
+        // wire beside the scrubbed spawn. Presence, run id,
+        // and recorded_at stay, like the spawn's run_id.
+        let mut snapshot = canned_snapshot();
+        let mut intent = crate::queue::DispatchIntent::new("run-1", "1700000100");
+        intent.container_id = Some("intent-cid".to_string());
+        intent.container_name = Some("intent-cname".to_string());
+        intent.handover_path = Some("/secret/intent-handover.json".to_string());
+        intent.extra_container_targets = vec!["intent-cid-extra".to_string()];
+        intent.extra_handover_paths = vec!["/secret/intent-handover-extra.json".to_string()];
+        snapshot.entries[0].dispatch_intent = Some(intent);
+        let mut orphan = crate::queue::DispatchIntent::new("run-0", "1700000000");
+        orphan.container_id = Some("orphan-cid".to_string());
+        orphan.container_name = Some("orphan-cname".to_string());
+        orphan.handover_path = Some("/secret/orphan-handover.json".to_string());
+        orphan.extra_container_targets = vec!["orphan-cid-extra".to_string()];
+        orphan.extra_handover_paths = vec!["/secret/orphan-handover-extra.json".to_string()];
+        snapshot.entries[0].dispatch_orphans = vec![orphan];
+        let dashboard = dashboard_for(&snapshot, &canned_budget());
+        let panel = BudgetPanel::from_snapshots(&dashboard, &canned_config(), None);
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let queue =
+            Mutex::new(Queue::open(dir.path().join("queue.json").to_str().unwrap()).unwrap());
+        let published = ArcSwap::from_pointee(PublishedState::default());
+        let response = route_api(
+            &get("/api/state"),
+            &dashboard,
+            &panel,
+            &canned_config(),
+            None,
+            &mut ScanCache::default(),
+            "config.yaml",
+            &queue,
+            dir.path().join("queue.json").to_str().unwrap(),
+            &published,
+            Some(true),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(response.status, 200);
+        for marker in [
+            "/secret/",
+            "intent-cid",
+            "intent-cname",
+            "orphan-cid",
+            "orphan-cname",
+        ] {
+            assert!(!response.body.contains(marker), "identity crossed the wire");
+        }
+        let state: crate::api_dto::StateDto = serde_json::from_str(&response.body).unwrap();
+        let entry = &state.snapshot.entries[0];
+        let intent = entry.dispatch_intent.as_ref().unwrap();
+        assert_eq!(intent.run_id, "run-1");
+        assert_eq!(intent.recorded_at, "1700000100");
+        assert_eq!(intent.container_id, None);
+        assert_eq!(intent.container_name, None);
+        assert_eq!(intent.handover_path, None);
+        assert!(intent.extra_container_targets.is_empty());
+        assert!(intent.extra_handover_paths.is_empty());
+        assert_eq!(entry.dispatch_orphans.len(), 1);
+        let orphan = &entry.dispatch_orphans[0];
+        assert_eq!(orphan.run_id, "run-0");
+        assert_eq!(orphan.container_id, None);
+        assert_eq!(orphan.container_name, None);
+        assert_eq!(orphan.handover_path, None);
+        assert!(orphan.extra_container_targets.is_empty());
+        assert!(orphan.extra_handover_paths.is_empty());
+        // The item surface serves the same scrubbed copy.
+        let served = served_entry(&snapshot.entries[0], &canned_config());
+        let body = Response::pretty_json(&served);
+        assert!(!body.contains("/secret/"));
+        assert!(!body.contains("intent-cid"));
+        assert!(!body.contains("orphan-cid"));
     }
 
     #[test]

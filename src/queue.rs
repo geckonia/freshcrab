@@ -1581,6 +1581,376 @@ impl HandoffDecision {
     }
 }
 
+/// The durable dispatch intent: recorded and persisted by the
+/// dispatcher after the assignment lock and before the worker
+/// runs, naming the run id the spawn will carry. A crash after
+/// the spawn (container started, handover file written) but
+/// before the outcome save leaves this intent with no spawn
+/// record: reclaim reads it as a possible orphan — it revokes
+/// the derived handover file, the kill pass kills the derived
+/// container name, and the entry escalates instead of
+/// re-dispatching a second worker beside the orphan. The
+/// record clears only when that exact run is confirmed
+/// resolved (container stopped and handover revoked/gone/
+/// terminal) or a spawn record for the same run replaces it;
+/// an unresolved intent stands on the entry whatever its
+/// status — pending, escalated, or done — until the dispatch
+/// guard, reclaim, or a refresh park resolves it. Distinct
+/// runs are distinct orphans: additional unresolved runs ride
+/// `QueueEntry::dispatch_orphans`, never discarded as
+/// duplicates of the primary intent or of a spawn record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DispatchIntent {
+    /// The run id: the spawn's container name
+    /// (`freshcrab-worker-<run_id>`), handover file
+    /// (`<data-dir>/handover/<run_id>.json`) and workdir all
+    /// derive from it, so the orphan is findable from the
+    /// intent alone.
+    pub run_id: String,
+    /// When the intent was recorded (epoch seconds, like
+    /// `updated_at`): triage reads the orphan's age from it.
+    pub recorded_at: String,
+    /// The actual container id, when the orphan is known from a
+    /// spawn that carried a different run than the intent (or a
+    /// dedup-carried spawn): the stop authority kills it beside
+    /// the derived name. `None` for a plain pre-spawn intent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_id: Option<String>,
+    /// The actual container name, when known the same way: a
+    /// name-only or renamed recorded container is stopped by
+    /// this name beside the derived name and the recorded id.
+    /// `None` for a plain pre-spawn intent (and records written
+    /// before the field existed, serde default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_name: Option<String>,
+    /// The actual handover path, when known the same way: the
+    /// revoke authority revokes it beside the derived path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handover_path: Option<String>,
+    /// Recorded container identities beyond the id/name slots:
+    /// a same-run record carrying a differing recorded id or
+    /// name unions here instead of dropping it, so the stop
+    /// set is every recorded identity, never one record's
+    /// half. Empty on plain records (serde default).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_container_targets: Vec<String>,
+    /// Recorded handover paths beyond the primary slot, the
+    /// same union for the revoke set.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_handover_paths: Vec<String>,
+    /// When this run's handover was first revoked (epoch
+    /// seconds): the start of this run's own attestation
+    /// window. Per run, never entry-shared — a distinct run
+    /// revoked after an earlier run's window expired parks
+    /// for its own window. `None` until a revoke parks it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<String>,
+}
+
+impl DispatchIntent {
+    pub fn new(run_id: &str, recorded_at: &str) -> Self {
+        DispatchIntent {
+            run_id: run_id.to_string(),
+            recorded_at: recorded_at.to_string(),
+            container_id: None,
+            container_name: None,
+            handover_path: None,
+            extra_container_targets: Vec::new(),
+            extra_handover_paths: Vec::new(),
+            revoked_at: None,
+        }
+    }
+
+    /// Merge another record of the same run into this one:
+    /// identity halves union as a set, never swap and never
+    /// drop — complementary halves fill the empty slots, a
+    /// differing recorded identity rides the extra set (see
+    /// `union_recorded_identity`). The earliest
+    /// `recorded_at` and the earliest revoke anchor stand, so
+    /// merging never restarts a clock.
+    pub fn merge_identity(&mut self, other: &DispatchIntent) {
+        debug_assert_eq!(self.run_id, other.run_id);
+        union_recorded_identity(
+            &mut self.container_id,
+            &mut self.container_name,
+            &mut self.handover_path,
+            &mut self.extra_container_targets,
+            &mut self.extra_handover_paths,
+            other.container_id.as_deref(),
+            other.container_name.as_deref(),
+            other.handover_path.as_deref(),
+            &other.extra_container_targets,
+            &other.extra_handover_paths,
+        );
+        let earlier = |a: &str, b: &str| match (a.parse::<u64>(), b.parse::<u64>()) {
+            (Ok(x), Ok(y)) => x.min(y).to_string(),
+            _ => a.to_string(),
+        };
+        self.recorded_at = earlier(&self.recorded_at, &other.recorded_at);
+        self.revoked_at = match (&self.revoked_at, &other.revoked_at) {
+            (Some(a), Some(b)) => Some(earlier(a, b)),
+            (Some(a), None) => Some(a.clone()),
+            (None, b) => b.clone(),
+        };
+    }
+
+    /// The orphan record naming an actual spawn whose run no
+    /// intent named: identity (run, container, handover) is
+    /// preserved whole, so a failed stop never loses it. An
+    /// opencode spawn with no recorded container identity
+    /// still may have the derived container: the derived name
+    /// rides the extra set so the intent stays
+    /// container-bearing like the spawn was.
+    pub fn from_spawn(spawn: &SpawnRecord) -> Self {
+        let mut intent = DispatchIntent {
+            run_id: spawn.run_id.clone(),
+            recorded_at: spawn.started_at.clone(),
+            container_id: spawn.container_id.clone(),
+            container_name: spawn.container_name.clone(),
+            handover_path: spawn.handover_path.clone(),
+            extra_container_targets: spawn.extra_container_targets.clone(),
+            extra_handover_paths: spawn.extra_handover_paths.clone(),
+            revoked_at: None,
+        };
+        intent.union_spawn_identity(spawn);
+        intent
+    }
+
+    /// Union a same-run spawn record's identity into this
+    /// intent: the matching pair's identity set stands whole
+    /// on whichever record survives (see
+    /// `union_recorded_identity`).
+    pub fn union_spawn_identity(&mut self, spawn: &SpawnRecord) {
+        debug_assert_eq!(self.run_id, spawn.run_id);
+        union_recorded_identity(
+            &mut self.container_id,
+            &mut self.container_name,
+            &mut self.handover_path,
+            &mut self.extra_container_targets,
+            &mut self.extra_handover_paths,
+            spawn.container_id.as_deref(),
+            spawn.container_name.as_deref(),
+            spawn.handover_path.as_deref(),
+            &spawn.extra_container_targets,
+            &spawn.extra_handover_paths,
+        );
+        if spawn.backend == crate::config::AgentBackend::Opencode && !self.container_bearing() {
+            self.extra_container_targets
+                .push(derived_container_marker(&self.run_id));
+        }
+    }
+
+    /// Whether this intent may name a live container only a
+    /// container stop can resolve: a recorded container id,
+    /// name, or extra target stands.
+    pub fn container_bearing(&self) -> bool {
+        self.container_id
+            .as_deref()
+            .is_some_and(|id| !id.is_empty())
+            || self
+                .container_name
+                .as_deref()
+                .is_some_and(|name| !name.is_empty())
+            || self
+                .extra_container_targets
+                .iter()
+                .any(|target| !target.is_empty())
+    }
+
+    /// Every recorded handover path for this intent, primary
+    /// first, deduplicated.
+    pub fn handover_paths(&self) -> Vec<String> {
+        recorded_handover_paths(self.handover_path.as_deref(), &self.extra_handover_paths)
+    }
+}
+
+/// The derived container name as a bearing marker for a
+/// record whose backend proves a container may exist but
+/// which records no container identity of its own.
+fn derived_container_marker(run_id: &str) -> String {
+    crate::handover::derived_container_name(run_id)
+        .unwrap_or_else(|| format!("freshcrab-worker-{run_id}"))
+}
+
+/// The one identity-union authority for same-run records
+/// (spawn+intent, intent+intent, spawn+spawn): complementary
+/// halves fill empty slots, and a differing recorded
+/// identity — a second container id/name, a second handover
+/// path — rides the extra set instead of being dropped, so
+/// every stop/revoke read sees the full recorded set for
+/// the run, never one record's half. A container identity
+/// filling an empty slot beside a standing container
+/// identity of the same kind may name a different live
+/// container, so it rides the extra set too — never the
+/// slot, where a single-identity resolver (collect,
+/// cancellation) would read the pair as one container and
+/// clear beside the other. Only an exact-match pair fills:
+/// the other record names the standing identity beside the
+/// complementary half, proving both halves are one
+/// container. Empties name nothing and never fill a slot.
+#[allow(clippy::too_many_arguments)]
+fn union_recorded_identity(
+    container_id: &mut Option<String>,
+    container_name: &mut Option<String>,
+    handover_path: &mut Option<String>,
+    extra_container_targets: &mut Vec<String>,
+    extra_handover_paths: &mut Vec<String>,
+    other_container_id: Option<&str>,
+    other_container_name: Option<&str>,
+    other_handover_path: Option<&str>,
+    other_extra_container_targets: &[String],
+    other_extra_handover_paths: &[String],
+) {
+    fn union_slot(slot: &mut Option<String>, extra: &mut Vec<String>, other: Option<&str>) {
+        let Some(other) = other.filter(|value| !value.is_empty()) else {
+            return;
+        };
+        match slot.as_deref() {
+            None | Some("") => *slot = Some(other.to_string()),
+            Some(current) if current == other => {}
+            Some(_) => {
+                if !extra.iter().any(|value| value == other) {
+                    extra.push(other.to_string());
+                }
+            }
+        }
+    }
+    // Container halves union as a pair, never slot by slot:
+    // see the slot-fill guard in the authority doc above.
+    let standing_id = container_id
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let standing_name = container_name
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let other_id = other_container_id.filter(|value| !value.is_empty());
+    let other_name = other_container_name.filter(|value| !value.is_empty());
+    let push_extra = |extra: &mut Vec<String>, value: &str| {
+        if !extra.iter().any(|existing| existing == value) {
+            extra.push(value.to_string());
+        }
+    };
+    match (&standing_id, &standing_name) {
+        (None, None) => {
+            // No standing container identity: the other
+            // record's pair stands whole in the slots.
+            if let Some(id) = other_id {
+                *container_id = Some(id.to_string());
+            }
+            if let Some(name) = other_name {
+                *container_name = Some(name.to_string());
+            }
+        }
+        (Some(id), None) => {
+            if let Some(other) = other_id
+                && other != id
+            {
+                push_extra(extra_container_targets, other);
+            }
+            if let Some(name) = other_name
+                && name != id
+            {
+                if other_id == Some(id.as_str()) {
+                    // Exact-match pair: the other record names
+                    // this container's id beside its name.
+                    *container_name = Some(name.to_string());
+                } else {
+                    push_extra(extra_container_targets, name);
+                }
+            }
+        }
+        (None, Some(name)) => {
+            if let Some(other) = other_name
+                && other != name
+            {
+                push_extra(extra_container_targets, other);
+            }
+            if let Some(id) = other_id
+                && id != name
+            {
+                if other_name == Some(name.as_str()) {
+                    // Exact-match pair: the other record names
+                    // this container's name beside its id.
+                    *container_id = Some(id.to_string());
+                } else {
+                    push_extra(extra_container_targets, id);
+                }
+            }
+        }
+        (Some(id), Some(name)) => {
+            if let Some(other) = other_id
+                && other != id
+                && other != name
+            {
+                push_extra(extra_container_targets, other);
+            }
+            if let Some(other) = other_name
+                && other != name
+                && other != id
+            {
+                push_extra(extra_container_targets, other);
+            }
+        }
+    }
+    union_slot(handover_path, extra_handover_paths, other_handover_path);
+    for target in other_extra_container_targets {
+        if target.is_empty()
+            || container_id.as_deref() == Some(target.as_str())
+            || container_name.as_deref() == Some(target.as_str())
+            || extra_container_targets.iter().any(|value| value == target)
+        {
+            continue;
+        }
+        // An extra target fills the id slot only when no
+        // container identity stands at all: beside a standing
+        // identity it is a differing identity and stays extra,
+        // never hiding in the empty name slot.
+        if container_id.as_deref().is_none_or(|id| id.is_empty())
+            && container_name.as_deref().is_none_or(|name| name.is_empty())
+        {
+            *container_id = Some(target.clone());
+        } else {
+            extra_container_targets.push(target.clone());
+        }
+    }
+    for path in other_extra_handover_paths {
+        union_slot(handover_path, extra_handover_paths, Some(path));
+    }
+    // An extra naming a slot value is a duplicate, not a
+    // second identity.
+    extra_container_targets.retain(|target| {
+        !target.is_empty()
+            && container_id.as_deref() != Some(target.as_str())
+            && container_name.as_deref() != Some(target.as_str())
+    });
+    extra_handover_paths
+        .retain(|path| !path.is_empty() && handover_path.as_deref() != Some(path.as_str()));
+}
+
+/// Append extra recorded targets to an identity set,
+/// deduplicated, empties dropped.
+fn append_extra_targets(targets: &mut Vec<String>, extra: &[String]) {
+    for target in extra {
+        if !target.is_empty() && !targets.iter().any(|value| value == target) {
+            targets.push(target.clone());
+        }
+    }
+}
+
+/// The recorded handover path set of one record: primary
+/// plus extras, deduplicated, empties dropped.
+fn recorded_handover_paths(primary: Option<&str>, extra: &[String]) -> Vec<String> {
+    let mut paths: Vec<String> = Vec::new();
+    for path in primary.into_iter().chain(extra.iter().map(String::as_str)) {
+        if !path.is_empty() && !paths.iter().any(|value| value == path) {
+            paths.push(path.to_string());
+        }
+    }
+    paths
+}
+
 /// The record of a live-executor spawn on an entry: what the
 /// agent was invoked with, so later cycles can collect or reclaim
 /// it. Written by the spawn step; read by the collect step and
@@ -1633,6 +2003,15 @@ pub struct SpawnRecord {
     /// with `None` (serde default).
     #[serde(default)]
     pub handover_path: Option<String>,
+    /// Recorded container identities beyond the id/name
+    /// slots, unioned from a same-run record carrying a
+    /// differing identity (see `DispatchIntent`'s extra set).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_container_targets: Vec<String>,
+    /// Recorded handover paths beyond the primary slot, the
+    /// same union for the revoke set.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_handover_paths: Vec<String>,
     /// The operating mode stamped at dispatch (see
     /// `crate::live_gate`): collect judges this run by the more
     /// restrictive of stamp and current mode, so a flip toward
@@ -1657,6 +2036,8 @@ impl SpawnRecord {
             started_at: now_iso(),
             workdir: workdir.to_string(),
             handover_path: None,
+            extra_container_targets: Vec::new(),
+            extra_handover_paths: Vec::new(),
             mode: None,
         }
     }
@@ -1676,6 +2057,8 @@ impl SpawnRecord {
             started_at: now_iso(),
             workdir: workdir.to_string(),
             handover_path: Some(handover_path.to_string()),
+            extra_container_targets: Vec::new(),
+            extra_handover_paths: Vec::new(),
             mode: None,
         }
     }
@@ -1696,23 +2079,193 @@ impl SpawnRecord {
             started_at: now_iso(),
             workdir: workdir.to_string(),
             handover_path: Some(handover_path.to_string()),
+            extra_container_targets: Vec::new(),
+            extra_handover_paths: Vec::new(),
             mode: None,
         }
     }
 
     /// The container running this spawn, when it has one: the id,
     /// else the name. The one id-else-name resolution: the
-    /// live-executor consumers (the reclaim kill pass and the
-    /// collect loop) read it instead of spelling the precedence
-    /// per site. A Muse spawn carries neither, so it answers
-    /// `None`. (`stop_spawn` reads `container_id` only,
-    /// equivalent by construction: `new` always sets both and
-    /// `new_muse` sets neither.)
+    /// collect loop reads it instead of spelling the precedence
+    /// per site — the id identifies the container even renamed,
+    /// and a name-only record resolves by its name. A Muse
+    /// spawn carries neither, so it answers `None`. Stop paths
+    /// read the full identity set instead (see
+    /// `container_targets`): confirming resolution on one
+    /// identity while another recorded identity still runs
+    /// would clear the record beside the live container.
     pub fn container(&self) -> Option<&str> {
         self.container_id
             .as_deref()
             .or(self.container_name.as_deref())
     }
+
+    /// Whether this spawn may have a live container only a
+    /// container stop can resolve: an opencode spawn, or any
+    /// record carrying a container id, name, or extra target.
+    /// A handover spawn resolves by revoke instead. Guards
+    /// read the entry-level union predicate
+    /// (`QueueEntry::spawn_container_bearing`) so a matching
+    /// intent's container identity counts beside the spawn.
+    pub fn container_bearing(&self) -> bool {
+        self.backend == crate::config::AgentBackend::Opencode
+            || self.container().is_some()
+            || self
+                .extra_container_targets
+                .iter()
+                .any(|target| !target.is_empty())
+    }
+
+    /// Every container identity a stop must confirm gone for
+    /// this spawn: the derived name, the recorded id, the
+    /// recorded name, and the extra set, deduplicated (see
+    /// `container_identity_targets`).
+    pub fn container_targets(&self) -> Option<Vec<String>> {
+        let mut targets = container_identity_targets(
+            &self.run_id,
+            self.container_id.as_deref(),
+            self.container_name.as_deref(),
+        )?;
+        append_extra_targets(&mut targets, &self.extra_container_targets);
+        Some(targets)
+    }
+
+    /// Every recorded handover path for this spawn, primary
+    /// first, deduplicated.
+    pub fn handover_paths(&self) -> Vec<String> {
+        recorded_handover_paths(self.handover_path.as_deref(), &self.extra_handover_paths)
+    }
+
+    /// What a single-identity resolver (collect,
+    /// cancellation) can resolve whole for this record — the
+    /// union spawn record, matching intent already unioned
+    /// in: exactly one handover path and no container
+    /// identity, or exactly one container (the recorded
+    /// id/name pair of one record, no handover path, no
+    /// extra target beyond an alias of the slots). Anything
+    /// beyond that is `Mixed`: resolving the one identity
+    /// and clearing would drop the record beside a container
+    /// never inspected/killed or a handover never revoked,
+    /// so the caller parks/refuses and the union authorities
+    /// (reclaim kill pass, dispatch guard) resolve it whole.
+    /// `None` names no identity at all. Empties name nothing.
+    pub(crate) fn identity_resolution(&self) -> IdentityResolution<'_> {
+        let id = self
+            .container_id
+            .as_deref()
+            .filter(|value| !value.is_empty());
+        let name = self
+            .container_name
+            .as_deref()
+            .filter(|value| !value.is_empty());
+        let extra_target = self.extra_container_targets.iter().any(|target| {
+            !target.is_empty() && Some(target.as_str()) != id && Some(target.as_str()) != name
+        });
+        let paths = self.handover_paths();
+        let container_bearing = id.is_some() || name.is_some() || extra_target;
+        match (paths.len(), container_bearing) {
+            (0, false) => IdentityResolution::None,
+            (1, false) => IdentityResolution::Handover(
+                self.handover_path
+                    .as_deref()
+                    .filter(|value| !value.is_empty())
+                    .or_else(|| {
+                        self.extra_handover_paths
+                            .iter()
+                            .map(String::as_str)
+                            .find(|value| !value.is_empty())
+                    })
+                    .expect("one recorded handover path"),
+            ),
+            (0, true) if !extra_target => {
+                IdentityResolution::Container(id.or(name).expect("container identity stands"))
+            }
+            _ => IdentityResolution::Mixed,
+        }
+    }
+
+    /// Union a same-run dispatch intent's identity into this
+    /// spawn: the matching pair's identity set stands whole
+    /// on the spawn when the intent record clears.
+    pub fn union_intent_identity(&mut self, intent: &DispatchIntent) {
+        debug_assert_eq!(self.run_id, intent.run_id);
+        union_recorded_identity(
+            &mut self.container_id,
+            &mut self.container_name,
+            &mut self.handover_path,
+            &mut self.extra_container_targets,
+            &mut self.extra_handover_paths,
+            intent.container_id.as_deref(),
+            intent.container_name.as_deref(),
+            intent.handover_path.as_deref(),
+            &intent.extra_container_targets,
+            &intent.extra_handover_paths,
+        );
+    }
+
+    /// Union another same-run spawn record's identity into
+    /// this one (dedup compaction's second spawn): the
+    /// richer identity survives whole, and an opencode half
+    /// keeps the pair container-bearing even when neither
+    /// record names a container.
+    pub fn union_spawn_identity(&mut self, other: &SpawnRecord) {
+        debug_assert_eq!(self.run_id, other.run_id);
+        union_recorded_identity(
+            &mut self.container_id,
+            &mut self.container_name,
+            &mut self.handover_path,
+            &mut self.extra_container_targets,
+            &mut self.extra_handover_paths,
+            other.container_id.as_deref(),
+            other.container_name.as_deref(),
+            other.handover_path.as_deref(),
+            &other.extra_container_targets,
+            &other.extra_handover_paths,
+        );
+        if other.backend == crate::config::AgentBackend::Opencode && !self.container_bearing() {
+            self.extra_container_targets
+                .push(derived_container_marker(&self.run_id));
+        }
+    }
+}
+
+/// The single-identity resolution of a union spawn record
+/// (see `SpawnRecord::identity_resolution`): the one
+/// identity collect/cancellation can resolve whole, a mixed
+/// set only the union authorities resolve, or no identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IdentityResolution<'a> {
+    Handover(&'a str),
+    Container(&'a str),
+    Mixed,
+    None,
+}
+
+/// The one container identity set every stop/kill/inspect path
+/// resolves: the name derived from the run id, plus the
+/// recorded container id and the recorded container name when
+/// they name different targets, deduplicated, empties dropped.
+/// A name-only or renamed recorded container is in the set, so
+/// no path confirms resolution on the derived name being gone
+/// while the recorded container still runs. `None` when the
+/// run id derives no identity (invalid path/container
+/// component): unconfirmed, the caller keeps the record.
+pub(crate) fn container_identity_targets(
+    run_id: &str,
+    container_id: Option<&str>,
+    container_name: Option<&str>,
+) -> Option<Vec<String>> {
+    let derived = crate::handover::derived_container_name(run_id)?;
+    let mut targets = vec![derived];
+    for recorded in [container_id, container_name] {
+        if let Some(target) = recorded.filter(|target| !target.is_empty())
+            && !targets.iter().any(|t| t == target)
+        {
+            targets.push(target.to_string());
+        }
+    }
+    Some(targets)
 }
 
 /// One board event on a queue entry: the append-only per-entry
@@ -1909,6 +2462,21 @@ pub struct QueueEntry {
     /// field load with `None`.
     #[serde(default)]
     pub action_intent: Option<String>,
+    /// The dispatch intent recorded before the worker runs (see
+    /// `DispatchIntent`): the primary unresolved orphan run.
+    /// It stands until that exact run resolves, whatever the
+    /// entry status; queue files without a `dispatch_intent`
+    /// field load with `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch_intent: Option<DispatchIntent>,
+    /// Additional unresolved orphan runs distinct from the
+    /// primary intent and from any spawn record (a wrong-run
+    /// spawn whose stop failed, a dedup-carried duplicate's
+    /// run): each names its own container/handover and clears
+    /// only when that run resolves. Empty on files written
+    /// before the field existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dispatch_orphans: Vec<DispatchIntent>,
     /// How many times this entry was assigned to a worker. Survives
     /// reclaim: an already-attempted entry is prioritised in the
     /// processing schedule (it has partial work/state). Reset only
@@ -2672,6 +3240,8 @@ impl QueueEntry {
             kind,
             lock: None,
             action_intent: None,
+            dispatch_intent: None,
+            dispatch_orphans: Vec::new(),
             attempts: 0,
             source_states: BTreeMap::new(),
             wait: None,
@@ -2764,12 +3334,202 @@ impl QueueEntry {
     /// it — reclaiming or escalating it would drop the run
     /// collect is about to finish.
     pub(crate) fn muse_spawn_finished(&self) -> bool {
-        self.spawn_record.as_ref().is_some_and(|spawn| {
+        // The union handover path set: a completion attested
+        // at the matching intent's recorded path finishes the
+        // run like one at the spawn's own path.
+        self.union_spawn_record().is_some_and(|spawn| {
             spawn.backend.is_handover()
-                && spawn.handover_path.as_deref().is_some_and(|path| {
+                && spawn.handover_paths().iter().any(|path| {
                     crate::handover::handover_completion_present_for(Path::new(path), &spawn.run_id)
                 })
         })
+    }
+
+    /// The dispatch intent naming the spawn record's own run,
+    /// merged across stored duplicates: the matching half of
+    /// a same-run pair, whose identity unions with the
+    /// spawn's on every read and clear. `None` when no spawn
+    /// stands or no intent names its run.
+    pub fn matching_dispatch_intent(&self) -> Option<DispatchIntent> {
+        let spawn_run = self.spawn_record.as_ref()?.run_id.as_str();
+        self.dispatch_intents()
+            .into_iter()
+            .find(|intent| intent.run_id == spawn_run)
+    }
+
+    /// The spawn record with its matching intent's identity
+    /// unioned in: the one read every guard, kill, revoke,
+    /// and collect path takes for a same-run pair, so a
+    /// container name/id or handover path only the intent
+    /// recorded is never invisible beside the spawn.
+    pub fn union_spawn_record(&self) -> Option<SpawnRecord> {
+        let mut spawn = self.spawn_record.clone()?;
+        if let Some(intent) = self.matching_dispatch_intent() {
+            spawn.union_intent_identity(&intent);
+        }
+        Some(spawn)
+    }
+
+    /// Whether the standing spawn pair may have a live
+    /// container only a container stop can resolve: the
+    /// spawn's own container identity or its matching
+    /// intent's. The one predicate claim, takeover,
+    /// transition, and refresh-retire guards read.
+    pub fn spawn_container_bearing(&self) -> bool {
+        self.spawn_record
+            .as_ref()
+            .is_some_and(|spawn| spawn.container_bearing())
+            || self
+                .matching_dispatch_intent()
+                .is_some_and(|intent| intent.container_bearing())
+    }
+
+    /// Every unresolved dispatch-intent orphan run on this
+    /// entry, primary first, deduplicated by run id: the one
+    /// identity list every guard, clear, and reclaim reads, so
+    /// a distinct run is never treated as another run's
+    /// duplicate.
+    pub fn dispatch_intents(&self) -> Vec<DispatchIntent> {
+        let mut intents: Vec<DispatchIntent> = Vec::new();
+        for intent in self
+            .dispatch_intent
+            .iter()
+            .chain(self.dispatch_orphans.iter())
+        {
+            match intents.iter_mut().find(|i| i.run_id == intent.run_id) {
+                // A stored duplicate of one run merges its
+                // identity halves instead of first-wins
+                // dropping the richer half.
+                Some(existing) => existing.merge_identity(intent),
+                None => intents.push(intent.clone()),
+            }
+        }
+        intents
+    }
+
+    /// Whether any dispatch-intent orphan stands.
+    pub fn has_dispatch_intent(&self) -> bool {
+        self.dispatch_intent.is_some() || !self.dispatch_orphans.is_empty()
+    }
+
+    /// The orphan runs that are not the spawn record's run:
+    /// a matching intent is the spawn's duplicate, every other
+    /// run is a distinct possible orphan beside it.
+    pub fn distinct_orphan_intents(&self) -> Vec<DispatchIntent> {
+        let spawn_run = self.spawn_record.as_ref().map(|s| s.run_id.as_str());
+        self.dispatch_intents()
+            .into_iter()
+            .filter(|intent| Some(intent.run_id.as_str()) != spawn_run)
+            .collect()
+    }
+
+    /// Orphan runs other than `run` and other than the spawn
+    /// record's run: the runs a claim by `run` would start
+    /// beside. A claim naming its own intent/spawn run is that
+    /// worker continuing, not a second worker.
+    pub fn orphan_intents_except(&self, run: Option<&str>) -> Vec<DispatchIntent> {
+        self.distinct_orphan_intents()
+            .into_iter()
+            .filter(|intent| Some(intent.run_id.as_str()) != run)
+            .collect()
+    }
+
+    /// Record an unresolved orphan run, deduplicated by run
+    /// id: a second record of the same run merges its
+    /// identity halves into the standing one (see
+    /// `DispatchIntent::merge_identity`), so complementary
+    /// container/handover identity is never dropped, and a
+    /// stored duplicate consolidates into one record.
+    pub fn add_dispatch_intent(&mut self, intent: DispatchIntent) {
+        if let Some(existing) = &mut self.dispatch_intent
+            && existing.run_id == intent.run_id
+        {
+            existing.merge_identity(&intent);
+            let duplicates: Vec<DispatchIntent> = self
+                .dispatch_orphans
+                .iter()
+                .filter(|i| i.run_id == intent.run_id)
+                .cloned()
+                .collect();
+            if let Some(existing) = &mut self.dispatch_intent {
+                for duplicate in &duplicates {
+                    existing.merge_identity(duplicate);
+                }
+            }
+            self.dispatch_orphans.retain(|i| i.run_id != intent.run_id);
+            return;
+        }
+        if let Some(existing) = self
+            .dispatch_orphans
+            .iter_mut()
+            .find(|i| i.run_id == intent.run_id)
+        {
+            existing.merge_identity(&intent);
+            return;
+        }
+        if self.dispatch_intent.is_none() {
+            self.dispatch_intent = Some(intent);
+        } else {
+            self.dispatch_orphans.push(intent);
+        }
+    }
+
+    /// Clear the orphan record for exactly `run_id` (its
+    /// resolution is confirmed), promoting the next orphan to
+    /// primary. Other runs stand.
+    pub fn remove_dispatch_intent_run(&mut self, run_id: &str) {
+        if self
+            .dispatch_intent
+            .as_ref()
+            .is_some_and(|i| i.run_id == run_id)
+        {
+            self.dispatch_intent = None;
+        }
+        self.dispatch_orphans.retain(|i| i.run_id != run_id);
+        if self.dispatch_intent.is_none() && !self.dispatch_orphans.is_empty() {
+            self.dispatch_intent = Some(self.dispatch_orphans.remove(0));
+        }
+    }
+
+    /// Clear only the intent that duplicates the spawn record
+    /// (same run): the spawn is that run's record now, with
+    /// the intent's identity unioned into it first — a
+    /// recorded container name/id or handover path only the
+    /// intent carried must not drop beside the possibly-live
+    /// container it names. The intent's attestation anchor
+    /// folds into the entry anchor the same way. A distinct
+    /// intent stands — it names another possible orphan this
+    /// transition stopped nothing of.
+    pub fn clear_dispatch_intent_duplicate_of_spawn(&mut self) {
+        let Some(intent) = self.matching_dispatch_intent() else {
+            return;
+        };
+        if let Some(spawn) = &mut self.spawn_record {
+            spawn.union_intent_identity(&intent);
+        }
+        if let Some(anchor) = &intent.revoked_at {
+            let earlier = match (
+                self.revoked_at
+                    .as_deref()
+                    .and_then(|at| at.parse::<u64>().ok()),
+                anchor.parse::<u64>(),
+            ) {
+                (Some(current), Ok(anchor_at)) if current <= anchor_at => None,
+                _ => Some(anchor.clone()),
+            };
+            if let Some(anchor) = earlier {
+                self.revoked_at = Some(anchor);
+            }
+        }
+        self.remove_dispatch_intent_run(&intent.run_id);
+    }
+
+    /// Clear every orphan record: only for a transition that
+    /// resolved or retired every run (a refresh after the
+    /// distinct-orphan park, a confirmed guard resolution).
+    pub fn clear_all_dispatch_intents(&mut self) {
+        self.dispatch_intent = None;
+        self.dispatch_orphans.clear();
     }
 
     /// Attach the CVE ids this entry fixes (security entries).
@@ -3538,9 +4298,42 @@ fn compact(entries: Vec<QueueEntry>) -> Vec<QueueEntry> {
 /// are set. Without this, the intent on a compact-discarded
 /// duplicate is dropped with the duplicate instead of surviving
 /// onto the kept entry: the load migration runs after compaction
-/// and only moves intents that survived it. First-wins: an intent
-/// already recorded on the kept entry (or its lock) stands.
+/// and only moves intents that survived it. The action intent
+/// is first-wins; dispatch-intent orphan runs all carry (see
+/// below), because distinct runs are distinct possible orphans.
 fn carry_lock_intent(kept: &mut QueueEntry, dropped: &QueueEntry) {
+    // Every distinct orphan run survives compaction: each
+    // intent names its own container/handover, so first-wins
+    // would discard a possibly-live worker's only record.
+    for intent in dropped.dispatch_intents() {
+        kept.add_dispatch_intent(intent);
+    }
+    // The dropped spawn likewise: carry it when the kept entry
+    // has none; a distinct second spawn becomes an orphan
+    // record naming its run/container/handover, never a
+    // discarded duplicate.
+    if let Some(spawn) = &dropped.spawn_record {
+        match &kept.spawn_record {
+            None => {
+                kept.spawn_record = Some(spawn.clone());
+            }
+            Some(existing) if existing.run_id != spawn.run_id => {
+                kept.add_dispatch_intent(DispatchIntent::from_spawn(spawn));
+            }
+            // Same run, two spawn records: the dropped half's
+            // identity unions into the kept spawn, never
+            // discarded as a duplicate.
+            Some(_) => {
+                if let Some(existing) = &mut kept.spawn_record {
+                    existing.union_spawn_identity(spawn);
+                }
+            }
+        }
+    }
+    // A matching intent beside the kept spawn (carried from
+    // either duplicate) unions into the spawn and clears as
+    // its duplicate; a distinct orphan intent stands.
+    kept.clear_dispatch_intent_duplicate_of_spawn();
     if kept.action_intent.is_some() {
         return;
     }
@@ -3891,6 +4684,8 @@ impl EntryMergeBaseline {
                     && entry.status == prior.status
                     && entry.pending_filing == prior.pending_filing
                     && entry.action_intent == prior.action_intent
+                    && entry.dispatch_intent == prior.dispatch_intent
+                    && entry.dispatch_orphans == prior.dispatch_orphans
                     && entry.spawn_record == prior.spawn_record
             }
             Self::StaleRequeue(_) => {
@@ -3898,6 +4693,8 @@ impl EntryMergeBaseline {
                     && entry.status == "pending"
                     && entry.pending_filing.is_none()
                     && entry.action_intent.is_none()
+                    && entry.dispatch_intent.is_none()
+                    && entry.dispatch_orphans.is_empty()
                     && entry.spawn_record.is_none()
             }
         }
@@ -4002,10 +4799,12 @@ pub struct Queue {
     /// and refreshed after a successful save; never touched by a
     /// failed save or a `Changed` guarded save.
     loaded_entries: std::collections::HashMap<(String, String), QueueEntry>,
-    // Both merge and reclaim can lose a spawn provisionally. Retire its log
-    // receiver and stop its worker broker only when a successful save or
-    // reload confirms the removal.
-    merged_away_spawns: crate::worker_log::Parked,
+    // Both merge and reclaim can lose a run record provisionally —
+    // a spawn, or a dispatch-intent/orphan run beside it. Retire its
+    // log receiver and stop its worker broker only when a successful
+    // save or reload confirms the removal and no record still stands
+    // for the run (see `worker_log::reconcile`).
+    merged_away_runs: crate::worker_log::Parked,
     /// The review records as loaded (or as last successfully saved):
     /// the same oracle for review records, keyed by (instance,
     /// reference).
@@ -5421,7 +6220,7 @@ impl Queue {
             loaded_hash: None,
             run_sync_pending: false,
             loaded_entries: std::collections::HashMap::new(),
-            merged_away_spawns: Default::default(),
+            merged_away_runs: Default::default(),
             loaded_reviews: std::collections::HashMap::new(),
             loaded_pending_cleanups: std::collections::HashSet::new(),
             loaded_update_checks: Vec::new(),
@@ -5495,7 +6294,7 @@ impl Queue {
             .then(|| crate::worker_log::parked(&self.entries));
         self.load_from_text(&self.read_text()?)?;
         if let Some(parked) = parked {
-            self.merged_away_spawns.extend(parked);
+            self.merged_away_runs.extend(parked);
         }
         // Only a writer needs a baseline; status and the transient disk copy never save.
         self.refresh_loaded_snapshots();
@@ -5684,11 +6483,8 @@ impl Queue {
     /// guarded save, never after a failed or refused write.
     fn refresh_loaded_snapshots(&mut self) {
         self.pending_target_cleanups = self.committed_target_cleanups();
-        if !self.shadow && !self.merged_away_spawns.is_empty() {
-            crate::worker_log::reconcile(
-                std::mem::take(&mut self.merged_away_spawns),
-                &self.entries,
-            );
+        if !self.shadow && !self.merged_away_runs.is_empty() {
+            crate::worker_log::reconcile(std::mem::take(&mut self.merged_away_runs), &self.entries);
         }
         self.merge_baselines.clear();
         self.loaded_entries = self
@@ -6190,12 +6986,21 @@ impl Queue {
                 .get(&(disk_entry.package.clone(), disk_entry.instance.clone()));
             let key = (entry.package.clone(), entry.instance.clone());
             let daemon_took = self.entry_locks_taken.contains(&key);
-            let parked = snapshot.filter(|old| {
-                self.lock_file.is_some()
-                    && !self.shadow
-                    && old.spawn_record.is_some()
-                    && old.spawn_record == entry.spawn_record
-            });
+            // Capture every run this entry records before the
+            // merge — spawn and dispatch-intent/orphan runs
+            // alike: a disk clear of an intent-only orphan
+            // merges in beside an unchanged (or absent) spawn,
+            // and the confirming save must retire its broker
+            // and log receiver like a merged-away spawn. A run
+            // cleared locally before the merge is not recorded
+            // here and its own funnel already retired it; a run
+            // still standing after the merge keeps both (see
+            // `worker_log::reconcile`). A shadow merge retires
+            // nothing live.
+            let parked_before = (self.lock_file.is_some()
+                && !self.shadow
+                && (entry.spawn_record.is_some() || entry.has_dispatch_intent()))
+            .then(|| crate::worker_log::parked(std::slice::from_ref(entry)));
             let disk_assignment = disk_entry.lock.as_ref().map(ItemLock::assignment);
             let competing =
                 daemon_took && entry.lock.as_ref().map(ItemLock::assignment) != disk_assignment;
@@ -6211,9 +7016,8 @@ impl Queue {
             )? {
                 merged = true;
                 entries_changed = true;
-                if let Some(old) = parked.filter(|old| old.spawn_record != entry.spawn_record) {
-                    self.merged_away_spawns
-                        .extend(crate::worker_log::parked(std::slice::from_ref(old)));
+                if let Some(parked) = parked_before {
+                    self.merged_away_runs.extend(parked);
                 }
                 // A takeover ends local ownership even if the write later fails.
                 let yielded =
@@ -6280,7 +7084,7 @@ impl Queue {
                         // preview or rolled-back merge stops
                         // nothing.
                         if self.lock_file.is_some() && !self.shadow {
-                            self.merged_away_spawns
+                            self.merged_away_runs
                                 .extend(crate::worker_log::parked(std::slice::from_ref(entry)));
                         }
                         entry.spawn_record = None;
@@ -7596,10 +8400,11 @@ impl Queue {
         package: &str,
         instance: &str,
         worker: &str,
+        continuing: Option<&str>,
         now: u64,
         dry_run: &DryRun,
     ) -> Result<bool, QueueError> {
-        let (stale, finished, intent) = match self
+        let (stale, finished, intent, dispatch_run, spawn) = match self
             .entries
             .iter()
             .find(|e| e.matches_identity(package, instance))
@@ -7617,8 +8422,23 @@ impl Queue {
                     true,
                     entry.muse_spawn_finished(),
                     entry.action_intent.clone(),
+                    // Crash-residue orphan runs other than the
+                    // continuing claim's own run and the spawn
+                    // record's run: a takeover would start work
+                    // beside a possible orphan. The matching run
+                    // is that worker itself, preserved live and
+                    // unclaimed, claiming its own intent.
+                    entry
+                        .orphan_intents_except(continuing)
+                        .into_iter()
+                        .next()
+                        .map(|intent| intent.run_id),
+                    entry
+                        .spawn_record
+                        .as_ref()
+                        .map(|spawn| (spawn.run_id.clone(), entry.spawn_container_bearing())),
                 ),
-                _ => (false, false, None),
+                _ => (false, false, None, None, None),
             },
             None => return Err(Self::no_entry_error(package, instance)),
         };
@@ -7635,53 +8455,94 @@ impl Queue {
                 "cannot take over {package}: unreconciled action intent ({intent}); reclaim will escalate it"
             )));
         }
-        if let Some(path) = self.spawn_handover_path_for(package, instance) {
+        if let Some(run_id) = dispatch_run {
+            return Err(QueueError(format!(
+                "cannot take over {package}: unreconciled dispatch intent (run {run_id}); the dispatch guard resolves it on the next dispatch"
+            )));
+        }
+        // A distinct container-bearing spawn is never cleared
+        // by a takeover: the queue owns no container kill, so
+        // clearing its record would leave a still-running
+        // container unrecorded beside the claimant. Refuse
+        // and keep the spawn for reclaim (whose kill pass
+        // stops it) or the dispatch guard. The spawn run's
+        // own claim is that worker continuing and proceeds;
+        // a distinct handover spawn resolves by the revoke
+        // below, like reclaim.
+        if let Some((spawn_run, container_bearing)) = &spawn
+            && continuing != Some(spawn_run.as_str())
+            && *container_bearing
+        {
+            return Err(QueueError(format!(
+                "cannot take over {package}: unreconciled spawn (run {spawn_run}) may still be running; run reclaim or dispatch first so its container is stopped before the record clears"
+            )));
+        }
+        // The continuing run's own handover is never inspected
+        // for revoke: it is the claimant's live request.
+        let continuing_own = continuing
+            .is_some_and(|run| self.spawn_run_id_for(package, instance).as_deref() == Some(run));
+        if !continuing_own {
             let run_id = self.spawn_run_id_for(package, instance).unwrap_or_default();
-            if dry_run.enabled() {
-                // Preview the revoke outcome: the inspect cannot
-                // distinguish a plain revoke from a sidecar or
-                // unusable completion, or a removed requested
-                // file, so it would pass a run collect owns and
-                // park one live takes over at once. Where the
-                // live revoke would mutate — a refusal, or a
-                // plain revoke past the attestation window
-                // live re-revokes before clearing — the plan
-                // records the would-revoke; the shadow
-                // reconcile records its own for a plain revoke
-                // it parks or clears.
-                match crate::handover::preview_revoke_outcome(std::path::Path::new(&path), &run_id)
-                {
-                    Ok(crate::handover::RevokeOutcome::Revoked) if !self.shadow => {
-                        let elapsed =
-                            self.revoked_at_for(package, instance)
+            let paths = self.orphan_handover_paths_for(package, instance, &run_id, None);
+            // A distinct handover spawn with no derivable or
+            // recorded path cannot be revoked here: clearing
+            // it would drop the only record of a possible
+            // live request.
+            if spawn.is_some() && paths.is_empty() {
+                return Err(QueueError(format!(
+                    "cannot take over {package}: spawn (run {run_id}) handover path cannot be derived; run reclaim first"
+                )));
+            }
+            for path in &paths {
+                if dry_run.enabled() {
+                    // Preview the revoke outcome per path: the
+                    // inspect cannot distinguish a plain revoke
+                    // from a sidecar or unusable completion, or
+                    // a removed requested file, so it would pass
+                    // a run collect owns and park one live takes
+                    // over at once. Where the live revoke would
+                    // mutate — a refusal, or a plain revoke past
+                    // the attestation window live re-revokes
+                    // before clearing — the plan records the
+                    // would-revoke; the shadow reconcile records
+                    // its own for a plain revoke it parks or
+                    // clears.
+                    match crate::handover::preview_revoke_outcome(
+                        std::path::Path::new(path),
+                        &run_id,
+                    ) {
+                        Ok(crate::handover::RevokeOutcome::Revoked) if !self.shadow => {
+                            let elapsed = self
+                                .revoked_at_for(package, instance, &run_id)
                                 .is_some_and(|revoked_at| {
                                     now.saturating_sub(revoked_at)
                                         > crate::handover::ATTESTATION_WINDOW_SECS
                                 });
-                        dry_run.allow(&format!("revoke handover file {path}"));
-                        if !elapsed {
-                            return Err(QueueError(format!(
-                                "cannot take over {package}: its handover would be revoked and awaits watcher attestation for the attestation window; run reclaim first"
-                            )));
+                            dry_run.allow(&format!("revoke handover file {path}"));
+                            if !elapsed {
+                                return Err(QueueError(format!(
+                                    "cannot take over {package}: its handover would be revoked and awaits watcher attestation for the attestation window; run reclaim first"
+                                )));
+                            }
+                        }
+                        Ok(
+                            outcome @ (crate::handover::RevokeOutcome::RevokedWithCompletion
+                            | crate::handover::RevokeOutcome::RevokedWithUnusableCompletion),
+                        ) => {
+                            dry_run.allow(&format!("revoke handover file {path}"));
+                            Self::handover_takeover_refusal(package, path, Ok(Some(outcome)))?;
+                        }
+                        outcome => {
+                            Self::handover_takeover_refusal(package, path, outcome.map(Some))?;
                         }
                     }
-                    Ok(
-                        outcome @ (crate::handover::RevokeOutcome::RevokedWithCompletion
-                        | crate::handover::RevokeOutcome::RevokedWithUnusableCompletion),
-                    ) => {
-                        dry_run.allow(&format!("revoke handover file {path}"));
-                        Self::handover_takeover_refusal(package, &path, Ok(Some(outcome)))?;
-                    }
-                    outcome => {
-                        Self::handover_takeover_refusal(package, &path, outcome.map(Some))?;
-                    }
+                } else {
+                    let outcome = crate::handover::inspect_handover_for_revoke(
+                        std::path::Path::new(path),
+                        &run_id,
+                    );
+                    Self::handover_takeover_refusal(package, path, outcome)?;
                 }
-            } else {
-                let outcome = crate::handover::inspect_handover_for_revoke(
-                    std::path::Path::new(&path),
-                    &run_id,
-                );
-                Self::handover_takeover_refusal(package, &path, outcome)?;
             }
         }
         Ok(true)
@@ -7728,7 +8589,7 @@ impl Queue {
         now: u64,
         dry_run: &DryRun,
     ) -> Result<(), QueueError> {
-        if !self.stale_takeover_eligible(package, instance, worker, now, dry_run)? {
+        if !self.stale_takeover_eligible(package, instance, worker, continuing, now, dry_run)? {
             return Ok(());
         }
         if !self.state_allowed(dry_run, &format!("reconcile stale lock for {package}")) {
@@ -7736,42 +8597,63 @@ impl Queue {
         }
         if dry_run.enabled() {
             // Shadow preview: the live handover is never revoked.
-            // Preview the revoke outcome read-only; a finished
-            // run refuses like live, a sidecar or unusable
-            // completion refuses for reclaim, a removed or gone
-            // file proceeds at once, and a plain revocable one
-            // parks for attestation in the shadow, clearing
-            // only past the elapsed shadow window.
-            if let Some(path) = self.spawn_handover_path_for(package, instance) {
+            // Preview every path's revoke outcome read-only; a
+            // finished run refuses like live, a sidecar or
+            // unusable completion refuses for reclaim, a removed
+            // or gone file proceeds at once, and a plain
+            // revocable one parks for attestation in the shadow,
+            // clearing only past the elapsed shadow window. The
+            // continuing run's own handover is never previewed:
+            // it is the claimant's live request, and only the
+            // stale lock drops below.
+            let continuing_own = continuing.is_some_and(|run| {
+                self.spawn_run_id_for(package, instance).as_deref() == Some(run)
+            });
+            if !continuing_own {
                 let run_id = self.spawn_run_id_for(package, instance).unwrap_or_default();
-                let outcome =
-                    crate::handover::preview_revoke_outcome(std::path::Path::new(&path), &run_id);
-                match outcome {
-                    Ok(crate::handover::RevokeOutcome::Revoked) => {
-                        dry_run.allow(&format!("revoke handover file {path}"));
-                        if self.park_revoked_for_attestation(package, instance, now, dry_run)? {
-                            return Err(QueueError(format!(
-                                "cannot take over {package}: its handover would be revoked and awaits watcher attestation for the attestation window; run reclaim first"
-                            )));
+                let paths = self.orphan_handover_paths_for(package, instance, &run_id, None);
+                let mut revoked = false;
+                for path in &paths {
+                    let outcome = crate::handover::preview_revoke_outcome(
+                        std::path::Path::new(path),
+                        &run_id,
+                    );
+                    match outcome {
+                        Ok(crate::handover::RevokeOutcome::Revoked) => {
+                            dry_run.allow(&format!("revoke handover file {path}"));
+                            revoked = true;
+                        }
+                        Ok(
+                            outcome @ (crate::handover::RevokeOutcome::RevokedWithCompletion
+                            | crate::handover::RevokeOutcome::RevokedWithUnusableCompletion),
+                        ) => {
+                            // The eligibility preview refuses
+                            // these before the gate; a sidecar
+                            // landing between the two probes
+                            // refuses here, recording the
+                            // would-revoke live performs before
+                            // refusing.
+                            dry_run.allow(&format!("revoke handover file {path}"));
+                            Self::handover_takeover_refusal(package, path, Ok(Some(outcome)))?;
+                        }
+                        other => {
+                            Self::handover_takeover_refusal(package, path, other.map(Some))?
                         }
                     }
-                    Ok(
-                        outcome @ (crate::handover::RevokeOutcome::RevokedWithCompletion
-                        | crate::handover::RevokeOutcome::RevokedWithUnusableCompletion),
-                    ) => {
-                        // The eligibility preview refuses these
-                        // before the gate; a sidecar landing
-                        // between the two probes refuses here,
-                        // recording the would-revoke live
-                        // performs before refusing.
-                        dry_run.allow(&format!("revoke handover file {path}"));
-                        Self::handover_takeover_refusal(package, &path, Ok(Some(outcome)))?;
-                    }
-                    other => Self::handover_takeover_refusal(package, &path, other.map(Some))?,
+                }
+                if revoked
+                    && self
+                        .park_revoked_for_attestation(package, instance, &run_id, now, dry_run)?
+                {
+                    return Err(QueueError(format!(
+                        "cannot take over {package}: its handover would be revoked and awaits watcher attestation for the attestation window; run reclaim first"
+                    )));
                 }
             }
             self.cancel_run_except(package, instance, continuing);
-            self.clear_spawn_for(package, instance, dry_run)?;
+            if !continuing_own {
+                self.clear_spawn_for(package, instance, dry_run)?;
+            }
             let entry = self
                 .entries
                 .iter_mut()
@@ -7781,7 +8663,24 @@ impl Queue {
             entry.updated_at = now_iso();
             return Ok(());
         }
-        if let Some(path) = self.spawn_handover_path_for(package, instance) {
+        // The continuing run claims its own spawn/intent: drop
+        // only the stale lock, never revoke its handover or
+        // clear its record.
+        if continuing
+            .is_some_and(|run| self.spawn_run_id_for(package, instance).as_deref() == Some(run))
+        {
+            let entry = self
+                .entries
+                .iter_mut()
+                .find(|e| e.matches_identity(package, instance))
+                .ok_or_else(|| Self::no_entry_error(package, instance))?;
+            entry.lock = None;
+            entry.updated_at = now_iso();
+            return Ok(());
+        }
+        let run_id = self.spawn_run_id_for(package, instance).unwrap_or_default();
+        let paths = self.orphan_handover_paths_for(package, instance, &run_id, None);
+        if !paths.is_empty() {
             // CLI claims bypass the cycle lock. Serialize removal through the guarded save.
             if self.lock_file.is_none() && self.takeover_guard.is_none() {
                 let guard = crate::atomic::guard_lock(Path::new(&self.path)).map_err(QueueError)?;
@@ -7793,28 +8692,51 @@ impl Queue {
                 }
                 self.takeover_guard = Some(guard);
             }
+            // Revoke every path the run may hold its request
+            // at (recorded and derived), like reclaim and the
+            // dispatcher authority: a live file at either
+            // location must not survive the spawn clearing.
+            // Every path is attempted; the first refusal
+            // stands after the loop.
             let reason = "reclaimed for takeover by a new claim";
-            let run_id = self.spawn_run_id_for(package, instance).unwrap_or_default();
-            let outcome =
-                crate::handover::revoke_handover_file(std::path::Path::new(&path), &run_id, reason);
-            match outcome {
-                Ok(crate::handover::RevokeOutcome::Revoked) => {
-                    // A revoked handover with no sidecar at the
-                    // probe is the same race reclaim guards: a
-                    // completion landing just after the probe
-                    // must still reach collect, so the takeover
-                    // waits out the attestation window like the
-                    // reclaim does instead of clearing the spawn
-                    // in the same cycle as the revoke. Past the
-                    // window the run never finished and the
-                    // takeover proceeds.
-                    if self.park_revoked_for_attestation(package, instance, now, dry_run)? {
-                        return Err(QueueError(format!(
-                            "cannot take over {package}: its handover was revoked and awaits watcher attestation for the attestation window; run reclaim first"
-                        )));
+            let mut refusal: Option<QueueError> = None;
+            let mut revoked = false;
+            for path in &paths {
+                let outcome = crate::handover::revoke_handover_file(
+                    std::path::Path::new(path),
+                    &run_id,
+                    reason,
+                );
+                match outcome {
+                    Ok(crate::handover::RevokeOutcome::Revoked) => revoked = true,
+                    other => {
+                        if let Err(e) =
+                            Self::handover_takeover_refusal(package, path, other.map(Some))
+                            && refusal.is_none()
+                        {
+                            refusal = Some(e);
+                        }
                     }
                 }
-                other => Self::handover_takeover_refusal(package, &path, other.map(Some))?,
+            }
+            if let Some(e) = refusal {
+                return Err(e);
+            }
+            if revoked
+                && self.park_revoked_for_attestation(package, instance, &run_id, now, dry_run)?
+            {
+                // A revoked handover with no sidecar at the
+                // probe is the same race reclaim guards: a
+                // completion landing just after the probe
+                // must still reach collect, so the takeover
+                // waits out the attestation window like the
+                // reclaim does instead of clearing the spawn
+                // in the same cycle as the revoke. Past the
+                // window the run never finished and the
+                // takeover proceeds.
+                return Err(QueueError(format!(
+                    "cannot take over {package}: its handover was revoked and awaits watcher attestation for the attestation window; run reclaim first"
+                )));
             }
         }
         // The spawn record clears with the lock, like the reclaim
@@ -7845,6 +8767,7 @@ impl Queue {
         package: &str,
         instance: &str,
         executor: &str,
+        run: Option<&str>,
         now: u64,
         dry_run: &DryRun,
     ) -> Result<(), QueueError> {
@@ -7864,7 +8787,36 @@ impl Queue {
                 "cannot start work on {package}: a filing is pending; file it or clear it via collect/reclaim first"
             )));
         }
-        self.stale_takeover_eligible(package, instance, executor, now, dry_run)?;
+        // Crash-residue orphan runs other than the claimant's
+        // own run, lock or no lock: starting work here spawns
+        // beside a possible orphan. The dispatch guard stops
+        // it first; a claim naming the intent run is that
+        // worker continuing and proceeds.
+        if let Some(intent) = entry.orphan_intents_except(run).into_iter().next() {
+            return Err(QueueError(format!(
+                "cannot start work on {package}: unreconciled dispatch intent (run {}); the dispatch guard resolves it on the next dispatch",
+                intent.run_id
+            )));
+        }
+        // A container-bearing spawn other than the claimant's
+        // own run, lock or no lock — symmetric with the intent
+        // guard above and the stale-takeover refusal: an
+        // unnamed claim/transition/event (or a claim naming a
+        // matching intent beside its spawn) cannot prove it is
+        // that spawn's worker, and starting work would spawn a
+        // second worker beside the possibly-live container.
+        // The spawn run's own claim proceeds; a distinct
+        // handover spawn resolves by the takeover revoke.
+        if let Some(spawn) = &entry.spawn_record
+            && run != Some(spawn.run_id.as_str())
+            && entry.spawn_container_bearing()
+        {
+            return Err(QueueError(format!(
+                "cannot start work on {package}: unreconciled spawn (run {}) may still be running; run reclaim or dispatch first so its container is stopped before starting work beside it",
+                spawn.run_id
+            )));
+        }
+        self.stale_takeover_eligible(package, instance, executor, run, now, dry_run)?;
         if let Some(lock) = &entry.lock
             && lock.locked_by != executor
             && !lock.reclaimable(now)
@@ -7915,7 +8867,7 @@ impl Queue {
         now: u64,
         dry_run: &DryRun,
     ) -> Result<Option<&mut QueueEntry>, QueueError> {
-        self.working_transition_eligible(package, instance, executor, now, dry_run)?;
+        self.working_transition_eligible(package, instance, executor, run, now, dry_run)?;
         if !self.state_allowed(dry_run, &format!("start work on {package} for {executor}")) {
             return Ok(None);
         }
@@ -8336,10 +9288,16 @@ impl Queue {
                         handoff.decision_revision = new_decision_revision();
                     }
                     existing.lock = None;
-                    // The intent stands: escalation never erases
-                    // unresolved filing evidence, or a newer
-                    // refresh would overwrite this escalation
-                    // with the intent already gone.
+                    // The action intent stands: escalation
+                    // never erases unresolved filing evidence,
+                    // or a newer refresh would overwrite this
+                    // escalation with the intent already gone.
+                    // Dispatch intent-only residue stands too,
+                    // like `escalate_with_handoff_for`: this
+                    // gate stopped no orphan, and clearing the
+                    // only record would let the next refresh
+                    // dispatch beside it.
+                    existing.clear_dispatch_intent_duplicate_of_spawn();
                     existing.updated_at = now_iso();
                     // Notify and journal, mirroring
                     // `escalate_with_handoff_for`: one notification
@@ -8444,9 +9402,54 @@ impl Queue {
             // spawn kept, never clear it and move on — the
             // queue owns no container kill, so clearing would
             // orphan a live agent with no record.
-            if let Some(spawn) = self.entries[at].spawn_record.clone() {
+            if let Some(intent) = self.entries[at]
+                .distinct_orphan_intents()
+                .into_iter()
+                .next()
+            {
+                // A dispatch intent naming a run other than the
+                // spawn record's is crash residue: a worker may
+                // be running uncollected under that run id.
+                // Refreshing would erase the only record of it
+                // and dispatch a second worker beside the
+                // orphan — park for triage like a retained spawn
+                // with no handover to revoke. (A matching intent
+                // retires with its spawn below.)
                 let package = self.entries[at].package.clone();
                 let instance = self.entries[at].instance.clone();
+                let reason = format!(
+                    "superseded by a newer upstream version, but a dispatch intent (run {}) stands unresolved and its worker may still be running; unpark it so the dispatch guard can stop the orphan before the refresh can retire it",
+                    intent.run_id,
+                );
+                self.park_refresh_for_triage(&package, &instance, &reason, dry_run);
+                return Ok(None);
+            }
+            if let Some(spawn) = self.entries[at].union_spawn_record() {
+                let package = self.entries[at].package.clone();
+                let instance = self.entries[at].instance.clone();
+                if spawn.container_bearing() {
+                    // Container-bearing keys the retire, not
+                    // handover presence: a spawn carrying both
+                    // a handover path and container identity
+                    // (its own, or its matching intent's)
+                    // retires by revoke alone would drop the
+                    // record with its container never stopped.
+                    // Park like claim/takeover/transition refuse
+                    // it — the queue owns no container kill, so
+                    // reclaim or the dispatch guard stops it
+                    // before the refresh can retire it.
+                    let container = spawn
+                        .container()
+                        .map(|container| format!(", container {container}"))
+                        .unwrap_or_default();
+                    let reason = format!(
+                        "superseded by a newer upstream version, but the old {} spawn (run {}{container}) is container-bearing and may still be running; cancel or unpark it for reclaim before the refresh can retire it",
+                        spawn.backend.as_str(),
+                        spawn.run_id,
+                    );
+                    self.park_refresh_for_triage(&package, &instance, &reason, dry_run);
+                    return Ok(None);
+                }
                 match &spawn.handover_path {
                     None => {
                         let container = spawn
@@ -8462,175 +9465,215 @@ impl Queue {
                         return Ok(None);
                     }
                     Some(path) if dry_run.enabled() => {
-                        // Shadow preview: compute the revoke
-                        // outcome read-only, never revoke the
-                        // retained live handover. Revoked parks
-                        // for the shadow attestation window,
-                        // unusable escalates for triage, and
+                        // Shadow preview: compute every path's
+                        // revoke outcome read-only, never revoke
+                        // the retained live handover. Revoked
+                        // parks for the shadow attestation
+                        // window, unusable or permanently
+                        // unreadable escalates for triage, and
                         // removed/gone/terminal clears the spawn
                         // in the shadow and refreshes, mirroring
-                        // the live arm.
-                        match crate::handover::preview_revoke_outcome(
-                            std::path::Path::new(path),
+                        // the live arm's worst disposition.
+                        let paths = self.orphan_handover_paths_for(
+                            &package,
+                            &instance,
                             &spawn.run_id,
-                        ) {
-                            Ok(
-                                crate::handover::RevokeOutcome::Revoked
-                                | crate::handover::RevokeOutcome::RevokedWithCompletion,
-                            ) => {
-                                dry_run.allow(&format!("revoke handover file {path}"));
-                                match self.park_revoked_for_attestation(
-                                    &package,
-                                    &instance,
-                                    now_unix(),
-                                    dry_run,
-                                ) {
-                                    Ok(true) => return Ok(None),
-                                    Ok(false) => {}
-                                    Err(e) => {
-                                        eprintln!(
-                                            "refresh: {}: attestation park failed ({e}); parking the refresh",
-                                            entry.package
-                                        );
-                                        return Ok(None);
-                                    }
+                            Some(path),
+                        );
+                        let mut triage: Option<String> = None;
+                        let mut transient: Option<String> = None;
+                        let mut revoked = false;
+                        for path in &paths {
+                            match crate::handover::preview_revoke_outcome(
+                                std::path::Path::new(path),
+                                &spawn.run_id,
+                            ) {
+                                Ok(
+                                    crate::handover::RevokeOutcome::Revoked
+                                    | crate::handover::RevokeOutcome::RevokedWithCompletion,
+                                ) => {
+                                    dry_run.allow(&format!("revoke handover file {path}"));
+                                    revoked = true;
+                                }
+                                Ok(
+                                    crate::handover::RevokeOutcome::Gone
+                                    | crate::handover::RevokeOutcome::Completed
+                                    | crate::handover::RevokeOutcome::Failed
+                                    | crate::handover::RevokeOutcome::Removed,
+                                ) => {}
+                                Ok(
+                                    crate::handover::RevokeOutcome::RevokedWithUnusableCompletion,
+                                ) => {
+                                    dry_run.allow(&format!("revoke handover file {path}"));
+                                    triage.get_or_insert_with(|| {
+                                        format!(
+                                            "handover file {path} would revoke with an unusable completion sidecar; escalating for triage, the newer-version refresh is parked until triage clears it"
+                                        )
+                                    });
+                                }
+                                Err(e) if e.is_permanent() => {
+                                    triage.get_or_insert_with(|| {
+                                        format!(
+                                            "handover file {path} permanently unreadable: {}; escalating for triage, the newer-version refresh is parked until triage clears it",
+                                            e.message()
+                                        )
+                                    });
+                                }
+                                Err(e) => {
+                                    transient.get_or_insert_with(|| {
+                                        format!(
+                                            "refresh: cannot inspect handover file {path}: {}; parking the refresh",
+                                            e.message()
+                                        )
+                                    });
                                 }
                             }
-                            Ok(
-                                crate::handover::RevokeOutcome::Gone
-                                | crate::handover::RevokeOutcome::Completed
-                                | crate::handover::RevokeOutcome::Failed
-                                | crate::handover::RevokeOutcome::Removed,
-                            ) => {}
-                            Ok(crate::handover::RevokeOutcome::RevokedWithUnusableCompletion) => {
-                                dry_run.allow(&format!("revoke handover file {path}"));
-                                let reason = format!(
-                                    "handover file {path} would revoke with an unusable completion sidecar; escalating for triage, the newer-version refresh is parked until triage clears it"
-                                );
-                                self.park_refresh_for_triage(&package, &instance, &reason, dry_run);
-                                return Ok(None);
-                            }
-                            Err(e) if e.is_permanent() => {
-                                let reason = format!(
-                                    "handover file {path} permanently unreadable: {}; escalating for triage, the newer-version refresh is parked until triage clears it",
-                                    e.message()
-                                );
-                                self.park_refresh_for_triage(&package, &instance, &reason, dry_run);
-                                return Ok(None);
-                            }
-                            Err(e) => {
-                                eprintln!(
-                                    "refresh: cannot inspect handover file {path}: {}; parking the refresh",
-                                    e.message()
-                                );
-                                return Ok(None);
+                        }
+                        if let Some(reason) = triage {
+                            self.park_refresh_for_triage(&package, &instance, &reason, dry_run);
+                            return Ok(None);
+                        }
+                        if let Some(message) = transient {
+                            eprintln!("{message}");
+                            return Ok(None);
+                        }
+                        if revoked {
+                            match self.park_revoked_for_attestation(
+                                &package,
+                                &instance,
+                                &spawn.run_id,
+                                now_unix(),
+                                dry_run,
+                            ) {
+                                Ok(true) => return Ok(None),
+                                Ok(false) => {}
+                                Err(e) => {
+                                    eprintln!(
+                                        "refresh: {}: attestation park failed ({e}); parking the refresh",
+                                        entry.package
+                                    );
+                                    return Ok(None);
+                                }
                             }
                         }
                     }
                     Some(path) => {
+                        // Revoke every path the run may hold its
+                        // request at (recorded and derived),
+                        // like reclaim: a live file at either
+                        // location must not survive the retire.
+                        // Every path is attempted; the worst
+                        // disposition stands — triage (permanent
+                        // or unusable) over a transient park
+                        // over the attestation window.
                         let reason = "superseded by a newer upstream version";
-                        match crate::handover::revoke_handover_file(
-                            std::path::Path::new(path),
+                        let paths = self.orphan_handover_paths_for(
+                            &package,
+                            &instance,
                             &spawn.run_id,
-                            reason,
-                        ) {
-                            Ok(
-                                crate::handover::RevokeOutcome::Revoked
-                                | crate::handover::RevokeOutcome::RevokedWithCompletion,
-                            ) => {
-                                // Live revoke: park diagnostic to stderr.
-                                match self.park_revoked_for_attestation(
-                                    &package,
-                                    &instance,
-                                    now_unix(),
-                                    dry_run,
-                                ) {
-                                    Ok(true) => {
-                                        eprintln!(
-                                            "refresh: {}: old spawn revoked, awaiting watcher attestation before the newer version refreshes; parking the refresh",
-                                            entry.package
-                                        );
-                                        return Ok(None);
-                                    }
-                                    Ok(false) => {}
-                                    Err(e) => {
-                                        eprintln!(
-                                            "refresh: {}: old spawn revoked, but the attestation park failed ({e}); parking the refresh",
-                                            entry.package
-                                        );
-                                        return Ok(None);
-                                    }
+                            Some(path),
+                        );
+                        let mut triage: Option<String> = None;
+                        let mut transient: Option<String> = None;
+                        let mut revoked = false;
+                        for path in &paths {
+                            match crate::handover::revoke_handover_file(
+                                std::path::Path::new(path),
+                                &spawn.run_id,
+                                reason,
+                            ) {
+                                Ok(
+                                    crate::handover::RevokeOutcome::Revoked
+                                    | crate::handover::RevokeOutcome::RevokedWithCompletion,
+                                ) => revoked = true,
+                                Ok(
+                                    crate::handover::RevokeOutcome::RevokedWithUnusableCompletion,
+                                ) => {
+                                    // No completion can ever attest
+                                    // from the anomaly at the
+                                    // completion path: escalate with
+                                    // the spawn and evidence kept,
+                                    // like reclaim. The triage park
+                                    // clears the attestation anchor,
+                                    // so triage time never consumes
+                                    // the window.
+                                    triage.get_or_insert_with(|| {
+                                        format!(
+                                            "handover file {path} revoked with an unusable completion sidecar (not a regular file); escalating for triage, the newer-version refresh is parked until triage clears it"
+                                        )
+                                    });
+                                }
+                                Ok(
+                                    crate::handover::RevokeOutcome::Removed
+                                    | crate::handover::RevokeOutcome::Gone
+                                    | crate::handover::RevokeOutcome::Completed
+                                    | crate::handover::RevokeOutcome::Failed,
+                                ) => {
+                                    // Removed/gone: no worker was
+                                    // ever claimed. Completed/failed:
+                                    // the watcher attested the stop.
+                                    // Either way no live agent
+                                    // survives the clear below.
+                                }
+                                Err(e) if e.is_permanent() => {
+                                    // Permanently unreadable: the
+                                    // file will fail the same way
+                                    // every cycle, so escalate with
+                                    // the spawn and file kept for
+                                    // triage, like reclaim.
+                                    triage.get_or_insert_with(|| {
+                                        format!(
+                                            "handover file {path} permanently unreadable: {}; escalating for triage, the newer-version refresh is parked until triage clears it",
+                                            e.message()
+                                        )
+                                    });
+                                }
+                                Err(e) => {
+                                    transient.get_or_insert_with(|| {
+                                        format!(
+                                            "refresh: cannot revoke handover file {path}: {}; parking the refresh",
+                                            e.message()
+                                        )
+                                    });
                                 }
                             }
-                            Ok(crate::handover::RevokeOutcome::RevokedWithUnusableCompletion) => {
-                                // No completion can ever attest
-                                // from the anomaly at the
-                                // completion path: escalate with
-                                // the spawn and evidence kept,
-                                // like reclaim, instead of
-                                // clearing as if the run never
-                                // finished. Triage removing the
-                                // anomaly lets the next refresh
-                                // revoke cleanly. The triage
-                                // park anchors no attestation
-                                // clock and clears any earlier
-                                // anchor: `revoked_at` is set by
-                                // the first clean revoke after
-                                // triage (the park above), so
-                                // triage time never consumes the
-                                // window and a completion
-                                // landing after the anomaly is
-                                // removed still gets the full
-                                // window to attest. Without the
-                                // clear, an anchor from a clean
-                                // revoke before the completion
-                                // turned unusable would expire
-                                // during triage and the first
-                                // clean revoke after it would
-                                // fall through with no park.
-                                // `park_refresh_for_triage`
-                                // clears the anchor.
-                                let reason = format!(
-                                    "handover file {path} revoked with an unusable completion sidecar (not a regular file); escalating for triage, the newer-version refresh is parked until triage clears it"
-                                );
-                                self.park_refresh_for_triage(&package, &instance, &reason, dry_run);
-                                return Ok(None);
-                            }
-                            Ok(
-                                crate::handover::RevokeOutcome::Removed
-                                | crate::handover::RevokeOutcome::Gone
-                                | crate::handover::RevokeOutcome::Completed
-                                | crate::handover::RevokeOutcome::Failed,
-                            ) => {
-                                // Removed/gone: no worker was
-                                // ever claimed. Completed/failed:
-                                // the watcher attested the stop.
-                                // Either way no live agent
-                                // survives the clear below.
-                            }
-                            Err(e) if e.is_permanent() => {
-                                // Permanently unreadable: the
-                                // file will fail the same way
-                                // every cycle, so escalate with
-                                // the spawn and file kept for
-                                // triage, like reclaim, instead
-                                // of dropping both silently.
-                                // Triage fixing or removing the
-                                // file lets the next refresh
-                                // retire the spawn.
-                                let reason = format!(
-                                    "handover file {path} permanently unreadable: {}; escalating for triage, the newer-version refresh is parked until triage clears it",
-                                    e.message()
-                                );
-                                self.park_refresh_for_triage(&package, &instance, &reason, dry_run);
-                                return Ok(None);
-                            }
-                            Err(e) => {
-                                eprintln!(
-                                    "refresh: cannot revoke handover file {path}: {}; parking the refresh",
-                                    e.message()
-                                );
-                                return Ok(None);
+                        }
+                        if let Some(reason) = triage {
+                            self.park_refresh_for_triage(&package, &instance, &reason, dry_run);
+                            return Ok(None);
+                        }
+                        if let Some(message) = transient {
+                            eprintln!("{message}");
+                            return Ok(None);
+                        }
+                        if revoked {
+                            // This branch is live-only: the
+                            // dry-run allow above returns before
+                            // the spawn retirement, so the park
+                            // diagnostic goes to stderr like the
+                            // other park branches.
+                            match self.park_revoked_for_attestation(
+                                &package,
+                                &instance,
+                                &spawn.run_id,
+                                now_unix(),
+                                dry_run,
+                            ) {
+                                Ok(true) => {
+                                    eprintln!(
+                                        "refresh: {}: old spawn revoked, awaiting watcher attestation before the newer version refreshes; parking the refresh",
+                                        entry.package
+                                    );
+                                    return Ok(None);
+                                }
+                                Ok(false) => {}
+                                Err(e) => {
+                                    eprintln!(
+                                        "refresh: {}: old spawn revoked, but the attestation park failed ({e}); parking the refresh",
+                                        entry.package
+                                    );
+                                    return Ok(None);
+                                }
                             }
                         }
                     }
@@ -8689,6 +9732,15 @@ impl Queue {
             existing.filed_at = None;
             existing.pending_filing = None;
             existing.blocked_ocr = None;
+            // The action intent stands across the refresh:
+            // unresolved filing evidence is durable until
+            // reconciled, whatever version refreshes over it.
+            // The parks above refused every distinct orphan
+            // run and every container-bearing spawn pair, and
+            // a matching handover-only intent retired with its
+            // spawn through the union revoke set: no unresolved
+            // run reaches this clear.
+            existing.clear_all_dispatch_intents();
             existing.testing = false;
             existing.cves = entry.cves.clone();
             existing.escalation_reason = None;
@@ -9462,6 +10514,11 @@ impl Queue {
         // clears with the lock — a later run never escalates over
         // a landed filing.
         entry.action_intent = None;
+        // A landed filing does not prove an intent-only orphan
+        // stopped: keep its only record, like
+        // `escalate_with_handoff_for`, so a later refresh parks
+        // instead of dispatching beside it.
+        entry.clear_dispatch_intent_duplicate_of_spawn();
         entry.pending_filing = None;
         entry.testing = false;
         // The SR landed, so the old decline no longer applies:
@@ -9913,6 +10970,12 @@ impl Queue {
         if !self.state_allowed(dry_run, &format!("record spawn for {package}")) {
             return Ok(());
         }
+        if !crate::handover::valid_run_id(&spawn.run_id) {
+            return Err(QueueError(format!(
+                "cannot record spawn for {package}: run id {:?} is not a valid path/container component",
+                spawn.run_id
+            )));
+        }
         let at = self.vacant_spawn(package, instance)?;
         let entry = &mut self.entries[at];
         if entry.cancelling() || entry.cancelled() {
@@ -9943,6 +11006,7 @@ impl Queue {
         self.outcomes
             .run(package, instance, &spawn, crate::outcomes::Run::Pending);
         entry.spawn_record = Some(spawn);
+        entry.clear_dispatch_intent_duplicate_of_spawn();
         entry.revoked_at = None;
         entry.updated_at = now_iso();
         Ok(())
@@ -10032,6 +11096,7 @@ impl Queue {
             .run(package, instance, &spawn, crate::outcomes::Run::Pending);
         let entry = &mut self.entries[at];
         entry.spawn_record = Some(spawn);
+        entry.clear_dispatch_intent_duplicate_of_spawn();
         entry.revoked_at = revoked_at;
         entry.updated_at = updated_at;
         Ok(())
@@ -10160,12 +11225,11 @@ impl Queue {
         let taken = self.take_spawn_for(package, instance, dry_run)?;
         // The routing or reclaim save must include a retry if we crash before cleanup.
         if let Some((spawn, _)) = &taken
-            && let Some(path) = spawn
-                .handover_path
-                .as_deref()
-                .filter(|_| spawn.backend == AgentBackend::Muse)
+            && spawn.backend == AgentBackend::Muse
         {
-            self.stage_target_cleanup(&spawn.run_id, path);
+            for path in spawn.handover_paths() {
+                self.stage_target_cleanup(&spawn.run_id, &path);
+            }
         }
         Ok(taken)
     }
@@ -10187,7 +11251,7 @@ impl Queue {
         if entry.cancelling() {
             return Err(QueueError("cancellation pending".into()));
         }
-        let Some(spawn) = entry.spawn_record.take() else {
+        let Some(mut spawn) = entry.spawn_record.take() else {
             return Ok(None);
         };
         // The one spawn-clearing funnel: collect routing,
@@ -10201,10 +11265,34 @@ impl Queue {
         if dry_run.live() && !self.shadow {
             crate::worker_broker::abandon(&spawn.run_id);
         }
+        // The taken spawn carries the matching intent's
+        // identity unioned in before the intent record drops:
+        // a caller restoring or inspecting the taken record
+        // sees the pair's full identity set.
+        let matching = entry
+            .dispatch_intents()
+            .into_iter()
+            .find(|intent| intent.run_id == spawn.run_id);
+        let mut intent_anchor = None;
+        if let Some(intent) = &matching {
+            spawn.union_intent_identity(intent);
+            intent_anchor = intent.revoked_at.clone();
+        }
+        entry.remove_dispatch_intent_run(&spawn.run_id);
         // The spawn is gone, so the attestation window is moot:
         // a later spawn starts its own window from its own
-        // revoke, never from this run's.
-        let revoked_at = entry.revoked_at.take();
+        // revoke, never from this run's. The taken anchor is
+        // the earliest of the entry and intent anchors, so a
+        // restore keeps the original window.
+        let revoked_at = match (entry.revoked_at.take(), intent_anchor) {
+            (Some(entry_anchor), Some(intent_anchor)) => {
+                match (entry_anchor.parse::<u64>(), intent_anchor.parse::<u64>()) {
+                    (Ok(entry_at), Ok(intent_at)) if intent_at < entry_at => Some(intent_anchor),
+                    _ => Some(entry_anchor),
+                }
+            }
+            (entry_anchor, intent_anchor) => entry_anchor.or(intent_anchor),
+        };
         entry.updated_at = now_iso();
         self.outcomes
             .run(package, instance, &spawn, crate::outcomes::Run::Unknown);
@@ -10273,12 +11361,18 @@ impl Queue {
             }
             self.pending_target_cleanups
                 .retain(|c| c.run_id != spawn.run_id);
-            let terminal = spawn.handover_path.as_deref().is_some_and(|path| {
-                crate::handover::run_worktree_cleanup_safe(
-                    std::path::Path::new(path),
-                    &spawn.run_id,
-                )
-            });
+            // Every recorded handover path (the union set the
+            // taken spawn carries) must confirm terminal: a
+            // live file at a second recorded path is the same
+            // mid-build race as at the primary.
+            let paths = spawn.handover_paths();
+            let terminal = !paths.is_empty()
+                && paths.iter().all(|path| {
+                    crate::handover::run_worktree_cleanup_safe(
+                        std::path::Path::new(path),
+                        &spawn.run_id,
+                    )
+                });
             if terminal {
                 match crate::handover::handover_data_dir(self) {
                     Ok(dir) => {
@@ -10292,7 +11386,7 @@ impl Queue {
                             // (still terminal) handover next cycle
                             // and deletes the cache then, instead
                             // of leaking it forever.
-                            if let Some(path) = &spawn.handover_path {
+                            for path in &paths {
                                 self.record_pending_target_cleanup(
                                     &spawn.run_id,
                                     path,
@@ -10313,7 +11407,7 @@ impl Queue {
                         // Without the entry the cache would leak:
                         // the spawn is already taken, so nothing
                         // else re-checks it.
-                        if let Some(path) = &spawn.handover_path {
+                        for path in &paths {
                             self.record_pending_target_cleanup(
                                 &spawn.run_id,
                                 path,
@@ -10322,12 +11416,19 @@ impl Queue {
                         }
                     }
                 }
-            } else if let Some(path) = &spawn.handover_path {
-                self.record_pending_target_cleanup(
-                    &spawn.run_id,
-                    path,
-                    "handover not yet terminal",
-                );
+            } else if !paths.is_empty() {
+                for path in paths.iter().filter(|path| {
+                    !crate::handover::run_worktree_cleanup_safe(
+                        std::path::Path::new(path),
+                        &spawn.run_id,
+                    )
+                }) {
+                    self.record_pending_target_cleanup(
+                        &spawn.run_id,
+                        path,
+                        "handover not yet terminal",
+                    );
+                }
             } else {
                 eprintln!(
                     "keeping run worktree target for run {}: no handover file to confirm terminality",
@@ -10367,9 +11468,11 @@ impl Queue {
     /// Record a deferred run-worktree cleanup: the run's cache
     /// deletion could not finish now, so the sweep retries it
     /// next cycle (see `sweep_pending_target_cleanups`). One
-    /// entry per run id — a run is recorded once, however many
-    /// clears name it. The reason names why it deferred, so the
-    /// log line states the actual cause on every path.
+    /// entry per (run, handover path) — a run recorded at
+    /// several paths defers on each, and the sweep deletes
+    /// only when every path confirms terminal. The reason
+    /// names why it deferred, so the log line states the
+    /// actual cause on every path.
     fn record_pending_target_cleanup(&mut self, run_id: &str, handover_path: &str, reason: &str) {
         if self.stage_target_cleanup(run_id, handover_path) {
             eprintln!("deferring run worktree target cleanup for run {run_id}: {reason}");
@@ -10380,7 +11483,7 @@ impl Queue {
         if self
             .pending_target_cleanups
             .iter()
-            .any(|pending| pending.run_id == run_id)
+            .any(|pending| pending.run_id == run_id && pending.handover_path == handover_path)
         {
             return false;
         }
@@ -10444,6 +11547,20 @@ impl Queue {
                 }
             })
             .collect();
+        // A run deferred on several recorded paths deletes
+        // only when every one confirms terminal: one path
+        // attesting the stop does not prove the worker at a
+        // second recorded path stopped.
+        let mut run_paths_safe: std::collections::HashMap<String, bool> =
+            std::collections::HashMap::new();
+        for cleanup in &pending {
+            let safe = crate::handover::run_worktree_cleanup_safe(
+                std::path::Path::new(&cleanup.handover_path),
+                &cleanup.run_id,
+            );
+            *run_paths_safe.entry(cleanup.run_id.clone()).or_insert(true) &= safe;
+        }
+        let mut deleted_runs: std::collections::HashSet<String> = std::collections::HashSet::new();
         for cleanup in pending {
             if provisional.contains(cleanup.run_id.as_str())
                 || self
@@ -10458,11 +11575,18 @@ impl Queue {
                 kept.push(cleanup);
                 continue;
             }
-            if crate::handover::run_worktree_cleanup_safe(
-                std::path::Path::new(&cleanup.handover_path),
-                &cleanup.run_id,
-            ) {
+            if run_paths_safe
+                .get(cleanup.run_id.as_str())
+                .copied()
+                .unwrap_or(false)
+            {
+                if deleted_runs.contains(cleanup.run_id.as_str()) {
+                    // Already deleted under this run's first
+                    // path entry; the rest clear with it.
+                    continue;
+                }
                 if crate::handover::remove_run_worktree_target(&dir, &cleanup.run_id, dry_run) {
+                    deleted_runs.insert(cleanup.run_id.clone());
                     cleaned += 1;
                 } else {
                     // A transient deletion failure keeps the
@@ -10481,45 +11605,168 @@ impl Queue {
         }
     }
 
-    /// The handover path of the live-executor spawn record for the
-    /// (package, instance) pair, if it has one — a peek, not a
-    /// clear: reclaim resolves the revoke against this path
-    /// before clearing the spawn, so a finished or unreadable
-    /// run keeps its record for the next collect.
+    /// The handover path of the entry's primary run (the spawn
+    /// record's, else the primary dispatch intent's) — a peek,
+    /// not a clear: reclaim resolves the revoke against this
+    /// path before clearing the record, so a finished or
+    /// unreadable run keeps its record for the next collect.
+    /// Per-run paths for distinct orphans go through
+    /// `orphan_handover_path_for`.
     pub fn spawn_handover_path_for(&self, package: &str, instance: &str) -> Option<String> {
-        self.find_for(package, instance)
-            .and_then(|entry| entry.spawn_record.as_ref())
-            .and_then(|spawn| spawn.handover_path.clone())
+        let entry = self.find_for(package, instance)?;
+        if let Some(spawn) = &entry.spawn_record {
+            return self.orphan_handover_path_for(package, instance, &spawn.run_id);
+        }
+        let intent = entry.dispatch_intent.as_ref()?;
+        self.orphan_handover_path_for(package, instance, &intent.run_id)
+    }
+
+    /// The handover path for exactly `run_id` on the entry:
+    /// the first of `orphan_handover_paths_for` (a recorded
+    /// path when one stands, else the derived path). A peek
+    /// for read-only checks; a revoke resolves every path
+    /// the plural helper names. `None` when no recorded path
+    /// stands and the derived path cannot be derived (invalid
+    /// run id, unresolvable data dir).
+    pub fn orphan_handover_path_for(
+        &self,
+        package: &str,
+        instance: &str,
+        run_id: &str,
+    ) -> Option<String> {
+        self.orphan_handover_paths_for(package, instance, run_id, None)
+            .into_iter()
+            .next()
+    }
+
+    /// Every handover path that may hold `run_id`'s request:
+    /// the recorded paths (spawn record, orphan record, and
+    /// `extra_recorded` — a refused spawn the entry never
+    /// recorded) plus the derived
+    /// `<data-dir>/handover/<run_id>.json`, deduplicated. The
+    /// one path set every revoke authority (dispatcher,
+    /// reclaim, takeover, refresh retire) resolves, so a
+    /// live file at either location never survives a record
+    /// clearing. Empty only when no recorded path stands and
+    /// the derived path cannot be derived — the caller
+    /// treats that as unresolved and keeps the record, never
+    /// as "no handover to revoke"; a recorded path standing
+    /// alone resolves on it even when the derived path is
+    /// underivable. A distinct run's recorded path is never
+    /// returned for this run.
+    pub fn orphan_handover_paths_for(
+        &self,
+        package: &str,
+        instance: &str,
+        run_id: &str,
+        extra_recorded: Option<&str>,
+    ) -> Vec<String> {
+        let mut paths: Vec<String> = Vec::new();
+        let mut push = |path: &str| {
+            if !paths.iter().any(|p| p == path) {
+                paths.push(path.to_string());
+            }
+        };
+        if let Some(entry) = self.find_for(package, instance) {
+            // The union recorded set for this run: spawn and
+            // matching intent, primary and extra paths alike.
+            if let Some(spawn) = &entry.spawn_record
+                && spawn.run_id == run_id
+            {
+                for path in spawn.handover_paths() {
+                    push(&path);
+                }
+            }
+            if let Some(intent) = entry
+                .dispatch_intents()
+                .into_iter()
+                .find(|intent| intent.run_id == run_id)
+            {
+                for path in intent.handover_paths() {
+                    push(&path);
+                }
+            }
+        }
+        if let Some(path) = extra_recorded {
+            push(path);
+        }
+        if let Ok(dir) = self.data_dir()
+            && let Some(path) = crate::handover::derived_handover_path(&dir, run_id)
+        {
+            push(&path.to_string_lossy());
+        }
+        paths
     }
 
     /// The run id of the entry's live-executor spawn, if one is
     /// recorded: the expected run every revoke read checks its
-    /// handover file against. `None` when no spawn is recorded.
+    /// handover file against. With no spawn, the primary
+    /// dispatch intent's run. `None` when neither stands.
     pub fn spawn_run_id_for(&self, package: &str, instance: &str) -> Option<String> {
-        self.find_for(package, instance)
-            .and_then(|entry| entry.spawn_record.as_ref())
+        let entry = self.find_for(package, instance)?;
+        entry
+            .spawn_record
+            .as_ref()
             .map(|spawn| spawn.run_id.clone())
+            .or_else(|| {
+                entry
+                    .dispatch_intent
+                    .as_ref()
+                    .map(|intent| intent.run_id.clone())
+            })
     }
 
-    /// When the entry's handover was last revoked (epoch seconds),
-    /// if the attestation window is running for it: an unparsable
-    /// value reads as no window, so the next reclaim starts a
-    /// fresh one instead of clearing a spawn on a corrupt clock.
-    fn revoked_at_for(&self, package: &str, instance: &str) -> Option<u64> {
-        self.find_for(package, instance)
-            .and_then(|entry| entry.revoked_at.as_deref())
-            .and_then(|at| at.parse::<u64>().ok())
+    /// When `run_id`'s handover was first revoked (epoch
+    /// seconds), if its attestation window is running: the
+    /// run's own anchor — an orphan intent's `revoked_at`,
+    /// else the entry anchor for the spawn run. A distinct
+    /// intent never inherits another run's anchor, expired
+    /// or not: its window starts at its own first revoke. An
+    /// unparsable value reads as no window, so the next
+    /// reclaim starts a fresh one instead of clearing a run
+    /// on a corrupt clock.
+    fn revoked_at_for(&self, package: &str, instance: &str, run_id: &str) -> Option<u64> {
+        let entry = self.find_for(package, instance)?;
+        if let Some(intent) = entry
+            .dispatch_intents()
+            .into_iter()
+            .find(|intent| intent.run_id == run_id)
+            && intent.revoked_at.is_some()
+        {
+            return intent
+                .revoked_at
+                .as_deref()
+                .and_then(|at| at.parse::<u64>().ok());
+        }
+        let spawn_run = entry.spawn_record.as_ref().map(|s| s.run_id.as_str());
+        if spawn_run == Some(run_id)
+            || (spawn_run.is_none()
+                && !entry
+                    .dispatch_intents()
+                    .iter()
+                    .any(|intent| intent.run_id == run_id))
+        {
+            return entry
+                .revoked_at
+                .as_deref()
+                .and_then(|at| at.parse::<u64>().ok());
+        }
+        None
     }
 
-    /// Record the revoke time that starts the attestation window
-    /// for the (package, instance) pair. In dry-run, records the
-    /// would-do and mutates the shadow preview, like every other
-    /// queue mutator. The cycle-end save persists it, so the window
+    /// Record the revoke time that starts `run_id`'s
+    /// attestation window: on the run's orphan intent when
+    /// one stands, and on the entry anchor when the run is
+    /// the spawn run (the collect/reclaim spawn readers key
+    /// on it). In dry-run, records the would-do and mutates
+    /// the shadow preview, like every other queue mutator.
+    /// The cycle-end save persists it, so the window
     /// survives daemon restarts.
     fn set_revoked_at_for(
         &mut self,
         package: &str,
         instance: &str,
+        run_id: &str,
         now: u64,
         dry_run: &DryRun,
     ) -> Result<(), QueueError> {
@@ -10531,7 +11778,29 @@ impl Queue {
             .iter_mut()
             .find(|e| e.matches_identity(package, instance))
             .ok_or_else(|| Self::no_entry_error(package, instance))?;
-        entry.revoked_at = Some(now.to_string());
+        let mut anchored = false;
+        if let Some(intent) = &mut entry.dispatch_intent
+            && intent.run_id == run_id
+        {
+            intent.revoked_at = Some(now.to_string());
+            anchored = true;
+        }
+        for intent in entry
+            .dispatch_orphans
+            .iter_mut()
+            .filter(|intent| intent.run_id == run_id)
+        {
+            intent.revoked_at = Some(now.to_string());
+            anchored = true;
+        }
+        if !anchored
+            || entry
+                .spawn_record
+                .as_ref()
+                .is_some_and(|spawn| spawn.run_id == run_id)
+        {
+            entry.revoked_at = Some(now.to_string());
+        }
         entry.updated_at = now_iso();
         Ok(())
     }
@@ -10552,14 +11821,15 @@ impl Queue {
         &mut self,
         package: &str,
         instance: &str,
+        run_id: &str,
         sidecar_age_secs: u64,
         now: u64,
         dry_run: &DryRun,
     ) -> Result<u64, QueueError> {
-        let since_revoke = match self.revoked_at_for(package, instance) {
+        let since_revoke = match self.revoked_at_for(package, instance, run_id) {
             Some(revoked_at) => now.saturating_sub(revoked_at),
             None => {
-                self.set_revoked_at_for(package, instance, now, dry_run)?;
+                self.set_revoked_at_for(package, instance, run_id, now, dry_run)?;
                 0
             }
         };
@@ -10603,6 +11873,12 @@ impl Queue {
                 .find(|e| e.matches_identity(package, instance))
         {
             entry.revoked_at = None;
+            if let Some(intent) = &mut entry.dispatch_intent {
+                intent.revoked_at = None;
+            }
+            for intent in &mut entry.dispatch_orphans {
+                intent.revoked_at = None;
+            }
         }
         let already = self.find_for(package, instance).is_some_and(|entry| {
             entry.status == "escalated" && entry.escalation_reason.as_deref() == Some(reason)
@@ -10646,9 +11922,14 @@ impl Queue {
             handoff.decision_revision = new_decision_revision();
         }
         entry.lock = None;
-        // The intent stands through the park: the next poll's
-        // identical newer candidate misses the equal-version
-        // park, and the retained intent parks it again.
+        // The action intent stands through the park: the next
+        // poll's identical newer candidate misses the
+        // equal-version park, and the retained intent parks it
+        // again. Dispatch intent-only residue stands too, like
+        // `escalate_with_handoff_for`: the park exists because
+        // the orphan could not be retired, so its only record
+        // must survive for reclaim/dispatch to stop it.
+        entry.clear_dispatch_intent_duplicate_of_spawn();
         entry.updated_at = now_iso();
         let event = NotifyEvent::blocked_package(entry, reason);
         let marker = event.escalation_marker();
@@ -10697,10 +11978,11 @@ impl Queue {
         &mut self,
         package: &str,
         instance: &str,
+        run_id: &str,
         now: u64,
         dry_run: &DryRun,
     ) -> Result<bool, QueueError> {
-        match self.revoked_at_for(package, instance) {
+        match self.revoked_at_for(package, instance, run_id) {
             Some(revoked_at)
                 if now.saturating_sub(revoked_at) > crate::handover::ATTESTATION_WINDOW_SECS =>
             {
@@ -10708,7 +11990,7 @@ impl Queue {
             }
             Some(_) => Ok(true),
             None => {
-                self.set_revoked_at_for(package, instance, now, dry_run)?;
+                self.set_revoked_at_for(package, instance, run_id, now, dry_run)?;
                 Ok(true)
             }
         }
@@ -11045,6 +12327,13 @@ impl Queue {
                     .lock
                     .as_ref()
                     .is_some_and(|lock| !lock.reclaimable(now_unix()))
+                // A standing spawn or dispatch intent is crash
+                // residue: retiring would erase the only record
+                // of a possibly-running orphan worker without
+                // stopping it. The dispatch guard resolves it
+                // instead.
+                && e.spawn_record.is_none()
+                && !e.has_dispatch_intent()
         }) else {
             return false;
         };
@@ -11062,6 +12351,7 @@ impl Queue {
         entry.pending_filing = None;
         entry.handoff = None;
         entry.spawn_record = None;
+        entry.clear_all_dispatch_intents();
         entry.wait = None;
         entry.lock = None;
         entry.testing = false;
@@ -11324,14 +12614,23 @@ impl Queue {
             handoff.decision_revision = new_decision_revision();
         }
         entry.lock = None;
-        // The intent stands: escalation hands the entry to a
-        // human, it does not reconcile a possibly-landed write.
-        // Clearing it here let the next refresh overwrite the
-        // escalation with the only record of the filing gone;
-        // retained, the refresh parks on it and an unparked
-        // entry reconciles exactly before any re-POST. Only a
-        // reconciled filing (`mark_filed_for`) or a proven
-        // refusal clears it.
+        // The action intent stands: escalation hands the entry
+        // to a human, it does not reconcile a possibly-landed
+        // write. Clearing it here let the next refresh
+        // overwrite the escalation with the only record of the
+        // filing gone; retained, the refresh parks on it and an
+        // unparked entry reconciles exactly before any re-POST.
+        // Only a reconciled filing (`mark_filed_for`) or a
+        // proven refusal clears it. A dispatch intent with no
+        // spawn record is the only record of a possible orphan
+        // worker, and this escalation stopped nothing —
+        // clearing it would let a later unpark or refresh
+        // dispatch beside the orphan. It stands until reclaim
+        // or the dispatch guard stops/revokes the orphan and
+        // clears it. Only an intent naming the spawn record's
+        // own run is its duplicate and clears; a distinct run
+        // stands beside the spawn.
+        entry.clear_dispatch_intent_duplicate_of_spawn();
         entry.updated_at = now_iso();
         let event = NotifyEvent::blocked_package(entry, reason);
         // One notification per decision, durably: the pending
@@ -12542,10 +13841,17 @@ impl Queue {
                     "blocked" | "ready-to-file" | "waiting-user"
                 ) =>
             {
-                self.stale_takeover_eligible(package, instance, &agent, now_unix(), dry_run)?;
+                self.stale_takeover_eligible(package, instance, &agent, None, now_unix(), dry_run)?;
             }
             Some(_) if BOARD_WORKING_PHASES.contains(&event.to.as_str()) => {
-                self.working_transition_eligible(package, instance, &agent, now_unix(), dry_run)?;
+                self.working_transition_eligible(
+                    package,
+                    instance,
+                    &agent,
+                    None,
+                    now_unix(),
+                    dry_run,
+                )?;
             }
             None => {
                 // A queued event for an unknown item creates it:
@@ -12869,18 +14175,30 @@ impl Queue {
                 )));
             }
         }
-        // Only a takeover by another worker reconciles the attached spawn.
-        if let (Some(spawn), Some(id)) = (&current.spawn_record, run_id)
-            && spawn.run_id != id
+        // Only a takeover by another worker reconciles the
+        // attached spawn. An unnamed claim beside a
+        // container-bearing spawn refuses the same way: unnamed
+        // cannot prove it is that spawn's own worker (the
+        // shared transition guard below refuses it too; this
+        // names the attached spawn at the claim surface).
+        if let Some(spawn) = &current.spawn_record
+            && run_id != Some(spawn.run_id.as_str())
+            && (run_id.is_some() || current.spawn_container_bearing())
             && current
                 .lock
                 .as_ref()
                 .is_none_or(|lock| lock.locked_by == worker)
         {
-            return Err(QueueError(format!(
-                "cannot claim {package}: run {id} differs from attached spawn {}",
-                spawn.run_id
-            )));
+            return Err(QueueError(match run_id {
+                Some(id) => format!(
+                    "cannot claim {package}: run {id} differs from attached spawn {}",
+                    spawn.run_id
+                ),
+                None => format!(
+                    "cannot claim {package}: attached spawn (run {}) may still be running; name its run to continue it, or run reclaim or dispatch first so its container is stopped",
+                    spawn.run_id
+                ),
+            }));
         }
         // The shared transition: a pending filing refuses the
         // claim, and a stale lock is reconciled (never silently
@@ -13177,6 +14495,184 @@ impl Queue {
         }
     }
 
+    /// Record the dispatch intent on the entry for the
+    /// (package, instance) pair, before the worker runs: the
+    /// pre-assigned run id the spawn will carry (see
+    /// `DispatchIntent`). The caller persists the queue before
+    /// spawning — the intent is the durable record a crash
+    /// after the spawn leaves for reclaim. Errors when the
+    /// entry has no lock (only the holder dispatches), when a
+    /// dispatch intent already stands (crash residue: a worker
+    /// may already run uncollected under it, so a second
+    /// dispatch must never overwrite it), or when a spawn
+    /// record already stands (the entry is parked, not
+    /// dispatchable).
+    pub fn record_dispatch_intent_for(
+        &mut self,
+        package: &str,
+        instance: &str,
+        run_id: &str,
+        now: u64,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        if !self.state_allowed(
+            dry_run,
+            &format!("record dispatch intent for {package} (run {run_id})"),
+        ) {
+            return Ok(());
+        }
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|e| e.matches_identity(package, instance))
+            .ok_or_else(|| Self::no_entry_error(package, instance))?;
+        if entry.cancelling() || entry.cancelled() {
+            return Err(QueueError("cancellation pending".into()));
+        }
+        if !crate::handover::valid_run_id(run_id) {
+            return Err(QueueError(format!(
+                "cannot record dispatch intent for {package}: run id {run_id:?} is not a valid path/container component"
+            )));
+        }
+        if entry.lock.is_none() {
+            return Err(QueueError(format!(
+                "cannot record dispatch intent for {package}: entry is not locked"
+            )));
+        }
+        if let Some(existing) = entry.dispatch_intents().into_iter().next() {
+            return Err(QueueError(format!(
+                "cannot record dispatch intent for {package}: dispatch intent already recorded (run {}); a worker may already be running uncollected",
+                existing.run_id
+            )));
+        }
+        if let Some(spawn) = &entry.spawn_record {
+            return Err(QueueError(format!(
+                "cannot record dispatch intent for {package}: spawn already recorded (run {})",
+                spawn.run_id
+            )));
+        }
+        entry.dispatch_intent = Some(DispatchIntent::new(run_id, &now.to_string()));
+        entry.updated_at = now_iso();
+        Ok(())
+    }
+
+    /// Clear every dispatch-intent orphan on the entry, in
+    /// memory only: only a caller that resolved every run (or
+    /// recorded the sole intent and failed its pre-spawn
+    /// persist, so no spawn happened) may clear them all.
+    /// Silent when there is no such entry, like
+    /// `clear_action_intent_for`.
+    pub fn clear_dispatch_intent_for(&mut self, package: &str, instance: &str) {
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.matches_identity(package, instance))
+        {
+            entry.clear_all_dispatch_intents();
+        }
+    }
+
+    /// Clear the orphan record for exactly `run_id`, in memory
+    /// only: that run's resolution is confirmed, distinct runs
+    /// stand. Silent when there is no such entry. Record-only:
+    /// the dispatcher clears through here after its stop
+    /// authority already abandoned the run's broker and log
+    /// receiver, a duplicate clear beside a standing spawn
+    /// must keep both, and a pre-spawn persist failure never
+    /// registered either. The reclaim clear, which confirms
+    /// resolution itself, goes through
+    /// `clear_resolved_dispatch_intent_run_for`.
+    pub fn clear_dispatch_intent_run_for(&mut self, package: &str, instance: &str, run_id: &str) {
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.matches_identity(package, instance))
+        {
+            entry.remove_dispatch_intent_run(run_id);
+        }
+    }
+
+    /// Clear a distinct/intent-only orphan whose reclaim
+    /// resolution is confirmed — the kill pass killed or
+    /// confirmed gone every container target and the handover
+    /// revoke resolved — and abandon the run's worker broker
+    /// and log receiver with its record: no spawn funnel ever
+    /// takes an intent-only run, so without this the cleared
+    /// run keeps authorizing OBS operations until its broker
+    /// deadline. A run still standing in any record after the
+    /// clear (the spawn record, or another intent naming it)
+    /// keeps both, like the duplicate-of-spawn clear. An
+    /// unconfirmed reclaim never reaches here: a failed kill
+    /// defers the entry and an unresolved revoke keeps the
+    /// record, so both stand beside it.
+    fn clear_resolved_dispatch_intent_run_for(
+        &mut self,
+        package: &str,
+        instance: &str,
+        run_id: &str,
+        dry_run: &DryRun,
+    ) {
+        self.clear_dispatch_intent_run_for(package, instance, run_id);
+        let stands = self.find_for(package, instance).is_some_and(|entry| {
+            entry
+                .spawn_record
+                .as_ref()
+                .is_some_and(|spawn| spawn.run_id == run_id)
+                || entry
+                    .dispatch_intents()
+                    .iter()
+                    .any(|intent| intent.run_id == run_id)
+        });
+        // The broker/log abandon is a live external action: a
+        // shadow clear updates only the preview record.
+        if !stands && dry_run.live() && !self.shadow {
+            crate::worker_broker::abandon(run_id);
+            crate::worker_log::abandon(run_id);
+        }
+    }
+
+    /// Record an unresolved orphan run on the entry, in memory
+    /// only (the caller saves): a wrong-run spawn whose stop
+    /// failed, named by its actual identity beside any intent
+    /// already standing.
+    pub fn add_dispatch_intent_for(
+        &mut self,
+        package: &str,
+        instance: &str,
+        intent: DispatchIntent,
+    ) {
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.matches_identity(package, instance))
+        {
+            entry.add_dispatch_intent(intent);
+        }
+    }
+
+    /// Restore a dispatch intent the outcome recording cleared
+    /// in memory before its save failed, or whose resolution
+    /// was unconfirmed: the durable intent is the orphan
+    /// record, and a later save must not persist the clear
+    /// without the outcome that justified it. In memory only,
+    /// silent when there is no such entry, like
+    /// `clear_dispatch_intent_for`. A distinct standing intent
+    /// is never overwritten — the restored run rides beside it.
+    pub fn restore_dispatch_intent_for(
+        &mut self,
+        package: &str,
+        instance: &str,
+        intent: DispatchIntent,
+    ) {
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.matches_identity(package, instance))
+        {
+            entry.add_dispatch_intent(intent);
+        }
+    }
+
     /// Reclaim locks that are old and stale (see
     /// `ItemLock::reclaimable`): an item with no mutating intent
     /// goes back to `pending` for the next dispatch; an item whose
@@ -13227,20 +14723,208 @@ impl Queue {
         })
     }
 
+    /// Revoke every handover path `run_id` may hold its
+    /// request at (recorded and derived — see
+    /// `orphan_handover_paths_for`) and fold the outcomes
+    /// into one reclaim disposition for that exact run:
+    /// `resolved` only when every path confirmed
+    /// (revoked past its own attestation window, removed,
+    /// gone, or terminal), `park` when a transient failure
+    /// or a running attestation window leaves the entry for
+    /// the next cycle, and a triage reason when a permanent
+    /// failure, an unusable sidecar, an expired unattested
+    /// sidecar, or an underivable path needs human eyes.
+    /// A permanently unreadable path keeps the run
+    /// unresolved; an unusable/expired sidecar resolves it
+    /// with the triage reason standing. `spawn_phase` keeps
+    /// a finished (completed/failed) file parked for
+    /// collect instead of resolving the spawn record.
+    /// The attestation anchor is the run's own
+    /// (`park_revoked_for_attestation` keyed by run), so a
+    /// distinct run never resolves on another run's window.
+    /// `preview` computes the same disposition read-only for
+    /// the shadow reclaim (nothing live is revoked or
+    /// removed; the plan records a would-revoke only where
+    /// live reclaim revokes), so the preview parks,
+    /// escalates, or requeues exactly where live would.
+    // One argument per reclaim input; the two call sites pass
+    // the same context, and a bundle would obscure them.
+    #[allow(clippy::too_many_arguments)]
+    fn reclaim_revoke_run(
+        &mut self,
+        package: &str,
+        instance: &str,
+        run_id: &str,
+        reason: &str,
+        now: u64,
+        dry_run: &DryRun,
+        spawn_phase: bool,
+        preview: bool,
+    ) -> Result<(bool, bool, Option<String>), QueueError> {
+        let paths = self.orphan_handover_paths_for(package, instance, run_id, None);
+        if paths.is_empty() {
+            let kind = if spawn_phase {
+                "spawn"
+            } else {
+                "dispatch intent"
+            };
+            let record = if spawn_phase {
+                "spawn record"
+            } else {
+                "orphan record"
+            };
+            return Ok((
+                false,
+                false,
+                Some(format!(
+                    "{kind} (run {run_id}) handover path cannot be derived (data dir unresolvable or run id invalid); keeping the {record} for triage"
+                )),
+            ));
+        }
+        let mut resolved = true;
+        let mut park = false;
+        let mut triage_reason: Option<String> = None;
+        for path in &paths {
+            let outcome = if preview {
+                crate::handover::preview_revoke_outcome(std::path::Path::new(path), run_id)
+            } else {
+                crate::handover::revoke_handover_file(std::path::Path::new(path), run_id, reason)
+            };
+            if preview
+                && matches!(
+                    outcome,
+                    Ok(crate::handover::RevokeOutcome::Revoked
+                        | crate::handover::RevokeOutcome::RevokedWithCompletion
+                        | crate::handover::RevokeOutcome::RevokedWithUnusableCompletion)
+                )
+            {
+                dry_run.allow(&format!("revoke handover file {path}"));
+            }
+            match outcome {
+                Ok(
+                    crate::handover::RevokeOutcome::Completed
+                    | crate::handover::RevokeOutcome::Failed,
+                ) if spawn_phase => {
+                    eprintln!(
+                        "reclaim: handover file {path} already finished, left parked for collect"
+                    );
+                    resolved = false;
+                    park = true;
+                }
+                Ok(
+                    crate::handover::RevokeOutcome::Completed
+                    | crate::handover::RevokeOutcome::Failed
+                    | crate::handover::RevokeOutcome::Removed
+                    | crate::handover::RevokeOutcome::Gone,
+                ) => {}
+                Ok(crate::handover::RevokeOutcome::RevokedWithUnusableCompletion) => {
+                    triage_reason.get_or_insert_with(|| {
+                        if preview {
+                            format!(
+                                "handover file {path} would revoke with an unusable completion sidecar (not a regular file); escalating for triage"
+                            )
+                        } else {
+                            format!(
+                                "handover file {path} revoked with an unusable completion sidecar (not a regular file); escalating for triage"
+                            )
+                        }
+                    });
+                }
+                Ok(crate::handover::RevokeOutcome::RevokedWithCompletion) => {
+                    match crate::handover::unattested_completion_age_secs(
+                        std::path::Path::new(path),
+                        run_id,
+                        now,
+                    ) {
+                        Some(age) => {
+                            let elapsed = self.revoked_sidecar_wait_elapsed_secs(
+                                package, instance, run_id, age, now, dry_run,
+                            )?;
+                            if elapsed > crate::handover::ATTESTATION_WINDOW_SECS {
+                                triage_reason.get_or_insert_with(|| {
+                                    if preview {
+                                        format!(
+                                            "handover file {path} would revoke with an unattested completion sidecar {age}s old; the attestation wait has run {elapsed}s and the watcher never attested the pair, escalating for triage"
+                                        )
+                                    } else {
+                                        format!(
+                                            "handover file {path} revoked with an unattested completion sidecar {age}s old; the attestation wait has run {elapsed}s and the watcher never attested the pair, escalating for triage"
+                                        )
+                                    }
+                                });
+                            } else {
+                                resolved = false;
+                                park = true;
+                            }
+                        }
+                        None => {
+                            if self.park_revoked_for_attestation(
+                                package, instance, run_id, now, dry_run,
+                            )? {
+                                resolved = false;
+                                park = true;
+                            }
+                        }
+                    }
+                }
+                Ok(crate::handover::RevokeOutcome::Revoked) => {
+                    if self.park_revoked_for_attestation(package, instance, run_id, now, dry_run)? {
+                        resolved = false;
+                        park = true;
+                    }
+                }
+                Err(e) if e.is_permanent() => {
+                    resolved = false;
+                    let record = if spawn_phase {
+                        "spawn record"
+                    } else {
+                        "orphan record"
+                    };
+                    triage_reason.get_or_insert_with(|| {
+                        format!(
+                            "handover file {path} permanently unreadable: {}; keeping the {record} (run {run_id}) for triage",
+                            e.message()
+                        )
+                    });
+                }
+                Err(e) => {
+                    if preview {
+                        eprintln!(
+                            "reclaim: cannot inspect handover file {path}: {}",
+                            e.message()
+                        );
+                    } else {
+                        eprintln!(
+                            "reclaim: cannot revoke handover file {path}: {}",
+                            e.message()
+                        );
+                    }
+                    resolved = false;
+                    park = true;
+                }
+            }
+        }
+        Ok((resolved, park, triage_reason))
+    }
+
     pub fn reclaim_stale(
         &mut self,
         now: u64,
         dry_run: &DryRun,
         claim_window: &dyn Fn(AgentBackend) -> u64,
     ) -> Result<ReclaimReport, QueueError> {
-        let reclaimable: Vec<(String, String, Option<String>, Option<AgentBackend>)> = self
+        // (package, instance, action intent, spawn backend,
+        // dispatch-intent orphans, spawn run)
+        type Reclaimable = (
+            String,
+            String,
+            Option<String>,
+            Option<AgentBackend>,
+            Vec<DispatchIntent>,
+            Option<String>,
+        );
+        let reclaimable: Vec<Reclaimable> = self
             .reclaimable_entries(now)
-            // A finished Muse run stays parked for collect: the watcher
-            // attested its completion for this run, so the
-            // next cycle collects it instead of reclaiming the
-            // spawn and the handover away from under it. An
-            // unattested completion sidecar is not a finish:
-            // the run is reclaimed like any other stale run.
             .filter(|e| !e.muse_spawn_finished())
             .map(|e| {
                 (
@@ -13248,18 +14932,24 @@ impl Queue {
                     e.instance.clone(),
                     e.action_intent.clone(),
                     e.spawn_record.as_ref().map(|spawn| spawn.backend),
+                    e.dispatch_intents(),
+                    e.spawn_record.as_ref().map(|spawn| spawn.run_id.clone()),
                 )
             })
             .collect();
         let mut report = ReclaimReport::default();
-        for (package, instance, intent, backend) in reclaimable {
-            // A live watcher queues internally when full: an
-            // unclaimed handover with a fresh liveness marker is
-            // a full watcher, not a dead one — revoking it would
-            // destroy a request the watcher is about to claim.
-            // Only the live, unclaimed request is preserved; a
-            // claimed, completed, or failed handover, or a stale
-            // or absent marker, reclaims as before.
+        for (package, instance, intent, backend, dispatch_intents, spawn_run) in reclaimable {
+            // Live-unclaimed preservation, run-validated: the
+            // backend is read from the handover file only when
+            // the file names the intent run it was derived for.
+            let backend = backend.or_else(|| {
+                let intent = dispatch_intents.first()?;
+                let path = self.orphan_handover_path_for(&package, &instance, &intent.run_id)?;
+                crate::handover::HandoverFile::read_from(std::path::Path::new(&path))
+                    .ok()
+                    .filter(|file| file.run_id == intent.run_id)
+                    .map(|file| file.backend)
+            });
             if let Some(backend) = backend
                 && self.handover_is_live_unclaimed_request(
                     &package,
@@ -13276,376 +14966,184 @@ impl Queue {
                 }
                 continue;
             }
-            let reason = match &intent {
-                Some(intent) => format!("reclaimed with unreconciled action intent: {intent}"),
-                None => "reclaimed stale lock".to_string(),
+            let dispatch_runs: Vec<&str> = dispatch_intents
+                .iter()
+                .map(|intent| intent.run_id.as_str())
+                .collect();
+            let reason = match (&intent, dispatch_runs.is_empty()) {
+                (Some(intent), _) => {
+                    format!("reclaimed with unreconciled action intent: {intent}")
+                }
+                (None, false) => format!(
+                    "reclaimed with unreconciled dispatch intent (run {}): the worker may have spawned uncollected, escalating instead of re-dispatching beside the orphan",
+                    dispatch_runs.join(", ")
+                ),
+                (None, true) => "reclaimed stale lock".to_string(),
             };
-            // Resolve the revoke before clearing the spawn: the
-            // entry passed the finished-run filter, but the run
-            // can finish between the filter and here — and then
-            // the spawn record is the next collect's only pointer
-            // to the finished run. A file already completed keeps
-            // its spawn, and one the revoke cannot read
-            // transiently is left untouched for the next cycle,
-            // which collects the finished run or retries the
-            // revoke; a permanently unreadable file escalates for
-            // triage instead (see the arm below).
-            // A reclaimed Muse spawn leaves its handover file
-            // behind: the watcher closes the worker on a revoked
-            // file, so the revoke writes `revoked` into it
-            // instead of deleting it — deleting would leave the
-            // worker mutating with no signal until its next
-            // heartbeat. A file still `requested` was never
-            // claimed, so no worker exists to close: the revoke
-            // removes it, like the orphan cleanup before it
-            // (issue #496). Best-effort — a missing file is
-            // already gone. In dry-run nothing is revoked and the
-            // report carries none.
-            if dry_run.live()
-                && !self.shadow
-                && let Some(path) = self.spawn_handover_path_for(&package, &instance)
-            {
-                let run_id = self
-                    .spawn_run_id_for(&package, &instance)
-                    .unwrap_or_default();
-                match crate::handover::revoke_handover_file(
-                    std::path::Path::new(&path),
-                    &run_id,
-                    &reason,
-                ) {
-                    Ok(crate::handover::RevokeOutcome::Completed) => {
-                        eprintln!("reclaim: handover file {path} already completed, left parked");
-                        continue;
+            // Resolve every run's handover revoke before clearing
+            // any record: distinct runs are distinct orphans, and
+            // a record clears only when its exact run resolved
+            // (revoked/removed/gone/terminal). A permanently
+            // unreadable file, an unresolvable data dir, or an
+            // invalid run id keeps that run's record standing on
+            // the escalated entry for triage — claiming it
+            // stopped would orphan a possibly-live worker. A
+            // transient failure or an attestation park leaves
+            // the entry untouched for the next cycle. The kill
+            // pass (`kill_reclaimable_spawns`) already killed or
+            // deferred every run's container before this.
+            let mut resolved_intents: Vec<String> = Vec::new();
+            let mut spawn_resolved = spawn_run.is_none();
+            let mut triage_reason: Option<String> = None;
+            let mut park = false;
+            if dry_run.live() && !self.shadow {
+                // Distinct intent runs first (every intent when
+                // no spawn stands; the spawn's own run is the
+                // primary phase below). Each run revokes every
+                // path it may hold its request at, recorded
+                // and derived, and clears only on its own
+                // confirmed resolution.
+                for orphan in dispatch_intents
+                    .iter()
+                    .filter(|orphan| Some(orphan.run_id.as_str()) != spawn_run.as_deref())
+                {
+                    let (resolved, run_park, run_triage) = self.reclaim_revoke_run(
+                        &package,
+                        &instance,
+                        &orphan.run_id,
+                        &reason,
+                        now,
+                        dry_run,
+                        false,
+                        false,
+                    )?;
+                    if resolved {
+                        resolved_intents.push(orphan.run_id.clone());
                     }
-                    Ok(crate::handover::RevokeOutcome::Failed) => {
-                        eprintln!(
-                            "reclaim: handover file {path} already failed, left parked for collect"
-                        );
-                        continue;
+                    park |= run_park;
+                    if triage_reason.is_none() {
+                        triage_reason = run_triage;
                     }
-                    Ok(crate::handover::RevokeOutcome::RevokedWithCompletion) => {
-                        // A revoked run with a completion sidecar:
-                        // the worker finished but the watcher has
-                        // not attested the pair yet, so the revoke
-                        // stands but the collect path must survive
-                        // — the entry stays parked with its spawn
-                        // record, and the next cycle either
-                        // collects it once the watcher marks it
-                        // `completed` or reclaims it if the
-                        // sidecar proves stale. Clearing the spawn
-                        // here would leave only the cache deletion:
-                        // the finished work would never reach
-                        // triage. The park is bounded, not
-                        // forever: past the attestation window
-                        // the completion will never attest — a
-                        // completion with no verdict, a sidecar
-                        // the watcher never saw — so the run
-                        // escalates for triage instead, with
-                        // its handover file and workdir kept
-                        // for the human. A sidecar that vanished
-                        // between the revoke and the age check
-                        // is no sidecar at all: the run falls
-                        // through to the revoked handling below,
-                        // which keeps the collect path open for
-                        // the window instead of clearing it.
-                        match crate::handover::unattested_completion_age_secs(
-                            std::path::Path::new(&path),
-                            &run_id,
-                            now,
-                        ) {
-                            Some(age) => {
-                                // The wait is capped by the
-                                // persisted first revocation
-                                // time, not the sidecar's mtime
-                                // alone: a sidecar whose mtime
-                                // is refreshed (or dated in the
-                                // future) must not extend the
-                                // window past the deadline — see
-                                // `revoked_sidecar_wait_elapsed_secs`.
-                                let elapsed = self.revoked_sidecar_wait_elapsed_secs(
-                                    &package, &instance, age, now, dry_run,
-                                )?;
-                                if elapsed > crate::handover::ATTESTATION_WINDOW_SECS {
-                                    let escalate_reason = format!(
-                                        "handover file {path} revoked with an unattested completion sidecar {age}s old; the attestation wait has run {elapsed}s and the watcher never attested the pair, escalating for triage"
-                                    );
-                                    eprintln!("reclaim: {escalate_reason}");
-                                    self.escalate_for(
-                                        &package,
-                                        &instance,
-                                        &escalate_reason,
-                                        dry_run,
-                                    )?;
-                                    if let Some(cleared) =
-                                        self.clear_spawn_for(&package, &instance, dry_run)?
-                                    {
-                                        report
-                                            .cleared_handover_paths
-                                            .push((cleared, escalate_reason));
-                                    }
-                                    report.parked += 1;
-                                    continue;
-                                }
-                                eprintln!(
-                                    "reclaim: handover file {path} revoked with an unattested completion, left parked for collect"
-                                );
-                                continue;
-                            }
-                            None => {
-                                if self.park_revoked_for_attestation(
-                                    &package, &instance, now, dry_run,
-                                )? {
-                                    eprintln!(
-                                        "reclaim: handover file {path} revoked and its completion sidecar vanished, left parked for the attestation window"
-                                    );
-                                    continue;
-                                }
-                            }
-                        }
-                    }
-                    Ok(crate::handover::RevokeOutcome::RevokedWithUnusableCompletion) => {
-                        // Something unusable sits at the
-                        // completion path — a directory, a
-                        // symlink, a FIFO — so no completion
-                        // can ever attest from it: waiting the
-                        // window out would only strand the
-                        // entry. Escalate at once for triage,
-                        // with the handover file and workdir
-                        // kept for the human.
-                        let escalate_reason = format!(
-                            "handover file {path} revoked with an unusable completion sidecar (not a regular file); escalating for triage"
-                        );
-                        eprintln!("reclaim: {escalate_reason}");
-                        self.escalate_for(&package, &instance, &escalate_reason, dry_run)?;
-                        if let Some(cleared) = self.clear_spawn_for(&package, &instance, dry_run)? {
-                            report
-                                .cleared_handover_paths
-                                .push((cleared, escalate_reason));
-                        }
-                        report.parked += 1;
-                        continue;
-                    }
-                    Ok(crate::handover::RevokeOutcome::Revoked) => {
-                        // No sidecar at the revoke probe — but
-                        // a completion landing just after the
-                        // probe must still reach collect, so
-                        // the spawn survives for the bounded
-                        // attestation window instead of being
-                        // cleared in the same cycle as the
-                        // revoke. Past the window the run never
-                        // finished, and the entry falls through
-                        // to the intent arms below, which clear
-                        // the spawn and requeue or escalate it.
-                        if self.park_revoked_for_attestation(&package, &instance, now, dry_run)? {
-                            eprintln!(
-                                "reclaim: handover file {path} revoked with no completion sidecar, left parked for the attestation window"
-                            );
-                            continue;
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(e) if e.is_permanent() => {
-                        // Permanent corruption: the file will fail
-                        // the same way every cycle, so parking it
-                        // for triage instead of pinning the entry
-                        // in_progress with its stale lock forever.
-                        // The unreadable file stays for the human;
-                        // the escalated entry keeps no live spawn.
-                        let escalate_reason = format!(
-                            "handover file {path} permanently unreadable: {}",
-                            e.message()
-                        );
-                        eprintln!("reclaim: {escalate_reason}; escalating for triage");
-                        self.escalate_for(&package, &instance, &escalate_reason, dry_run)?;
-                        if let Some(path) = self.clear_spawn_for(&package, &instance, dry_run)? {
-                            report.cleared_handover_paths.push((path, escalate_reason));
-                        }
-                        report.parked += 1;
-                        continue;
-                    }
-                    Err(e) => {
-                        eprintln!(
-                            "reclaim: cannot revoke handover file {path}: {}",
-                            e.message()
-                        );
-                        continue;
+                }
+                // Primary spawn phase.
+                if let Some(run_id) = &spawn_run {
+                    let (resolved, run_park, run_triage) = self.reclaim_revoke_run(
+                        &package, &instance, run_id, &reason, now, dry_run, true, false,
+                    )?;
+                    spawn_resolved = resolved;
+                    park |= run_park;
+                    if triage_reason.is_none() {
+                        triage_reason = run_triage;
                     }
                 }
             }
             // Shadow preview: the live revoke above is skipped,
-            // but its decision is not — the outcome is computed
-            // read-only from the retained handover, so a seeded
-            // stale spawn parks, escalates, or requeues exactly
-            // where live reclaim would, instead of requeuing a
-            // run collect owns. Nothing live is revoked or
-            // removed. A permanently unreadable file escalates
-            // in the preview like live; a transient read parks
-            // the entry untouched for the next cycle.
-            if dry_run.enabled()
-                && self.shadow
-                && let Some(path) = self.spawn_handover_path_for(&package, &instance)
-            {
-                let run_id = self
-                    .spawn_run_id_for(&package, &instance)
-                    .unwrap_or_default();
-                // The plan records a would-revoke only where
-                // live reclaim revokes; terminal, removed, gone,
-                // and unreadable outcomes revoke nothing.
-                match crate::handover::preview_revoke_outcome(std::path::Path::new(&path), &run_id)
+            // but its decision is not — every run's outcome is
+            // computed read-only from the retained handovers,
+            // so a seeded stale entry parks, escalates, or
+            // requeues exactly where live reclaim would,
+            // instead of requeuing a run collect owns. Nothing
+            // live is revoked or removed.
+            if dry_run.enabled() && self.shadow {
+                for orphan in dispatch_intents
+                    .iter()
+                    .filter(|orphan| Some(orphan.run_id.as_str()) != spawn_run.as_deref())
                 {
-                    Ok(crate::handover::RevokeOutcome::Completed) => {
-                        eprintln!("reclaim: handover file {path} already completed, left parked");
-                        continue;
+                    let (resolved, run_park, run_triage) = self.reclaim_revoke_run(
+                        &package,
+                        &instance,
+                        &orphan.run_id,
+                        &reason,
+                        now,
+                        dry_run,
+                        false,
+                        true,
+                    )?;
+                    if resolved {
+                        resolved_intents.push(orphan.run_id.clone());
                     }
-                    Ok(crate::handover::RevokeOutcome::Failed) => {
-                        eprintln!(
-                            "reclaim: handover file {path} already failed, left parked for collect"
-                        );
-                        continue;
-                    }
-                    Ok(crate::handover::RevokeOutcome::RevokedWithCompletion) => {
-                        dry_run.allow(&format!("revoke handover file {path}"));
-                        // Mirror the live sidecar park, bounded
-                        // by the same elapsed wait: past the
-                        // window the preview escalates for triage
-                        // like live, inside it the spawn stays
-                        // parked for collect.
-                        match crate::handover::unattested_completion_age_secs(
-                            std::path::Path::new(&path),
-                            &run_id,
-                            now,
-                        ) {
-                            Some(age) => {
-                                let elapsed = self.revoked_sidecar_wait_elapsed_secs(
-                                    &package, &instance, age, now, dry_run,
-                                )?;
-                                if elapsed > crate::handover::ATTESTATION_WINDOW_SECS {
-                                    let escalate_reason = format!(
-                                        "handover file {path} would revoke with an unattested completion sidecar {age}s old; the attestation wait has run {elapsed}s and the watcher never attested the pair, escalating for triage"
-                                    );
-                                    eprintln!("reclaim: {escalate_reason}");
-                                    self.escalate_for(
-                                        &package,
-                                        &instance,
-                                        &escalate_reason,
-                                        dry_run,
-                                    )?;
-                                    let _ = self.clear_spawn_for(&package, &instance, dry_run)?;
-                                    report.parked += 1;
-                                    continue;
-                                }
-                                eprintln!(
-                                    "reclaim: handover file {path} would revoke with an unattested completion, left parked for collect"
-                                );
-                                continue;
-                            }
-                            None => {
-                                if self.park_revoked_for_attestation(
-                                    &package, &instance, now, dry_run,
-                                )? {
-                                    continue;
-                                }
-                            }
-                        }
-                    }
-                    Ok(crate::handover::RevokeOutcome::Revoked) => {
-                        dry_run.allow(&format!("revoke handover file {path}"));
-                        // Mirror the live attestation park: the
-                        // spawn survives for the bounded window,
-                        // then falls through to requeue/escalate.
-                        if self.park_revoked_for_attestation(&package, &instance, now, dry_run)? {
-                            eprintln!(
-                                "reclaim: handover file {path} would revoke, left parked for the attestation window"
-                            );
-                            continue;
-                        }
-                    }
-                    Ok(crate::handover::RevokeOutcome::RevokedWithUnusableCompletion) => {
-                        dry_run.allow(&format!("revoke handover file {path}"));
-                        let escalate_reason = format!(
-                            "handover file {path} would revoke with an unusable completion sidecar (not a regular file); escalating for triage"
-                        );
-                        eprintln!("reclaim: {escalate_reason}");
-                        self.escalate_for(&package, &instance, &escalate_reason, dry_run)?;
-                        let _ = self.clear_spawn_for(&package, &instance, dry_run)?;
-                        report.parked += 1;
-                        continue;
-                    }
-                    Ok(_) => {}
-                    Err(e) if e.is_permanent() => {
-                        let escalate_reason = format!(
-                            "handover file {path} permanently unreadable: {}",
-                            e.message()
-                        );
-                        eprintln!("reclaim: {escalate_reason}; escalating for triage");
-                        self.escalate_for(&package, &instance, &escalate_reason, dry_run)?;
-                        let _ = self.clear_spawn_for(&package, &instance, dry_run)?;
-                        report.parked += 1;
-                        continue;
-                    }
-                    Err(e) => {
-                        eprintln!(
-                            "reclaim: cannot inspect handover file {path}: {}",
-                            e.message()
-                        );
-                        continue;
+                    park |= run_park;
+                    if triage_reason.is_none() {
+                        triage_reason = run_triage;
                     }
                 }
+                if let Some(run_id) = &spawn_run {
+                    let (resolved, run_park, run_triage) = self.reclaim_revoke_run(
+                        &package, &instance, run_id, &reason, now, dry_run, true, true,
+                    )?;
+                    spawn_resolved = resolved;
+                    park |= run_park;
+                    if triage_reason.is_none() {
+                        triage_reason = run_triage;
+                    }
+                }
+            }
+            if park {
+                // Confirmed-resolved distinct orphans clear even
+                // when the primary parks, abandoning their
+                // broker and log receiver with the record (live
+                // only; a shadow clear stops nothing live);
+                // unresolved records stand.
+                for run_id in &resolved_intents {
+                    self.clear_resolved_dispatch_intent_run_for(
+                        &package, &instance, run_id, dry_run,
+                    );
+                }
+                continue;
             }
             let run = self.requeue_run(&package, &instance);
             if self.namespace_matches(dry_run) {
                 self.cancel_run_except(&package, &instance, None);
             }
-            match intent {
-                Some(_) => {
-                    self.escalate_for(&package, &instance, &reason, dry_run)?;
-                    // The escalated entry keeps no live spawn: the
-                    // stale lock is gone, so a lingering spawn
-                    // record would refuse the next spawn when the
-                    // entry is re-queued.
-                    if let Some(path) = self.clear_spawn_for(&package, &instance, dry_run)?
+            if intent.is_some() || !dispatch_intents.is_empty() || triage_reason.is_some() {
+                let escalate_reason = triage_reason.unwrap_or_else(|| reason.clone());
+                eprintln!("reclaim: {escalate_reason}");
+                self.escalate_for(&package, &instance, &escalate_reason, dry_run)?;
+                if self.namespace_matches(dry_run) {
+                    for run_id in &resolved_intents {
+                        self.clear_resolved_dispatch_intent_run_for(
+                            &package, &instance, run_id, dry_run,
+                        );
+                    }
+                    // The spawn clears only when its own revoke
+                    // resolved; an unresolved spawn (and a
+                    // matching intent) stands for triage. The
+                    // cleared-path report is the live revoke's:
+                    // a shadow clear reports none.
+                    if spawn_resolved
+                        && let Some(cleared) = self.clear_spawn_for(&package, &instance, dry_run)?
                         && dry_run.live()
                     {
-                        report.cleared_handover_paths.push((path, reason));
+                        report
+                            .cleared_handover_paths
+                            .push((cleared, escalate_reason));
                     }
-                    if self.namespace_matches(dry_run) {
-                        report.parked += 1;
-                    }
+                    report.parked += 1;
                 }
-                None => {
-                    self.set_status_for(&package, &instance, "pending", dry_run)?;
-                    // Retire the receiver only after a save confirms the spawn is gone.
-                    if dry_run.live()
-                        && !self.shadow
-                        && self.lock_file.is_some()
-                        && let Some(entry) = self
-                            .find_for(&package, &instance)
-                            .filter(|e| e.spawn_record.is_some())
-                    {
-                        let parked = crate::worker_log::parked(std::slice::from_ref(entry));
-                        self.merged_away_spawns.extend(parked);
-                    }
-                    if let Some((spawn, _)) =
-                        self.take_spawn_for_route(&package, &instance, dry_run)?
-                        && let Some(path) = spawn.handover_path
-                        && dry_run.live()
-                    {
-                        report.cleared_handover_paths.push((path, reason));
-                    }
-                    if self.namespace_matches(dry_run) {
-                        self.note_stale_requeue((package, instance), run);
-                        report.requeued += 1;
-                    }
+            } else {
+                self.set_status_for(&package, &instance, "pending", dry_run)?;
+                if dry_run.live()
+                    && !self.shadow
+                    && self.lock_file.is_some()
+                    && let Some(entry) = self
+                        .find_for(&package, &instance)
+                        .filter(|e| e.spawn_record.is_some() || e.has_dispatch_intent())
+                {
+                    let parked = crate::worker_log::parked(std::slice::from_ref(entry));
+                    self.merged_away_runs.extend(parked);
+                }
+                if let Some((spawn, _)) = self.take_spawn_for_route(&package, &instance, dry_run)?
+                    && let Some(path) = spawn.handover_path
+                    && dry_run.live()
+                {
+                    report.cleared_handover_paths.push((path, reason));
+                }
+                if self.namespace_matches(dry_run) {
+                    self.note_stale_requeue((package, instance), run);
+                    report.requeued += 1;
                 }
             }
         }
-        // Sweep the deferred worktree cleanups: a spawn whose
-        // cache deletion could not finish when it was cleared
-        // waits here for the sweep to retry it — see
-        // `sweep_pending_target_cleanups`. The sweep runs every
-        // reclaim cycle whether or not anything was reclaimable
-        // this cycle, so a deferred cleanup is never stranded
-        // behind an idle queue.
         self.sweep_pending_target_cleanups(dry_run);
         Ok(report)
     }
@@ -13677,14 +15175,29 @@ impl Queue {
         now: u64,
         claim_window_secs: u64,
     ) -> bool {
-        let Some(path) = self.spawn_handover_path_for(package, instance) else {
+        // The file must name this entry's run and backend: a
+        // file naming another run (replaced, stale, planted)
+        // plus fresh watcher liveness must not preserve the
+        // entry indefinitely. Every path in the run's union
+        // recorded+derived set is read: a live request at the
+        // matching intent's recorded path preserves like one
+        // at the spawn's.
+        let Some(expected_run) = self.spawn_run_id_for(package, instance) else {
             return false;
         };
-        let handover = match crate::handover::HandoverFile::read_from(std::path::Path::new(&path)) {
-            Ok(handover) => handover,
-            Err(_) => return false,
-        };
-        if handover.state != crate::handover::HANDOVER_STATE_REQUESTED {
+        let live_request = self
+            .orphan_handover_paths_for(package, instance, &expected_run, None)
+            .iter()
+            .any(|path| {
+                crate::handover::HandoverFile::read_from(std::path::Path::new(path)).is_ok_and(
+                    |handover| {
+                        handover.state == crate::handover::HANDOVER_STATE_REQUESTED
+                            && handover.run_id == expected_run
+                            && handover.backend == backend
+                    },
+                )
+            });
+        if !live_request {
             return false;
         }
         let dir = match self.data_dir() {
@@ -13715,16 +15228,38 @@ impl Queue {
     /// filter plus a spawn record. Pure: no mutation, so the caller
     /// can inspect and kill first and reclaim after.
     pub fn reclaimable_spawns(&self, now: u64) -> Vec<(String, String, SpawnRecord)> {
-        self.reclaimable_entries(now)
-            .filter(|e| e.spawn_record.is_some())
-            .map(|e| {
-                (
-                    e.package.clone(),
-                    e.instance.clone(),
-                    e.spawn_record.clone().expect("filtered on spawn_record"),
-                )
-            })
-            .collect()
+        let mut spawns = Vec::new();
+        for entry in self.reclaimable_entries(now) {
+            // The matching pair reads as its union: a recorded
+            // container identity only the intent carries is
+            // inspected/killed beside the spawn's own, never
+            // left beside the escalated entry uninspected.
+            if let Some(spawn) = entry.union_spawn_record() {
+                spawns.push((entry.package.clone(), entry.instance.clone(), spawn));
+            }
+            // Every distinct dispatch-intent orphan may have a
+            // live container under its derived name (or its
+            // recorded id/name): synthesize the record the kill pass
+            // reads, backend opencode so the pass inspects/kills
+            // by name; a handover orphan has no container and
+            // inspect reports it gone.
+            for orphan in entry.distinct_orphan_intents() {
+                let container = crate::handover::derived_container_name(&orphan.run_id)
+                    .unwrap_or_else(|| format!("freshcrab-worker-{}", orphan.run_id));
+                let mut spawn = SpawnRecord::new(&orphan.run_id, &container, &container, "");
+                // The recorded identity stands exactly: a
+                // name-only or renamed orphan container is
+                // inspected/killed by its recorded name beside
+                // the derived name, never replaced by it.
+                spawn.container_id = orphan.container_id.clone();
+                spawn.container_name = orphan.container_name.clone();
+                spawn.handover_path = orphan.handover_path.clone();
+                spawn.extra_container_targets = orphan.extra_container_targets.clone();
+                spawn.extra_handover_paths = orphan.extra_handover_paths.clone();
+                spawns.push((entry.package.clone(), entry.instance.clone(), spawn));
+            }
+        }
+        spawns
     }
 
     /// Escalate locks whose content has not advanced for the
@@ -16017,6 +17552,1826 @@ mod tests {
             Some("file SR 1401757 for foo")
         );
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn escalate_keeps_dispatch_intent_without_spawn_record() {
+        // Intent-only crash residue: the intent is the only
+        // record of a possible orphan worker. Escalating (any
+        // caller: content-silence, stale-fix, declined gate,
+        // submitter) must not clear it, or a later unpark or
+        // refresh dispatches beside the orphan. The dispatch
+        // guard / reclaim clear it after stopping the orphan.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        q.lock_entry("foo", "dispatcher", 1000, &live()).unwrap();
+        q.record_dispatch_intent_for("foo", "", "orphan-run", 1000, &live())
+            .unwrap();
+        q.escalate("foo", "content silence", &live()).unwrap();
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        assert_eq!(
+            entry.dispatch_intent.as_ref().map(|i| i.run_id.as_str()),
+            Some("orphan-run"),
+            "escalate cleared the only orphan record"
+        );
+        // Refresh parks over the standing intent instead of
+        // flipping pending beside the orphan, and the park
+        // itself keeps the intent for reclaim/dispatch.
+        let refreshed = q
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "2.0",
+                    "2.1",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &live(),
+            )
+            .unwrap();
+        assert!(refreshed.is_none(), "refresh must park over the intent");
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        assert_eq!(
+            entry.dispatch_intent.as_ref().map(|i| i.run_id.as_str()),
+            Some("orphan-run"),
+            "refresh park cleared the only orphan record"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn claim_and_takeover_refuse_dispatch_intent_without_spawn() {
+        // An external claim / stale-lock takeover must not start
+        // work beside a possible orphan container/handover: the
+        // queue owns no container kill, so reclaim/dispatch own
+        // the intent residue, like an unreconciled action intent.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        q.lock_entry("foo", "dispatcher", 1000, &live()).unwrap();
+        q.record_dispatch_intent_for("foo", "", "orphan-run", 1000, &live())
+            .unwrap();
+        // Stale-lock takeover refuses.
+        let err = q
+            .reconcile_stale_lock_for("foo", "", "worker-2", 8201, &live())
+            .unwrap_err();
+        assert!(
+            format!("{err}").contains("dispatch intent"),
+            "unexpected: {err}"
+        );
+        // Claim with the lock gone refuses too.
+        q.unlock_entry("foo", &live()).unwrap();
+        let err = q
+            .claim_entry_for("foo", "", "worker-2", None, &live())
+            .unwrap_err();
+        assert!(
+            format!("{err}").contains("dispatch intent"),
+            "unexpected: {err}"
+        );
+        let entry = q.find("foo").unwrap();
+        assert!(entry.lock.is_none(), "refused claim took the lock");
+        assert_eq!(
+            entry.dispatch_intent.as_ref().map(|i| i.run_id.as_str()),
+            Some("orphan-run")
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn mark_filed_keeps_dispatch_intent_without_spawn_record() {
+        // A landed filing does not prove the intent orphan
+        // stopped: clearing would lose its only record and a
+        // later refresh would dispatch beside it.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        q.lock_entry("foo", "dispatcher", 1000, &live()).unwrap();
+        q.record_dispatch_intent_for("foo", "", "orphan-run", 1000, &live())
+            .unwrap();
+        q.mark_filed("foo", "1400001", &live()).unwrap();
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "done");
+        assert_eq!(
+            entry.dispatch_intent.as_ref().map(|i| i.run_id.as_str()),
+            Some("orphan-run"),
+            "mark_filed cleared the only orphan record"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn dry_run_reclaim_keeps_dispatch_intent() {
+        // A dry-run reclaim changes no queue state: the final
+        // intent arm escalates and clears the spawn through
+        // dry-run-gated helpers, and the dispatch intent clear
+        // must be gated the same way, or the in-memory queue
+        // loses the orphan record a later live save persists.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        q.lock_entry("foo", "dispatcher", 1000, &live()).unwrap();
+        q.record_dispatch_intent_for("foo", "", "orphan-run", 1000, &live())
+            .unwrap();
+        q.reclaim_stale(4600, &dry(), &|_| crate::config::DEFAULT_CLAIM_WINDOW_SECS)
+            .unwrap();
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert_eq!(
+            entry.dispatch_intent.as_ref().map(|i| i.run_id.as_str()),
+            Some("orphan-run"),
+            "dry-run reclaim cleared the dispatch intent in memory"
+        );
+        // The live reclaim escalates and clears it: the kill
+        // pass and revoke resolved the orphan.
+        q.reclaim_stale(4600, &live(), &|_| crate::config::DEFAULT_CLAIM_WINDOW_SECS)
+            .unwrap();
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        assert!(
+            entry.dispatch_intent.is_none(),
+            "live reclaim kept the resolved dispatch intent"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn dispatch_intent_record_refusals_and_run_exact_clear_restore() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        q.lock_entry("foo", "dispatcher", 1000, &live()).unwrap();
+        // Invalid run ids never record: they are path/container
+        // components on every later derivation.
+        for bad in ["", "../escape", "a/b", "-leading", "has space"] {
+            assert!(
+                q.record_dispatch_intent_for("foo", "", bad, 1000, &live())
+                    .is_err(),
+                "invalid run id {bad:?} recorded"
+            );
+        }
+        q.record_dispatch_intent_for("foo", "", "run-a", 1000, &live())
+            .unwrap();
+        // A second intent refuses while one stands.
+        let err = q
+            .record_dispatch_intent_for("foo", "", "run-b", 1000, &live())
+            .unwrap_err();
+        assert!(format!("{err}").contains("run-a"), "unexpected: {err}");
+        // Clear is run-exact: another run's clear keeps it.
+        q.clear_dispatch_intent_run_for("foo", "", "run-b");
+        assert!(q.find("foo").unwrap().has_dispatch_intent());
+        // Restore of a distinct run preserves both orphans.
+        q.restore_dispatch_intent_for("foo", "", DispatchIntent::new("run-b", "1000"));
+        let runs: Vec<String> = q
+            .find("foo")
+            .unwrap()
+            .dispatch_intents()
+            .iter()
+            .map(|i| i.run_id.clone())
+            .collect();
+        assert_eq!(runs, vec!["run-a".to_string(), "run-b".to_string()]);
+        // Clearing the primary promotes the extra.
+        q.clear_dispatch_intent_run_for("foo", "", "run-a");
+        assert_eq!(
+            q.find("foo")
+                .unwrap()
+                .dispatch_intent
+                .as_ref()
+                .map(|i| i.run_id.as_str()),
+            Some("run-b")
+        );
+        q.clear_dispatch_intent_for("foo", "");
+        assert!(!q.find("foo").unwrap().has_dispatch_intent());
+        // A standing spawn refuses a fresh intent.
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new(
+                "run-c",
+                "cid-c",
+                "freshcrab-worker-run-c",
+                "/srv/work/run-c",
+            ),
+            &live(),
+        )
+        .unwrap();
+        assert!(
+            q.record_dispatch_intent_for("foo", "", "run-d", 1000, &live())
+                .is_err()
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn mismatched_spawn_and_intent_are_distinct_orphans() {
+        // Spawn B beside intent A: B is not A's duplicate, and
+        // no outcome clear (escalate, mark_filed) may drop A.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        q.lock_entry("foo", "dispatcher", 1000, &live()).unwrap();
+        q.record_dispatch_intent_for("foo", "", "run-a", 1000, &live())
+            .unwrap();
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new(
+                "run-b",
+                "cid-b",
+                "freshcrab-worker-run-b",
+                "/srv/work/run-b",
+            ),
+            &live(),
+        )
+        .unwrap();
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.spawn_record.as_ref().unwrap().run_id, "run-b");
+        assert_eq!(
+            entry.distinct_orphan_intents()[0].run_id,
+            "run-a",
+            "mismatched intent cleared as the spawn's duplicate"
+        );
+        q.escalate("foo", "triage", &live()).unwrap();
+        assert_eq!(
+            q.find("foo").unwrap().distinct_orphan_intents()[0].run_id,
+            "run-a"
+        );
+        q.mark_filed("foo", "1400001", &live()).unwrap();
+        assert_eq!(
+            q.find("foo").unwrap().distinct_orphan_intents()[0].run_id,
+            "run-a",
+            "mark_filed cleared a distinct orphan intent"
+        );
+        // Refresh parks over the distinct orphan even on a
+        // terminal entry.
+        let refreshed = q
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "2.0",
+                    "2.1",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &live(),
+            )
+            .unwrap();
+        assert!(refreshed.is_none(), "refresh must park over run-a");
+        assert!(q.find("foo").unwrap().has_dispatch_intent());
+        let _ = fs::remove_file(&path);
+
+        // A matching spawn replaces its intent.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        q.lock_entry("foo", "dispatcher", 1000, &live()).unwrap();
+        q.record_dispatch_intent_for("foo", "", "run-a", 1000, &live())
+            .unwrap();
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new(
+                "run-a",
+                "cid-a",
+                "freshcrab-worker-run-a",
+                "/srv/work/run-a",
+            ),
+            &live(),
+        )
+        .unwrap();
+        assert!(!q.find("foo").unwrap().has_dispatch_intent());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn dedup_carry_preserves_every_distinct_run() {
+        let mut kept = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        kept.add_dispatch_intent(DispatchIntent::new("run-a", "1000"));
+        kept.spawn_record = Some(SpawnRecord::new(
+            "run-b",
+            "cid-b",
+            "freshcrab-worker-run-b",
+            "/srv/work/run-b",
+        ));
+        let mut dropped = kept.clone();
+        dropped.dispatch_intent = Some(DispatchIntent::new("run-c", "1000"));
+        dropped.dispatch_orphans = Vec::new();
+        dropped.spawn_record = Some(SpawnRecord::new(
+            "run-d",
+            "cid-d",
+            "freshcrab-worker-run-d",
+            "/srv/work/run-d",
+        ));
+        carry_lock_intent(&mut kept, &dropped);
+        let mut runs: Vec<String> = kept
+            .dispatch_intents()
+            .iter()
+            .map(|i| i.run_id.clone())
+            .collect();
+        runs.sort();
+        assert_eq!(
+            runs,
+            vec![
+                "run-a".to_string(),
+                "run-c".to_string(),
+                "run-d".to_string()
+            ],
+            "dedup discarded a distinct orphan run"
+        );
+        let run_d = kept
+            .dispatch_intents()
+            .into_iter()
+            .find(|i| i.run_id == "run-d")
+            .unwrap();
+        assert_eq!(run_d.container_id.as_deref(), Some("cid-d"));
+        assert_eq!(
+            run_d.container_name.as_deref(),
+            Some("freshcrab-worker-run-d"),
+            "dedup carry dropped the recorded container name"
+        );
+        assert_eq!(kept.spawn_record.as_ref().unwrap().run_id, "run-b");
+
+        // Dropped spawn carries when the kept entry has none,
+        // clearing only its matching intent.
+        let mut kept = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        kept.add_dispatch_intent(DispatchIntent::new("run-a", "1000"));
+        kept.add_dispatch_intent(DispatchIntent::new("run-b", "1000"));
+        let mut dropped = kept.clone();
+        dropped.dispatch_intent = None;
+        dropped.dispatch_orphans = Vec::new();
+        dropped.spawn_record = Some(SpawnRecord::new(
+            "run-b",
+            "cid-b",
+            "freshcrab-worker-run-b",
+            "/srv/work/run-b",
+        ));
+        carry_lock_intent(&mut kept, &dropped);
+        assert_eq!(kept.spawn_record.as_ref().unwrap().run_id, "run-b");
+        assert_eq!(
+            kept.distinct_orphan_intents()[0].run_id,
+            "run-a",
+            "distinct intent must survive the carried spawn"
+        );
+    }
+
+    #[test]
+    fn claim_naming_the_intent_run_proceeds_distinct_refuses() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        q.lock_entry("foo", "dispatcher", 1000, &live()).unwrap();
+        q.record_dispatch_intent_for("foo", "", "orphan-run", 1000, &live())
+            .unwrap();
+        q.unlock_entry("foo", &live()).unwrap();
+        // A different run may not claim beside the orphan.
+        let err = q
+            .claim_entry_for("foo", "", "worker-2", Some("other-run"), &live())
+            .unwrap_err();
+        assert!(format!("{err}").contains("orphan-run"), "unexpected: {err}");
+        // The intent's own worker claiming its run proceeds;
+        // the intent stands as its record.
+        q.claim_entry_for("foo", "", "worker-2", Some("orphan-run"), &live())
+            .unwrap();
+        let entry = q.find("foo").unwrap();
+        assert!(entry.lock.is_some());
+        assert_eq!(
+            entry.dispatch_intent.as_ref().map(|i| i.run_id.as_str()),
+            Some("orphan-run")
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn claim_takeover_transition_refuse_distinct_opencode_spawn() {
+        // A stale other-holder lock beside a distinct
+        // opencode spawn must not clear the spawn record
+        // without stopping its container — the queue owns no
+        // container kill, so every claim/takeover/transition
+        // path refuses and keeps the spawn for reclaim (whose
+        // kill pass stops it) or the dispatch guard.
+        let setup = |intent_run: Option<&str>| {
+            let path = tmp_path();
+            let mut q = Queue::open(&path).unwrap();
+            add_foo(&mut q);
+            q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
+            if let Some(run) = intent_run {
+                q.record_dispatch_intent_for("foo", "", run, 1000, &live())
+                    .unwrap();
+            }
+            q.record_spawn_for(
+                "foo",
+                "",
+                SpawnRecord::new(
+                    "spawn-run",
+                    "cid-spawn",
+                    "freshcrab-worker-spawn-run",
+                    "/srv/work/spawn-run",
+                ),
+                &live(),
+            )
+            .unwrap();
+            (path, q)
+        };
+        // Claim naming the distinct intent run.
+        let (path, mut q) = setup(Some("intent-run"));
+        let err = q
+            .claim_entry_for("foo", "", "worker-2", Some("intent-run"), &live())
+            .unwrap_err();
+        assert!(format!("{err}").contains("spawn-run"), "unexpected: {err}");
+        let entry = q.find("foo").unwrap();
+        assert_eq!(
+            entry.spawn_record.as_ref().map(|s| s.run_id.as_str()),
+            Some("spawn-run"),
+            "refused claim cleared the distinct spawn"
+        );
+        assert_eq!(entry.lock.as_ref().unwrap().locked_by, "worker-1");
+        let _ = fs::remove_file(&path);
+        // Claim naming a replacement run, intent matching spawn.
+        let (path, mut q) = setup(Some("spawn-run"));
+        // record_spawn cleared the matching intent; restore it
+        // so the pair stands like a crash residue pair.
+        q.add_dispatch_intent_for("foo", "", DispatchIntent::new("spawn-run", "1000"));
+        let err = q
+            .claim_entry_for("foo", "", "worker-2", Some("replacement-run"), &live())
+            .unwrap_err();
+        assert!(format!("{err}").contains("spawn-run"), "unexpected: {err}");
+        assert!(q.find("foo").unwrap().spawn_record.is_some());
+        let _ = fs::remove_file(&path);
+        // Unnamed transition beside the distinct spawn.
+        let (path, mut q) = setup(None);
+        let err = q
+            .transition_to_working_for("foo", "", "worker-2", None, 8201, &live())
+            .unwrap_err();
+        assert!(format!("{err}").contains("spawn-run"), "unexpected: {err}");
+        assert!(q.find("foo").unwrap().spawn_record.is_some());
+        assert_eq!(
+            q.find("foo").unwrap().lock.as_ref().unwrap().locked_by,
+            "worker-1"
+        );
+        let _ = fs::remove_file(&path);
+        // Bare stale-lock reconcile (event paths).
+        let (path, mut q) = setup(None);
+        let err = q
+            .reconcile_stale_lock_for("foo", "", "worker-2", 8201, &live())
+            .unwrap_err();
+        assert!(format!("{err}").contains("spawn-run"), "unexpected: {err}");
+        assert!(q.find("foo").unwrap().spawn_record.is_some());
+        let _ = fs::remove_file(&path);
+        // The spawn's own run claiming itself still proceeds.
+        let (path, mut q) = setup(None);
+        q.claim_entry_for("foo", "", "worker-2", Some("spawn-run"), &live())
+            .unwrap();
+        assert!(q.find("foo").unwrap().spawn_record.is_some());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn unnamed_claim_transition_event_refuse_container_spawn_without_stale_lock() {
+        // No stale lock stands (lock absent, or the claimant's
+        // own) and the intent matches the spawn, so neither the
+        // intent guard nor stale takeover fires: an unnamed
+        // claim, transition, or working event must still refuse
+        // beside the possibly-live container spawn — unnamed
+        // cannot prove it is that spawn's own worker. The
+        // spawn's own named claim proceeds.
+        let setup = |own_lock: bool| {
+            let path = tmp_path();
+            let mut q = Queue::open(&path).unwrap();
+            add_foo(&mut q);
+            q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
+            q.record_dispatch_intent_for("foo", "", "spawn-run", 1000, &live())
+                .unwrap();
+            q.record_spawn_for(
+                "foo",
+                "",
+                SpawnRecord::new(
+                    "spawn-run",
+                    "cid-spawn",
+                    "freshcrab-worker-spawn-run",
+                    "/srv/work/spawn-run",
+                ),
+                &live(),
+            )
+            .unwrap();
+            // Matching intent+spawn pair stands, like crash residue.
+            q.add_dispatch_intent_for("foo", "", DispatchIntent::new("spawn-run", "1000"));
+            if own_lock {
+                q.entries[0].lock = Some(ItemLock::new("worker-2", now_unix()));
+            } else {
+                q.unlock_entry("foo", &live()).unwrap();
+            }
+            (path, q)
+        };
+        for own_lock in [false, true] {
+            // Unnamed claim.
+            let (path, mut q) = setup(own_lock);
+            let err = q
+                .claim_entry_for("foo", "", "worker-2", None, &live())
+                .unwrap_err();
+            assert!(format!("{err}").contains("spawn-run"), "unexpected: {err}");
+            assert!(q.find("foo").unwrap().spawn_record.is_some());
+            if !own_lock {
+                assert!(
+                    q.find("foo").unwrap().lock.is_none(),
+                    "refused claim took the lock"
+                );
+            }
+            let _ = fs::remove_file(&path);
+            // Unnamed transition.
+            let (path, mut q) = setup(own_lock);
+            let err = q
+                .transition_to_working_for("foo", "", "worker-2", None, now_unix(), &live())
+                .unwrap_err();
+            assert!(format!("{err}").contains("spawn-run"), "unexpected: {err}");
+            assert!(q.find("foo").unwrap().spawn_record.is_some());
+            let _ = fs::remove_file(&path);
+            // Working board event (unnamed by construction).
+            let (path, mut q) = setup(own_lock);
+            let err = q
+                .record_external_event(
+                    "foo",
+                    "",
+                    &ExternalEvent {
+                        to: "updating".to_string(),
+                        agent: "worker-2".to_string(),
+                        event: "transition".to_string(),
+                        blocker: None,
+                        ask: None,
+                        options: Vec::new(),
+                        factory_version: None,
+                        upstream_version: None,
+                    },
+                    &live(),
+                )
+                .unwrap_err();
+            assert!(format!("{err}").contains("spawn-run"), "unexpected: {err}");
+            assert!(q.find("foo").unwrap().spawn_record.is_some());
+            let _ = fs::remove_file(&path);
+            // The spawn's own named claim proceeds, lock absent or own.
+            let (path, mut q) = setup(own_lock);
+            q.claim_entry_for("foo", "", "worker-2", Some("spawn-run"), &live())
+                .unwrap();
+            assert!(q.find("foo").unwrap().spawn_record.is_some());
+            assert_eq!(
+                q.find("foo").unwrap().lock.as_ref().unwrap().locked_by,
+                "worker-2"
+            );
+            let _ = fs::remove_file(&path);
+        }
+    }
+
+    #[test]
+    fn claim_intent_run_over_stale_lock_keeps_its_own_handover() {
+        // The intent run's own claim over a stale other-holder
+        // lock drops only the lock: its handover is the
+        // claimant's live request, never revoked by the
+        // takeover reconcile.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut q = Queue::open(path.to_str().unwrap()).unwrap();
+        add_foo(&mut q);
+        q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
+        let handover = write_test_handover(dir.path(), "run-a.json", "run-a", "working");
+        let mut intent = DispatchIntent::new("run-a", "1000");
+        intent.handover_path = Some(handover.to_string_lossy().to_string());
+        q.add_dispatch_intent_for("foo", "", intent);
+        q.claim_entry_for("foo", "", "worker-2", Some("run-a"), &live())
+            .unwrap();
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.lock.as_ref().unwrap().locked_by, "worker-2");
+        assert!(entry.has_dispatch_intent(), "own intent stands");
+        let text = fs::read_to_string(&handover).unwrap();
+        assert!(
+            text.contains("\"working\""),
+            "own handover revoked by takeover: {text}"
+        );
+    }
+
+    #[test]
+    fn same_run_intent_merge_keeps_complementary_identity() {
+        // Merging two records of one run must union the
+        // container/handover halves, never swap one for the
+        // other; the dedup view merges the same way.
+        let mut entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        let mut with_container = DispatchIntent::new("run-a", "1000");
+        with_container.container_id = Some("cid-a".to_string());
+        with_container.container_name = Some("renamed-a".to_string());
+        entry.add_dispatch_intent(with_container);
+        let mut with_handover = DispatchIntent::new("run-a", "900");
+        with_handover.handover_path = Some("/srv/handover/run-a.json".to_string());
+        entry.add_dispatch_intent(with_handover);
+        let intents = entry.dispatch_intents();
+        assert_eq!(intents.len(), 1);
+        assert_eq!(intents[0].container_id.as_deref(), Some("cid-a"));
+        assert_eq!(
+            intents[0].container_name.as_deref(),
+            Some("renamed-a"),
+            "merge dropped the recorded container name"
+        );
+        assert_eq!(
+            intents[0].handover_path.as_deref(),
+            Some("/srv/handover/run-a.json")
+        );
+        assert_eq!(intents[0].recorded_at, "900", "earliest record stands");
+        // Reverse order merges identically.
+        let mut entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        let mut with_handover = DispatchIntent::new("run-a", "1000");
+        with_handover.handover_path = Some("/srv/handover/run-a.json".to_string());
+        entry.add_dispatch_intent(with_handover);
+        let mut with_container = DispatchIntent::new("run-a", "1000");
+        with_container.container_id = Some("cid-a".to_string());
+        entry.add_dispatch_intent(with_container);
+        let intents = entry.dispatch_intents();
+        assert_eq!(intents[0].container_id.as_deref(), Some("cid-a"));
+        assert_eq!(
+            intents[0].handover_path.as_deref(),
+            Some("/srv/handover/run-a.json")
+        );
+        // A stored duplicate (primary + orphan, same run)
+        // merges in the dedup view instead of first-wins.
+        let mut primary = DispatchIntent::new("run-a", "1000");
+        primary.container_id = Some("cid-a".to_string());
+        entry.dispatch_intent = Some(primary);
+        let mut orphan = DispatchIntent::new("run-a", "1000");
+        orphan.handover_path = Some("/srv/handover/run-a.json".to_string());
+        entry.dispatch_orphans = vec![orphan];
+        let intents = entry.dispatch_intents();
+        assert_eq!(intents.len(), 1);
+        assert_eq!(intents[0].container_id.as_deref(), Some("cid-a"));
+        assert_eq!(
+            intents[0].handover_path.as_deref(),
+            Some("/srv/handover/run-a.json")
+        );
+    }
+
+    #[test]
+    fn reclaim_revokes_recorded_and_derived_handover_paths() {
+        // Reclaim revokes both the recorded and the
+        // derived handover path for a run, like the dispatcher
+        // authority — a live file at the derived path must not
+        // survive the record clearing.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut q = Queue::open(path.to_str().unwrap()).unwrap();
+        add_foo(&mut q);
+        q.lock_entry("foo", "dispatcher", 1000, &live()).unwrap();
+        let recorded = write_test_handover(dir.path(), "recorded.json", "run-a", "working");
+        let derived_dir = dir.path().join("handover");
+        fs::create_dir_all(&derived_dir).unwrap();
+        let derived = write_test_handover(&derived_dir, "run-a.json", "run-a", "working");
+        let mut intent = DispatchIntent::new("run-a", "1000");
+        intent.handover_path = Some(recorded.to_string_lossy().to_string());
+        q.add_dispatch_intent_for("foo", "", intent);
+        // First reclaim revokes both and parks for attestation.
+        q.reclaim_stale(4600, &live(), &|_| crate::config::DEFAULT_CLAIM_WINDOW_SECS)
+            .unwrap();
+        for file in [&recorded, &derived] {
+            let text = fs::read_to_string(file).unwrap();
+            assert!(
+                text.contains("\"revoked\""),
+                "handover at {} not revoked: {text}",
+                file.display()
+            );
+        }
+        assert!(
+            q.find("foo").unwrap().has_dispatch_intent(),
+            "attestation park keeps the intent"
+        );
+        // Past the window the record clears.
+        q.reclaim_stale(8201, &live(), &|_| crate::config::DEFAULT_CLAIM_WINDOW_SECS)
+            .unwrap();
+        assert!(!q.find("foo").unwrap().has_dispatch_intent());
+    }
+
+    #[test]
+    fn distinct_intent_gets_its_own_attestation_window() {
+        // The attestation anchor is per run. A distinct
+        // intent revoked after an earlier run's anchor expired
+        // parks for its own window instead of resolving at once
+        // on the stale anchor.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut q = Queue::open(path.to_str().unwrap()).unwrap();
+        add_foo(&mut q);
+        q.set_status("foo", "in_progress", &live()).unwrap();
+        q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
+        let spawn_handover = write_test_handover(dir.path(), "run-a.json", "run-a", "revoked");
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new_muse("run-a", spawn_handover.to_str().unwrap(), "/tmp/run-a"),
+            &live(),
+        )
+        .unwrap();
+        let intent_handover = write_test_handover(dir.path(), "run-b.json", "run-b", "working");
+        let mut intent = DispatchIntent::new("run-b", "1000");
+        intent.handover_path = Some(intent_handover.to_string_lossy().to_string());
+        q.add_dispatch_intent_for("foo", "", intent);
+        // The spawn run's anchor expired long ago.
+        q.entries[0].revoked_at = Some("1000".to_string());
+        q.reclaim_stale(10000, &live(), &|_| {
+            crate::config::DEFAULT_CLAIM_WINDOW_SECS
+        })
+        .unwrap();
+        let entry = q.find("foo").unwrap();
+        assert!(
+            entry.dispatch_intents().iter().any(|i| i.run_id == "run-b"),
+            "distinct intent resolved on the spawn run's expired anchor"
+        );
+        // Past run-b's own window it resolves and clears.
+        q.reclaim_stale(13601, &live(), &|_| {
+            crate::config::DEFAULT_CLAIM_WINDOW_SECS
+        })
+        .unwrap();
+        assert!(
+            !q.find("foo")
+                .unwrap()
+                .dispatch_intents()
+                .iter()
+                .any(|i| i.run_id == "run-b"),
+            "distinct intent kept past its own window"
+        );
+    }
+
+    #[test]
+    fn declined_gate_keeps_distinct_intent_clears_matching() {
+        // The declined-filing gate's inline escalate
+        // clears only the intent duplicating the spawn; a
+        // distinct orphan intent stands.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        q.lock_entry("foo", "dispatcher", 1000, &live()).unwrap();
+        q.record_dispatch_intent_for("foo", "", "run-b", 1000, &live())
+            .unwrap();
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new(
+                "run-a",
+                "cid-a",
+                "freshcrab-worker-run-a",
+                "/srv/work/run-a",
+            ),
+            &live(),
+        )
+        .unwrap();
+        q.add_dispatch_intent_for("foo", "", DispatchIntent::new("run-a", "1000"));
+        q.unlock_entry("foo", &live()).unwrap();
+        q.entries[0].status = "done".to_string();
+        q.entries[0].declined_filing = Some(DeclinedFiling {
+            sr_id: "1400001".to_string(),
+            decliner: "carol".to_string(),
+            comment: "please fix the spec".to_string(),
+            upstream_version: "2.0".to_string(),
+        });
+        let refreshed = q
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &live(),
+            )
+            .unwrap();
+        assert!(refreshed.is_none(), "declined gate must park the refresh");
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        let runs: Vec<String> = entry
+            .dispatch_intents()
+            .iter()
+            .map(|i| i.run_id.clone())
+            .collect();
+        assert_eq!(
+            runs,
+            vec!["run-b".to_string()],
+            "distinct intent stands, matching duplicate clears"
+        );
+        assert!(entry.spawn_record.is_some(), "spawn stands");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn park_refresh_terminal_distinct_intent_escalates_inline() {
+        // A terminal entry whose refresh parks over a
+        // distinct orphan intent escalates inline (journal +
+        // reason), keeps the distinct intent, and clears only
+        // the spawn-matching duplicate.
+        for status in ["done", "cancelled"] {
+            let path = tmp_path();
+            let mut q = Queue::open(&path).unwrap();
+            add_foo(&mut q);
+            q.lock_entry("foo", "dispatcher", 1000, &live()).unwrap();
+            q.record_dispatch_intent_for("foo", "", "run-b", 1000, &live())
+                .unwrap();
+            q.record_spawn_for(
+                "foo",
+                "",
+                SpawnRecord::new(
+                    "run-a",
+                    "cid-a",
+                    "freshcrab-worker-run-a",
+                    "/srv/work/run-a",
+                ),
+                &live(),
+            )
+            .unwrap();
+            q.add_dispatch_intent_for("foo", "", DispatchIntent::new("run-a", "1000"));
+            q.unlock_entry("foo", &live()).unwrap();
+            q.entries[0].status = status.to_string();
+            let refreshed = q
+                .add(
+                    QueueEntry::new(
+                        "foo",
+                        "1.9",
+                        "2.1",
+                        "repology",
+                        &Target::Factory,
+                        UpdateKind::Routine,
+                    ),
+                    DedupChecks::none(),
+                    &live(),
+                )
+                .unwrap();
+            assert!(refreshed.is_none(), "{status}: refresh must park");
+            let entry = q.find("foo").unwrap();
+            assert_eq!(entry.status, "escalated", "{status}");
+            let reason = entry.escalation_reason.clone().unwrap();
+            assert!(reason.contains("run-b"), "{status}: {reason}");
+            let runs: Vec<String> = entry
+                .dispatch_intents()
+                .iter()
+                .map(|i| i.run_id.clone())
+                .collect();
+            assert_eq!(runs, vec!["run-b".to_string()], "{status}");
+            assert!(entry.spawn_record.is_some(), "{status}: spawn stands");
+            assert!(
+                entry
+                    .events
+                    .iter()
+                    .any(|e| e.event == "escalated" && e.to == "waiting-user"),
+                "{status}: inline escalate journals"
+            );
+            let _ = fs::remove_file(&path);
+        }
+    }
+
+    #[test]
+    fn retire_landed_refuses_spawn_or_intent_residue() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        q.lock_entry("foo", "dispatcher", 1000, &live()).unwrap();
+        q.record_dispatch_intent_for("foo", "", "run-a", 1000, &live())
+            .unwrap();
+        assert!(
+            !q.retire_landed_for("foo", "", &live()),
+            "retire cleared an unresolved intent"
+        );
+        assert!(q.find("foo").unwrap().has_dispatch_intent());
+        q.clear_dispatch_intent_for("foo", "");
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new(
+                "run-b",
+                "cid-b",
+                "freshcrab-worker-run-b",
+                "/srv/work/run-b",
+            ),
+            &live(),
+        )
+        .unwrap();
+        assert!(
+            !q.retire_landed_for("foo", "", &live()),
+            "retire cleared an unresolved spawn"
+        );
+        assert!(q.find("foo").unwrap().spawn_record.is_some());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn dispatch_orphans_and_identity_serde_round_trip() {
+        let mut entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        let mut intent = DispatchIntent::new("run-a", "1000");
+        intent.container_id = Some("cid-a".to_string());
+        intent.handover_path = Some("/srv/handover/run-a.json".to_string());
+        entry.add_dispatch_intent(intent);
+        entry.add_dispatch_intent(DispatchIntent::new("run-b", "1000"));
+        let json = serde_json::to_string(&entry).unwrap();
+        let back: QueueEntry = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.dispatch_intents(), entry.dispatch_intents());
+        assert_eq!(
+            back.dispatch_intent
+                .as_ref()
+                .unwrap()
+                .container_id
+                .as_deref(),
+            Some("cid-a")
+        );
+        // Older queue files without the fields load empty.
+        let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        value.as_object_mut().unwrap().remove("dispatch_orphans");
+        value
+            .get_mut("dispatch_intent")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("container_id");
+        let back: QueueEntry = serde_json::from_value(value).unwrap();
+        assert!(back.dispatch_orphans.is_empty());
+        assert!(
+            back.dispatch_intent
+                .as_ref()
+                .unwrap()
+                .container_id
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn reclaim_permanent_revoke_failure_keeps_the_intent() {
+        // A permanently unreadable handover: revoke did not
+        // resolve the orphan, so reclaim escalates for triage
+        // but keeps the intent record — clearing it would claim
+        // a stop that never happened.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut q = Queue::open(path.to_str().unwrap()).unwrap();
+        add_foo(&mut q);
+        q.lock_entry("foo", "dispatcher", 1000, &live()).unwrap();
+        let handover = dir.path().join("run-a.json");
+        fs::write(&handover, "{}").unwrap();
+        let mut intent = DispatchIntent::new("run-a", "1000");
+        intent.handover_path = Some(handover.to_string_lossy().to_string());
+        q.add_dispatch_intent_for("foo", "", intent);
+        q.reclaim_stale(4600, &live(), &|_| crate::config::DEFAULT_CLAIM_WINDOW_SECS)
+            .unwrap();
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        assert_eq!(
+            entry.dispatch_intent.as_ref().map(|i| i.run_id.as_str()),
+            Some("run-a"),
+            "reclaim cleared an intent whose revoke never resolved"
+        );
+    }
+
+    #[test]
+    fn reclaimable_spawns_cover_every_distinct_orphan_run() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        q.lock_entry("foo", "dispatcher", 1000, &live()).unwrap();
+        q.record_dispatch_intent_for("foo", "", "run-a", 1000, &live())
+            .unwrap();
+        q.add_dispatch_intent_for(
+            "foo",
+            "",
+            DispatchIntent::from_spawn(&SpawnRecord::new(
+                "run-b",
+                "cid-b",
+                "renamed-run-b",
+                "/srv/work/run-b",
+            )),
+        );
+        let spawns = q.reclaimable_spawns(4600);
+        let mut runs: Vec<&str> = spawns.iter().map(|(_, _, s)| s.run_id.as_str()).collect();
+        runs.sort();
+        assert_eq!(runs, vec!["run-a", "run-b"]);
+        let run_b = spawns.iter().find(|(_, _, s)| s.run_id == "run-b").unwrap();
+        assert_eq!(run_b.2.container_id.as_deref(), Some("cid-b"));
+        assert_eq!(
+            run_b.2.container_name.as_deref(),
+            Some("renamed-run-b"),
+            "reclaim kill pass lost the recorded container name"
+        );
+        assert_eq!(
+            run_b.2.container_targets().unwrap(),
+            vec![
+                "freshcrab-worker-run-b".to_string(),
+                "cid-b".to_string(),
+                "renamed-run-b".to_string()
+            ],
+            "identity set is derived + recorded id + recorded name"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn matching_pair_identity_unions_into_reclaimable_spawn_and_clear() {
+        // Same-run spawn+intent pair, mixed halves: the muse
+        // spawn carries only its handover path, the matching
+        // intent carries the recorded container id/name and a
+        // second handover path. Every read of the pair (the
+        // reclaim kill snapshot, the duplicate clear) must see
+        // the union identity set, never the spawn half alone.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        q.lock_entry("foo", "dispatcher", 1000, &live()).unwrap();
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new_muse("run-a", "/srv/handover/spawn-a.json", "/srv/work/run-a"),
+            &live(),
+        )
+        .unwrap();
+        let mut intent = DispatchIntent::new("run-a", "1000");
+        intent.container_id = Some("cid-a".to_string());
+        intent.container_name = Some("renamed-a".to_string());
+        intent.handover_path = Some("/srv/handover/intent-a.json".to_string());
+        q.add_dispatch_intent_for("foo", "", intent);
+        let spawns = q.reclaimable_spawns(4600);
+        assert_eq!(spawns.len(), 1, "matching pair is one run: {spawns:?}");
+        assert!(
+            spawns[0].2.container_bearing(),
+            "matching intent container identity makes the pair container-bearing"
+        );
+        assert_eq!(
+            spawns[0].2.container_targets().unwrap(),
+            vec![
+                "freshcrab-worker-run-a".to_string(),
+                "cid-a".to_string(),
+                "renamed-a".to_string()
+            ],
+            "reclaim kill pass lost the matching intent identity"
+        );
+        // The duplicate clear unions into the spawn before the
+        // intent record drops: no identity half is lost.
+        q.entries[0].clear_dispatch_intent_duplicate_of_spawn();
+        let entry = q.find("foo").unwrap();
+        assert!(!entry.has_dispatch_intent(), "matching duplicate clears");
+        let spawn = entry.spawn_record.as_ref().unwrap();
+        assert!(spawn.container_bearing());
+        assert_eq!(
+            spawn.container_targets().unwrap(),
+            vec![
+                "freshcrab-worker-run-a".to_string(),
+                "cid-a".to_string(),
+                "renamed-a".to_string()
+            ],
+            "duplicate clear dropped the intent container identity"
+        );
+        let paths = q.orphan_handover_paths_for("foo", "", "run-a", None);
+        assert!(
+            paths.iter().any(|p| p == "/srv/handover/spawn-a.json"),
+            "spawn handover path lost: {paths:?}"
+        );
+        assert!(
+            paths.iter().any(|p| p == "/srv/handover/intent-a.json"),
+            "duplicate clear dropped the intent handover path: {paths:?}"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn unnamed_claim_refuses_muse_spawn_with_matching_intent_container() {
+        // A muse spawn alone is handover-only, but its matching
+        // intent carries container identity: the pair is
+        // container-bearing, so an unnamed claim/transition
+        // beside it refuses like beside an opencode spawn. The
+        // spawn's own named claim proceeds.
+        let setup = || {
+            let path = tmp_path();
+            let mut q = Queue::open(&path).unwrap();
+            add_foo(&mut q);
+            q.record_spawn_for(
+                "foo",
+                "",
+                SpawnRecord::new_muse("run-a", "/srv/handover/run-a.json", "/srv/work/run-a"),
+                &live(),
+            )
+            .unwrap();
+            let mut intent = DispatchIntent::new("run-a", "1000");
+            intent.container_id = Some("cid-a".to_string());
+            intent.container_name = Some("renamed-a".to_string());
+            q.add_dispatch_intent_for("foo", "", intent);
+            (path, q)
+        };
+        let (path, mut q) = setup();
+        let err = q
+            .claim_entry_for("foo", "", "worker-2", None, &live())
+            .unwrap_err();
+        assert!(format!("{err}").contains("run-a"), "unexpected: {err}");
+        assert!(q.find("foo").unwrap().spawn_record.is_some());
+        assert!(q.find("foo").unwrap().has_dispatch_intent());
+        let _ = fs::remove_file(&path);
+        let (path, mut q) = setup();
+        let err = q
+            .transition_to_working_for("foo", "", "worker-2", None, now_unix(), &live())
+            .unwrap_err();
+        assert!(format!("{err}").contains("run-a"), "unexpected: {err}");
+        let _ = fs::remove_file(&path);
+        let (path, mut q) = setup();
+        q.claim_entry_for("foo", "", "worker-2", Some("run-a"), &live())
+            .unwrap();
+        assert_eq!(
+            q.find("foo").unwrap().lock.as_ref().unwrap().locked_by,
+            "worker-2"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn refresh_parks_container_bearing_mixed_spawn_retire() {
+        // Refresh retire keys on container-bearing, not
+        // handover presence: a spawn carrying both a handover
+        // path and container identity (its own, or its matching
+        // intent's) parks the refresh with both records
+        // standing — revoke alone never stops the container.
+        // A handover-only pair still retires.
+        let newer = || {
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.1",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            )
+        };
+        // Muse spawn + matching intent container identity.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut q = Queue::open(path.to_str().unwrap()).unwrap();
+        add_foo(&mut q);
+        let handover = dir.path().join("run-old.json");
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new_muse("run-old", handover.to_str().unwrap(), "."),
+            &live(),
+        )
+        .unwrap();
+        q.escalate("foo", "worker stuck", &live()).unwrap();
+        let mut intent = DispatchIntent::new("run-old", "1000");
+        intent.container_name = Some("renamed-old".to_string());
+        q.add_dispatch_intent_for("foo", "", intent);
+        assert!(
+            q.add(newer(), DedupChecks::none(), &live())
+                .unwrap()
+                .is_none(),
+            "refresh retired a container-bearing pair by revoke alone"
+        );
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        assert_eq!(entry.upstream_version, "2.0");
+        assert!(entry.spawn_record.is_some(), "spawn record dropped");
+        // The park escalates, which unions the matching
+        // intent into the spawn before its duplicate clears:
+        // the container identity stands on the spawn record.
+        let spawn = entry.spawn_record.as_ref().unwrap();
+        assert!(spawn.container_bearing());
+        assert!(
+            spawn
+                .container_targets()
+                .unwrap()
+                .iter()
+                .any(|t| t == "renamed-old"),
+            "intent container identity dropped"
+        );
+        // Opencode spawn carrying a handover path too.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut q = Queue::open(path.to_str().unwrap()).unwrap();
+        add_foo(&mut q);
+        let handover = dir.path().join("run-old.json");
+        let mut spawn = SpawnRecord::new(
+            "run-old",
+            "cid-old",
+            "freshcrab-worker-run-old",
+            "/srv/work/run-old",
+        );
+        spawn.handover_path = Some(handover.to_string_lossy().to_string());
+        q.record_spawn_for("foo", "", spawn, &live()).unwrap();
+        q.escalate("foo", "worker stuck", &live()).unwrap();
+        assert!(
+            q.add(newer(), DedupChecks::none(), &live())
+                .unwrap()
+                .is_none(),
+            "refresh retired an opencode spawn by handover revoke alone"
+        );
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        assert!(entry.spawn_record.is_some(), "spawn record dropped");
+        // Handover-only matching pair retires as before.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut q = Queue::open(path.to_str().unwrap()).unwrap();
+        add_foo(&mut q);
+        let handover = dir.path().join("run-old.json");
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new_muse("run-old", handover.to_str().unwrap(), "."),
+            &live(),
+        )
+        .unwrap();
+        q.escalate("foo", "worker stuck", &live()).unwrap();
+        let mut intent = DispatchIntent::new("run-old", "1000");
+        intent.handover_path = Some(
+            dir.path()
+                .join("intent-old.json")
+                .to_string_lossy()
+                .to_string(),
+        );
+        q.add_dispatch_intent_for("foo", "", intent);
+        let refreshed = q.add(newer(), DedupChecks::none(), &live()).unwrap();
+        assert!(refreshed.is_some(), "handover-only pair must retire");
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert!(entry.spawn_record.is_none());
+        assert!(!entry.has_dispatch_intent());
+    }
+
+    #[test]
+    fn carry_lock_intent_unions_same_run_spawn_identity() {
+        // Dedup compaction: a same-run second spawn's richer
+        // identity unions into the kept spawn instead of being
+        // discarded, and a matching intent beside the carried
+        // spawn unions into it before the duplicate clears.
+        let entry = |spawn: Option<SpawnRecord>| {
+            let mut entry = QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            );
+            entry.spawn_record = spawn;
+            entry
+        };
+        // Kept muse spawn, dropped opencode spawn, same run.
+        let mut kept = entry(Some(SpawnRecord::new_muse(
+            "run-a",
+            "/srv/handover/run-a.json",
+            "/srv/work/run-a",
+        )));
+        let dropped = entry(Some(SpawnRecord::new(
+            "run-a",
+            "cid-a",
+            "renamed-a",
+            "/srv/work/run-a",
+        )));
+        carry_lock_intent(&mut kept, &dropped);
+        let spawn = kept.spawn_record.as_ref().unwrap();
+        assert!(
+            spawn.container_bearing(),
+            "same-run second spawn identity discarded"
+        );
+        assert_eq!(
+            spawn.container_targets().unwrap(),
+            vec![
+                "freshcrab-worker-run-a".to_string(),
+                "cid-a".to_string(),
+                "renamed-a".to_string()
+            ]
+        );
+        // Kept matching intent, dropped muse spawn: the carried
+        // spawn takes the intent identity, the duplicate clears.
+        let mut kept = entry(None);
+        let mut intent = DispatchIntent::new("run-a", "1000");
+        intent.container_id = Some("cid-a".to_string());
+        intent.container_name = Some("renamed-a".to_string());
+        kept.add_dispatch_intent(intent);
+        let dropped = entry(Some(SpawnRecord::new_muse(
+            "run-a",
+            "/srv/handover/run-a.json",
+            "/srv/work/run-a",
+        )));
+        carry_lock_intent(&mut kept, &dropped);
+        assert!(!kept.has_dispatch_intent(), "matching duplicate clears");
+        let spawn = kept.spawn_record.as_ref().unwrap();
+        assert_eq!(
+            spawn.container_targets().unwrap(),
+            vec![
+                "freshcrab-worker-run-a".to_string(),
+                "cid-a".to_string(),
+                "renamed-a".to_string()
+            ],
+            "carried spawn lost the matching intent identity"
+        );
+        // Kept muse spawn, dropped matching intent only.
+        let mut kept = entry(Some(SpawnRecord::new_muse(
+            "run-a",
+            "/srv/handover/run-a.json",
+            "/srv/work/run-a",
+        )));
+        let mut dropped = entry(None);
+        let mut intent = DispatchIntent::new("run-a", "1000");
+        intent.container_name = Some("renamed-a".to_string());
+        dropped.add_dispatch_intent(intent);
+        carry_lock_intent(&mut kept, &dropped);
+        assert!(!kept.has_dispatch_intent(), "matching duplicate clears");
+        let spawn = kept.spawn_record.as_ref().unwrap();
+        assert!(spawn.container_bearing());
+        assert!(
+            spawn
+                .container_targets()
+                .unwrap()
+                .iter()
+                .any(|t| t == "renamed-a"),
+            "dropped matching intent identity discarded"
+        );
+    }
+
+    #[test]
+    fn mixed_pair_refuses_cancellation_and_take_spawn_unions() {
+        // Cancellation stops exactly one identity, so a mixed
+        // pair refuses it: a handover spawn whose matching
+        // intent carries container identity, and an opencode
+        // spawn carrying a handover path. The taken spawn
+        // carries the union identity whole.
+        let setup = |spawn: SpawnRecord, intent: Option<DispatchIntent>| {
+            let path = tmp_path();
+            let mut q = Queue::open(&path).unwrap();
+            add_foo(&mut q);
+            q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
+            q.record_spawn_for("foo", "", spawn, &live()).unwrap();
+            q.set_status_for("foo", "", "in_progress", &live()).unwrap();
+            if let Some(intent) = intent {
+                q.add_dispatch_intent_for("foo", "", intent);
+            }
+            (path, q)
+        };
+        let mut intent = DispatchIntent::new("run-a", "1000");
+        intent.container_name = Some("renamed-a".to_string());
+        intent.handover_path = Some("/srv/handover/intent-a.json".to_string());
+        let (path, mut q) = setup(
+            SpawnRecord::new_muse("run-a", "/srv/handover/spawn-a.json", "/srv/work/run-a"),
+            Some(intent),
+        );
+        assert!(
+            q.find("foo")
+                .unwrap()
+                .run_request(RunAction::Cancel)
+                .is_none(),
+            "mixed handover+container pair must refuse cancellation"
+        );
+        let (taken, _) = q
+            .take_spawn_for_route("foo", "", &live())
+            .unwrap()
+            .expect("spawn taken");
+        assert!(taken.container_bearing());
+        assert!(
+            taken
+                .container_targets()
+                .unwrap()
+                .iter()
+                .any(|t| t == "renamed-a"),
+            "taken spawn lost the matching intent identity"
+        );
+        assert_eq!(
+            taken.handover_paths(),
+            vec![
+                "/srv/handover/spawn-a.json".to_string(),
+                "/srv/handover/intent-a.json".to_string()
+            ],
+            "taken spawn lost a recorded handover path"
+        );
+        assert!(!q.find("foo").unwrap().has_dispatch_intent());
+        let _ = fs::remove_file(&path);
+        // Opencode spawn with a handover path refuses too;
+        // the plain opencode spawn cancels as before.
+        let mut spawn = SpawnRecord::new("run-a", "cid-a", "freshcrab-worker-run-a", "/srv/work");
+        spawn.handover_path = Some("/srv/handover/run-a.json".to_string());
+        let (path, q) = setup(spawn, None);
+        assert!(
+            q.find("foo")
+                .unwrap()
+                .run_request(RunAction::Cancel)
+                .is_none(),
+            "opencode+handover spawn must refuse cancellation"
+        );
+        let _ = fs::remove_file(&path);
+        let (path, q) = setup(
+            SpawnRecord::new("run-a", "cid-a", "freshcrab-worker-run-a", "/srv/work"),
+            None,
+        );
+        assert!(
+            q.find("foo")
+                .unwrap()
+                .run_request(RunAction::Cancel)
+                .is_some(),
+            "plain opencode spawn cancels"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn union_slot_fill_never_hides_a_differing_identity() {
+        // A same-run record's identity filling an empty slot
+        // beside a standing identity of the same kind may name
+        // a different live container: it rides the extra set,
+        // never the slot, so collect/cancellation see the pair
+        // as mixed and refuse/park instead of resolving one
+        // identity and clearing beside the other. Only an
+        // exact-match pair (the other record names the standing
+        // identity too) fills the complementary slot.
+        let setup = |spawn: SpawnRecord, intent: DispatchIntent| {
+            let path = tmp_path();
+            let mut q = Queue::open(&path).unwrap();
+            add_foo(&mut q);
+            q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
+            q.record_spawn_for("foo", "", spawn, &live()).unwrap();
+            q.set_status_for("foo", "", "in_progress", &live()).unwrap();
+            q.add_dispatch_intent_for("foo", "", intent);
+            (path, q)
+        };
+        let intent = |fill: &dyn Fn(&mut DispatchIntent)| {
+            let mut intent = DispatchIntent::new("run-a", "1000");
+            fill(&mut intent);
+            intent
+        };
+        let opencode = |id: Option<&str>, name: Option<&str>| {
+            let mut spawn =
+                SpawnRecord::new("run-a", "cid-a", "freshcrab-worker-run-a", "/srv/work");
+            spawn.container_id = id.map(str::to_string);
+            spawn.container_name = name.map(str::to_string);
+            spawn
+        };
+        // Id-only spawn, name-only intent naming another container.
+        let (path, q) = setup(
+            opencode(Some("cid-a"), None),
+            intent(&|i| i.container_name = Some("renamed-a".to_string())),
+        );
+        let union = q.find("foo").unwrap().union_spawn_record().unwrap();
+        assert_eq!(union.container_name, None, "differing name hid in the slot");
+        assert_eq!(union.extra_container_targets, vec!["renamed-a".to_string()]);
+        assert!(
+            q.find("foo")
+                .unwrap()
+                .run_request(RunAction::Cancel)
+                .is_none(),
+            "slot-filled name identity must refuse cancellation"
+        );
+        let _ = fs::remove_file(&path);
+        // Name-only spawn, id-only intent naming another container.
+        let (path, q) = setup(
+            opencode(None, Some("renamed-a")),
+            intent(&|i| i.container_id = Some("cid-b".to_string())),
+        );
+        let union = q.find("foo").unwrap().union_spawn_record().unwrap();
+        assert_eq!(union.container_id, None, "differing id hid in the slot");
+        assert_eq!(union.extra_container_targets, vec!["cid-b".to_string()]);
+        assert!(
+            q.find("foo")
+                .unwrap()
+                .run_request(RunAction::Cancel)
+                .is_none()
+        );
+        let _ = fs::remove_file(&path);
+        // Id-only spawn, intent naming the derived container:
+        // the derived container may stand beside the recorded
+        // id, so it is an extra identity, not the spawn's name.
+        let (path, q) = setup(
+            opencode(Some("cid-a"), None),
+            intent(&|i| i.container_name = Some("freshcrab-worker-run-a".to_string())),
+        );
+        let union = q.find("foo").unwrap().union_spawn_record().unwrap();
+        assert_eq!(union.container_name, None);
+        assert_eq!(
+            union.extra_container_targets,
+            vec!["freshcrab-worker-run-a".to_string()]
+        );
+        assert!(
+            q.find("foo")
+                .unwrap()
+                .run_request(RunAction::Cancel)
+                .is_none(),
+            "derived name beside a recorded id must refuse cancellation"
+        );
+        let _ = fs::remove_file(&path);
+        // Derived-name-only spawn, id-only intent.
+        let (path, q) = setup(
+            opencode(None, Some("freshcrab-worker-run-a")),
+            intent(&|i| i.container_id = Some("cid-b".to_string())),
+        );
+        let union = q.find("foo").unwrap().union_spawn_record().unwrap();
+        assert_eq!(union.container_id, None);
+        assert_eq!(union.extra_container_targets, vec!["cid-b".to_string()]);
+        assert!(
+            q.find("foo")
+                .unwrap()
+                .run_request(RunAction::Cancel)
+                .is_none()
+        );
+        let _ = fs::remove_file(&path);
+        // Id-only spawn, intent extra target: the extra never
+        // fills the name slot beside the standing id.
+        let (path, q) = setup(
+            opencode(Some("cid-a"), None),
+            intent(&|i| i.extra_container_targets = vec!["renamed-x".to_string()]),
+        );
+        let union = q.find("foo").unwrap().union_spawn_record().unwrap();
+        assert_eq!(
+            union.container_name, None,
+            "extra target hid in the name slot"
+        );
+        assert_eq!(union.extra_container_targets, vec!["renamed-x".to_string()]);
+        assert!(
+            q.find("foo")
+                .unwrap()
+                .run_request(RunAction::Cancel)
+                .is_none()
+        );
+        let _ = fs::remove_file(&path);
+        // Exact-match pair proof fills the complementary slot:
+        // the intent names the spawn's own id beside its name.
+        let (path, q) = setup(
+            opencode(Some("cid-a"), None),
+            intent(&|i| {
+                i.container_id = Some("cid-a".to_string());
+                i.container_name = Some("renamed-a".to_string());
+            }),
+        );
+        let union = q.find("foo").unwrap().union_spawn_record().unwrap();
+        assert_eq!(union.container_name.as_deref(), Some("renamed-a"));
+        assert!(union.extra_container_targets.is_empty());
+        assert!(
+            q.find("foo")
+                .unwrap()
+                .run_request(RunAction::Cancel)
+                .is_some(),
+            "exact-match pair is one container and cancels"
+        );
+        let _ = fs::remove_file(&path);
+        // Exact-match pair proof the other way: the intent
+        // names the spawn's own name beside its id.
+        let (path, q) = setup(
+            opencode(None, Some("renamed-a")),
+            intent(&|i| {
+                i.container_id = Some("cid-a".to_string());
+                i.container_name = Some("renamed-a".to_string());
+            }),
+        );
+        let union = q.find("foo").unwrap().union_spawn_record().unwrap();
+        assert_eq!(union.container_id.as_deref(), Some("cid-a"));
+        assert!(union.extra_container_targets.is_empty());
+        assert!(
+            q.find("foo")
+                .unwrap()
+                .run_request(RunAction::Cancel)
+                .is_some()
+        );
+        let _ = fs::remove_file(&path);
+        // Dedup second spawn: kept id-only, dropped name-only.
+        let mut kept = opencode(Some("cid-a"), None);
+        kept.union_spawn_identity(&opencode(None, Some("renamed-a")));
+        assert_eq!(kept.container_name, None);
+        assert_eq!(kept.extra_container_targets, vec!["renamed-a".to_string()]);
+        // Intent merge: id-only record merges a name-only record.
+        let mut merged = DispatchIntent::new("run-a", "1000");
+        merged.container_id = Some("cid-a".to_string());
+        let mut other = DispatchIntent::new("run-a", "1000");
+        other.container_name = Some("renamed-a".to_string());
+        merged.merge_identity(&other);
+        assert_eq!(merged.container_name, None);
+        assert_eq!(
+            merged.extra_container_targets,
+            vec!["renamed-a".to_string()]
+        );
+    }
+
+    #[test]
+    fn identity_resolution_covers_every_identity_shape() {
+        // The one resolution collect/cancellation read: exactly
+        // one handover path or one container resolves whole;
+        // every identity beyond that is mixed; empties name
+        // nothing.
+        let muse = |path: &str| SpawnRecord::new_muse("run-a", path, "/srv/work");
+        let external = |path: &str| SpawnRecord::new_external("run-a", path, "/srv/work");
+        let opencode = |id: Option<&str>, name: Option<&str>| {
+            let mut spawn =
+                SpawnRecord::new("run-a", "cid-a", "freshcrab-worker-run-a", "/srv/work");
+            spawn.container_id = id.map(str::to_string);
+            spawn.container_name = name.map(str::to_string);
+            spawn
+        };
+        assert_eq!(
+            muse("/srv/handover/a.json").identity_resolution(),
+            IdentityResolution::Handover("/srv/handover/a.json")
+        );
+        assert_eq!(
+            external("/srv/handover/a.json").identity_resolution(),
+            IdentityResolution::Handover("/srv/handover/a.json")
+        );
+        // Handover plus any container identity is mixed.
+        let mut spawn = muse("/srv/handover/a.json");
+        spawn.container_id = Some("cid-a".to_string());
+        assert_eq!(spawn.identity_resolution(), IdentityResolution::Mixed);
+        let mut spawn = muse("/srv/handover/a.json");
+        spawn.container_name = Some("renamed-a".to_string());
+        assert_eq!(spawn.identity_resolution(), IdentityResolution::Mixed);
+        let mut spawn = muse("/srv/handover/a.json");
+        spawn.extra_container_targets = vec!["cid-x".to_string()];
+        assert_eq!(spawn.identity_resolution(), IdentityResolution::Mixed);
+        // A second recorded handover path is mixed, even
+        // beside no container identity.
+        let mut spawn = muse("/srv/handover/a.json");
+        spawn.extra_handover_paths = vec!["/srv/handover/b.json".to_string()];
+        assert_eq!(spawn.identity_resolution(), IdentityResolution::Mixed);
+        let mut spawn = external("/srv/handover/a.json");
+        spawn.extra_handover_paths = vec!["/srv/handover/b.json".to_string()];
+        assert_eq!(spawn.identity_resolution(), IdentityResolution::Mixed);
+        // An extra path aliasing the primary is one identity.
+        let mut spawn = muse("/srv/handover/a.json");
+        spawn.extra_handover_paths = vec!["/srv/handover/a.json".to_string()];
+        assert_eq!(
+            spawn.identity_resolution(),
+            IdentityResolution::Handover("/srv/handover/a.json")
+        );
+        // Empty container slots name nothing beside a handover.
+        let mut spawn = muse("/srv/handover/a.json");
+        spawn.container_id = Some(String::new());
+        spawn.container_name = Some(String::new());
+        assert_eq!(
+            spawn.identity_resolution(),
+            IdentityResolution::Handover("/srv/handover/a.json")
+        );
+        // One container: id+name pair, id only, name only, and
+        // an empty id beside the name.
+        assert_eq!(
+            opencode(Some("cid-a"), Some("renamed-a")).identity_resolution(),
+            IdentityResolution::Container("cid-a")
+        );
+        assert_eq!(
+            opencode(Some("cid-a"), None).identity_resolution(),
+            IdentityResolution::Container("cid-a")
+        );
+        assert_eq!(
+            opencode(None, Some("renamed-a")).identity_resolution(),
+            IdentityResolution::Container("renamed-a")
+        );
+        assert_eq!(
+            opencode(Some(""), Some("renamed-a")).identity_resolution(),
+            IdentityResolution::Container("renamed-a")
+        );
+        // Container plus handover, extra target, or extra
+        // handover path is mixed; the derived name as an extra
+        // target is a second identity, never an alias.
+        let mut spawn = opencode(Some("cid-a"), Some("freshcrab-worker-run-a"));
+        spawn.handover_path = Some("/srv/handover/a.json".to_string());
+        assert_eq!(spawn.identity_resolution(), IdentityResolution::Mixed);
+        let mut spawn = opencode(Some("cid-a"), None);
+        spawn.extra_container_targets = vec!["renamed-x".to_string()];
+        assert_eq!(spawn.identity_resolution(), IdentityResolution::Mixed);
+        let mut spawn = opencode(Some("cid-a"), None);
+        spawn.extra_container_targets = vec!["freshcrab-worker-run-a".to_string()];
+        assert_eq!(spawn.identity_resolution(), IdentityResolution::Mixed);
+        let mut spawn = opencode(Some("cid-a"), None);
+        spawn.extra_handover_paths = vec!["/srv/handover/b.json".to_string()];
+        assert_eq!(spawn.identity_resolution(), IdentityResolution::Mixed);
+        // An extra target aliasing a slot is one identity.
+        let mut spawn = opencode(Some("cid-a"), Some("renamed-a"));
+        spawn.extra_container_targets = vec!["cid-a".to_string(), "renamed-a".to_string()];
+        assert_eq!(
+            spawn.identity_resolution(),
+            IdentityResolution::Container("cid-a")
+        );
+        // No identity at all, and extra-only identity.
+        assert_eq!(
+            opencode(None, None).identity_resolution(),
+            IdentityResolution::None
+        );
+        let mut spawn = opencode(None, None);
+        spawn.extra_container_targets = vec!["cid-x".to_string()];
+        assert_eq!(spawn.identity_resolution(), IdentityResolution::Mixed);
+        let mut spawn = muse("");
+        spawn.handover_path = None;
+        assert_eq!(spawn.identity_resolution(), IdentityResolution::None);
+    }
+
+    #[test]
+    fn extra_identity_serde_round_trip_and_old_records_load() {
+        // Extra identity sets persist; records written before
+        // the fields existed load with empty sets.
+        let mut spawn = SpawnRecord::new_muse("run-a", "/srv/handover/a.json", "/srv/work");
+        spawn.extra_container_targets = vec!["cid-extra".to_string()];
+        spawn.extra_handover_paths = vec!["/srv/handover/b.json".to_string()];
+        let text = serde_json::to_string(&spawn).unwrap();
+        let loaded: SpawnRecord = serde_json::from_str(&text).unwrap();
+        assert_eq!(loaded, spawn);
+        let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        value
+            .as_object_mut()
+            .unwrap()
+            .remove("extra_container_targets");
+        value
+            .as_object_mut()
+            .unwrap()
+            .remove("extra_handover_paths");
+        let loaded: SpawnRecord = serde_json::from_value(value).unwrap();
+        assert!(loaded.extra_container_targets.is_empty());
+        assert!(loaded.extra_handover_paths.is_empty());
+        let mut intent = DispatchIntent::new("run-a", "1000");
+        intent.extra_container_targets = vec!["cid-extra".to_string()];
+        let text = serde_json::to_string(&intent).unwrap();
+        let loaded: DispatchIntent = serde_json::from_str(&text).unwrap();
+        assert_eq!(loaded, intent);
+    }
+
+    #[test]
+    fn live_unclaimed_preservation_requires_the_files_own_run() {
+        // A requested handover naming a different run plus fresh
+        // watcher liveness must not preserve the entry; the
+        // matching file does.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut q = Queue::open(path.to_str().unwrap()).unwrap();
+        add_foo(&mut q);
+        q.lock_entry("foo", "dispatcher", 1000, &live()).unwrap();
+        let handover = write_test_handover(
+            dir.path(),
+            "run-a.json",
+            "run-b",
+            crate::handover::HANDOVER_STATE_REQUESTED,
+        );
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new_muse("run-a", handover.to_str().unwrap(), "/srv/work/run-a"),
+            &live(),
+        )
+        .unwrap();
+        let handover_dir = dir.path().join("handover");
+        fs::create_dir_all(&handover_dir).unwrap();
+        fs::write(handover_dir.join("muse.alive"), "fresh").unwrap();
+        let now = now_unix();
+        assert!(
+            !q.handover_is_live_unclaimed_request(
+                "foo",
+                "",
+                crate::config::AgentBackend::Muse,
+                now,
+                3600,
+            ),
+            "mismatched handover file preserved the entry"
+        );
+        let handover = write_test_handover(
+            dir.path(),
+            "run-a.json",
+            "run-a",
+            crate::handover::HANDOVER_STATE_REQUESTED,
+        );
+        let _ = handover;
+        assert!(
+            q.handover_is_live_unclaimed_request(
+                "foo",
+                "",
+                crate::config::AgentBackend::Muse,
+                now,
+                3600,
+            ),
+            "matching live unclaimed handover not preserved"
+        );
     }
 
     #[test]
@@ -18315,11 +21670,15 @@ mod tests {
             assert_eq!(entry.status, "pending", "{package} requeues");
             assert!(entry.spawn_record.is_none(), "{package}");
         }
-        for package in ["unusable", "permanent"] {
-            let entry = q.find(package).unwrap();
-            assert_eq!(entry.status, "escalated", "{package} escalates");
-            assert!(entry.spawn_record.is_none(), "{package}");
-        }
+        // Unusable resolves and clears; permanently unreadable
+        // escalates with the spawn record standing for triage,
+        // mirroring live reclaim.
+        let entry = q.find("unusable").unwrap();
+        assert_eq!(entry.status, "escalated", "unusable escalates");
+        assert!(entry.spawn_record.is_none(), "unusable");
+        let entry = q.find("permanent").unwrap();
+        assert_eq!(entry.status, "escalated", "permanent escalates");
+        assert!(entry.spawn_record.is_some(), "permanent spawn retained");
         for (handover, bytes) in handovers.iter().zip(&before) {
             assert_eq!(
                 &fs::read(handover).ok(),
@@ -23833,7 +27192,7 @@ mod tests {
         assert_eq!(spawn.run_id, "run-old");
         assert_eq!(spawn.container(), Some("container-id"));
         let reason = entry.escalation_reason.clone().unwrap();
-        assert!(reason.contains("no handover file"), "{reason}");
+        assert!(reason.contains("container-bearing"), "{reason}");
         assert!(reason.contains("may still be running"), "{reason}");
         // A repeated refresh parks on the same escalation: no
         // second journal event for the same question.
@@ -24123,7 +27482,7 @@ mod tests {
             assert_eq!(entry.upstream_version, "2.0", "{status}");
             assert!(entry.spawn_record.is_some(), "{status}");
             let reason = entry.escalation_reason.clone().unwrap();
-            assert!(reason.contains("no handover file"), "{status}: {reason}");
+            assert!(reason.contains("container-bearing"), "{status}: {reason}");
             let mut events = entry.events.iter().filter(|e| e.event == "escalated");
             let event = events.next().unwrap();
             assert_eq!(event.to, "waiting-user", "{status}");
@@ -26261,7 +29620,8 @@ third"
         let spawn = SpawnRecord::new_muse("run-1", "/srv/handover/run-1.json", "/srv/work/run-1");
         q.record_spawn_for("foo", "", spawn.clone(), &live())
             .unwrap();
-        q.set_revoked_at_for("foo", "", 4600, &live()).unwrap();
+        q.set_revoked_at_for("foo", "", "run-1", 4600, &live())
+            .unwrap();
         let cleared = q.clear_spawn_for("foo", "", &live()).unwrap();
         assert_eq!(cleared.as_deref(), Some("/srv/handover/run-1.json"));
         assert!(q.find("foo").unwrap().spawn_record.is_none());
@@ -26512,6 +29872,275 @@ third"
         for handle in handles {
             handle.stop();
         }
+        drop(q);
+    }
+
+    #[test]
+    fn merged_away_intent_orphan_stops_broker_standing_same_run_keeps_it() {
+        // The merged-away capture covers dispatch-intent and
+        // orphan runs beside spawn records: an intent-only run
+        // another process cleared (reload) or merged away (save)
+        // never passes through a clear funnel here, so its
+        // broker and log receiver retire on the confirming
+        // reload/save. While the same run still stands as the
+        // spawn record or as an intent, the broker and receiver
+        // stay: clearing only the duplicate half retires
+        // nothing.
+        let tmp = crate::test_support::test_tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let path = dir.join("queue.json");
+        let mut q = Queue::open(path.to_str().unwrap()).unwrap();
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let mut handles = Vec::new();
+        let mut workdirs = Vec::new();
+        let mut serve = |label: &str| {
+            let run_id = format!("run-intent-{label}-{}-{stamp}", std::process::id());
+            let workdir = crate::test_support::ShortWorkdir::new(&format!("intent-{label}"));
+            let (handle, socket, token) =
+                crate::worker_broker::serve_test_broker(workdir.path(), &run_id);
+            assert!(crate::worker_log::listen(workdir.path(), &run_id));
+            handles.push(handle);
+            workdirs.push(workdir);
+            (run_id, socket, token)
+        };
+        let call = |socket: &std::path::Path, token: &str| {
+            crate::worker_broker::call_at(socket, token, &crate::worker_broker::BrokerOp::Branch)
+        };
+        let logged = |run_id: &str| {
+            crate::worker_log::samples()
+                .iter()
+                .find(|(id, _)| id == run_id)
+                .map(|(_, sample)| sample.finished_for.is_some())
+        };
+        // Another process rewrites the store entry's records.
+        let rewrite = |spawn: bool, intent: bool| {
+            let text = std::fs::read_to_string(&path).unwrap();
+            let mut store: serde_json::Value = serde_json::from_str(&text).unwrap();
+            let entry = &mut store["entries"][0];
+            if !spawn {
+                entry["spawn_record"] = serde_json::Value::Null;
+            }
+            if !intent {
+                entry["dispatch_intent"] = serde_json::Value::Null;
+                entry["dispatch_orphans"] = serde_json::json!([]);
+            }
+            std::fs::write(&path, serde_json::to_string_pretty(&store).unwrap()).unwrap();
+        };
+
+        // Intent-only orphan cleared on disk: the reload retires
+        // its broker and finishes its log receiver.
+        let (run_id, socket, token) = serve("load");
+        q.add_dispatch_intent_for("foo", "", DispatchIntent::new(&run_id, "1000"));
+        q.save(&live()).unwrap();
+        q.load().unwrap();
+        assert!(
+            call(&socket, token).is_ok(),
+            "a standing intent keeps its broker"
+        );
+        assert_eq!(logged(&run_id), Some(false));
+        rewrite(false, false);
+        q.load().unwrap();
+        assert!(
+            call(&socket, token).is_err(),
+            "a merged-away intent orphan stops its broker on load"
+        );
+        assert_eq!(
+            logged(&run_id),
+            Some(true),
+            "a merged-away intent orphan finishes its log receiver on load"
+        );
+        crate::worker_log::abandon(&run_id);
+
+        // Intent-only orphan cleared on disk beside no spawn:
+        // the confirming save merge retires its broker.
+        let (run_id, socket, token) = serve("merge");
+        q.add_dispatch_intent_for("foo", "", DispatchIntent::new(&run_id, "1000"));
+        q.save(&live()).unwrap();
+        rewrite(false, false);
+        assert!(call(&socket, token).is_ok(), "the merge has not landed yet");
+        q.save(&live()).unwrap();
+        assert!(
+            call(&socket, token).is_err(),
+            "a merged-away intent orphan stops its broker on save"
+        );
+        crate::worker_log::abandon(&run_id);
+
+        // The duplicate intent clears while the same run stands
+        // as the spawn: nothing retires. Once the spawn also
+        // goes, the broker stops.
+        let (run_id, socket, token) = serve("dup-spawn");
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new(&run_id, "cid", "cname", "/srv/work/dup"),
+            &live(),
+        )
+        .unwrap();
+        q.add_dispatch_intent_for("foo", "", DispatchIntent::new(&run_id, "1000"));
+        q.save(&live()).unwrap();
+        rewrite(true, false);
+        q.load().unwrap();
+        assert!(
+            call(&socket, token).is_ok(),
+            "clearing the duplicate intent beside its spawn keeps the broker"
+        );
+        assert_eq!(logged(&run_id), Some(false));
+        rewrite(false, false);
+        q.load().unwrap();
+        assert!(
+            call(&socket, token).is_err(),
+            "the run stops once no record stands for it"
+        );
+        crate::worker_log::abandon(&run_id);
+
+        // The spawn clears while the same run stands as an
+        // intent: nothing retires until the intent also goes.
+        let (run_id, socket, token) = serve("dup-intent");
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new(&run_id, "cid", "cname", "/srv/work/dup"),
+            &live(),
+        )
+        .unwrap();
+        q.add_dispatch_intent_for("foo", "", DispatchIntent::new(&run_id, "1000"));
+        q.save(&live()).unwrap();
+        rewrite(false, true);
+        q.load().unwrap();
+        assert!(
+            call(&socket, token).is_ok(),
+            "clearing the spawn beside its standing intent keeps the broker"
+        );
+        assert_eq!(logged(&run_id), Some(false));
+        rewrite(false, false);
+        q.load().unwrap();
+        assert!(
+            call(&socket, token).is_err(),
+            "the run stops once its intent also clears"
+        );
+        crate::worker_log::abandon(&run_id);
+
+        // Recording the spawn clears the matching intent as its
+        // duplicate in this process: the broker and receiver
+        // the spawn just registered stay.
+        let (run_id, socket, token) = serve("record");
+        q.add_dispatch_intent_for("foo", "", DispatchIntent::new(&run_id, "1000"));
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new(&run_id, "cid", "cname", "/srv/work/record"),
+            &live(),
+        )
+        .unwrap();
+        let entry = q.find("foo").unwrap();
+        assert!(entry.spawn_record.is_some(), "the spawn stands");
+        assert!(!entry.has_dispatch_intent(), "the duplicate intent cleared");
+        assert!(
+            call(&socket, token).is_ok(),
+            "the duplicate-of-spawn clear keeps the broker"
+        );
+        assert_eq!(logged(&run_id), Some(false));
+        crate::worker_broker::abandon(&run_id);
+        crate::worker_log::abandon(&run_id);
+
+        for handle in handles {
+            handle.stop();
+        }
+        drop(workdirs);
+        drop(q);
+    }
+
+    #[test]
+    fn reclaim_park_clear_abandons_distinct_orphan_broker_keeps_spawn_broker() {
+        // The park arm: the primary spawn parks for attestation
+        // while a distinct orphan resolves and clears. The
+        // cleared distinct run's broker abandons with its
+        // record; the parked spawn's broker stands beside its
+        // record.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut q = Queue::open(path.to_str().unwrap()).unwrap();
+        add_foo(&mut q);
+        q.set_status("foo", "in_progress", &live()).unwrap();
+        q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let spawn_run = format!("park-spawn-{}-{stamp}", std::process::id());
+        let orphan_run = format!("park-orphan-{}-{stamp}", std::process::id());
+        let spawn_handover = write_test_handover(
+            dir.path(),
+            &format!("{spawn_run}.json"),
+            &spawn_run,
+            "revoked",
+        );
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new_muse(
+                &spawn_run,
+                spawn_handover.to_str().unwrap(),
+                "/srv/work/park",
+            ),
+            &live(),
+        )
+        .unwrap();
+        q.add_dispatch_intent_for("foo", "", DispatchIntent::new(&orphan_run, "1000"));
+        let spawn_dir = crate::test_support::ShortWorkdir::new("park-spawn");
+        let orphan_dir = crate::test_support::ShortWorkdir::new("park-orphan");
+        let (spawn_handle, spawn_socket, spawn_token) =
+            crate::worker_broker::serve_test_broker(spawn_dir.path(), &spawn_run);
+        let (orphan_handle, orphan_socket, orphan_token) =
+            crate::worker_broker::serve_test_broker(orphan_dir.path(), &orphan_run);
+        assert!(crate::worker_log::listen(orphan_dir.path(), &orphan_run));
+        let call = |socket: &std::path::Path, token: &str| {
+            crate::worker_broker::call_at(socket, token, &crate::worker_broker::BrokerOp::Branch)
+        };
+        q.reclaim_stale(4600, &live(), &|_| crate::config::DEFAULT_CLAIM_WINDOW_SECS)
+            .unwrap();
+        let entry = q.find("foo").unwrap();
+        assert!(entry.spawn_record.is_some(), "the primary spawn parks");
+        assert!(
+            !entry
+                .dispatch_intents()
+                .iter()
+                .any(|intent| intent.run_id == orphan_run),
+            "the resolved distinct orphan clears in the park arm"
+        );
+        assert!(
+            call(&orphan_socket, orphan_token).is_err(),
+            "the park-arm clear abandons the distinct orphan broker"
+        );
+        assert!(
+            !crate::worker_log::samples()
+                .iter()
+                .any(|(id, _)| id == &orphan_run),
+            "the park-arm clear abandons the distinct orphan log receiver"
+        );
+        assert!(
+            call(&spawn_socket, spawn_token).is_ok(),
+            "the parked spawn keeps its broker"
+        );
+        crate::worker_broker::abandon(&spawn_run);
+        spawn_handle.stop();
+        orphan_handle.stop();
         drop(q);
     }
 
@@ -27049,6 +30678,8 @@ third"
                 started_at: now_iso(),
                 workdir: "/tmp/run-1".to_string(),
                 handover_path: None,
+                extra_container_targets: Vec::new(),
+                extra_handover_paths: Vec::new(),
                 mode: None,
             },
             &live(),
@@ -29467,6 +33098,32 @@ third"
     }
 
     #[test]
+    fn dispatch_intent_container_name_serde_compat() {
+        // Records written before container_name existed load
+        // with None; a recorded name round-trips, and a plain
+        // pre-spawn intent serializes without the field.
+        let old: DispatchIntent = serde_json::from_str(
+            r#"{"run_id":"run-1","recorded_at":"1000","container_id":"cid-1"}"#,
+        )
+        .unwrap();
+        assert_eq!(old.container_name, None);
+        let mut named = DispatchIntent::new("run-1", "1000");
+        named.container_name = Some("renamed-1".to_string());
+        let text = serde_json::to_string(&named).unwrap();
+        assert!(text.contains("\"container_name\":\"renamed-1\""), "{text}");
+        let back: DispatchIntent = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, named);
+        let plain = serde_json::to_string(&DispatchIntent::new("run-1", "1000")).unwrap();
+        assert!(!plain.contains("container_name"), "{plain}");
+        // from_spawn preserves the recorded name whole.
+        let spawn = SpawnRecord::new("run-2", "cid-2", "renamed-2", "/srv/work/run-2");
+        assert_eq!(
+            DispatchIntent::from_spawn(&spawn).container_name.as_deref(),
+            Some("renamed-2")
+        );
+    }
+
+    #[test]
     fn record_spawn_for_refuses_a_second_live_spawn() {
         let path = tmp_path();
         let mut queue = Queue::open(&path).unwrap();
@@ -30322,11 +33979,15 @@ third"
             daemon
                 .lock_entry("foo", "dispatcher", 1000, &live())
                 .unwrap();
+            // A handover spawn whose file is gone: the
+            // mid-cycle claim revoke resolves and clears it.
+            // (A distinct opencode spawn refuses the claim
+            // instead; see the distinct-spawn refusal pin.)
             daemon
                 .record_spawn_for(
                     "foo",
                     "",
-                    SpawnRecord::new(id, "cid", "worker", "/removed"),
+                    SpawnRecord::new_muse(id, "/nonexistent/handover.json", "/removed"),
                     &live(),
                 )
                 .unwrap();
@@ -32998,11 +36659,16 @@ third"
         let mut daemon = Queue::open(&path).unwrap();
         add_foo(&mut daemon);
         daemon.lock_entry("foo", "worker-a", 1000, &live()).unwrap();
+        // A handover spawn whose file is gone: the takeover
+        // revoke resolves it and clears the record. (A
+        // distinct opencode spawn refuses the takeover
+        // instead — its container is never cleared unstopped;
+        // see `claim_takeover_transition_refuse_distinct_opencode_spawn`.)
         daemon
             .record_spawn_for(
                 "foo",
                 "",
-                SpawnRecord::new("first", "c", "c", "work"),
+                SpawnRecord::new_muse("first", "/nonexistent/first.json", "work"),
                 &live(),
             )
             .unwrap();
@@ -33447,8 +37113,8 @@ third"
         // A malformed handover file fails the revoke the same way
         // every cycle: escalate it for triage instead of pinning
         // the entry in_progress with its stale lock forever. The
-        // malformed file stays for the human; the escalated entry
-        // keeps no live spawn.
+        // malformed file stays for the human, and the spawn
+        // record stands: revoke never resolved the run.
         let dir = crate::test_support::test_tempdir().unwrap();
         let handover_path = dir.path().join("run-1.json");
         std::fs::write(&handover_path, "{not json").unwrap();
@@ -33474,7 +37140,11 @@ third"
         let entry = q.find("foo").unwrap();
         assert_eq!(entry.status, "escalated");
         assert!(entry.lock.is_none());
-        assert!(entry.spawn_record.is_none());
+        assert_eq!(
+            entry.spawn_record.as_ref().map(|s| s.run_id.as_str()),
+            Some("run-1"),
+            "permanent revoke failure keeps the spawn record"
+        );
         assert!(
             entry
                 .escalation_reason

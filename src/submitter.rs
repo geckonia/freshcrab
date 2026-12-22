@@ -1306,6 +1306,23 @@ fn file_pending_filing(
             queue, gateway, entry, filing, &intent, lock_fresh, dry_run,
         );
     }
+    // Dispatch-orphan residue beside the filing: a worker may
+    // still run uncollected under a distinct intent run and
+    // file its own run. Park like the action intent above;
+    // reclaim or the dispatch guard resolves the orphan first.
+    // An intent naming the spawn record's own run is that
+    // spawn's duplicate, not a distinct orphan: collect owns
+    // it and the guard does not fire.
+    if dry_run.live()
+        && let Some(intent) = entry.distinct_orphan_intents().first()
+    {
+        return FileOutcome::Duplicate {
+            reason: format!(
+                "unreconciled dispatch intent (run {}) distinct from the spawn record",
+                intent.run_id
+            ),
+        };
+    }
     // The exact-tree check: the entry's gate stamp exists, names
     // the filing's tree, and carries a GREEN build + PASS review —
     // and the branch tree as it stands now still hashes to the
@@ -8036,6 +8053,12 @@ mod tests {
                     .expect("grader names the OCR run"),
                 ))
             }
+
+            fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
+                // Fake confirmer: this stub spawns no container,
+                // so no orphan stands — never shell host podman.
+                true
+            }
         }
         let dry = live();
         let mut queue = test_queue();
@@ -12607,6 +12630,122 @@ mod tests {
         );
         drop(queue);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn submitter_refuses_filing_beside_dispatch_intent_orphan() {
+        // Intent-only crash residue beside a pending filing: the
+        // orphan worker may still file its own run, so the
+        // submitter parks like an unreconciled action intent
+        // instead of filing beside it.
+        let dry = live();
+        let (dir, path) = temp_queue_dir("dispatch-intent-orphan");
+        let mut queue = Queue::open(&path).expect("open queue in temp dir");
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record filing");
+        queue.lock_entry("foo", "dispatcher", 1000, &dry).unwrap();
+        queue
+            .record_dispatch_intent_for("foo", "", "orphan-run", 1000, &dry)
+            .unwrap();
+        queue.unlock_entry("foo", &dry).unwrap();
+        let entry = queue.find("foo").expect("entry").clone();
+        let filing = entry.pending_filing.clone().expect("filing");
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        let outcome = file_pending_filing(
+            &mut queue,
+            &gateway,
+            &config(None),
+            &entry,
+            &filing,
+            None,
+            &dry,
+        );
+        match outcome {
+            FileOutcome::Duplicate { reason } => {
+                assert!(reason.contains("orphan-run"), "unexpected: {reason}");
+            }
+            _ => panic!("expected Duplicate, got a filing attempt"),
+        }
+        drop(queue);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn submitter_dispatch_intent_guard_non_firing_conditions() {
+        // Matching intent+spawn is the spawn's duplicate, not a
+        // distinct orphan: the guard does not fire. A distinct
+        // intent beside the spawn fires. Dry-run never fires.
+        for (case, distinct, dry_run) in [
+            ("matching", false, false),
+            ("distinct", true, false),
+            ("dry-run", true, true),
+        ] {
+            let dry = if dry_run { DryRun::new(true) } else { live() };
+            let live_dry = live();
+            let (dir, path) = temp_queue_dir(&format!("dispatch-intent-{case}"));
+            let mut queue = Queue::open(&path).expect("open queue in temp dir");
+            let tree = add_stamped_entry(&mut queue);
+            queue
+                .record_pending_filing("foo", submit_filing(tree), &live_dry)
+                .expect("record filing");
+            queue
+                .lock_entry("foo", "dispatcher", 1000, &live_dry)
+                .unwrap();
+            queue
+                .record_dispatch_intent_for(
+                    "foo",
+                    "",
+                    if distinct { "orphan-run" } else { "run-1" },
+                    1000,
+                    &live_dry,
+                )
+                .unwrap();
+            queue
+                .record_spawn_for(
+                    "foo",
+                    "",
+                    crate::queue::SpawnRecord::new(
+                        "run-1",
+                        "cid-1",
+                        "freshcrab-worker-run-1",
+                        "/srv/work/run-1",
+                    ),
+                    &live_dry,
+                )
+                .unwrap();
+            queue.unlock_entry("foo", &live_dry).unwrap();
+            let entry = queue.find("foo").expect("entry").clone();
+            let filing = entry.pending_filing.clone().expect("filing");
+            let mut gateway = FakeObsGateway::new();
+            gateway.source_files = Ok(gate_files());
+            gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+            let outcome = file_pending_filing(
+                &mut queue,
+                &gateway,
+                &config(None),
+                &entry,
+                &filing,
+                None,
+                &dry,
+            );
+            if distinct && !dry_run {
+                assert!(
+                    matches!(outcome, FileOutcome::Duplicate { .. }),
+                    "{case}: distinct orphan must park the filing"
+                );
+            } else {
+                assert!(
+                    !matches!(outcome, FileOutcome::Duplicate { .. }),
+                    "{case}: guard must not fire"
+                );
+            }
+            drop(queue);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

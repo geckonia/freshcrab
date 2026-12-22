@@ -66,7 +66,7 @@ use crate::observer::Observer;
 use crate::queue::checks::{self, Outcome};
 use crate::queue::{
     DAILY_SR_CAP_REASON, DedupChecks, EntryIndex, HandoffKind, HandoffProgress, HandoffRecord,
-    Queue, QueueEntry, QueueError, ReclaimSummary, ReviewerDiscoveryBucketItem,
+    IdentityResolution, Queue, QueueEntry, QueueError, ReclaimSummary, ReviewerDiscoveryBucketItem,
     ReviewerDiscoveryInstance, ReviewerDiscoveryRecord, SpawnRecord, StoredUnknownItem,
     SubmissionBaseline, UnknownItemRecord, devel_credentials_unavailable, now_iso, now_unix,
 };
@@ -618,12 +618,13 @@ pub fn maintenance_gitea_client<'a>(
     select_maintenance_gitea_client(&scan, geectl_http, pool_host)
 }
 
-/// Kill the containers of reclaimable live-executor spawns before
-/// the reclaim clears their records: a live agent must never
-/// survive its lock. Only live mode kills: a dry reclaim lands
-/// in the shadow preview, so it kills nothing. A Muse spawn
-/// runs no container, and a spawn with no container id or name
-/// has nothing to kill. A container already gone or exited needs
+/// Kill the containers of reclaimable spawns and distinct
+/// dispatch-intent orphans before the reclaim clears their
+/// records: a live agent must never survive its lock. Only live
+/// mode kills: a dry reclaim lands in the shadow preview, so it
+/// kills nothing. Every run's derived container (plus its
+/// recorded id and recorded name) is inspected
+/// backend-agnostically. A container already gone or exited needs
 /// no kill; a running container is killed, and a kill that fails
 /// for any reason other than the container already being gone
 /// defers the reclaim (the lock is heartbeated, so `reclaim_stale`
@@ -643,38 +644,51 @@ fn kill_reclaimable_spawns(
         return;
     }
     for (package, instance, spawn) in queue.reclaimable_spawns(now) {
-        if spawn.backend != AgentBackend::Opencode {
-            continue;
-        }
-        let Some(container) = spawn.container() else {
+        // Backend-agnostic identity set, like the orphan-stop
+        // authority: the derived container name plus the
+        // recorded id and recorded name, whatever backend the
+        // record names — a muse/external record or a distinct
+        // intent orphan may still have a container under the
+        // derived name after a backend/config change, and a
+        // name-only or renamed recorded container stands under
+        // its recorded name. An invalid run id derives no
+        // identity: defer, never reclaim past it.
+        let Some(targets) = spawn.container_targets() else {
+            eprintln!(
+                "reclaim: {package}: run id {:?} is not a valid container component; deferring reclaim",
+                spawn.run_id
+            );
+            defer_reclaim(queue, &package, &instance, now, dry_run);
             continue;
         };
-        let running = match inspector.inspect(container) {
-            Ok(ContainerState::Running) => true,
-            Ok(_) => false,
-            Err(e) => {
-                eprintln!("reclaim: {package}: podman inspect failed: {e}; deferring reclaim");
-                defer_reclaim(queue, &package, &instance, now, dry_run);
+        for container in &targets {
+            let running = match inspector.inspect(container) {
+                Ok(ContainerState::Running) => true,
+                Ok(_) => false,
+                Err(e) => {
+                    eprintln!("reclaim: {package}: podman inspect failed: {e}; deferring reclaim");
+                    defer_reclaim(queue, &package, &instance, now, dry_run);
+                    continue;
+                }
+            };
+            if !running {
                 continue;
             }
-        };
-        if !running {
-            continue;
-        }
-        match inspector.kill_force(container) {
-            Ok(()) => {}
-            Err(e) if reports_missing_container(&e) => {
-                // Raced with the container exiting under `--rm`:
-                // it is gone now, which is the state the kill
-                // wanted. The match is the shared predicate (see
-                // `reports_missing_container`): a bare `no such`
-                // would also swallow a storage/config failure
-                // (`no such file ...`) on a live container and
-                // reclaim it alive.
-            }
-            Err(e) => {
-                eprintln!("reclaim: {package}: podman kill failed: {e}; deferring reclaim");
-                defer_reclaim(queue, &package, &instance, now, dry_run);
+            match inspector.kill_force(container) {
+                Ok(()) => {}
+                Err(e) if reports_missing_container(&e) => {
+                    // Raced with the container exiting under `--rm`:
+                    // it is gone now, which is the state the kill
+                    // wanted. The match is the shared predicate (see
+                    // `reports_missing_container`): a bare `no such`
+                    // would also swallow a storage/config failure
+                    // (`no such file ...`) on a live container and
+                    // reclaim it alive.
+                }
+                Err(e) => {
+                    eprintln!("reclaim: {package}: podman kill failed: {e}; deferring reclaim");
+                    defer_reclaim(queue, &package, &instance, now, dry_run);
+                }
             }
         }
     }
@@ -919,7 +933,11 @@ fn still_running_why(stale: bool, start: SpawnStart) -> &'static str {
 /// Returns `Ok(true)` when the entry escalated. A failed
 /// escalation save rides the report's `save_failed` to the
 /// cycle-end rescue save, like a failed heartbeat save; a failed
-/// escalation itself aborts loudly.
+/// escalation itself aborts loudly. A cancelling or cancelled
+/// entry never escalates here — escalation refuses both by
+/// design (cancellation's bounded handling and explicit retry
+/// own them) — so past the bound it parks without a heartbeat
+/// instead of aborting the whole collect on that refusal.
 #[allow(clippy::too_many_arguments)]
 fn park_or_escalate(
     queue: &mut Queue,
@@ -936,6 +954,13 @@ fn park_or_escalate(
         if heartbeat_parked_log(queue, entry, now, dry_run) {
             report.save_failed = true;
         }
+        return Ok(false);
+    }
+    if entry.cancelling() || entry.cancelled() {
+        eprintln!(
+            "collect: {}: {park_reason}; cancellation owns the entry, leaving parked",
+            entry.package
+        );
         return Ok(false);
     }
     let bound = match start {
@@ -1120,13 +1145,53 @@ fn collect_runs(
         .collect();
     let mut cleared_any = false;
     for entry in &spawned {
-        let spawn = entry
-            .spawn_record
-            .as_ref()
+        // The union spawn: a container identity or handover
+        // path only the matching intent recorded is visible
+        // to collect/cancellation beside the spawn's own.
+        // Collect resolves exactly one identity whole (the
+        // shared resolution): a mixed union parks bounded
+        // with both records standing instead of routing and
+        // clearing beside a container never inspected/killed
+        // or a handover never revoked — reclaim/the guard
+        // resolve the union, like a refused cancellation. A
+        // cancelling mixed union (compaction can union one
+        // under a standing cancellation) routes to the
+        // cancellation handling below instead: inspect stops
+        // no single identity beside the other, so it answers
+        // Uncertain, NeedsReview past the bound — never the
+        // park escalation, which refuses cancelling entries.
+        let spawn_owned = entry
+            .union_spawn_record()
             .expect("filtered on spawn_record");
+        let spawn = &spawn_owned;
         use crate::queue::CancelPhase;
         let cancellation_run = entry.needs_cancel_collection();
         if cancellation_run && (!dry_run.live() || config.kill_switch || config.report_only) {
+            continue;
+        }
+        let mixed_identity = match spawn.identity_resolution() {
+            IdentityResolution::Handover(_) => !spawn.backend.is_handover(),
+            IdentityResolution::Container(_) => spawn.backend != AgentBackend::Opencode,
+            IdentityResolution::Mixed => true,
+            // No identity at all: the backend branches below
+            // park with their specific reason.
+            IdentityResolution::None => false,
+        };
+        if mixed_identity && !entry.cancelling() {
+            eprintln!(
+                "collect: {}: mixed union identity collect cannot resolve whole, leaving parked",
+                entry.package
+            );
+            cleared_any |= park_or_escalate(
+                queue,
+                entry,
+                spawn,
+                &mut report,
+                now,
+                dry_run,
+                max_run_secs,
+                "mixed union identity collect cannot resolve whole",
+            )?;
             continue;
         }
         let escalate_cancel = if entry.cancelling() {
@@ -1270,7 +1335,7 @@ fn collect_runs(
             )?;
             continue;
         }
-        let Some(container) = spawn.container() else {
+        let IdentityResolution::Container(container) = spawn.identity_resolution() else {
             eprintln!(
                 "collect: {}: spawn record carries no container id or name, leaving parked",
                 entry.package
@@ -1391,7 +1456,7 @@ fn collect_runs(
             }
         };
         // Filing can stay cap-held after Podman has confirmed the worker stopped.
-        if dry_run.live() {
+        if dry_run.live() && !queue.is_shadow() {
             crate::worker_broker::abandon(&spawn.run_id);
             crate::worker_log::stopped(&spawn.run_id);
         }
@@ -1691,7 +1756,8 @@ fn collect_handover_entry(
     // inside the backstop (escalates past it) like the opencode
     // inspect-error path — reclaim must not clear the spawn
     // while the run may still mutate the branch.
-    let Some(handover_path) = spawn.handover_path.as_deref() else {
+    let handover_paths = spawn.handover_paths();
+    let Some(primary_handover_path) = handover_paths.first().cloned() else {
         eprintln!(
             "collect: {}: handover spawn record carries no handover path, leaving parked",
             entry.package
@@ -1715,7 +1781,24 @@ fn collect_handover_entry(
     // reclaim clears the spawn (see the absent arm below) — but
     // any other read failure is corruption, not absence, and
     // takes the crash path like an unreadable completion.
-    let mut handover = match HandoverFile::read_live(std::path::Path::new(handover_path)) {
+    // The collect gate parks a mixed union, so exactly one
+    // recorded path stands here; the read still prefers a
+    // file naming this run over the primary path's result,
+    // which drives the absent/corrupt arms below unchanged.
+    let mut chosen_path = primary_handover_path.clone();
+    let mut chosen = HandoverFile::read_live(std::path::Path::new(&primary_handover_path));
+    if !matches!(&chosen, Ok(handover) if handover.run_id == spawn.run_id) {
+        for path in handover_paths.iter().skip(1) {
+            let result = HandoverFile::read_live(std::path::Path::new(path));
+            if matches!(&result, Ok(handover) if handover.run_id == spawn.run_id) {
+                chosen_path = path.clone();
+                chosen = result;
+                break;
+            }
+        }
+    }
+    let handover_path = chosen_path.as_str();
+    let mut handover = match chosen {
         Ok(handover)
             if entry.needs_cancel_collection()
                 && !worker.handover_alias(&entry.instance).is_ok_and(|alias| {
@@ -1850,6 +1933,7 @@ fn collect_handover_entry(
                     .revoked_sidecar_wait_elapsed_secs(
                         &entry.package,
                         &entry.instance,
+                        &spawn.run_id,
                         age,
                         now,
                         dry_run,
@@ -2501,15 +2585,13 @@ fn finish_pending_collection(
         }
     }
     let marks_before = queue.pending_marks.len();
-    if let Some(path) = spawn
-        .handover_path
-        .as_deref()
-        .filter(|_| spawn.backend.is_handover())
-    {
-        queue.pending_marks.push(crate::queue::PendingMark {
-            path: path.into(),
-            run_id: spawn.run_id.clone(),
-        });
+    if spawn.backend.is_handover() {
+        for path in spawn.handover_paths() {
+            queue.pending_marks.push(crate::queue::PendingMark {
+                path,
+                run_id: spawn.run_id.clone(),
+            });
+        }
     }
     // Retire the shared-ledger key only after this queue can no longer replay the charge.
     queue.retire_charge = pending.tokens.map(|_| pending.charge_key.clone());
@@ -2708,20 +2790,24 @@ fn route_collected_outcome(
     // routed-but-spawned entry behind for the next cycle to
     // re-collect.
     let staged_mark = !journal && dry_run.live() && mark_handover;
+    let marks_before = queue.pending_marks.len();
     if staged_mark {
-        let spawn = entry.spawn_record.as_ref().expect("collecting spawn");
-        queue.pending_marks.push(crate::queue::PendingMark {
-            path: spawn.handover_path.clone().expect("collecting handover"),
-            run_id: spawn.run_id.clone(),
-        });
+        let spawn = entry.union_spawn_record().expect("collecting spawn");
+        for path in spawn.handover_paths() {
+            queue.pending_marks.push(crate::queue::PendingMark {
+                path,
+                run_id: spawn.run_id.clone(),
+            });
+        }
     }
     if journal {
         use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
         use sha2::{Digest, Sha256};
-        let mut spawn = entry.spawn_record.clone().expect("collecting spawn");
+        let mut spawn = entry.union_spawn_record().expect("collecting spawn");
         if !mark_handover {
             // A revoked, unattested run can carry usage but must never be marked collected.
             spawn.handover_path = None;
+            spawn.extra_handover_paths.clear();
         }
         let identity = serde_json::to_vec(&(
             queue.path(),
@@ -2770,7 +2856,7 @@ fn route_collected_outcome(
             if journal {
                 queue.pending_collection = None;
             } else if staged_mark {
-                queue.pending_marks.pop();
+                queue.pending_marks.truncate(marks_before);
             }
         }
         format!("collect: {}: routing failed: {e}", entry.package)
@@ -3172,21 +3258,26 @@ fn handover_backend_down(
         if entry.status != "in_progress" && entry.status != "pending" {
             continue;
         }
-        let Some(spawn) = &entry.spawn_record else {
+        let Some(spawn) = entry.union_spawn_record() else {
             continue;
         };
         if spawn.backend != backend {
             continue;
         }
-        let Some(path) = spawn.handover_path.as_deref() else {
+        let Some(path) = spawn
+            .handover_paths()
+            .into_iter()
+            .find(|path| std::path::Path::new(path).exists())
+        else {
             continue;
         };
+        let path = path.as_str();
         let handover = match HandoverFile::read_from(std::path::Path::new(path)) {
             Ok(handover) => handover,
             // Claimed, archived, or removed: the watcher is working
-            // (or reclaim cleaned up) — not a down signal. No
-            // `exists()` probe first: a rename landing between the
-            // probe and the read would log a spurious unreadable
+            // (or reclaim cleaned up) — not a down signal. A
+            // rename landing between the path pick and the read
+            // reads NotFound here, never a spurious unreadable
             // line for a file that is simply gone.
             Err(WorkdirReadError::NotFound(_)) => continue,
             Err(e) => {
@@ -12470,6 +12561,12 @@ mod delta_watch_tests {
                 go_verdict(&QueueEntry::gate_tree_key(&gate_tree_files(&plan.package))),
             ))
         }
+
+        fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
+            // Fake confirmer: this stub spawns no container,
+            // so no orphan stands — never shell host podman.
+            true
+        }
     }
 
     /// A spec that passes geectl's changelog validation, at the
@@ -12573,7 +12670,8 @@ mod delta_watch_tests {
             .with_obs_url(geectl::obs::OBS_API_BASE.into());
         let cfg = dispatch_config();
         let live = DryRun::new(false);
-        let worker = Worker::new(&gateway, &DryRunExecutor, "home:test", &live);
+        let executor = crate::test_support::FakeConfirmerExecutor(DryRunExecutor);
+        let worker = Worker::new(&gateway, &executor, "home:test", &live);
         let cli = ["foo".to_string()];
         for packages in [None, Some(cli.as_slice())] {
             let membership = resolve_poll_maintained_packages_for_obs(
@@ -23157,6 +23255,7 @@ pub(crate) mod tests {
             description: "Update foo to 2.0.".to_string(),
             cves: Vec::new(),
             cve_regression_test: None,
+            dispatch_run_id: None,
         }
     }
 
@@ -24099,6 +24198,12 @@ pub(crate) mod tests {
         ) -> Result<Execution, String> {
             Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
         }
+
+        fn stop_spawn(&self, _spawn: &crate::queue::SpawnRecord) -> bool {
+            // Fake confirmer: this stub spawns no container,
+            // so no orphan stands — never shell host podman.
+            true
+        }
     }
 
     // The maintenance fixture, mirroring worker.rs's: the spec and
@@ -24450,6 +24555,250 @@ pub(crate) mod tests {
         assert!(stored.spawn_record.is_none());
         assert!(stored.pending_filing.is_some());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_parks_mixed_union_identity_instead_of_clearing_beside_it() {
+        // Collect resolves exactly one identity — the handover
+        // file or the recorded container — so a union carrying
+        // identity beyond that one parks with both records
+        // standing, like cancellation refusing a mixed pair:
+        // routing would clear the record beside a container
+        // never inspected/killed or a handover never revoked.
+        // Muse spawn, completed, matching intent container.
+        let (dir, mut queue, dry, workdir, completion, verdict) =
+            muse_valid_setup("mixed-muse-container", "completed", false);
+        write_muse_completion(&workdir, &completion);
+        write_muse_verdict(&workdir, &verdict);
+        let mut intent = crate::queue::DispatchIntent::new("run-1", "1000");
+        intent.container_id = Some("cid-extra".to_string());
+        intent.container_name = Some("renamed-extra".to_string());
+        queue.add_dispatch_intent_for("foo", "", intent);
+        let gateway = leap_gateway();
+        let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry);
+        let inspector = FakeInspector::new();
+        let report = collect_finished_runs(
+            &mut queue,
+            &mut None,
+            &test_config(),
+            &dry,
+            false,
+            &worker,
+            &inspector,
+            now_unix(),
+        )
+        .unwrap();
+        let stored = queue.find("foo").unwrap();
+        assert!(
+            stored.spawn_record.is_some(),
+            "mixed pair cleared by collect"
+        );
+        assert!(stored.has_dispatch_intent(), "matching intent dropped");
+        assert!(stored.pending_filing.is_none(), "mixed pair filed");
+        assert_eq!(report.escalated, 0, "fresh mixed pair parks, not escalates");
+        assert!(inspector.killed.borrow().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+        // Muse spawn, completed, second recorded handover path
+        // still requested: the second request is never revoked
+        // or marked by collect, so the pair parks whole.
+        let (dir, mut queue, dry, workdir, completion, verdict) =
+            muse_valid_setup("mixed-muse-second-path", "completed", false);
+        write_muse_completion(&workdir, &completion);
+        write_muse_verdict(&workdir, &verdict);
+        let second = dir.join("handover").join("second.json");
+        let mut second_file = read_muse_handover(&dir.join("handover").join("run-1.json"));
+        second_file.state = "requested".to_string();
+        std::fs::write(&second, serde_json::to_string(&second_file).unwrap()).unwrap();
+        let mut intent = crate::queue::DispatchIntent::new("run-1", "1000");
+        intent.handover_path = Some(second.to_string_lossy().to_string());
+        queue.add_dispatch_intent_for("foo", "", intent);
+        let gateway = leap_gateway();
+        let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry);
+        let report = collect_finished_runs(
+            &mut queue,
+            &mut None,
+            &test_config(),
+            &dry,
+            false,
+            &worker,
+            &FakeInspector::new(),
+            now_unix(),
+        )
+        .unwrap();
+        let stored = queue.find("foo").unwrap();
+        assert!(stored.spawn_record.is_some(), "second-path pair cleared");
+        assert!(stored.has_dispatch_intent());
+        assert!(stored.pending_filing.is_none(), "second-path pair filed");
+        assert_eq!(report.escalated, 0);
+        assert_eq!(
+            read_muse_handover(&second).state,
+            "requested",
+            "second handover request was revoked/marked by collect"
+        );
+        assert_eq!(
+            read_muse_handover(&dir.join("handover").join("run-1.json")).state,
+            "completed",
+            "primary handover marked collected beside the live second request"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+        // Opencode spawn, exited 0 with a valid completion,
+        // matching intent handover path: collect inspects the
+        // container alone and would clear beside the request.
+        let (dir, mut queue, dry, workdir, completion) = valid_setup("mixed-opencode-handover");
+        write_completion(&workdir, &completion);
+        let mut intent = crate::queue::DispatchIntent::new("run-1", "1000");
+        intent.handover_path = Some(
+            dir.join("handover")
+                .join("run-1.json")
+                .to_string_lossy()
+                .to_string(),
+        );
+        queue.add_dispatch_intent_for("foo", "", intent);
+        let gateway = leap_gateway();
+        let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry);
+        let inspector = FakeInspector::new();
+        inspector.state("c1", ContainerState::Exited { exit_code: 0 });
+        collect_finished_runs(
+            &mut queue,
+            &mut None,
+            &test_config(),
+            &dry,
+            false,
+            &worker,
+            &inspector,
+            now_unix(),
+        )
+        .unwrap();
+        let stored = queue.find("foo").unwrap();
+        assert!(
+            stored.spawn_record.is_some(),
+            "opencode+handover pair cleared"
+        );
+        assert!(stored.has_dispatch_intent());
+        assert!(
+            stored.pending_filing.is_none(),
+            "opencode+handover pair filed"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+        // Opencode spawn carrying an extra container target
+        // beside the inspected container.
+        let (dir, mut queue, dry, workdir, completion) = valid_setup("mixed-opencode-extra");
+        write_completion(&workdir, &completion);
+        let mut intent = crate::queue::DispatchIntent::new("run-1", "1000");
+        intent.extra_container_targets = vec!["cid-extra".to_string()];
+        queue.add_dispatch_intent_for("foo", "", intent);
+        let gateway = leap_gateway();
+        let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry);
+        let inspector = FakeInspector::new();
+        inspector.state("c1", ContainerState::Exited { exit_code: 0 });
+        inspector.state("cid-extra", ContainerState::Running);
+        collect_finished_runs(
+            &mut queue,
+            &mut None,
+            &test_config(),
+            &dry,
+            false,
+            &worker,
+            &inspector,
+            now_unix(),
+        )
+        .unwrap();
+        let stored = queue.find("foo").unwrap();
+        assert!(stored.spawn_record.is_some(), "extra-target spawn cleared");
+        assert!(stored.pending_filing.is_none(), "extra-target spawn filed");
+        assert!(
+            inspector.killed.borrow().is_empty(),
+            "collect killed beside the park: {:?}",
+            inspector.killed.borrow()
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn collect_cancelling_mixed_union_takes_cancellation_bounded_handling() {
+        use crate::queue::CancelPhase;
+        // A standing cancellation whose union turns mixed
+        // (compaction unions a container-bearing intent beside
+        // the handover spawn after the cancel was requested;
+        // run_request now refuses to create this shape) routes
+        // to cancellation handling, never the mixed park:
+        // inspect cannot stop one identity beside the other,
+        // so it answers Uncertain fresh and NeedsReview past
+        // the bound — the park escalation refuses cancelling
+        // entries and must not abort the whole collect.
+        let (dir, mut queue, dry, path) = muse_spawn_setup("cancel-mixed", 1000);
+        request_cancel(&mut queue, &dry);
+        let mut intent = crate::queue::DispatchIntent::new("run-1", "1000");
+        intent.container_id = Some("cid-extra".to_string());
+        intent.container_name = Some("renamed-extra".to_string());
+        queue.add_dispatch_intent_for("foo", "", intent);
+        let report = muse_collect(&mut queue, &dry, &mut None);
+        assert_eq!(report.escalated, 0);
+        let stored = queue.find("foo").unwrap();
+        assert_eq!(
+            stored.cancellation.as_ref().unwrap().phase,
+            CancelPhase::Uncertain,
+            "fresh cancelling mixed union parks Uncertain"
+        );
+        assert!(stored.spawn_record.is_some() && stored.has_dispatch_intent());
+        assert_eq!(read_muse_handover(&path).state, "requested");
+        // Past max_run_secs (spawn start and cancel request
+        // both outlive the backstop): NeedsReview, bounded,
+        // and stable across cycles instead of aborting each.
+        let overdue = now_unix() + 6 * 60 * 60 + 60;
+        for _ in 0..2 {
+            let report = muse_collect_at(&mut queue, &dry, &mut None, overdue);
+            assert_eq!(report.escalated, 0);
+            let stored = queue.find("foo").unwrap();
+            assert_eq!(
+                stored.cancellation.as_ref().unwrap().phase,
+                CancelPhase::NeedsReview,
+                "overdue cancelling mixed union needs review"
+            );
+            assert!(stored.spawn_record.is_some() && stored.has_dispatch_intent());
+            assert_eq!(stored.status, "in_progress");
+            assert_eq!(read_muse_handover(&path).state, "requested");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+        // Sibling shapes escalation also refuses, spawn still
+        // standing (a hand-written or compacted store): a
+        // cancelled phase and a generation-mismatched
+        // cancellation. Past the bound neither aborts the
+        // collect; both records stand for their own handling
+        // (explicit retry, cancellation triage).
+        for (tag, edit) in [
+            ("cancel-mixed-cancelled", "cancelled"),
+            ("cancel-mixed-generation", "generation"),
+        ] {
+            let (dir, mut queue, dry, _path) = muse_spawn_setup(tag, 1000);
+            request_cancel(&mut queue, &dry);
+            let mut intent = crate::queue::DispatchIntent::new("run-1", "1000");
+            intent.container_id = Some("cid-extra".to_string());
+            queue.add_dispatch_intent_for("foo", "", intent);
+            queue.save(&dry).unwrap();
+            let store = queue.path().to_owned();
+            drop(queue);
+            let mut value: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&store).unwrap()).unwrap();
+            let cancellation = &mut value["entries"][0]["cancellation"];
+            if edit == "cancelled" {
+                cancellation["phase"] = serde_json::Value::String("cancelled".to_string());
+            } else {
+                let generation = cancellation["generation"].as_u64().unwrap();
+                cancellation["generation"] = serde_json::Value::from(generation + 1);
+            }
+            std::fs::write(&store, serde_json::to_string(&value).unwrap()).unwrap();
+            let mut queue = Queue::open(&store).unwrap();
+            let report = muse_collect_at(&mut queue, &dry, &mut None, overdue);
+            assert_eq!(report.escalated, 0, "{tag}");
+            let stored = queue.find("foo").unwrap();
+            assert!(
+                stored.spawn_record.is_some() && stored.has_dispatch_intent(),
+                "{tag}: records cleared beside the mixed union"
+            );
+            assert_eq!(stored.status, "in_progress", "{tag}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     /// Restamp the preset spawn with a dispatch mode, as the
@@ -25570,7 +25919,15 @@ pub(crate) mod tests {
         let backup = dir.join("before");
         std::fs::rename(&ledger, &backup).unwrap();
         std::fs::create_dir(&ledger).unwrap();
-        crate::dispatcher::tests::dispatch_spawn(&mut queue, &mut observer, spawn);
+        let run_id = crate::dispatcher::tests::dispatch_spawn(&mut queue, &mut observer, spawn);
+        completion.run_id = run_id.clone();
+        let verdict = OcrVerdict::go(
+            verdict.tree().to_string(),
+            format!("skill-changes-review:{run_id}"),
+            verdict.model().map(str::to_string),
+            verdict.at().to_string(),
+        )
+        .unwrap();
         let parked = Queue::open_read(store).unwrap();
         assert!(parked.pending_dispatch.is_some());
         assert!(parked.find("foo").unwrap().spawn_record.is_some());
@@ -25682,7 +26039,15 @@ pub(crate) mod tests {
             },
         );
         let mut observer = Observer::initialize(&settings, store, &dry).unwrap();
-        crate::dispatcher::tests::dispatch_spawn(&mut queue, &mut observer, spawn);
+        let run_id = crate::dispatcher::tests::dispatch_spawn(&mut queue, &mut observer, spawn);
+        completion.run_id = run_id.clone();
+        let verdict = OcrVerdict::go(
+            verdict.tree().to_string(),
+            format!("skill-changes-review:{run_id}"),
+            verdict.model().map(str::to_string),
+            verdict.at().to_string(),
+        )
+        .unwrap();
         assert_eq!(observer.spent_in_current_month(), (100, 100));
         completion.tokens_input = Some(150);
         completion.tokens_cache_read = Some(0);
@@ -25780,7 +26145,7 @@ pub(crate) mod tests {
 
     #[test]
     fn unpriced_dispatch_recovers_only_missing_rates_not_a_new_estimate() {
-        let (dir, fixture, dry, workdir, completion, verdict) = muse_valid_setup_for(
+        let (dir, fixture, dry, workdir, mut completion, verdict) = muse_valid_setup_for(
             AgentBackend::External,
             "dispatch-unpriced",
             "completed",
@@ -25798,7 +26163,15 @@ pub(crate) mod tests {
         };
         settings.model_prices.clear();
         let mut observer = Observer::initialize(&settings, store, &dry).unwrap();
-        crate::dispatcher::tests::dispatch_spawn(&mut queue, &mut observer, spawn);
+        let run_id = crate::dispatcher::tests::dispatch_spawn(&mut queue, &mut observer, spawn);
+        completion.run_id = run_id.clone();
+        let verdict = OcrVerdict::go(
+            verdict.tree().to_string(),
+            format!("skill-changes-review:{run_id}"),
+            verdict.model().map(str::to_string),
+            verdict.at().to_string(),
+        )
+        .unwrap();
         write_muse_completion(&workdir, &completion);
         write_muse_verdict(&workdir, &verdict);
         request_cancel(&mut queue, &dry);
@@ -29436,7 +29809,7 @@ pub(crate) mod tests {
         let (dir, mut queue, dry, _) = crashed_setup("route-clear-rollback");
         queue.set_status("foo", "in_progress", &dry).unwrap();
         queue
-            .revoked_sidecar_wait_elapsed_secs("foo", "", 0, 4600, &dry)
+            .revoked_sidecar_wait_elapsed_secs("foo", "", "run-1", 0, 4600, &dry)
             .unwrap();
         queue.save(&dry).unwrap();
         let entry = queue.find("foo").unwrap().clone();
@@ -30121,6 +30494,86 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn reclaim_kills_dispatch_intent_orphan_container_and_escalates() {
+        // Crash after the spawn, before the outcome save: only
+        // the dispatch intent stands, no spawn record. The kill
+        // pass kills the derived container name and reclaim
+        // escalates instead of requeuing beside the orphan.
+        let dir = test_dir("reclaim-intent-orphan");
+        let mut queue = tmp_queue(&dir);
+        let dry = DryRun::new(false);
+        queue
+            .add(leap_entry(), DedupChecks::none(), &dry)
+            .expect("queue add");
+        queue.lock_entry("foo", "dispatcher", 1000, &dry).unwrap();
+        queue
+            .record_dispatch_intent_for("foo", "", "orphan-run", 1000, &dry)
+            .unwrap();
+        let inspector = FakeInspector::new();
+        inspector.state("freshcrab-worker-orphan-run", ContainerState::Running);
+        let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector, &|_| {
+            crate::config::DEFAULT_CLAIM_WINDOW_SECS
+        })
+        .unwrap();
+        assert_eq!(
+            inspector.killed.borrow().as_slice(),
+            ["freshcrab-worker-orphan-run"]
+        );
+        assert_eq!(summary.queue_requeued, 0);
+        assert_eq!(summary.queue_parked, 1);
+        let stored = queue.find("foo").unwrap();
+        assert_eq!(stored.status, "escalated");
+        assert!(stored.lock.is_none());
+        assert!(stored.dispatch_intent.is_none());
+        assert!(
+            stored
+                .escalation_reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("orphan-run"),
+            "escalation names the orphan run: {:?}",
+            stored.escalation_reason
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reclaim_kills_name_only_orphan_container_by_recorded_name() {
+        // A name-only recorded container (no id, renamed away
+        // from the derived name) carried by a dispatch intent:
+        // the kill pass inspects/kills the recorded name beside
+        // the derived name — confirming on the derived name
+        // being gone would clear the record beside the live
+        // recorded container.
+        let dir = test_dir("reclaim-name-only-orphan");
+        let mut queue = tmp_queue(&dir);
+        let dry = DryRun::new(false);
+        queue
+            .add(leap_entry(), DedupChecks::none(), &dry)
+            .expect("queue add");
+        queue.lock_entry("foo", "dispatcher", 1000, &dry).unwrap();
+        let mut spawn = SpawnRecord::new("orphan-run", "cid-x", "renamed-orphan", "/srv/work/x");
+        spawn.container_id = None;
+        queue.add_dispatch_intent_for("foo", "", crate::queue::DispatchIntent::from_spawn(&spawn));
+        let inspector = FakeInspector::new();
+        inspector.state("renamed-orphan", ContainerState::Running);
+        let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector, &|_| {
+            crate::config::DEFAULT_CLAIM_WINDOW_SECS
+        })
+        .unwrap();
+        assert_eq!(
+            inspector.killed.borrow().as_slice(),
+            ["renamed-orphan"],
+            "recorded name never killed"
+        );
+        assert_eq!(summary.queue_parked, 1);
+        let stored = queue.find("foo").unwrap();
+        assert_eq!(stored.status, "escalated");
+        assert!(stored.dispatch_intent.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn reclaim_kills_running_container_before_reclaiming() {
         let (dir, mut queue, dry) = spawn_setup("reclaim-kill", 1000);
         let inspector = FakeInspector::new();
@@ -30150,6 +30603,148 @@ pub(crate) mod tests {
             .lock_entry("foo", "worker-1", now - 3600, &dry)
             .unwrap();
         (dir, queue, now, dry)
+    }
+
+    #[test]
+    fn reclaim_failed_kill_defers_intent_only_orphan() {
+        // Intent-only residue (no spawn record): the derived
+        // container is running and the kill fails, so the
+        // reclaim defers its clear — content-silence may still
+        // escalate, but the intent record stands for the guard.
+        let dir = test_dir("reclaim-intent-kill-defer");
+        let mut queue = tmp_queue(&dir);
+        let dry = DryRun::new(false);
+        queue
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &dry,
+            )
+            .unwrap();
+        let now = now_unix();
+        queue
+            .lock_entry("foo", "crashed-daemon", now - 3600, &dry)
+            .unwrap();
+        queue
+            .record_dispatch_intent_for("foo", "", "orphan-run", now - 3600, &dry)
+            .unwrap();
+        let inspector = FakeInspector::new();
+        inspector.state("freshcrab-worker-orphan-run", ContainerState::Running);
+        inspector.fail_kill("podman kill failed: permission denied");
+        reclaim_for_cycle(&mut queue, now, &dry, &inspector, &|_| {
+            crate::config::DEFAULT_CLAIM_WINDOW_SECS
+        })
+        .unwrap();
+        let stored = queue.find("foo").unwrap();
+        assert_eq!(stored.status, "escalated");
+        assert_eq!(
+            stored.dispatch_intent.as_ref().map(|i| i.run_id.as_str()),
+            Some("orphan-run"),
+            "failed kill keeps the intent record"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reclaim_clear_abandons_intent_orphan_broker_and_log_failed_kill_keeps_both() {
+        // A wrong-run/unconfirmed Started outcome registers the
+        // broker and log receiver for the actual run and records
+        // it as an intent-only orphan. Reclaim kills its
+        // container and clears the confirmed record: the broker
+        // and the log receiver must retire with the clear, or
+        // the cleared run keeps authorizing OBS operations
+        // until its deadline. A failed kill defers the reclaim,
+        // so the record, the broker, and the receiver all stand.
+        for (label, kill_fails) in [("kept", true), ("cleared", false)] {
+            let dir = test_dir(&format!("reclaim-intent-broker-{label}"));
+            let mut queue = tmp_queue(&dir);
+            let dry = DryRun::new(false);
+            queue
+                .add(
+                    QueueEntry::new(
+                        "foo",
+                        "1.9",
+                        "2.0",
+                        "repology",
+                        &Target::Factory,
+                        UpdateKind::Routine,
+                    ),
+                    DedupChecks::none(),
+                    &dry,
+                )
+                .unwrap();
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let run_id = format!("orphan-{label}-{}-{stamp}", std::process::id());
+            let now = now_unix();
+            queue
+                .lock_entry("foo", "crashed-daemon", now - 3600, &dry)
+                .unwrap();
+            queue
+                .record_dispatch_intent_for("foo", "", &run_id, now - 3600, &dry)
+                .unwrap();
+            let workdir = crate::test_support::ShortWorkdir::new(&format!("orphan-{label}"));
+            let (handle, socket, token) =
+                crate::worker_broker::serve_test_broker(workdir.path(), &run_id);
+            assert!(crate::worker_log::listen(workdir.path(), &run_id));
+            let call = || {
+                crate::worker_broker::call_at(
+                    &socket,
+                    token,
+                    &crate::worker_broker::BrokerOp::Branch,
+                )
+            };
+            assert!(call().is_ok(), "{label}: broker serves before reclaim");
+            let inspector = FakeInspector::new();
+            inspector.state(
+                &format!("freshcrab-worker-{run_id}"),
+                ContainerState::Running,
+            );
+            if kill_fails {
+                inspector.fail_kill("podman kill failed: permission denied");
+            }
+            reclaim_for_cycle(&mut queue, now, &dry, &inspector, &|_| {
+                crate::config::DEFAULT_CLAIM_WINDOW_SECS
+            })
+            .unwrap();
+            let stored = queue.find("foo").unwrap();
+            let logged = crate::worker_log::samples()
+                .iter()
+                .any(|(id, _)| id == &run_id);
+            if kill_fails {
+                assert_eq!(
+                    stored.dispatch_intent.as_ref().map(|i| i.run_id.as_str()),
+                    Some(run_id.as_str()),
+                    "failed kill keeps the intent record"
+                );
+                assert!(call().is_ok(), "failed kill keeps the broker");
+                assert!(logged, "failed kill keeps the log receiver");
+                crate::worker_broker::abandon(&run_id);
+                crate::worker_log::abandon(&run_id);
+            } else {
+                assert!(
+                    stored.dispatch_intent.is_none(),
+                    "confirmed reclaim clears the intent record"
+                );
+                assert_eq!(stored.status, "escalated");
+                assert!(
+                    call().is_err(),
+                    "confirmed reclaim clear abandons the orphan broker"
+                );
+                assert!(!logged, "confirmed reclaim clear abandons the log receiver");
+            }
+            handle.stop();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
@@ -31016,8 +31611,8 @@ pub(crate) mod tests {
         // A malformed handover file fails the revoke the same way
         // every cycle: the entry is escalated for triage instead
         // of pinned in_progress with its stale lock forever. The
-        // malformed file stays for the human; the escalated entry
-        // keeps no live spawn.
+        // malformed file stays for the human, and the spawn
+        // record stands: revoke never resolved the run.
         let (dir, mut queue, dry, handover_path) =
             muse_spawn_setup("reclaim-muse-revoke-fails", 1000);
         std::fs::write(&handover_path, "{not json").unwrap();
@@ -31031,7 +31626,11 @@ pub(crate) mod tests {
         let stored = queue.find("foo").unwrap();
         assert_eq!(stored.status, "escalated");
         assert!(stored.lock.is_none());
-        assert!(stored.spawn_record.is_none());
+        assert_eq!(
+            stored.spawn_record.as_ref().map(|s| s.run_id.as_str()),
+            Some("run-1"),
+            "permanent revoke failure keeps the spawn record"
+        );
         assert!(
             stored
                 .escalation_reason
