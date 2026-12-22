@@ -48,15 +48,21 @@
 //! from upstream (`geectl changelog generate`, TODO filled in),
 //! so it cannot match a generated template entry — `geectl
 //! changelog validate` over the branch snapshot is the only
-//! changelog gate. `branch-attestation` and `adversarial-audit`
-//! read Pass only on the executor's attested branch and
-//! adversarial-audit steps, so a run no executor audited stays
-//! NOT-PROVEN and stamps nothing, however clean the changelog
-//! validation reads.
-//! A gate that ends UNKNOWN-not-red (host limits: `rpmspec` and
-//! `%prep` execute package code, so without an OS-enforced sandbox
-//! on the host they end UNKNOWN) surfaces as "not proven on this
-//! host" and is never read as proven. Only a run in which every
+//! changelog gate. Gate verdicts are daemon-computed from the
+//! exact checked tree, never worker-attested: the daemon
+//! recomputes the source validators over the expanded listing
+//! view (service-generated files under their plain names, every
+//! spec read), runs the pinned spec-cleaner over every spec,
+//! reads OBS build state for `rpmspec`/`prep`/`build-summary`,
+//! and proves `branch-attestation` by the branch tree it read
+//! itself. Two legs remain attested, named: `adversarial-audit`
+//! and `spec-notices` (rpmcrab over built RPMs the daemon does
+//! not hold); an unattested residual stays NOT-PROVEN and stamps
+//! nothing, however clean the daemon legs read.
+//! A gate that ends UNKNOWN-not-red (no verified snapshot, an
+//! unread spec in the listing, no settled build cell, the pinned
+//! tool unavailable) surfaces as "not proven" and is never read
+//! as proven. Only a run in which every
 //! red-able check passed is GREEN: a red-able check that ends
 //! Unknown, Skipped, or Note — or that the run never recorded at
 //! all — leaves the run NOT-PROVEN, just as `gate.sh` reddens a
@@ -102,7 +108,7 @@ use geectl::validators::{
     SourceFilesValidator, SourceValidator, ValidationCtx, VersionDowngradeValidator,
     target_kind_for,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 #[cfg(test)]
 use std::path::Path;
 
@@ -119,11 +125,12 @@ pub enum GateCheck {
     SourceValidator,
     /// The download_files service output is sound.
     DownloadFiles,
-    /// `rpmspec` parses the spec (runs package code: sandboxed, or
-    /// UNKNOWN on a host without a sandbox).
+    /// `rpmspec` parses the spec: judged from the OBS build
+    /// state the daemon reads (a succeeded cell proves the
+    /// server parsed it; no settled cell is UNKNOWN).
     Rpmspec,
-    /// `%prep` runs (runs package code: sandboxed, or UNKNOWN on a
-    /// host without a sandbox).
+    /// `%prep` runs: judged from the same daemon-read OBS build
+    /// state as `rpmspec`.
     Prep,
     /// spec-cleaner in full mode is clean.
     SpecCleaner,
@@ -132,8 +139,8 @@ pub enum GateCheck {
     /// real entry from upstream (`geectl changelog generate`, TODO
     /// filled in) and the validator judges it.
     ChangelogValidate,
-    /// The executor attested the branch step: the branch tree the
-    /// gate reads is one the executor claims to have built.
+    /// The daemon read the exact branch tree the gate binds:
+    /// proven by construction, never an executor claim.
     BranchAttestation,
     /// The executor attested the adversarial-audit step: an
     /// independent grader reviewed the exact final diff.
@@ -223,9 +230,10 @@ pub enum CheckOutcome {
     /// report this — a Fail on `parse-surface` or `changes-range`
     /// is caller misuse and still reddens the run (fail-closed).
     Fail { reason: String },
-    /// The check could not be proven on this host (host limits:
-    /// no sandbox for `rpmspec` / `%prep`). UNKNOWN, not red — but
-    /// the run is not GREEN either: it is not proven on this host.
+    /// The check could not be proven from daemon evidence (no
+    /// verified snapshot, an unread spec in the listing, no
+    /// settled build cell, the pinned tool unavailable).
+    /// UNKNOWN, not red — but the run is not GREEN either.
     Unknown { reason: String },
     /// An informational note: never red, never proof.
     Note { detail: String },
@@ -708,6 +716,7 @@ pub fn validate_changelog_snapshots(
     target: Option<&PackageSnapshot>,
     options: &ValidateOptions<'_>,
     planned_version: &str,
+    spec_name: &str,
     expected: &ExpectedRefs<'_>,
 ) -> CheckOutcome {
     let new_files = EffectivePackage::new(snapshot_pairs(local));
@@ -760,7 +769,7 @@ pub fn validate_changelog_snapshots(
             .iter()
             .all(|skip| skip.rule == Rule::UpstreamReleases);
         let version_matches =
-            local_spec_version(local).is_some_and(|version| version == planned_version);
+            local_spec_version(local, spec_name).is_some_and(|version| version == planned_version);
         if only_upstream_releases && version_matches {
             eprintln!(
                 "changelog validate: no findings; skipped {}",
@@ -775,16 +784,17 @@ pub fn validate_changelog_snapshots(
     CheckOutcome::Pass
 }
 
-/// The `Version:` of the local snapshot's spec, when the snapshot
-/// carries a spec that names one: the version the branch tree
-/// actually ships, for the upstream-releases whitelist (see
-/// [`validate_changelog_snapshots`]).
-fn local_spec_version(local: &PackageSnapshot) -> Option<String> {
+/// The `Version:` of the named spec in the local snapshot, when
+/// it carries one: the version the branch tree actually ships
+/// for the entry package, for the upstream-releases whitelist
+/// (see [`validate_changelog_snapshots`]). The stem spec is
+/// named by the caller: a multi-spec snapshot's first spec by
+/// name is not necessarily the entry package's.
+fn local_spec_version(local: &PackageSnapshot, spec_name: &str) -> Option<String> {
     local
         .files
-        .iter()
-        .find(|(name, _)| name.ends_with(".spec"))
-        .and_then(|(_, text)| parse_spec_version(text))
+        .get(spec_name)
+        .and_then(|text| parse_spec_version(text))
 }
 
 /// The daemon-computed gate evidence for one completed plan: the
@@ -805,7 +815,11 @@ pub struct DaemonGateEvidence<'a> {
     /// The filing target's snapshot, when the target carries one.
     pub target: Option<&'a PackageSnapshot>,
     /// The filing target's project, for the version-downgrade
-    /// rule's target kind. `None` leaves that rule unjudged.
+    /// rule's target kind: the changelog target's project, or
+    /// the Leap release project on the Gitea arm (whose pool
+    /// base snapshot is the downgrade base). `None` leaves the
+    /// downgrade rule unjudged, so the source leg reads Unknown
+    /// rather than stamping a proven Pass over it.
     pub target_project: Option<&'a str>,
     /// The daemon-run changelog validation outcome.
     pub changelog: CheckOutcome,
@@ -818,26 +832,82 @@ pub struct DaemonGateEvidence<'a> {
     pub spec_cleaner: CheckOutcome,
 }
 
-/// The effective package the typed validators judge: every name in
-/// the exact listing, with the snapshot's bytes for the files the
-/// daemon read (spec + changes) and no bytes for the rest — the
-/// source-files validator judges names and spec entries, never
-/// tarball bytes. Link and service-generated entries are not
-/// committed sources and stay out; the `_service` definition
-/// itself stays in, so generated-source resolution can see it.
+/// The plain name a service-generated listing entry carries in
+/// the expanded view: `_service:<service>:<file>` is `<file>`.
+/// `None` for a plain committed name or a malformed service
+/// entry with no generated file part.
+fn generated_plain_name(name: &str) -> Option<&str> {
+    let rest = name.strip_prefix("_service:")?;
+    let (_service, file) = rest.split_once(':')?;
+    (!file.is_empty()).then_some(file)
+}
+
+/// Whether a name is a spec/changes text file, matched
+/// case-insensitively like the validator reads.
+fn is_text_file(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".spec") || lower.ends_with(".changes")
+}
+
+/// The spec/changes files in the listing whose bytes the
+/// snapshot does not carry: a plain text file the snapshot
+/// never read, or a service-generated spec/changes (its
+/// expanded bytes are generated, never the committed namesake's
+/// bytes the snapshot may hold). A non-empty list means the
+/// validator view is incomplete — the unread spec's sources
+/// are unjudged and its tarball would read stray — so the
+/// snapshot legs read Unknown, never a verdict on a partial
+/// view. The worker reads every plain spec/changes in the
+/// listing into the snapshot, so in production only a
+/// generated spec/changes reaches this guard.
+fn unread_text_files(listing: &BTreeMap<String, String>, local: &PackageSnapshot) -> Vec<String> {
+    let mut unread = BTreeSet::new();
+    for name in listing.keys() {
+        if name == "_link" {
+            continue;
+        }
+        match generated_plain_name(name) {
+            Some(plain) if is_text_file(plain) => {
+                unread.insert(plain.to_string());
+            }
+            Some(_) => {}
+            None if is_text_file(name) && !local.files.contains_key(name) => {
+                unread.insert(name.clone());
+            }
+            None => {}
+        }
+    }
+    unread.into_iter().collect()
+}
+
+/// The effective package the typed validators judge, in expanded
+/// shape — the view geectl's filing check builds: every name in
+/// the exact listing, service-generated entries under their
+/// plain names (`_service:download_files:foo-2.0.tar.gz` is
+/// `foo-2.0.tar.gz`, so a generated tarball resolves the spec
+/// source that names it), the snapshot's bytes for the files
+/// the daemon read (every spec + changes) and no bytes for the
+/// rest — the source-files validator judges names and spec
+/// entries, never tarball bytes. The `_service` definition
+/// itself stays in, so generated-source resolution can see it;
+/// `_link` stays out (the snapshot read already fails closed
+/// when the stem spec is not in the listing). A committed and a
+/// generated namesake collapse to one entry, as in the
+/// expanded listing.
 fn listing_package(
     listing: &BTreeMap<String, String>,
     local: &PackageSnapshot,
 ) -> EffectivePackage {
-    let pairs = listing
-        .keys()
-        .filter(|name| name.as_str() != "_link" && !name.starts_with("_service:"))
-        .map(|name| {
-            let content = local.files.get(name).cloned().unwrap_or_default();
-            (name.clone(), content)
-        })
-        .collect();
-    EffectivePackage::new(pairs)
+    let mut pairs: BTreeMap<String, String> = BTreeMap::new();
+    for name in listing.keys() {
+        if name == "_link" {
+            continue;
+        }
+        let plain = generated_plain_name(name).unwrap_or(name.as_str());
+        let content = local.files.get(plain).cloned().unwrap_or_default();
+        pairs.entry(plain.to_string()).or_insert(content);
+    }
+    EffectivePackage::new(pairs.into_iter().collect())
 }
 
 /// The `source_validator` outcome, computed by the daemon through
@@ -859,6 +929,20 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
     if !local.files.keys().any(|name| name.ends_with(".spec")) {
         return CheckOutcome::Unknown {
             reason: "branch snapshot carries no spec to validate".to_string(),
+        };
+    }
+    let unread = unread_text_files(evidence.listing, local);
+    if !unread.is_empty() {
+        return CheckOutcome::Unknown {
+            reason: format!(
+                "branch listing carries spec/changes the snapshot did not read: {}",
+                unread.join(", ")
+            ),
+        };
+    }
+    if evidence.target_project.is_none() {
+        return CheckOutcome::Unknown {
+            reason: "no filing target kind names the version-downgrade rule".to_string(),
         };
     }
     let new_files = listing_package(evidence.listing, local);
@@ -893,42 +977,91 @@ fn source_validator_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
     }
 }
 
-/// The `download_files` outcome from the exact listing: the
-/// service-generated download output is present
-/// (`_service:download_files:<file>` entries), or the package
-/// carries no download service output to prove and its committed
-/// sources are the source-files leg's judgement. A `_service`
-/// definition with no generated download output and a source that
-/// resolves to no committed file is Unknown — the download the
-/// filing depends on is not proven — never an attested Pass.
+/// The `download_files` outcome from the exact listing, judged
+/// against the spec sources in the expanded view: generated
+/// download output (`_service:download_files:<file>` entries)
+/// proves the leg only when every generated file that needs a
+/// source line is referenced by a spec entry — generated output
+/// naming no spec source proves nothing about the download the
+/// spec needs and reads Unknown, never Pass on any generated
+/// entry. With no generated download output, the leg passes
+/// when the package carries no `_service` definition (its
+/// committed sources are the source-files leg's judgement) or
+/// when every spec source already resolves in the expanded
+/// view (a committed file, or another service's generated
+/// output under its plain name); a service definition whose
+/// output does not cover an unresolved source is Unknown — the
+/// download the filing depends on is not proven — never an
+/// attested Pass.
 fn download_files_outcome(evidence: &DaemonGateEvidence<'_>) -> CheckOutcome {
     let Some(local) = evidence.local else {
         return CheckOutcome::Unknown {
             reason: "no verified branch snapshot to judge download output".to_string(),
         };
     };
-    if evidence
+    let unread = unread_text_files(evidence.listing, local);
+    if !unread.is_empty() {
+        return CheckOutcome::Unknown {
+            reason: format!(
+                "branch listing carries spec/changes the snapshot did not read: {}",
+                unread.join(", ")
+            ),
+        };
+    }
+    if !local.files.keys().any(|name| name.ends_with(".spec")) {
+        return CheckOutcome::Unknown {
+            reason: "branch snapshot carries no spec to judge download output".to_string(),
+        };
+    }
+    let generated: Vec<&str> = evidence
         .listing
         .keys()
-        .any(|name| name.starts_with("_service:download_files:"))
-    {
+        .filter_map(|name| {
+            name.strip_prefix("_service:download_files:")
+                .filter(|file| !file.is_empty())
+        })
+        .collect();
+    if generated.is_empty() && !evidence.listing.contains_key("_service") {
         return CheckOutcome::Pass;
     }
-    if !evidence.listing.contains_key("_service") {
-        return CheckOutcome::Pass;
-    }
-    // A service definition exists but generated no download
-    // output in the listing: proven only when every spec source
-    // already resolves to a committed file (the source-files
-    // validator's own judgement over the same listing).
     let new_files = listing_package(evidence.listing, local);
-    let unresolved = SourceFilesValidator
-        .validate(&new_files, None, ValidationCtx::default())
+    let findings = SourceFilesValidator.validate(&new_files, None, ValidationCtx::default());
+    let unreferenced: Vec<&str> = generated
+        .iter()
+        .copied()
+        .filter(|file| !geectl::changelog::files::needs_no_source_line(file))
+        .filter(|file| {
+            findings.iter().any(|finding| {
+                finding.rule == "source-file-unreferenced"
+                    && finding
+                        .message
+                        .starts_with(&format!("{file} is not referenced"))
+            })
+        })
+        .collect();
+    if !unreferenced.is_empty() {
+        return CheckOutcome::Unknown {
+            reason: format!(
+                "generated download output names no spec source: {}",
+                unreferenced.join(", ")
+            ),
+        };
+    }
+    let matched = generated
+        .iter()
+        .any(|file| !geectl::changelog::files::needs_no_source_line(file));
+    if matched {
+        return CheckOutcome::Pass;
+    }
+    // No matched generated download output: proven only when
+    // every spec source already resolves in the expanded view
+    // (the source-files validator's own judgement).
+    let unresolved = findings
         .iter()
         .any(|finding| finding.rule == "source-entry-unresolved");
     if unresolved {
         CheckOutcome::Unknown {
-            reason: "service definition present but no download_files output in the branch listing and a source resolves to no committed file".to_string(),
+            reason: "service definition present but no download_files output in the branch listing covers a source that resolves to no file".to_string(),
         }
     } else {
         CheckOutcome::Pass
@@ -989,6 +1122,15 @@ pub trait SpecCleanerRunner {
 /// --suse-copyright` over a temp copy of the exact snapshot spec,
 /// byte-compared after. The spec name is reduced to its file name
 /// inside a fresh temp dir, so a crafted name cannot escape it.
+/// The exec is pinned and scrubbed: the daemon image's
+/// `/usr/local/bin/spec-cleaner` when present, else the name
+/// resolved through a fixed PATH — never the daemon's inherited
+/// PATH — with the environment cleared except that fixed PATH
+/// and a HOME inside the temp dir, so no credential-bearing
+/// variable, user config, or `PYTHON*` injection reaches the
+/// tool. Stderr is discarded, never piped unread: a tool
+/// filling an unread pipe would block until the bound kills it,
+/// and the reason string never uses stderr.
 #[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
 pub struct SystemSpecCleaner;
 
@@ -996,86 +1138,120 @@ pub struct SystemSpecCleaner;
 #[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
 pub static SYSTEM_SPEC_CLEANER: SystemSpecCleaner = SystemSpecCleaner;
 
+/// The fixed PATH the pinned spec-cleaner resolves and runs
+/// with: the image symlink's directory first, then the system
+/// directories. Never the daemon's inherited PATH.
+#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
+const SPEC_CLEANER_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
+
+/// The spec-cleaner program: the daemon image's pinned symlink
+/// by absolute path when present, else the bare name resolved
+/// through [`SPEC_CLEANER_PATH`] at spawn.
+#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
+fn spec_cleaner_program() -> std::path::PathBuf {
+    let pinned = std::path::Path::new("/usr/local/bin/spec-cleaner");
+    if pinned.is_file() {
+        pinned.to_path_buf()
+    } else {
+        std::path::PathBuf::from("spec-cleaner")
+    }
+}
+
 impl SpecCleanerRunner for SystemSpecCleaner {
     fn check(&self, spec_name: &str, spec_text: &str) -> CheckOutcome {
-        let Some(file_name) = std::path::Path::new(spec_name)
-            .file_name()
-            .and_then(|name| name.to_str())
-            .filter(|name| name.ends_with(".spec"))
-        else {
-            return CheckOutcome::Unknown {
-                reason: format!("spec name {spec_name:?} names no spec file"),
-            };
+        run_spec_cleaner(&spec_cleaner_program(), spec_name, spec_text)
+    }
+}
+
+/// One spec-cleaner run over `spec_text` staged under
+/// `spec_name`'s file name in a fresh temp dir, judged by byte
+/// comparison. Split from [`SystemSpecCleaner`] so tests drive
+/// the exec shape (stderr, environment) with a scripted tool.
+#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
+fn run_spec_cleaner(program: &std::path::Path, spec_name: &str, spec_text: &str) -> CheckOutcome {
+    let Some(file_name) = std::path::Path::new(spec_name)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| name.ends_with(".spec"))
+    else {
+        return CheckOutcome::Unknown {
+            reason: format!("spec name {spec_name:?} names no spec file"),
         };
-        let dir = match tempfile::tempdir().map_err(|e| CheckOutcome::Unknown {
-            reason: format!("cannot stage spec for spec-cleaner: {e}"),
-        }) {
-            Ok(dir) => dir,
-            Err(outcome) => return outcome,
+    };
+    let dir = match tempfile::tempdir().map_err(|e| CheckOutcome::Unknown {
+        reason: format!("cannot stage spec for spec-cleaner: {e}"),
+    }) {
+        Ok(dir) => dir,
+        Err(outcome) => return outcome,
+    };
+    let path = dir.path().join(file_name);
+    if let Err(err) = std::fs::write(&path, spec_text) {
+        return CheckOutcome::Unknown {
+            reason: format!("cannot stage spec for spec-cleaner: {err}"),
         };
-        let path = dir.path().join(file_name);
-        if let Err(err) = std::fs::write(&path, spec_text) {
+    }
+    let mut child = match std::process::Command::new(program)
+        .args(["-i", "--remove-groups", "--suse-copyright"])
+        .arg(&path)
+        .env_clear()
+        .env("PATH", SPEC_CLEANER_PATH)
+        .env("HOME", dir.path())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(err) => {
             return CheckOutcome::Unknown {
-                reason: format!("cannot stage spec for spec-cleaner: {err}"),
+                reason: format!("pinned spec-cleaner cannot run on this host: {err}"),
             };
         }
-        let mut child = match std::process::Command::new("spec-cleaner")
-            .args(["-i", "--remove-groups", "--suse-copyright"])
-            .arg(&path)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-        {
-            Ok(child) => child,
-            Err(err) => {
+    };
+    // Bounded wait: a hung tool is Unknown, never a wedged gate.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
                 return CheckOutcome::Unknown {
-                    reason: format!("pinned spec-cleaner cannot run on this host: {err}"),
+                    reason: "pinned spec-cleaner did not finish within 120s".to_string(),
                 };
             }
-        };
-        // Bounded wait: a hung tool is Unknown, never a wedged gate.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                }
-                Ok(None) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return CheckOutcome::Unknown {
-                        reason: "pinned spec-cleaner did not finish within 120s".to_string(),
-                    };
-                }
-                Err(err) => {
-                    return CheckOutcome::Unknown {
-                        reason: format!("pinned spec-cleaner wait failed: {err}"),
-                    };
-                }
+            Err(err) => {
+                return CheckOutcome::Unknown {
+                    reason: format!("pinned spec-cleaner wait failed: {err}"),
+                };
             }
+        }
+    };
+    if !status.success() {
+        return CheckOutcome::Unknown {
+            reason: format!("pinned spec-cleaner exited {status} on the branch spec"),
         };
-        if !status.success() {
-            return CheckOutcome::Unknown {
-                reason: format!("pinned spec-cleaner exited {status} on the branch spec"),
-            };
-        }
-        match std::fs::read_to_string(&path) {
-            Ok(cleaned) if cleaned == spec_text => CheckOutcome::Pass,
-            Ok(_) => CheckOutcome::Fail {
-                reason: "daemon-run spec-cleaner full mode would rewrite the branch spec"
-                    .to_string(),
-            },
-            Err(err) => CheckOutcome::Unknown {
-                reason: format!("cannot read spec-cleaner output: {err}"),
-            },
-        }
+    }
+    match std::fs::read_to_string(&path) {
+        Ok(cleaned) if cleaned == spec_text => CheckOutcome::Pass,
+        Ok(_) => CheckOutcome::Fail {
+            reason: "daemon-run spec-cleaner full mode would rewrite the branch spec".to_string(),
+        },
+        Err(err) => CheckOutcome::Unknown {
+            reason: format!("cannot read spec-cleaner output: {err}"),
+        },
     }
 }
 
 /// The spec-cleaner family outcome over the verified snapshot:
-/// the snapshot's spec judged by `runner`. No snapshot or no spec
-/// is Unknown.
+/// every spec in the snapshot judged by `runner` — a multi-spec
+/// package's second spec is cleaned or the family does not
+/// pass. Fail when any spec would be rewritten (a proven red
+/// on exact bytes), else Unknown when any spec cannot be
+/// judged, else Pass. No snapshot or no spec is Unknown.
 pub fn spec_cleaner_outcome(
     runner: &dyn SpecCleanerRunner,
     local: Option<&PackageSnapshot>,
@@ -1085,12 +1261,29 @@ pub fn spec_cleaner_outcome(
             reason: "no verified branch snapshot to clean".to_string(),
         };
     };
-    let Some((name, text)) = local.files.iter().find(|(name, _)| name.ends_with(".spec")) else {
+    let mut specs = local
+        .files
+        .iter()
+        .filter(|(name, _)| name.ends_with(".spec"))
+        .peekable();
+    if specs.peek().is_none() {
         return CheckOutcome::Unknown {
             reason: "branch snapshot carries no spec to clean".to_string(),
         };
-    };
-    runner.check(name, text)
+    }
+    let mut unknown: Option<CheckOutcome> = None;
+    for (name, text) in specs {
+        match runner.check(name, text) {
+            CheckOutcome::Pass => {}
+            fail @ CheckOutcome::Fail { .. } => return fail,
+            other => {
+                if unknown.is_none() {
+                    unknown = Some(other);
+                }
+            }
+        }
+    }
+    unknown.unwrap_or(CheckOutcome::Pass)
 }
 
 /// The gate outcomes for a completed plan, daemon-computed from
@@ -1121,6 +1314,29 @@ pub fn daemon_gate_outcomes(
     };
     let source_validator = source_validator_outcome(&evidence);
     let download_files = download_files_outcome(&evidence);
+    // A listing spec/changes the snapshot did not read leaves
+    // the changelog and spec-cleaner family judging a partial
+    // view: a Pass there is unproven and reads Unknown. A Fail
+    // on the exact bytes that were read stays Fail — it is
+    // proven red whatever the unread file holds.
+    let unread = evidence
+        .local
+        .map(|local| unread_text_files(evidence.listing, local))
+        .unwrap_or_default();
+    let guard_partial = |outcome: CheckOutcome| {
+        if unread.is_empty() || matches!(outcome, CheckOutcome::Fail { .. }) {
+            outcome
+        } else {
+            CheckOutcome::Unknown {
+                reason: format!(
+                    "branch listing carries spec/changes the snapshot did not read: {}",
+                    unread.join(", ")
+                ),
+            }
+        }
+    };
+    let changelog = guard_partial(evidence.changelog);
+    let spec_cleaner = guard_partial(evidence.spec_cleaner);
     vec![
         GateOutcome::proven(GateCheck::Target, CheckOutcome::Pass),
         GateOutcome::proven(GateCheck::Tracked, CheckOutcome::Pass),
@@ -1130,8 +1346,8 @@ pub fn daemon_gate_outcomes(
         GateOutcome::proven(GateCheck::DownloadFiles, download_files),
         GateOutcome::proven(GateCheck::Rpmspec, evidence.build.clone()),
         GateOutcome::proven(GateCheck::Prep, evidence.build.clone()),
-        GateOutcome::proven(GateCheck::SpecCleaner, evidence.spec_cleaner.clone()),
-        GateOutcome::proven(GateCheck::ChangelogValidate, evidence.changelog),
+        GateOutcome::proven(GateCheck::SpecCleaner, spec_cleaner.clone()),
+        GateOutcome::proven(GateCheck::ChangelogValidate, changelog),
         GateOutcome::proven(GateCheck::BranchAttestation, CheckOutcome::Pass),
         attested_or_unknown(
             GateCheck::AdversarialAudit,
@@ -1146,9 +1362,9 @@ pub fn daemon_gate_outcomes(
         ),
         GateOutcome::proven(GateCheck::BuildSummary, evidence.build),
         attested_or_unknown(GateCheck::SpecNotices, rpmcrab_attested, "rpmcrab step"),
-        GateOutcome::proven(GateCheck::SpecHeader, evidence.spec_cleaner.clone()),
-        GateOutcome::proven(GateCheck::SpecComments, evidence.spec_cleaner.clone()),
-        GateOutcome::proven(GateCheck::PatchTags, evidence.spec_cleaner),
+        GateOutcome::proven(GateCheck::SpecHeader, spec_cleaner.clone()),
+        GateOutcome::proven(GateCheck::SpecComments, spec_cleaner.clone()),
+        GateOutcome::proven(GateCheck::PatchTags, spec_cleaner),
     ]
 }
 
@@ -1687,6 +1903,250 @@ mod tests {
             )),
             CheckOutcome::Pass
         );
+    }
+
+    #[test]
+    fn daemon_gate_generated_tarball_resolves_in_expanded_view() {
+        // Service-generated tarball, not committed: the listing
+        // carries `_service` + the generated entry under its
+        // service name. The expanded view names it plain, so the
+        // source leg resolves it and the download leg agrees —
+        // no false RED for the generated class.
+        let (mut listing, local) = clean_listing_and_snapshot();
+        listing.remove("foo-2.0.tar.gz");
+        listing.insert("_service".to_string(), "d".repeat(32));
+        listing.insert(
+            "_service:download_files:foo-2.0.tar.gz".to_string(),
+            "e".repeat(32),
+        );
+        let run = evaluate_gate(daemon_gate_outcomes(
+            daemon_evidence(
+                &listing,
+                Some(&local),
+                CheckOutcome::Pass,
+                CheckOutcome::Pass,
+            ),
+            true,
+            true,
+        ));
+        assert_eq!(run.verdict, GateVerdict::Green, "{run:?}");
+    }
+
+    #[test]
+    fn download_files_unmatched_generated_output_is_not_pass() {
+        // Generated output naming no spec source proves nothing
+        // about the download the spec needs: the leg reads
+        // Unknown, never Pass on any generated entry.
+        let (mut listing, local) = clean_listing_and_snapshot();
+        listing.remove("foo-2.0.tar.gz");
+        listing.insert("_service".to_string(), "d".repeat(32));
+        listing.insert(
+            "_service:download_files:other-9.9.tar.gz".to_string(),
+            "e".repeat(32),
+        );
+        let outcome = download_files_outcome(&daemon_evidence(
+            &listing,
+            Some(&local),
+            CheckOutcome::Pass,
+            CheckOutcome::Pass,
+        ));
+        assert!(
+            matches!(outcome, CheckOutcome::Unknown { .. }),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
+    fn daemon_gate_unread_second_spec_is_unknown_not_false_red() {
+        // A second spec in the listing whose bytes the snapshot
+        // does not carry: its sources are unjudged and its
+        // tarball must not read stray. Source and spec-cleaner
+        // family read Unknown, never Fail/Pass on a partial view.
+        let (mut listing, local) = clean_listing_and_snapshot();
+        listing.insert("bar.spec".to_string(), "f".repeat(32));
+        listing.insert("bar.changes".to_string(), "0".repeat(32));
+        listing.insert("bar-1.0.tar.gz".to_string(), "1".repeat(32));
+        let outcomes = daemon_gate_outcomes(
+            daemon_evidence(
+                &listing,
+                Some(&local),
+                CheckOutcome::Pass,
+                CheckOutcome::Pass,
+            ),
+            true,
+            true,
+        );
+        for result in &outcomes {
+            if matches!(
+                result.check,
+                GateCheck::SourceValidator
+                    | GateCheck::SpecCleaner
+                    | GateCheck::SpecHeader
+                    | GateCheck::SpecComments
+                    | GateCheck::PatchTags
+                    | GateCheck::ChangelogValidate
+            ) {
+                assert!(
+                    matches!(result.outcome, CheckOutcome::Unknown { .. }),
+                    "{:?}: {:?}",
+                    result.check,
+                    result.outcome
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn daemon_gate_read_second_spec_judges_its_sources() {
+        // Every spec read into the snapshot: the second spec's
+        // tarball is referenced, the view is complete, GREEN.
+        let (mut listing, mut local) = clean_listing_and_snapshot();
+        let bar_spec = "Name:           bar\nVersion:        1.0\nRelease:        0\nSummary:        Bar\nLicense:        MIT\nSource0:        bar-1.0.tar.gz\n\n%description\nBar.\n";
+        listing.insert("bar.spec".to_string(), "f".repeat(32));
+        listing.insert("bar.changes".to_string(), "0".repeat(32));
+        listing.insert("bar-1.0.tar.gz".to_string(), "1".repeat(32));
+        local
+            .files
+            .insert("bar.spec".to_string(), bar_spec.to_string());
+        local
+            .files
+            .insert("bar.changes".to_string(), "entry".to_string());
+        let run = evaluate_gate(daemon_gate_outcomes(
+            daemon_evidence(
+                &listing,
+                Some(&local),
+                CheckOutcome::Pass,
+                CheckOutcome::Pass,
+            ),
+            true,
+            true,
+        ));
+        assert_eq!(run.verdict, GateVerdict::Green, "{run:?}");
+    }
+
+    #[test]
+    fn source_validator_downgrade_without_target_kind_is_unknown() {
+        // No target kind: the downgrade rule cannot judge, so a
+        // proven Pass would overclaim. Local 2.0 against a base
+        // 3.0 with a Leap kind is the Fail shape; without a kind
+        // it reads Unknown, never Pass.
+        let (listing, local) = clean_listing_and_snapshot();
+        let target = PackageSnapshot {
+            files: BTreeMap::from([
+                (
+                    "foo.spec".to_string(),
+                    "Name:           foo\nVersion:        3.0\nRelease:        0\nSummary:        Foo\nLicense:        MIT\nSource0:        foo-3.0.tar.gz\n\n%description\nFoo.\n".to_string(),
+                ),
+                ("foo.changes".to_string(), "entry".to_string()),
+            ]),
+        };
+        let mut evidence = daemon_evidence(
+            &listing,
+            Some(&local),
+            CheckOutcome::Pass,
+            CheckOutcome::Pass,
+        );
+        evidence.target = Some(&target);
+        evidence.target_project = Some("openSUSE:Leap:16.0");
+        assert!(
+            matches!(
+                source_validator_outcome(&evidence),
+                CheckOutcome::Fail { .. }
+            ),
+            "Leap kind judges the downgrade"
+        );
+        evidence.target_project = None;
+        assert!(
+            matches!(
+                source_validator_outcome(&evidence),
+                CheckOutcome::Unknown { .. }
+            ),
+            "no kind leaves the downgrade unjudged: Unknown, never Pass"
+        );
+    }
+
+    #[test]
+    fn spec_cleaner_outcome_judges_every_spec() {
+        // The family stamps proven for the package: a second
+        // spec the runner would rewrite fails the family, even
+        // when the stem spec is clean.
+        struct BarRewriter;
+        impl SpecCleanerRunner for BarRewriter {
+            fn check(&self, spec_name: &str, _spec_text: &str) -> CheckOutcome {
+                if spec_name == "bar.spec" {
+                    CheckOutcome::Fail {
+                        reason: "would rewrite bar".to_string(),
+                    }
+                } else {
+                    CheckOutcome::Pass
+                }
+            }
+        }
+        let (_listing, mut local) = clean_listing_and_snapshot();
+        local
+            .files
+            .insert("bar.spec".to_string(), "Name: bar\n".to_string());
+        assert!(matches!(
+            spec_cleaner_outcome(&BarRewriter, Some(&local)),
+            CheckOutcome::Fail { .. }
+        ));
+    }
+
+    #[cfg(unix)]
+    fn scripted_spec_cleaner(body: &str) -> (crate::test_support::TestTempDir, std::path::PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::test_support::test_tempdir().expect("tempdir");
+        let program = dir.path().join("spec-cleaner");
+        std::fs::write(&program, format!("#!/bin/sh\n{body}\n")).expect("write script");
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod script");
+        (dir, program)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spec_cleaner_exec_discards_stderr_instead_of_stalling() {
+        // A tool emitting far more than a pipe buffer of stderr
+        // completes: stderr is discarded, never piped unread to
+        // block the tool until the 120s bound.
+        let (_dir, program) = scripted_spec_cleaner("yes x | head -c 300000 >&2\nexit 0");
+        let outcome = run_spec_cleaner(&program, "foo.spec", "Name: foo\n");
+        assert_eq!(outcome, CheckOutcome::Pass);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spec_cleaner_exec_scrubs_the_environment() {
+        // The tool sees a fixed PATH and a temp-dir HOME, and
+        // none of the daemon's inherited environment (credentials
+        // included): env is cleared except those two.
+        let dir = crate::test_support::test_tempdir().expect("tempdir");
+        let dump = dir.path().join("env-dump");
+        let (_script_dir, program) =
+            scripted_spec_cleaner(&format!("env > {}\nexit 0", dump.display()));
+        let outcome = run_spec_cleaner(&program, "foo.spec", "Name: foo\n");
+        assert_eq!(outcome, CheckOutcome::Pass);
+        let dumped = std::fs::read_to_string(&dump).expect("env dump");
+        let keys: Vec<&str> = dumped
+            .lines()
+            .filter_map(|line| line.split_once('=').map(|(key, _)| key))
+            .collect();
+        assert!(
+            dumped.contains(&format!("PATH={SPEC_CLEANER_PATH}")),
+            "fixed PATH: {dumped}"
+        );
+        for key in &keys {
+            assert!(
+                matches!(*key, "PATH" | "HOME" | "PWD" | "SHLVL" | "_"),
+                "inherited variable {key} reached spec-cleaner: {dumped}"
+            );
+        }
+        if let Ok(parent_home) = std::env::var("HOME") {
+            assert!(
+                !dumped.contains(&format!("HOME={parent_home}\n")),
+                "daemon HOME reached spec-cleaner: {dumped}"
+            );
+        }
     }
 
     #[test]
@@ -2344,6 +2804,7 @@ mod tests {
                 Some(&target),
                 &options,
                 "1.1",
+                "foo.spec",
                 &ExpectedRefs::default()
             ),
             CheckOutcome::Pass
@@ -2371,6 +2832,7 @@ mod tests {
             Some(&target),
             &options,
             "2.0",
+            "foo.spec",
             &ExpectedRefs::default(),
         ) {
             CheckOutcome::Note { detail } => {
@@ -2397,6 +2859,7 @@ mod tests {
             Some(&target),
             &validate_options(),
             "1.1",
+            "foo.spec",
             &ExpectedRefs::default(),
         ) {
             CheckOutcome::Note { detail } => {
@@ -2422,6 +2885,7 @@ mod tests {
                 Some(&target),
                 &validate_options_full(),
                 "1.1",
+                "foo.spec",
                 &ExpectedRefs::default()
             ),
             CheckOutcome::Pass
@@ -2513,6 +2977,7 @@ mod tests {
                 Some(&target),
                 &options,
                 "1.1",
+                "foo.spec",
                 &ExpectedRefs::default()
             ),
             CheckOutcome::Pass
@@ -2534,6 +2999,7 @@ mod tests {
             Some(&target),
             &options,
             "1.1",
+            "foo.spec",
             &ExpectedRefs::default(),
         ) {
             CheckOutcome::Fail { reason } => {
@@ -2622,8 +3088,14 @@ mod tests {
             expected_author: Some("Tomas Chvatal <tomas.chvatal@gmail.com>"),
             ..Default::default()
         };
-        match validate_changelog_snapshots(&local, None, &options, "1.1", &ExpectedRefs::default())
-        {
+        match validate_changelog_snapshots(
+            &local,
+            None,
+            &options,
+            "1.1",
+            "foo.spec",
+            &ExpectedRefs::default(),
+        ) {
             CheckOutcome::Fail { reason } => {
                 assert!(
                     reason.contains("separator is 60 dashes"),
@@ -2650,6 +3122,7 @@ mod tests {
                 Some(&target),
                 &options,
                 "1.1",
+                "foo.spec",
                 &ExpectedRefs::default()
             ),
             CheckOutcome::Pass
@@ -2681,6 +3154,7 @@ mod tests {
                     Some(&target),
                     &options,
                     "1.0",
+                    "foo.spec",
                     &ExpectedRefs::default()
                 ),
                 CheckOutcome::Pass,
@@ -2713,7 +3187,14 @@ mod tests {
             cves: Some(&expected_cves),
             bugs: None,
         };
-        match validate_changelog_snapshots(&local, Some(&target), &options, "1.1", &expected) {
+        match validate_changelog_snapshots(
+            &local,
+            Some(&target),
+            &options,
+            "1.1",
+            "foo.spec",
+            &expected,
+        ) {
             CheckOutcome::Fail { reason } => {
                 assert!(
                     reason.contains("do not mention expected CVE-2026-12345"),
@@ -2746,7 +3227,14 @@ mod tests {
             bugs: None,
         };
         assert_eq!(
-            validate_changelog_snapshots(&local, Some(&target), &options, "1.1", &expected),
+            validate_changelog_snapshots(
+                &local,
+                Some(&target),
+                &options,
+                "1.1",
+                "foo.spec",
+                &expected,
+            ),
             CheckOutcome::Pass
         );
     }
@@ -2773,7 +3261,7 @@ mod tests {
             cves: Some(&expected_cves),
             bugs: None,
         };
-        match validate_changelog_snapshots(&local, None, &options, "1.1", &expected) {
+        match validate_changelog_snapshots(&local, None, &options, "1.1", "foo.spec", &expected) {
             CheckOutcome::Fail { reason } => {
                 assert!(
                     reason.contains("do not mention expected CVE-2026-12345"),
@@ -2864,6 +3352,7 @@ mod tests {
             Some(&target),
             &options,
             "1.0",
+            "foo.spec",
             &ExpectedRefs::default(),
         ) {
             CheckOutcome::Fail { reason } => {
@@ -2897,6 +3386,7 @@ mod tests {
             Some(&target),
             &options,
             "1.1",
+            "foo.spec",
             &ExpectedRefs::default(),
         ) {
             CheckOutcome::Fail { reason } => {
