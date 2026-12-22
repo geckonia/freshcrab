@@ -7909,7 +7909,19 @@ pub(crate) fn discover_bugwarden(
                 }
             }
             Err(e) => {
-                crate::error::note_possible_auth_rejection(&e.to_string());
+                // Typed only: a keyed auth rejection or
+                // forbidden notes and stops the re-checks;
+                // a public read's plain failure (its text
+                // may carry a bare 401 status) presented
+                // no credential and must not trip the
+                // breaker by text re-classification.
+                if matches!(
+                    e,
+                    crate::sources::SourceError::AuthRejected(_)
+                        | crate::sources::SourceError::Forbidden(_)
+                ) {
+                    crate::error::note_auth_rejection(e.to_string());
+                }
                 report.unresolved += 1;
                 eprintln!(
                     "warning: cannot re-check {reference} on {instance}: {e}; leaving it as is"
@@ -29143,6 +29155,47 @@ mod tests {
             assert_eq!(record.bugzilla_status, "CONFIRMED");
         }
         assert!(crate::error::take_auth_rejection().is_some());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn discover_bugwarden_public_401_does_not_trip_the_auth_note() {
+        // No API key configured: a public by-id 401 is a
+        // plain failure for that bug, never a rejected
+        // credential. The next bug still re-checks and no
+        // auth note trips the breaker.
+        let _ = crate::error::take_auth_rejection();
+        let path = tmp_path("bug-recheck-public-401");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        for id in [1234567, 1234568] {
+            queue.upsert(bug_record(&format!("bugzilla:{id}"), "CONFIRMED"));
+        }
+        let config = bugwarden_config();
+        let http = FakeHttpClient::new()
+            .with_status(
+                &crate::sources::bugwarden::bug_url(1234567),
+                401,
+                "unauthorized",
+            )
+            .with(
+                &crate::sources::bugwarden::bug_url(1234568),
+                &bug_json(
+                    1234568,
+                    "RESOLVED",
+                    "alice@example.com",
+                    "openSUSE Tumbleweed",
+                    "foo",
+                ),
+            );
+        let report = discover_bugwarden(&http, &config, &mut queue, &dry(), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.searched, 2);
+        assert_eq!(report.unresolved, 1);
+        assert_eq!(report.terminal_marked, 1);
+        assert_eq!(crate::error::take_auth_rejection(), None);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }

@@ -7574,8 +7574,14 @@ pub(crate) fn discover_updates(
 }
 
 fn log_discovery_coverage(coverage: &WatchCoverage) {
+    // Warnings are log text only, never an auth
+    // classification: a typed rejection was already noted
+    // at its presentation site (confirm/date/collector in
+    // the sweep, guarded OBS reads, git-scope reads), and
+    // an unauthenticated 401 warning carries the bare
+    // status text a marker scan would misread as a
+    // rejected credential that was never presented.
     for warning in &coverage.warnings {
-        crate::error::note_possible_auth_rejection(warning);
         eprintln!("updater discovery: {warning}");
     }
     // Override notes are stderr-visible in every mode, not only in
@@ -21522,6 +21528,32 @@ pub(crate) mod tests {
                 "{stage} did not run on an unscoped report-only pass"
             );
         }
+    }
+
+    #[test]
+    fn log_discovery_coverage_never_rederives_auth_from_warning_text() {
+        // An unauthenticated 401 confirm/collector warning
+        // carries the bare `http status: 401` text: logging
+        // coverage must not re-derive a credential rejection
+        // from it (the typed note at the presentation site
+        // already decided; no credential was presented).
+        let _ = crate::error::take_auth_rejection();
+        let coverage = crate::watcher::WatchCoverage {
+            checked: 1,
+            packages: vec![],
+            notes: vec![],
+            warnings: vec![
+                "WARNING: upstream confirm failed for foo: http error: http status: 401 for https://api.github.com/repos/owner/foo/releases?per_page=100".to_string(),
+                "WARNING: source anitya lost for foo: http error: http status: 401".to_string(),
+            ],
+            failed: vec![],
+            verdict: crate::discovery::CoverageVerdict::Partial {
+                lost: vec!["anitya".to_string()],
+                undetermined: vec!["foo".to_string()],
+            },
+        };
+        super::log_discovery_coverage(&coverage);
+        assert_eq!(crate::error::take_auth_rejection(), None);
     }
 
     #[test]

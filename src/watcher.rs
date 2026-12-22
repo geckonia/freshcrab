@@ -32,7 +32,7 @@ use crate::collectors::pypi::PypiCollector;
 use crate::collectors::repology::RepologyCollector;
 use crate::collectors::source0::{Forge, is_local_source0, parse_spec_sources, resolve_upstream};
 use crate::collectors::upstream::{
-    GithubReleasesChecker, GitlabTagsChecker, TagFilter, UpstreamChecker,
+    CredentialSettle, GithubReleasesChecker, GitlabTagsChecker, TagFilter, UpstreamChecker,
 };
 use crate::collectors::{
     Candidate, Collector, CollectorOutcome, CollectorRead, VersionOutcome,
@@ -197,6 +197,12 @@ pub struct PackageCheck {
     /// confirmed and queued, and the sweep records the failure
     /// in coverage instead of reading Complete.
     pub confirm_error: Option<String>,
+    /// True when the confirm/date error was a typed auth
+    /// rejection (a credential was presented and refused):
+    /// the sweep notes it typed, never by re-reading the
+    /// error text — an unauthenticated 401 is a plain
+    /// failure whose text must not trip the auth breaker.
+    pub confirm_auth_rejected: bool,
     /// The override notes for this package: a note per override
     /// application that suppressed an entry (a pin, a track
     /// rejection). Empty when nothing was suppressed.
@@ -433,7 +439,12 @@ impl<'a> Watcher<'a> {
     /// check has no sweep to read them from and no lockstep partner
     /// to compare against. The sweep (`check_packages`) applies them.
     pub fn check_package(&self, package: &str) -> Result<PackageCheck, WatchError> {
-        let check = self.check_in_sweep(package, &DistrowatchSweep::default(), None)?;
+        let check = self.check_in_sweep(
+            package,
+            &DistrowatchSweep::default(),
+            None,
+            &CredentialSettle::new(),
+        )?;
         // The single-package check has no sweep filter after it, so
         // the queue decision is final here: report it now. The sweep
         // reports its decisions only after lockstep (see
@@ -450,6 +461,7 @@ impl<'a> Watcher<'a> {
         package: &str,
         sweep: &DistrowatchSweep,
         package_override: Option<&PackageOverride>,
+        settle: &CredentialSettle,
     ) -> Result<PackageCheck, WatchError> {
         // Leap targets are planned: fail loudly before any
         // network I/O, so no rate-limited collector requests are burned
@@ -471,6 +483,7 @@ impl<'a> Watcher<'a> {
                     outcomes: Vec::new(),
                     probed: false,
                     confirm_error: None,
+                    confirm_auth_rejected: false,
                     notes: Vec::new(),
                     held_notes: Vec::new(),
                     authoritative_lost: false,
@@ -516,7 +529,9 @@ impl<'a> Watcher<'a> {
         // checker borrows the watcher's HTTP client, so it lives
         // only for this check.
         let forge_checker = track.and_then(|track| track.repo.as_ref()).map(|repo| {
-            GithubReleasesChecker::new(self.http, repo).with_token(self.forge_tokens.github())
+            GithubReleasesChecker::new(self.http, repo)
+                .with_token(self.forge_tokens.github())
+                .with_credential_settle(settle.clone())
         });
         // The upstream checker for the resolved forge (GitHub, GitLab):
         // the production watcher wires it per package, so the date
@@ -526,11 +541,13 @@ impl<'a> Watcher<'a> {
         let resolved_checker: Option<Box<dyn UpstreamChecker + 'a>> = match &resolution.forge {
             Some(Forge::GitHub { owner, repo }) => Some(Box::new(
                 GithubReleasesChecker::new(self.http, &format!("{owner}/{repo}"))
-                    .with_token(self.forge_tokens.github()),
+                    .with_token(self.forge_tokens.github())
+                    .with_credential_settle(settle.clone()),
             )),
             Some(Forge::GitLab { host, project }) => Some(Box::new(
                 GitlabTagsChecker::new(self.http, host, project)
-                    .with_token(self.forge_tokens.gitlab(host)),
+                    .with_token(self.forge_tokens.gitlab(host))
+                    .with_credential_settle(settle.clone()),
             )),
             _ => None,
         };
@@ -714,6 +731,7 @@ impl<'a> Watcher<'a> {
                     outcomes,
                     probed: true,
                     confirm_error: None,
+                    confirm_auth_rejected: false,
                     notes,
                     held_notes: Vec::new(),
                     authoritative_lost: true,
@@ -765,6 +783,7 @@ impl<'a> Watcher<'a> {
                     outcomes,
                     probed: true,
                     confirm_error: None,
+                    confirm_auth_rejected: false,
                     notes,
                     held_notes: Vec::new(),
                     authoritative_lost: false,
@@ -797,8 +816,12 @@ impl<'a> Watcher<'a> {
             .chain(dropped.iter().cloned())
             .collect();
         let registry_decided = registry_candidate.is_some();
-        let (candidate, confirm_error, tag_note) = if let Some(candidate) = registry_candidate {
-            (candidate, None, None)
+        let (candidate, mut confirm_error, mut confirm_auth_rejected, tag_note) = if let Some(
+            candidate,
+        ) =
+            registry_candidate
+        {
+            (candidate, None, false, None)
         } else {
             let confirmation = confirmed_candidate_with_corroboration(
                 &candidates,
@@ -807,6 +830,10 @@ impl<'a> Watcher<'a> {
                 package,
                 tag_filter.as_ref(),
             );
+            let confirm_auth_rejected = confirmation
+                .deferred_error
+                .as_ref()
+                .is_some_and(|error| error.is_auth_rejected());
             let confirm_error = confirmation.deferred_error.map(|error| {
                 match &confirmation.candidate {
                     Some(candidate) => eprintln!(
@@ -839,7 +866,7 @@ impl<'a> Watcher<'a> {
                 _ => None,
             };
             match confirmation.candidate {
-                Some(candidate) => (candidate, confirm_error, tag_note),
+                Some(candidate) => (candidate, confirm_error, confirm_auth_rejected, tag_note),
                 None => {
                     let mut notes = Vec::new();
                     if let Some(note) = tag_note {
@@ -876,6 +903,7 @@ impl<'a> Watcher<'a> {
                         outcomes,
                         probed: true,
                         confirm_error,
+                        confirm_auth_rejected,
                         notes,
                         held_notes: Vec::new(),
                         authoritative_lost: false,
@@ -932,6 +960,7 @@ impl<'a> Watcher<'a> {
                             outcomes,
                             probed: true,
                             confirm_error: confirm_error.clone(),
+                            confirm_auth_rejected,
                             notes,
                             held_notes: Vec::new(),
                             authoritative_lost: false,
@@ -940,9 +969,19 @@ impl<'a> Watcher<'a> {
                     }
                     Ok(Some(true)) | Ok(None) => {}
                     Err(e) => {
+                        // Surface like a confirm error: the
+                        // string verdict stands, but coverage
+                        // reads Partial and a credential answer
+                        // trips the sweep auth note — a logged
+                        // line alone hid both.
                         eprintln!(
                             "warning: date check failed for {package}: {e}; keeping the string verdict"
                         );
+                        confirm_auth_rejected |= e.is_auth_rejected();
+                        confirm_error = Some(match confirm_error {
+                            Some(existing) => format!("{existing}; date check failed: {e}"),
+                            None => format!("date check failed: {e}"),
+                        });
                     }
                 }
             }
@@ -980,6 +1019,7 @@ impl<'a> Watcher<'a> {
                     outcomes,
                     probed: true,
                     confirm_error: confirm_error.clone(),
+                    confirm_auth_rejected,
                     notes,
                     held_notes: Vec::new(),
                     authoritative_lost: false,
@@ -1006,6 +1046,7 @@ impl<'a> Watcher<'a> {
                 outcomes,
                 probed: true,
                 confirm_error,
+                confirm_auth_rejected,
                 notes: Vec::new(),
                 held_notes: tag_note.into_iter().chain(registry_note).collect(),
                 authoritative_lost: false,
@@ -1024,6 +1065,7 @@ impl<'a> Watcher<'a> {
                 outcomes,
                 probed: true,
                 confirm_error,
+                confirm_auth_rejected,
                 notes,
                 held_notes: Vec::new(),
                 authoritative_lost: false,
@@ -1081,6 +1123,12 @@ impl<'a> Watcher<'a> {
         // sweep, once every affected package is known.
         let mut lost_warnings: Vec<(String, String, Vec<String>)> = Vec::new();
         let sweep = DistrowatchSweep::default();
+        // One credential settle for the whole sweep: a
+        // 401/429 forge answer is presented once, not once
+        // per package, and a 403 settles only its
+        // repository. Fresh per sweep, so a rotated token
+        // or reset quota lands next cycle.
+        let settle = CredentialSettle::new();
         for package in packages {
             // A noted auth rejection stops the sweep: every
             // remaining package would present the same
@@ -1107,7 +1155,7 @@ impl<'a> Watcher<'a> {
                 notes.push(note);
                 continue;
             }
-            match self.check_in_sweep(package, &sweep, override_for(overrides, package)) {
+            match self.check_in_sweep(package, &sweep, override_for(overrides, package), &settle) {
                 Ok(check) => {
                     if let Some(entry) = check.entry {
                         entries.push(entry);
@@ -1137,7 +1185,9 @@ impl<'a> Watcher<'a> {
                     // never reads Complete with zero entries.
                     let confirm_failed = check.confirm_error.is_some();
                     if let Some(error) = &check.confirm_error {
-                        crate::error::note_possible_auth_rejection(error);
+                        if check.confirm_auth_rejected {
+                            crate::error::note_auth_rejection(error.clone());
+                        }
                         warnings.push(format!(
                             "WARNING: upstream confirm failed for {package}: {error}"
                         ));
@@ -1165,7 +1215,9 @@ impl<'a> Watcher<'a> {
                                 sources.push((outcome.name.to_string(), SourceState::Ok));
                             }
                             CollectorRead::Lost(error) => {
-                                crate::error::note_possible_auth_rejection(&error.to_string());
+                                if error.is_auth_rejected() {
+                                    crate::error::note_auth_rejection(error.to_string());
+                                }
                                 sources.push((outcome.name.to_string(), SourceState::Lost));
                                 lost.push(outcome.name.to_string());
                                 if !lost_sources.iter().any(|name| name == outcome.name) {
@@ -1207,7 +1259,22 @@ impl<'a> Watcher<'a> {
                     });
                 }
                 Err(e) => {
-                    crate::error::note_possible_auth_rejection(&e.to_string());
+                    // Typed only: an OBS auth failure notes
+                    // here (the guarded read already noted
+                    // it; first note wins), a typed HTTP
+                    // auth rejection notes, and no other
+                    // error text is re-classified — a plain
+                    // failure carrying a 401 status string
+                    // presented no credential.
+                    match &e {
+                        WatchError::Obs(error) => {
+                            crate::error::note_geectl_auth_rejection(error);
+                        }
+                        WatchError::Http(error) if error.is_auth_rejected() => {
+                            crate::error::note_auth_rejection(error.to_string());
+                        }
+                        WatchError::Http(_) | WatchError::LeapNotImplemented => {}
+                    }
                     eprintln!("warning: check failed for {package}: {e}; skipping");
                     failed.push(package.to_string());
                 }
@@ -3192,6 +3259,248 @@ mod tests {
         assert_eq!(http.bearer_gets().len(), 1);
     }
 
+    #[test]
+    fn forbidden_is_repository_local_in_the_sweep() {
+        // Two packages, same forge token: foo's repository
+        // answers 403, bar's is accessible. The denial is
+        // foo's alone — bar still confirms and queues,
+        // while foo reads undetermined.
+        let mut http = sweep_http(&[("foo", "1.9", "1.9"), ("bar", "1.9", "1.9")]);
+        for package in ["foo", "bar"] {
+            http = http
+                .with(
+                    &format!("https://repology.org/api/v1/project/{package}"),
+                    "[]",
+                )
+                .with(
+                    &format!(
+                        "https://release-monitoring.org/api/v2/projects/?name={package}&items_per_page=250"
+                    ),
+                    &format!(
+                        r#"{{"items": [{{"name": "{package}", "stable_versions": ["2.0"]}}], "total_items": 1}}"#
+                    ),
+                )
+                .with(
+                    &format!(
+                        "https://api.opensuse.org/source/openSUSE:Factory/{package}/{package}.spec"
+                    ),
+                    &format!(
+                        "Name: {package}\nVersion: 1.9\nURL: https://github.com/owner/{package}\nSource0: %{{name}}-%{{version}}.tar.zst\n"
+                    ),
+                );
+        }
+        let http = http
+            .with_status(
+                "https://api.github.com/repos/owner/foo/releases?per_page=100",
+                403,
+                "forbidden",
+            )
+            .with(
+                "https://api.github.com/repos/owner/bar/releases?per_page=100",
+                r#"[{"tag_name": "v2.0", "draft": false, "prerelease": false}]"#,
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live())
+            .with_forge_tokens(Some("tok-fixture".to_string()), Default::default());
+        let (entries, coverage) = watcher.check_packages(&["foo", "bar"], &[]);
+        assert_eq!(entries.len(), 1, "accessible bar must queue: {entries:?}");
+        assert_eq!(entries[0].package, "bar");
+        assert_eq!(http.bearer_gets().len(), 2, "{:?}", http.bearer_gets());
+        assert!(matches!(coverage.verdict, CoverageVerdict::Partial { .. }));
+    }
+
+    #[test]
+    fn unauthenticated_401_confirm_does_not_stop_the_sweep() {
+        // No forge token: foo's public confirm read answers
+        // 401 (a proxy refusal, no credential presented).
+        // That is a plain failure, never an auth rejection:
+        // bar still confirms and queues and no auth note
+        // trips the sweep breaker.
+        let mut http = sweep_http(&[("foo", "1.9", "1.9"), ("bar", "1.9", "1.9")]);
+        for package in ["foo", "bar"] {
+            http = http
+                .with(
+                    &format!("https://repology.org/api/v1/project/{package}"),
+                    "[]",
+                )
+                .with(
+                    &format!(
+                        "https://release-monitoring.org/api/v2/projects/?name={package}&items_per_page=250"
+                    ),
+                    &format!(
+                        r#"{{"items": [{{"name": "{package}", "stable_versions": ["2.0"]}}], "total_items": 1}}"#
+                    ),
+                )
+                .with(
+                    &format!(
+                        "https://api.opensuse.org/source/openSUSE:Factory/{package}/{package}.spec"
+                    ),
+                    &format!(
+                        "Name: {package}\nVersion: 1.9\nURL: https://github.com/owner/{package}\nSource0: %{{name}}-%{{version}}.tar.zst\n"
+                    ),
+                );
+        }
+        let http = http
+            .with_status(
+                "https://api.github.com/repos/owner/foo/releases?per_page=100",
+                401,
+                "unauthorized",
+            )
+            .with(
+                "https://api.github.com/repos/owner/bar/releases?per_page=100",
+                r#"[{"tag_name": "v2.0", "draft": false, "prerelease": false}]"#,
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let _ = crate::error::take_auth_rejection();
+        let watcher = watcher_with_http(http, live());
+        let (entries, coverage) = watcher.check_packages(&["foo", "bar"], &[]);
+        assert_eq!(entries.len(), 1, "accessible bar must queue: {entries:?}");
+        assert_eq!(entries[0].package, "bar");
+        assert_eq!(http.bearer_gets().len(), 0, "{:?}", http.bearer_gets());
+        assert_eq!(crate::error::take_auth_rejection(), None);
+        assert!(matches!(coverage.verdict, CoverageVerdict::Partial { .. }));
+    }
+
+    #[test]
+    fn unauthenticated_401_date_veto_does_not_trip_the_auth_note() {
+        // Multi-source candidate confirms without the forge;
+        // the date veto asks unauthenticated and gets 401.
+        // No credential was presented: the string verdict
+        // stands, coverage reads Partial, and no auth note
+        // trips the breaker.
+        let http = sweep_http(&[("foo", "1.9", "2.0")])
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+                "Name: foo\nVersion: 1.9\nURL: https://github.com/owner/foo\nSource0: %{name}-%{version}.tar.zst\n",
+            )
+            .with_status(
+                "https://api.github.com/repos/owner/foo/releases?per_page=100",
+                401,
+                "unauthorized",
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let _ = crate::error::take_auth_rejection();
+        let watcher = watcher_with_http(http, live());
+        let (entries, coverage) = watcher.check_packages(&["foo"], &[]);
+        assert_eq!(entries.len(), 1, "string verdict stands: {entries:?}");
+        assert_eq!(crate::error::take_auth_rejection(), None);
+        assert!(
+            coverage
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("date check failed")),
+            "{:?}",
+            coverage.warnings
+        );
+    }
+
+    #[test]
+    fn unauthenticated_401_collector_lost_does_not_stop_the_sweep() {
+        // A public collector read answers 401 for foo: the
+        // source is lost for foo, bar still queues, and no
+        // auth note trips for a credential never presented.
+        let http = sweep_http(&[("foo", "1.9", "2.0"), ("bar", "1.9", "2.0")]).with_status(
+            "https://repology.org/api/v1/project/foo",
+            401,
+            "unauthorized",
+        );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let _ = crate::error::take_auth_rejection();
+        let watcher = watcher_with_http(http, live());
+        let (entries, coverage) = watcher.check_packages(&["foo", "bar"], &[]);
+        assert_eq!(coverage.checked, 2, "{coverage:?}");
+        assert!(
+            entries.iter().any(|entry| entry.package == "bar"),
+            "bar must queue: {entries:?}"
+        );
+        assert_eq!(crate::error::take_auth_rejection(), None);
+    }
+
+    #[test]
+    fn credentialed_401_confirm_still_stops_the_sweep() {
+        // With a forge token, foo's 401 is a typed auth
+        // rejection: the sweep notes it and stops before
+        // presenting the rejected credential for bar.
+        let mut http = sweep_http(&[("foo", "1.9", "1.9"), ("bar", "1.9", "1.9")]);
+        for package in ["foo", "bar"] {
+            http = http
+                .with(
+                    &format!("https://repology.org/api/v1/project/{package}"),
+                    "[]",
+                )
+                .with(
+                    &format!(
+                        "https://release-monitoring.org/api/v2/projects/?name={package}&items_per_page=250"
+                    ),
+                    &format!(
+                        r#"{{"items": [{{"name": "{package}", "stable_versions": ["2.0"]}}], "total_items": 1}}"#
+                    ),
+                )
+                .with(
+                    &format!(
+                        "https://api.opensuse.org/source/openSUSE:Factory/{package}/{package}.spec"
+                    ),
+                    &format!(
+                        "Name: {package}\nVersion: 1.9\nURL: https://github.com/owner/{package}\nSource0: %{{name}}-%{{version}}.tar.zst\n"
+                    ),
+                );
+        }
+        let http = http
+            .with_status(
+                "https://api.github.com/repos/owner/foo/releases?per_page=100",
+                401,
+                "unauthorized",
+            )
+            .with(
+                "https://api.github.com/repos/owner/bar/releases?per_page=100",
+                r#"[{"tag_name": "v2.0", "draft": false, "prerelease": false}]"#,
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let _ = crate::error::take_auth_rejection();
+        let watcher = watcher_with_http(http, live())
+            .with_forge_tokens(Some("tok-fixture".to_string()), Default::default());
+        let (entries, coverage) = watcher.check_packages(&["foo", "bar"], &[]);
+        assert!(entries.is_empty(), "sweep must stop: {entries:?}");
+        assert_eq!(http.bearer_gets().len(), 1, "{:?}", http.bearer_gets());
+        assert!(crate::error::take_auth_rejection().is_some());
+        assert!(matches!(coverage.verdict, CoverageVerdict::Partial { .. }));
+    }
+
+    #[test]
+    fn date_veto_credential_error_surfaces_as_confirm_error() {
+        // Multi-source candidate confirms without the forge;
+        // the date veto then asks and gets 403. The string
+        // verdict stands (entry queues) but the error rides
+        // confirm_error, so coverage reads Partial instead
+        // of a logged line hiding it.
+        let http = sweep_http(&[("foo", "1.9", "2.0")])
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+                "Name: foo\nVersion: 1.9\nURL: https://github.com/owner/foo\nSource0: %{name}-%{version}.tar.zst\n",
+            )
+            .with_status(
+                "https://api.github.com/repos/owner/foo/releases?per_page=100",
+                403,
+                "forbidden",
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live())
+            .with_forge_tokens(Some("tok-fixture".to_string()), Default::default());
+        let (entries, coverage) = watcher.check_packages(&["foo"], &[]);
+        assert_eq!(entries.len(), 1, "string verdict stands");
+        assert!(
+            matches!(&coverage.verdict, CoverageVerdict::Partial { undetermined, .. } if undetermined == &vec!["foo".to_string()])
+        );
+        assert!(
+            coverage
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("date check failed")),
+            "{:?}",
+            coverage.warnings
+        );
+    }
+
     fn watcher_with_upstream(
         http: &'static FakeHttpClient,
         dry_run: &'static DryRun,
@@ -4520,6 +4829,10 @@ mod tests {
             .with(
                 "https://api.opensuse.org/source/openSUSE:Factory/nodejs-foo/nodejs-foo.spec",
                 "Name: nodejs-foo\nVersion: 1.0\nURL: https://github.com/owner/foo\nSource0: https://registry.npmjs.org/foo/-/foo-1.0.0.tgz\n",
+            )
+            .with(
+                "https://api.github.com/repos/owner/foo/releases?per_page=100",
+                r#"[{"tag_name": "v3.0", "draft": false, "prerelease": false, "published_at": "2024-01-15T00:00:00Z"}, {"tag_name": "v1.0", "draft": false, "prerelease": false, "published_at": "2023-05-01T00:00:00Z"}]"#,
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
         let watcher = watcher_with_http(http, live());
@@ -4640,6 +4953,10 @@ mod tests {
             .with(
                 "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
                 "Name: foo\nVersion: 1.9\nURL: https://github.com/owner/foo\nSource0: https://files.pythonhosted.org/packages/source/f/foo/foo-1.9.tar.gz\n",
+            )
+            .with(
+                "https://api.github.com/repos/owner/foo/releases?per_page=100",
+                r#"[{"tag_name": "v2.0", "draft": false, "prerelease": false, "published_at": "2024-01-15T00:00:00Z"}, {"tag_name": "v1.9", "draft": false, "prerelease": false, "published_at": "2023-05-01T00:00:00Z"}]"#,
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
         let watcher = watcher_with_http(http, live());
@@ -4672,6 +4989,10 @@ mod tests {
             .with(
                 "https://api.opensuse.org/source/openSUSE:Factory/nodejs-foo/nodejs-foo.spec",
                 "Name: nodejs-foo\nVersion: 1.0\nURL: https://github.com/owner/foo\nSource0: https://registry.npmjs.org/foo/-/foo-1.0.0.tgz\n",
+            )
+            .with(
+                "https://api.github.com/repos/owner/foo/releases?per_page=100",
+                r#"[{"tag_name": "v3.0", "draft": false, "prerelease": false, "published_at": "2024-01-15T00:00:00Z"}, {"tag_name": "v1.0", "draft": false, "prerelease": false, "published_at": "2023-05-01T00:00:00Z"}]"#,
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
         let watcher = watcher_with_http(http, live());
@@ -5152,6 +5473,10 @@ mod tests {
             .with(
                 "https://api.opensuse.org/source/openSUSE:Factory/nodejs-foo/nodejs-foo.spec",
                 "Name: nodejs-foo\nVersion: 1.0\nURL: https://github.com/owner/foo\nSource0: https://registry.npmjs.org/foo/-/foo-1.0.0.tgz\n",
+            )
+            .with(
+                "https://api.github.com/repos/owner/foo/releases?per_page=100",
+                r#"[{"tag_name": "v3.0", "draft": false, "prerelease": false, "published_at": "2024-01-15T00:00:00Z"}, {"tag_name": "v1.0", "draft": false, "prerelease": false, "published_at": "2023-05-01T00:00:00Z"}]"#,
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
         let watcher = watcher_with_http(http, live());
