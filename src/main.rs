@@ -2118,6 +2118,10 @@ fn main() -> ExitCode {
     if let Some(dir) = freshcrab::watcher::repology_state_dir(&queue_path) {
         watcher = watcher.with_repology_state_dir(dir);
     }
+    // Upstream confirmation presents the configured forge
+    // tokens: unauthenticated GitHub reads cap at 60/hour and
+    // cannot confirm a sweep.
+    watcher = watcher.with_forge_tokens_from_env();
 
     if let Some(_daemon_config) = daemon_config {
         // The config path was resolved above (the subcommand

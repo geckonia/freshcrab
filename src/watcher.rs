@@ -307,6 +307,49 @@ pub fn repology_state_dir(queue_path: &str) -> Option<std::path::PathBuf> {
         .map(|dir| dir.to_path_buf())
 }
 
+/// Where the upstream confirm checkers get forge tokens.
+/// The unauthenticated GitHub quota (60/hour per IP) cannot
+/// confirm a sweep — which packages fail then depends on
+/// quota timing, so coverage differs run to run — while the
+/// operator's configured token reads at 5000/hour. `Env`
+/// resolves the same per-host variables the forge poll uses
+/// (`GITHUB_TOKEN`, `GITLAB_TOKEN_<HOST>`, ...), read at
+/// checker-build time so a rotated token lands next cycle;
+/// `Explicit` pins tokens in tests; `None` reads
+/// unauthenticated.
+#[derive(Debug, Clone, Default)]
+enum ForgeTokens {
+    #[default]
+    None,
+    Env,
+    Explicit {
+        github: Option<String>,
+        gitlab: std::collections::HashMap<String, String>,
+    },
+}
+
+impl ForgeTokens {
+    fn github(&self) -> Option<String> {
+        match self {
+            ForgeTokens::None => None,
+            ForgeTokens::Env => crate::sources::env_token(crate::sources::github::TOKEN_ENV),
+            ForgeTokens::Explicit { github, .. } => github.clone(),
+        }
+    }
+
+    fn gitlab(&self, host: &str) -> Option<String> {
+        match self {
+            ForgeTokens::None => None,
+            ForgeTokens::Env => crate::sources::env_token(&crate::sources::token_var_for_host(
+                crate::sources::gitlab::TOKEN_ENV,
+                crate::sources::gitlab::DEFAULT_HOST,
+                host,
+            )),
+            ForgeTokens::Explicit { gitlab, .. } => gitlab.get(host).cloned(),
+        }
+    }
+}
+
 pub struct Watcher<'a> {
     http: &'a dyn HttpClient,
     repology: RepologyCollector<'a>,
@@ -315,6 +358,7 @@ pub struct Watcher<'a> {
     dry_run: &'a DryRun,
     target: Target,
     policy: Box<dyn UpdatePolicy + 'a>,
+    forge_tokens: ForgeTokens,
 }
 
 impl<'a> Watcher<'a> {
@@ -332,7 +376,26 @@ impl<'a> Watcher<'a> {
             dry_run,
             target: Target::Factory,
             policy: Box::new(FactoryPolicy),
+            forge_tokens: ForgeTokens::None,
         }
+    }
+
+    /// Confirm upstream releases with the operator's forge
+    /// tokens from the environment (see [`ForgeTokens`]):
+    /// production wiring, in the one-shot and daemon watchers.
+    pub fn with_forge_tokens_from_env(mut self) -> Self {
+        self.forge_tokens = ForgeTokens::Env;
+        self
+    }
+
+    /// Confirm with pinned forge tokens (tests).
+    pub fn with_forge_tokens(
+        mut self,
+        github: Option<String>,
+        gitlab: std::collections::HashMap<String, String>,
+    ) -> Self {
+        self.forge_tokens = ForgeTokens::Explicit { github, gitlab };
+        self
     }
 
     /// Set the distribution target (Factory by default). Only Factory is
@@ -450,22 +513,23 @@ impl<'a> Watcher<'a> {
         // the repo to confirm against, so the track wins. The
         // checker borrows the watcher's HTTP client, so it lives
         // only for this check.
-        let forge_checker = track
-            .and_then(|track| track.repo.as_ref())
-            .map(|repo| GithubReleasesChecker::new(self.http, repo));
+        let forge_checker = track.and_then(|track| track.repo.as_ref()).map(|repo| {
+            GithubReleasesChecker::new(self.http, repo).with_token(self.forge_tokens.github())
+        });
         // The upstream checker for the resolved forge (GitHub, GitLab):
         // the production watcher wires it per package, so the date
         // veto runs here and not only in tests. A watcher-level
         // checker (injected by tests) is the fallback when the spec
         // names no forge.
         let resolved_checker: Option<Box<dyn UpstreamChecker + 'a>> = match &resolution.forge {
-            Some(Forge::GitHub { owner, repo }) => Some(Box::new(GithubReleasesChecker::new(
-                self.http,
-                &format!("{owner}/{repo}"),
-            ))),
-            Some(Forge::GitLab { host, project }) => {
-                Some(Box::new(GitlabTagsChecker::new(self.http, host, project)))
-            }
+            Some(Forge::GitHub { owner, repo }) => Some(Box::new(
+                GithubReleasesChecker::new(self.http, &format!("{owner}/{repo}"))
+                    .with_token(self.forge_tokens.github()),
+            )),
+            Some(Forge::GitLab { host, project }) => Some(Box::new(
+                GitlabTagsChecker::new(self.http, host, project)
+                    .with_token(self.forge_tokens.gitlab(host)),
+            )),
             _ => None,
         };
         // Checker precedence: the track's forge is the explicit
@@ -3091,6 +3155,39 @@ mod tests {
         assert_eq!(coverage.packages[0].lost, vec!["anitya".to_string()]);
         assert_eq!(coverage.warnings.len(), 1);
         assert!(coverage.warnings[0].contains("anitya"));
+    }
+
+    #[test]
+    fn spec_resolved_github_confirm_presents_the_configured_token() {
+        // The production checker is built per package from the
+        // spec's forge: it must carry the watcher's forge
+        // token, or the confirm reads unauthenticated at
+        // 60/hour and a sweep confirm-fails on quota timing.
+        // The fake serves the releases list only to the
+        // fixture token, so an unauthenticated read cannot
+        // confirm the lone Anitya candidate.
+        let http = sweep_http(&[("foo", "1.9", "1.9")])
+            .with("https://repology.org/api/v1/project/foo", "[]")
+            .with(
+                "https://release-monitoring.org/api/v2/projects/?name=foo&items_per_page=250",
+                r#"{"items": [{"name": "foo", "stable_versions": ["2.0"]}], "total_items": 1}"#,
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+                "Name: foo\nVersion: 1.9\nURL: https://github.com/owner/foo\nSource0: %{name}-%{version}.tar.zst\n",
+            )
+            .with_bearer(
+                "https://api.github.com/repos/owner/foo/releases?per_page=100",
+                "tok-fixture",
+                r#"[{"tag_name": "v2.0", "draft": false, "prerelease": false}]"#,
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live())
+            .with_forge_tokens(Some("tok-fixture".to_string()), Default::default());
+        let check = watcher.check_package("foo").unwrap();
+        let entry = check.entry.expect("token-confirmed candidate queues");
+        assert_eq!(entry.upstream_version, "2.0");
+        assert_eq!(http.bearer_gets().len(), 1);
     }
 
     fn watcher_with_upstream(

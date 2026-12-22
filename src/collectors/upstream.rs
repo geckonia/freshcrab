@@ -292,6 +292,11 @@ pub struct GithubReleasesChecker<'a> {
     http: &'a dyn HttpClient,
     /// The repository, as `owner/repo`.
     repo: String,
+    /// The forge token, when the operator configured one: the
+    /// unauthenticated GitHub quota (60/hour per IP) cannot
+    /// confirm a sweep, so a configured token is presented
+    /// (5000/hour). Absent reads unauthenticated, as before.
+    token: Option<String>,
     /// Pages read so far in this check, in page order: the
     /// date scan reuses the confirmation scan's pages instead
     /// of re-reading the forge.
@@ -303,8 +308,15 @@ impl<'a> GithubReleasesChecker<'a> {
         GithubReleasesChecker {
             http,
             repo: repo.to_string(),
+            token: None,
             pages: std::cell::RefCell::new(Vec::new()),
         }
+    }
+
+    /// Present `token` on the releases read (see the field).
+    pub fn with_token(mut self, token: Option<String>) -> Self {
+        self.token = token;
+        self
     }
 }
 
@@ -339,7 +351,11 @@ impl<'a> GithubReleasesChecker<'a> {
     fn ensure_page(&self, page: u32) -> Result<usize, HttpError> {
         while (self.pages.borrow().len() as u32) < page {
             let next = self.pages.borrow().len() as u32 + 1;
-            let body = self.http.get(&self.releases_url(next)?)?;
+            let url = self.releases_url(next)?;
+            let body = match &self.token {
+                Some(token) => self.http.get_bearer(&url, token)?,
+                None => self.http.get(&url)?,
+            };
             let releases = parse_github_releases(&body)?;
             self.pages.borrow_mut().push(releases);
         }
@@ -554,6 +570,10 @@ pub struct GitlabTagsChecker<'a> {
     http: &'a dyn HttpClient,
     host: String,
     project: String,
+    /// The forge token for this host, when configured: sent
+    /// as `PRIVATE-TOKEN`, like the GitLab source poll.
+    /// Absent reads unauthenticated, as before.
+    token: Option<String>,
     /// Pages read so far in this check, in page order: the
     /// date scan reuses the confirmation scan's pages instead
     /// of re-reading the forge.
@@ -566,8 +586,15 @@ impl<'a> GitlabTagsChecker<'a> {
             http,
             host: host.to_string(),
             project: project.to_string(),
+            token: None,
             pages: std::cell::RefCell::new(Vec::new()),
         }
+    }
+
+    /// Present `token` on the tags read (see the field).
+    pub fn with_token(mut self, token: Option<String>) -> Self {
+        self.token = token;
+        self
     }
 }
 
@@ -602,7 +629,11 @@ impl<'a> GitlabTagsChecker<'a> {
     fn ensure_page(&self, page: u32) -> Result<usize, HttpError> {
         while (self.pages.borrow().len() as u32) < page {
             let next = self.pages.borrow().len() as u32 + 1;
-            let body = self.http.get(&self.tags_url(next)?)?;
+            let url = self.tags_url(next)?;
+            let body = match &self.token {
+                Some(token) => self.http.get_header(&url, "PRIVATE-TOKEN", token)?,
+                None => self.http.get(&url)?,
+            };
             let tags = parse_gitlab_tags(&body)?;
             self.pages.borrow_mut().push(tags);
         }
@@ -734,6 +765,42 @@ mod tests {
     #[test]
     fn tag_with_v_prefix_matches() {
         assert!(github_has_release(FIXTURE, "2.0").unwrap());
+    }
+
+    #[test]
+    fn github_confirm_presents_the_token_when_one_is_configured() {
+        // Unauthenticated GitHub reads cap at 60/hour per IP:
+        // a 352-package sweep confirm-fails most packages with
+        // 403 once the quota is gone, and which packages fail
+        // depends on quota timing. With a token the same read
+        // is credentialed (5000/hour).
+        use crate::http::FakeHttpClient;
+        let http = FakeHttpClient::new().with_bearer(
+            "https://api.github.com/repos/owner/foo/releases?per_page=100",
+            "tok-fixture",
+            r#"[{"tag_name": "v2.0", "draft": false, "prerelease": false}]"#,
+        );
+        let checker = GithubReleasesChecker::new(&http, "owner/foo")
+            .with_token(Some("tok-fixture".to_string()));
+        assert!(checker.confirm("foo", "2.0").unwrap());
+        assert_eq!(http.bearer_gets().len(), 1);
+        assert!(http.gets().is_empty());
+    }
+
+    #[test]
+    fn gitlab_confirm_presents_the_token_when_one_is_configured() {
+        use crate::http::FakeHttpClient;
+        let http = FakeHttpClient::new().with_header(
+            "https://gitlab.com/api/v4/projects/group%2Ffoo/repository/tags?per_page=100",
+            "PRIVATE-TOKEN",
+            "tok-fixture",
+            r#"[{"name": "v2.0", "commit": {"committed_date": "2026-01-01T00:00:00Z"}}]"#,
+        );
+        let checker = GitlabTagsChecker::new(&http, "gitlab.com", "group/foo")
+            .with_token(Some("tok-fixture".to_string()));
+        assert!(checker.confirm("foo", "2.0").unwrap());
+        assert_eq!(http.header_gets().len(), 1);
+        assert!(http.gets().is_empty());
     }
 
     #[test]
