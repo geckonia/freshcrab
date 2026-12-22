@@ -231,8 +231,10 @@ pub fn judge_build(
 /// in-scope cell counts, Leap included: broken in both versions
 /// is parity and moves, broken only in the candidate is a
 /// regression, a previously-green cell with no judged candidate
-/// cell (absent, excluded, disabled) is a regression too — the
-/// survivors never Green over a vanished arch — and broken with
+/// cell (absent, excluded, disabled, locked) is a regression
+/// too — the survivors never Green over a vanished arch; only
+/// an excluded flavor in a settled, non-dirty repository cell
+/// is subset vocabulary — and broken with
 /// no settled previous evidence is undetermined. Regression and undetermined both settle Failed
 /// with an hourly recheck: determination is required before
 /// filing, never a silent pass and never an unbounded wait.
@@ -290,16 +292,18 @@ pub fn judge_build_parity(
     // a previously-green flavor in either state vanished. The
     // main package has no such vocabulary either: excluded
     // where it built before is the regression above. The
-    // exemption reads the same repository filters as
-    // `judge_cells`: an excluded flavor in a disabled-off,
-    // broken or excluded repository — or in a dirty cell,
-    // whose statuses are the previous build's — is skipped
-    // or stale evidence, not subset vocabulary.
+    // exemption requires settled repository evidence
+    // ([`repository_is_settled_evidence`]) in a non-dirty
+    // cell: an excluded flavor in a disabled-off, broken or
+    // excluded repository, in a repository outside the
+    // settled allowlist (unknown, locked, pending, empty,
+    // unrecognized), or in a dirty cell — whose statuses are
+    // the previous build's — is skipped, unsettled or stale
+    // evidence, not subset vocabulary.
     for cell in &results.results.results {
         if cell.project != results.project
             || !Scope::default().judged(&cell.project, &cell.repository, &cell.arch)
-            || is_off(&cell.code)
-            || repository_carries_no_evidence(&cell.code)
+            || !repository_is_settled_evidence(&cell.code)
             || cell.dirty
         {
             continue;
@@ -2482,6 +2486,145 @@ mod tests {
         let (verdict, reason) = judge_build_parity(&candidate, Some(&previous), "foo", None, 1000);
         assert_eq!(verdict, BuildWaitVerdict::Failed, "dirty: {reason}");
         assert!(reason.contains("vanished"), "dirty: {reason}");
+        // The exemption requires settled repository evidence
+        // (`repository_is_settled_evidence`): an excluded flavor
+        // in a repository outside the settled allowlist that
+        // this judge neither skips nor reads as off (unknown,
+        // locked, pending, empty, unrecognized) is unsettled
+        // evidence, not subset vocabulary, so the previously
+        // green flavor vanished there — the survivors never
+        // Green over it.
+        for repository_code in [
+            "unknown",
+            "locked",
+            "dispatching",
+            "scheduling",
+            "scheduled",
+            "frobnicate",
+            "",
+        ] {
+            let candidate = results(vec![
+                cell(
+                    "devel:foo",
+                    "openSUSE_Factory",
+                    "x86_64",
+                    "published",
+                    false,
+                    vec![status("foo", "succeeded")],
+                ),
+                cell(
+                    "devel:foo",
+                    "openSUSE_Factory",
+                    "x86_64",
+                    repository_code,
+                    false,
+                    vec![status("foo:flavor", "excluded")],
+                ),
+            ]);
+            let (verdict, reason) =
+                judge_build_parity(&candidate, Some(&previous), "foo", None, 1000);
+            assert_eq!(
+                verdict,
+                BuildWaitVerdict::Failed,
+                "unsettled repository {repository_code:?}: {reason}"
+            );
+            assert!(
+                reason.contains("vanished"),
+                "unsettled repository {repository_code:?}: {reason}"
+            );
+        }
+        // Every settled repository code carries the exemption:
+        // building/publishing are aggregate activity, and a
+        // non-dirty excluded flavor there is subset vocabulary
+        // like in a published or unpublished repository.
+        for repository_code in ["unpublished", "building", "publishing"] {
+            let candidate = results(vec![
+                cell(
+                    "devel:foo",
+                    "openSUSE_Factory",
+                    "x86_64",
+                    "published",
+                    false,
+                    vec![status("foo", "succeeded")],
+                ),
+                cell(
+                    "devel:foo",
+                    "openSUSE_Factory",
+                    "x86_64",
+                    repository_code,
+                    false,
+                    vec![status("foo:flavor", "excluded")],
+                ),
+            ]);
+            assert_eq!(
+                judge_build_parity(&candidate, Some(&previous), "foo", None, 1000).0,
+                BuildWaitVerdict::Green,
+                "settled repository {repository_code}"
+            );
+        }
+        // Dirty shapes: the dirty flag unsettles the exemption
+        // whatever cell shape carries it — main and flavor in
+        // one dirty cell, a dirty excluded flavor in a settled
+        // aggregate repository, and a dirty excluded flavor in
+        // an unsettled repository. The statuses are the
+        // previous build's, never subset vocabulary for the
+        // candidate.
+        let dirty_candidates = [
+            results(vec![cell(
+                "devel:foo",
+                "openSUSE_Factory",
+                "x86_64",
+                "published",
+                true,
+                vec![status("foo", "succeeded"), status("foo:flavor", "excluded")],
+            )]),
+            results(vec![
+                cell(
+                    "devel:foo",
+                    "openSUSE_Factory",
+                    "x86_64",
+                    "published",
+                    false,
+                    vec![status("foo", "succeeded")],
+                ),
+                cell(
+                    "devel:foo",
+                    "openSUSE_Factory",
+                    "x86_64",
+                    "building",
+                    true,
+                    vec![status("foo:flavor", "excluded")],
+                ),
+            ]),
+            results(vec![
+                cell(
+                    "devel:foo",
+                    "openSUSE_Factory",
+                    "x86_64",
+                    "published",
+                    false,
+                    vec![status("foo", "succeeded")],
+                ),
+                cell(
+                    "devel:foo",
+                    "openSUSE_Factory",
+                    "x86_64",
+                    "unknown",
+                    true,
+                    vec![status("foo:flavor", "excluded")],
+                ),
+            ]),
+        ];
+        for (shape, candidate) in dirty_candidates.iter().enumerate() {
+            let (verdict, reason) =
+                judge_build_parity(candidate, Some(&previous), "foo", None, 1000);
+            assert_eq!(
+                verdict,
+                BuildWaitVerdict::Failed,
+                "dirty shape {shape}: {reason}"
+            );
+            assert!(reason.contains("vanished"), "dirty shape {shape}: {reason}");
+        }
     }
 
     #[test]

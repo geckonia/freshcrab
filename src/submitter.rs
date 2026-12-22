@@ -1805,8 +1805,12 @@ fn filed_foreign_outcome(
         Ok(ExactOpenSr::Ambiguous(ids)) => {
             let recorded = recorded_exact_id(&ids);
             FileOutcome::FiledForeign {
+                // Honest recording: which exact request this
+                // filing landed as is undecidable, so the reason
+                // says recording, never filed-as — the filing
+                // error in the same reason may name another id.
                 reason: format!(
-                    "{what} filed for {package} as {recorded} but a foreign duplicate stands next to it; multiple exact open requests ({}): {err}",
+                    "{what} filed for {package} but a foreign duplicate stands next to it; multiple exact open requests ({}); recording {recorded} as filed (which exact request this filing landed is undecidable): {err}",
                     ids.join(", ")
                 ),
                 filed_id: Some(recorded),
@@ -2493,7 +2497,9 @@ mod post_error {
 /// `post_once` can produce by running the POST, so the retryable it
 /// returns always reached the POST. An auth error stops the whole run;
 /// a filed-foreign-duplicate (the filing landed next to a foreign
-/// open duplicate) is a duplicate, never a retry; a duplicate (per
+/// open duplicate) is FiledForeign, never a retry — the arms
+/// intercept it to record the exact filed id, so reaching the
+/// map records none (the Gitea arm); a duplicate (per
 /// the arm's own matcher) is a duplicate; anything else is
 /// retryable, carrying the validator refusal rule the filing error
 /// named, if any. The per-arm duplicate matchers stay per-arm: the
@@ -5181,8 +5187,12 @@ fn file_forward(
                             }
                             ExactOpenSr::Ambiguous(ids) => {
                                 let recorded = recorded_exact_id(&ids);
+                                // Honest recording, like the
+                                // direct arms: which exact
+                                // forward this filing landed as
+                                // is undecidable.
                                 let reason = format!(
-                                    "forward for {} filed as {recorded} but a foreign duplicate stands next to it; multiple exact open forwards ({}): {geectl_err}",
+                                    "forward for {} filed but a foreign duplicate stands next to it; multiple exact open forwards ({}); recording {recorded} as filed (which exact forward this filing landed is undecidable): {geectl_err}",
                                     candidate.package,
                                     ids.join(", ")
                                 );
@@ -14424,6 +14434,18 @@ mod tests {
             "{}",
             report.outcomes[0].reason
         );
+        // Honest recording wording: the geectl error names
+        // 1407814 as the filed request, so the reason must not
+        // assert the recorded 1407813 is the one this filing
+        // landed as — it records one exact id, undecidably.
+        assert!(
+            report.outcomes[0]
+                .reason
+                .contains("recording 1407813 as filed")
+                && !report.outcomes[0].reason.contains("filed as 1407813"),
+            "{}",
+            report.outcomes[0].reason
+        );
         let entry = queue.find("foo").expect("entry");
         assert_eq!(entry.status, "escalated");
         assert_eq!(entry.sr_id.as_deref(), Some("1407813"));
@@ -17119,6 +17141,13 @@ Update foo to 2.0</description>
         assert!(
             reason.contains("1005") && reason.contains("1006"),
             "the escalation names every exact forward: {reason}"
+        );
+        // Honest recording wording: the geectl error names 1006
+        // as the filed forward, so the reason must not assert
+        // the recorded 1005 is the one this filing landed as.
+        assert!(
+            reason.contains("recording 1005 as filed") && !reason.contains("filed as 1005"),
+            "the escalation records one exact id undecidably: {reason}"
         );
         assert_eq!(queue.srs_filed_today(), 1);
     }
