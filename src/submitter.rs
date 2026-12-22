@@ -312,6 +312,30 @@ pub(crate) fn run_submitter_in_scope(
     membership: Option<&std::collections::BTreeSet<String>>,
 ) -> Result<SubmitterReport, GeectlError> {
     let mut report = SubmitterReport::default();
+    // The one filing gate: kill switch / report-only file
+    // nothing, whatever surface reached the submitter. Held
+    // filings stay pending (collect already marked drained
+    // runs testing-held); a flip back does not file them
+    // without the testing review.
+    let gate = crate::live_gate::LiveGate::resolve(config, dry_run, testing);
+    if gate.drains() {
+        // Already-recorded filings/forwards get the hold now:
+        // the spawn stamp is gone once collected, so without
+        // this a flip back would file them unreviewed.
+        let (direct, forwards) = queue.drain_hold_pending(dry_run, filing_instance);
+        if direct + forwards > 0 {
+            queue
+                .save(dry_run)
+                .map_err(|e| store_error(&format!("cannot save drain hold: {e}")))?;
+        }
+        report.direct_held += direct;
+        report.forwards_held += forwards;
+        eprintln!(
+            "submitter: {} mode: nothing filed, {direct} direct + {forwards} forward(s) drain-held",
+            gate.as_str()
+        );
+        return Ok(report);
+    }
     run_direct_filings(
         queue,
         gateway,
@@ -6086,8 +6110,11 @@ mod tests {
     }
 
     fn config(daily_sr_cap: Option<u32>) -> Config {
+        // Submitter tests judge live filing: report-only would
+        // drain at the LiveGate and file nothing.
         Config {
             daily_sr_cap,
+            report_only: false,
             ..Config::default()
         }
     }

@@ -1084,6 +1084,63 @@ fn paused_pipeline_ignores_invalid_packages() {
 }
 
 #[test]
+fn kill_switch_drain_open_failure_exits_one() {
+    // The one-shot kill drain cannot open the queue: the hold
+    // was not persisted, so the paused envelope still prints but
+    // the exit is a failure automation can distinguish.
+    let dir = freshcrab::test_support::test_tmp_fixture_dir("freshcrab-test-cli-kill-drain-open")
+        .unwrap();
+    std::fs::write(dir.join("config.yaml"), "kill_switch: true\n").unwrap();
+    std::fs::create_dir(dir.join("queue.json")).unwrap();
+    let out = freshcrab()
+        .arg("--live")
+        .current_dir(&dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(out.status.code(), Some(1));
+    let feed: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(feed["paused"], true);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("drain hold"), "stderr was: {stderr}");
+}
+
+#[test]
+fn kill_switch_drain_save_failure_exits_one() {
+    // The drain hold applies in memory but its save fails (the
+    // store directory is read-only): exit 1, paused envelope on
+    // stdout.
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = freshcrab::test_support::test_tmp_fixture_dir("freshcrab-test-cli-kill-drain-save")
+        .unwrap();
+    std::fs::write(dir.join("config.yaml"), "kill_switch: true\n").unwrap();
+    std::fs::write(
+        dir.join("queue.json"),
+        r#"{"entries": [{"package": "foo", "factory_version": "1.9", "upstream_version": "2.0", "status": "in_progress", "created_at": "1000", "updated_at": "1000", "spawn_record": {"run_id": "run-1", "started_at": "1000", "workdir": "/tmp/run-1"}}], "reviews": []}"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let out = freshcrab()
+        .arg("--live")
+        .current_dir(&dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(out.status.code(), Some(1));
+    let feed: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(feed["paused"], true);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("drain hold"), "stderr was: {stderr}");
+}
+
+#[test]
 fn non_utf8_argument_is_a_usage_error_not_a_panic() {
     // `std::env::args()` panics on a non-UTF8 argument before clap
     // ever sees it; `args_os()` falls through to clap, which

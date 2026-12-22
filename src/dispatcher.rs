@@ -659,6 +659,7 @@ fn route_ready_to_file(
     config: &Config,
     dry_run: &DryRun,
     testing: bool,
+    drain: bool,
     entry: &QueueEntry,
     plan: UpdatePlan,
     filing: PendingFiling,
@@ -721,7 +722,7 @@ fn route_ready_to_file(
     // would understate the remaining cap. A graduated filing files
     // live, so it reserves like any other filing.
     let mut reserved = false;
-    if !entry.testing_hold_applies(testing) {
+    if !drain && !entry.testing_hold_applies(testing) {
         // Reserve the filing's cap slot in the store gate: the
         // submitter releases it as it decides the filing, so a
         // stale or duplicate drop never spends the cap. The
@@ -749,7 +750,9 @@ fn route_ready_to_file(
     *slot_reserved = reserved;
     queue.record_pending_filing_for(&entry.package, &entry.instance, filing, dry_run)?;
     queue.finish_run(entry, crate::outcomes::Run::Ready, dry_run);
-    if testing {
+    if drain {
+        queue.mark_drain_held_for(&entry.package, &entry.instance, dry_run)?;
+    } else if testing {
         queue.mark_testing_for(&entry.package, &entry.instance, dry_run)?;
     }
     let reason = if plan.target.is_leap() {
@@ -976,11 +979,20 @@ impl<'a> CollectRouter<'a> {
                 ocr_verdict,
             } => {
                 let mut slot_reserved = false;
+                // Judge by the dispatch stamp, not only the
+                // current mode: a testing-stamped run holds
+                // after a flip to live, and a live run drains
+                // into the hold when kill/report-only lands.
+                let gate = crate::live_gate::LiveGate::effective(
+                    entry.spawn_record.as_ref().and_then(|s| s.mode),
+                    crate::live_gate::LiveGate::resolve(self.config, self.dry_run, self.testing),
+                );
                 match route_ready_to_file(
                     queue,
                     self.config,
                     self.dry_run,
-                    self.testing,
+                    gate.holds_filing(),
+                    gate.drains(),
                     entry,
                     plan,
                     *filing,
@@ -1292,6 +1304,28 @@ impl<'a> Dispatcher<'a> {
         queue: &mut Queue,
         observer: Option<&mut Observer>,
     ) -> Result<DispatchReport, QueueError> {
+        // The one dispatch gate: kill switch / report-only
+        // dispatch nothing new, whatever surface reached here.
+        // In-flight runs drain through collect instead.
+        let gate = crate::live_gate::LiveGate::resolve(self.config, self.dry_run, self.testing);
+        if !gate.may_dispatch() {
+            eprintln!("dispatcher: {} mode: nothing dispatched", gate.as_str());
+            return Ok(DispatchReport {
+                dispatched: 0,
+                filed: 0,
+                planned: 0,
+                skipped: 0,
+                cap_stopped: 0,
+                escalated: 0,
+                save_failed: false,
+                stuck: 0,
+                parked: 0,
+                held: 0,
+                cap_remaining: queue.cap_remaining(self.config.daily_sr_cap),
+                dispatch_by_forge: std::collections::BTreeMap::new(),
+                outcomes: Vec::new(),
+            });
+        }
         // Lock recovery ran before this dispatch, once per
         // pipeline run (`reclaim_for_cycle` in `pipeline.rs`):
         // the reset below clears `in_progress` entries back to
@@ -2523,6 +2557,11 @@ impl<'a> Dispatcher<'a> {
                         // dispatcher owns its cleanup — the shared
                         // error path below removes it when
                         // `record_spawn_for` refuses the spawn.
+                        // Stamp the dispatch mode on the spawn:
+                        // collect judges this run by the more
+                        // restrictive of stamp and current mode
+                        // (see `crate::live_gate`).
+                        spawn.mode = Some(gate);
                         handover_path = spawn.handover_path.clone();
                         refused_spawn = Some(spawn.clone());
                         if self.dry_run.live() {
@@ -2540,6 +2579,16 @@ impl<'a> Dispatcher<'a> {
                             spawn.clone(),
                             self.dry_run,
                         )?;
+                        if self.testing {
+                            // The entry mark rides beside the
+                            // spawn stamp: collect and submitter
+                            // hold even if the stamp is lost.
+                            queue.mark_testing_for(
+                                &entry.package,
+                                &entry.instance,
+                                self.dry_run,
+                            )?;
+                        }
                         keep_lock = true;
                         // Park the entry in_progress: pending-only
                         // batch selection excludes it, so later
@@ -2736,7 +2785,8 @@ impl<'a> Dispatcher<'a> {
                             queue,
                             self.config,
                             self.dry_run,
-                            self.testing,
+                            gate.holds_filing(),
+                            gate.drains(),
                             &entry,
                             plan,
                             *filing,
@@ -3311,9 +3361,12 @@ pub(crate) mod tests {
     }
 
     fn config(concurrency: u32, daily_sr_cap: Option<u32>) -> Config {
+        // Dispatcher tests judge live dispatch: report-only
+        // would drain at the LiveGate and dispatch nothing.
         Config {
             concurrency,
             daily_sr_cap,
+            report_only: false,
             ..Config::default()
         }
     }

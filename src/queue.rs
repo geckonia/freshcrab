@@ -1500,6 +1500,14 @@ pub struct SpawnRecord {
     /// with `None` (serde default).
     #[serde(default)]
     pub handover_path: Option<String>,
+    /// The operating mode stamped at dispatch (see
+    /// `crate::live_gate`): collect judges this run by the more
+    /// restrictive of stamp and current mode, so a flip toward
+    /// live never upgrades a testing run and a flip toward safe
+    /// drains it. Records written before the field existed load
+    /// with `None` and judge by the current mode alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<crate::live_gate::LiveGate>,
 }
 
 impl SpawnRecord {
@@ -1516,6 +1524,7 @@ impl SpawnRecord {
             started_at: now_iso(),
             workdir: workdir.to_string(),
             handover_path: None,
+            mode: None,
         }
     }
 
@@ -1534,6 +1543,7 @@ impl SpawnRecord {
             started_at: now_iso(),
             workdir: workdir.to_string(),
             handover_path: Some(handover_path.to_string()),
+            mode: None,
         }
     }
 
@@ -1553,6 +1563,7 @@ impl SpawnRecord {
             started_at: now_iso(),
             workdir: workdir.to_string(),
             handover_path: Some(handover_path.to_string()),
+            mode: None,
         }
     }
 
@@ -8448,6 +8459,101 @@ impl Queue {
             }
         }
         entry.updated_at = now_iso();
+        Ok(())
+    }
+
+    /// Drain hold: every already-recorded pending filing and
+    /// forward record is marked testing-held and graduation is
+    /// revoked, so flipping kill/report-only off cannot file
+    /// them unreviewed. Returns (direct, forwards) newly held.
+    /// A forward revokes graduation only on its own instance's
+    /// entry, with the legacy fallback
+    /// `forward_released_by_graduation` reads: an unlabeled entry
+    /// answers a record on the filing instance (`default` when
+    /// the filing instance is unknown), never another
+    /// instance's record.
+    pub fn drain_hold_pending(
+        &mut self,
+        dry_run: &DryRun,
+        filing_instance: Option<&str>,
+    ) -> (usize, usize) {
+        if !dry_run.allow("drain-hold pending filings") {
+            return (0, 0);
+        }
+        let mut direct = 0;
+        for entry in &mut self.entries {
+            // Pending filings and in-flight spawns alike: a
+            // spawn collected after flip-back must still hold.
+            // A retained spawn on an escalated, done or blocked
+            // entry is triage evidence collect never collects,
+            // so the spawn arm covers only the parked states
+            // collect reads: pending or in_progress.
+            let parked_spawn = entry.spawn_record.is_some()
+                && (entry.status == "pending" || entry.status == "in_progress");
+            if (entry.pending_filing.is_some() || parked_spawn)
+                && (!entry.testing || entry.testing_graduated)
+            {
+                entry.testing = true;
+                entry.testing_graduated = false;
+                entry.updated_at = now_iso();
+                direct += 1;
+            }
+        }
+        let mut forwards = 0;
+        let mut forward_targets: Vec<(String, String)> = Vec::new();
+        for record in self.reviews_mut() {
+            // Only records carrying a forward fingerprint can
+            // be due a forward; marking the whole store would
+            // withhold forwards arising after the brake.
+            if record.has_forward_fingerprint() {
+                if let Some(package) = record.forward_package() {
+                    forward_targets.push((package.to_string(), record.instance.clone()));
+                }
+                if !record.testing_held {
+                    record.testing_held = true;
+                    record.updated_at = now_iso();
+                    forwards += 1;
+                }
+            }
+        }
+        // Graduation must not release a drain-held forward.
+        for entry in &mut self.entries {
+            let revoked = entry.testing_graduated
+                && forward_targets.iter().any(|(package, instance)| {
+                    package == &entry.package
+                        && (instance == &entry.instance
+                            || (entry.instance.is_empty()
+                                && instance == filing_instance.unwrap_or("default")))
+                });
+            if revoked {
+                entry.testing_graduated = false;
+                entry.updated_at = now_iso();
+                // Count revocations: callers save on count>0,
+                // and an unsaved revocation is discarded by
+                // the next reload, restoring the graduation.
+                forwards += 1;
+            }
+        }
+        (direct, forwards)
+    }
+
+    /// Mark one entry drain-held: testing mark set, graduation
+    /// revoked (the brake overrides the exemption).
+    pub fn mark_drain_held_for(
+        &mut self,
+        package: &str,
+        instance: &str,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        self.mark_testing_for(package, instance, dry_run)?;
+        if dry_run.live()
+            && let Some(entry) = self
+                .entries
+                .iter_mut()
+                .find(|e| e.matches_identity(package, instance))
+        {
+            entry.testing_graduated = false;
+        }
         Ok(())
     }
 
@@ -16722,6 +16828,152 @@ mod tests {
     }
 
     #[test]
+    fn drain_hold_revokes_graduation_only_on_the_record_instance() {
+        // A forward for foo on instance a revokes foo@a's
+        // graduation, never foo@b's: package-only matching would
+        // strip b's approval for a's brake. The legacy fallback
+        // still applies: a default record revokes the unlabeled
+        // entry, as `forward_released_by_graduation` reads it.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        for instance in ["a", "b"] {
+            let mut entry = QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            );
+            entry.instance = instance.to_string();
+            entry.testing = true;
+            entry.testing_graduated = true;
+            q.entries.push(entry);
+        }
+        let mut record = held_forward_record();
+        record.instance = "a".to_string();
+        record.testing_held = false;
+        q.reviews_mut().push(record);
+        assert_eq!(q.drain_hold_pending(&live(), None), (0, 2));
+        assert!(!q.find_for("foo", "a").unwrap().testing_graduated);
+        assert!(
+            q.find_for("foo", "b").unwrap().testing_graduated,
+            "instance b keeps its graduation"
+        );
+        assert!(q.reviews()[0].testing_held);
+        drop(q);
+        let _ = fs::remove_file(&path);
+
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        let mut entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        entry.testing = true;
+        entry.testing_graduated = true;
+        q.entries.push(entry);
+        let mut record = held_forward_record();
+        record.testing_held = false;
+        q.reviews_mut().push(record);
+        assert_eq!(q.drain_hold_pending(&live(), None), (0, 2));
+        assert!(
+            !q.find("foo").unwrap().testing_graduated,
+            "a default record revokes the unlabeled entry"
+        );
+        drop(q);
+        let _ = fs::remove_file(&path);
+
+        // A record on a non-default filing instance falls back
+        // to the unlabeled entry only when that instance is the
+        // filing instance; unknown filing reads as `default`.
+        for (filing, revoked) in [(Some("production"), true), (None, false)] {
+            let path = tmp_path();
+            let mut q = Queue::open(&path).unwrap();
+            let mut entry = QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            );
+            entry.testing = true;
+            entry.testing_graduated = true;
+            q.entries.push(entry);
+            let mut record = held_forward_record();
+            record.instance = "production".to_string();
+            record.testing_held = false;
+            q.reviews_mut().push(record);
+            q.drain_hold_pending(&live(), filing);
+            assert_eq!(
+                q.find("foo").unwrap().testing_graduated,
+                !revoked,
+                "filing={filing:?}"
+            );
+            drop(q);
+            let _ = fs::remove_file(&path);
+        }
+    }
+
+    #[test]
+    fn drain_hold_leaves_terminal_spawn_records_alone() {
+        // A retained spawn on an escalated, done or blocked entry
+        // is triage evidence: collect only collects
+        // pending/in_progress spawns, so the drain must not reset
+        // testing/graduation on a terminal record. The parked
+        // states still drain.
+        for status in ["escalated", "done", "blocked"] {
+            let path = tmp_path();
+            let mut q = Queue::open(&path).unwrap();
+            let mut entry = QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            );
+            entry.status = status.to_string();
+            entry.testing_graduated = true;
+            entry.spawn_record = Some(SpawnRecord::new("run-1", "c1", "c1", "/tmp/run-1"));
+            q.entries.push(entry);
+            assert_eq!(q.drain_hold_pending(&live(), None), (0, 0), "{status}");
+            let entry = q.find("foo").unwrap();
+            assert!(!entry.testing, "{status}: testing untouched");
+            assert!(entry.testing_graduated, "{status}: graduation untouched");
+            drop(q);
+            let _ = fs::remove_file(&path);
+        }
+        for status in ["pending", "in_progress"] {
+            let path = tmp_path();
+            let mut q = Queue::open(&path).unwrap();
+            let mut entry = QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            );
+            entry.status = status.to_string();
+            entry.testing_graduated = true;
+            entry.spawn_record = Some(SpawnRecord::new("run-1", "c1", "c1", "/tmp/run-1"));
+            q.entries.push(entry);
+            assert_eq!(q.drain_hold_pending(&live(), None), (1, 0), "{status}");
+            let entry = q.find("foo").unwrap();
+            assert!(entry.testing, "{status}: drained into the hold");
+            assert!(!entry.testing_graduated, "{status}: graduation revoked");
+            drop(q);
+            let _ = fs::remove_file(&path);
+        }
+    }
+
+    #[test]
     fn record_handoff_decision_answers_a_held_forward() {
         // A decision for a held forward records on the
         // review record — a forward has no queue entry to decide
@@ -22558,6 +22810,7 @@ third"
                 started_at: now_iso(),
                 workdir: "/tmp/run-1".to_string(),
                 handover_path: None,
+                mode: None,
             },
             &live(),
         )
