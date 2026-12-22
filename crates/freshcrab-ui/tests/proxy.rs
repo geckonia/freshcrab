@@ -538,7 +538,7 @@ fn update_check_checks_the_browser_peer_before_proxying() {
             "Origin: http://localhost:8080",
             "Origin: https://other.example"
         )),
-        Err(freshcrab::api::ParseError::Forbidden(message, _))
+        Err(freshcrab::api::ParseError::Forbidden(_, message, _))
             if message.contains("cross-origin")
     ));
     let mut request = parse(&wire).unwrap();
