@@ -115,11 +115,23 @@ pub fn parse_anitya_response(body: &str, package: &str) -> Result<Option<Candida
 
 pub struct AnityaCollector<'a> {
     http: &'a dyn HttpClient,
+    /// Pause before the one transient retry (see
+    /// `latest_version`).
+    retry_delay: std::time::Duration,
 }
 
 impl<'a> AnityaCollector<'a> {
     pub fn new(http: &'a dyn HttpClient) -> Self {
-        AnityaCollector { http }
+        AnityaCollector {
+            http,
+            retry_delay: crate::http::TRANSIENT_RETRY_DELAY,
+        }
+    }
+
+    /// Set the transient-retry pause (tests use zero).
+    pub fn with_retry_delay(mut self, delay: std::time::Duration) -> Self {
+        self.retry_delay = delay;
+        self
     }
 }
 
@@ -139,7 +151,7 @@ impl<'a> Collector for AnityaCollector<'a> {
             "{ANITYA_API}/projects/?name={}&items_per_page=250",
             encode_query(package)
         );
-        let body = self.http.get(&url)?;
+        let body = crate::http::retry_transient_once(self.retry_delay, || self.http.get(&url))?;
         // No stable version means no candidate, which reads
         // `NotFound` like an untracked project: Anitya is a
         // corroborating source, never the deciding registry, so
@@ -343,6 +355,48 @@ mod tests {
                     .to_string()
             ]
         );
+    }
+
+    #[test]
+    fn transient_disconnect_is_retried_once() {
+        // A peer disconnect is transport noise, not an answer:
+        // one bounded retry keeps a flaky read from losing the
+        // source for the package (and flipping coverage run to
+        // run on which packages happened to disconnect).
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Flaky {
+            calls: AtomicUsize,
+        }
+        impl HttpClient for Flaky {
+            fn get(&self, _url: &str) -> Result<String, HttpError> {
+                if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Err(HttpError::Other("io: Peer disconnected".to_string()));
+                }
+                Ok(
+                    r#"{"items": [{"name": "foo", "stable_versions": ["2.0"]}], "total_items": 1}"#
+                        .to_string(),
+                )
+            }
+            fn post(
+                &self,
+                _url: &str,
+                _body: &str,
+                _auth: Option<(&str, &str)>,
+            ) -> Result<String, HttpError> {
+                unreachable!()
+            }
+        }
+        let http = Flaky {
+            calls: AtomicUsize::new(0),
+        };
+        let collector = AnityaCollector::new(&http).with_retry_delay(std::time::Duration::ZERO);
+        let candidate = collector
+            .latest_version("foo")
+            .unwrap()
+            .candidate()
+            .unwrap();
+        assert_eq!(candidate.version, "2.0");
+        assert_eq!(http.calls.load(Ordering::SeqCst), 2);
     }
 
     #[test]

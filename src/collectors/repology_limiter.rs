@@ -180,7 +180,7 @@ impl LimiterState {
     fn check(&self) -> Result<(), HttpError> {
         if self.blocked_day.as_deref() == Some(self.day.as_str()) {
             return Err(HttpError::RateLimited(
-                "repology API blocked for the rest of today after a 429".to_string(),
+                "repology API blocked for the rest of today after a 403/429".to_string(),
             ));
         }
         if self.count >= self.daily_cap {

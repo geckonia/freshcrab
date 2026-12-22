@@ -33,10 +33,12 @@
 //! a Mozilla agent answer 200 from the same hosts. The agent is
 //! kept as-is — DistroWatch requires the corrected form, and
 //! Repology's own terms require a descriptive agent — so the API
-//! path is expected to 403 (which reads as [`HttpError::Other`]
-//! and falls back to the dump) and the dump is the live path
-//! until Repology unblocks the client name. Do not rename or
-//! re-case the client to dodge the block.
+//! path is expected to 403 (which reads as
+//! [`HttpError::Forbidden`], blocks the API for the rest of
+//! the day like a 429, and falls back to the dump) and the
+//! dump is the live path until Repology unblocks the client
+//! name. Do not rename or re-case the client to dodge the
+//! block.
 
 use crate::collectors::repology_dump::RepologyDump;
 use crate::collectors::repology_limiter::{DAILY_CAP, MIN_INTERVAL, RepologyLimiter};
@@ -205,7 +207,11 @@ impl<'a> RepologyClient<'a> {
         let url = format!("{REPOLOGY_API}/project/{}", encode_path(package));
         match self.http.get(&url) {
             Ok(body) => Ok(body),
-            Err(error) if error.is_rate_limited() => {
+            // A 429 and a 403 both block the API for the rest
+            // of the day: the 403 is a client-name refusal, so
+            // re-asking per package only burns the 1 req/s
+            // pacing and the daily cap for a known answer.
+            Err(error) if error.is_rate_limited() || error.is_forbidden() => {
                 self.limiter.record_rate_limited();
                 Err(error)
             }
@@ -307,15 +313,17 @@ impl<'a> Collector for RepologyCollector<'a> {
             // `collect_outcomes`).
             Err(error) if error.is_bad_request() => Err(error),
             // The API failed after a real attempt (rate-limited,
-            // timed out, or otherwise unreadable): the daily dump
-            // is the fallback. A dump hit answers, a dump miss
-            // reads None, and a dump that cannot be used leaves
-            // the original API error standing — the dump never
-            // converts a failed read into a wrong answer. A 404
+            // forbidden, timed out, or otherwise unreadable): the
+            // daily dump is the fallback. A dump hit answers, a
+            // dump miss reads None, and a dump that cannot be
+            // used names its own failure beside the API error —
+            // the dump never converts a failed read into a wrong
+            // answer, and its failure is never silent. A 404
             // above, a 400 above, and a parse error (after a
             // successful GET) never fall back.
             Err(error)
                 if error.is_rate_limited()
+                    || error.is_forbidden()
                     || error.is_timeout()
                     || matches!(error, HttpError::Other(_)) =>
             {
@@ -326,7 +334,13 @@ impl<'a> Collector for RepologyCollector<'a> {
                         // 404 above — never a silent `Ok(None)`.
                         None => VersionOutcome::NotFound,
                     }),
-                    Err(_) => Err(error),
+                    // Both legs failed: name both. Reporting
+                    // only the API error hid a dump that never
+                    // scanned behind the known 403 for every
+                    // package in the sweep.
+                    Err(dump_error) => Err(HttpError::Other(format!(
+                        "{error}; repology dump fallback also failed: {dump_error}"
+                    ))),
                 }
             }
             Err(error) => Err(error),
@@ -643,7 +657,7 @@ mod tests {
         use crate::collectors::repology_dump::dump_generation_date_now;
         use crate::http::FakeHttpClient;
         let dir = crate::test_support::test_tempdir().unwrap();
-        let sql = "COPY public.packages (repo, family, subrepo, name, effname, version, origversion, versionclass, maintainers, category, comment, homepage, licenses, downloads, flags, shadow, verfixed, flavors, extrafields) FROM stdin;\ndebian\ttmux\t\\N\ttmux\ttmux\t3.8a\t3.8a\t1\t{}\t\\N\t\\N\t\\N\t{}\t{}\t0\tf\tf\t{}\t{}\nfedora\ttmux\t\\N\ttmux\ttmux\t3.8a\t3.8a\t1\t{}\t\\N\t\\N\t\\N\t{}\t{}\t0\tf\tf\t{}\t{}\n\\.\n";
+        let sql = "COPY repology.packages (repo, family, subrepo, name, effname, version, origversion, versionclass, maintainers, category, comment, homepage, licenses, downloads, flags, shadow, verfixed, flavors, extrafields) FROM stdin;\ndebian\ttmux\t\\N\ttmux\ttmux\t3.8a\t3.8a\t1\t{}\t\\N\t\\N\t\\N\t{}\t{}\t0\tf\tf\t{}\t{}\nfedora\ttmux\t\\N\ttmux\ttmux\t3.8a\t3.8a\t1\t{}\t\\N\t\\N\t\\N\t{}\t{}\t0\tf\tf\t{}\t{}\n\\.\n";
         let compressed = zstd::stream::encode_all(sql.as_bytes(), 3).unwrap();
         std::fs::write(dir.path().join("repology-dump.sql.zst"), &compressed).unwrap();
         let meta = serde_json::json!({
@@ -683,7 +697,7 @@ mod tests {
         use crate::collectors::repology_dump::dump_generation_date_now;
         use crate::http::FakeHttpClient;
         let dir = crate::test_support::test_tempdir().unwrap();
-        let sql = "COPY public.packages (repo, family, subrepo, name, effname, version, origversion, versionclass, maintainers, category, comment, homepage, licenses, downloads, flags, shadow, verfixed, flavors, extrafields) FROM stdin;\ndebian\ttmux\t\\N\ttmux\ttmux\t3.8a\t3.8a\t1\t{}\t\\N\t\\N\t\\N\t{}\t{}\t0\tf\tf\t{}\t{}\nfedora\ttmux\t\\N\ttmux\ttmux\t3.8a\t3.8a\t1\t{}\t\\N\t\\N\t\\N\t{}\t{}\t0\tf\tf\t{}\t{}\n\\.\n";
+        let sql = "COPY repology.packages (repo, family, subrepo, name, effname, version, origversion, versionclass, maintainers, category, comment, homepage, licenses, downloads, flags, shadow, verfixed, flavors, extrafields) FROM stdin;\ndebian\ttmux\t\\N\ttmux\ttmux\t3.8a\t3.8a\t1\t{}\t\\N\t\\N\t\\N\t{}\t{}\t0\tf\tf\t{}\t{}\nfedora\ttmux\t\\N\ttmux\ttmux\t3.8a\t3.8a\t1\t{}\t\\N\t\\N\t\\N\t{}\t{}\t0\tf\tf\t{}\t{}\n\\.\n";
         let compressed = zstd::stream::encode_all(sql.as_bytes(), 3).unwrap();
         std::fs::write(dir.path().join("repology-dump.sql.zst"), &compressed).unwrap();
         let meta = serde_json::json!({
@@ -715,6 +729,50 @@ mod tests {
     }
 
     #[test]
+    fn forbidden_api_is_not_retried_for_the_next_package() {
+        // The 403 is a client-name block, not a per-package
+        // answer: asking again for every package burns the
+        // 1 req/s pacing and the daily cap (481 of 500 in two
+        // hardware sweeps) for a known refusal. The first 403
+        // blocks the API for the day like a 429; later packages
+        // go straight to the dump.
+        use crate::http::FakeHttpClient;
+        let http = FakeHttpClient::new()
+            .with_status("https://repology.org/api/v1/project/tmux", 403, "forbidden")
+            .with_status("https://repology.org/api/v1/project/bolt", 403, "forbidden");
+        let collector = RepologyCollector::with_interval(&http, Duration::ZERO);
+        // No state dir: the dump cannot answer, so both read
+        // Lost — but only the first may touch the API.
+        assert!(collector.latest_version("tmux").is_err());
+        assert!(collector.latest_version("bolt").is_err());
+        assert_eq!(http.gets().len(), 1, "{:?}", http.gets());
+    }
+
+    #[test]
+    fn dump_failure_is_named_not_swallowed_behind_the_api_error() {
+        // When the fallback also fails, the lost reason must
+        // name the dump failure: reporting only the API 403
+        // hid a dump that never scanned (wrong schema) behind
+        // a known-refusal message for every package.
+        use crate::http::FakeHttpClient;
+        let http = FakeHttpClient::new().with_status(
+            "https://repology.org/api/v1/project/tmux",
+            403,
+            "forbidden",
+        );
+        let collector = RepologyCollector::with_interval(&http, Duration::ZERO);
+        let err = collector.latest_version("tmux").unwrap_err();
+        // A detail unique to the dump failure itself, not
+        // the wrapper's "repology dump fallback also
+        // failed": the assertion must fail if the
+        // underlying dump error is omitted.
+        assert!(
+            err.to_string().contains("has no state directory"),
+            "underlying dump failure must be named: {err}"
+        );
+    }
+
+    #[test]
     fn bad_request_bypasses_dump_even_when_the_dump_could_answer() {
         // A 400 is a fact about the request, not about Repology:
         // the dump is keyed by the same name, so falling back
@@ -725,7 +783,7 @@ mod tests {
         use crate::collectors::repology_dump::dump_generation_date_now;
         use crate::http::FakeHttpClient;
         let dir = crate::test_support::test_tempdir().unwrap();
-        let sql = "COPY public.packages (repo, family, subrepo, name, effname, version, origversion, versionclass, maintainers, category, comment, homepage, licenses, downloads, flags, shadow, verfixed, flavors, extrafields) FROM stdin;\ndebian\ttmux\t\\N\ttmux\ttmux\t3.8a\t3.8a\t1\t{}\t\\N\t\\N\t\\N\t{}\t{}\t0\tf\tf\t{}\t{}\nfedora\ttmux\t\\N\ttmux\ttmux\t3.8a\t3.8a\t1\t{}\t\\N\t\\N\t\\N\t{}\t{}\t0\tf\tf\t{}\t{}\n\\.\n";
+        let sql = "COPY repology.packages (repo, family, subrepo, name, effname, version, origversion, versionclass, maintainers, category, comment, homepage, licenses, downloads, flags, shadow, verfixed, flavors, extrafields) FROM stdin;\ndebian\ttmux\t\\N\ttmux\ttmux\t3.8a\t3.8a\t1\t{}\t\\N\t\\N\t\\N\t{}\t{}\t0\tf\tf\t{}\t{}\nfedora\ttmux\t\\N\ttmux\ttmux\t3.8a\t3.8a\t1\t{}\t\\N\t\\N\t\\N\t{}\t{}\t0\tf\tf\t{}\t{}\n\\.\n";
         let compressed = zstd::stream::encode_all(sql.as_bytes(), 3).unwrap();
         std::fs::write(dir.path().join("repology-dump.sql.zst"), &compressed).unwrap();
         let meta = serde_json::json!({

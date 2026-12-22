@@ -266,11 +266,23 @@ pub fn parse_pypi_response(body: &str, package: &str) -> Result<VersionOutcome, 
 
 pub struct PypiCollector<'a> {
     http: &'a dyn HttpClient,
+    /// Pause before the one transient retry (see
+    /// `latest_version`).
+    retry_delay: std::time::Duration,
 }
 
 impl<'a> PypiCollector<'a> {
     pub fn new(http: &'a dyn HttpClient) -> Self {
-        PypiCollector { http }
+        PypiCollector {
+            http,
+            retry_delay: crate::http::TRANSIENT_RETRY_DELAY,
+        }
+    }
+
+    /// Set the transient-retry pause (tests use zero).
+    pub fn with_retry_delay(mut self, delay: std::time::Duration) -> Self {
+        self.retry_delay = delay;
+        self
     }
 }
 
@@ -293,7 +305,9 @@ impl<'a> Collector for PypiCollector<'a> {
         // The read is bounded well past plain `get`'s cap (see
         // `MAX_PYPI_BYTES`): a large project body reads whole, a
         // body past the bound errors rather than truncating.
-        match self.http.get_bounded(&url, MAX_PYPI_BYTES) {
+        match crate::http::retry_transient_once(self.retry_delay, || {
+            self.http.get_bounded(&url, MAX_PYPI_BYTES)
+        }) {
             Ok(body) => parse_pypi_response(&body, package),
             Err(e) if e.is_not_found() => Ok(VersionOutcome::NotFound),
             Err(e) => Err(e),
@@ -304,6 +318,44 @@ impl<'a> Collector for PypiCollector<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transient_disconnect_is_retried_once() {
+        // Zero-delay like Anitya: the retry pause is
+        // settable, so the transient-then-success path is
+        // exercised without a real sleep.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Flaky {
+            calls: AtomicUsize,
+        }
+        impl HttpClient for Flaky {
+            fn get(&self, _url: &str) -> Result<String, HttpError> {
+                if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Err(HttpError::Transient("io: Peer disconnected".to_string()));
+                }
+                Ok(r#"{"info": {"name": "requests", "version": "2.32.3"}}"#.to_string())
+            }
+            fn post(
+                &self,
+                _url: &str,
+                _body: &str,
+                _auth: Option<(&str, &str)>,
+            ) -> Result<String, HttpError> {
+                unreachable!()
+            }
+        }
+        let http = Flaky {
+            calls: AtomicUsize::new(0),
+        };
+        let candidate = PypiCollector::new(&http)
+            .with_retry_delay(std::time::Duration::ZERO)
+            .latest_version("requests")
+            .unwrap()
+            .candidate()
+            .unwrap();
+        assert_eq!(candidate.version, "2.32.3");
+        assert_eq!(http.calls.load(Ordering::SeqCst), 2);
+    }
 
     #[test]
     fn version_extracted() {

@@ -31,9 +31,13 @@ pub const USER_AGENT: &str = concat!(
 /// variant: the caller can tell an auth rejection apart from a 500
 /// or a transport failure, so credential rotation fails the run
 /// loudly instead of yielding per-package skips, while a denied
-/// endpoint stays scoped. A 401/403 on an unauthenticated read is
-/// [`HttpError::Other`] — a proxy 401 on
-/// a public read leaves the run going. A 404 is a distinct variant too
+/// endpoint stays scoped. A 401 on an unauthenticated read is
+/// [`HttpError::Other`] — a proxy 401 on a public read leaves
+/// the run going — while a 403 is [`HttpError::Forbidden`]
+/// credentialed or not: the status is the fact, and a caller
+/// facing a client-name block (Repology) must tell it from a
+/// 500 without parsing error text. Forbidden never stops a
+/// run the way an auth rejection does. A 404 is a distinct variant too
 /// ([`HttpError::NotFound`]): the status, not the error text, decides
 /// it, so a mapping matches a missing resource only by its status.
 /// A 429 is a distinct variant as well ([`HttpError::RateLimited`]):
@@ -113,7 +117,42 @@ impl HttpError {
     pub fn is_timeout(&self) -> bool {
         matches!(self, HttpError::Timeout(_))
     }
+
+    /// True for a transport failure worth one retry: a
+    /// timeout, or a disconnect/reset before an answer
+    /// arrived. Status answers (403/404/429/5xx) are
+    /// answers, never retried — retrying a throttle only
+    /// deepens it.
+    pub fn is_transient_transport(&self) -> bool {
+        self.is_timeout()
+            || matches!(self, HttpError::Other(message)
+                if message.contains("Peer disconnected")
+                    || message.contains("Connection reset")
+                    || message.contains("connection closed"))
+    }
 }
+
+/// Run `read`, retrying once after `delay` when it fails
+/// transiently (see [`HttpError::is_transient_transport`]):
+/// a disconnect is noise, not an answer, and losing a
+/// source on it flips sweep coverage run to run on which
+/// packages happened to disconnect. A second failure
+/// stands.
+pub fn retry_transient_once<T>(
+    delay: std::time::Duration,
+    mut read: impl FnMut() -> Result<T, HttpError>,
+) -> Result<T, HttpError> {
+    match read() {
+        Err(error) if error.is_transient_transport() => {
+            std::thread::sleep(delay);
+            read()
+        }
+        result => result,
+    }
+}
+
+/// The collector transient-retry pause.
+pub const TRANSIENT_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
 
 impl fmt::Display for HttpError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -263,13 +302,14 @@ fn stream_identity(
 }
 
 /// Map a ureq error to [`HttpError`] for an unauthenticated read:
-/// every failure is a plain failure, 401/403 included. A 429 is
-/// still its own variant, and so is a timeout: the status — or the
-/// error kind — decides it here, so a caller that keys on the
-/// variant never reads the error text.
+/// a 401 is a plain failure, a 403 is a forbidden, a 429 is a
+/// rate limit, and a timeout is its own variant: the status —
+/// or the error kind — decides it here, so a caller that keys
+/// on the variant never reads the error text.
 fn map_ureq_error(e: ureq::Error) -> HttpError {
     match e {
         ureq::Error::StatusCode(400) => HttpError::BadRequest(e.to_string()),
+        ureq::Error::StatusCode(403) => HttpError::Forbidden(e.to_string()),
         ureq::Error::StatusCode(404) => HttpError::NotFound(e.to_string()),
         ureq::Error::StatusCode(429) => HttpError::RateLimited(e.to_string()),
         ureq::Error::Timeout(_) => HttpError::Timeout(e.to_string()),
@@ -1908,9 +1948,10 @@ fn geectl_credentialed(
 
 /// Turn a canned (status, body) pair into the `HttpClient` result:
 /// 2xx is the body, 404 is a not-found, 429 is a rate limit, and any
-/// other status is a plain failure — except on a credentialed call
-/// (`auth` true), where a 401 is an auth rejection and a 403 is a
-/// forbidden, or a rate limit when `freshcrab_403_rule` applies
+/// other status is a plain failure — except a 403, which is a
+/// forbidden on either path, and on a credentialed call
+/// (`auth` true) a 401 is an auth rejection and a 403 may be a
+/// rate limit when `freshcrab_403_rule` applies
 /// freshcrab's corroborated-throttle rule. The geectl domain
 /// passes the rule off: geectl's transport reads a 403 as an
 /// auth failure, and freshcrab's rule must not leak there. A
@@ -1935,6 +1976,9 @@ fn canned(
             "http status: {status} for {url}"
         ))),
         401 if auth => Err(HttpError::AuthRejected(format!(
+            "http status: {status} for {url}"
+        ))),
+        403 if !auth => Err(HttpError::Forbidden(format!(
             "http status: {status} for {url}"
         ))),
         403 if auth => {

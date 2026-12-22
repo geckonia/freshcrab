@@ -15,7 +15,7 @@
 //!   instead of passing silently.
 //! * Streaming parse, not a restore: the dump is never loaded into
 //!   PostgreSQL and never held in memory whole. The `.zst` is
-//!   decoded in a stream and only the `COPY public.packages` rows
+//!   decoded in a stream and only the `COPY repology.packages` rows
 //!   are scanned, aggregating one candidate per project (`effname`).
 //!   A full restore would need a PostgreSQL server, the
 //!   `libversion`/`trgm` extensions, and >10 GB of disk for a
@@ -345,7 +345,7 @@ const RELEASE_CLASSES: &[i64] = &[
     VERSIONCLASS_ROLLING,
 ];
 
-/// Column indices in the `COPY public.packages` header, resolved
+/// Column indices in the `COPY repology.packages` header, resolved
 /// by name at scan time so the parser survives a column reorder or
 /// an added column in a later dump.
 struct Columns {
@@ -399,7 +399,7 @@ fn unescape_copy_field(field: &str) -> Option<std::borrow::Cow<'_, str>> {
     Some(std::borrow::Cow::Owned(out))
 }
 
-/// Parse the `COPY public.packages (cols...) FROM stdin;` header.
+/// Parse the `COPY repology.packages (cols...) FROM stdin;` header.
 /// Any other line is not the packages block. A packages header
 /// without a required column is a hard error: the dump is not
 /// what the parser expects, and guessing would invent answers.
@@ -411,7 +411,11 @@ fn parse_copy_header(line: &str) -> Result<Option<Columns>, HttpError> {
         return Ok(None);
     };
     let table = table.replace('"', "");
-    if table != "public.packages" {
+    // The live dump's schema is `repology` (verified against
+    // the served file 2026-12-22); `public` is the schema an
+    // older dump generation used. Either names the packages
+    // table; any other table is not it.
+    if table != "repology.packages" && table != "public.packages" {
         return Ok(None);
     }
     let Some((cols, _)) = cols.split_once(')') else {
@@ -1272,7 +1276,7 @@ mod tests {
     use super::*;
     use crate::http::FakeHttpClient;
 
-    const HEADER: &str = "COPY public.packages (repo, family, subrepo, name, effname, version, origversion, versionclass, maintainers, category, comment, homepage, licenses, downloads, flags, shadow, verfixed, flavors, extrafields) FROM stdin;";
+    const HEADER: &str = "COPY repology.packages (repo, family, subrepo, name, effname, version, origversion, versionclass, maintainers, category, comment, homepage, licenses, downloads, flags, shadow, verfixed, flavors, extrafields) FROM stdin;";
     const ROW_TMUX_DEBIAN: &str =
         "debian\ttmux\t\\N\ttmux\ttmux\t3.8a\t3.8a\t1\t{}\t\\N\t\\N\t\\N\t{}\t{}\t0\tf\tf\t{}\t{}";
     const ROW_TMUX_FEDORA: &str =
@@ -1302,6 +1306,33 @@ mod tests {
 
     fn compress(text: &str) -> Vec<u8> {
         zstd::stream::encode_all(text.as_bytes(), 3).unwrap()
+    }
+
+    #[test]
+    fn live_dump_schema_scans() {
+        // The live dump (verified 2026-12-22 against the served
+        // 2.6 GB file) puts the table in the `repology` schema:
+        // `COPY repology.packages (...)`. A parser keyed on
+        // `public.packages` scans the whole dump, finds no
+        // block, and every fallback lookup fails.
+        let sql = "COPY repology.packages (id, repo, effname, version, versionclass, shadow) FROM stdin;\n1\tdebian\ttmux\t3.8a\t1\tf\n2\tfedora\ttmux\t3.8a\t1\tf\n\\.\n";
+        let map = scan_dump(std::io::Cursor::new(sql)).unwrap();
+        let candidate = map.get("tmux").unwrap();
+        assert_eq!(candidate.version, "3.8a");
+        assert!(candidate.multi_source);
+    }
+
+    #[test]
+    fn public_dump_schema_still_scans() {
+        // The compatibility branch: an older dump generation
+        // puts the table in `public`. Retain a scan case so
+        // accepting the live `repology` schema cannot
+        // silently regress it.
+        let sql = "COPY public.packages (id, repo, effname, version, versionclass, shadow) FROM stdin;\n1\tdebian\ttmux\t3.8a\t1\tf\n2\tfedora\ttmux\t3.8a\t1\tf\n\\.\n";
+        let map = scan_dump(std::io::Cursor::new(sql)).unwrap();
+        let candidate = map.get("tmux").unwrap();
+        assert_eq!(candidate.version, "3.8a");
+        assert!(candidate.multi_source);
     }
 
     #[test]
@@ -2002,7 +2033,7 @@ mod tests {
 
     #[test]
     fn scan_rejects_missing_column() {
-        let sql = "COPY public.packages (repo, effname, version) FROM stdin;\n\\.\n";
+        let sql = "COPY repology.packages (repo, effname, version) FROM stdin;\n\\.\n";
         assert!(scan_dump(std::io::Cursor::new(sql)).is_err());
     }
 
@@ -2275,7 +2306,7 @@ mod tests {
         // touching the file at all: with the file unreadable, a
         // rescan would fail on open, not with the structural error.
         let dir = crate::test_support::test_tempdir().unwrap();
-        let sql = "COPY public.packages (repo, effname, version) FROM stdin;\n\\.\n";
+        let sql = "COPY repology.packages (repo, effname, version) FROM stdin;\n\\.\n";
         let body = compress(sql);
         std::fs::write(dir.path().join(DUMP_FILE), &body).unwrap();
         let meta = serde_json::json!({
@@ -2310,7 +2341,7 @@ mod tests {
         // the success clears the record, so later lookups serve
         // the new map.
         let dir = crate::test_support::test_tempdir().unwrap();
-        let sql = "COPY public.packages (repo, effname, version) FROM stdin;\n\\.\n";
+        let sql = "COPY repology.packages (repo, effname, version) FROM stdin;\n\\.\n";
         let body = compress(sql);
         std::fs::write(dir.path().join(DUMP_FILE), &body).unwrap();
         let meta = serde_json::json!({
