@@ -432,16 +432,27 @@ fn parse_versions(html: &str) -> Result<Versions, HttpError> {
     Ok(versions)
 }
 
+/// The shared page for one sweep. A successful fetch
+/// settles the sweep, and so does a host-wide failure: a
+/// transient failure after its one bounded retry, a 403
+/// client block, or a 429 throttle. Later packages read
+/// the settled failure instead of repeating the requests
+/// (and the retry sleep) under the shared lock per
+/// package. Any other loss (a 5xx, an unparsable page)
+/// settles nothing — the next package retries, as before,
+/// since one request with no sleep may recover.
 #[derive(Default)]
-pub(crate) struct DistrowatchSweep(Mutex<Option<Versions>>);
+pub(crate) struct DistrowatchSweep(Mutex<Option<Result<Versions, HttpError>>>);
 
 impl DistrowatchSweep {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Versions>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Result<Versions, HttpError>>> {
         // A panicking first lookup poisons the mutex while the
         // collector boundary degrades that package to Lost; the
         // sweep is reused for the next package, whose is_cached
         // read sits outside the boundary. Tolerate poison: the
-        // cached page is only ever a fully parsed table or None.
+        // settled answer is only ever a fully parsed table, a
+        // settled host-wide failure, or None (a panicking first lookup
+        // settles nothing and the next package retries).
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -451,32 +462,69 @@ impl DistrowatchSweep {
         self.lock().is_some()
     }
 
-    fn lookup(&self, http: &dyn HttpClient, package: &str) -> Result<Option<Candidate>, HttpError> {
-        // Serialize the first fetch; a failed read leaves the next package free to retry.
+    fn lookup(
+        &self,
+        http: &dyn HttpClient,
+        package: &str,
+        retry_delay: std::time::Duration,
+    ) -> Result<Option<Candidate>, HttpError> {
+        // Serialize the first fetch; settle a success or a
+        // host-wide failure, retry other losses next package.
         let mut page = self.lock();
-        let versions = match page.as_ref() {
-            Some(versions) => versions,
-            None => page.insert(parse_versions(&http.get(DISTROWATCH_URL)?)?),
-        };
-        Ok(candidate(versions, package))
+        if let Some(answer) = page.as_ref() {
+            return match answer {
+                Ok(versions) => Ok(candidate(versions, package)),
+                Err(error) => Err(error.clone()),
+            };
+        }
+        let result = crate::http::retry_transient_once(retry_delay, || http.get(DISTROWATCH_URL))
+            .and_then(|body| parse_versions(&body));
+        match result {
+            Ok(versions) => {
+                let hit = candidate(&versions, package);
+                *page = Some(Ok(versions));
+                Ok(hit)
+            }
+            Err(error) => {
+                if error.is_transient_transport() || error.is_forbidden() || error.is_rate_limited()
+                {
+                    *page = Some(Err(error.clone()));
+                }
+                Err(error)
+            }
+        }
     }
 }
 
 pub struct DistrowatchCollector<'a> {
     http: &'a dyn HttpClient,
     sweep: Option<&'a DistrowatchSweep>,
+    /// Pause before the one transient retry (see
+    /// `latest_version`).
+    retry_delay: std::time::Duration,
 }
 
 impl<'a> DistrowatchCollector<'a> {
     pub fn new(http: &'a dyn HttpClient) -> Self {
-        DistrowatchCollector { http, sweep: None }
+        DistrowatchCollector {
+            http,
+            sweep: None,
+            retry_delay: crate::http::TRANSIENT_RETRY_DELAY,
+        }
     }
 
     pub(crate) fn for_sweep(http: &'a dyn HttpClient, sweep: &'a DistrowatchSweep) -> Self {
         Self {
             http,
             sweep: Some(sweep),
+            retry_delay: crate::http::TRANSIENT_RETRY_DELAY,
         }
+    }
+
+    /// Set the transient-retry pause (tests use zero).
+    pub fn with_retry_delay(mut self, delay: std::time::Duration) -> Self {
+        self.retry_delay = delay;
+        self
     }
 }
 
@@ -489,10 +537,19 @@ impl<'a> Collector for DistrowatchCollector<'a> {
         // Distrowatch is a table scrape: no row means a miss, which
         // reads `NotFound`. It has no stable-release concept. The
         // parse/lookup keep their `Option` shape.
+        // One transient retry, like the other collectors: a
+        // disconnect on the single page fetch loses the source
+        // for the package (and, in a sweep, whichever package
+        // happened to fetch first).
         let outcome = if let Some(sweep) = self.sweep {
-            sweep.lookup(self.http, package)
+            sweep.lookup(self.http, package, self.retry_delay)
         } else {
-            parse_distrowatch_page(&self.http.get(DISTROWATCH_URL)?, package)
+            parse_distrowatch_page(
+                &crate::http::retry_transient_once(self.retry_delay, || {
+                    self.http.get(DISTROWATCH_URL)
+                })?,
+                package,
+            )
         };
         outcome.map(|outcome| match outcome {
             Some(candidate) => VersionOutcome::Found(candidate),
@@ -567,12 +624,128 @@ mod tests {
         assert_eq!(hit.as_candidate().map(|c| c.version.as_str()), Some("2"));
     }
 
+    #[test]
+    fn sweep_failure_is_settled_not_retried_per_package() {
+        // The page is shared by the whole sweep: a transient
+        // outage gets the one bounded retry (two requests),
+        // then every later package reads the settled failure
+        // instead of repeating both requests and the sleep
+        // under the shared lock. A page that cannot parse is
+        // a non-transient loss and still retries per package.
+        use crate::http::{HttpClient, HttpError};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Down {
+            calls: AtomicUsize,
+        }
+        impl HttpClient for Down {
+            fn get(&self, _url: &str) -> Result<String, HttpError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Err(HttpError::Transient("io: Peer disconnected".to_string()))
+            }
+            fn post(
+                &self,
+                _url: &str,
+                _body: &str,
+                _auth: Option<(&str, &str)>,
+            ) -> Result<String, HttpError> {
+                unreachable!()
+            }
+        }
+        let http = Down {
+            calls: AtomicUsize::new(0),
+        };
+        let sweep = DistrowatchSweep::default();
+        for package in ["foo", "bar", "baz"] {
+            let err = DistrowatchCollector::for_sweep(&http, &sweep)
+                .with_retry_delay(std::time::Duration::ZERO)
+                .latest_version(package)
+                .unwrap_err();
+            assert!(err.is_transient_transport(), "{err}");
+        }
+        assert_eq!(
+            http.calls.load(Ordering::SeqCst),
+            2,
+            "sweep outage re-asked per package"
+        );
+
+        let http = crate::http::FakeHttpClient::new().with(DISTROWATCH_URL, "not a table");
+        let sweep = DistrowatchSweep::default();
+        for package in ["foo", "bar"] {
+            assert!(
+                DistrowatchCollector::for_sweep(&http, &sweep)
+                    .with_retry_delay(std::time::Duration::ZERO)
+                    .latest_version(package)
+                    .is_err()
+            );
+        }
+        assert_eq!(http.gets(), [DISTROWATCH_URL, DISTROWATCH_URL]);
+
+        // A host-wide refusal (403 client block, 429
+        // throttle) on the single shared page settles the
+        // sweep too: re-asking per package only repeats a
+        // known answer under the shared lock.
+        for status in [403, 429] {
+            let http =
+                crate::http::FakeHttpClient::new().with_status(DISTROWATCH_URL, status, "refused");
+            let sweep = DistrowatchSweep::default();
+            for package in ["foo", "bar", "baz"] {
+                let err = DistrowatchCollector::for_sweep(&http, &sweep)
+                    .with_retry_delay(std::time::Duration::ZERO)
+                    .latest_version(package)
+                    .unwrap_err();
+                assert!(
+                    err.is_forbidden() || err.is_rate_limited(),
+                    "{status}: {err}"
+                );
+            }
+            assert_eq!(
+                http.gets(),
+                [DISTROWATCH_URL],
+                "{status} re-asked per package"
+            );
+        }
+    }
+
     const FIXTURE: &str = r#"<html><body><table>
 <tr><th>Package</th><th>Version</th></tr>
 <tr><td class="pkg">foo</td><td>2.0</td></tr>
 <tr><td class="pkg">bar</td><td>1.0</td></tr>
 <tr><td class="pkg">baz</td><td>3.0~rc1</td></tr>
 </table></body></html>"#;
+
+    #[test]
+    fn transient_disconnect_is_retried_once() {
+        use crate::http::{HttpClient, HttpError};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Flaky {
+            calls: AtomicUsize,
+        }
+        impl HttpClient for Flaky {
+            fn get(&self, _url: &str) -> Result<String, HttpError> {
+                if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Err(HttpError::Other("io: Peer disconnected".to_string()));
+                }
+                Ok(FIXTURE.to_string())
+            }
+            fn post(
+                &self,
+                _url: &str,
+                _body: &str,
+                _auth: Option<(&str, &str)>,
+            ) -> Result<String, HttpError> {
+                unreachable!()
+            }
+        }
+        let http = Flaky {
+            calls: AtomicUsize::new(0),
+        };
+        let hit = DistrowatchCollector::new(&http)
+            .with_retry_delay(std::time::Duration::ZERO)
+            .latest_version("foo")
+            .unwrap();
+        assert_eq!(hit.as_candidate().map(|c| c.version.as_str()), Some("2.0"));
+        assert_eq!(http.calls.load(Ordering::SeqCst), 2);
+    }
 
     #[test]
     fn package_found() {

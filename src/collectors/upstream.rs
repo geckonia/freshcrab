@@ -297,6 +297,8 @@ pub struct GithubReleasesChecker<'a> {
     /// confirm a sweep, so a configured token is presented
     /// (5000/hour). Absent reads unauthenticated, as before.
     token: Option<String>,
+    /// Pause before the one transient retry on a page read.
+    retry_delay: std::time::Duration,
     /// Pages read so far in this check, in page order: the
     /// date scan reuses the confirmation scan's pages instead
     /// of re-reading the forge.
@@ -309,6 +311,7 @@ impl<'a> GithubReleasesChecker<'a> {
             http,
             repo: repo.to_string(),
             token: None,
+            retry_delay: crate::http::TRANSIENT_RETRY_DELAY,
             pages: std::cell::RefCell::new(Vec::new()),
         }
     }
@@ -316,6 +319,12 @@ impl<'a> GithubReleasesChecker<'a> {
     /// Present `token` on the releases read (see the field).
     pub fn with_token(mut self, token: Option<String>) -> Self {
         self.token = token;
+        self
+    }
+
+    /// Set the transient-retry pause (tests use zero).
+    pub fn with_retry_delay(mut self, delay: std::time::Duration) -> Self {
+        self.retry_delay = delay;
         self
     }
 }
@@ -352,10 +361,13 @@ impl<'a> GithubReleasesChecker<'a> {
         while (self.pages.borrow().len() as u32) < page {
             let next = self.pages.borrow().len() as u32 + 1;
             let url = self.releases_url(next)?;
-            let body = match &self.token {
-                Some(token) => self.http.get_bearer(&url, token)?,
-                None => self.http.get(&url)?,
-            };
+            // One transient retry: a disconnect confirming a
+            // candidate loses it the same way a collector
+            // disconnect loses a source.
+            let body = crate::http::retry_transient_once(self.retry_delay, || match &self.token {
+                Some(token) => self.http.get_bearer(&url, token),
+                None => self.http.get(&url),
+            })?;
             let releases = parse_github_releases(&body)?;
             self.pages.borrow_mut().push(releases);
         }
@@ -574,6 +586,8 @@ pub struct GitlabTagsChecker<'a> {
     /// as `PRIVATE-TOKEN`, like the GitLab source poll.
     /// Absent reads unauthenticated, as before.
     token: Option<String>,
+    /// Pause before the one transient retry on a page read.
+    retry_delay: std::time::Duration,
     /// Pages read so far in this check, in page order: the
     /// date scan reuses the confirmation scan's pages instead
     /// of re-reading the forge.
@@ -587,6 +601,7 @@ impl<'a> GitlabTagsChecker<'a> {
             host: host.to_string(),
             project: project.to_string(),
             token: None,
+            retry_delay: crate::http::TRANSIENT_RETRY_DELAY,
             pages: std::cell::RefCell::new(Vec::new()),
         }
     }
@@ -594,6 +609,12 @@ impl<'a> GitlabTagsChecker<'a> {
     /// Present `token` on the tags read (see the field).
     pub fn with_token(mut self, token: Option<String>) -> Self {
         self.token = token;
+        self
+    }
+
+    /// Set the transient-retry pause (tests use zero).
+    pub fn with_retry_delay(mut self, delay: std::time::Duration) -> Self {
+        self.retry_delay = delay;
         self
     }
 }
@@ -630,10 +651,10 @@ impl<'a> GitlabTagsChecker<'a> {
         while (self.pages.borrow().len() as u32) < page {
             let next = self.pages.borrow().len() as u32 + 1;
             let url = self.tags_url(next)?;
-            let body = match &self.token {
-                Some(token) => self.http.get_header(&url, "PRIVATE-TOKEN", token)?,
-                None => self.http.get(&url)?,
-            };
+            let body = crate::http::retry_transient_once(self.retry_delay, || match &self.token {
+                Some(token) => self.http.get_header(&url, "PRIVATE-TOKEN", token),
+                None => self.http.get(&url),
+            })?;
             let tags = parse_gitlab_tags(&body)?;
             self.pages.borrow_mut().push(tags);
         }
@@ -801,6 +822,37 @@ mod tests {
         assert!(checker.confirm("foo", "2.0").unwrap());
         assert_eq!(http.header_gets().len(), 1);
         assert!(http.gets().is_empty());
+    }
+
+    #[test]
+    fn confirm_transient_disconnect_is_retried_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Flaky {
+            calls: AtomicUsize,
+        }
+        impl HttpClient for Flaky {
+            fn get(&self, _url: &str) -> Result<String, HttpError> {
+                if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Err(HttpError::Other("io: Peer disconnected".to_string()));
+                }
+                Ok(r#"[{"tag_name": "v2.0", "draft": false, "prerelease": false}]"#.to_string())
+            }
+            fn post(
+                &self,
+                _url: &str,
+                _body: &str,
+                _auth: Option<(&str, &str)>,
+            ) -> Result<String, HttpError> {
+                unreachable!()
+            }
+        }
+        let http = Flaky {
+            calls: AtomicUsize::new(0),
+        };
+        let checker = GithubReleasesChecker::new(&http, "owner/foo")
+            .with_retry_delay(std::time::Duration::ZERO);
+        assert!(checker.confirm("foo", "2.0").unwrap());
+        assert_eq!(http.calls.load(Ordering::SeqCst), 2);
     }
 
     #[test]

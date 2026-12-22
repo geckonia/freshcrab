@@ -124,11 +124,27 @@ impl HttpError {
     /// answers, never retried — retrying a throttle only
     /// deepens it.
     pub fn is_transient_transport(&self) -> bool {
+        // The transport error text is all that survives into
+        // `Other`, so the disconnect spellings ureq and the OS
+        // produce are matched here, case-insensitively: ureq's
+        // own peer-disconnect, and the io errors a reset,
+        // aborted, or broken-pipe socket and a truncated TLS
+        // stream surface as. Status answers carry none of
+        // these phrases.
         self.is_timeout()
-            || matches!(self, HttpError::Other(message)
-                if message.contains("Peer disconnected")
-                    || message.contains("Connection reset")
-                    || message.contains("connection closed"))
+            || matches!(self, HttpError::Other(message) if {
+                let message = message.to_lowercase();
+                [
+                    "peer disconnected",
+                    "connection reset",
+                    "connection closed",
+                    "connection aborted",
+                    "broken pipe",
+                    "unexpected end of file",
+                ]
+                .iter()
+                .any(|phrase| message.contains(phrase))
+            })
     }
 }
 
@@ -339,15 +355,17 @@ pub(crate) fn scrub_webhook_url(url: &str, msg: &str) -> String {
 /// miss a normalized or encoded spelling of it); every other error
 /// has the configured URL scrubbed out of its text. The mapped
 /// message never carries the URL; the channel (named by the caller)
-/// is the only identifier a send failure gets. A 429 is a rate
-/// limit, like on the other mappers: the status decides it, and
-/// the text is scrubbed like any other error. A timeout is its own
-/// variant too: the error kind decides it, scrubbed the same way.
+/// is the only identifier a send failure gets. A 403 is a
+/// forbidden and a 429 is a rate limit, like on the other
+/// mappers: the status decides it, and the text is scrubbed
+/// like any other error. A timeout is its own variant too: the
+/// error kind decides it, scrubbed the same way.
 fn map_ureq_webhook_error(url: &str, e: ureq::Error) -> HttpError {
     let text = e.to_string();
     match e {
         ureq::Error::BadUri(_) => HttpError::Other("bad webhook uri".to_string()),
         ureq::Error::StatusCode(400) => HttpError::BadRequest(scrub_webhook_url(url, &text)),
+        ureq::Error::StatusCode(403) => HttpError::Forbidden(scrub_webhook_url(url, &text)),
         ureq::Error::StatusCode(404) => HttpError::NotFound(scrub_webhook_url(url, &text)),
         ureq::Error::StatusCode(429) => HttpError::RateLimited(scrub_webhook_url(url, &text)),
         ureq::Error::Timeout(_) => HttpError::Timeout(scrub_webhook_url(url, &text)),
@@ -4471,6 +4489,34 @@ mod tests {
         // And `get` on the same canned response agrees.
         let err = http.get("https://example.invalid/bad").unwrap_err();
         assert!(err.is_bad_request());
+    }
+
+    #[test]
+    fn transient_spellings_retry_and_webhook_403_is_forbidden() {
+        // Real ureq/io disconnect spellings retry; a webhook
+        // 403 is Forbidden like every other mapper, with the
+        // secret URL scrubbed.
+        for message in [
+            "io: Peer disconnected",
+            "io: Connection reset by peer (os error 104)",
+            "io: Broken pipe (os error 32)",
+            "io: unexpected end of file",
+            "io: Connection aborted (os error 103)",
+            "connection closed",
+            "Connection closed",
+        ] {
+            assert!(
+                HttpError::Other(message.to_string()).is_transient_transport(),
+                "{message} must retry"
+            );
+        }
+        assert!(!HttpError::Other("http status: 500".to_string()).is_transient_transport());
+        let err = map_ureq_webhook_error(
+            "https://discord.example/hook/SECRET-TOKEN",
+            ureq::Error::StatusCode(403),
+        );
+        assert!(err.is_forbidden(), "{err:?}");
+        assert!(!err.to_string().contains("SECRET-TOKEN"));
     }
 
     #[test]
