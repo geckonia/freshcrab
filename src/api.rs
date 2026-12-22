@@ -254,7 +254,7 @@ fn audit_detail_pending() -> bool {
 /// detail rides it (see `audit_detail`).
 pub fn audit_final_outcome(line: String, status: u16) {
     if !audit_request_seen() && (status >= 400 || audit_detail_pending()) {
-        audit_log(line);
+        audit_log_outcome(line, status);
     }
 }
 
@@ -1146,6 +1146,19 @@ impl std::fmt::Debug for HttpRequest {
     }
 }
 
+/// Which named refusal a `Forbidden` parse error carries.
+/// Precedence decisions match the kind, never the message
+/// text, so copy changes cannot change routing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForbiddenKind {
+    /// A missing or invalid route protocol header.
+    Protocol,
+    /// A cross-origin update check.
+    CrossOrigin,
+    /// The loopback-only topology/credential refusal.
+    LoopbackOnly,
+}
+
 /// Why a request could not be parsed: malformed (a bad request
 /// line, a bad header, a non-UTF-8 head), oversized (past the
 /// caps), or incomplete (EOF or timeout). Keep the target when
@@ -1157,10 +1170,16 @@ impl std::fmt::Debug for HttpRequest {
 /// a bare "forbidden", plus the target for the audit lines.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ParseError {
-    Forbidden(&'static str, Option<String>),
+    Forbidden(ForbiddenKind, &'static str, Option<String>),
     Malformed(Option<String>),
     Oversized(Option<String>),
     Incomplete(Option<String>),
+}
+
+impl ParseError {
+    fn is_protocol_refusal(&self) -> bool {
+        matches!(self, Self::Forbidden(ForbiddenKind::Protocol, _, _))
+    }
 }
 
 /// Whether a request target names an `/api/*` route, for the
@@ -1854,22 +1873,23 @@ pub fn is_loopback_only_route(path: &str) -> bool {
 /// The named loopback-only refusal for this peer and
 /// presented credential, or None when no loopback-only
 /// refusal names the cause. A presented credential is
-/// named only where it is not a legitimate sign-in: the
-/// daemon parse and the no-password UI never accept one
-/// on these
-/// routes. Under browser password auth the header is the
-/// Basic sign-in, so it is never named as a credential
-/// to remove — a non-loopback peer gets the topology
-/// message, and a loopback peer keeps whatever original
-/// refusal (public Host, origin, protocol) deferred.
+/// named for removal only where it is not legitimate at
+/// this hop: the no-password UI never accepts one on
+/// these routes, while the daemon hop accepts the UI
+/// bearer attestation and browser password auth reads
+/// the header as the Basic sign-in — neither is ever
+/// named as a credential to remove. A non-loopback peer
+/// gets the topology message, and a loopback peer keeps
+/// whatever original refusal (public Host, origin,
+/// protocol) deferred.
 fn loopback_only_message(
     remote: Option<SocketAddr>,
     authorization: Option<&str>,
-    browser_auth: bool,
+    credential_legitimate: bool,
     loopback_trusted: bool,
     require_attestation: bool,
 ) -> Option<&'static str> {
-    if authorization.is_some() && !browser_auth {
+    if authorization.is_some() && !credential_legitimate {
         Some(LOOPBACK_ONLY_CREDENTIAL_MESSAGE)
     } else if !loopback_trusted && (require_attestation || !is_loopback_peer(remote)) {
         Some(LOOPBACK_ONLY_MESSAGE)
@@ -2195,6 +2215,7 @@ fn parse_head(
             if update_check_v1 || value.trim_matches([' ', '\t']) != "v1" {
                 if deferred.is_none() {
                     deferred = Some(ParseError::Forbidden(
+                        ForbiddenKind::Protocol,
                         UPDATE_CHECK_PROTOCOL_MESSAGE,
                         Some(target.to_string()),
                     ));
@@ -2219,22 +2240,21 @@ fn parse_head(
             if slot.replace(value.trim()).is_some() {
                 if update_check {
                     if deferred.is_none()
-                        || matches!(
-                            &deferred,
-                            Some(ParseError::Forbidden(m, _)) if m.contains("protocol")
-                        )
+                        || deferred
+                            .as_ref()
+                            .is_some_and(ParseError::is_protocol_refusal)
                     {
                         deferred = Some(ParseError::Forbidden(
+                            ForbiddenKind::CrossOrigin,
                             CROSS_ORIGIN_UPDATE_CHECK_MESSAGE,
                             Some(target.to_string()),
                         ));
                     }
                 } else if loopback_only_route {
                     if deferred.is_none()
-                        || matches!(
-                            &deferred,
-                            Some(ParseError::Forbidden(m, _)) if m.contains("protocol")
-                        )
+                        || deferred
+                            .as_ref()
+                            .is_some_and(ParseError::is_protocol_refusal)
                     {
                         deferred = Some(ParseError::Malformed(Some(target.to_string())));
                     }
@@ -2412,13 +2432,16 @@ fn parse_head(
     let host_allowed = boundary != RequestBoundary::UiNoPassword || local_host(host);
     if (!scheme_allowed || !origin_allowed || !authorization_allowed || !host_allowed)
         && (deferred.is_none()
-            || matches!(
-                &deferred,
-                Some(ParseError::Forbidden(message, _)) if message.contains("protocol")
-            ))
+            || deferred
+                .as_ref()
+                .is_some_and(ParseError::is_protocol_refusal))
     {
         deferred = Some(if update_check {
-            ParseError::Forbidden(CROSS_ORIGIN_UPDATE_CHECK_MESSAGE, Some(target.to_string()))
+            ParseError::Forbidden(
+                ForbiddenKind::CrossOrigin,
+                CROSS_ORIGIN_UPDATE_CHECK_MESSAGE,
+                Some(target.to_string()),
+            )
         } else {
             ParseError::Malformed(Some(target.to_string()))
         });
@@ -2430,19 +2453,31 @@ fn parse_head(
         // combined failure names that refusal instead. The
         // loopback, credential-free request keeps the
         // original refusal unchanged.
-        if let Some(message) = is_loopback_only_route(path)
-            .then(|| {
-                loopback_only_message(
-                    peer,
-                    authorization.as_deref(),
-                    browser_auth,
-                    loopback_trusted,
-                    boundary != RequestBoundary::Daemon,
-                )
-            })
-            .flatten()
+        // At the daemon boundary a presented credential is
+        // the UI bearer attestation the handler validates,
+        // so neither it nor the bridge peer it arrives from
+        // causes the refusal: the deferred protocol or
+        // origin error stands for that hop instead of
+        // advice to remove Authorization or use loopback.
+        let daemon_bearer_hop = daemon && authorization.is_some();
+        if !daemon_bearer_hop
+            && let Some(message) = is_loopback_only_route(path)
+                .then(|| {
+                    loopback_only_message(
+                        peer,
+                        authorization.as_deref(),
+                        browser_auth || daemon,
+                        loopback_trusted,
+                        boundary != RequestBoundary::Daemon,
+                    )
+                })
+                .flatten()
         {
-            return Err(ParseError::Forbidden(message, Some(target.to_string())));
+            return Err(ParseError::Forbidden(
+                ForbiddenKind::LoopbackOnly,
+                message,
+                Some(target.to_string()),
+            ));
         }
         // Method advice outranks protocol advice at the
         // parser too: a wrong-method loopback-only request
@@ -2452,10 +2487,7 @@ fn parse_head(
             Some(RouteClass::LoopbackOnlyMutation) => method == "POST",
             _ => true,
         };
-        let protocol_refusal = matches!(
-            &refusal,
-            ParseError::Forbidden(message, _) if message.contains("protocol")
-        );
+        let protocol_refusal = refusal.is_protocol_refusal();
         if method_ok || !protocol_refusal {
             return Err(refusal);
         }
@@ -5603,14 +5635,9 @@ fn handle_connection(
                 state.mutation_token.as_deref(),
             );
             audit_path = Some(request.path.clone());
-            if request.method == "POST" && response.status < 400 {
-                audit_scope_request(
-                    "freshcrab-api",
-                    Some(&request.path),
-                    remote,
-                    response.status,
-                );
-            }
+            // scope::handle audits POST outcomes itself
+            // while the request slot is armed; no second
+            // success line here.
             if replaced {
                 *config_cache = ConfigCache::default();
                 config_cache.reload_if_stale(&state.config_path, config);
@@ -5638,7 +5665,7 @@ fn handle_connection(
             )
         }
 
-        Err(ParseError::Forbidden(message, target)) => {
+        Err(ParseError::Forbidden(_, message, target)) => {
             audit_path = target
                 .as_deref()
                 .map(|t| t.split('?').next().unwrap_or_default().to_string());
@@ -8116,7 +8143,7 @@ mod tests {
                 // are the sites this gate checks.
                 if line.contains("fn ")
                     || line.contains("contains(")
-                    || line.trim() == "audit_log(line);"
+                    || line.trim() == "audit_log_outcome(line, status);"
                 {
                     continue;
                 }
@@ -8218,6 +8245,37 @@ mod tests {
             );
             audit_request_end();
         }
+    }
+
+    #[test]
+    fn audit_final_outcome_success_draws_on_the_success_budget() {
+        let output =
+            crate::test_support::run_child_test("api::tests::audit_final_outcome_success_child");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let lines: Vec<_> = stderr
+            .lines()
+            .filter(|line| line.contains("audit success outcome"))
+            .collect();
+        assert_eq!(lines.len(), 1, "{stderr}");
+        assert!(lines[0].contains(": 200; deferred detail"), "{}", lines[0]);
+    }
+
+    #[test]
+    fn audit_final_outcome_success_child() {
+        // Exhaust the refusal budget first: a success-status
+        // final outcome carrying deferred detail draws on
+        // the success budget, so a refusal flood cannot
+        // suppress it.
+        for _ in 0..AUDIT_LOG_PER_MINUTE {
+            audit_log("freshcrab-api: refusal filler peer=unknown".to_string());
+        }
+        audit_request_reset();
+        audit_detail("deferred detail".to_string());
+        audit_final_outcome(
+            "freshcrab-api: audit success outcome from 127.0.0.1:54321: 200".to_string(),
+            200,
+        );
+        audit_request_end();
     }
 
     #[test]

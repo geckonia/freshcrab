@@ -1596,7 +1596,7 @@ fn parser_browser_auth_loopback_only_refusal_naming() {
         // message.
         let result = read_request_ui(&mut wire.as_bytes(), deadline, loopback(), true, &[]);
         match result {
-            Err(freshcrab::api::ParseError::Forbidden(message, _)) => assert!(
+            Err(freshcrab::api::ParseError::Forbidden(_, message, _)) => assert!(
                 message.contains("requires a loopback connection")
                     && !message.contains("does not accept a browser credential"),
                 "{method} {path} browser-auth loopback proxy refusal must name topology: {message}"
@@ -1610,7 +1610,7 @@ fn parser_browser_auth_loopback_only_refusal_naming() {
         assert!(
             matches!(
                 result,
-                Err(freshcrab::api::ParseError::Forbidden(message, _))
+                Err(freshcrab::api::ParseError::Forbidden(_, message, _))
                     if message.contains("requires a loopback connection")
                         && !message.contains("does not accept a browser credential")
             ),
@@ -1624,7 +1624,7 @@ fn parser_browser_auth_loopback_only_refusal_naming() {
             assert!(
                 matches!(
                     result,
-                    Err(freshcrab::api::ParseError::Forbidden(message, _))
+                    Err(freshcrab::api::ParseError::Forbidden(_, message, _))
                         if message.contains("does not accept a browser credential")
                 ),
                 "{method} {path} without browser auth must name the credential: {result:?}"
@@ -2181,6 +2181,10 @@ fn method_not_allowed_carries_one_allow_header() {
         ("DELETE", "/login", "GET, HEAD, POST"),
         ("GET", "/logout", "POST"),
         ("POST", "/", "GET, HEAD"),
+        // The /scope page guards name the topology rule for
+        // reads; a wrong method hears 405 with Allow first,
+        // signed in from a remote peer included.
+        ("POST", "/scope", "GET, HEAD"),
     ] {
         let mut req = request(method, path);
         req.cookie = Some(session.clone());
@@ -2194,6 +2198,30 @@ fn method_not_allowed_carries_one_allow_header() {
             .collect();
         assert_eq!(allows, [allow], "{method} {path}");
     }
+    // HEAD normalizes to GET, so the scope guard still
+    // names the topology rule for a remote session.
+    let mut req = request("HEAD", "/scope");
+    req.cookie = Some(session);
+    assert_eq!(server.handle(&req, remote()).status, 403);
+    // The token-config guard is a read guard too: an
+    // attested bridge caller with no daemon token hears
+    // 405 for a wrong method and the config refusal for
+    // the read itself.
+    let hash = hash_password(password().as_bytes()).unwrap();
+    let mut bridge = UiServer::new(DaemonUrl::parse("http://127.0.0.1:1").unwrap())
+        .with_auth(Some(UiAuth::new("operator", &hash).unwrap()), None)
+        .with_loopback_peers(vec!["10.89.0.5".parse().unwrap()]);
+    let peer: Option<SocketAddr> = Some("10.89.0.5:12345".parse().unwrap());
+    let response = bridge.handle(&trusted(request("POST", "/scope")), peer);
+    assert_eq!(response.status, 405, "{}", body(&response));
+    assert_eq!(header(&response, "allow"), Some("GET, HEAD"));
+    let response = bridge.handle(&trusted(request("GET", "/scope")), peer);
+    assert_eq!(response.status, 403, "{}", body(&response));
+    assert!(
+        body(&response).contains("server token mismatch"),
+        "{}",
+        body(&response)
+    );
 }
 
 #[test]

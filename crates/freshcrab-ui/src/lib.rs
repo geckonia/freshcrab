@@ -889,7 +889,13 @@ impl UiServer {
             Ok(caller) => caller,
             Err(response) => return response,
         };
+        // The /scope page guards are read guards: a wrong
+        // method falls through to the 405 with Allow below
+        // instead of hearing a topology refusal fixing the
+        // method cannot cure. HEAD already normalized to
+        // GET above, so reads keep the guard.
         if request.path == "/scope"
+            && request.method == "GET"
             && self.attested_loopback(&caller, request, remote)
             && self.daemon_token.is_none()
             && !freshcrab::api::is_loopback_peer(remote)
@@ -900,7 +906,10 @@ impl UiServer {
                 freshcrab::api::LOOPBACK_TOKEN_CONFIG_MESSAGE,
             ));
         }
-        if request.path == "/scope" && !self.attested_loopback(&caller, request, remote) {
+        if request.path == "/scope"
+            && request.method == "GET"
+            && !self.attested_loopback(&caller, request, remote)
+        {
             // No dead shell whose data fetch 403s: name the
             // topology rule on the page itself.
             freshcrab::api::audit_scope_request("freshcrab-ui", Some(&request.path), remote, 403);
@@ -1252,11 +1261,10 @@ impl UiServer {
                     .with_header("Set-Cookie", auth::clear_login_csrf_cookie(secure))
             }
             Err(e) => {
-                if e == "too many live sessions"
-                    && let Some(token) = login_csrf
-                {
-                    auth.consume_login_csrf(token, SystemTime::now());
-                }
+                // Not a successful sign-in (session limit or
+                // randomness failure): the login CSRF token
+                // stays live so the same form can retry, and
+                // only a minted session consumes it.
                 freshcrab::api::audit_log(format!(
                     "{}: {e}",
                     auth::auth_audit_line(remote, "login success, session refused")
@@ -2335,7 +2343,7 @@ fn handle_connection(stream: &mut TcpStream, server: &mut UiServer) {
                 ))),
             }
         }
-        Err(ParseError::Forbidden(message, target)) => {
+        Err(ParseError::Forbidden(_, message, target)) => {
             freshcrab::api::audit_scope_request(
                 "freshcrab-ui",
                 target.as_deref(),
@@ -2380,6 +2388,92 @@ pub fn query_pairs(query: &str) -> Vec<(String, String)> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn session_limit_refusal_keeps_login_csrf_for_retry() {
+        // A session-limit refusal is not a successful
+        // sign-in, so the login CSRF token stays live: the
+        // same form retries once a slot frees, and only the
+        // successful retry consumes it.
+        // Per-process generated credential, as in the
+        // integration tests: no hard-coded password value.
+        let password = format!(
+            "test-{}-{}-credential",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let hash = auth::hash_password(password.as_bytes()).unwrap();
+        let mut server = UiServer::new(DaemonUrl::parse("http://127.0.0.1:1").unwrap())
+            .with_auth(Some(UiAuth::new("operator", &hash).unwrap()), None);
+        let now = Instant::now();
+        let mut first = None;
+        for index in 1..=200u32 {
+            let peer: Option<SocketAddr> = Some(
+                format!("10.0.{}.{}:12345", index / 250, index % 250)
+                    .parse()
+                    .unwrap(),
+            );
+            match server.auth.as_mut().unwrap().create_session(peer, now) {
+                Ok((id, _)) => {
+                    first.get_or_insert(id);
+                }
+                Err(_) => break,
+            }
+        }
+        let token = server
+            .auth
+            .as_mut()
+            .unwrap()
+            .issue_login_csrf(SystemTime::now())
+            .unwrap();
+        let request = HttpRequest {
+            method: "POST".to_string(),
+            path: "/login".to_string(),
+            query: Vec::new(),
+            body: Vec::new(),
+            content_type: None,
+            update_check_v1: false,
+            worker_protocol: false,
+            authorization: None,
+            cookie: None,
+            csrf_token: None,
+            forwarded_proto: None,
+            loopback_trusted: false,
+            forwarded_present: false,
+            origin_null: false,
+        };
+        let remote: Option<SocketAddr> = Some("198.51.100.1:12345".parse().unwrap());
+        let refused = server.start_session(&request, remote, now, false, "/", Some(&token));
+        assert_eq!(refused.status, 503);
+        assert!(
+            server
+                .auth
+                .as_mut()
+                .unwrap()
+                .verify_login_csrf(&token, SystemTime::now()),
+            "session-limit refusal must not consume the login CSRF token"
+        );
+        server
+            .auth
+            .as_mut()
+            .unwrap()
+            .invalidate_session(&first.unwrap());
+        let retry = server.start_session(&request, remote, now, false, "/", Some(&token));
+        assert_eq!(retry.status, 303);
+        assert!(
+            !server
+                .auth
+                .as_mut()
+                .unwrap()
+                .verify_login_csrf(&token, SystemTime::now()),
+            "successful sign-in consumes the login CSRF token"
+        );
+    }
+
     #[test]
     fn audit_lines_name_the_peer_or_defer_as_detail() {
         // Grep gate for the audit-slot rule, UI side: a

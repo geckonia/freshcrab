@@ -4,19 +4,10 @@ pub(super) fn render(out: &mut String, snapshot: &QueueSnapshot, loopback_caller
     let checks = &snapshot.update_checks;
     out.push_str("<section class=\"update-check\"><h2>Factory update check</h2>");
     if let Some(instance) = snapshot.check_instance.as_deref() {
-        // Loopback-only control: a signed-in remote caller
-        // gets it disabled and named through explicit
-        // template slots, never an enabled button whose
-        // submit 403s. Slots fill before the instance, so
-        // an instance spelling a slot cannot inject one.
-        let (disabled, hint) = if loopback_caller {
-            ("", "Loopback dashboard only.")
-        } else {
-            (
-                " disabled",
-                "Loopback dashboard only — disabled on this connection.",
-            )
-        };
+        // Loopback-only control, named through explicit
+        // template slots. Slots fill before the instance,
+        // so an instance spelling a slot cannot inject one.
+        let (disabled, hint) = loopback_control_state(loopback_caller);
         let form = include_str!("update_check.html")
             .replace("{{disabled}}", disabled)
             .replace("{{hint}}", hint)

@@ -129,17 +129,20 @@ fn legacy_proxy_cannot_authorize_worker_controls() {
 }
 
 #[test]
-fn loopback_only_parse_refusals_name_topology_or_credential_first() {
+fn loopback_only_parse_refusals_name_topology_first_and_preserve_bearer_hop() {
     // Combined failures at parse time, on every
     // loopback-only route and method: a duplicate protocol,
     // host or origin header, a foreign origin, or a
-    // non-local Host names the topology/credential refusal
-    // when the peer or the presented credential already
-    // refuses the request. Scope reads and wrong-method
-    // requests are included: fixing the method or the Host
-    // cannot cure a refusal the peer already causes. The
-    // loopback, credential-free request keeps the original
-    // 400-class refusal.
+    // non-local Host names the topology refusal when the
+    // credential-free peer already refuses the request.
+    // Scope reads and wrong-method requests are included:
+    // fixing the method or the Host cannot cure a refusal
+    // the peer already causes. The loopback request keeps
+    // the original 400-class refusal, with or without a
+    // bearer token: at this daemon boundary the bearer is
+    // the UI attestation the handler validates, so its
+    // deferred protocol or origin error stands instead of
+    // advice to remove Authorization.
     let loopback: Option<SocketAddr> = Some("127.0.0.1:1234".parse().unwrap());
     let remote: Option<SocketAddr> = Some("192.0.2.1:1234".parse().unwrap());
     for (method, route, host, offending) in [
@@ -220,11 +223,7 @@ fn loopback_only_parse_refusals_name_topology_or_credential_first() {
         for (peer, authorization, named) in [
             (remote, "", "host-loopback published container port"),
             (None, "", "host-loopback published container port"),
-            (
-                loopback,
-                "Authorization: Bearer x\r\n",
-                "does not accept a browser credential",
-            ),
+            (loopback, "Authorization: Bearer x\r\n", ""),
             (loopback, "", ""),
         ] {
             let wire = format!(
@@ -240,17 +239,17 @@ fn loopback_only_parse_refusals_name_topology_or_credential_first() {
                     matches!(result, Err(ParseError::Malformed(_)))
                         || matches!(
                             &result,
-                            Err(ParseError::Forbidden(message, _))
+                            Err(ParseError::Forbidden(_, message, _))
                                 if route == update_check::PATH
                                     && message.contains("cross-origin update check")
                         ),
-                    "{method} {route} {offending:?} loopback alone stays malformed: {result:?}"
+                    "{method} {route} {offending:?} loopback keeps the underlying refusal: {result:?}"
                 );
             } else {
                 assert!(
                     matches!(
                         &result,
-                        Err(ParseError::Forbidden(message, _)) if message.contains(named)
+                        Err(ParseError::Forbidden(_, message, _)) if message.contains(named)
                     ),
                     "{method} {route} {offending:?} from {peer:?} must name {named:?}: {result:?}"
                 );

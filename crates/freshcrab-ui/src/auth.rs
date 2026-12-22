@@ -369,7 +369,11 @@ fn default_gateways_v4(routes: &str) -> Vec<(std::net::Ipv4Addr, String, u32)> {
         if let Ok(raw) = u32::from_str_radix(fields[2], 16)
             && raw != 0
         {
-            let gateway = std::net::Ipv4Addr::from(raw.to_le_bytes());
+            // The route file prints the gateway as a
+            // native-endian integer holding the
+            // network-order bytes; to_ne_bytes recovers
+            // them on either host endianness.
+            let gateway = std::net::Ipv4Addr::from(raw.to_ne_bytes());
             let metric = fields[6].parse().unwrap_or(u32::MAX);
             match gateways
                 .iter_mut()
@@ -400,6 +404,7 @@ fn default_gateways_v6(routes: &str) -> Vec<(std::net::Ipv6Addr, String, u32)> {
         let fields: Vec<&str> = line.split_whitespace().collect();
         if fields.len() < 10
             || fields[4].len() != 32
+            || !fields[4].is_ascii()
             || !fields[0].trim_start_matches('0').is_empty()
             || fields[1] != "00"
         {
@@ -846,6 +851,27 @@ impl RateLimiter {
 
 /// Live auth state: the configured credential, sessions,
 /// the login CSRF signing key, and the rate limiter.
+/// Why minting a session refused. The caller branches on
+/// the kind, never on message text: a session-limit
+/// refusal is not a successful sign-in, so the login CSRF
+/// token stays live for a same-form retry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CreateSessionError {
+    TooManySessions,
+    Random(String),
+}
+
+impl std::fmt::Display for CreateSessionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooManySessions => f.write_str("too many live sessions"),
+            Self::Random(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for CreateSessionError {}
+
 pub struct AuthState {
     config: UiAuth,
     sessions: HashMap<String, Session>,
@@ -935,7 +961,7 @@ impl AuthState {
         &mut self,
         peer: Option<SocketAddr>,
         now: Instant,
-    ) -> Result<(String, String), String> {
+    ) -> Result<(String, String), CreateSessionError> {
         self.sessions.retain(|_, session| session.expires > now);
         let peer_ip = canonical_peer_ip(peer);
         while self
@@ -959,10 +985,10 @@ impl AuthState {
             }
         }
         if self.sessions.len() >= MAX_SESSIONS {
-            return Err("too many live sessions".to_string());
+            return Err(CreateSessionError::TooManySessions);
         }
-        let id = random_token()?;
-        let csrf_token = random_token()?;
+        let id = random_token().map_err(CreateSessionError::Random)?;
+        let csrf_token = random_token().map_err(CreateSessionError::Random)?;
         let seq = self.next_session_seq;
         self.next_session_seq = self.next_session_seq.wrapping_add(1);
         self.sessions.insert(
@@ -1498,13 +1524,18 @@ mod tests {
     #[test]
     fn default_gateways_parse_only_default_routes() {
         // /proc/net/route: header, a default route via
-        // 172.17.0.1 (010011AC little-endian), a subnet route
-        // that must not attest, and a default route with no
-        // gateway (direct) that names no peer.
-        let routes = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\n\
-            eth0\t00000000\t010011AC\t0003\t0\t0\t0\t00000000\n\
+        // 172.17.0.1 (the native-endian integer holding the
+        // network-order bytes), a subnet route that must not
+        // attest, and a default route with no gateway
+        // (direct) that names no peer.
+        let gateway = format!("{:08X}", u32::from_ne_bytes([172, 17, 0, 1]));
+        let routes = format!(
+            "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\n\
+            eth0\t00000000\t{gateway}\t0003\t0\t0\t0\t00000000\n\
             eth1\t000011AC\t010022AC\t0003\t0\t0\t0\t0000FFFF\n\
-            eth2\t00000000\t00000000\t0001\t0\t0\t0\t00000000\n";
+            eth2\t00000000\t00000000\t0001\t0\t0\t0\t00000000\n"
+        );
+        let routes = routes.as_str();
         assert_eq!(
             default_gateways_v4(routes),
             [(
@@ -1527,16 +1558,31 @@ mod tests {
         );
         assert!(default_gateways_v6("garbage\n").is_empty());
         assert!(default_gateways_v4("garbage\n").is_empty());
+        // A 32-byte gateway field whose multibyte character
+        // crosses a two-byte boundary is malformed input to
+        // skip, never a slice panic: the length check counts
+        // bytes, the pair slices need char boundaries.
+        let malformed = format!(
+            "00000000000000000000000000000000 00 \
+             00000000000000000000000000000000 00 {}f \
+             00000400 00000000 00000000 00000003 eth0\n",
+            "f".repeat(29) + "\u{e9}"
+        );
+        assert_eq!(malformed.split_whitespace().nth(4).unwrap().len(), 32);
+        assert!(default_gateways_v6(&malformed).is_empty());
         // The same gateway on two interfaces is two routes:
         // each interface's own address attests, so dedup is
         // by (gateway, interface), keeping the lowest metric
         // per pair. Canonical for fe80::1 on both compose
         // networks.
-        let routes = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\n\
-            eth0\t00000000\t010011AC\t0003\t0\t0\t100\t00000000\n\
-            eth1\t00000000\t010011AC\t0003\t0\t0\t0\t00000000\n\
-            eth1\t00000000\t010011AC\t0003\t0\t0\t50\t00000000\n\
-            eth0\t00000000\t010011AC\t0003\t0\t0\t200\t00000000\n";
+        let routes = format!(
+            "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\n\
+            eth0\t00000000\t{gateway}\t0003\t0\t0\t100\t00000000\n\
+            eth1\t00000000\t{gateway}\t0003\t0\t0\t0\t00000000\n\
+            eth1\t00000000\t{gateway}\t0003\t0\t0\t50\t00000000\n\
+            eth0\t00000000\t{gateway}\t0003\t0\t0\t200\t00000000\n"
+        );
+        let routes = routes.as_str();
         assert_eq!(
             default_gateways_v4(routes),
             [

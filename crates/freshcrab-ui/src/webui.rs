@@ -42,6 +42,22 @@ use freshcrab_api::{
     StateDto, ToolMetricsDto, WorkerLogPageDto,
 };
 
+/// The disabled attribute and hint for a loopback-only
+/// control (update check, worker run controls): a
+/// signed-in remote caller gets it disabled and named,
+/// never an enabled button whose submit 403s. One pair,
+/// so the controls keep the same wording and state.
+fn loopback_control_state(loopback_caller: bool) -> (&'static str, &'static str) {
+    if loopback_caller {
+        ("", "Loopback dashboard only.")
+    } else {
+        (
+            " disabled",
+            "Loopback dashboard only — disabled on this connection.",
+        )
+    }
+}
+
 /// The config rendering reads, rebuilt from the daemon's
 /// config view: defaults everywhere the view does not name a
 /// value, because the UI holds no config file.

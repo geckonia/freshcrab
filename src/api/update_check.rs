@@ -342,7 +342,7 @@ mod tests {
         let live = "dry_run: false\nreport_only: false\n";
         std::fs::write(&config, live).unwrap();
         let resolved = std::cell::Cell::new(INSTANCE);
-        let send_with = |body: &str, peer: &str, headers: &str| {
+        let send_with_token = |body: &str, peer: &str, headers: &str, token: Option<&str>| {
             let wire = format!(
                 "POST {PATH} HTTP/1.1\r\nHost: localhost:8081\r\nConnection: close\r\nContent-Length: {}\r\nContent-Type: application/json\r\n{headers}\r\n{body}",
                 body.len()
@@ -353,7 +353,7 @@ mod tests {
                 Some(peer.parse().unwrap()),
             ) {
                 Ok(request) => request,
-                Err(ParseError::Forbidden(message, _)) => {
+                Err(ParseError::Forbidden(_, message, _)) => {
                     return Response::forbidden_message(true, message);
                 }
                 Err(e) => panic!("unexpected parse error: {e:?}"),
@@ -365,10 +365,12 @@ mod tests {
                 config.to_str().unwrap(),
                 None,
                 Some(peer.parse().unwrap()),
-                None,
+                token,
                 || Some(resolved.get().into()),
             )
         };
+        let send_with =
+            |body: &str, peer: &str, headers: &str| send_with_token(body, peer, headers, None);
         let local = "127.0.0.1:1234";
         let named = [
             "protocol header",
@@ -434,12 +436,16 @@ mod tests {
             "credentialed 403 must name the credential, got {}",
             credentialed_remote.body
         );
-        // Combined failures: topology/credential refusal
-        // outranks the protocol and cross-origin advice,
-        // which cannot fix a refusal the peer or the
-        // presented credential already causes. Header order
-        // must not matter: the credential may arrive after
-        // the offending protocol or origin header.
+        // Combined failures: a credential-free remote peer
+        // hears the topology refusal first, which protocol
+        // advice cannot fix. A request carrying a bearer
+        // token is the UI proxy hop at this daemon boundary
+        // (the daemon accepts that bearer; the handler
+        // validates it), so its deferred protocol or
+        // cross-origin refusal stands instead of advice to
+        // remove Authorization. Header order must not
+        // matter: the credential may arrive after the
+        // offending protocol or origin header.
         for (headers, peer, named) in [
             (
                 "Freshcrab-Update-Check: v2\r\n",
@@ -459,27 +465,32 @@ mod tests {
             (
                 "Freshcrab-Update-Check: v2\r\nAuthorization: Bearer x\r\n",
                 local,
-                "does not accept a browser credential",
+                "protocol header",
             ),
             (
                 "Authorization: Bearer x\r\nFreshcrab-Update-Check: v2\r\n",
                 local,
-                "does not accept a browser credential",
+                "protocol header",
             ),
             (
                 "Freshcrab-Update-Check: v1\r\nfreshcrab-update-check: v1\r\nAuthorization: Bearer x\r\n",
                 local,
-                "does not accept a browser credential",
+                "protocol header",
             ),
             (
                 "Freshcrab-Update-Check: v1\r\nOrigin: https://other.example\r\nAuthorization: Bearer x\r\n",
                 local,
-                "does not accept a browser credential",
+                "cross-origin",
             ),
             (
                 "Freshcrab-Update-Check: v1\r\nOrigin: http://localhost:8081\r\nOrigin: http://localhost:8081\r\nAuthorization: Bearer x\r\n",
                 local,
-                "does not accept a browser credential",
+                "cross-origin",
+            ),
+            (
+                "Freshcrab-Update-Check: v1\r\nOrigin: https://other.example\r\nAuthorization: Bearer x\r\n",
+                "192.0.2.1:1234",
+                "cross-origin",
             ),
         ] {
             let response = send_with(BODY, peer, headers);
@@ -487,6 +498,25 @@ mod tests {
             assert!(
                 response.body.contains(named),
                 "{headers:?} from {peer} must name {named:?}, got {}",
+                response.body
+            );
+        }
+        // Missing protocol header on the configured-token
+        // bearer hop, from a loopback peer and from the
+        // bridge peer a published container port presents
+        // as: the protocol refusal names the upgrade
+        // either way, never advice to remove Authorization.
+        for peer in [local, "192.0.2.1:1234"] {
+            let response = send_with_token(
+                BODY,
+                peer,
+                "Authorization: Bearer 0123456789abcdef0123456789abcdef\r\n",
+                Some("0123456789abcdef0123456789abcdef"),
+            );
+            assert_eq!(response.status, 403, "{peer}");
+            assert!(
+                response.body.contains("protocol header"),
+                "{peer} 403 must name the protocol header, got {}",
                 response.body
             );
         }
