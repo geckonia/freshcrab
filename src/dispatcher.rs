@@ -498,6 +498,7 @@ pub(crate) fn record_dispatch_outcome(
             decision: outcome.outcome.clone(),
             landed_id: outcome.sr_id.clone(),
             at: now_iso(),
+            instance: outcome.instance.clone(),
         },
         dry_run,
     );
@@ -1895,15 +1896,82 @@ impl<'a> Dispatcher<'a> {
                     // the filing must not reach it — the worker
                     // rebuilds it next cycle if the gate passes then.
                     // Landed is terminal, not a wait: devel is at
-                    // the upstream version, so the candidate is
-                    // pruned from the pending set instead of
-                    // re-gating every cycle. An in-flight duplicate
-                    // (STOP) is not pruned: it may be declined, and
-                    // then this candidate is the one that files.
-                    let outcome = if kind == GateKind::LandedStop
-                        && (queue.retire_landed_for(&entry.package, &entry.instance, self.dry_run)
-                            || !self.dry_run.live())
-                    {
+                    // or past the upstream version, so the
+                    // candidate is pruned from the pending set
+                    // instead of re-gating every cycle. An
+                    // in-flight duplicate (STOP) is not pruned:
+                    // it may be declined, and then this candidate
+                    // is the one that files. A retire that refuses
+                    // — an unreconciled action intent or a live
+                    // lock — never falls through to the gated
+                    // skip below: that skip clears the pending
+                    // filing, the very evidence reconciliation
+                    // needs. The intent escalates with its text
+                    // in the reason (the escalation consumes it);
+                    // the live lock re-gates next cycle with the
+                    // filing intact.
+                    if kind == GateKind::LandedStop && self.dry_run.live() {
+                        if queue.retire_landed_for(&entry.package, &entry.instance, self.dry_run) {
+                            self.skip_entry(
+                                queue,
+                                &mut report,
+                                entry,
+                                Skip {
+                                    forge: ForgeKind::Obs.as_str(),
+                                    instance: &entry.instance,
+                                    outcome: "landed",
+                                    reason,
+                                    persist: true,
+                                },
+                            )?;
+                            continue;
+                        }
+                        let current = queue.find_for(&entry.package, &entry.instance).cloned();
+                        if let Some(intent) = current.as_ref().and_then(|e| e.action_intent.clone())
+                        {
+                            let reason = format!("{reason}; unreconciled action intent: {intent}");
+                            queue.escalate_for(
+                                &entry.package,
+                                &entry.instance,
+                                &reason,
+                                self.dry_run,
+                            )?;
+                            report.escalated += 1;
+                            report.outcomes.push(DispatchEntryOutcome {
+                                package: entry.package.clone(),
+                                forge: ForgeKind::Obs.as_str().to_string(),
+                                instance: entry.instance.clone(),
+                                outcome: "escalated".to_string(),
+                                reason,
+                                sr_id: None,
+                                forward: false,
+                            });
+                            self.record_outcome(
+                                queue,
+                                report.outcomes.last().expect("outcome just pushed"),
+                            )?;
+                            continue;
+                        }
+                        if current.as_ref().is_some_and(|e| e.lock.is_some()) {
+                            let reason = format!("{reason}; entry held by a live lock");
+                            report.count_skipped(ForgeKind::Obs.as_str(), &entry.instance);
+                            report.outcomes.push(DispatchEntryOutcome {
+                                package: entry.package.clone(),
+                                forge: ForgeKind::Obs.as_str().to_string(),
+                                instance: entry.instance.clone(),
+                                outcome: "gated".to_string(),
+                                reason,
+                                sr_id: None,
+                                forward: false,
+                            });
+                            self.record_outcome(
+                                queue,
+                                report.outcomes.last().expect("outcome just pushed"),
+                            )?;
+                            continue;
+                        }
+                    }
+                    let outcome = if kind == GateKind::LandedStop && !self.dry_run.live() {
                         "landed"
                     } else {
                         "gated"

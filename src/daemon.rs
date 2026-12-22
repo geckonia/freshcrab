@@ -11058,6 +11058,7 @@ mod tests {
                 decision: "filed".to_string(),
                 landed_id: Some("1400001".to_string()),
                 at: now_iso(),
+                instance: String::new(),
             },
             &live(),
         );
@@ -11087,6 +11088,7 @@ mod tests {
                 decision: "filed".to_string(),
                 landed_id: Some("1400001".to_string()),
                 at: now_iso(),
+                instance: String::new(),
             },
             &live(),
         );
@@ -11115,6 +11117,7 @@ mod tests {
                 decision: "filed".to_string(),
                 landed_id: Some("1400001".to_string()),
                 at: now_iso(),
+                instance: String::new(),
             },
             &live(),
         );
