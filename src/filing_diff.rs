@@ -701,6 +701,7 @@ mod tests {
             link_error: None,
             link_present: false,
             link_lsrcmd5: None,
+            link_xsrcmd5: None,
             serviceinfo: None,
             entries: vec![entry(name)],
         };
