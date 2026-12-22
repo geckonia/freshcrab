@@ -326,6 +326,78 @@ mod tests {
     use geectl::error::{ErrorKind as GeectlErrorKind, GeectlError};
 
     #[test]
+    fn auth_rejected_error_spells_the_marker() {
+        assert_eq!(
+            auth_rejected_error("bad token"),
+            "authentication rejected: bad token"
+        );
+        assert_eq!(
+            auth_rejection_reason(&auth_rejected_error("bad token")).as_deref(),
+            Some("authentication rejected: bad token")
+        );
+    }
+
+    #[test]
+    fn auth_rejection_reason_classifies_markers_only() {
+        for message in [
+            "authentication rejected: x",
+            "dispatch gate auth error: x",
+            "authentication failed",
+            "http status: 401",
+            "auth rejected",
+            "token rejected",
+            "rejected the credentials",
+            "Permission denied (publickey).",
+            "bugzilla rejected the API key",
+        ] {
+            assert_eq!(
+                auth_rejection_reason(message).as_deref(),
+                Some(message),
+                "{message}"
+            );
+        }
+        assert_eq!(auth_rejection_reason("connection timed out"), None);
+        assert_eq!(auth_rejection_reason(""), None);
+    }
+
+    #[test]
+    fn noted_auth_rejection_drains_once_and_guards() {
+        let _ = take_auth_rejection();
+        assert!(!auth_rejection_noted());
+        assert!(auth_guard().is_ok());
+        note_auth_rejection("first".to_string());
+        // The first noted reason wins; later notes do not replace it.
+        note_auth_rejection("second".to_string());
+        assert!(auth_rejection_noted());
+        let guard = auth_guard().unwrap_err();
+        assert_eq!(guard.kind(), GeectlErrorKind::AuthFailed);
+        assert!(guard.to_string().contains(AUTH_REJECTED_MARKER));
+        assert_eq!(take_auth_rejection().as_deref(), Some("first"));
+        assert!(!auth_rejection_noted());
+        assert_eq!(take_auth_rejection(), None);
+        assert!(auth_guard().is_ok());
+    }
+
+    #[test]
+    fn note_possible_and_geectl_auth_rejections() {
+        let _ = take_auth_rejection();
+        note_possible_auth_rejection("connection timed out");
+        assert!(!auth_rejection_noted());
+        note_possible_auth_rejection("http status: 401 from api");
+        assert_eq!(
+            take_auth_rejection().as_deref(),
+            Some("http status: 401 from api")
+        );
+        let other = GeectlError::new(GeectlErrorKind::NotFound, "missing");
+        note_geectl_auth_rejection(&other);
+        assert!(!auth_rejection_noted());
+        let auth = GeectlError::new(GeectlErrorKind::AuthFailed, "bad key");
+        note_geectl_auth_rejection(&auth);
+        assert!(auth_rejection_noted());
+        assert!(take_auth_rejection().is_some_and(|reason| reason.contains("bad key")));
+    }
+
+    #[test]
     fn queue_error_converts_to_review_queue_error() {
         let review: ReviewQueueError = ReviewQueueError::from(QueueError("no store".to_string()));
         assert_eq!(review.0, "no store");

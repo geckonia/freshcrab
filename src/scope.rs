@@ -1099,6 +1099,33 @@ mod tests {
                 .as_deref(),
             Some("standard")
         );
+        // Previous with no specified repository: a non-`standard`
+        // name keys by its exact name, never as the project's
+        // specified spelling; `standard` with no project keys as
+        // itself, never as an empty specified spelling.
+        assert_eq!(
+            maintenance_repository_key(Previous, "openSUSE:Leap:16.0", "16.0", None).as_deref(),
+            Some("16.0")
+        );
+        assert_eq!(
+            maintenance_repository_key(Previous, "", "standard", None).as_deref(),
+            Some("standard")
+        );
+    }
+
+    #[test]
+    fn filing_kind_validation_context() {
+        assert_eq!(
+            ValidationContext::for_filing_kind("submit"),
+            ValidationContext::Devel
+        );
+        for kind in ["maintenance", "maintenance_incident", "", "unknown"] {
+            assert_eq!(
+                ValidationContext::for_filing_kind(kind),
+                ValidationContext::Maintenance,
+                "{kind}"
+            );
+        }
     }
 
     #[test]

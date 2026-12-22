@@ -343,6 +343,16 @@ mod tests {
             validate_https_base("https://example.atlassian.net\\"),
             Err(HttpsBaseError::NotBareHost)
         );
+        // An underscore host parses, so only the raw-spelling
+        // check rejects it.
+        assert_eq!(
+            validate_https_base("https://example_atlassian.net"),
+            Err(HttpsBaseError::NotBareHost)
+        );
+        assert_eq!(
+            validate_https_base("https://example.atlassian.net#frag"),
+            Err(HttpsBaseError::NotBareHost)
+        );
     }
 
     #[test]

@@ -508,6 +508,31 @@ mod tests {
         );
     }
 
+    #[test]
+    fn maintainer_scope_lookup_auth_failure_carries_marker() {
+        for (status, marker) in [(401, true), (500, false)] {
+            let http = crate::http::FakeHttpClient::new()
+                .with(
+                    "https://api.opensuse.org/group",
+                    "<directory></directory>",
+                )
+                .with_status(
+                    "https://api.opensuse.org/search/package?match=person%2F%40userid%3D%27bob%27&limit=1000&offset=0",
+                    status,
+                    "nope",
+                );
+            let obs = crate::test_support::test_obs_client_as(&http, "bob");
+            let factory = crate::factory::FactoryClient::new(&obs);
+            let err = resolve_maintainer_scope(&factory, &obs, None, None, "bob").unwrap_err();
+            assert_eq!(
+                err.contains(crate::error::AUTH_REJECTED_MARKER),
+                marker,
+                "status {status}: {err}"
+            );
+            assert!(!err.contains("bob"), "login leaked: {err}");
+        }
+    }
+
     /// A failed Gitea client build is not a missing token: the
     /// durable leg-level failure carries the build error the
     /// caller threaded in, not the no-token wording.
