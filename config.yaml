@@ -16,8 +16,14 @@ targets:
   - factory
 
 # Packages to monitor. Empty = only the packages the acting user maintains
-# (unless watch_all_packages is true).
+# (unless watch_all_packages is true). Listing packages watches exactly
+# those; --packages on the command line overrides this list for one run.
 packages:
+
+# Watch all of Factory (except exclusions) instead of only the acting
+# user's maintained packages. Only matters while `packages` is empty;
+# a full sweep takes a while, so start with it off.
+watch_all_packages: false
 
 # Packages that are never auto-updated (hand-maintained or special).
 exclusions:
@@ -60,12 +66,22 @@ review_canary_size: 3
 kill_switch: false
 
 # Report-only mode: queue and report what would be updated; file nothing.
+# Keep this on (with dry_run) for a first run; turning it off is one of
+# the gates to live filing, alongside dry_run: false, a finite observer
+# budget below, and an agent: section (see docs/runbook.md).
 report_only: true
 
-# Dry-run mode: when true, nothing is written or filed anywhere — the
-# watcher, queue, dispatcher and worker only print what they WOULD do.
-# Default true in this phase. Overridable by --dry-run / --live on the
-# command line and by the FRESHCRAB_DRY_RUN env var.
+# Testing mode: do the real work (branch, bump, build, validate) and
+# hold every filing for human review instead of filing it. The step
+# between dry-run and live filing; --testing / --no-testing override.
+testing: false
+
+# Dry-run mode: when true, nothing is filed and no queue state is
+# written — the watcher, queue, dispatcher and worker only print what
+# they WOULD do. The one write that still happens is the Repology
+# collector's daily counter and dump cache beside the queue file,
+# updated by the polls themselves. Overridable by --dry-run / --live
+# on the command line and by the FRESHCRAB_DRY_RUN env var.
 dry_run: true
 
 # The OBS home project the worker branches into (e.g.

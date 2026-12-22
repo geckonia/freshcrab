@@ -17,24 +17,198 @@ already in flight.
 
 ## Status
 
-Scaffolding: the watcher and the queue are implemented and tested, and
-the dispatcher and the worker are implemented too: with `report_only:
-false` the dispatcher picks pending entries (security first, within
-the concurrency limit and the daily SR cap), the worker re-checks the
-deduplication rules, builds the update plan (one `.changes` entry, the
-SR description) and the exact SR payload, and files the submit request
-to the devel project. Dry-run is the default: the plan and the exact
-SR payload are logged and nothing is filed. The live update executor is the remaining work — the agent/CI step
-that performs the branch, bump, spec-cleaner, OBS build, rpmcrab and
-audit steps. Live mode refuses to file (the entries escalate
-instead), so an SR is filed only on a plan that was executed.
-`worker/` holds the agent brief for that step.
+The live executor exists and files real submit requests. With
+`report_only: false`, dry-run off, a finite observer budget, and an
+`agent:` section configured, the dispatcher picks pending entries
+(security first, within the concurrency limit and the daily SR cap)
+and hands each to the configured agent backend — `opencode` (a
+worker container the daemon spawns), `muse` or `external` (a
+handover file a watcher claims), or `auto` (primary with fallback).
+The agent branches the package from its devel project, bumps the
+version, cleans the spec, builds in OBS, validates, and the daemon
+files the submit request to the devel project when no newer version
+is already in flight and no duplicate is open. Anything the agent
+cannot settle escalates to a human instead of filing (see
+`freshcrab decide` below).
+
+The defaults file nothing: the shipped `config.yaml` is
+`report_only: true` and `dry_run: true`; the daemon refuses to
+start live without a finite observer budget, and without an
+`agent:` section live entries escalate instead of filing. Start
+there.
 
 Leap and CVE validation are the remaining work — see
-`docs/leap-and-cve.md`. The scaffold exists (distribution targets with
-Leap gated off, the CVE validation rule,
-security-first queue ordering); the Leap watcher logic, the CVE
-data-source integration, and Leap SR filing are still open.
+`docs/leap-and-cve.md`. The scaffold exists (distribution targets
+with Leap gated off, the CVE validation rule, security-first queue
+ordering); the Leap watcher logic, the CVE data-source integration,
+and Leap SR filing are still open. Do not add a Leap target.
+
+## Ten minutes to a first report
+
+1. **Get the image.** Every release publishes
+   `ghcr.io/geckonia/freshcrab` tagged with the release version
+   (no `:main`, no `:latest`). Substitute `X.Y.Z` with the
+   [latest release](https://github.com/geckonia/freshcrab/releases):
+
+   ```sh
+   podman pull ghcr.io/geckonia/freshcrab:vX.Y.Z
+   podman run --rm ghcr.io/geckonia/freshcrab:vX.Y.Z --version
+   podman run --rm ghcr.io/geckonia/freshcrab:vX.Y.Z --help
+   ```
+
+   From a checkout instead: `cargo build --release --locked -p
+   freshcrab`, then `target/release/freshcrab --help`. The man
+   pages are checked in under `man/` (`man ./man/freshcrab.1`,
+   `man ./man/freshcrab-status.1`, `man ./man/freshcrab-decide.1`)
+   and shell completions under `completions/` (bash and fish, for
+   both `freshcrab` and `freshcrab-ui`); both are generated from
+   the same CLI definition as `--help`, so they cannot drift from
+   it.
+
+2. **Copy the config and keep the safe defaults.**
+
+   ```sh
+   cp config.yaml my-config.yaml
+   mkdir -p state
+   ```
+
+   Leave `report_only: true` and `dry_run: true` for the first
+   run: the watcher polls, prints what it would queue, and files
+   and writes no queue state. An empty `packages:` list watches
+   only the packages the acting OBS login maintains (directly or
+   through a group), minus `exclusions` — it does **not** watch
+   all of Factory. List packages under `packages:` to watch
+   exactly those, or set `watch_all_packages: true` to watch all
+   of Factory minus the exclusions (a full sweep; expect it to
+   take a while). `--packages foo` on the command line overrides
+   the list for one run and is the fastest first check.
+
+3. **Give it OBS credentials — SSH Signature first.** Every run,
+   report-only included, needs them: there is no anonymous OBS
+   client, the Factory and devel-project reads are authenticated,
+   and without credentials the run fails at startup before any
+   package is processed. The preferred form is a username plus an
+   SSH key whose public half is registered on the OBS profile
+   (HTTP Signature); it wins over a Bearer API key
+   (`GEECTL_OBS_APIKEY`), which wins over a username/password
+   Basic pair. A password beside an SSH key in the same scope is
+   refused — unset the password entirely.
+
+   ```sh
+   export GEECTL_OBS_USERNAME=<username>
+   export GEECTL_OBS_SSH_KEY=/path/to/obs-key   # private key file, mode 0600
+   ```
+
+4. **Run one package, report-only and dry-run.**
+
+   ```sh
+   podman run --rm \
+     -e GEECTL_OBS_USERNAME \
+     -v "$PWD/my-config.yaml:/app/config.yaml:ro,z" \
+     -v "$PWD/state:/app/state:z" \
+     -v "$GEECTL_OBS_SSH_KEY:/run/secrets/obs-key:ro,z" \
+     -e GEECTL_OBS_SSH_KEY=/run/secrets/obs-key \
+     ghcr.io/geckonia/freshcrab:vX.Y.Z \
+     --config /app/config.yaml --queue /app/state/queue.json \
+     --packages foo
+   ```
+
+   Stdout is machine-readable JSON (the feed envelope: candidates
+   plus coverage); the would-do plan goes to stderr. Nothing is
+   filed and the queue file is not written. One honest exception
+   to "dry-run writes nothing": the Repology collector keeps its
+   daily request counter and its dump cache beside the queue file
+   (`state/` here), and dry-run polls still update them — that
+   cache is what keeps a sweep inside Repology's rate limits
+   across restarts. Point `--queue` at a scratch directory if you
+   want even that kept apart.
+
+5. **Look at status, then decide anything escalated.**
+
+   ```sh
+   podman run --rm \
+     -e GEECTL_OBS_USERNAME \
+     -v "$PWD/my-config.yaml:/app/config.yaml:ro,z" \
+     -v "$PWD/state:/app/state:z" \
+     -v "$GEECTL_OBS_SSH_KEY:/run/secrets/obs-key:ro,z" \
+     -e GEECTL_OBS_SSH_KEY=/run/secrets/obs-key \
+     ghcr.io/geckonia/freshcrab:vX.Y.Z \
+     --config /app/config.yaml --queue /app/state/queue.json status
+   ```
+
+   Add `--json` after `status` for the store-read JSON form. (A
+   locally built binary takes the same flags:
+   `target/release/freshcrab --config my-config.yaml --queue
+   state/queue.json status`.)
+
+   `status` prints store-read sections first (held filings,
+   escalated entries, in-progress locks, parked records, review
+   caps, budget), then the acting login's own OBS submit requests
+   and Gitea pull requests, declines first. It is a live view
+   inside a seconds-scale budget: a search leg that fails or runs
+   past its deadline warns loudly and the rest still renders, so
+   a partial view is labelled partial — never read a warned
+   section as "nothing there". `--json` is store-read only, with
+   no live forge scan.
+
+   An escalated entry waits for a human decision, recorded with
+   the fingerprint `status` shows:
+
+   ```sh
+   podman run --rm \
+     -e GEECTL_OBS_USERNAME \
+     -v "$PWD/my-config.yaml:/app/config.yaml:ro,z" \
+     -v "$PWD/state:/app/state:z" \
+     -v "$GEECTL_OBS_SSH_KEY:/run/secrets/obs-key:ro,z" \
+     -e GEECTL_OBS_SSH_KEY=/run/secrets/obs-key \
+     ghcr.io/geckonia/freshcrab:vX.Y.Z \
+     --config /app/config.yaml --queue /app/state/queue.json decide \
+     --fingerprint '<fingerprint>' --decision approve \
+     --decided-by <you> <package>
+   ```
+
+   The entry returns to pending with the decision attached and
+   the next dispatch resumes from the unknown step.
+
+6. **Only then go live, in steps.** Both steps need
+   `report_only: false` and an `agent:` section first — with
+   `report_only: true` the dispatcher never runs, testing
+   included. Then `--live --testing` does the real work (branch,
+   bump, build, validate) and holds every filing for human
+   review, and `--live` on its own files. Going live also needs
+   a finite observer budget
+   (`observer:` `token_cap` and/or `money_cap_micros`; unlimited
+   is valid only for report-only and dry-run — the daemon refuses
+   to start live without one) and an `agent:` section naming the
+   backend (without one, live entries escalate instead of
+   filing). The full sequence, credential set, and mounts are in
+   `docs/runbook.md`.
+
+### Config shape and state paths
+
+`config.yaml` is YAML, but only a documented subset: top-level
+`key: value` scalars (string, integer, boolean — `true`/`false`
+only, no YAML 1.1 spellings), top-level `key:` followed by
+`  - item` string lists, and the `observer:`, `planner:`,
+`agent:`, `forges:`, and `package_overrides:` sections. Flow
+syntax (`[a, b]`, `{a: b}`), anchors, tags, block scalars, and
+quoted keys are rejected at load rather than silently misread;
+unknown keys are rejected too. The shipped `config.yaml` is
+commented key by key and is the reference for the common keys
+(`packages`, `watch_all_packages`, `exclusions`, `concurrency`,
+`daily_sr_cap`, `kill_switch`, `report_only`, `dry_run`,
+`testing`, `home_project`, the review stages and caps, and the
+commented `observer:` budget example); `docs/runbook.md` covers
+the rest.
+
+State lives beside the queue file (`--queue`, default
+`queue.json` in the working directory): the queue store itself,
+`budget.json` (the observer spend ledger, unless
+`observer: budget_file` overrides it), and the Repology counter
+and dump cache. Back up that directory as one unit, and give
+each deployment its own — two daemons sharing one queue file is
+not a supported shape. The daemon and dashboard deployment
+shapes (compose, Quadlet) are under "Deployment" below.
 
 ## Collectors (priority order)
 
@@ -79,11 +253,13 @@ passes only their names, never their values:
 
 ```sh
 export GEECTL_OBS_USERNAME=<username>
-export GEECTL_OBS_PASSWORD=<password>
+export GEECTL_OBS_SSH_KEY=/path/to/obs-key   # preferred: SSH Signature
 export GITHUB_TOKEN=<token>
 mkdir -p state
 podman run --rm \
-  -e GEECTL_OBS_USERNAME -e GEECTL_OBS_PASSWORD -e GITHUB_TOKEN \
+  -e GEECTL_OBS_USERNAME -e GITHUB_TOKEN \
+  -v "$GEECTL_OBS_SSH_KEY:/run/secrets/obs-key:ro,z" \
+  -e GEECTL_OBS_SSH_KEY=/run/secrets/obs-key \
   -v "$PWD/config.yaml:/app/config.yaml:ro,z" \
   -v "$PWD/review_ruleset.json:/app/review_ruleset.json:ro,z" \
   -v "$PWD/state:/app/state:z" \
@@ -126,9 +302,10 @@ That prints the queue: packages behind on Factory, and what would be
 queued for each. Nothing is filed.
 
 To run it against your own package set, copy `config.yaml`, edit the
-`packages` section (list the packages you care about, or leave it empty
-to watch all of Factory except the exclusions), and mount your copy
-instead:
+`packages` section (list the packages you care about; leave it empty
+to watch only the packages the acting login maintains, or set
+`watch_all_packages: true` to watch all of Factory except the
+exclusions), and mount your copy instead:
 
 ```sh
 podman run --rm -v "$PWD/my-config.yaml:/app/config.yaml:ro" freshcrab
@@ -140,8 +317,8 @@ variables or a mounted file (see `docs/runbook.md`). Every run, report-only
 included, needs OBS credentials: since geectl 0.4.0 no anonymous OBS client
 is built, so the Factory and devel-project reads are authenticated reads. The
 open-submit-request dedup check uses the OBS search API, which has no
-public equivalent — without OBS credentials the check fails and the
-package is skipped (fail-closed) instead of being queued on an
+public equivalent — without OBS credentials the run fails at startup
+before any package is processed, so nothing is ever queued on an
 unchecked dedup. The credentials resolve in geectl's precedence
 order — Signature (`GEECTL_OBS_USERNAME` / `GEECTL_OBS_SSH_KEY`),
 then Bearer (`GEECTL_OBS_APIKEY`, which wins over Basic), then
@@ -251,19 +428,25 @@ See `worker/brief.md` and `docs/runbook.md`.
 
 Dry-run is the default, and it is global: one mode
 governs the watcher, the queue, the dispatcher, and the worker. In
-dry-run nothing is written or filed — the watcher polls the collectors
-and prints what it WOULD queue, the queue evaluates the dedup rules and
-prints the decision for each candidate (would-enqueue / would-skip +
-reason), the dispatcher logs the would-do plan for each entry, and the
-worker prints the full plan and takes no action. The effective mode is
+dry-run nothing is filed and no queue state is written — the watcher
+polls the collectors and prints what it WOULD queue, the queue
+evaluates the dedup rules and prints the decision for each candidate
+(would-enqueue / would-skip + reason), the dispatcher logs the
+would-do plan for each entry, and the worker prints the full plan
+and takes no action. The one write dry-run still makes is the
+Repology collector's daily counter and dump cache beside the queue
+file, updated by the polls themselves. The effective mode is
 logged loudly at startup, so it is always obvious which mode is running.
 
 ```sh
-# Dry-run (default): prints the would-do plan, writes nothing.
+# Dry-run (default): prints the would-do plan, files nothing, writes no
+# queue state (the Repology counter/cache beside the queue still update).
 podman run --rm -v "$PWD/config.yaml:/app/config.yaml:ro" freshcrab --packages foo --packages bar
 
-# Live: writes the queue state file; with a live executor the dispatcher files SRs
-# (the shipped executor refuses live, so nothing is filed).
+# Live: writes the queue state file; with report_only: false, a finite
+# observer budget, and an agent: section, the dispatcher hands entries to
+# the live executor and files SRs. Add --testing to do the real work and
+# hold every filing for human review instead.
 podman run --rm -v "$PWD/config.yaml:/app/config.yaml:ro" freshcrab --live --packages foo --packages bar
 ```
 
@@ -344,12 +527,19 @@ disabled), delete head branches on merge, auto-merge allowed.
 
 `config.yaml` controls what is watched and how the pipeline behaves:
 
-- `packages`: the set to monitor. Empty means all of Factory except
-  `exclusions`.
+- `packages`: the set to monitor. Empty means only the packages the
+  acting login maintains, except `exclusions`; set
+  `watch_all_packages: true` for all of Factory except `exclusions`.
 - `exclusions`: packages outside auto-update (hand-maintained or special).
 - `concurrency`: the per-run batch — how many queued entries one dispatch run handles.
 - `daily_sr_cap`: maximum submit requests filed per day.
 - `kill_switch`: when `true`, the pipeline pauses entirely.
+- `report_only` / `dry_run` / `testing`: the mode gates — report-only
+  queues and reports but files nothing, dry-run prints the would-do
+  plan and writes no queue state, testing does the real work and
+  holds filings for review. The shipped defaults are report-only
+  and dry-run on, testing off.
+- `observer`: the token/money budget; a live run needs a finite cap.
 
 See `docs/runbook.md` for the full reference.
 
