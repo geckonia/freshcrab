@@ -1,4 +1,5 @@
 //! Display-only evidence. Neither gate evaluation nor filing reads the cache.
+use crate::gates::is_text_file;
 use crate::obs_gateway::{ObsGateway, PublicDisplayFile};
 use crate::queue::QueueEntry;
 use crate::worker::UpdatePlan;
@@ -174,7 +175,7 @@ impl Budget {
         let mut lines = 0;
         for file in listing.entries {
             let name = file.name;
-            let relevant = name.ends_with(".spec") || name.ends_with(".changes");
+            let relevant = is_text_file(&name);
             if name.starts_with("_service:") && relevant {
                 return Err("Generated spec or changelog excluded from the gated tree");
             }
@@ -216,9 +217,11 @@ impl Budget {
             text.insert(name, body);
         }
         let checked = validated.ok_or("Missing validation snapshot")?;
-        for ext in ["spec", "changes"] {
-            let path = format!("{package}.{ext}");
-            if text.get(&path) != checked.files.get(&path) {
+        // Every displayed spec/changes byte binds to the
+        // validated snapshot under its exact name, case-variant
+        // spellings included — not only the stem pair.
+        for (path, body) in &text {
+            if checked.files.get(path) != Some(body) {
                 return Err(DRIFT);
             }
         }
@@ -676,6 +679,69 @@ mod tests {
                 mtime: None,
             }],
         }
+    }
+
+    #[test]
+    fn case_variant_spec_binds_to_validated_and_generated_is_excluded() {
+        // The shared case-insensitive predicate: a committed
+        // `Bar.SPEC` is display text bound to the validated
+        // snapshot under its exact name; a service-generated
+        // `Bar.SPEC` is excluded from the gated tree like any
+        // generated spec.
+        let body = b"Name: bar\n";
+        let entry = |name: &str| SourceFile {
+            name: name.into(),
+            md5: Some(format!("{:x}", md5::compute(body))),
+            size: Some(body.len() as u64),
+            mtime: None,
+        };
+        let listing = |name: &str| DirectoryListing {
+            srcmd5: Some("a".repeat(32)),
+            linkinfo: None,
+            link_error: None,
+            link_present: false,
+            link_lsrcmd5: None,
+            serviceinfo: None,
+            entries: vec![entry(name)],
+        };
+        let validated = PackageSnapshot {
+            files: BTreeMap::from([("Bar.SPEC".into(), "Name: bar\n".into())]),
+        };
+        let read = |_file: &PublicDisplayFile| Ok(body.to_vec());
+        let mut budget = Budget::default();
+        let snap = budget
+            .snapshot(&read, "devel", "foo", listing("Bar.SPEC"), Some(&validated))
+            .unwrap();
+        assert_eq!(snap.text, validated.files);
+        assert_eq!(
+            budget
+                .snapshot(
+                    &read,
+                    "devel",
+                    "foo",
+                    listing("_service:obs_scm:Bar.SPEC"),
+                    Some(&validated),
+                )
+                .err(),
+            Some("Generated spec or changelog excluded from the gated tree")
+        );
+        // Displayed bytes the validated snapshot does not carry
+        // under that exact name are drift, never evidence.
+        let unvalidated = PackageSnapshot {
+            files: BTreeMap::new(),
+        };
+        assert_eq!(
+            budget
+                .snapshot(
+                    &read,
+                    "devel",
+                    "foo",
+                    listing("Bar.SPEC"),
+                    Some(&unvalidated)
+                )
+                .err(),
+            Some(DRIFT)
+        );
     }
 
     #[test]
