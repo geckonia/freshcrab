@@ -7723,6 +7723,25 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn own_home_project_refuses_a_foreign_config_home() {
+        // Identity fail-closed: a configured home_project that
+        // is not the acting login's home proves nothing about
+        // the acting user and must not judge cleanup or branch
+        // placement.
+        assert_eq!(
+            own_home_project("home:mallory", Some("alice")),
+            None,
+            "foreign config home must not be the acting home"
+        );
+        assert_eq!(
+            own_home_project("home:alice", None),
+            None,
+            "config home without an acting login proves no identity"
+        );
+    }
+
     #[test]
     fn payload_from_plan_renamed_devel_names_devel_package() {
         // A renamed devel package (Factory `foo`, devel

@@ -28689,6 +28689,58 @@ mod tests {
         assert!(gitea.gitea_credentials.is_some());
     }
 
+
+    #[test]
+    fn enumerate_refuses_non_signature_obs_credentials() {
+        // SSH-only policy: a Basic pair or a Bearer API key is
+        // never presented to OBS and never forwarded to a
+        // worker. The instance is unscannable on the OBS arm
+        // with the refusal named; the Gitea arm is unaffected.
+        for (creds, descriptor) in [
+            (
+                Credentials::Basic {
+                    username: "u".to_string(),
+                    password: "p".to_string(),
+                },
+                obs_basic_descriptor(),
+            ),
+            (
+                Credentials::Bearer {
+                    token: "t".to_string(),
+                },
+                test_descriptor(CredentialForm::ObsBearer, "GEECTL_OBS_APIKEY", None),
+            ),
+        ] {
+            let file_config = geectl_config::Config::default();
+            let scan = enumerate_instances_with(
+                &file_config,
+                "https://api.opensuse.org",
+                "https://src.opensuse.org",
+                &|url| {
+                    if url == "https://api.opensuse.org" {
+                        Ok(Some((creds.clone(), descriptor.clone())))
+                    } else {
+                        Ok(None)
+                    }
+                },
+                &|_| Ok(None),
+            );
+            assert!(
+                scan.instances
+                    .iter()
+                    .all(|i| i.obs_credentials.is_none()),
+                "non-Signature OBS credentials must not scan: {scan:?}"
+            );
+            assert!(
+                scan.unscannable
+                    .iter()
+                    .any(|(_, reason)| reason.contains("SSH")),
+                "refusal names the SSH-only policy: {:?}",
+                scan.unscannable
+            );
+        }
+    }
+
     #[test]
     fn enumerate_records_devel_credentials_only_for_the_dual_host_account() {
         // The devel-packages index lives on src.opensuse.org.
