@@ -81,7 +81,7 @@ use crate::queue::{
     DecisionRecord, HandoffKind, HandoffRecord, OCR_REVIEW_STEP, PendingFiling, Queue, QueueEntry,
     VerdictProof, graduation_releases, now_iso, now_unix, testing_hold_withholds,
 };
-use crate::review_queue::{FORWARD_INTENT_PREFIX, ReviewQueue, ReviewRecord};
+use crate::review_queue::{FORWARD_INTENT_PREFIX, ReviewQueue, ReviewRecord, is_forward_intent};
 use crate::scope::{ValidationContext, specified_repository};
 use crate::sources::ForgeKind;
 use crate::target::MaintenanceRoute;
@@ -3972,43 +3972,163 @@ fn evaluate_forward_for_record(
             &candidate.factory_package,
             &decision,
         );
-        // Reconcile a retained forward intent against the live
-        // verdict before any re-POST: an own open, accepted or
-        // declined forward proves the ambiguous POST landed, so
-        // the intent clears and the self-filed detection records
-        // (cooldown, no id — the verdict names none). A DUE
-        // verdict proves no own forward stands; `file_forward`
-        // clears and re-records the intent for its POST. Ask
-        // verdicts escalate, consuming the intent in the reason
-        // path. Live runs only.
-        if dry_run.live()
-            && reviews
-                .action_intent(&candidate.instance, &candidate.reference)
-                .is_some()
-            && matches!(
-                decision.verdict,
-                ForwardVerdict::MineOpen | ForwardVerdict::Forwarded | ForwardVerdict::MineDeclined
-            )
-        {
-            reviews.record_self_filed_detected(
-                &candidate.instance,
-                &candidate.reference,
-                now_unix(),
-                dry_run,
-            );
-            reviews.clear_forward_intent(&candidate.instance, &candidate.reference);
-        } else if dry_run.live()
-            && decision.verdict == ForwardVerdict::InFactory
-            && reviews
-                .action_intent(&candidate.instance, &candidate.reference)
-                .is_some()
-        {
-            // In Factory: nothing left to forward, whoever
-            // landed it. The intent clears without claiming the
-            // filing as ours.
-            reviews.clear_forward_intent(&candidate.instance, &candidate.reference);
-        }
         save_reviews(&mut reviews, dry_run)?;
+    }
+    // Reconcile a retained forward intent exactly before the
+    // verdict's disposition consumes it, live runs only. The
+    // verdicts that consume the intent without a re-POST
+    // (MINE-OPEN, FORWARDED, MINE-DECLINED, IN-FACTORY), the
+    // Ask verdicts that consume it in the escalation, and a
+    // DUE filing that clears and re-records it for the re-POST
+    // all reconcile first: the exact forward in the states the
+    // verdict can mask (verdict precedence hides an unfixed
+    // decline under IN-FACTORY, a fixed decline under
+    // MAINTAINERS or DUE, an open or declined exact under
+    // FORWARDED) records its id and the daily-cap count, like
+    // the
+    // submit/maintenance residue arms. No exact forward: the
+    // verdict's own disposition stands — the detection clears
+    // the intent with no id claimed, IN-FACTORY clears it
+    // without claiming the filing, Ask names it in the
+    // escalation, DUE clears and re-records it in
+    // `file_forward`. Verdicts that leave the intent standing
+    // (HOLD, UNKNOWN, NOT-LANDED, …) defer the reconcile to
+    // the cycle whose disposition consumes it. A failed exact
+    // read defers unresolved: the intent never clears unread.
+    let mut reconciled_note: Option<String> = None;
+    let intent = if dry_run.live() {
+        ReviewQueue::new(queue).action_intent(&candidate.instance, &candidate.reference)
+    } else {
+        None
+    };
+    let consumes_intent = matches!(
+        decision.verdict,
+        ForwardVerdict::MineOpen
+            | ForwardVerdict::Forwarded
+            | ForwardVerdict::MineDeclined
+            | ForwardVerdict::InFactory
+    ) || matches!(decision.filing, ForwardFiling::Ask | ForwardFiling::File);
+    if let Some(intent) = intent.filter(|intent| consumes_intent && is_forward_intent(Some(intent)))
+    {
+        // The payload description the ambiguous POST filed,
+        // re-derived from the original exactly as
+        // `build_forward_payload` derives it — building the
+        // payload itself would re-read the tree and `.changes`
+        // and could refuse a reconcile that only reads.
+        let description = ForwardLine::for_request(original.id, &original.creator)
+            .with_body(&original.description);
+        // The states the exact forward can stand in under
+        // this verdict: FORWARDED masks open and declined
+        // exact forwards beside the accepted one, MINE-OPEN
+        // masks a declined one, and every other consuming
+        // verdict masks only a decline (an own open forward
+        // would read MINE-OPEN, an accepted one FORWARDED).
+        let states: &[RequestState] = match decision.verdict {
+            ForwardVerdict::Forwarded => &[
+                RequestState::New,
+                RequestState::Review,
+                RequestState::Accepted,
+                RequestState::Declined,
+            ],
+            ForwardVerdict::MineOpen => &[
+                RequestState::New,
+                RequestState::Review,
+                RequestState::Declined,
+            ],
+            _ => &[RequestState::Declined],
+        };
+        match exact_forward(
+            gateway,
+            candidate,
+            &factory_package,
+            description.as_str(),
+            states,
+        ) {
+            Ok(ExactOpenSr::Adopted(id)) => {
+                if decision.filing == ForwardFiling::File {
+                    // DUE re-files the changed tree: the landed
+                    // exact filing records its filed decision
+                    // (the cap count `file_forward`'s cap check
+                    // then reads) without the self-filed mark
+                    // or cooldown — the re-POST records its own,
+                    // and a cooldown here would strand its
+                    // retry behind the old filing's day.
+                    record_forward_filed_decision(queue, candidate, &id, dry_run)?;
+                } else {
+                    record_reconciled_forward(queue, candidate, &id, dry_run)?;
+                }
+                reconciled_note = Some(format!(
+                    "unreconciled action intent reconciled as exact forward {id}: {intent}"
+                ));
+            }
+            Ok(ExactOpenSr::Ambiguous(ids)) => {
+                // One of the exact forwards is the
+                // possibly-landed POST: record one exact id
+                // (cap count, filed evidence) and escalate
+                // naming the intent and every exact id, instead
+                // of consuming the intent with no filed record
+                // — the submit-residue rule.
+                let recorded = recorded_exact_id(&ids);
+                if decision.filing == ForwardFiling::File {
+                    record_forward_filed_decision(queue, candidate, &recorded, dry_run)?;
+                } else {
+                    record_reconciled_forward(queue, candidate, &recorded, dry_run)?;
+                }
+                let reason = format!(
+                    "forward {} for {}: multiple exact forwards ({}); recording {recorded} as filed (which exact forward this filing landed is undecidable); unreconciled action intent: {intent}",
+                    decision.verdict.as_str(),
+                    candidate.package,
+                    ids.join(", ")
+                );
+                let mut reviews = ReviewQueue::new(queue);
+                reviews.escalate(
+                    &candidate.instance,
+                    &candidate.reference,
+                    &reason,
+                    None,
+                    &candidate.fingerprint,
+                );
+                save_reviews(&mut reviews, dry_run)?;
+                return Ok(ForwardOutcome::Escalated(reason));
+            }
+            Ok(ExactOpenSr::None) => {
+                let mut reviews = ReviewQueue::new(queue);
+                if matches!(
+                    decision.verdict,
+                    ForwardVerdict::MineOpen
+                        | ForwardVerdict::Forwarded
+                        | ForwardVerdict::MineDeclined
+                ) {
+                    // The verdict's forward is not this filing:
+                    // the detection records the cooldown and
+                    // the intent clears, no id claimed.
+                    reviews.record_self_filed_detected(
+                        &candidate.instance,
+                        &candidate.reference,
+                        now_unix(),
+                        dry_run,
+                    );
+                    reviews.clear_forward_intent(&candidate.instance, &candidate.reference);
+                } else if decision.verdict == ForwardVerdict::InFactory {
+                    // In Factory: nothing left to forward,
+                    // whoever landed it. The intent clears
+                    // without claiming the filing as ours.
+                    reviews.clear_forward_intent(&candidate.instance, &candidate.reference);
+                }
+                save_reviews(&mut reviews, dry_run)?;
+            }
+            Err(err) => {
+                if is_auth_error(&err) {
+                    return Ok(ForwardOutcome::AuthFailed);
+                }
+                let reason = format!(
+                    "cannot reconcile the unreconciled forward intent for {}: {err}",
+                    candidate.package
+                );
+                set_submitter_retry(queue, candidate, &reason, dry_run)?;
+                return Ok(ForwardOutcome::Skipped(reason));
+            }
+        }
     }
     let outcome = match decision.filing {
         ForwardFiling::File => file_forward(
@@ -4064,12 +4184,19 @@ fn evaluate_forward_for_record(
             };
             // The escalation consumes a retained forward intent:
             // name it in the reason so the human sees the
-            // possibly-landed POST.
-            let reason = match ReviewQueue::new(queue)
-                .action_intent(&candidate.instance, &candidate.reference)
-            {
-                Some(intent) => format!("{reason}; unreconciled action intent: {intent}"),
-                None => reason,
+            // possibly-landed POST — or, when the exact
+            // reconcile already recorded it, name the exact
+            // forward it reconciled as.
+            let reason = match reconciled_note {
+                Some(note) => format!("{reason}; {note}"),
+                None => match ReviewQueue::new(queue)
+                    .action_intent(&candidate.instance, &candidate.reference)
+                {
+                    Some(intent) => {
+                        format!("{reason}; unreconciled action intent: {intent}")
+                    }
+                    None => reason,
+                },
             };
             let mut reviews = ReviewQueue::new(queue);
             reviews.escalate(
@@ -4989,46 +5116,120 @@ fn escalate_forward(
     Ok(ForwardOutcome::Escalated(reason))
 }
 
-/// The open forward that is exactly this filing, if one
-/// stands: an open request from the devel project/package to
+/// Record the filed decision for a reconciled exact forward:
+/// the audit trail of what landed where, and a cap-count leg
+/// beside the review record's durable mark. A decision for the
+/// same (instance, id) already in the ledger is not recorded
+/// again: the DUE reconcile can re-read the same exact filing
+/// on a later cycle (the re-POST cap-stopped, the intent still
+/// standing), and re-recording would re-date the filing into
+/// that cycle's cap day. The save propagates: a lost save
+/// loses the cap count the reconcile just proved.
+fn record_forward_filed_decision(
+    queue: &mut Queue,
+    candidate: &ForwardCandidate,
+    id: &str,
+    dry_run: &DryRun,
+) -> Result<(), GeectlError> {
+    let recorded = queue.decisions().iter().any(|decision| {
+        decision.decision == "filed"
+            && decision.landed_id.as_deref() == Some(id)
+            && (decision.instance.is_empty() || decision.instance == candidate.instance)
+    });
+    if recorded {
+        return Ok(());
+    }
+    queue.record_decision(
+        DecisionRecord {
+            package: candidate.package.clone(),
+            decision: "filed".to_string(),
+            landed_id: Some(id.to_string()),
+            at: now_iso(),
+            instance: candidate.instance.clone(),
+        },
+        dry_run,
+    );
+    queue.save(dry_run).map_err(|err| {
+        store_error(&format!(
+            "cannot save the queue after reconciling the forward for {}: {err}",
+            candidate.package
+        ))
+    })
+}
+
+/// Record a reconciled exact forward on the review record
+/// (self-filed id, cap count, cooldown, intent cleared) and
+/// its filed decision: the one recording rule the ambiguous
+/// reconcile's verdicts share.
+fn record_reconciled_forward(
+    queue: &mut Queue,
+    candidate: &ForwardCandidate,
+    id: &str,
+    dry_run: &DryRun,
+) -> Result<(), GeectlError> {
+    {
+        let mut reviews = ReviewQueue::new(queue);
+        reviews.record_self_filed_reconciled(
+            &candidate.instance,
+            &candidate.reference,
+            id,
+            now_unix(),
+            dry_run,
+        );
+        save_reviews(&mut reviews, dry_run)?;
+    }
+    record_forward_filed_decision(queue, candidate, id, dry_run)
+}
+
+/// The forward that is exactly this filing in one of `states`,
+/// if one stands: a request from the devel project/package to
 /// Factory under the judged Factory name, created by the acting
-/// login (when known), carrying the payload's description, not
-/// superseded. More than one exact match is ambiguous: which
-/// one this POST landed is undecidable, but one filing landed,
-/// so the caller records one exact id for the cap and
-/// escalates naming them all instead of retrying into the live
-/// evaluation, whose open-own leg would clear the intent with
-/// no id and no cap count.
-fn exact_open_forward(
+/// login (when known), carrying the filing's description, not
+/// superseded. The filed-foreign arm judges the open states;
+/// the ambiguous reconcile judges the states its verdict can
+/// mask. More than one exact match is ambiguous:
+/// which one this POST landed is undecidable, but one filing
+/// landed, so the caller records one exact id for the cap and
+/// escalates naming them all.
+fn exact_forward(
     gateway: &dyn ObsGateway,
     candidate: &ForwardCandidate,
     factory_package: &str,
-    payload: &SrPayload,
+    description: &str,
+    states: &[RequestState],
 ) -> Result<ExactOpenSr, GeectlError> {
-    let search = RequestSearch::new()
-        .source_packages(vec![candidate.package.clone()])
-        .states(vec![RequestState::New, RequestState::Review])
-        .limit(100);
-    let found = gateway.search_requests(&search)?;
-    if found.len() >= 100 {
-        return Err(GeectlError::new(
-            ErrorKind::ServerError,
-            format!(
-                "too many open requests for {}/{} to judge an exact forward",
-                candidate.devel_project, candidate.package
-            ),
-        ));
-    }
     let acting_login = gateway.acting_login();
     let acting_login = acting_login
         .as_deref()
         .map(str::trim)
         .filter(|login| !login.is_empty());
+    // The search narrows on exact legs only (source package,
+    // Factory target, creator when known) so a long forward
+    // history cannot truncate the exact forward out of the
+    // page; the client filter below re-judges every leg.
+    let mut search = RequestSearch::new()
+        .source_packages(vec![candidate.package.clone()])
+        .target_projects(vec![FACTORY_PROJECT.to_string()])
+        .states(states.to_vec())
+        .limit(100);
+    if let Some(login) = acting_login {
+        search = search.creators(vec![login.to_string()]);
+    }
+    let found = gateway.search_requests(&search)?;
+    if found.len() >= 100 {
+        return Err(GeectlError::new(
+            ErrorKind::ServerError,
+            format!(
+                "too many requests for {}/{} to judge an exact forward",
+                candidate.devel_project, candidate.package
+            ),
+        ));
+    }
     let mut exact: Vec<String> = Vec::new();
     for request in &found {
-        if !matches!(request.state.name, RequestState::New | RequestState::Review)
+        if !states.contains(&request.state.name)
             || request.state.superseded_by.is_some()
-            || request.description != payload.description()
+            || request.description != description
             || acting_login.is_some_and(|login| request.creator != login)
             || !is_forward_to_factory(
                 request,
@@ -5087,8 +5288,10 @@ fn file_forward(
     // retains it unresolved, and the next cycle's live
     // re-evaluation reconciles before any re-POST. A retained
     // intent from a previous ambiguous POST clears first: the
-    // DUE verdict that brought us here already proved no own
-    // open/accepted/declined-current forward stands. No POST
+    // evaluation already reconciled it exactly (a fixed exact
+    // decline records its cap count there), and the DUE verdict
+    // proved no own open/accepted/declined-current forward
+    // stands. No POST
     // without a durable intent. Dry-run plans, records nothing.
     if dry_run.live() {
         let mut reviews = ReviewQueue::new(queue);
@@ -5170,12 +5373,19 @@ fn file_forward(
                 // the two. Multiple exact open forwards record
                 // one exact id and escalate naming them all: one
                 // filing landed, and retrying into the live
-                // evaluation would clear the intent on MineOpen
-                // with no id and no cap count. When the exact
+                // evaluation would reconcile the exact id but
+                // never escalate the foreign duplicate beside
+                // it. When the exact
                 // lookup cannot find or read it yet, retain the
                 // intent unresolved and retry: the next live
                 // evaluation reconciles.
-                match exact_open_forward(gateway, candidate, factory_package, &payload) {
+                match exact_forward(
+                    gateway,
+                    candidate,
+                    factory_package,
+                    payload.description(),
+                    &[RequestState::New, RequestState::Review],
+                ) {
                     Ok(exact) => {
                         let (id, reason) = match exact {
                             ExactOpenSr::Adopted(id) => {
@@ -14603,6 +14813,331 @@ mod tests {
         assert!(record.pending_action_intent.is_none());
     }
 
+    /// One forward request to Factory for foo, in `state`, by
+    /// `creator`, carrying `description` — the exact forward the
+    /// ambiguous POST filed when the description is the payload's
+    /// (`Forwarded request #1001 from alice` over the original).
+    fn forward_request_xml(id: &str, state: &str, creator: &str, description: &str) -> Request {
+        parse_request(&format!(
+            r#"<request id="{id}" creator="{creator}">
+  <action type="submit">
+    <source project="devel:languages:python" package="foo" />
+    <target project="openSUSE:Factory" package="foo" />
+  </action>
+  <state name="{state}" who="{creator}" when="2026-12-02T00:00:00" />
+  <description>{description}</description>
+</request>"#
+        ))
+        .expect("parse forward request")
+    }
+
+    fn exact_forward_request(id: &str, state: &str) -> Request {
+        forward_request_xml(
+            id,
+            state,
+            "alice",
+            "Forwarded request #1001 from alice\n\nUpdate foo to 2.0",
+        )
+    }
+
+    /// A queue whose forward record carries the retained intent
+    /// an ambiguous forward POST leaves behind.
+    fn intent_queue() -> Queue {
+        let mut queue = test_queue();
+        let mut record = forward_record();
+        record.pending_action_intent = Some("file forward for foo".to_string());
+        queue.reviews_mut().push(record);
+        queue
+    }
+
+    #[test]
+    fn forward_ambiguous_reconcile_records_exact_id_and_cap_per_verdict() {
+        // The retained intent reconciles on live re-evaluation:
+        // MineOpen, Forwarded and MineDeclined each prove the
+        // ambiguous POST landed, so the exact forward in that
+        // verdict's state records its id and the daily-cap count
+        // — clearing the intent with a no-id detection loses
+        // both, unlike the submit/maintenance residue arms.
+        let dry = live();
+        for (state, verdict) in [
+            ("new", "MINE-OPEN"),
+            ("accepted", "FORWARDED"),
+            ("declined", "MINE-DECLINED"),
+        ] {
+            let mut queue = intent_queue();
+            let mut gateway = forward_filing_gateway();
+            let exact = exact_forward_request("1005", state);
+            if state == "new" {
+                gateway.open_requests_for_package = Ok(vec!["1005".to_string()]);
+                gateway
+                    .show_request_by_id
+                    .insert("1005".to_string(), Ok(exact.clone()));
+            }
+            gateway.search_requests = Ok(vec![exact]);
+            let outcome = evaluate_forward_for_record(
+                &mut queue,
+                &gateway,
+                &config(Some(10)),
+                &refusal_candidate(),
+                &dry,
+            )
+            .expect("forward evaluation");
+            assert!(
+                matches!(outcome, ForwardOutcome::Done),
+                "{verdict}: nothing re-files"
+            );
+            assert!(
+                gateway.file_forward_payloads().is_empty(),
+                "{verdict}: the reconcile never re-POSTs"
+            );
+            let record = queue.find_review("default", "obs:1001").expect("record");
+            assert_eq!(
+                record.forward_verdict.as_deref(),
+                Some(verdict),
+                "{verdict} verdict stands"
+            );
+            assert!(record.self_filed, "{verdict}: self-filed marks");
+            assert_eq!(
+                record.self_filed_id.as_deref(),
+                Some("1005"),
+                "{verdict}: the exact id records"
+            );
+            assert!(
+                record.pending_action_intent.is_none(),
+                "{verdict}: the intent reconciles"
+            );
+            assert_eq!(queue.srs_filed_today(), 1, "{verdict}: the cap counts it");
+            assert!(
+                queue.decisions().iter().any(|decision| {
+                    decision.decision == "filed" && decision.landed_id.as_deref() == Some("1005")
+                }),
+                "{verdict}: the filed decision records the exact id"
+            );
+        }
+    }
+
+    #[test]
+    fn forward_ambiguous_reconcile_multiple_exact_records_one_and_escalates() {
+        // Two exact open forwards stand after the ambiguous
+        // POST: one filing landed among them, so one exact id
+        // records (cap count) and the escalation names them all
+        // and the intent — the submit-residue rule.
+        let dry = live();
+        let mut queue = intent_queue();
+        let mut gateway = forward_filing_gateway();
+        gateway.open_requests_for_package = Ok(vec!["1006".to_string(), "1005".to_string()]);
+        for id in ["1005", "1006"] {
+            gateway
+                .show_request_by_id
+                .insert(id.to_string(), Ok(exact_forward_request(id, "new")));
+        }
+        gateway.search_requests = Ok(vec![
+            exact_forward_request("1006", "new"),
+            exact_forward_request("1005", "new"),
+        ]);
+        let outcome = evaluate_forward_for_record(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            &refusal_candidate(),
+            &dry,
+        )
+        .expect("forward evaluation");
+        let ForwardOutcome::Escalated(reason) = outcome else {
+            panic!("multiple exact forwards escalate");
+        };
+        assert!(
+            reason.contains("1005") && reason.contains("1006"),
+            "the escalation names every exact forward: {reason}"
+        );
+        assert!(
+            reason.contains("recording 1005 as filed"),
+            "honest recording wording: {reason}"
+        );
+        assert!(
+            reason.contains("file forward for foo"),
+            "the escalation names the intent: {reason}"
+        );
+        let record = queue.find_review("default", "obs:1001").expect("record");
+        assert_eq!(record.status, "escalated");
+        assert_eq!(record.self_filed_id.as_deref(), Some("1005"));
+        assert!(record.pending_action_intent.is_none());
+        assert_eq!(queue.srs_filed_today(), 1);
+    }
+
+    #[test]
+    fn forward_ambiguous_reconcile_no_exact_claims_no_id() {
+        // No exact forward stands: the verdict's forward is not
+        // this filing (a foreign accepted forward, an own open
+        // forward under another description), so the intent
+        // clears on the detection with no id and no cap count —
+        // never claim another filing as ours.
+        let dry = live();
+        for (state, verdict, request) in [
+            (
+                "accepted",
+                "FORWARDED",
+                forward_request_xml(
+                    "1005",
+                    "accepted",
+                    "bob",
+                    "Forwarded request #1001 from alice\n\nUpdate foo to 2.0",
+                ),
+            ),
+            (
+                "new",
+                "MINE-OPEN",
+                forward_request_xml("1005", "new", "alice", "Forward foo by hand"),
+            ),
+        ] {
+            let mut queue = intent_queue();
+            let mut gateway = forward_filing_gateway();
+            if state == "new" {
+                gateway.open_requests_for_package = Ok(vec!["1005".to_string()]);
+                gateway
+                    .show_request_by_id
+                    .insert("1005".to_string(), Ok(request.clone()));
+            }
+            gateway.search_requests = Ok(vec![request]);
+            let outcome = evaluate_forward_for_record(
+                &mut queue,
+                &gateway,
+                &config(Some(10)),
+                &refusal_candidate(),
+                &dry,
+            )
+            .expect("forward evaluation");
+            assert!(matches!(outcome, ForwardOutcome::Done), "{verdict}");
+            let record = queue.find_review("default", "obs:1001").expect("record");
+            assert_eq!(record.forward_verdict.as_deref(), Some(verdict));
+            assert_eq!(record.self_filed_id, None, "{verdict}: no id claimed");
+            assert!(record.pending_action_intent.is_none(), "{verdict}");
+            assert_eq!(queue.srs_filed_today(), 0, "{verdict}: no cap claimed");
+        }
+    }
+
+    #[test]
+    fn forward_ambiguous_reconcile_in_factory_exact_declined_records() {
+        // IN-FACTORY masks an unfixed own decline: Factory holds
+        // current files, whoever landed them — but the exact
+        // declined forward proves our ambiguous POST landed, so
+        // its id and cap count record before the intent clears.
+        let dry = live();
+        let mut queue = intent_queue();
+        let mut gateway = forward_filing_gateway();
+        gateway.source_file_by_key.insert(
+            (
+                "openSUSE:Factory".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            "Name: foo\nVersion: 2.0\n".to_string(),
+        );
+        gateway.search_requests = Ok(vec![exact_forward_request("1005", "declined")]);
+        let outcome = evaluate_forward_for_record(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            &refusal_candidate(),
+            &dry,
+        )
+        .expect("forward evaluation");
+        assert!(matches!(outcome, ForwardOutcome::Done));
+        let record = queue.find_review("default", "obs:1001").expect("record");
+        assert_eq!(record.forward_verdict.as_deref(), Some("IN-FACTORY"));
+        assert_eq!(record.self_filed_id.as_deref(), Some("1005"));
+        assert!(record.pending_action_intent.is_none());
+        assert_eq!(queue.srs_filed_today(), 1);
+    }
+
+    #[test]
+    fn forward_ambiguous_reconcile_ask_exact_records_before_escalating() {
+        // An Ask verdict consumes the intent in the escalation:
+        // a foreign open forward asks MAINTAINERS over a fixed
+        // exact decline, and the exact id and cap count record
+        // before the escalation consumes the intent.
+        let dry = live();
+        let mut queue = intent_queue();
+        let mut gateway = forward_filing_gateway();
+        gateway.open_requests_for_package = Ok(vec!["1006".to_string()]);
+        gateway.show_request_by_id.insert(
+            "1006".to_string(),
+            Ok(forward_request_xml(
+                "1006",
+                "new",
+                "bob",
+                "Forward foo by hand",
+            )),
+        );
+        let mut declined = exact_forward_request("1005", "declined");
+        for action in &mut declined.actions {
+            if let RequestAction::Submit { source_rev, .. } = action {
+                *source_rev = Some("1".to_string());
+            }
+        }
+        gateway.search_requests = Ok(vec![declined]);
+        gateway.source_revision_carries_current = Ok(false);
+        let outcome = evaluate_forward_for_record(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            &refusal_candidate(),
+            &dry,
+        )
+        .expect("forward evaluation");
+        let ForwardOutcome::Asked(reason) = outcome else {
+            panic!("the foreign open forward asks");
+        };
+        assert!(
+            reason.contains("1005") && reason.contains("file forward for foo"),
+            "the escalation names the exact id and the intent: {reason}"
+        );
+        let record = queue.find_review("default", "obs:1001").expect("record");
+        assert_eq!(record.status, "escalated");
+        assert_eq!(record.self_filed_id.as_deref(), Some("1005"));
+        assert!(record.pending_action_intent.is_none());
+        assert_eq!(queue.srs_filed_today(), 1);
+    }
+
+    #[test]
+    fn forward_ambiguous_reconcile_due_exact_declined_counts_beside_refile() {
+        // A fixed exact decline folds to DUE and the forward
+        // re-files the changed tree: the landed declined filing
+        // counts beside the new one — clearing the retained
+        // intent for the re-POST must not lose its cap count.
+        let dry = live();
+        let mut queue = intent_queue();
+        let mut gateway = forward_filing_gateway();
+        let mut declined = exact_forward_request("1005", "declined");
+        for action in &mut declined.actions {
+            if let RequestAction::Submit { source_rev, .. } = action {
+                *source_rev = Some("1".to_string());
+            }
+        }
+        gateway.search_requests = Ok(vec![declined]);
+        gateway.source_revision_carries_current = Ok(false);
+        let outcome = evaluate_forward_for_record(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            &refusal_candidate(),
+            &dry,
+        )
+        .expect("forward evaluation");
+        assert!(
+            matches!(&outcome, ForwardOutcome::Filed(id) if id == "1400001"),
+            "the changed tree re-files"
+        );
+        let record = queue.find_review("default", "obs:1001").expect("record");
+        assert_eq!(record.self_filed_id.as_deref(), Some("1400001"));
+        assert!(record.pending_action_intent.is_none());
+        assert_eq!(
+            queue.srs_filed_today(),
+            2,
+            "the declined exact filing and the re-file both count"
+        );
+    }
+
     #[test]
     fn direct_submit_unparsable_cve_drops_and_escalates() {
         // An unparsable CVE fails the filing instead of vanishing
@@ -17052,8 +17587,8 @@ Update foo to 2.0</description>
         // exact open forwards stand: one filing landed, so one
         // exact id records (self-filed id, cap count) and the
         // escalation names every exact id. Retrying into the
-        // live evaluation would clear the intent on MineOpen
-        // with no id and no cap count.
+        // live evaluation would reconcile the exact id but
+        // never escalate the foreign duplicate beside it.
         let dry = live();
         let mut queue = test_queue();
         queue.reviews_mut().push(forward_record());
