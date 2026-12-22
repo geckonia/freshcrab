@@ -564,8 +564,8 @@ pub struct Config {
     pub handoff_max_respawns: u32,
     /// Distinct packages with LLM-kind handoffs that declare the
     /// LLM backend down (the outage guard): 3 by default — the
-    /// whole default batch failing. Lower it when the batch is
-    /// smaller than the threshold, raise it when the batch is larger.
+    /// whole default live set failing. Lower it when `concurrency`
+    /// is smaller than the threshold, raise it when it is larger.
     pub llm_outage_packages: usize,
     pub kill_switch: bool,
     /// Report-only mode: the watcher runs and the dispatcher does not.

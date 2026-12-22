@@ -27,9 +27,12 @@ Every stage of the pipeline is per-package today:
   fallback when the name is occupied by another package and a refusal
   when it is occupied by a shared subproject — and generalises it to one
   subproject per batch.
-- The dispatcher takes pending entries up to the concurrency limit per
-  run (`src/dispatcher.rs:1237`); that per-run set is the only "batch"
-  in the code, and it is a concurrency bound, not a coordinated release.
+- The dispatcher bounds live workers by the concurrency limit,
+  unfinished parked spawn records from earlier cycles included
+  (a proven-finished cap/settlement park holds no slot), and one run
+  takes only the slots that remain (`src/dispatcher.rs:1237`); that
+  remaining set is the only "batch" in the code, and it is a
+  concurrency bound, not a coordinated release.
   Each dispatched entry reserves observer budget as one action unit
   (`src/dispatcher.rs:1941`, `src/observer.rs:1226`) and, at filing
   handoff, one daily-SR-cap slot (`src/queue.rs:5544`).
@@ -216,7 +219,7 @@ packages for caps that count work:
   is never split to fit under the cap. The committed spend records the
   scaled estimate, as the solo route records its estimate.
 - Concurrency (`src/config.rs:378`, default 3): a batch run is
-  exclusive — it takes the whole per-run dispatch set
+  exclusive — it takes the whole remaining dispatch set
   (`src/dispatcher.rs:1237`) — so a hundred-package build does not
   compete with solo runs for the same host, and its budget reservation
   is the run's only one. Solo entries wait for the next cycle; security

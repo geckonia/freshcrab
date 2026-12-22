@@ -2147,6 +2147,17 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    // The one-shot path carries the same budget observer as the
+    // daemon: initialize it and refuse a live unlimited budget
+    // before the pipeline acts, so a one-shot live run cannot
+    // bypass the token budget the daemon enforces.
+    let mut observer = match one_shot_observer(&config, &queue_path, &dry_run) {
+        Ok(observer) => observer,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(1);
+        }
+    };
     // The notification sink for this run: the review queue and the
     // dispatcher notify it when an item needs human attention. The
     // webhooks come from the environment; without them the sink is a
@@ -2166,7 +2177,8 @@ fn main() -> ExitCode {
         &review_ruleset_path,
         &dry_run,
         &testing,
-        None,
+        Some(&mut observer),
+        freshcrab::pipeline::Sweep::OneShot,
         DownSet::default(),
         &metrics,
         &scope_git_failures,
@@ -2232,6 +2244,26 @@ fn main() -> ExitCode {
 /// `--maintainer`) takes no final save, so its failure still fails the run.
 fn save_failure_fails_run(final_save_succeeded: bool, save_failed: bool) -> bool {
     save_failed && !final_save_succeeded
+}
+
+/// The one-shot budget observer, initialized like the daemon's:
+/// the ledger beside the queue file, a live run (not dry-run,
+/// not report-only) refused on an unlimited budget before the
+/// pipeline acts (the pipeline ensures the live ledger, like
+/// the daemon cycle). Dry-run and
+/// report-only keep unlimited valid, like the daemon gate.
+fn one_shot_observer(
+    config: &freshcrab::config::Config,
+    queue_path: &str,
+    dry_run: &freshcrab::dry_run::DryRun,
+) -> Result<Observer, String> {
+    let observer = Observer::initialize(&config.observer, queue_path, dry_run)
+        .map_err(|e| format!("cannot initialize the budget observer ({e})"))?;
+    let live = dry_run.live() && !config.report_only;
+    observer
+        .require_finite_for_live(live)
+        .map_err(|e| e.to_string())?;
+    Ok(observer)
 }
 
 /// The guarded heartbeat save: one attempt applies the report
@@ -3097,6 +3129,39 @@ mod tests {
         assert_eq!(attempts.get(), 2);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn one_shot_observer_refuses_live_unlimited_budget() {
+        // The one-shot path enforces the daemon's budget gate: a
+        // live run with both caps unlimited refuses before acting;
+        // dry-run and report-only keep unlimited valid; a finite
+        // cap runs live.
+        let dir = freshcrab::test_support::test_tempdir().unwrap();
+        let queue_path = dir.path().join("queue.json");
+        let queue_path = queue_path.to_str().unwrap();
+        let live = freshcrab::dry_run::DryRun::new(false);
+        let dry = freshcrab::dry_run::DryRun::new(true);
+        let unlimited = freshcrab::config::Config {
+            report_only: false,
+            ..freshcrab::config::Config::default()
+        };
+        assert!(unlimited.observer.token_cap.is_none());
+        assert!(unlimited.observer.money_cap_micros.is_none());
+        let err = one_shot_observer(&unlimited, queue_path, &live).unwrap_err();
+        assert!(err.contains("unlimited"), "{err}");
+        assert!(one_shot_observer(&unlimited, queue_path, &dry).is_ok());
+        let report_only = freshcrab::config::Config {
+            report_only: true,
+            ..freshcrab::config::Config::default()
+        };
+        assert!(one_shot_observer(&report_only, queue_path, &live).is_ok());
+        let mut finite = freshcrab::config::Config {
+            report_only: false,
+            ..freshcrab::config::Config::default()
+        };
+        finite.observer.token_cap = Some(1_000_000);
+        assert!(one_shot_observer(&finite, queue_path, &live).is_ok());
     }
 
     #[test]

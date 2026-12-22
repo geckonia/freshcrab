@@ -3110,6 +3110,7 @@ fn cycle(
             dry_run,
             testing,
             Some(observer),
+            crate::pipeline::Sweep::Scheduled,
             down_set,
             metrics,
             &[],

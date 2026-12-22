@@ -15,10 +15,12 @@
 //!    entries before fresh ones within a rank, not-due waits
 //!    excluded (`Queue::pending_prioritized()`; see
 //!    `docs/leap-and-cve.md`),
-//! 2. takes at most `concurrency` slots of entries per run (the
-//!    per-run batch; the batch is processed sequentially, and the
-//!    limit bounds how much one run does) — an entry counts 2 slots
-//!    when a reviewer stage is enabled in the config, else 1,
+//! 2. takes at most `concurrency` slots of live workers: entries
+//!    parked with an unfinished spawn record from an earlier cycle
+//!    still hold their slots (a proven-finished cap/settlement park
+//!    holds none), and the per-run batch is what remains — an
+//!    entry counts 2 slots when a reviewer stage is enabled in
+//!    the config, else 1,
 //! 3. stops when the daily SR cap is reached (SRs filed today, counted
 //!    from filed queue entries and `filed` decisions; dry-run filings
 //!    do not exist, so dry-run never consumes the cap),
@@ -40,7 +42,7 @@
 //!    The outcome is saved to the queue with the status.
 //!
 //! With an observer (`dispatch`'s `observer`, `Some` on the daemon
-//! path, `None` on the one-shot path), each dispatched entry also
+//! and one-shot paths), each dispatched entry also
 //! reserves observer budget before the worker runs
 //! (`Observer::check_action_unit`) and commits its estimated spend
 //! once the outcome is recorded — so the token budget covers action
@@ -349,17 +351,17 @@ const DISPATCHER_EXECUTOR: &str = "dispatcher";
 /// is the per-fingerprint cap's job). The set accumulates across
 /// runs in the queue store, so a batch smaller than the threshold
 /// still trips the guard once enough distinct packages have
-/// been seen. At default concurrency the batch is 3 entries, so 3
-/// is the whole batch failing — a shared-dependency signature,
-/// not a per-item problem. A uniform backend failure reports the
+/// been seen. At default concurrency at most 3 workers are live
+/// at once, so 3 is the whole live set failing — a shared-
+/// dependency signature, not a per-item problem. A uniform backend failure reports the
 /// same unknown for every item, so the key is the package, never
 /// the unknown: three different unknowns on one package is three
 /// per-item problems, the opposite signature.
 pub const LLM_OUTAGE_PACKAGES: usize = 3;
 
 /// Release a reservation without recording spend, when one was
-/// taken and an observer is present (the one-shot path has none):
-/// the unit never started, or its outcome was not recorded, so
+/// taken and an observer is present: the unit never started, or
+/// its outcome was not recorded, so
 /// its spend is not claimed either.
 pub(crate) fn release_reservation(
     observer: &mut Option<&mut Observer>,
@@ -1277,12 +1279,13 @@ impl<'a> Dispatcher<'a> {
     /// the run loudly: the batch stops at once and the error propagates
     /// instead of a report, so bad or rotated credentials yield one
     /// loud signal rather than one escalation per package. With an
-    /// observer (`Some`, the daemon path), each dispatched entry
+    /// observer (`Some` on the daemon and one-shot paths), each
+    /// dispatched entry
     /// reserves budget before the worker runs and commits its
     /// estimated spend once the outcome is recorded; a throttled or
     /// exhausted budget stops the batch, and a failed budget check
     /// fails the run loudly (the observer is fail-closed). `None`
-    /// (the one-shot path) reserves nothing.
+    /// reserves nothing and defers persisted-retry entries.
     pub fn dispatch(
         &self,
         queue: &mut Queue,
@@ -1327,11 +1330,19 @@ impl<'a> Dispatcher<'a> {
         // stages run before dispatch in the same pipeline run, on
         // review records — they hold no dispatched item, so the
         // doubling budgets the stage work in the run, it does not
-        // reserve a slot for a held item. The batch is concurrency
-        // / slots, at least 1. The dispatcher is the single
-        // concurrency control point (dispatch is sequential), so
-        // there is no live slot pool: the batch size is the
-        // accounting.
+        // reserve a slot for a held item. Concurrency bounds live
+        // workers, not one cycle's batch: an entry parked with a
+        // spawn record (pending or in_progress, the collect scope)
+        // still holds its weighted slots, so the batch is what
+        // remains of `concurrency` after the live parked workers.
+        // A terminal entry keeps its spawn for triage but holds no
+        // slot, and neither does a proven-finished park
+        // (cap-stopped awaiting filing, settlement deferred):
+        // its spawn is filing evidence, not a live worker, so
+        // it must not starve unrelated dispatch. With nothing live the batch is at least 1, so a
+        // concurrency-1 reviewer-stage run still dispatches; with
+        // live workers filling the bound the batch is 0 and this
+        // cycle spawns nothing.
         let slots_per_entry: u32 = if self.config.review_comment_stage
             || self.config.review_request_changes_stage
             || self.config.review_accept_stage
@@ -1340,7 +1351,23 @@ impl<'a> Dispatcher<'a> {
         } else {
             1
         };
-        let batch_size = (self.config.concurrency / slots_per_entry).max(1) as usize;
+        let live_parked = queue
+            .entries()
+            .iter()
+            .filter(|entry| {
+                entry
+                    .spawn_record
+                    .as_ref()
+                    .is_some_and(|spawn| !spawn.finished)
+                    && (entry.status == "pending" || entry.status == "in_progress")
+            })
+            .count() as u32;
+        let live_slots = live_parked.saturating_mul(slots_per_entry);
+        let batch_size = if live_parked == 0 {
+            (self.config.concurrency / slots_per_entry).max(1) as usize
+        } else {
+            (self.config.concurrency.saturating_sub(live_slots) / slots_per_entry) as usize
+        };
         // The batch refills: gated and waiting entries spend no
         // slot — only entries reaching the worker count toward
         // `batch_size` (see the `report.dispatched` break at the
@@ -2126,8 +2153,7 @@ impl<'a> Dispatcher<'a> {
             // (the next cycle's headroom probe finishes the daemon
             // when the month is spent). A failed check fails the
             // run loudly: a degraded observer must not run
-            // unbounded. No observer (the one-shot path) reserves
-            // nothing.
+            // unbounded. No observer reserves nothing.
             let mut reservation: Option<Reservation> = None;
             if let Some(obs) = observer.as_deref_mut() {
                 match obs.check_action_unit() {
@@ -4861,6 +4887,132 @@ pub(crate) mod tests {
         assert_eq!(report.planned, 2);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_concurrency_bounds_live_parked_workers_across_cycles() {
+        // Concurrency bounds live workers, not one cycle's batch:
+        // a parked spawn from an earlier cycle still holds its
+        // slot, so concurrency 1 spawns once across three cycles.
+        let dir = observer_dir();
+        let path = dir.path().join("queue.json");
+        let live = DryRun::new(false);
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        for pkg in ["a", "b", "c"] {
+            queue
+                .add(entry(pkg, UpdateKind::Routine), DedupChecks::none(), &live)
+                .unwrap();
+        }
+        queue.save(&live).unwrap();
+        drop(queue);
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let cfg = config(1, None);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&OpencodeStartedWorker, &cfg, &live, false, &gate);
+        let mut parked = 0;
+        for _ in 0..3 {
+            parked += dispatcher.dispatch(&mut queue, None).unwrap().parked;
+        }
+        assert_eq!(parked, 1);
+        assert_eq!(
+            queue
+                .entries()
+                .iter()
+                .filter(|e| e.spawn_record.is_some())
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn dispatch_live_parked_workers_count_reviewer_weight() {
+        // A parked worker holds the reviewer-weighted slots it
+        // was dispatched with: concurrency 4 with a reviewer
+        // stage parks 2, and the next cycle parks none.
+        let dir = observer_dir();
+        let path = dir.path().join("queue.json");
+        let live = DryRun::new(false);
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        for pkg in ["a", "b", "c", "d"] {
+            queue
+                .add(entry(pkg, UpdateKind::Routine), DedupChecks::none(), &live)
+                .unwrap();
+        }
+        queue.save(&live).unwrap();
+        drop(queue);
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let cfg = Config {
+            review_comment_stage: true,
+            ..config(4, None)
+        };
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&OpencodeStartedWorker, &cfg, &live, false, &gate);
+        assert_eq!(dispatcher.dispatch(&mut queue, None).unwrap().parked, 2);
+        assert_eq!(dispatcher.dispatch(&mut queue, None).unwrap().parked, 0);
+    }
+
+    #[test]
+    fn dispatch_terminal_spawn_does_not_hold_a_concurrency_slot() {
+        // An escalated entry keeps its spawn for triage, but the
+        // run is no longer live work the dispatcher owns: it must
+        // not starve dispatch forever.
+        let dir = observer_dir();
+        let path = dir.path().join("queue.json");
+        let live = DryRun::new(false);
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let mut held = entry("held", UpdateKind::Routine);
+        held.status = "escalated".to_string();
+        held.spawn_record = Some(SpawnRecord::new("run-0", "c0", "c0", "/srv/work/run-0"));
+        queue.add(held, DedupChecks::none(), &live).unwrap();
+        queue
+            .add(entry("a", UpdateKind::Routine), DedupChecks::none(), &live)
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let cfg = config(1, None);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&OpencodeStartedWorker, &cfg, &live, false, &gate);
+        assert_eq!(dispatcher.dispatch(&mut queue, None).unwrap().parked, 1);
+        assert!(queue.find("a").unwrap().spawn_record.is_some());
+    }
+
+    #[test]
+    fn dispatch_finished_cap_park_does_not_hold_a_concurrency_slot() {
+        // A ReadyToFile worker cap-stopped at the daily SR cap
+        // is proven finished awaiting filing: its spawn stays
+        // as evidence, but at concurrency 1 it must not starve
+        // unrelated pending work.
+        let dir = observer_dir();
+        let path = dir.path().join("queue.json");
+        let live = DryRun::new(false);
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let mut capped = entry("capped", UpdateKind::Routine);
+        capped.status = "in_progress".to_string();
+        let mut spawn = SpawnRecord::new("run-0", "c0", "c0", "/srv/work/run-0");
+        spawn.finished = true;
+        capped.spawn_record = Some(spawn);
+        queue.add(capped, DedupChecks::none(), &live).unwrap();
+        queue
+            .add(entry("a", UpdateKind::Routine), DedupChecks::none(), &live)
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let cfg = config(1, None);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&OpencodeStartedWorker, &cfg, &live, false, &gate);
+        assert_eq!(dispatcher.dispatch(&mut queue, None).unwrap().parked, 1);
+        assert!(queue.find("a").unwrap().spawn_record.is_some());
+        assert!(
+            queue
+                .find("capped")
+                .unwrap()
+                .spawn_record
+                .as_ref()
+                .is_some_and(|s| s.finished),
+            "cap park keeps its finished spawn evidence"
+        );
     }
 
     #[test]
@@ -8542,6 +8694,12 @@ pub(crate) mod tests {
             (100, 100)
         );
         std::fs::remove_file(observer.path()).unwrap();
+        // Concurrency 2 for the second dispatch: the parked entry
+        // holds one slot, the other entry still attempts, so the
+        // deleted ledger is hit instead of the batch stopping at
+        // zero under the live-worker bound.
+        let cfg = config(2, None);
+        let dispatcher = Dispatcher::new(&OpencodeStartedWorker, &cfg, &live, false, &gate);
         assert!(
             dispatcher
                 .dispatch(&mut queue, Some(&mut observer))

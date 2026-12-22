@@ -1045,11 +1045,17 @@ stages (no comments posted, no changes requested): the watcher still
 enqueues, and in live mode `queue.json` is written (use `dry_run` to
 prevent all writes). With `report_only: false` the dispatcher runs after the
 watcher: it picks pending queue entries — security (CVE-driven) first,
-then routine, at most `concurrency` per run — with any reviewer
-stage enabled the batch is `concurrency`/2 (min 1), since a
-reviewer-stage entry counts two slots — stopping when the daily
-SR cap (`daily_sr_cap` SRs filed today) is reached — drives each
-through the worker, and prints the dispatch report as JSON:
+then routine. `concurrency` bounds live workers, not one run's
+batch: entries parked with an unfinished spawn record from an
+ earlier cycle still hold their slots (a proven-finished
+cap/settlement park holds none), and a run dispatches only what remains —
+with any reviewer stage enabled an entry counts two slots, so the
+batch is the remaining slots / 2. The batch is at least 1 only
+when nothing is live (a concurrency-1 reviewer-stage run still
+dispatches); live workers filling the bound make it 0, and that
+run spawns nothing. It stops when the daily SR cap
+(`daily_sr_cap` SRs filed today) is reached, drives each picked
+entry through the worker, and prints the dispatch report as JSON:
 
 ```json
 {
@@ -1237,10 +1243,14 @@ cannot be proven; `--json` prints
 `{"in_flight": bool, "entries": [...], "verdict": {...}}`.
 Both read the store only, so they survive a container restart.
 
-Metered collection resumes on the daemon after an interruption. A one-shot
-run leaves metered results for the daemon and can collect unrelated unmetered
-work. Restore the queue and budget ledger together: replay keys bind the
-ledger’s own in-file identity, so a different ledger restored at the same
+Metered collection resumes after an interruption on the daemon or a
+one-shot run: both carry the same budget observer and ledger, and a
+live one-shot run refuses an unlimited budget like the daemon. A
+one-shot run that finds the daemon's settlement slot already
+occupied defers that entry's settlement instead of overwriting it,
+and can still collect unrelated work. Restore the queue and budget
+ledger together: replay keys bind the ledger’s own in-file
+identity, so a different ledger restored at the same
 path refuses the queue’s charge receipts instead of reusing them.
 
 ## Cancel a worker or retry a cancelled update
