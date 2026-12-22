@@ -172,8 +172,8 @@ fn apply(
             || "stale or ineligible run".into(),
         ),
         Err(e) => {
-            audit_log(format!(
-                "freshcrab-api: {action:?} failed: {}",
+            crate::api::audit_detail(format!(
+                "{action:?} failed: {}",
                 sanitize_for_log(&e.to_string())
             ));
             Response::internal_error(true)

@@ -650,7 +650,7 @@ fn unknown_status_refusal(unknown: UnknownEntryStatus) -> Response {
         bounded_for_refusal(&unknown.instance),
         bounded_for_refusal(&unknown.status),
     );
-    audit_log(format!("freshcrab-api: {message}"));
+    audit_detail(message.clone());
     Response::service_unavailable(true, &message)
 }
 
@@ -739,27 +739,40 @@ fn change(
                 unavailable()
             }
         })?;
-        // A failed readback cannot undo the rename.
+        // A failed readback cannot undo the rename. Audit
+        // only the final verified outcome: replacement and
+        // successful verification are distinct entries, and
+        // a failed verification never leaves a success line.
         *replaced = true;
-        crate::api::audit_log_success(format!(
-            "freshcrab-api: scope {} -> {:?}: {}",
+        let detail = format!(
+            "scope {} -> {:?}: {}",
             revision,
             preview.after.revision,
             serde_json::to_string(&preview.edit).expect("scope edit serializes")
-        ));
+        );
         #[cfg(test)]
         let read = tests::READBACK.take().unwrap_or(read);
-        let stored = read(path).map_err(|_| {
-            Response::service_unavailable(
-                true,
-                "The config file was replaced, but the current scope could not be verified.",
-            )
-        })?;
+        let stored = match read(path) {
+            Ok(stored) => stored,
+            Err(_) => {
+                crate::api::audit_detail(format!(
+                    "{detail} replaced but not verified (readback failed)"
+                ));
+                return Err(Response::service_unavailable(
+                    true,
+                    "The config file was replaced, but the current scope could not be verified.",
+                ));
+            }
+        };
         if stored != updated || load_config_text(&stored).ok().as_ref() != Some(&after) {
+            crate::api::audit_detail(format!(
+                "{detail} replaced but not verified (contents changed before verification)"
+            ));
             return Err(conflict(
                 "The config file was replaced, but its contents changed before verification.",
             ));
         }
+        crate::api::audit_detail(format!("{detail} replaced and verified"));
         Ok(Response::json(&preview.after))
     } else {
         preview.confirmation = Some(id);
@@ -772,6 +785,43 @@ pub(super) fn handles(path: &str) -> bool {
 }
 
 pub(super) fn handle(
+    request: &HttpRequest,
+    path: &str,
+    queue: &Mutex<Queue>,
+    remote: Option<SocketAddr>,
+    replaced: &mut bool,
+    scope_protocol: bool,
+    mutation_token: Option<&str>,
+) -> Response {
+    let response = handle_inner(
+        request,
+        path,
+        queue,
+        remote,
+        replaced,
+        scope_protocol,
+        mutation_token,
+    );
+    // One combined audit entry per scope POST: peer and
+    // final status, carrying any deferred detail (the
+    // verified/unverified replacement, an unknown-status
+    // refusal, a queue-lock refusal). Reads keep the
+    // connection layer's refusal-only line.
+    if request.method == "POST" && crate::api::audit_request_armed() {
+        crate::api::audit_log_outcome(
+            format!(
+                "freshcrab-api: {} from {}: {}",
+                sanitize_for_log(&request.path),
+                remote.map_or_else(|| "unknown".to_string(), |addr| addr.to_string()),
+                response.status
+            ),
+            response.status,
+        );
+    }
+    response
+}
+
+fn handle_inner(
     request: &HttpRequest,
     path: &str,
     queue: &Mutex<Queue>,

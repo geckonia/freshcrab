@@ -10,9 +10,9 @@
   <label>Package · {{instance}}
     <input type="text" name="package" required maxlength="255" autocomplete="off" spellcheck="false" placeholder="e.g. curl…" aria-describedby="check-status">
   </label>
-  <button type="submit">Request check</button>
+  <button type="submit"{{disabled}}>Request check</button>
 </form>
-<div role="status" id="check-status" aria-live="polite">Loopback dashboard only. The planner verifies scope. Normal update gates apply.</div>
+<div role="status" id="check-status" aria-live="polite">{{hint}} The planner verifies scope. Normal update gates apply.</div>
 <script>
 document.getElementById('update-check').addEventListener('submit', async event => {
   event.preventDefault();

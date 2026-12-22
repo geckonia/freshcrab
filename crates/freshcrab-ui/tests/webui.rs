@@ -3296,7 +3296,9 @@ fn assert_decision_form(html: &str, endpoint: &str) {
         "{html}"
     );
     assert!(
-        html.contains("a signed-in remote connection opens it"),
+        html.contains(
+            "a signed-in remote connection opens it. Scope, update-check and worker controls stay loopback-only."
+        ),
         "{html}"
     );
     assert!(
@@ -3706,4 +3708,103 @@ fn remote_dashboard_disables_loopback_only_controls() {
     assert!(remote.contains("disabled on this connection"));
     let local = render(true);
     assert!(local.contains("<button type=\"submit\">Request check</button>"));
+    assert!(!local.contains("disabled on this connection"));
+    // The disabled state and hint are explicit template
+    // slots, not exact markup/copy replacements a new
+    // button attribute could silently break.
+    let template = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/webui/update_check.html"
+    ))
+    .unwrap();
+    assert!(template.contains("{{disabled}}"), "{template}");
+    assert!(template.contains("{{hint}}"), "{template}");
+    let render_rs = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/webui/update_check.rs"
+    ))
+    .unwrap();
+    assert!(!render_rs.contains(".replace(\"<button"), "{render_rs}");
+
+    // The item-page worker button follows the same rule:
+    // eligible entry, both caller types.
+    let mut entry = test_entry("alpha", UpdateKind::Routine);
+    entry.status = "in_progress".into();
+    entry.spawn_record = Some(freshcrab::queue::SpawnRecord::new(
+        "run-1", "c1", "worker", ".",
+    ));
+    let generation = entry.run_generation;
+    let instance = entry.instance.clone();
+    snapshot.entries = vec![entry];
+    let view = freshcrab_api::EntryViewDto {
+        package: "alpha".to_string(),
+        instance: instance.clone(),
+        worker_control: Some(freshcrab_api::WorkerControlDto::Cancel(
+            freshcrab_api::RunRequest {
+                instance,
+                package: "alpha".to_string(),
+                expected_run_id: "run-1".to_string(),
+                expected_generation: generation,
+            },
+        )),
+        ocr: freshcrab_api::OcrViewDto {
+            verdict: "GO".to_string(),
+            binding: "bound".to_string(),
+            grader: None,
+            tree: None,
+            findings: Vec::new(),
+            truncated: false,
+        },
+        comparison: freshcrab_api::ComparisonViewDto::Missing(
+            freshcrab_api::ComparisonMissingDto {
+                status: freshcrab_api::UnavailableStatusDto,
+                reason: "none".to_string(),
+            },
+        ),
+        decision: None,
+    };
+    let item = |loopback_caller: bool| {
+        freshcrab_ui::webui::render_item(
+            &snapshot,
+            &config,
+            Item::Updater(&snapshot.entries[0]),
+            Some(&view),
+            None,
+            loopback_caller,
+        )
+    };
+    let remote_item = item(false);
+    assert!(
+        remote_item.contains("data-action=\"cancel\"")
+            && remote_item.contains("disabled>Cancel Worker</button>"),
+        "remote worker button not disabled: {remote_item}"
+    );
+    assert!(
+        remote_item.contains("Loopback dashboard only — disabled on this connection."),
+        "{remote_item}"
+    );
+    let local_item = item(true);
+    assert!(
+        local_item.contains(">Cancel Worker</button>")
+            && !local_item.contains("disabled>Cancel Worker</button>"),
+        "loopback worker button not enabled: {local_item}"
+    );
+    assert!(
+        local_item.contains("Loopback dashboard only.")
+            && !local_item.contains("disabled on this connection"),
+        "{local_item}"
+    );
+    // A 409 keeps its refresh guidance beside the server
+    // error instead of data.error winning outright.
+    let conflict = local_item
+        .find("response.status === 409")
+        .expect("409 handling in worker script");
+    let guidance = local_item
+        .find("Refresh this page.")
+        .expect("409 refresh guidance");
+    assert!(conflict < guidance, "{local_item}");
+    assert!(
+        !local_item.contains("data.error || (response.status === 409"),
+        "{local_item}"
+    );
 }

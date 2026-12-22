@@ -275,9 +275,10 @@ pub fn discover_loopback_peers() -> Vec<IpAddr> {
         Ok(routes) => {
             for (gateway, iface, metric) in routes_by_metric(default_gateways_v4(&routes)) {
                 let accepted = add(IpAddr::V4(gateway), "IPv4 default gateway", &iface, metric);
-                let own_accepted = own_address_toward(IpAddr::V4(gateway)).is_some_and(|own| {
-                    add(own, "own IPv4 address on the default route", &iface, metric)
-                });
+                let own_accepted =
+                    own_address_toward(IpAddr::V4(gateway), &iface).is_some_and(|own| {
+                        add(own, "own IPv4 address on the default route", &iface, metric)
+                    });
                 // Attest every bridge-shaped default route:
                 // the published port may arrive on either
                 // compose network endpoint.
@@ -290,9 +291,10 @@ pub fn discover_loopback_peers() -> Vec<IpAddr> {
         Ok(routes) => {
             for (gateway, iface, metric) in routes_by_metric(default_gateways_v6(&routes)) {
                 let accepted = add(IpAddr::V6(gateway), "IPv6 default gateway", &iface, metric);
-                let own_accepted = own_address_toward(IpAddr::V6(gateway)).is_some_and(|own| {
-                    add(own, "own IPv6 address on the default route", &iface, metric)
-                });
+                let own_accepted =
+                    own_address_toward(IpAddr::V6(gateway), &iface).is_some_and(|own| {
+                        add(own, "own IPv6 address on the default route", &iface, metric)
+                    });
                 let _ = (accepted, own_accepted);
             }
         }
@@ -342,9 +344,10 @@ fn discovery_candidate(peer: IpAddr, ack: bool) -> bool {
                 || (a == 172 && b == 31 && matches!(addr.octets()[2], 89 | 90))
         }
         IpAddr::V6(addr) => {
-            // ULA is the container shape; link-local is
-            // also every LAN's gateway shape, so it needs
-            // the ack. Public/documentation never attest.
+            // ULA and link-local both need the ack: ULA is
+            // a container shape but also a LAN shape, and
+            // link-local is every LAN's gateway shape.
+            // Public/documentation never attest.
             ack && (addr.is_unique_local() || addr.is_unicast_link_local())
         }
     }
@@ -416,18 +419,55 @@ fn default_gateways_v6(routes: &str) -> Vec<(std::net::Ipv6Addr, String, u32)> {
     gateways
 }
 
+/// The socket address to connect toward `gateway` on
+/// `iface`: a link-local IPv6 gateway carries the
+/// interface index as its scope ID, without which connect
+/// cannot pick the interface on Linux. Other addresses
+/// carry no scope. `None` only for a link-local gateway
+/// whose interface index cannot be resolved.
+fn gateway_socket_addr(gateway: IpAddr, iface_index: Option<u32>) -> Option<SocketAddr> {
+    match gateway {
+        IpAddr::V6(addr) if addr.is_unicast_link_local() => Some(SocketAddr::V6(
+            std::net::SocketAddrV6::new(addr, 9, 0, iface_index?),
+        )),
+        _ => Some(SocketAddr::new(gateway, 9)),
+    }
+}
+
+/// The kernel interface index for `iface`, from sysfs
+/// (discovery already reads the Linux route tables).
+/// Interface names come from those tables; anything with
+/// a path separator or dot segment is refused.
+fn interface_index(iface: &str) -> Option<u32> {
+    if iface.is_empty()
+        || iface.contains('/')
+        || iface.contains('\\')
+        || iface == "."
+        || iface == ".."
+    {
+        return None;
+    }
+    std::fs::read_to_string(format!("/sys/class/net/{iface}/ifindex"))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
 /// This process's own address on the route toward
-/// `gateway`, from a connected UDP socket's local address
-/// (no packet is sent). The rootless hairpin presents the
-/// container's own address as the published port's peer.
-fn own_address_toward(gateway: IpAddr) -> Option<IpAddr> {
+/// `gateway` via `iface`, from a connected UDP socket's
+/// local address (no packet is sent). The rootless
+/// hairpin presents the container's own address as the
+/// published port's peer.
+fn own_address_toward(gateway: IpAddr, iface: &str) -> Option<IpAddr> {
     let bind = if gateway.is_ipv6() {
         "[::]:0"
     } else {
         "0.0.0.0:0"
     };
     let socket = std::net::UdpSocket::bind(bind).ok()?;
-    socket.connect(SocketAddr::new(gateway, 9)).ok()?;
+    let target = gateway_socket_addr(gateway, interface_index(iface))?;
+    socket.connect(target).ok()?;
     socket.local_addr().ok().map(|addr| addr.ip())
 }
 
@@ -1478,6 +1518,35 @@ mod tests {
     }
 
     #[test]
+    fn gateway_socket_addr_scopes_link_local_only() {
+        // A link-local gateway needs its interface index as
+        // the scope ID or connect misses the local address.
+        let scoped = gateway_socket_addr(ip_addr("fe80::1"), Some(3)).unwrap();
+        assert_eq!(scoped.to_string(), "[fe80::1%3]:9");
+        assert_eq!(gateway_socket_addr(ip_addr("fe80::1"), None), None);
+        // ULA and IPv4 carry no scope, index or not.
+        assert_eq!(
+            gateway_socket_addr(ip_addr("fd00::1"), Some(3))
+                .unwrap()
+                .to_string(),
+            "[fd00::1]:9"
+        );
+        assert_eq!(
+            gateway_socket_addr(ip_addr("172.17.0.1"), None)
+                .unwrap()
+                .to_string(),
+            "172.17.0.1:9"
+        );
+        assert_eq!(interface_index("../eth0"), None);
+        assert_eq!(interface_index("eth0/x"), None);
+        assert_eq!(interface_index(""), None);
+    }
+
+    fn ip_addr(value: &str) -> IpAddr {
+        value.parse().unwrap()
+    }
+
+    #[test]
     fn discovery_candidate_refuses_lan_and_public() {
         let ip = |value: &str| value.parse::<IpAddr>().unwrap();
         assert!(discovery_candidate(ip("172.17.0.1"), false));
@@ -1489,6 +1558,8 @@ mod tests {
         assert!(!discovery_candidate(ip("10.0.0.1"), false));
         assert!(!discovery_candidate(ip("fe80::1"), false));
         assert!(discovery_candidate(ip("fe80::1"), true));
+        assert!(!discovery_candidate(ip("fd00::1"), false));
+        assert!(discovery_candidate(ip("fd00::1"), true));
         assert!(!discovery_candidate(ip("192.168.1.1"), false));
         assert!(discovery_candidate(ip("192.168.1.1"), true));
         assert!(!discovery_candidate(ip("8.8.8.8"), true));

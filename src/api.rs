@@ -202,22 +202,51 @@ impl AuditLogLimiter {
 thread_local! {
     static AUDITED_THIS_REQUEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static AUDIT_REQUEST_ARMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static AUDIT_DETAIL: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Reset the per-request audit marker at the connection
 /// layer; the connection refusal line prints only when no
-/// handler detail line already audited this request.
+/// handler outcome line already audited this request.
 pub fn audit_request_reset() {
     AUDITED_THIS_REQUEST.with(|flag| flag.set(false));
     AUDIT_REQUEST_ARMED.with(|flag| flag.set(true));
+    AUDIT_DETAIL.with(|detail| *detail.borrow_mut() = None);
 }
 
 pub fn audit_request_end() {
     AUDIT_REQUEST_ARMED.with(|flag| flag.set(false));
+    AUDIT_DETAIL.with(|detail| *detail.borrow_mut() = None);
+}
+
+/// Record operation detail for this request's single audit
+/// entry without printing it: the final outcome line (peer
+/// and status, logged once the outcome is known) carries
+/// the detail, so an inner failure or success detail can
+/// neither consume the audit slot before verification nor
+/// suppress the peer/status summary. Detail recorded
+/// outside a request scope is dropped at the next reset
+/// rather than leaking into another request's entry.
+pub(crate) fn audit_detail(detail: String) {
+    AUDIT_DETAIL.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        match slot.as_mut() {
+            Some(existing) => {
+                existing.push_str("; ");
+                existing.push_str(&detail);
+            }
+            None => *slot = Some(detail),
+        }
+    });
 }
 
 pub fn audit_request_seen() -> bool {
     AUDITED_THIS_REQUEST.with(|flag| flag.get())
+}
+
+pub(crate) fn audit_request_armed() -> bool {
+    AUDIT_REQUEST_ARMED.with(|flag| flag.get())
 }
 
 /// Which rate budget an audit line draws on. Refusals an
@@ -268,14 +297,26 @@ pub fn audit_log_success(line: String) {
 }
 
 fn audit_log_bounded(line: String, budget: AuditBudget) {
-    // One audit line per request: the first (detail) line
-    // owns it, later detail/outcome/status lines for the
-    // same request are suppressed at this shared layer.
-    if AUDIT_REQUEST_ARMED.with(|flag| flag.get())
-        && AUDITED_THIS_REQUEST.with(|flag| flag.replace(true))
-    {
+    // One audit line per request: the final outcome line
+    // owns it, carrying any deferred operation detail;
+    // later outcome/status lines for the same request are
+    // suppressed at this shared layer. Background lines
+    // neither consume the detail nor the request slot.
+    let armed = AUDIT_REQUEST_ARMED.with(|flag| flag.get());
+    if armed && AUDITED_THIS_REQUEST.with(|flag| flag.replace(true)) {
+        AUDIT_DETAIL.with(|detail| *detail.borrow_mut() = None);
         return;
     }
+    let line = if armed && !matches!(budget, AuditBudget::Background) {
+        match AUDIT_DETAIL.with(|detail| detail.borrow_mut().take()) {
+            Some(detail) => format!("{line}; {detail}"),
+            None => line,
+        }
+    } else {
+        line
+    };
+    // One journal line per entry, whatever a caller built.
+    let line = line.replace(['\n', '\r'], " ");
     static LIMITER: std::sync::Mutex<AuditLogLimiter> = std::sync::Mutex::new(AuditLogLimiter {
         window_start: None,
         printed: 0,
@@ -798,8 +839,9 @@ fn try_lock_queue(queue: &Mutex<Queue>) -> Option<MutexGuard<'_, Queue>> {
 
 /// Lock the shared queue for a mutation, or answer 503: the one
 /// lock-or-refuse rule the mutation handlers read (`handle_decide`,
-/// `handle_review_decide`). A held lock logs the refused target
-/// and answers 503, retry after the cycle — never blocking on a
+/// `handle_review_decide`). A held lock records the refused
+/// target as audit detail for the final outcome line and
+/// answers 503, retry after the cycle — never blocking on a
 /// cycle that runs for minutes (see `try_lock_queue`).
 fn lock_queue_or_503<'a>(
     queue: &'a Mutex<Queue>,
@@ -808,8 +850,8 @@ fn lock_queue_or_503<'a>(
     match try_lock_queue(queue) {
         Some(guard) => Ok(guard),
         None => {
-            audit_log(format!(
-                "freshcrab-api: {target_desc} refused: queue locked by a cycle, retry after the cycle"
+            audit_detail(format!(
+                "{target_desc} refused: queue locked by a cycle, retry after the cycle"
             ));
             Err(Response::service_unavailable(
                 true,
@@ -7669,13 +7711,8 @@ mod tests {
             .chain(LOOPBACK_ONLY_READ_ROUTES)
             .chain(AUTH_ROUTES)
             .copied()
-            .chain([
-                "/api/scope/preview",
-                "/api/scope/apply",
-                update_check::PATH,
-                run_controls::CANCEL,
-                run_controls::RETRY,
-            ])
+            .chain(LOOPBACK_ONLY_MUTATION_ROUTES.iter().copied())
+            .chain([run_controls::CANCEL, run_controls::RETRY])
             .collect();
         for path in &all {
             let class = route_class(path).unwrap_or_else(|| panic!("unclassified {path}"));
@@ -9211,7 +9248,10 @@ mod tests {
         let url = "/api/item/cancel";
         let post = post_decide(url, &body);
         let call = |request: &HttpRequest, cfg: &Config, dry| {
-            route_decide_test(request, &queue, cfg, dry, Some(loopback_addr())).status
+            audit_request_reset();
+            let status = route_decide_test(request, &queue, cfg, dry, Some(loopback_addr())).status;
+            audit_request_end();
+            status
         };
         assert_eq!(call(&get(url), &config, None), 405);
         assert_eq!(call(&post, &config, Some(true)), 503);
